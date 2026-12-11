@@ -2801,6 +2801,49 @@ class UiContractHttpTests(unittest.TestCase):
             self.store.cancel_run(b_ok["taskRef"])
         self.store.set_setting("approval_policy", "auto")
 
+    def test_v031_version_deployment_and_locked_discuss_telemetry_no_false_alarm(self) -> None:
+        from teamupd import DEPLOYMENT_ID, VERSION
+
+        self.assertEqual(VERSION, "0.3.1")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V031-LOCAL")
+
+        st_ops, ops_body = self._request("GET", "/api/ops/status")
+        self.assertEqual(st_ops, 200)
+        self.assertEqual(ops_body["statusCard"]["version"], "0.3.1")
+        self.assertEqual(ops_body["statusCard"]["deploymentId"], "TEAMUP-V031-LOCAL")
+        self.assertEqual(ops_body["statusCard"]["cliHealth"]["deploymentId"], "TEAMUP-V031-LOCAL")
+        self.assertIn("v0.3.1", ops_body["statusCard"]["probes"]["daemon"]["label"])
+
+        st_up, up_body = self._request("GET", "/api/ops/upgrade-status")
+        self.assertEqual(st_up, 200)
+        self.assertEqual(up_body["version"], "0.3.1")
+
+        st_rw, rw_body = self._request("GET", "/api/ops/rewire-status")
+        self.assertEqual(st_rw, 200)
+        self.assertIn("v0.3.1", rw_body["message"])
+
+        st_hm, hm_body = self._request("GET", "/api/hosts/mode")
+        self.assertEqual(st_hm, 200)
+        for role_info in hm_body["roles"].values():
+            self.assertIn("v0.3.1", role_info["desktopReason"])
+
+        # Three read-only/locked discussions via HTTP must persist dispatchLocked=true
+        # and must NOT trigger discuss_abandon_high in /api/telemetry/summary.
+        for idx in range(3):
+            st_d, b_d = self._request("POST", "/api/lead/discuss", {
+                "project_id": self.project["project_id"],
+                "lead_role": "codex",
+                "discussion_id": f"v031-ro-{idx}",
+                "prompt": "只讨论方案思路，先不要派工",
+            })
+            self.assertEqual(st_d, 200, b_d)
+            self.assertTrue(b_d["discussion"]["discussionState"]["dispatchLocked"])
+
+        st_tel, tel_body = self._request("GET", "/api/telemetry/summary?window_hours=24")
+        self.assertEqual(st_tel, 200, tel_body)
+        bp_codes = {bp["code"] for bp in tel_body["summary"]["breakpoints"]}
+        self.assertNotIn("discuss_abandon_high", bp_codes)
+
 
 if __name__ == "__main__":
     unittest.main()

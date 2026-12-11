@@ -435,10 +435,11 @@ class TestLocalWorktreeRuntimeAndE2E(unittest.TestCase):
                 fake_local = tmp_p / "localapp"
                 sess_dir = fake_local / "TeamUp"
                 sess_dir.mkdir(parents=True)
+                from teamupd import DEPLOYMENT_ID as LIVE_DEPLOYMENT_ID
                 (sess_dir / "cli-session.json").write_text(json.dumps({
                     "schema": "teamup.cli_session.v1",
                     "port": port,
-                    "deploymentId": "TEAMUP-V030-LOCAL",
+                    "deploymentId": LIVE_DEPLOYMENT_ID,
                     "pid": os.getpid(),
                     "token": app.cli_token,
                 }), encoding="utf-8")

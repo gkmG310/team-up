@@ -687,6 +687,61 @@ class Workbench:
                 conn.close()
 
 
+def probe_cli_ready(owner_pid, expected_port, timeout_sec=1.0):
+    """Verify published teamup.cmd + cli-session.json using exact Workbench rules
+    and bounded loopback HMAC proof without triggering auto-start.
+    Returns: 'ready' | 'recovering' | 'not_ready'.
+    """
+    local_app = os.environ.get("LOCALAPPDATA") or ""
+    if not local_app:
+        return "not_ready"
+    base = Path(local_app)
+    if not base.is_absolute():
+        return "not_ready"
+    teamup_dir = base / "TeamUp"
+    shim = teamup_dir / "teamup.cmd"
+    session = teamup_dir / "cli-session.json"
+    try:
+        shim_st = shim.lstat()
+        if (
+            not stat.S_ISREG(shim_st.st_mode)
+            or stat.S_ISLNK(shim_st.st_mode)
+            or (getattr(shim_st, "st_file_attributes", 0) & 0x400)
+        ):
+            return "not_ready"
+        shim_body = read_file(shim, 8192)
+        if not shim_body.strip() or "teamup_cli.py" not in shim_body:
+            return "not_ready"
+    except (OSError, CliError):
+        return "not_ready"
+
+    wb = Workbench.__new__(Workbench)
+    try:
+        wb._reload_session()
+        data = json_object(read_file(session, 4096))
+    except (OSError, CliError):
+        return "not_ready"
+    sess_pid = data.get("pid")
+    if type(sess_pid) is not int or sess_pid != int(owner_pid) or wb.port != int(expected_port):
+        return "not_ready"
+
+    bound = max(0.2, float(timeout_sec))
+    deadline = time.monotonic() + bound
+    conn = http.client.HTTPConnection("127.0.0.1", wb.port, timeout=bound)
+    try:
+        wb._prove_connection(conn, deadline=deadline)
+        return "ready"
+    except (TimeoutError, socket.timeout):
+        return "recovering"
+    except (CliError, OSError, http.client.HTTPException):
+        return "not_ready"
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
 def _current_final_record(task):
     approval = task.get("finalApproval")
     if isinstance(approval, dict):

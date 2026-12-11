@@ -64,6 +64,7 @@ class TelemetryInsightsTests(unittest.TestCase):
         event_name: str,
         *,
         outcome: str = "ok",
+        project_id: str = "",
         task_id: str = "TASK-DISCUSS",
         role: str = "codex",
         meta: dict[str, object] | None = None,
@@ -75,6 +76,7 @@ class TelemetryInsightsTests(unittest.TestCase):
             "outcome": outcome,
             "role": role,
             "mode": "discuss",
+            "project_id": project_id,
             "task_id": task_id,
             "session_id": "workbench-v4",
             "meta": meta or {},
@@ -539,6 +541,428 @@ class TelemetryInsightsTests(unittest.TestCase):
         funnel_skew = {stage["key"]: stage for stage in summary_skew["funnel"]}
         self.assertEqual(funnel_skew["run_accepted"]["count"], 0)
         self.assertEqual(funnel_skew["run_accepted"]["rawCount"], 0)
+
+    def test_v031_discuss_abandon_excludes_locked_and_non_ready_and_tracks_unlock(self) -> None:
+        # 1) Three read-only/locked discussions -> must NOT trigger discuss_abandon_high
+        for idx in range(3):
+            self._record(
+                "lead",
+                "discuss",
+                outcome="ok",
+                meta={"discussionId": f"locked-{idx}", "dispatchLocked": True, "readyToDispatch": False},
+            )
+        # 2) Three clarification-only (readyToDispatch=False) discussions -> must NOT trigger
+        for idx in range(3):
+            self._record(
+                "lead",
+                "discuss",
+                outcome="ok",
+                meta={"discussionId": f"clarify-{idx}", "dispatchLocked": False, "readyToDispatch": False},
+            )
+        # 3) Three timed-out discussions -> must NOT trigger discuss_abandon_high (tracked by timeout_or_stall)
+        for idx in range(3):
+            self._record(
+                "lead",
+                "discuss",
+                outcome="timeout",
+                meta={"discussionId": f"timeout-{idx}", "reasonCode": "lead_timeout"},
+            )
+        summary_quiet = build_telemetry_summary(self.db_path, window_hours=24)
+        self.assertEqual(summary_quiet["kpis"]["discussCount"], 9)
+        codes_quiet = {bp["code"] for bp in summary_quiet["breakpoints"]}
+        self.assertNotIn("discuss_abandon_high", codes_quiet)
+        self.assertIn("timeout_or_stall", codes_quiet)
+
+        # 4) Discussions that unlock on a later turn (even if inserted out of timestamp order)
+        # become actionable and DO trigger discuss_abandon_high when 0/3 convert.
+        now = datetime.now(timezone.utc)
+        t_earlier = (now - timedelta(minutes=5)).isoformat()
+        t_later = (now - timedelta(minutes=1)).isoformat()
+        for idx in range(3):
+            disc_id = f"unlocked-{idx}"
+            # Insert newer unlocked turn first, older locked turn second to test chronological ordering
+            self._record(
+                "lead",
+                "discuss",
+                outcome="ok",
+                meta={"discussionId": disc_id, "dispatchLocked": False, "readyToDispatch": True},
+                created_at=t_later,
+            )
+            self._record(
+                "lead",
+                "discuss",
+                outcome="ok",
+                meta={"discussionId": disc_id, "dispatchLocked": True, "readyToDispatch": False},
+                created_at=t_earlier,
+            )
+        summary_unlocked = build_telemetry_summary(self.db_path, window_hours=24)
+        bp_map = {bp["code"]: bp for bp in summary_unlocked["breakpoints"]}
+        self.assertIn("discuss_abandon_high", bp_map)
+        self.assertEqual(bp_map["discuss_abandon_high"]["severity"], "high")
+        self.assertIn("0/3", bp_map["discuss_abandon_high"]["metric"])
+
+    def test_v031_legacy_discuss_without_flags_remains_actionable(self) -> None:
+        for idx in range(3):
+            self._record(
+                "lead",
+                "discuss",
+                outcome="ok",
+                meta={"discussionId": f"legacy-{idx}"},
+            )
+        summary = build_telemetry_summary(self.db_path, window_hours=24)
+        codes = {bp["code"] for bp in summary["breakpoints"]}
+        self.assertIn("discuss_abandon_high", codes)
+
+    def test_v031_cancel_only_downgraded_to_low_and_separated_from_real_failures(self) -> None:
+        store = self._store()
+        project = store.create_project(name="CancelSep", workspace_path=str(self.root))
+        for idx in range(2):
+            cancelled = self._create_run(
+                store, project["project_id"], f"CANCELLED_{idx}", [self._card(f"c{idx}", "codex")]
+            )
+            store.cancel_run(cancelled["taskRef"])
+
+        # Cancel-only window -> low-severity task_cancelled_only, never high task_failed_or_cancelled
+        summary_cancel = build_telemetry_summary(self.db_path, window_hours=24)
+        bp_cancel = {bp["code"]: bp for bp in summary_cancel["breakpoints"]}
+        self.assertNotIn("task_failed_or_cancelled", bp_cancel)
+        self.assertIn("task_cancelled_only", bp_cancel)
+        self.assertEqual(bp_cancel["task_cancelled_only"]["severity"], "low")
+        self.assertIn("取消卡 2", bp_cancel["task_cancelled_only"]["metric"])
+        self.assertIn("取消整单 2", bp_cancel["task_cancelled_only"]["metric"])
+
+        # Add 1 failed card inside a still-active 2-card run -> medium severity (not escalated by cancelled runs)
+        partial = self._create_run(
+            store,
+            project["project_id"],
+            "PARTIAL_FAIL",
+            [self._card("p1", "dsh"), self._card("p2", "opencode")],
+        )
+        job_p1 = store.claim_next_dispatch(available_roles={"dsh"})
+        self.assertIsNotNone(job_p1)
+        store.finish_dispatch(job_p1["dispatchId"], passed=False, reason_code="verify_hook_failed", exit_code=0)
+        summary_med = build_telemetry_summary(self.db_path, window_hours=24)
+        bp_med = {bp["code"]: bp for bp in summary_med["breakpoints"]}
+        self.assertIn("task_failed_or_cancelled", bp_med)
+        self.assertNotIn("task_cancelled_only", bp_med)
+        self.assertEqual(bp_med["task_failed_or_cancelled"]["severity"], "medium")
+        self.assertIn("失败卡 1 · 失败整单 0", bp_med["task_failed_or_cancelled"]["metric"])
+        self.assertIn("另取消卡 2 · 取消整单 2", bp_med["task_failed_or_cancelled"]["metric"])
+
+        # Finish second card as failed -> whole run fails -> escalates to high severity
+        job_p2 = store.claim_next_dispatch(available_roles={"opencode"})
+        self.assertIsNotNone(job_p2)
+        store.finish_dispatch(job_p2["dispatchId"], passed=False, reason_code="verify_hook_failed", exit_code=0)
+        self.assertEqual(store.get_run_detail(partial["taskRef"])["status"], "failed")
+        summary_high = build_telemetry_summary(self.db_path, window_hours=24)
+        bp_high = {bp["code"]: bp for bp in summary_high["breakpoints"]}
+        self.assertEqual(bp_high["task_failed_or_cancelled"]["severity"], "high")
+        self.assertIn("失败卡 2 · 失败整单 1", bp_high["task_failed_or_cancelled"]["metric"])
+
+    def test_v031_adversarial_regressions_immutable_terminal_ts_recent_failures_superseded_and_converted(self) -> None:
+        import time
+
+        store = self._store()
+        project = store.create_project(name="AdvReg", workspace_path=str(self.root))
+
+        # P1-2: Cancel-only report must NOT list cancelled cards under 最近失败卡片
+        c_only = self._create_run(
+            store, project["project_id"], "CANCEL_ONLY_REPORT", [self._card("cancel-card", "codex")]
+        )
+        store.cancel_run(c_only["taskRef"])
+        md_cancel = render_telemetry_report(self.db_path, window_hours=24)
+        self.assertIn("存在主动取消任务（无失败终态）", md_cancel)
+        self.assertNotIn("cancel-card", md_cancel)
+
+        # P1-1: Pre-baseline failed & cancelled runs must NOT resurrect after rename/archive/delete
+        f_old = self._create_run(
+            store, project["project_id"], "OLD_FAIL", [self._card("old-fail-card", "dsh")]
+        )
+        job_f = store.claim_next_dispatch(available_roles={"dsh"})
+        self.assertIsNotNone(job_f)
+        store.finish_dispatch(job_f["dispatchId"], passed=False, reason_code="verify_hook_failed", exit_code=0)
+        self.assertEqual(store.get_run_detail(f_old["taskRef"])["status"], "failed")
+
+        baseline_ts = (datetime.now(timezone.utc) + timedelta(microseconds=50)).isoformat()
+        time.sleep(0.01)
+        store.update_run_meta(f_old["taskRef"], action="rename", title="OLD_FAIL_RENAMED")
+        store.update_run_meta(f_old["taskRef"], action="archive")
+        store.update_run_meta(c_only["taskRef"], action="delete")
+
+        summary_post = build_telemetry_summary(self.db_path, window_hours=24, since_ts=baseline_ts)
+        self.assertEqual(summary_post["breakpoints"], [])
+
+        # P1-3: Late superseded=True response & late lower-stateSeq timeout must NOT clobber ready turn
+        time.sleep(0.02)
+        base_now = datetime.now(timezone.utc)
+        t1 = (base_now - timedelta(milliseconds=10)).isoformat()
+        t2 = (base_now - timedelta(milliseconds=8)).isoformat()
+        for idx in range(3):
+            disc = f"race-{idx}"
+            # Turn 2 (seq=2) finishes fast with readyToDispatch=True
+            self._record(
+                "lead",
+                "discuss",
+                outcome="ok",
+                meta={"discussionId": disc, "stateSeq": 2, "superseded": False, "dispatchLocked": False, "readyToDispatch": True},
+                created_at=t1,
+            )
+            # Turn 1 (seq=1) finishes later as superseded (or timeout) with readyToDispatch=False
+            self._record(
+                "lead",
+                "discuss",
+                outcome="ok" if idx < 2 else "timeout",
+                meta={"discussionId": disc, "stateSeq": 1, "superseded": idx < 2, "dispatchLocked": False, "readyToDispatch": False},
+                created_at=t2,
+            )
+        summary_race = build_telemetry_summary(self.db_path, window_hours=24, since_ts=baseline_ts)
+        bp_race = {bp["code"]: bp for bp in summary_race["breakpoints"]}
+        self.assertIn("discuss_abandon_high", bp_race)
+        self.assertIn("可派发会话 0/3", bp_race["discuss_abandon_high"]["metric"])
+
+        # P1-4: Converted discussion that later becomes locked/non-ready must stay counted as converted
+        # Convert race-0 and add race-3 converted+later locked -> 2/4 = 50% >= 45% -> NO discuss_abandon_high
+        t3 = (base_now - timedelta(milliseconds=5)).isoformat()
+        t4 = (base_now - timedelta(milliseconds=2)).isoformat()
+        self._record(
+            "lead",
+            "discuss",
+            outcome="ok",
+            meta={"discussionId": "race-3", "stateSeq": 1, "dispatchLocked": False, "readyToDispatch": True},
+            created_at=t1,
+        )
+        self._record(
+            "draft",
+            "propose",
+            meta={"requestId": "req-r0", "entityId": "req-r0", "discussionId": "race-0"},
+            created_at=t3,
+        )
+        self._record(
+            "draft",
+            "propose",
+            meta={"requestId": "req-r3", "entityId": "req-r3", "discussionId": "race-3"},
+            created_at=t3,
+        )
+        # Follow-up on race-3 locks dispatch (using string/int bool-ish values to also test P2-3)
+        self._record(
+            "lead",
+            "discuss",
+            outcome="ok",
+            meta={"discussionId": "race-3", "stateSeq": 2, "dispatchLocked": "true", "readyToDispatch": 0},
+            created_at=t4,
+        )
+        # Also test P2-2: outcome="blocked" is excluded from actionable_discuss
+        self._record(
+            "lead",
+            "discuss",
+            outcome="blocked",
+            meta={"discussionId": "blocked-only"},
+            created_at=t4,
+        )
+        summary_conv = build_telemetry_summary(self.db_path, window_hours=24, since_ts=baseline_ts)
+        self.assertNotIn("discuss_abandon_high", {bp["code"] for bp in summary_conv["breakpoints"]})
+
+    def test_v031_codex_r1_idempotent_cancel_and_cross_project_discussion_isolation(self) -> None:
+        store = self._store()
+        proj_a = store.create_project(name="ProjA", workspace_path=str(self.root))
+        proj_b = store.create_project(name="ProjB", workspace_path=str(self.root))
+
+        # P2-1: Pre-baseline cancel at T1 (01:00) followed by baseline at T2 (02:00) and repeated cancel at T3 (03:00)
+        now = datetime.now(timezone.utc)
+        t_cancel_1 = (now - timedelta(hours=3)).isoformat()
+        t_baseline = (now - timedelta(hours=2)).isoformat()
+        t_cancel_2 = (now - timedelta(hours=1)).isoformat()
+
+        run_c = self._create_run(store, proj_a["project_id"], "REPEAT_CANCEL", [self._card("rc1", "codex")])
+        store.cancel_run(run_c["taskRef"])
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("UPDATE runs SET created_at = ?, updated_at = ? WHERE task_ref = ?", (t_cancel_1, t_cancel_1, run_c["taskRef"]))
+            conn.execute("UPDATE tasks SET started_at = ?, ended_at = ?, updated_at = ?", (t_cancel_1, t_cancel_1, t_cancel_1))
+            conn.execute("UPDATE events SET ts = ? WHERE task_ref = ?", (t_cancel_1, run_c["taskRef"]))
+            conn.commit()
+            ev_count_before = conn.execute(
+                "SELECT COUNT(*) FROM events WHERE task_ref = ? AND kind = 'workbench_sync'",
+                (run_c["taskRef"],),
+            ).fetchone()[0]
+
+        # Idempotent second cancel_run must NOT append new workbench_sync event or update updated_at
+        store.cancel_run(run_c["taskRef"])
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            ev_count_after = conn.execute(
+                "SELECT COUNT(*) FROM events WHERE task_ref = ? AND kind = 'workbench_sync'",
+                (run_c["taskRef"],),
+            ).fetchone()[0]
+            updated_after = conn.execute(
+                "SELECT updated_at FROM runs WHERE task_ref = ?",
+                (run_c["taskRef"],),
+            ).fetchone()[0]
+        self.assertEqual(ev_count_after, ev_count_before)
+        self.assertEqual(updated_after, t_cancel_1)
+        self.assertEqual(build_telemetry_summary(self.db_path, window_hours=24, since_ts=t_baseline)["breakpoints"], [])
+
+        # Historical DB with an already-recorded duplicate cancel event at T3 > baseline must still anchor on earliest cancel T1
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "INSERT INTO events (event_id, ts, project_id, task_ref, sender_role, kind, text, meta_json) VALUES (?, ?, ?, ?, 'system', 'workbench_sync', 'dup cancel', ?)",
+                ("ev-dup-cancel", t_cancel_2, proj_a["project_id"], run_c["taskRef"], json.dumps({"status": "cancelled"})),
+            )
+            conn.execute("UPDATE runs SET updated_at = ? WHERE task_ref = ?", (t_cancel_2, run_c["taskRef"]))
+            conn.commit()
+        self.assertEqual(build_telemetry_summary(self.db_path, window_hours=24, since_ts=t_baseline)["breakpoints"], [])
+
+        # Retry-then-fail run: failed at T1, retried and failed again at T3 > baseline MUST still count as failed
+        run_rf = self._create_run(store, proj_a["project_id"], "RETRY_FAIL", [self._card("rf1", "dsh")])
+        job_rf = store.claim_next_dispatch(available_roles={"dsh"})
+        self.assertIsNotNone(job_rf)
+        store.finish_dispatch(job_rf["dispatchId"], passed=False, reason_code="verify_hook_failed", exit_code=0)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("UPDATE runs SET created_at = ?, updated_at = ? WHERE task_ref = ?", (t_cancel_1, t_cancel_2, run_rf["taskRef"]))
+            conn.execute("UPDATE tasks SET started_at = ?, ended_at = ?, updated_at = ? WHERE card_id = 'rf1'", (t_cancel_1, t_cancel_1, t_cancel_1))
+            conn.execute("UPDATE dispatches SET started_at = ?, ended_at = ? WHERE dispatch_id = ?", (t_cancel_1, t_cancel_1, job_rf["dispatchId"]))
+            conn.execute("UPDATE events SET ts = ? WHERE task_ref = ?", (t_cancel_1, run_rf["taskRef"]))
+            conn.execute(
+                "INSERT INTO events (event_id, ts, project_id, task_ref, sender_role, kind, text, meta_json) VALUES (?, ?, ?, ?, 'system', 'workbench_sync', 'retry failed', ?)",
+                ("ev-retry-fail", t_cancel_2, proj_a["project_id"], run_rf["taskRef"], json.dumps({"status": "failed"})),
+            )
+            conn.commit()
+        summary_rf = build_telemetry_summary(self.db_path, window_hours=24, since_ts=t_baseline)
+        self.assertIn("task_failed_or_cancelled", {bp["code"] for bp in summary_rf["breakpoints"]})
+
+        # P2-2: Cross-project identical implicit discussionIds + different stateSeq must stay isolated
+        t_b = (now - timedelta(minutes=10)).isoformat()
+        t_a = (now - timedelta(minutes=5)).isoformat()
+        for idx in range(3):
+            same_disc = f"disc-same-opening-{idx}"
+            # Project B has seq=2 locked at earlier timestamp
+            self._record(
+                "lead",
+                "discuss",
+                outcome="ok",
+                project_id=proj_b["project_id"],
+                meta={"discussionId": same_disc, "stateSeq": 2, "dispatchLocked": True, "readyToDispatch": False},
+                created_at=t_b,
+            )
+            # Project A has seq=1 readyToDispatch=True at later timestamp
+            self._record(
+                "lead",
+                "discuss",
+                outcome="ok",
+                project_id=proj_a["project_id"],
+                meta={"discussionId": same_disc, "stateSeq": 1, "dispatchLocked": False, "readyToDispatch": True},
+                created_at=t_a,
+            )
+        summary_iso = build_telemetry_summary(self.db_path, window_hours=24, since_ts=t_baseline)
+        self.assertEqual(summary_iso["kpis"]["discussCount"], 6)
+        bp_iso = {bp["code"]: bp for bp in summary_iso["breakpoints"]}
+        self.assertIn("discuss_abandon_high", bp_iso)
+        self.assertIn("可派发会话 0/3", bp_iso["discuss_abandon_high"]["metric"])
+
+        # Converting disc-same-opening-0 in Project B must NOT falsely convert Project A's disc-same-opening-0
+        self._record(
+            "draft",
+            "propose",
+            project_id=proj_b["project_id"],
+            meta={"requestId": "req-proj-b-0", "entityId": "req-proj-b-0", "discussionId": "disc-same-opening-0"},
+            created_at=(now - timedelta(minutes=2)).isoformat(),
+        )
+        summary_b_conv = build_telemetry_summary(self.db_path, window_hours=24, since_ts=t_baseline)
+        bp_b_conv = {bp["code"]: bp for bp in summary_b_conv["breakpoints"]}
+        self.assertEqual(summary_b_conv["kpis"]["convertedDiscussCount"], 1)
+        self.assertIn("discuss_abandon_high", bp_b_conv)
+        self.assertIn("可派发会话 1/4", bp_b_conv["discuss_abandon_high"]["metric"])
+
+    def test_v031_codex_r2_projectless_ambiguity_blocks_false_conversion(self) -> None:
+        # Case A: 3 actionable projectless discussions + 3 locked proj-B discussions (same bare IDs)
+        # + 3 projectless drafts -> candidate is ambiguous (2 candidates per bare ID) -> 0 conversions, 0/3 alarm
+        db_a = self.root / "r2_case_a.sqlite3"
+        for idx in range(3):
+            disc = f"ambig-{idx}"
+            record_telemetry_event(db_a, {
+                "category": "lead", "event_name": "discuss", "outcome": "ok",
+                "meta": {"discussionId": disc, "dispatchLocked": False, "readyToDispatch": True},
+            })
+            record_telemetry_event(db_a, {
+                "category": "lead", "event_name": "discuss", "outcome": "ok", "project_id": "proj-B",
+                "meta": {"discussionId": disc, "dispatchLocked": True, "readyToDispatch": False},
+            })
+            record_telemetry_event(db_a, {
+                "category": "draft", "event_name": "propose", "outcome": "ok",
+                "meta": {"requestId": f"req-a-{idx}", "entityId": f"req-a-{idx}", "discussionId": disc},
+            })
+        sum_a = build_telemetry_summary(db_a, window_hours=24)
+        self.assertEqual(sum_a["kpis"]["discussCount"], 6)
+        self.assertEqual(sum_a["kpis"]["convertedDiscussCount"], 0)
+        bp_a = {bp["code"]: bp for bp in sum_a["breakpoints"]}
+        self.assertIn("discuss_abandon_high", bp_a)
+        self.assertIn("可派发会话 0/3", bp_a["discuss_abandon_high"]["metric"])
+
+        # Case B: Same 6 discussions + 3 proj-A drafts -> still ambiguous -> 0 conversions, 0/3 alarm
+        db_b = self.root / "r2_case_b.sqlite3"
+        for idx in range(3):
+            disc = f"ambig-{idx}"
+            record_telemetry_event(db_b, {
+                "category": "lead", "event_name": "discuss", "outcome": "ok",
+                "meta": {"discussionId": disc, "dispatchLocked": False, "readyToDispatch": True},
+            })
+            record_telemetry_event(db_b, {
+                "category": "lead", "event_name": "discuss", "outcome": "ok", "project_id": "proj-B",
+                "meta": {"discussionId": disc, "dispatchLocked": True, "readyToDispatch": False},
+            })
+            record_telemetry_event(db_b, {
+                "category": "draft", "event_name": "propose", "outcome": "ok", "project_id": "proj-A",
+                "meta": {"requestId": f"req-b-{idx}", "entityId": f"req-b-{idx}", "discussionId": disc},
+            })
+        sum_b = build_telemetry_summary(db_b, window_hours=24)
+        self.assertEqual(sum_b["kpis"]["discussCount"], 6)
+        self.assertEqual(sum_b["kpis"]["convertedDiscussCount"], 0)
+        bp_b = {bp["code"]: bp for bp in sum_b["breakpoints"]}
+        self.assertIn("discuss_abandon_high", bp_b)
+        self.assertIn("可派发会话 0/3", bp_b["discuss_abandon_high"]["metric"])
+
+        # Case C: Unique legacy projectless discussions + proj-A drafts -> unambiguous fallback succeeds
+        db_c = self.root / "r2_case_c.sqlite3"
+        for idx in range(3):
+            disc = f"uniq-legacy-{idx}"
+            record_telemetry_event(db_c, {
+                "category": "lead", "event_name": "discuss", "outcome": "ok",
+                "meta": {"discussionId": disc, "dispatchLocked": False, "readyToDispatch": True},
+            })
+            record_telemetry_event(db_c, {
+                "category": "draft", "event_name": "propose", "outcome": "ok", "project_id": "proj-A",
+                "meta": {"requestId": f"req-c-{idx}", "entityId": f"req-c-{idx}", "discussionId": disc},
+            })
+        sum_c = build_telemetry_summary(db_c, window_hours=24)
+        self.assertEqual(sum_c["kpis"]["discussCount"], 3)
+        self.assertEqual(sum_c["kpis"]["convertedDiscussCount"], 3)
+        self.assertNotIn("discuss_abandon_high", {bp["code"] for bp in sum_c["breakpoints"]})
+
+    def test_v031_codex_r3_tuple_key_prevents_encoded_discussion_id_collision(self) -> None:
+        # 1) Projectless literal ID "proj:proj-example::sample" vs proj-example ID "sample" must stay distinct (2 discussions)
+        db_1 = self.root / "r3_tuple_1.sqlite3"
+        record_telemetry_event(db_1, {
+            "category": "lead", "event_name": "discuss", "outcome": "ok",
+            "meta": {"discussionId": "proj:proj-example::sample", "dispatchLocked": False, "readyToDispatch": True},
+        })
+        record_telemetry_event(db_1, {
+            "category": "lead", "event_name": "discuss", "outcome": "ok", "project_id": "proj-example",
+            "meta": {"discussionId": "sample", "dispatchLocked": True, "readyToDispatch": False},
+        })
+        sum_1 = build_telemetry_summary(db_1, window_hours=24)
+        self.assertEqual(sum_1["kpis"]["discussCount"], 2)
+
+        # 2) Only projectless "proj:proj-example::sample" exists; proj-example draft referencing "sample" must NOT match
+        db_2 = self.root / "r3_tuple_2.sqlite3"
+        record_telemetry_event(db_2, {
+            "category": "lead", "event_name": "discuss", "outcome": "ok",
+            "meta": {"discussionId": "proj:proj-example::sample", "dispatchLocked": False, "readyToDispatch": True},
+        })
+        record_telemetry_event(db_2, {
+            "category": "draft", "event_name": "propose", "outcome": "ok", "project_id": "proj-example",
+            "meta": {"requestId": "req-ex", "entityId": "req-ex", "discussionId": "sample"},
+        })
+        sum_2 = build_telemetry_summary(db_2, window_hours=24)
+        self.assertEqual(sum_2["kpis"]["discussCount"], 1)
+        self.assertEqual(sum_2["kpis"]["convertedDiscussCount"], 0)
 
 
 if __name__ == "__main__":

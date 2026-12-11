@@ -45,6 +45,7 @@ _META_KEYS = frozenset({
     "controllerUsed",
     "discussionId",
     "dispatchId",
+    "dispatchLocked",
     "durationMs",
     "entityId",
     "exitCode",
@@ -67,7 +68,9 @@ _META_KEYS = frozenset({
     "salvaged",
     "sessionReused",
     "source",
+    "stateSeq",
     "status",
+    "superseded",
     "taskKind",
     "toMode",
     "turnCount",
@@ -79,6 +82,7 @@ _META_ALIASES = {
     "card_id": "cardId",
     "discussion_id": "discussionId",
     "dispatch_id": "dispatchId",
+    "dispatch_locked": "dispatchLocked",
     "duration_ms": "durationMs",
     "entity_id": "entityId",
     "exit_code": "exitCode",
@@ -87,10 +91,12 @@ _META_ALIASES = {
     "prefix_hash": "prefixHash",
     "prefix_sha256": "prefixSha256",
     "prefix_stable": "prefixStable",
+    "ready_to_dispatch": "readyToDispatch",
     "reason_code": "reasonCode",
     "request_id": "requestId",
     "run_id": "runId",
     "session_reused": "sessionReused",
+    "state_seq": "stateSeq",
 }
 _TOKEN_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
 
@@ -323,6 +329,10 @@ def _fetch_window(
     ]
 
 
+def _discussion_scope_key(project_id: str, raw_entity: str) -> tuple[str, str]:
+    return (project_id.strip(), raw_entity)
+
+
 def _event_identity(row: sqlite3.Row, meta: dict[str, Any], *, discussion: bool) -> str:
     if discussion:
         explicit = str(meta.get("discussionId") or meta.get("entityId") or "").strip()
@@ -343,6 +353,35 @@ def _event_identity(row: sqlite3.Row, meta: dict[str, Any], *, discussion: bool)
         if explicit:
             return explicit
     return f"event:{int(row['id'])}"
+
+
+def _meta_bool(meta: dict[str, Any], key: str) -> bool | None:
+    if key not in meta:
+        return None
+    val = meta.get(key)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    return None
+
+
+def _meta_pos_int(meta: dict[str, Any], key: str) -> int | None:
+    val = meta.get(key)
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int) and val > 0:
+        return val
+    if isinstance(val, str) and val.strip().isdigit():
+        num = int(val.strip())
+        return num if num > 0 else None
+    return None
 
 
 def _duration_ms(meta: dict[str, Any]) -> int:
@@ -437,24 +476,57 @@ def _build_from_conn(
         end_iso,
     )
 
-    # Map each accepted run to its immutable acceptance timestamp (from approval_decided event
-    # or final_accept approval record) so post-baseline rename/archive updates to runs.updated_at
-    # never re-count an old pre-baseline acceptance.
+    # Map each accepted/failed/cancelled run to its immutable terminal timestamp (from events,
+    # final_accept approval record, or terminal tasks.ended_at) so post-baseline rename/archive/
+    # delete/move updates to runs.updated_at never resurrect an old pre-baseline run.
     accepted_at_by_ref: dict[str, datetime] = {}
     accepted_at_by_req: dict[str, datetime] = {}
+    terminal_at_by_ref: dict[tuple[str, str], datetime] = {}
+    task_terminal_at_by_run: dict[tuple[str, str], datetime] = {}
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'").fetchone():
         for ev_row in conn.execute(
-            "SELECT task_ref, ts, meta_json FROM events WHERE kind = 'approval_decided'"
+            "SELECT task_ref, kind, ts, meta_json FROM events WHERE kind IN ('approval_decided', 'workbench_sync')"
         ).fetchall():
             meta = _json_obj(ev_row["meta_json"])
-            if str(meta.get("status") or "") != "accepted":
-                continue
+            ev_status = str(meta.get("status") or "")
             ts_dt = _parse_ts(ev_row["ts"])
             t_ref = str(ev_row["task_ref"] or "")
-            if ts_dt is not None and t_ref:
+            if ts_dt is None or not t_ref:
+                continue
+            if ev_row["kind"] == "approval_decided" and ev_status == "accepted":
                 prev = accepted_at_by_ref.get(t_ref)
                 if prev is None or ts_dt < prev:
                     accepted_at_by_ref[t_ref] = ts_dt
+            elif ev_row["kind"] == "workbench_sync" and ev_status in ("failed", "cancelled"):
+                t_key = (t_ref, ev_status)
+                prev_term = terminal_at_by_ref.get(t_key)
+                if ev_status == "cancelled":
+                    # Cancellation is terminal; use the earliest cancel timestamp so
+                    # any historical duplicate cancel event cannot pull an old cancel
+                    # into a post-baseline window.
+                    if prev_term is None or ts_dt < prev_term:
+                        terminal_at_by_ref[t_key] = ts_dt
+                else:
+                    # Failed runs can be retried and fail again; keep latest failure ts.
+                    if prev_term is None or ts_dt > prev_term:
+                        terminal_at_by_ref[t_key] = ts_dt
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'").fetchone():
+        for t_row in conn.execute(
+            "SELECT run_id, status, ended_at FROM tasks "
+            "WHERE status IN ('failed_exhausted', 'blocked_failed', 'cancelled') AND ended_at IS NOT NULL"
+        ).fetchall():
+            ts_dt = _parse_ts(t_row["ended_at"])
+            r_id = str(t_row["run_id"] or "")
+            if ts_dt is None or not r_id:
+                continue
+            bucket = "cancelled" if t_row["status"] == "cancelled" else "failed"
+            prev_t = task_terminal_at_by_run.get((r_id, bucket))
+            if bucket == "cancelled":
+                if prev_t is None or ts_dt < prev_t:
+                    task_terminal_at_by_run[(r_id, bucket)] = ts_dt
+            else:
+                if prev_t is None or ts_dt > prev_t:
+                    task_terminal_at_by_run[(r_id, bucket)] = ts_dt
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'approvals'").fetchone():
         for ap_row in conn.execute(
             "SELECT request_id, task_ref, decided_at, created_at FROM approvals "
@@ -482,6 +554,15 @@ def _build_from_conn(
             cands.append(req_dt)
         if cands:
             return min(cands).isoformat()
+        return row["created_at"]
+
+    def _run_terminal_ts(row: sqlite3.Row, target_status: str) -> object:
+        ref_dt = terminal_at_by_ref.get((str(row["task_ref"] or ""), target_status))
+        if ref_dt is not None:
+            return ref_dt.isoformat()
+        task_dt = task_terminal_at_by_run.get((str(row["run_id"] or ""), target_status))
+        if task_dt is not None:
+            return task_dt.isoformat()
         return row["created_at"]
 
     created_runs = [row for row in runs if _in_window(row["created_at"], cutoff, end)]
@@ -565,13 +646,16 @@ def _build_from_conn(
                 hosts.setdefault(role, _new_host(role))["reusedCount"] += 1
             seen.add(session_id)
 
-    discuss_entities: set[str] = set()
-    discuss_by_task: dict[str, set[str]] = defaultdict(set)
+    discuss_entities: set[tuple[str, str]] = set()
+    discuss_latest: dict[tuple[str, str], tuple[int, int, int, datetime, int, str, dict[str, Any]]] = {}
+    discuss_by_bare: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    discuss_by_task: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
+    discuss_by_task_bare: dict[str, set[tuple[str, str]]] = defaultdict(set)
     draft_entities: set[str] = set()
-    draft_links: list[tuple[str, str, str]] = []
+    draft_links: list[tuple[str, str, str, str]] = []
     lead_latencies: list[int] = []
     lead_timeouts = 0
-    prefix_groups: dict[str, list[str]] = defaultdict(list)
+    prefix_groups: dict[tuple[str, str], list[str]] = defaultdict(list)
     prefix_checks = 0
     prefix_matches = 0
     completed_event_ids: set[str] = set()
@@ -584,11 +668,13 @@ def _build_from_conn(
         name = str(row["event_name"] or "").lower()
         outcome = str(row["outcome"] or "").lower()
         role = _clean_token(row["role"], 32, lower=True)
+        project_id = str(row["project_id"] or "").strip()
         task_id = str(row["task_id"] or "")
         meta = _json_obj(row["meta_json"])
         reason = str(meta.get("reasonCode") or "")
         dispatch_id = str(meta.get("dispatchId") or "")
-        entity = _event_identity(row, meta, discussion=True)
+        bare_entity = _event_identity(row, meta, discussion=True)
+        entity = _discussion_scope_key(project_id, bare_entity)
 
         is_discuss = (
             (category == "lead" and name in ("discuss", "discussion", "turn", "message"))
@@ -596,8 +682,18 @@ def _build_from_conn(
         )
         if is_discuss:
             discuss_entities.add(entity)
+            discuss_by_bare[bare_entity].add(entity)
             if task_id:
-                discuss_by_task[task_id].add(entity)
+                discuss_by_task[(project_id, task_id)].add(entity)
+                discuss_by_task_bare[task_id].add(entity)
+            ev_ts = _parse_ts(row["created_at"]) or datetime.min.replace(tzinfo=timezone.utc)
+            ev_id = int(row["id"])
+            is_sup = _meta_bool(meta, "superseded") is True
+            seq_val = _meta_pos_int(meta, "stateSeq")
+            rank = (0 if is_sup else 1, 1 if seq_val is not None else 0, seq_val or 0, ev_ts, ev_id)
+            prev_disc = discuss_latest.get(entity)
+            if prev_disc is None or rank >= prev_disc[:5]:
+                discuss_latest[entity] = (*rank, outcome, meta)
 
         if category == "lead" or name.startswith("lead_"):
             duration = _duration_ms(meta)
@@ -609,12 +705,12 @@ def _build_from_conn(
         if category == "draft" and name in ("propose", "submit", "launch", "committed") and outcome in _SUCCESS_OUTCOMES:
             draft_key = _event_identity(row, meta, discussion=False)
             draft_entities.add(draft_key)
-            draft_links.append((draft_key, task_id, str(meta.get("discussionId") or "")))
+            draft_links.append((draft_key, project_id, task_id, str(meta.get("discussionId") or "")))
 
         if category == "ops" and name in ("task_completed", "run_accepted") and outcome in _SUCCESS_OUTCOMES:
-            completed_event_ids.add(str(meta.get("runId") or task_id or entity))
+            completed_event_ids.add(str(meta.get("runId") or task_id or bare_entity))
         if category in ("ops", "session", "worker") and name in ("worker_handback", "handback") and outcome in _SUCCESS_OUTCOMES:
-            handback_event_keys.add((task_id, str(meta.get("cardId") or role or entity)))
+            handback_event_keys.add((task_id, str(meta.get("cardId") or role or bare_entity)))
 
         is_verify = category == "verify" or name.startswith("verify_")
         if is_verify and (not dispatch_id or dispatch_id not in counted_verify_dispatch_ids):
@@ -629,7 +725,7 @@ def _build_from_conn(
 
         prefix = str(meta.get("prefixSha256") or meta.get("prefixHash") or "")
         if prefix:
-            prefix_groups[task_id or entity].append(prefix)
+            prefix_groups[(project_id, task_id or bare_entity)].append(prefix)
         if isinstance(meta.get("prefixStable"), bool):
             prefix_checks += 1
             prefix_matches += int(meta["prefixStable"])
@@ -696,14 +792,50 @@ def _build_from_conn(
             prefix_checks += 1
             prefix_matches += int(previous == current)
 
-    converted_discuss: set[str] = set()
-    for draft_key, task_id, explicit_discussion in draft_links:
-        if explicit_discussion in discuss_entities:
-            converted_discuss.add(explicit_discussion)
-        elif draft_key in discuss_entities:
-            converted_discuss.add(draft_key)
-        elif task_id and len(discuss_by_task.get(task_id, ())) == 1:
-            converted_discuss.add(next(iter(discuss_by_task[task_id])))
+    converted_discuss: set[tuple[str, str]] = set()
+    for draft_key, draft_pid, task_id, explicit_discussion in draft_links:
+        matched = False
+        if explicit_discussion:
+            if draft_pid:
+                scoped_explicit = _discussion_scope_key(draft_pid, explicit_discussion)
+                projectless_explicit = ("", explicit_discussion)
+                if scoped_explicit in discuss_entities:
+                    converted_discuss.add(scoped_explicit)
+                    matched = True
+                elif (
+                    projectless_explicit in discuss_entities
+                    and len(discuss_by_bare.get(explicit_discussion, ())) == 1
+                ):
+                    converted_discuss.add(projectless_explicit)
+                    matched = True
+            elif len(discuss_by_bare.get(explicit_discussion, ())) == 1:
+                converted_discuss.add(next(iter(discuss_by_bare[explicit_discussion])))
+                matched = True
+        if matched:
+            continue
+        if draft_pid:
+            scoped_draft = _discussion_scope_key(draft_pid, draft_key)
+            projectless_draft = ("", draft_key)
+            if scoped_draft in discuss_entities:
+                converted_discuss.add(scoped_draft)
+                continue
+            if projectless_draft in discuss_entities and len(discuss_by_bare.get(draft_key, ())) == 1:
+                converted_discuss.add(projectless_draft)
+                continue
+        elif len(discuss_by_bare.get(draft_key, ())) == 1:
+            converted_discuss.add(next(iter(discuss_by_bare[draft_key])))
+            continue
+        if task_id:
+            if draft_pid:
+                scoped_task_set = discuss_by_task.get((draft_pid, task_id), set())
+                if len(scoped_task_set) == 1:
+                    converted_discuss.add(next(iter(scoped_task_set)))
+                    continue
+                projectless_task_set = discuss_by_task.get(("", task_id), set())
+                if len(projectless_task_set) == 1 and len(discuss_by_task_bare.get(task_id, ())) == 1:
+                    converted_discuss.add(next(iter(projectless_task_set)))
+            elif len(discuss_by_task_bare.get(task_id, ())) == 1:
+                converted_discuss.add(next(iter(discuss_by_task_bare[task_id])))
 
     accepted_keys = {str(row["run_id"]) for row in accepted_runs}
     accepted_refs = {str(row["task_ref"]) for row in accepted_runs}
@@ -827,11 +959,37 @@ def _build_from_conn(
         },
     ]
 
+    actionable_discuss: set[tuple[str, str]] = set()
+    for entity, (not_sup, _has_seq, _seq, _ev_ts, _ev_id, latest_outcome, latest_meta) in discuss_latest.items():
+        if entity in converted_discuss:
+            actionable_discuss.add(entity)
+            continue
+        if not not_sup:
+            continue
+        if _meta_bool(latest_meta, "dispatchLocked") is True:
+            continue
+        if _meta_bool(latest_meta, "readyToDispatch") is False:
+            continue
+        if latest_outcome in _FAILURE_OUTCOMES or latest_outcome == "timeout":
+            continue
+        actionable_discuss.add(entity)
+    actionable_discuss_count = len(actionable_discuss)
+    converted_actionable_count = len(converted_discuss & actionable_discuss)
+    actionable_conversion = (
+        round(converted_actionable_count / actionable_discuss_count, 4)
+        if actionable_discuss_count
+        else None
+    )
+
     worker_timeouts = sum(int(host["timeoutCount"]) for host in hosts.values())
     salvaged_count = sum(int(host["salvagedCount"]) for host in hosts.values())
-    failed_run_count = sum(
+    failed_only_run_count = sum(
         1 for row in runs
-        if row["status"] in ("failed", "cancelled") and _in_window(row["updated_at"], cutoff, end)
+        if row["status"] == "failed" and _in_window(_run_terminal_ts(row, "failed"), cutoff, end)
+    )
+    cancelled_run_count = sum(
+        1 for row in runs
+        if row["status"] == "cancelled" and _in_window(_run_terminal_ts(row, "cancelled"), cutoff, end)
     )
     breakpoints: list[dict[str, str]] = []
     if verify_failed:
@@ -876,22 +1034,33 @@ def _build_from_conn(
             f"兜底验收通过 {salvaged_count} 次",
             "保留兜底验证，同时排查正常完成信号缺失原因，避免把兜底通过当作宿主稳定。",
         ))
-    if failed_tasks or failed_run_count:
-        cancelled_cards = sum(1 for row in failed_tasks.values() if row["status"] == "cancelled")
-        failed_cards = len(failed_tasks) - cancelled_cards
+    cancelled_cards = sum(1 for row in failed_tasks.values() if row["status"] == "cancelled")
+    failed_cards = len(failed_tasks) - cancelled_cards
+    if failed_cards or failed_only_run_count:
+        metric = f"失败卡 {failed_cards} · 失败整单 {failed_only_run_count}"
+        if cancelled_cards or cancelled_run_count:
+            metric += f"（另取消卡 {cancelled_cards} · 取消整单 {cancelled_run_count}）"
         breakpoints.append(_breakpoint(
             "task_failed_or_cancelled",
-            "失败/取消单阻断协作流转",
-            "high" if failed_run_count or failed_cards >= 2 else "medium",
-            f"失败卡 {failed_cards} · 取消卡 {cancelled_cards} · 失败/取消整单 {failed_run_count}",
-            "先处理不可重试原因与上游依赖失败，再决定是否单卡重试；取消单需确认是否为主动中止。",
+            "失败单阻断协作流转",
+            "high" if failed_only_run_count or failed_cards >= 2 else "medium",
+            metric,
+            "先处理不可重试原因与上游依赖失败，再决定是否单卡重试。",
         ))
-    if discuss_count >= 3 and dispatch_conversion is not None and dispatch_conversion < 0.45:
+    elif cancelled_cards or cancelled_run_count:
+        breakpoints.append(_breakpoint(
+            "task_cancelled_only",
+            "存在主动取消任务（无失败终态）",
+            "low",
+            f"取消卡 {cancelled_cards} · 取消整单 {cancelled_run_count}",
+            "仅包含主动中止记录，未发现失败终态任务；确认是否需重新派发即可。",
+        ))
+    if actionable_discuss_count >= 3 and actionable_conversion is not None and actionable_conversion < 0.45:
         breakpoints.append(_breakpoint(
             "discuss_abandon_high",
             "讨论后未转化为正式派工",
             "high",
-            f"{converted_count}/{discuss_count}（{round(dispatch_conversion * 100)}%）",
+            f"可派发会话 {converted_actionable_count}/{actionable_discuss_count}（{round(actionable_conversion * 100)}%）",
             "减少重复澄清，让主控更早给出可直接派发的结构化草案。",
         ))
     if prefix_checks >= 3 and prefix_stability is not None and prefix_stability < 0.60:
@@ -933,7 +1102,7 @@ def _build_from_conn(
 
     recent_by_card: dict[tuple[str, str], dict[str, Any]] = {}
     for row in active_dispatches:
-        if row["status"] not in ("failed", "cancelled"):
+        if row["status"] != "failed":
             continue
         reason = str(row["reason_code"] or "")
         if reason == "headless_runner_interrupted":
@@ -951,6 +1120,8 @@ def _build_from_conn(
             "at": str(row["ended_at"] or row["started_at"] or ""),
         }
     for (run_id, card_id), row in failed_tasks.items():
+        if row["status"] == "cancelled":
+            continue
         key = (run_id, card_id)
         previous = recent_by_card.get(key, {})
         recent_by_card[key] = {

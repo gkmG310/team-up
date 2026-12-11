@@ -58,20 +58,8 @@ def _publish_cli_session_and_shim(*, repo_root: Path, port: int, cli_token: str)
     teamup_dir = local_app / "TeamUp"
     teamup_dir.mkdir(parents=True, exist_ok=True)
 
-    session_file = teamup_dir / "cli-session.json"
-    payload = {
-        "schema": "teamup.cli_session.v1",
-        "port": int(port),
-        "deploymentId": DEPLOYMENT_ID,
-        "pid": os.getpid(),
-        "token": cli_token,
-        "issuedAt": utcnow(),
-    }
-    tmp = session_file.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp, session_file)
-
-    # Write teamup.cmd shim atomically with CRLF and UTF-8 code page
+    # Publish teamup.cmd shim FIRST so cli-session.json serves as the atomic
+    # commit marker guaranteeing both shim and session file are ready together.
     cli_script = repo_root / "scripts" / "teamup_cli.py"
     if cli_script.is_file():
         shim = teamup_dir / "teamup.cmd"
@@ -84,6 +72,19 @@ def _publish_cli_session_and_shim(*, repo_root: Path, port: int, cli_token: str)
         with open(shim_tmp, "w", encoding="utf-8", newline="") as fh:
             fh.write(cmd_body)
         os.replace(shim_tmp, shim)
+
+    session_file = teamup_dir / "cli-session.json"
+    payload = {
+        "schema": "teamup.cli_session.v1",
+        "port": int(port),
+        "deploymentId": DEPLOYMENT_ID,
+        "pid": os.getpid(),
+        "token": cli_token,
+        "issuedAt": utcnow(),
+    }
+    tmp = session_file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, session_file)
     return session_file
 
 

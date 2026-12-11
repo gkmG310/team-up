@@ -481,6 +481,7 @@ class TeamUpApp:
 class TeamUpHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
 
     def __init__(self, server_address: tuple[str, int], app: TeamUpApp):
         self.app = app
@@ -775,7 +776,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "ok": True,
                 "summary": {"synced": total, "total": total, "drifted": 0, "missing": 0},
-                "message": "v0.3.0 本地直连，无需重接线",
+                "message": f"v{VERSION} 本地直连，无需重接线",
             }, close=is_cli)
             return
 
@@ -974,7 +975,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     "mode": modes.get(r, "cli"),
                     "cliReady": bool(clis.get(r) and clis[r].configured and clis[r].status == "ready"),
                     "desktopReady": False,
-                    "desktopReason": "v0.3.0 统一使用 CLI 引擎",
+                    "desktopReason": f"v{VERSION} 统一使用 CLI 引擎",
                 }
                 for r in SUPPORTED_ROLES
             }
@@ -2044,6 +2045,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         "discussionId": disc_scope,
                         "reasonCode": "lead_timeout",
                         "leadLatencyMs": int((time.monotonic() - started_mono) * 1000),
+                        "dispatchLocked": bool(folded_state.get("dispatchLocked")),
+                        "readyToDispatch": False,
+                        "stateSeq": int(ingress_seq),
+                        "superseded": False,
                     },
                 })
             except Exception:
@@ -2087,6 +2092,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                             "discussionId": disc_scope,
                             "reasonCode": str(exc) or "bad_lead_discuss_request",
                             "leadLatencyMs": int((time.monotonic() - started_mono) * 1000),
+                            "dispatchLocked": bool(folded_state.get("dispatchLocked")),
+                            "readyToDispatch": False,
+                            "stateSeq": int(ingress_seq),
+                            "superseded": False,
                         },
                     })
                 except Exception:
@@ -2165,7 +2174,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     "prefixSha256": str(cache_hints.get("prefixSha256") or ""),
                     "contextRatio": float(cache_hints.get("contextRatio") or 0.0),
                     "sessionReused": bool(cache_hints.get("sessionReused")),
+                    "dispatchLocked": bool(final_state.get("dispatchLocked")),
                     "readyToDispatch": bool(result["readyToDispatch"]),
+                    "stateSeq": int(final_seq),
+                    "superseded": bool(superseded),
                     "source": str(result["source"]),
                     "controllerUsed": str(result["controllerUsed"]),
                 },

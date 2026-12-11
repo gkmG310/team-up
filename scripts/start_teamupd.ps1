@@ -6,6 +6,7 @@ param(
     [string]$DataDir = 'D:\Teamup\data',
     [ValidateRange(1, 65535)]
     [int]$Port = 8766,
+    [string]$PythonExe = '',
     [switch]$OpenBrowser,
     [switch]$InstallStartup,
     [switch]$RemoveStartup
@@ -71,8 +72,8 @@ if ($RemoveStartup) {
     exit 0
 }
 
-$DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir)
 if ($InstallStartup) {
+    $DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir)
     $powershellExe = Join-Path $PSHOME 'powershell.exe'
     $startupInvocation = '& {0} -DataDir {1} -Port {2}' -f (ConvertTo-PowerShellSingleQuotedString $PSCommandPath), (ConvertTo-PowerShellSingleQuotedString $DataDir), $Port
     $startupEncoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($startupInvocation))
@@ -84,6 +85,88 @@ if ($InstallStartup) {
     Write-Host "Installed per-user teamupd startup entry $runName"
 }
 
+function Get-TeamUpCliProbeState {
+    param(
+        [string]$PythonExe,
+        [int]$OwnerPid,
+        [int]$ExpectedPort,
+        [double]$TimeoutSec = 1.0
+    )
+    $cliScript = Join-Path $PSScriptRoot 'teamup_cli.py'
+    if (-not (Test-Path -LiteralPath $cliScript -PathType Leaf)) {
+        return 'not_ready'
+    }
+    try {
+        $probeCode = "import importlib.util, sys; spec = importlib.util.spec_from_file_location('tu_cli', sys.argv[1]); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); print(mod.probe_cli_ready(int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])))"
+        $out = & $PythonExe -B -c $probeCode $cliScript $OwnerPid $ExpectedPort $TimeoutSec 2>$null
+        $state = (($out | Select-Object -Last 1) + '').Trim()
+        if ($state -eq 'ready' -or $state -eq 'recovering') {
+            return $state
+        }
+        return 'not_ready'
+    } catch {
+        return 'not_ready'
+    }
+}
+
+function Resolve-TeamUpPythonExe {
+    param(
+        [string]$Preferred = '',
+        [object]$OwnerProcess = $null
+    )
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($Preferred)) {
+        $candidates.Add($Preferred)
+    }
+    if ($null -ne $OwnerProcess -and -not [string]::IsNullOrWhiteSpace([string]$OwnerProcess.ExecutablePath)) {
+        $candidates.Add([string]$OwnerProcess.ExecutablePath)
+    }
+    foreach ($cand in $candidates) {
+        if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) { continue }
+        $leaf = Split-Path -Path $cand -Leaf
+        if ($leaf -ieq 'pythonw.exe') {
+            $sibling = Join-Path (Split-Path -Path $cand -Parent) 'python.exe'
+            if (Test-Path -LiteralPath $sibling -PathType Leaf) {
+                return $sibling
+            }
+        }
+        return $cand
+    }
+    return (Get-Command python -ErrorAction Stop).Source
+}
+
+$listening = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+if ($listening) {
+    $ownerPid = $listening[0].OwningProcess
+    $ownerProc = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
+    if (Test-TeamUpDaemonProcess $ownerProc) {
+        $probePy = Resolve-TeamUpPythonExe -Preferred $PythonExe -OwnerProcess $ownerProc
+        $existingState = 'not_ready'
+        $existingWatch = [Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            $existingState = Get-TeamUpCliProbeState -PythonExe $probePy -OwnerPid $ownerPid -ExpectedPort $Port -TimeoutSec 1.0
+            if ($existingState -eq 'ready') {
+                break
+            }
+            $remainingMs = 5000 - $existingWatch.ElapsedMilliseconds
+            if ($remainingMs -le 0) { break }
+            Start-Sleep -Milliseconds ([Math]::Min(250, [int]$remainingMs))
+        }
+        if ($existingState -eq 'recovering') {
+            throw "teamupd PID $ownerPid is listening on 127.0.0.1:$Port and still recovering (HTTP proof not yet responding)."
+        }
+        if ($existingState -ne 'ready') {
+            throw "teamupd PID $ownerPid is listening on 127.0.0.1:$Port, but CLI session/shim (cli-session.json / teamup.cmd) is missing, invalid, or failed proof."
+        }
+        Write-Host "teamupd already listening on http://127.0.0.1:$Port (PID $ownerPid)"
+        if ($OpenBrowser) { Start-Process "http://127.0.0.1:$Port" }
+        exit 0
+    }
+    throw "Port 127.0.0.1:$Port is already in use by non-teamupd PID $ownerPid ($($ownerProc.Name)). Stop it or choose another -Port."
+}
+
+$py = Resolve-TeamUpPythonExe -Preferred $PythonExe
+$DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir)
 $env:PYTHONPATH = "$RepoRoot\src;$RepoRoot"
 $env:TEAMUP_DATA_ROOT = $DataDir
 
@@ -95,19 +178,6 @@ if (-not (Test-Path -LiteralPath $logDir)) {
     New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 }
 
-$listening = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
-if ($listening) {
-    $ownerPid = $listening[0].OwningProcess
-    $ownerProc = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
-    if (Test-TeamUpDaemonProcess $ownerProc) {
-        Write-Host "teamupd already listening on http://127.0.0.1:$Port (PID $ownerPid)"
-        if ($OpenBrowser) { Start-Process "http://127.0.0.1:$Port" }
-        exit 0
-    }
-    throw "Port 127.0.0.1:$Port is already in use by non-teamupd PID $ownerPid ($($ownerProc.Name)). Stop it or choose another -Port."
-}
-
-$py = (Get-Command python -ErrorAction Stop).Source
 $outLog = Join-Path $logDir 'teamupd.stdout.log'
 $errLog = Join-Path $logDir 'teamupd.stderr.log'
 $quotedData = ConvertTo-WindowsQuotedPath $DataDir
@@ -154,7 +224,10 @@ if ($null -eq $daemonPid) {
     $daemonPid = $proc.Id
 }
 
-for ($i = 0; $i -lt 60; $i++) {
+$lastProbeState = 'not_ready'
+$lastReadyOwnerPid = $null
+$startWatch = [Diagnostics.Stopwatch]::StartNew()
+while ($startWatch.ElapsedMilliseconds -lt 15000) {
     Start-Sleep -Milliseconds 250
     if ($proc) {
         $hasExited = $proc.HasExited
@@ -174,7 +247,17 @@ for ($i = 0; $i -lt 60; $i++) {
         $readyOwnerPid = $ready[0].OwningProcess
         $readyProc = Get-CimInstance Win32_Process -Filter "ProcessId=$readyOwnerPid" -ErrorAction SilentlyContinue
         if ((Test-TeamUpDaemonProcess $readyProc) -and (Test-ProcessInCreatedTree -Process $readyProc -RootPid $daemonPid)) {
-            Write-Host "teamupd v0.3.0 started (PID $readyOwnerPid) -> http://127.0.0.1:$Port (data=$DataDir)"
+            $probeState = Get-TeamUpCliProbeState -PythonExe $py -OwnerPid $readyOwnerPid -ExpectedPort $Port -TimeoutSec 1.0
+            $lastProbeState = $probeState
+            $lastReadyOwnerPid = $readyOwnerPid
+            if ($probeState -ne 'ready') { continue }
+            $ver = '0.3.x'
+            $initPy = Join-Path $RepoRoot 'src\teamupd\__init__.py'
+            if (Test-Path -LiteralPath $initPy) {
+                $verMatch = [regex]::Match((Get-Content -LiteralPath $initPy -Encoding UTF8 -Raw), '(?m)^(?:\uFEFF)?VERSION\s*=\s*(["''])([^"'']+)\1')
+                if ($verMatch.Success) { $ver = $verMatch.Groups[2].Value }
+            }
+            Write-Host "teamupd v$ver started (PID $readyOwnerPid) -> http://127.0.0.1:$Port (data=$DataDir)"
             if ($OpenBrowser) { Start-Process "http://127.0.0.1:$Port" }
             exit 0
         }
@@ -182,5 +265,8 @@ for ($i = 0; $i -lt 60; $i++) {
         throw "Port 127.0.0.1:$Port was claimed by non-teamupd PID $readyOwnerPid during startup."
     }
 }
+if ($lastProbeState -eq 'recovering' -and $null -ne $lastReadyOwnerPid -and $null -ne (Get-Process -Id $lastReadyOwnerPid -ErrorAction SilentlyContinue)) {
+    throw "teamupd PID $lastReadyOwnerPid is still recovering previous tasks on 127.0.0.1:$Port (CLI session/shim published, HTTP not yet accepting requests)."
+}
 Stop-CreatedProcessTree -RootPid $daemonPid
-throw "Timed out waiting for teamupd on 127.0.0.1:$Port"
+throw "Timed out waiting for teamupd on 127.0.0.1:$Port (state=$lastProbeState)"

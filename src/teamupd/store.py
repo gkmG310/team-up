@@ -1955,39 +1955,45 @@ class TeamUpStore:
                 raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
             if row["status"] == "accepted":
                 raise StoreError("cannot_cancel_accepted", "已验收合入的任务不能取消", status=409)
-            run_id = row["run_id"]
-            for d in conn.execute(
-                "SELECT dispatch_id, pid FROM dispatches WHERE run_id = ? AND status IN ('running','verifying')",
-                (run_id,),
-            ).fetchall():
-                cancelled_ids.append(str(d["dispatch_id"]))
-                if d["pid"]:
-                    pids.append(int(d["pid"]))
-                self.clear_live_progress(d["dispatch_id"])
-            conn.execute(
-                "UPDATE dispatches SET status = 'cancelled', reason_code = 'task_cancelled', reason_zh = '已取消', "
-                "ended_at = ? WHERE run_id = ? AND status IN ('running','verifying')",
-                (now, run_id),
-            )
-            conn.execute(
-                "UPDATE tasks SET status = 'cancelled', active_dispatch_id = NULL, "
-                "reason_code = 'task_cancelled', reason_zh = '已取消', ended_at = ?, updated_at = ? "
-                "WHERE run_id = ? AND status IN ('queued','running','verifying')",
-                (now, now, run_id),
-            )
-            conn.execute("UPDATE runs SET status = 'cancelled', updated_at = ? WHERE run_id = ?", (now, run_id))
-            if row["request_id"]:
+            if row["status"] == "cancelled":
+                detail = self._project_run_detail_conn(conn, row["task_ref"])
+                task_ref = row["task_ref"]
+                already_cancelled = True
+            else:
+                already_cancelled = False
+                run_id = row["run_id"]
+                for d in conn.execute(
+                    "SELECT dispatch_id, pid FROM dispatches WHERE run_id = ? AND status IN ('running','verifying')",
+                    (run_id,),
+                ).fetchall():
+                    cancelled_ids.append(str(d["dispatch_id"]))
+                    if d["pid"]:
+                        pids.append(int(d["pid"]))
+                    self.clear_live_progress(d["dispatch_id"])
                 conn.execute(
-                    "UPDATE approvals SET outcome = 'cancelled', decided_at = COALESCE(decided_at, ?) WHERE request_id = ?",
-                    (now, row["request_id"]),
+                    "UPDATE dispatches SET status = 'cancelled', reason_code = 'task_cancelled', reason_zh = '已取消', "
+                    "ended_at = ? WHERE run_id = ? AND status IN ('running','verifying')",
+                    (now, run_id),
                 )
-            self._append_event(
-                conn, pending,
-                kind="workbench_sync", project_id=row["project_id"], task_ref=row["task_ref"],
-                text=f"任务已取消 ({reason})", meta={"status": "cancelled", "reason": reason},
-            )
-            detail = self._project_run_detail_conn(conn, row["task_ref"])
-            task_ref = row["task_ref"]
+                conn.execute(
+                    "UPDATE tasks SET status = 'cancelled', active_dispatch_id = NULL, "
+                    "reason_code = 'task_cancelled', reason_zh = '已取消', ended_at = ?, updated_at = ? "
+                    "WHERE run_id = ? AND status IN ('queued','running','verifying')",
+                    (now, now, run_id),
+                )
+                conn.execute("UPDATE runs SET status = 'cancelled', updated_at = ? WHERE run_id = ?", (now, run_id))
+                if row["request_id"]:
+                    conn.execute(
+                        "UPDATE approvals SET outcome = 'cancelled', decided_at = COALESCE(decided_at, ?) WHERE request_id = ?",
+                        (now, row["request_id"]),
+                    )
+                self._append_event(
+                    conn, pending,
+                    kind="workbench_sync", project_id=row["project_id"], task_ref=row["task_ref"],
+                    text=f"任务已取消 ({reason})", meta={"status": "cancelled", "reason": reason},
+                )
+                detail = self._project_run_detail_conn(conn, row["task_ref"])
+                task_ref = row["task_ref"]
         if prune:
             self.prune_terminal_worktrees(runtime or LocalWorktreeRuntime(), task_ref)
         return detail, pids, cancelled_ids
