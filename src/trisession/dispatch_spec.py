@@ -7,7 +7,7 @@ from pathlib import PureWindowsPath
 
 MAX_DISPATCH_TEXT = 8000
 MAX_EXCLUSIVE_PATH = 128
-_SEGMENT = re.compile(r"[a-zA-Z0-9_.-]+")
+_SEGMENT = re.compile(r"[a-zA-Z0-9_.-](?:[a-zA-Z0-9_. -]*[a-zA-Z0-9_.-])?")
 _WINDOWS_DEVICE = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", re.I)
 CARD_ID = re.compile(r"[a-z0-9][a-z0-9._-]{1,47}")
 POOL_FIELDS = frozenset(("cards", "rescueByLead", "allowPartialAcceptance"))

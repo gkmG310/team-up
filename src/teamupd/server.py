@@ -33,12 +33,24 @@ from .telemetry import build_telemetry_summary, record_telemetry_event, render_t
 from trisession import lead_router
 
 _HEX64 = re.compile(r"^[a-f0-9]{64}$", re.I)
+_COMMIT_SHA_RE = re.compile(r"^[a-f0-9]{7,64}$", re.I)
 _CLI_PROOF_PREFIX = "teamup.cli_session.v1:"
 _DISC_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{4,64}$")
 _TASK_REF_LIKE_RE = re.compile(r"^(?:TASK-[0-9A-F]{8}|T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6})$")
 _MAX_DISCUSS_TURNS = 24
 _MAX_DISCUSS_PAYLOAD_BYTES = 32 * 1024
-_COORDINATOR_PLACEHOLDER_RE = re.compile(r"^(?:主控汇总|统筹复核|汇总各方产出|由主控统筹)")
+_COORDINATOR_PLACEHOLDER_RE = re.compile(
+    r"^(?:主控汇总|统筹复核|汇总各方产出|由主控统筹|担任\s*(?:codex|antigravity)\s*主控)"
+)
+_BLUEPRINT_CREATE_KEYS = frozenset({
+    "prompt", "project_id", "projectId", "task_ref", "taskRef",
+    "lead_role", "leadRole", "strategy_id", "strategyId", "base_commit", "baseCommit",
+})
+_BLUEPRINT_REVISE_KEYS = frozenset({
+    "blueprintId", "blueprint_id", "expectedRevision", "expected_revision",
+    "strategyId", "strategy_id", "leadRole", "lead_role",
+    "inlineComments", "inline_comments", "mutations",
+})
 
 
 def _parse_client_discussion_state(raw: object) -> dict[str, Any] | None:
@@ -73,6 +85,22 @@ def _normalize_exclusive_paths(raw: object) -> list[str]:
     if isinstance(raw, list):
         return [str(x).strip() for x in raw if isinstance(x, str) and x.strip()]
     return []
+
+
+def _pick_alias(body: dict[str, Any], camel: str, snake: str, *, code: str) -> tuple[bool, Any]:
+    """Return (present, value) while rejecting conflicting camelCase/snake_case duplicates."""
+    has_c = camel in body and body[camel] is not None
+    has_s = snake in body and body[snake] is not None
+    if has_c and has_s:
+        vc, vs = body[camel], body[snake]
+        if type(vc) is not type(vs) or vc != vs:
+            raise StoreError(code, f"参数 {camel} 与 {snake} 冲突", status=400)
+        return True, vc
+    if has_c:
+        return True, body[camel]
+    if has_s:
+        return True, body[snake]
+    return False, None
 
 
 class EventBroadcaster:
@@ -140,6 +168,8 @@ class TeamUpApp:
         self._lead_session_inflight: dict[tuple[str, str, str, str, str], int] = {}
         self._lead_cli_pins_lock = threading.Lock()
         self._lead_cli_pins_cache: dict[str, tuple[str, int, int, str]] = {}
+        self._inflight_propose_lock = threading.Lock()
+        self._inflight_propose: dict[str, set[object]] = {}
 
     def evict_idle_session_gens_locked(self, protected_key: tuple[str, str, str, str, str] | None = None, max_entries: int = 128) -> None:
         """Bound _lead_session_gen while preserving every key with an in-flight discuss turn."""
@@ -313,6 +343,11 @@ class TeamUpApp:
                     "pinnedCliReady": lead_cli_ready,
                     "controllers": sorted(lead_pins.keys()),
                     "source": "local_cli" if (self.enable_local_lead_cli and lead_cli_ready) else "rules_fallback",
+                },
+                "leadBlueprint": {
+                    "wired": True,
+                    "complexityRouting": True,
+                    "tiers": ["L0", "L1", "L2"],
                 },
                 "workerSessionReuse": {
                     "wired": True,
@@ -784,6 +819,20 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             req_id = q1("request_id")
             detail = self.app.store.get_run_detail(req_id)
             if not detail:
+                with self.app._inflight_propose_lock:
+                    has_inflight = bool(self.app._inflight_propose.get(req_id))
+                if has_inflight:
+                    self._send_json({
+                        "ok": True,
+                        "requestId": req_id,
+                        "state": "submitting",
+                        "inFlight": True,
+                        "taskId": "",
+                        "taskRef": "",
+                        "taskAccepted": False,
+                        "taskCancelled": False,
+                    }, close=is_cli)
+                    return
                 raise StoreError("draft_not_found", f"未找到请求: {req_id}", status=404)
             self._send_json({
                 "ok": True,
@@ -1181,6 +1230,14 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self._handle_lead_discuss(body, is_cli=is_cli)
             return
 
+        if path == "/api/lead/blueprint":
+            self._handle_lead_blueprint(body, is_cli=is_cli)
+            return
+
+        if path == "/api/lead/blueprint/revise":
+            self._handle_lead_blueprint_revise(body, is_cli=is_cli)
+            return
+
         if path == "/api/lead/bakeoff-summary":
             self._handle_bakeoff_summary(body, is_cli=is_cli)
             return
@@ -1196,148 +1253,79 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if disc_ids:
                 self.app.store.assert_discussion_unlocked(pid, disc_ids, expected_state_seq=disc_seq)
 
-            try:
-                base_commit = str(body.get("baseCommit") or "").strip() or self.app.runtime.resolve_head_commit(Path(proj["workspace_path"]))
-            except RuntimeError as exc:
-                raise StoreError("invalid_workspace_repo", f"项目目录不是有效的 Git 仓库: {proj['workspace_path']}", status=400) from exc
-
-            lead_role = str(body.get("leadRole") or self.app.store.get_setting("control_role", "codex") or "codex").strip().lower()
-            if lead_role not in SUPPORTED_ROLES:
-                lead_role = "codex"
-            task_kind = str(body.get("taskKind") or "").strip().lower()
-            raw_cards = body.get("cards") or []
-            cards: list[dict[str, Any]] = list(raw_cards) if isinstance(raw_cards, list) else []
-            if not cards:
-                plan = body.get("plan") or []
-                raw_ex = body.get("exclusivePaths")
-                ex_map: dict[str, list[str]] = {}
-                if isinstance(raw_ex, dict):
-                    for ek, ev in raw_ex.items():
-                        ek_norm = str(ek or "").strip().lower()
-                        ep = _normalize_exclusive_paths(ev)
-                        if ek_norm and ep:
-                            ex_map[ek_norm] = ep
-                ex_list = _normalize_exclusive_paths(raw_ex) if isinstance(raw_ex, list) else []
-                if isinstance(plan, dict):
-                    plan_items = [
-                        (str(r).strip().lower(), str(desc or "").strip())
-                        for r, desc in plan.items()
-                        if str(r or "").strip() and str(desc or "").strip()
-                    ]
-                    non_lead_items = [(r, d) for r, d in plan_items if r != lead_role]
-                    prev_card_ids: list[str] = []
-                    last_implicit_wildcard_id = ""
-                    for r_norm, desc_text in plan_items:
-                        is_coord_placeholder = (
-                            bool(non_lead_items)
-                            and r_norm == lead_role
-                            and (r_norm not in ex_map)
-                            and (task_kind == "bakeoff" or bool(_COORDINATOR_PLACEHOLDER_RE.match(desc_text)))
-                        )
-                        if is_coord_placeholder:
-                            continue
-                        explicit_paths = ex_map.get(r_norm) or list(ex_list)
-                        is_implicit_wildcard = not explicit_paths
-                        card_paths = explicit_paths if explicit_paths else ["*"]
-                        cid = f"card-{r_norm}"
-                        card_obj: dict[str, Any] = {
-                            "cardId": cid,
-                            "title": desc_text[:120],
-                            "summary": desc_text or str(body.get("scope") or body.get("title") or ""),
-                            "paths": card_paths,
-                            "eligibleRoles": [r_norm] if r_norm in SUPPORTED_ROLES else list(SUPPORTED_ROLES),
-                        }
-                        if is_implicit_wildcard and prev_card_ids:
-                            card_obj["dependsOn"] = list(prev_card_ids)
-                        elif not is_implicit_wildcard and last_implicit_wildcard_id:
-                            card_obj["dependsOn"] = [last_implicit_wildcard_id]
-                        if is_implicit_wildcard:
-                            last_implicit_wildcard_id = cid
-                        prev_card_ids.append(cid)
-                        cards.append(card_obj)
-                elif isinstance(plan, list):
-                    prev_card_ids = []
-                    last_implicit_wildcard_id = ""
-                    for i, p in enumerate(plan):
-                        if not isinstance(p, dict) or p.get("write_scope") == "scope:readonly":
-                            continue
-                        part = str(p.get("participant") or "").strip().lower()
-                        explicit_paths = _normalize_exclusive_paths(p.get("exclusive_paths")) or ex_map.get(part) or list(ex_list)
-                        is_implicit_wildcard = not explicit_paths
-                        p_paths = explicit_paths if explicit_paths else ["*"]
-                        cid = f"card-{i + 1}"
-                        card_obj = {
-                            "cardId": cid,
-                            "title": str(p.get("task_role") or part or cid)[:120],
-                            "summary": str(p.get("task_role") or body.get("scope") or body.get("title") or ""),
-                            "paths": p_paths,
-                            "eligibleRoles": [part] if part in SUPPORTED_ROLES else list(SUPPORTED_ROLES),
-                        }
-                        if is_implicit_wildcard and prev_card_ids:
-                            card_obj["dependsOn"] = list(prev_card_ids)
-                        elif not is_implicit_wildcard and last_implicit_wildcard_id:
-                            card_obj["dependsOn"] = [last_implicit_wildcard_id]
-                        if is_implicit_wildcard:
-                            last_implicit_wildcard_id = cid
-                        prev_card_ids.append(cid)
-                        cards.append(card_obj)
-            if not cards:
-                cards = [{
-                    "cardId": "card-1",
-                    "title": str(body.get("title") or "新任务")[:120],
-                    "summary": str(body.get("scope") or body.get("title") or ""),
-                    "paths": ["*"],
-                    "eligibleRoles": list(SUPPORTED_ROLES),
-                }]
-
+            bp_id_present, raw_bp_id = _pick_alias(body, "blueprintId", "blueprint_id", code="invalid_blueprint_id")
+            if bp_id_present and not isinstance(raw_bp_id, str):
+                raise StoreError("invalid_blueprint_id", "blueprintId 必须是字符串", status=400)
+            has_blueprint = bool(bp_id_present and raw_bp_id.strip() != "")
+            blueprint_ref: dict[str, Any] | None = None
+            bp_model_overrides: dict[str, str] | None = None
+            bp_effort_overrides: dict[str, str] | None = None
             run_spec: dict[str, Any] | None = None
-            if task_kind == "bakeoff":
-                norm_bo = self.app.store._validate_dag_and_paths(
-                    cards, is_bakeoff=True, bakeoff_lead_role=lead_role,
-                )
-                bo_meta = self.app.store._validate_bakeoff_cards(norm_bo, lead_role=lead_role)
-                run_spec = {"taskKind": "bakeoff", "bakeoff": bo_meta}
+            task_kind = str(body.get("taskKind") or "").strip().lower()
+            req_id_str = str(body.get("request_id") or "").strip()
 
-            detail = self.app.store.create_run(
-                project_id=pid,
-                title=str(body.get("title") or "新任务"),
-                scope=str(body.get("scope") or ""),
-                lead_role=lead_role,
-                base_commit=base_commit,
-                cards=cards,
-                request_id=str(body.get("request_id") or ""),
-                approval_mode=self.app.store.get_setting("approval_policy", "auto") or "auto",
-                spec=run_spec,
-                discussion_ids=disc_ids,
-                expected_discussion_seq=disc_seq,
-            )
-            primary_disc_id = disc_ids[0] if disc_ids else ""
+            # Check idempotent request_id replay BEFORE revision/HEAD checks
+            if req_id_str:
+                existing_req = self.app.store.get_run_by_request_id(req_id_str)
+                if existing_req is not None:
+                    if str(existing_req["projectId"]) != pid:
+                        raise StoreError("request_id_conflict", "request_id 已被其他项目占用", status=409)
+                    if has_blueprint:
+                        bp_id_chk = raw_bp_id.strip()
+                        has_exp_chk, raw_exp_chk = _pick_alias(body, "expectedRevision", "expected_revision", code="invalid_blueprint_revision")
+                        raw_rev_chk = body.get("revision")
+                        if has_exp_chk and type(raw_exp_chk) is not int:
+                            raise StoreError("invalid_blueprint_revision", "expectedRevision 必须是整数", status=400)
+                        if raw_rev_chk is not None and type(raw_rev_chk) is not int:
+                            raise StoreError("invalid_blueprint_revision", "revision 必须是整数", status=400)
+                        if has_exp_chk and raw_rev_chk is not None and raw_exp_chk != raw_rev_chk:
+                            raise StoreError("invalid_blueprint_revision", "蓝图版本号参数冲突", status=400)
+                        exp_chk = raw_exp_chk if has_exp_chk else raw_rev_chk
+                        _, raw_dig_chk = _pick_alias(body, "blueprintDigest", "blueprint_digest", code="invalid_blueprint_digest")
+                        dig_chk = raw_dig_chk.strip().lower() if isinstance(raw_dig_chk, str) else ""
+                        ex_spec = existing_req.get("spec") if isinstance(existing_req.get("spec"), dict) else {}
+                        if (
+                            str(ex_spec.get("blueprintId") or "") != bp_id_chk
+                            or ex_spec.get("blueprintRevision") != exp_chk
+                            or str(ex_spec.get("blueprintDigest") or "").lower() != dig_chk
+                        ):
+                            raise StoreError("request_id_conflict", "request_id 对应的蓝图版本不一致", status=409)
+                    detail_ex = existing_req["detail"]
+                    self._send_json({
+                        "ok": True,
+                        "requestId": detail_ex["startRequestId"],
+                        "taskId": detail_ex["taskRef"],
+                        "taskRef": detail_ex["taskRef"],
+                        "state": detail_ex["startState"],
+                    }, close=is_cli)
+                    return
+
+            inflight_token: object | None = None
+            if req_id_str:
+                inflight_token = object()
+                with self.app._inflight_propose_lock:
+                    self.app._inflight_propose.setdefault(req_id_str, set()).add(inflight_token)
             try:
-                record_telemetry_event(self.app.store.db_path, {
-                    "category": "draft",
-                    "action": "propose",
-                    "outcome": "ok",
-                    "role": lead_role,
-                    "mode": task_kind or "dispatch",
-                    "projectId": pid,
-                    "taskId": detail["taskRef"],
-                    "meta": {
-                        "discussionId": primary_disc_id,
-                        "requestId": detail["startRequestId"],
-                        "taskKind": task_kind or "dispatch",
-                        "roleCount": len(cards),
-                    },
-                })
-            except Exception:
-                pass
-            self.app.scheduler.wake()
-            self._send_json({
-                "ok": True,
-                "requestId": detail["startRequestId"],
-                "taskId": detail["taskRef"],
-                "taskRef": detail["taskRef"],
-                "state": detail["startState"],
-            }, close=is_cli)
+                self._propose_draft_body(
+                    body,
+                    pid=pid,
+                    proj=proj,
+                    disc_ids=disc_ids,
+                    disc_seq=disc_seq,
+                    has_blueprint=has_blueprint,
+                    raw_bp_id=raw_bp_id,
+                    task_kind=task_kind,
+                    req_id_str=req_id_str,
+                    is_cli=is_cli,
+                )
+            finally:
+                if req_id_str and inflight_token is not None:
+                    with self.app._inflight_propose_lock:
+                        tokens = self.app._inflight_propose.get(req_id_str)
+                        if tokens is not None:
+                            tokens.discard(inflight_token)
+                            if not tokens:
+                                self.app._inflight_propose.pop(req_id_str, None)
             return
 
         if path == "/api/quota-pools/refresh":
@@ -1505,6 +1493,319 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json({"ok": False, "code": "not_found"}, status=404, close=is_cli)
+
+    def _propose_draft_body(
+        self,
+        body: dict[str, Any],
+        *,
+        pid: str,
+        proj: dict[str, Any],
+        disc_ids: list[str],
+        disc_seq: int | None,
+        has_blueprint: bool,
+        raw_bp_id: Any,
+        task_kind: str,
+        req_id_str: str,
+        is_cli: bool,
+    ) -> None:
+        blueprint_ref: dict[str, Any] | None = None
+        bp_model_overrides: dict[str, str] | None = None
+        bp_effort_overrides: dict[str, str] | None = None
+        run_spec: dict[str, Any] | None = None
+
+        try:
+            resolved_head = self.app.runtime.resolve_head_commit(Path(proj["workspace_path"]))
+        except RuntimeError as exc:
+            raise StoreError("invalid_workspace_repo", f"项目目录不是有效的 Git 仓库: {proj['workspace_path']}", status=400) from exc
+
+        default_title = "新任务"
+        default_scope = ""
+        if has_blueprint:
+            if task_kind == "bakeoff":
+                raise StoreError("invalid_blueprint_task_kind", "蓝图提交不支持与比稿模式混用", status=400)
+            bp_id = raw_bp_id.strip()
+            has_exp, raw_exp = _pick_alias(body, "expectedRevision", "expected_revision", code="invalid_blueprint_revision")
+            raw_rev = body.get("revision")
+            if has_exp and (type(raw_exp) is not int or raw_exp < 1):
+                raise StoreError("invalid_blueprint_revision", "缺少有效的蓝图版本号", status=400)
+            if raw_rev is not None and (type(raw_rev) is not int or raw_rev < 1):
+                raise StoreError("invalid_blueprint_revision", "缺少有效的蓝图版本号", status=400)
+            if has_exp and raw_rev is not None and raw_exp != raw_rev:
+                raise StoreError("invalid_blueprint_revision", "蓝图版本号参数冲突", status=400)
+            exp_rev_val = raw_exp if has_exp else raw_rev
+            if type(exp_rev_val) is not int or exp_rev_val < 1:
+                raise StoreError("invalid_blueprint_revision", "缺少有效的蓝图版本号", status=400)
+            has_dig, raw_dig_val = _pick_alias(body, "blueprintDigest", "blueprint_digest", code="invalid_blueprint_digest")
+            if not has_dig or not isinstance(raw_dig_val, str) or not _HEX64.fullmatch(raw_dig_val.strip()):
+                raise StoreError("invalid_blueprint_digest", "缺少有效的蓝图摘要", status=400)
+            raw_digest = raw_dig_val.strip().lower()
+
+            stored_bp = self.app.store.get_blueprint(bp_id)
+            if not stored_bp:
+                raise StoreError("blueprint_not_found", f"未找到蓝图: {bp_id}", status=404)
+            if str(stored_bp.get("projectId") or "") != pid:
+                raise StoreError("project_id_mismatch", "蓝图与所属项目不匹配", status=409)
+            cur_rev = int(stored_bp.get("revision") or 1)
+            cur_digest = str(stored_bp.get("blueprintDigest") or "").strip().lower()
+            if exp_rev_val != cur_rev or raw_digest != cur_digest:
+                raise StoreError(
+                    "blueprint_revision_conflict",
+                    "蓝图已有更新或摘要不匹配，请重新核对后提交",
+                    status=409,
+                    details={"currentRevision": cur_rev, "expectedRevision": exp_rev_val},
+                )
+
+            def _mismatch() -> None:
+                raise StoreError(
+                    "blueprint_revision_conflict",
+                    "提交内容与已审阅蓝图不一致，请重新核对后提交",
+                    status=409,
+                    details={"currentRevision": cur_rev, "expectedRevision": exp_rev_val},
+                )
+
+            if "leadRole" in body and str(body.get("leadRole") or "").strip().lower() != str(stored_bp.get("leadRole") or "").strip().lower():
+                _mismatch()
+            if "baseCommit" in body and str(body.get("baseCommit") or "").strip() != str(stored_bp.get("baseCommit") or "").strip():
+                _mismatch()
+            if "plan" in body and body.get("plan") != stored_bp.get("plan"):
+                _mismatch()
+            if "exclusivePaths" in body and body.get("exclusivePaths") != stored_bp.get("exclusivePaths"):
+                _mismatch()
+            if "modelOverrides" in body and (body.get("modelOverrides") or {}) != (stored_bp.get("modelOverrides") or {}):
+                _mismatch()
+            if "effortOverrides" in body and (body.get("effortOverrides") or {}) != (stored_bp.get("effortOverrides") or {}):
+                _mismatch()
+            if "workflow" in body:
+                wf = body.get("workflow")
+                if not isinstance(wf, dict):
+                    _mismatch()
+                raw_mrr = wf.get("maxReviewRounds")
+                expected_mrr = int(stored_bp.get("maxReviewRounds") or 2)
+                if (
+                    str(wf.get("complexityTier") or "") != str(stored_bp.get("complexityTier") or "")
+                    or str(wf.get("strategyId") or "") != str(stored_bp.get("strategyId") or "")
+                    or (wf.get("gates") or {}) != (stored_bp.get("gates") or {})
+                    or (raw_mrr is not None and (type(raw_mrr) is not int or raw_mrr != expected_mrr))
+                ):
+                    _mismatch()
+
+            stored_base = str(stored_bp.get("baseCommit") or "").strip()
+            if not stored_base or not _COMMIT_SHA_RE.fullmatch(stored_base):
+                raise StoreError(
+                    "blueprint_missing_base_commit",
+                    "该蓝图生成时未绑定有效 Git 基线（仅限只读预览），请重新生成蓝图后再提交",
+                    status=409,
+                    details={"currentHead": resolved_head},
+                )
+            if stored_base != resolved_head:
+                raise StoreError(
+                    "worktree_base_mismatch",
+                    "项目 HEAD 已变化，请重新生成蓝图后再提交",
+                    status=409,
+                    details={"blueprintBaseCommit": stored_base, "currentHead": resolved_head},
+                )
+            base_commit = stored_base
+            lead_role = str(stored_bp.get("leadRole") or "codex").strip().lower()
+            if lead_role not in SUPPORTED_ROLES:
+                lead_role = "codex"
+            default_title = str(stored_bp.get("title") or "新任务")
+            full_prompt = str(stored_bp.get("prompt") or "").strip()
+            default_scope = full_prompt or str(stored_bp.get("scope") or "")
+            stored_plan = stored_bp.get("plan") if isinstance(stored_bp.get("plan"), dict) else {}
+            stored_ep = stored_bp.get("exclusivePaths") if isinstance(stored_bp.get("exclusivePaths"), dict) else {}
+            comments = stored_bp.get("inlineComments") if isinstance(stored_bp.get("inlineComments"), list) else []
+            cards = []
+            for wr_raw, ep_raw in stored_ep.items():
+                wr = str(wr_raw or "").strip().lower()
+                if not wr or wr == lead_role or wr not in SUPPORTED_ROLES:
+                    continue
+                ep_paths = _normalize_exclusive_paths(ep_raw)
+                if not ep_paths:
+                    continue
+                desc_text = str(stored_plan.get(wr) or stored_bp.get("scope") or stored_bp.get("title") or "").strip()
+                relevant_notes = [
+                    str(c.get("text") or "").strip()
+                    for c in comments
+                    if isinstance(c, dict)
+                    and str(c.get("text") or "").strip()
+                    and (not c.get("role") or str(c.get("role")).strip().lower() in (wr, lead_role))
+                ]
+                summary_parts: list[str] = []
+                if desc_text:
+                    summary_parts.append(desc_text)
+                if full_prompt and full_prompt not in desc_text:
+                    summary_parts.append(f"[完整需求与约束]\n{full_prompt}")
+                if relevant_notes:
+                    summary_parts.append("[用户蓝图备注]\n" + "\n".join(f"- {n}" for n in relevant_notes))
+                card_summary = "\n\n".join(summary_parts) or desc_text
+                cards.append({
+                    "cardId": f"card-{wr}",
+                    "title": (desc_text or wr)[:120],
+                    "summary": card_summary,
+                    "paths": ep_paths,
+                    "eligibleRoles": [wr],
+                })
+            if not cards:
+                raise StoreError("invalid_blueprint_workers", "蓝图缺少有效的可执行工作卡", status=400)
+            bp_model_overrides = dict(stored_bp.get("modelOverrides") or {})
+            bp_effort_overrides = dict(stored_bp.get("effortOverrides") or {})
+            blueprint_ref = {
+                "blueprintId": bp_id,
+                "expectedRevision": exp_rev_val,
+                "blueprintDigest": raw_digest,
+            }
+            run_spec = {
+                "blueprintId": bp_id,
+                "blueprintRevision": cur_rev,
+                "blueprintDigest": cur_digest,
+                "workflow": {
+                    "complexityTier": stored_bp.get("complexityTier") or "L1",
+                    "strategyId": stored_bp.get("strategyId") or "multi",
+                    "gates": dict(stored_bp.get("gates") or {}),
+                    "maxReviewRounds": int(stored_bp.get("maxReviewRounds") or 2),
+                },
+                "inlineComments": list(comments),
+            }
+        else:
+            base_commit = str(body.get("baseCommit") or "").strip() or resolved_head
+            lead_role = str(body.get("leadRole") or self.app.store.get_setting("control_role", "codex") or "codex").strip().lower()
+            if lead_role not in SUPPORTED_ROLES:
+                lead_role = "codex"
+            raw_cards = body.get("cards") or []
+            cards = list(raw_cards) if isinstance(raw_cards, list) else []
+            if not cards:
+                plan = body.get("plan") or []
+                raw_ex = body.get("exclusivePaths")
+                ex_map: dict[str, list[str]] = {}
+                if isinstance(raw_ex, dict):
+                    for ek, ev in raw_ex.items():
+                        ek_norm = str(ek or "").strip().lower()
+                        ep = _normalize_exclusive_paths(ev)
+                        if ek_norm and ep:
+                            ex_map[ek_norm] = ep
+                ex_list = _normalize_exclusive_paths(raw_ex) if isinstance(raw_ex, list) else []
+                if isinstance(plan, dict):
+                    plan_items = [
+                        (str(r).strip().lower(), str(desc or "").strip())
+                        for r, desc in plan.items()
+                        if str(r or "").strip() and str(desc or "").strip()
+                    ]
+                    non_lead_items = [(r, d) for r, d in plan_items if r != lead_role]
+                    prev_card_ids: list[str] = []
+                    last_implicit_wildcard_id = ""
+                    for r_norm, desc_text in plan_items:
+                        is_coord_placeholder = (
+                            bool(non_lead_items)
+                            and r_norm == lead_role
+                            and (r_norm not in ex_map)
+                            and (task_kind == "bakeoff" or bool(_COORDINATOR_PLACEHOLDER_RE.match(desc_text)))
+                        )
+                        if is_coord_placeholder:
+                            continue
+                        explicit_paths = ex_map.get(r_norm) or list(ex_list)
+                        is_implicit_wildcard = not explicit_paths
+                        card_paths = explicit_paths if explicit_paths else ["*"]
+                        cid = f"card-{r_norm}"
+                        card_obj: dict[str, Any] = {
+                            "cardId": cid,
+                            "title": desc_text[:120],
+                            "summary": desc_text or str(body.get("scope") or body.get("title") or ""),
+                            "paths": card_paths,
+                            "eligibleRoles": [r_norm] if r_norm in SUPPORTED_ROLES else list(SUPPORTED_ROLES),
+                        }
+                        if is_implicit_wildcard and prev_card_ids:
+                            card_obj["dependsOn"] = list(prev_card_ids)
+                        elif not is_implicit_wildcard and last_implicit_wildcard_id:
+                            card_obj["dependsOn"] = [last_implicit_wildcard_id]
+                        if is_implicit_wildcard:
+                            last_implicit_wildcard_id = cid
+                        prev_card_ids.append(cid)
+                        cards.append(card_obj)
+                elif isinstance(plan, list):
+                    prev_card_ids = []
+                    last_implicit_wildcard_id = ""
+                    for i, p in enumerate(plan):
+                        if not isinstance(p, dict) or p.get("write_scope") == "scope:readonly":
+                            continue
+                        part = str(p.get("participant") or "").strip().lower()
+                        explicit_paths = _normalize_exclusive_paths(p.get("exclusive_paths")) or ex_map.get(part) or list(ex_list)
+                        is_implicit_wildcard = not explicit_paths
+                        p_paths = explicit_paths if explicit_paths else ["*"]
+                        cid = f"card-{i + 1}"
+                        card_obj = {
+                            "cardId": cid,
+                            "title": str(p.get("task_role") or part or cid)[:120],
+                            "summary": str(p.get("task_role") or body.get("scope") or body.get("title") or ""),
+                            "paths": p_paths,
+                            "eligibleRoles": [part] if part in SUPPORTED_ROLES else list(SUPPORTED_ROLES),
+                        }
+                        if is_implicit_wildcard and prev_card_ids:
+                            card_obj["dependsOn"] = list(prev_card_ids)
+                        elif not is_implicit_wildcard and last_implicit_wildcard_id:
+                            card_obj["dependsOn"] = [last_implicit_wildcard_id]
+                        if is_implicit_wildcard:
+                            last_implicit_wildcard_id = cid
+                        prev_card_ids.append(cid)
+                        cards.append(card_obj)
+            if not cards:
+                cards = [{
+                    "cardId": "card-1",
+                    "title": str(body.get("title") or "新任务")[:120],
+                    "summary": str(body.get("scope") or body.get("title") or ""),
+                    "paths": ["*"],
+                    "eligibleRoles": list(SUPPORTED_ROLES),
+                }]
+
+            if task_kind == "bakeoff":
+                norm_bo = self.app.store._validate_dag_and_paths(
+                    cards, is_bakeoff=True, bakeoff_lead_role=lead_role,
+                )
+                bo_meta = self.app.store._validate_bakeoff_cards(norm_bo, lead_role=lead_role)
+                run_spec = {"taskKind": "bakeoff", "bakeoff": bo_meta}
+
+        detail = self.app.store.create_run(
+            project_id=pid,
+            title=str(body.get("title") or default_title),
+            scope=str(body.get("scope") or default_scope),
+            lead_role=lead_role,
+            base_commit=base_commit,
+            cards=cards,
+            request_id=req_id_str,
+            approval_mode=self.app.store.get_setting("approval_policy", "auto") or "auto",
+            spec=run_spec,
+            model_overrides=bp_model_overrides,
+            effort_overrides=bp_effort_overrides,
+            discussion_ids=disc_ids,
+            expected_discussion_seq=disc_seq,
+            blueprint_ref=blueprint_ref,
+        )
+        primary_disc_id = disc_ids[0] if disc_ids else ""
+        try:
+            record_telemetry_event(self.app.store.db_path, {
+                "category": "draft",
+                "action": "propose",
+                "outcome": "ok",
+                "role": lead_role,
+                "mode": task_kind or "dispatch",
+                "projectId": pid,
+                "taskId": detail["taskRef"],
+                "meta": {
+                    "discussionId": primary_disc_id,
+                    "requestId": detail["startRequestId"],
+                    "taskKind": task_kind or "dispatch",
+                    "roleCount": len(cards),
+                },
+            })
+        except Exception:
+            pass
+        self.app.scheduler.wake()
+        self._send_json({
+            "ok": True,
+            "requestId": detail["startRequestId"],
+            "taskId": detail["taskRef"],
+            "taskRef": detail["taskRef"],
+            "state": detail["startState"],
+        }, close=is_cli)
 
     def _extract_discussion_ids(self, body: dict[str, Any]) -> tuple[list[str], bool]:
         source_ids: list[str] = []
@@ -1900,6 +2201,233 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             "ok": True,
             "discussion": result,
             "event": ev,
+            "serverEpoch": self.app.server_epoch,
+        }, close=is_cli)
+
+    def _seed_blueprint_defaults(
+        self,
+        bp: dict[str, Any],
+        *,
+        models_snap: dict[str, Any],
+        saved_defaults: dict[str, Any],
+    ) -> None:
+        """Populate valid modelOverrides/effortOverrides from saved defaults for active blueprint workers."""
+        policy = str(self.app.store.get_setting("approval_policy", "auto") or "auto").strip().lower()
+        if policy == "strict" or not isinstance(saved_defaults, dict):
+            return
+        from trisession.model_probe import _model_entry, validate_effort_override
+
+        role_catalog = (models_snap.get("roles") or {}) if isinstance(models_snap, dict) else {}
+        ep_roles = set((bp.get("exclusivePaths") or {}).keys())
+        seeded_models: dict[str, str] = {}
+        seeded_efforts: dict[str, str] = {}
+        for role in sorted(ep_roles):
+            ov = saved_defaults.get(role)
+            if not isinstance(ov, dict):
+                continue
+            raw_m = ov.get("model")
+            raw_e = ov.get("effort")
+            if not isinstance(raw_m, str) or not raw_m.strip():
+                continue
+            try:
+                valid_m = lead_router._validate_model_override_value(role, raw_m, models_catalog=models_snap)
+            except ValueError:
+                continue
+            valid_e: str | None = None
+            if isinstance(raw_e, str) and raw_e.strip():
+                entry = _model_entry((role_catalog.get(role) or {}).get("availableModels") or (), valid_m)
+                if not entry.get("effortLocked"):
+                    try:
+                        valid_e = validate_effort_override(raw_e, supported_efforts=entry.get("supportedEfforts", ()))
+                    except ValueError:
+                        valid_e = None
+            if role == "zcode" and not valid_e:
+                continue
+            seeded_models[role] = valid_m
+            if valid_e:
+                seeded_efforts[role] = valid_e
+        if seeded_models:
+            bp["modelOverrides"] = seeded_models
+        if seeded_efforts:
+            bp["effortOverrides"] = seeded_efforts
+
+    def _handle_lead_blueprint(self, body: dict[str, Any], *, is_cli: bool) -> None:
+        unknown = set(body) - _BLUEPRINT_CREATE_KEYS
+        if unknown:
+            raise StoreError("unknown_field", f"不支持的参数: {', '.join(sorted(unknown))}", status=400)
+        raw_prompt = body.get("prompt")
+        if not isinstance(raw_prompt, str) or not raw_prompt.strip():
+            raise StoreError("blueprint_prompt_required", "请输入任务需求描述", status=400)
+
+        _, raw_pid = _pick_alias(body, "projectId", "project_id", code="invalid_project_id")
+        pid = str(raw_pid or "proj-default").strip() or "proj-default"
+        proj = self.app.store.get_project(pid)
+        if not proj:
+            raise StoreError("project_not_found", f"项目不存在: {pid}", status=404)
+
+        has_lead, raw_lead = _pick_alias(body, "leadRole", "lead_role", code="invalid_lead_role")
+        if has_lead and str(raw_lead).strip() != "":
+            selected_lead = str(raw_lead).strip().lower()
+            if selected_lead not in lead_router.CONTROLLERS:
+                raise StoreError("invalid_lead_role", f"不支持的主控角色: {selected_lead}", status=400)
+        else:
+            stored_ctrl = str(self.app.store.get_setting("control_role", "codex") or "codex").strip().lower()
+            selected_lead = stored_ctrl if stored_ctrl in lead_router.CONTROLLERS else "codex"
+
+        has_sid, raw_sid = _pick_alias(body, "strategyId", "strategy_id", code="invalid_strategy_id")
+        strategy_id = str(raw_sid).strip().lower() if has_sid and str(raw_sid).strip() != "" else None
+
+        has_base, raw_base = _pick_alias(body, "baseCommit", "base_commit", code="invalid_base_commit")
+        req_base = ""
+        if has_base:
+            if not isinstance(raw_base, str):
+                raise StoreError("invalid_base_commit", "baseCommit 必须是十六进制提交哈希", status=400)
+            req_base = raw_base.strip()
+            if req_base and not _COMMIT_SHA_RE.fullmatch(req_base):
+                raise StoreError("invalid_base_commit", "baseCommit 格式无效", status=400)
+        try:
+            resolved_head = self.app.runtime.resolve_head_commit(Path(proj["workspace_path"]))
+        except RuntimeError:
+            resolved_head = ""
+        if req_base and (not resolved_head or req_base != resolved_head):
+            raise StoreError("worktree_base_mismatch", "指定的 baseCommit 与项目当前 HEAD 不一致", status=409)
+        base_commit = req_base or resolved_head
+
+        saved_defaults = self.app.store.get_setting("model_defaults", {}) or {}
+        models_snap = self.app.quota_bridge.get_models(force_refresh=False, defaults=saved_defaults)
+        ws_path = Path(proj["workspace_path"]) if proj.get("workspace_path") else None
+        try:
+            bp = lead_router.build_blueprint(
+                raw_prompt,
+                lead_role=selected_lead,
+                strategy_id=strategy_id,
+                base_commit=base_commit,
+                project_id=pid,
+                quotas=self.app.live_lead_quotas(),
+                models=models_snap,
+                allow_zcode=True,
+                allowed_roles=SUPPORTED_ROLES,
+                repo_root=ws_path,
+            )
+        except ValueError as exc:
+            code = str(exc) or "invalid_blueprint_request"
+            raise StoreError(code, code, status=400) from exc
+
+        bp["executionModes"] = {r: "cli" for r in (bp.get("exclusivePaths") or {})}
+        self._seed_blueprint_defaults(bp, models_snap=models_snap, saved_defaults=saved_defaults)
+        bp["blueprintDigest"] = lead_router.compute_blueprint_digest(bp)
+        self.app.store.save_blueprint(bp)
+
+        try:
+            record_telemetry_event(self.app.store.db_path, {
+                "category": "lead",
+                "action": "blueprint",
+                "outcome": "ok",
+                "role": selected_lead,
+                "mode": str(bp.get("strategyId") or "multi"),
+                "projectId": pid,
+                "meta": {
+                    "blueprintId": bp["blueprintId"],
+                    "complexityTier": bp.get("complexityTier") or "L1",
+                    "strategyId": bp.get("strategyId") or "multi",
+                    "workerCount": len(bp.get("exclusivePaths") or {}),
+                },
+            })
+        except Exception:
+            pass
+
+        self._send_json({
+            "ok": True,
+            "blueprint": bp,
+            **bp,
+            "serverEpoch": self.app.server_epoch,
+        }, close=is_cli)
+
+    def _handle_lead_blueprint_revise(self, body: dict[str, Any], *, is_cli: bool) -> None:
+        unknown = set(body) - _BLUEPRINT_REVISE_KEYS
+        if unknown:
+            raise StoreError("unknown_field", f"不支持的参数: {', '.join(sorted(unknown))}", status=400)
+
+        has_bp_id, raw_bp_id = _pick_alias(body, "blueprintId", "blueprint_id", code="invalid_blueprint_id")
+        if not has_bp_id or not isinstance(raw_bp_id, str) or not raw_bp_id.strip():
+            raise StoreError("invalid_blueprint_id", "缺少有效的 blueprintId", status=400)
+        bp_id = raw_bp_id.strip()
+
+        has_exp, exp_rev = _pick_alias(body, "expectedRevision", "expected_revision", code="invalid_blueprint_revision")
+        if not has_exp or type(exp_rev) is not int or exp_rev < 1:
+            raise StoreError("invalid_blueprint_revision", "缺少有效的 expectedRevision", status=400)
+
+        _, raw_sid = _pick_alias(body, "strategyId", "strategy_id", code="invalid_strategy_id")
+        _, raw_lead = _pick_alias(body, "leadRole", "lead_role", code="invalid_lead_role")
+        _, raw_comments = _pick_alias(body, "inlineComments", "inline_comments", code="invalid_inline_comments")
+        raw_mutations = body.get("mutations")
+
+        saved_defaults = self.app.store.get_setting("model_defaults", {}) or {}
+        models_snap = self.app.quota_bridge.get_models(force_refresh=False, defaults=saved_defaults)
+        pre_bp = self.app.store.get_blueprint(bp_id)
+        proj_for_bp = self.app.store.get_project(str(pre_bp.get("projectId") or "")) if isinstance(pre_bp, dict) else None
+        ws_path = Path(proj_for_bp["workspace_path"]) if proj_for_bp and proj_for_bp.get("workspace_path") else None
+
+        def _apply(cur_bp: dict[str, Any]) -> dict[str, Any]:
+            try:
+                updated = lead_router.revise_blueprint(
+                    cur_bp,
+                    expected_revision=exp_rev,
+                    strategy_id=raw_sid,
+                    lead_role=raw_lead,
+                    inline_comments=raw_comments,
+                    mutations=raw_mutations,
+                    models=models_snap,
+                    allowed_roles=SUPPORTED_ROLES,
+                    allow_zcode=True,
+                    repo_root=ws_path,
+                )
+            except ValueError as exc:
+                code = str(exc) or "invalid_blueprint_revise"
+                if code == "blueprint_revision_conflict":
+                    raise StoreError(
+                        code,
+                        "蓝图版本已更新，请刷新后再调整",
+                        status=409,
+                        details={"currentRevision": int(cur_bp.get("revision") or 1), "expectedRevision": exp_rev},
+                    ) from exc
+                if code == "cli_write_paths_overlap":
+                    raise StoreError(code, "多个成员的写域路径存在重叠，请拆分为互不重叠的路径", status=409) from exc
+                if code == "hard_gate_cannot_be_disabled":
+                    raise StoreError(code, "启动与终验门禁为安全硬边界，不可关闭", status=403) from exc
+                raise StoreError(code, code, status=400) from exc
+            updated["executionModes"] = {r: "cli" for r in (updated.get("exclusivePaths") or {})}
+            updated["blueprintDigest"] = lead_router.compute_blueprint_digest(updated)
+            return updated
+
+        updated = self.app.store.revise_blueprint_atomic(
+            bp_id,
+            expected_revision=exp_rev,
+            updater=_apply,
+        )
+
+        try:
+            record_telemetry_event(self.app.store.db_path, {
+                "category": "lead",
+                "action": "blueprint_revise",
+                "outcome": "ok",
+                "role": str(updated.get("leadRole") or "codex"),
+                "mode": str(updated.get("strategyId") or "multi"),
+                "projectId": str(updated.get("projectId") or "proj-default"),
+                "meta": {
+                    "blueprintId": updated["blueprintId"],
+                    "revision": updated["revision"],
+                    "changedFields": list((updated.get("diffSummary") or {}).get("changedFields") or []),
+                },
+            })
+        except Exception:
+            pass
+
+        self._send_json({
+            "ok": True,
+            "blueprint": updated,
+            "diffSummary": updated.get("diffSummary"),
+            **updated,
             "serverEpoch": self.app.server_epoch,
         }, close=is_cli)
 

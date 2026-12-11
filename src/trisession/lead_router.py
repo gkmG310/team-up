@@ -2973,6 +2973,370 @@ def _blueprint_worker_mentions(prompt: str) -> tuple[set[str], set[str]]:
     return included - excluded, excluded
 
 
+_BLUEPRINT_SKIP_DIRS = frozenset({
+    ".git", "node_modules", "__pycache__", ".venv", "venv",
+    "dist", "build", ".teamup-pydeps", ".pytest_cache", ".mypy_cache",
+})
+_BLUEPRINT_FRONTEND_EXTS = frozenset({
+    ".html", ".htm", ".css", ".scss", ".less", ".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte",
+})
+_BLUEPRINT_FRONTEND_DIRS = ("window", "frontend", "web", "client", "ui", "pages", "views", "public")
+_BLUEPRINT_BACKEND_DIRS = ("src", "backend", "server", "api", "app", "lib", "core", "scripts", "tests", "docs")
+_BLUEPRINT_RUNTIME_NAMES = frozenset({"node.js", "next.js", "vue.js", "react.js", "nuxt.js", "express.js", "three.js"})
+_KNOWN_FILE_EXTS = r"(?:md|txt|py|js|ts|tsx|jsx|css|html|json|toml|yaml|yml|sql|ps1|sh|cmd|bat|rs|go|java|cpp|c|h|hpp|xml|ini|cfg)"
+_QUOTED_PATH_RE = re.compile(r"""["'`「『]([^"'`「『\r\n]{1,128})["'`」』]""")
+_SPACED_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_:/\\.-])([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+){{1,3}})\.{_KNOWN_FILE_EXTS})(?![A-Za-z0-9_.-])",
+    re.I,
+)
+_SLASH_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:/\\.-])([A-Za-z0-9._-]+(?:[/\\][A-Za-z0-9._*-]+)+)(?![A-Za-z0-9_.-])")
+_FILE_EXT_RE = re.compile(
+    rf"(?<![A-Za-z0-9_./\\-])([A-Za-z0-9_-]+\.{_KNOWN_FILE_EXTS})(?![A-Za-z0-9_.-])",
+    re.I,
+)
+_BP_REF_OR_NEG_MARKER_RE = re.compile(
+    r"(?:仅作参考|只作参考|作为参考|当作参考|供参考|参考|参照着?|对照|依据|根据|基于|模仿|仿照|借鉴|查看|阅读|读一下|"
+    r"(?:不要|别|勿|禁止|切勿|严禁|不得|无需|不用|不(?:去|要|能|允许)?)(?:直接)?(?:修改|改动|改写|改|写|编辑|动|更新|删除|替换)|"
+    r"保留原样|保持不变|不要动|别动)"
+)
+_BP_SUFFIX_REF_GAP_RE = re.compile(r"^[\s\"'`」』]*(?:文件|内容|目录|部分|内容)?[\s]*(?:也|都|均|只|仅|作|为|当|供|可|可以|是|请)?[\s]*$")
+_BP_WRITE_MARKER_RE = re.compile(
+    r"(?:(?:只|仅)(?:修改|改动|改写|改|编辑|更新|替换)|"
+    r"修改|改动|改写|改一下|改成|改为|修复|修一下|更新|编辑|重写|替换|新增|添加|新建|创建|删除|移除|调整|重构|实现|编写|补齐|加上|升级|优化)"
+)
+_BP_CREATE_MARKER_RE = re.compile(r"(?:新增|新建|创建|添加|生成|补齐)")
+_BP_CLAUSE_MARKER_RE = re.compile(
+    f"(?P<ref>{_BP_REF_OR_NEG_MARKER_RE.pattern})|(?P<write>{_BP_WRITE_MARKER_RE.pattern})"
+)
+
+
+def _normalize_blueprint_exclusive_path(raw: object) -> str:
+    from .dispatch_spec import normalize_exclusive_path
+
+    if not isinstance(raw, str):
+        raise ValueError("invalid_exclusive_paths")
+    s = raw.strip().replace("\\", "/")
+    if s in ("*", ".", "./", "/**"):
+        return "*"
+    while s.startswith("./"):
+        s = s[2:]
+    try:
+        return normalize_exclusive_path(s)
+    except ValueError as exc:
+        raise ValueError("invalid_exclusive_paths") from exc
+
+
+def _discover_repo_top_dirs(repo_root: Path | None) -> list[str]:
+    if repo_root is None or not repo_root.is_dir():
+        return []
+    dirs: list[str] = []
+    try:
+        for child in sorted(repo_root.iterdir(), key=lambda p: p.name.casefold()):
+            name = child.name
+            if not child.is_dir() or name.startswith(".") or name.casefold() in _BLUEPRINT_SKIP_DIRS:
+                continue
+            dirs.append(name)
+    except OSError:
+        return []
+    return dirs
+
+
+def _discover_repo_spaced_paths(repo_root: Path | None, *, max_files: int = 1500) -> list[str]:
+    if repo_root is None or not repo_root.is_dir():
+        return []
+    found: list[str] = []
+    seen = 0
+    stack: list[Path] = [repo_root]
+    while stack and seen < max_files:
+        cur = stack.pop()
+        try:
+            entries = sorted(cur.iterdir(), key=lambda p: p.name.casefold())
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            if name.startswith("."):
+                continue
+            if entry.is_dir():
+                if name.casefold() in _BLUEPRINT_SKIP_DIRS:
+                    continue
+                stack.append(entry)
+                continue
+            seen += 1
+            if seen > max_files:
+                break
+            try:
+                rel = entry.relative_to(repo_root).as_posix()
+            except ValueError:
+                continue
+            if " " in rel:
+                found.append(rel)
+    found.sort(key=len, reverse=True)
+    return found
+
+
+def _extract_paths_from_segment(
+    segment: str,
+    *,
+    repo_root: Path | None,
+    repo_top_files: dict[str, str],
+    spaced_repo_paths: list[str],
+) -> tuple[list[str], bool]:
+    from .dispatch_spec import normalize_exclusive_path, paths_overlap
+
+    work = re.sub(r"https?://\S+", " ", segment)
+    work = re.sub(r"(?<![A-Za-z0-9_])opencode-go/[A-Za-z0-9._-]+", " ", work, flags=re.I)
+    raw_candidates: list[str] = []
+    had_invalid_or_ambiguous = False
+
+    def _consume_quoted(m: re.Match[str]) -> str:
+        inner = m.group(1).strip().replace("\\", "/")
+        if "/" in inner or _FILE_EXT_RE.fullmatch(inner):
+            raw_candidates.append(inner)
+            return " "
+        return m.group(0)
+
+    work = _QUOTED_PATH_RE.sub(_consume_quoted, work)
+
+    for rel_spaced in spaced_repo_paths:
+        pat = re.compile(rf"(?<![A-Za-z0-9_./\\-]){re.escape(rel_spaced)}(?![A-Za-z0-9_.-])", re.I)
+        if pat.search(work):
+            raw_candidates.append(rel_spaced)
+            work = pat.sub(" ", work)
+
+    def _consume_spaced(m: re.Match[str]) -> str:
+        raw_candidates.append(m.group(1))
+        return " "
+
+    work = _SPACED_PATH_RE.sub(_consume_spaced, work)
+
+    for m in _SLASH_PATH_RE.finditer(work):
+        raw_candidates.append(m.group(1))
+    work = _SLASH_PATH_RE.sub(" ", work)
+    for m in _FILE_EXT_RE.finditer(work):
+        raw_candidates.append(m.group(1))
+
+    if repo_top_files:
+        for stem_key, real_name in repo_top_files.items():
+            if "." not in stem_key and re.search(rf"(?<![A-Za-z0-9_]){re.escape(stem_key)}(?![A-Za-z0-9_])", work, re.I):
+                raw_candidates.append(real_name)
+
+    resolved: list[str] = []
+    for cand in raw_candidates:
+        s = cand.strip().replace("\\", "/")
+        while s.startswith("./"):
+            s = s[2:]
+        if not s or re.match(r"^\d+\.\d+", s):
+            continue
+        if "/" not in s and s.casefold() in _BLUEPRINT_RUNTIME_NAMES:
+            if not (repo_root is not None and (repo_root / s).exists()):
+                continue
+        try:
+            norm = normalize_exclusive_path(s)
+        except ValueError:
+            had_invalid_or_ambiguous = True
+            continue
+        if repo_root is not None and repo_root.is_dir():
+            exact = repo_top_files.get(norm.casefold())
+            if exact and "/" not in norm:
+                norm = exact
+        if any(norm.casefold() == prev.casefold() for prev in resolved):
+            continue
+        if any(paths_overlap(prev, norm) and len(prev) <= len(norm) for prev in resolved):
+            continue
+        resolved = [prev for prev in resolved if not (paths_overlap(prev, norm) and len(norm) < len(prev))]
+        resolved.append(norm)
+    return resolved, had_invalid_or_ambiguous
+
+
+def _extract_prompt_target_paths(prompt: str, repo_root: Path | None = None) -> tuple[list[str], bool]:
+    from .dispatch_spec import paths_overlap
+
+    repo_top_files: dict[str, str] = {}
+    if repo_root is not None and repo_root.is_dir():
+        try:
+            for child in sorted(repo_root.iterdir(), key=lambda p: p.name.casefold()):
+                if child.is_file() and not child.name.startswith("."):
+                    repo_top_files[child.name.casefold()] = child.name
+                    stem = child.stem.casefold()
+                    if len(stem) >= 4 and stem not in repo_top_files:
+                        repo_top_files[stem] = child.name
+        except OSError:
+            pass
+    spaced_repo_paths = _discover_repo_spaced_paths(repo_root)
+
+    write_candidates: list[str] = []
+    excluded_paths: list[str] = []
+    ambiguous_candidates: list[str] = []
+    had_ambiguity = False
+
+    clauses = [c.strip() for c in re.split(r"[。！？!?\n；;，,]+", prompt) if c.strip()]
+    for clause in clauses:
+        matches = list(_BP_CLAUSE_MARKER_RE.finditer(clause))
+        if not matches:
+            segs, bad = _extract_paths_from_segment(
+                clause, repo_root=repo_root, repo_top_files=repo_top_files, spaced_repo_paths=spaced_repo_paths,
+            )
+            had_ambiguity = had_ambiguity or bad
+            ambiguous_candidates.extend(segs)
+            continue
+        kinds = ["ref" if m.lastgroup == "ref" else "write" for m in matches]
+        if all(k == "ref" for k in kinds):
+            segs, bad = _extract_paths_from_segment(
+                clause, repo_root=repo_root, repo_top_files=repo_top_files, spaced_repo_paths=spaced_repo_paths,
+            )
+            had_ambiguity = had_ambiguity or bad
+            excluded_paths.extend(segs)
+            continue
+        if all(k == "write" for k in kinds):
+            segs, bad = _extract_paths_from_segment(
+                clause, repo_root=repo_root, repo_top_files=repo_top_files, spaced_repo_paths=spaced_repo_paths,
+            )
+            had_ambiguity = had_ambiguity or bad
+            write_candidates.extend(segs)
+            continue
+        # Mixed clause: split by marker spans; leading prefix before first marker belongs to that first marker
+        prefix = clause[:matches[0].start()].strip()
+        if prefix:
+            segs, bad = _extract_paths_from_segment(
+                prefix, repo_root=repo_root, repo_top_files=repo_top_files, spaced_repo_paths=spaced_repo_paths,
+            )
+            had_ambiguity = had_ambiguity or bad
+            if matches[0].lastgroup == "ref":
+                excluded_paths.extend(segs)
+            elif re.search(r"(?:把|将|对)", prefix):
+                write_candidates.extend(segs)
+            elif segs:
+                had_ambiguity = True
+                write_candidates.extend(segs)
+        for idx, m in enumerate(matches):
+            next_m = matches[idx + 1] if idx + 1 < len(matches) else None
+            end = next_m.start() if next_m is not None else len(clause)
+            span_txt = clause[m.end():end]
+            segs, bad = _extract_paths_from_segment(
+                span_txt, repo_root=repo_root, repo_top_files=repo_top_files, spaced_repo_paths=spaced_repo_paths,
+            )
+            had_ambiguity = had_ambiguity or bad
+            if m.lastgroup == "ref":
+                excluded_paths.extend(segs)
+            elif next_m is not None and next_m.lastgroup == "ref" and segs:
+                # Bridge between a write marker and a trailing ref/neg modifier (e.g. "修改 A 时 B 仅作参考"):
+                # any path directly preceding the trailing ref modifier belongs to excluded_paths,
+                # and mixed-bridge clauses stay in human review.
+                had_ambiguity = True
+                span_low = span_txt.casefold()
+                for seg in segs:
+                    pos = span_low.rfind(seg.casefold())
+                    tail_after = span_txt[pos + len(seg):] if pos >= 0 else ""
+                    if pos >= 0 and _BP_SUFFIX_REF_GAP_RE.fullmatch(tail_after):
+                        excluded_paths.append(seg)
+                    else:
+                        write_candidates.append(seg)
+            else:
+                write_candidates.extend(segs)
+
+    # Deduplicate and subtract excluded reference/forbidden paths (excluded ALWAYS wins;
+    # if a write dir encloses an excluded subpath, set-subtraction cannot be represented -> force human review)
+    if not write_candidates and ambiguous_candidates and _BP_WRITE_MARKER_RE.search(prompt):
+        write_candidates = list(ambiguous_candidates)
+        had_ambiguity = True
+
+    final_paths: list[str] = []
+    for p in write_candidates:
+        p_cf = p.casefold()
+        is_excluded = False
+        for ex in excluded_paths:
+            ex_cf = ex.casefold()
+            if p_cf == ex_cf or p_cf.startswith(ex_cf + "/"):
+                is_excluded = True
+                break
+            if ex_cf.startswith(p_cf + "/") or paths_overlap(p, ex):
+                # Directory-minus-subpath exclusion cannot be expressed in exclusivePaths -> must pause for review
+                had_ambiguity = True
+        if is_excluded:
+            continue
+        if any(p_cf == prev.casefold() for prev in final_paths):
+            continue
+        if any(paths_overlap(prev, p) and len(prev) <= len(p) for prev in final_paths):
+            continue
+        final_paths = [prev for prev in final_paths if not (paths_overlap(prev, p) and len(p) < len(prev))]
+        final_paths.append(p)
+
+    if not final_paths:
+        return [], False
+
+    # Verify extracted targets against real repo when available; non-existent non-creation paths stay unresolved (human review)
+    is_creation = bool(_BP_CREATE_MARKER_RE.search(prompt))
+    all_verified = not had_ambiguity
+    if repo_root is not None and repo_root.is_dir():
+        for p in final_paths:
+            target_disk = repo_root / p
+            if target_disk.exists():
+                continue
+            if is_creation and target_disk.parent.is_dir():
+                continue
+            all_verified = False
+            break
+    return final_paths, all_verified
+
+
+def _is_frontend_path(path: str) -> bool:
+    low = path.casefold()
+    first = low.split("/", 1)[0]
+    if first in _BLUEPRINT_FRONTEND_DIRS:
+        return True
+    dot = low.rfind(".")
+    return dot != -1 and low[dot:] in _BLUEPRINT_FRONTEND_EXTS
+
+
+def _assign_blueprint_paths(
+    workers: list[str],
+    *,
+    explicit_paths: list[str],
+    repo_dirs: list[str],
+    single_worker: bool,
+) -> tuple[dict[str, list[str]], bool]:
+    if not workers:
+        return {}, False
+    if explicit_paths:
+        if single_worker or len(workers) == 1:
+            return {workers[0]: list(explicit_paths)}, True
+        buckets: dict[str, list[str]] = {w: [] for w in workers}
+        fe_workers = [w for w in workers if w == "kimicode"]
+        other_workers = [w for w in workers if w != "kimicode"] or list(workers)
+        rr = 0
+        for p in explicit_paths:
+            if fe_workers and _is_frontend_path(p):
+                buckets[fe_workers[0]].append(p)
+            else:
+                target = other_workers[rr % len(other_workers)]
+                buckets[target].append(p)
+                rr += 1
+        assigned = {w: ps for w, ps in buckets.items() if ps}
+        return assigned, True
+
+    if single_worker or len(workers) == 1:
+        return {workers[0]: ["*"]}, False
+
+    if len(repo_dirs) < 2:
+        return {}, False
+
+    used: set[str] = set()
+    dir_by_cf = {d.casefold(): d for d in repo_dirs}
+    assigned_dirs: dict[str, list[str]] = {}
+    for w in workers:
+        prefs = _BLUEPRINT_FRONTEND_DIRS if w == "kimicode" else _BLUEPRINT_BACKEND_DIRS
+        picked = next((dir_by_cf[p] for p in prefs if p in dir_by_cf and dir_by_cf[p] not in used), None)
+        if picked is None:
+            picked = next((d for d in repo_dirs if d not in used), None)
+        if picked is not None:
+            used.add(picked)
+            assigned_dirs[w] = [picked]
+    if len(assigned_dirs) < 2:
+        return {}, False
+    return assigned_dirs, False
+
+
 def _build_blueprint_strategies(
     prompt: str,
     *,
@@ -2982,23 +3346,34 @@ def _build_blueprint_strategies(
     ops_state: Mapping[str, Any] | None = None,
     allow_zcode: bool = False,
     excluded_workers: Iterable[str] = (),
+    allowed_roles: Iterable[str] | None = None,
+    repo_root: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     del ops_state
     title = _derive_title(prompt)
     scope = _infer_scope(prompt)
     projected = _project_quotas(quotas)
+    allowed_set = {str(r).strip().lower() for r in allowed_roles} if allowed_roles is not None else None
     mentioned, excluded = _blueprint_worker_mentions(prompt)
     excluded.update(excluded_workers)
+    if not allow_zcode:
+        excluded.add("zcode")
+    if allowed_set is not None:
+        mentioned = {r for r in mentioned if r in allowed_set}
     mentioned.difference_update(excluded)
     mentioned.discard(lead_role)
     requested_zcode = allow_zcode and "zcode" in mentioned
-    explicit_workers = [r for r in ROLES if r in mentioned]
+    explicit_workers = [r for r in ROLES if r in mentioned and r != "zcode"]
     if requested_zcode:
         explicit_workers.insert(0, "zcode")
     worker_candidates = list(explicit_workers)
     if not worker_candidates:
         rule_res = _rule_plan(prompt, {})
-        worker_candidates = [sub["role"] for sub in rule_res["subtasks"] if sub["role"] not in excluded | {lead_role}]
+        worker_candidates = [
+            sub["role"] for sub in rule_res["subtasks"]
+            if sub["role"] not in excluded | {lead_role}
+            and (allowed_set is None or sub["role"] in allowed_set)
+        ]
 
     other_ctrl = "antigravity" if lead_role == "codex" else "codex"
     fallback_pool = (
@@ -3008,7 +3383,12 @@ def _build_blueprint_strategies(
     )
     if not explicit_workers:
         for cand in fallback_pool:
-            if cand not in worker_candidates and cand not in excluded and cand != lead_role:
+            if (
+                cand not in worker_candidates
+                and cand not in excluded
+                and cand != lead_role
+                and (allowed_set is None or cand in allowed_set)
+            ):
                 healthy, _ = _assess_role_quota(cand, projected)
                 if healthy or len(worker_candidates) < 2:
                     worker_candidates.append(cand)
@@ -3020,17 +3400,21 @@ def _build_blueprint_strategies(
         raise ValueError("blueprint_no_workers")
     dual_worker = other_ctrl if not explicit_workers and other_ctrl in multi_workers else multi_workers[0]
 
-    def _strategy_entry(sid: str, label: str, desc: str, workers: list[str]) -> dict[str, Any]:
+    repo_path = Path(repo_root) if repo_root else None
+    explicit_paths, explicit_verified = _extract_prompt_target_paths(prompt, repo_path)
+    repo_dirs = _discover_repo_top_dirs(repo_path)
+
+    def _strategy_entry(
+        sid: str, label: str, desc: str, ep_map: dict[str, list[str]], paths_resolved: bool,
+    ) -> dict[str, Any]:
         plan_map: dict[str, str] = {
             lead_role: sanitize_draft_text(
                 f"担任 {lead_role} 主控：统筹方案边界、派工与只读汇总（任务：{title}）",
                 max_chars=1200,
             )
         }
-        ep_map: dict[str, list[str]] = {}
-        for idx, wr in enumerate(workers):
+        for wr in ep_map:
             plan_map[wr] = sanitize_draft_text(_default_deliverable_for(wr, prompt, title), max_chars=1200)
-            ep_map[wr] = [f"docs/proposals/blueprint-{sid}-{wr}.md" if wr == "codex" else f"src/worktrees/{wr}_slice_{idx + 1}.py"]
         return {
             "id": sid,
             "label": label,
@@ -3040,12 +3424,26 @@ def _build_blueprint_strategies(
             "complexityTier": complexity_tier,
             "plan": plan_map,
             "exclusivePaths": ep_map,
+            "pathsResolved": bool(paths_resolved),
         }
 
-    return [
-        _strategy_entry("multi", "多端并行", "多执行端按隔离写域并行推进并由主控收口", multi_workers),
-        _strategy_entry("dual", "双核精简", "主控与单核心执行端精简协作，减少协调开销", [dual_worker]),
-    ]
+    strategies: list[dict[str, Any]] = []
+    multi_ep, multi_resolved = _assign_blueprint_paths(
+        multi_workers, explicit_paths=explicit_paths, repo_dirs=repo_dirs, single_worker=False,
+    )
+    if len(multi_ep) >= 2:
+        strategies.append(_strategy_entry(
+            "multi", "多端并行", "多执行端按隔离写域并行推进并由主控收口",
+            multi_ep, bool(multi_resolved and explicit_verified),
+        ))
+    dual_ep, dual_resolved = _assign_blueprint_paths(
+        [dual_worker], explicit_paths=explicit_paths, repo_dirs=repo_dirs, single_worker=True,
+    )
+    strategies.append(_strategy_entry(
+        "dual", "双核精简", "主控与单核心执行端精简协作，减少协调开销",
+        dual_ep, bool(dual_resolved and explicit_verified),
+    ))
+    return strategies
 
 
 def compute_blueprint_digest(blueprint: Mapping[str, Any]) -> str:
@@ -3106,6 +3504,8 @@ def build_blueprint(
     ops_state: Mapping[str, Any] | None = None,
     blueprint_id: str | None = None,
     allow_zcode: bool = False,
+    allowed_roles: Iterable[str] | None = None,
+    repo_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Build a read-only Team up 2.0 lead blueprint with canonical blueprintDigest."""
     if not isinstance(prompt, str) or not prompt.strip():
@@ -3127,12 +3527,17 @@ def build_blueprint(
     clean_base = base_commit.strip()
 
     tier = _infer_complexity_tier(clean_prompt)
+    allowed_set = {str(r).strip().lower() for r in allowed_roles} if allowed_roles is not None else None
     if strategy_id is not None:
         if not isinstance(strategy_id, str) or strategy_id.strip().lower() not in _STRATEGY_IDS:
             raise ValueError("invalid_strategy_id")
         active_sid = strategy_id.strip().lower()
     else:
         named, _excluded = _blueprint_worker_mentions(clean_prompt)
+        if not allow_zcode:
+            named.discard("zcode")
+        if allowed_set is not None:
+            named = {r for r in named if r in allowed_set}
         active_sid = "dual" if tier == "L0" and len(named - {effective_lead}) < 2 else "multi"
 
     bp_id = str(blueprint_id or "").strip() or f"bp-{uuid.uuid4().hex[:16]}"
@@ -3143,8 +3548,11 @@ def build_blueprint(
         quotas=quotas,
         ops_state=ops_state,
         allow_zcode=allow_zcode,
+        allowed_roles=allowed_set,
+        repo_root=repo_root,
     )
-    active_strategy = next(s for s in strategies if s["id"] == active_sid)
+    active_strategy = next((s for s in strategies if s["id"] == active_sid), strategies[0])
+    active_sid = str(active_strategy["id"])
 
     scope_guess = _infer_scope(clean_prompt)
     gates = {
@@ -3168,6 +3576,7 @@ def build_blueprint(
         "strategies": strategies,
         "plan": copy.deepcopy(active_strategy["plan"]),
         "exclusivePaths": copy.deepcopy(active_strategy["exclusivePaths"]),
+        "pathsResolved": bool(active_strategy.get("pathsResolved", False)),
         "modelOverrides": {},
         "gates": gates,
         "maxReviewRounds": 2,
@@ -3188,6 +3597,9 @@ def revise_blueprint(
     inline_comments: Iterable[Any] | None = None,
     mutations: Mapping[str, Any] | None = None,
     models: Mapping[str, Any] | None = None,
+    allowed_roles: Iterable[str] | None = None,
+    allow_zcode: bool | None = None,
+    repo_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Revise a blueprint with optimistic revision concurrency check and digest recomputation."""
     if not isinstance(blueprint, Mapping) or type(blueprint.get("revision")) is not int:
@@ -3207,6 +3619,7 @@ def revise_blueprint(
         "inlineComments", "inline_comments",
         "modelOverrides", "model_overrides", "effortOverrides",
         "workerRoles",
+        "exclusivePaths", "exclusive_paths",
     }
     unknown_keys = set(mut) - allowed_mut_keys
     if unknown_keys:
@@ -3214,27 +3627,36 @@ def revise_blueprint(
 
     updated = copy.deepcopy(dict(blueprint))
     changed_fields: list[str] = []
+    allowed_set = {str(r).strip().lower() for r in allowed_roles} if allowed_roles is not None else None
 
     new_lead_raw = lead_role if lead_role is not None else mut.get("leadRole", mut.get("lead_role"))
     if new_lead_raw is not None:
         new_lead = _resolve_lead_role(new_lead_raw)
         if new_lead != updated.get("leadRole"):
             updated["leadRole"] = new_lead
+            eff_allow_zcode = (
+                bool(allow_zcode)
+                if allow_zcode is not None
+                else any("zcode" in (strategy.get("plan") or {}) for strategy in updated.get("strategies") or [])
+            )
             updated["strategies"] = _build_blueprint_strategies(
                 str(updated.get("prompt") or updated.get("title") or "任务蓝图"),
                 lead_role=new_lead,
                 complexity_tier=str(updated.get("complexityTier") or "L1"),
-                allow_zcode=any("zcode" in (strategy.get("plan") or {})
-                                for strategy in updated.get("strategies") or []),
+                allow_zcode=eff_allow_zcode,
                 excluded_workers=updated.get("excludedWorkers") or (),
+                allowed_roles=allowed_set,
+                repo_root=repo_root,
             )
             cur_sid = str(updated.get("strategyId") or "multi")
             active_s = next(
                 (s for s in updated["strategies"] if s["id"] == cur_sid),
                 updated["strategies"][0],
             )
+            updated["strategyId"] = str(active_s["id"])
             updated["plan"] = copy.deepcopy(active_s["plan"])
             updated["exclusivePaths"] = copy.deepcopy(active_s["exclusivePaths"])
+            updated["pathsResolved"] = bool(active_s.get("pathsResolved", False))
             changed_fields.append("leadRole")
 
     new_sid_raw = strategy_id if strategy_id is not None else mut.get("strategyId", mut.get("strategy_id"))
@@ -3252,6 +3674,7 @@ def revise_blueprint(
                 raise ValueError("invalid_strategy_id")
             updated["plan"] = copy.deepcopy(active_s["plan"])
             updated["exclusivePaths"] = copy.deepcopy(active_s["exclusivePaths"])
+            updated["pathsResolved"] = bool(active_s.get("pathsResolved", False))
             changed_fields.append("strategyId")
 
     if "workerRoles" in mut:
@@ -3281,6 +3704,48 @@ def revise_blueprint(
             updated["strategies"] = strategies
             changed_fields.extend(("plan", "exclusivePaths"))
 
+    raw_ep_mut = mut.get("exclusivePaths", mut.get("exclusive_paths"))
+    if raw_ep_mut is not None:
+        from .dispatch_spec import paths_overlap
+
+        if not isinstance(raw_ep_mut, Mapping) or not raw_ep_mut:
+            raise ValueError("invalid_exclusive_paths")
+        cur_ep = dict(updated.get("exclusivePaths") or {})
+        new_ep = {k: list(v) for k, v in cur_ep.items()}
+        for raw_role, raw_paths in raw_ep_mut.items():
+            if not isinstance(raw_role, str):
+                raise ValueError("invalid_exclusive_paths")
+            r_norm = raw_role.strip().lower()
+            if r_norm not in cur_ep:
+                raise ValueError("invalid_exclusive_paths")
+            if isinstance(raw_paths, str):
+                plist = [raw_paths]
+            elif isinstance(raw_paths, list):
+                plist = list(raw_paths)
+            else:
+                raise ValueError("invalid_exclusive_paths")
+            norm_list: list[str] = []
+            for p_item in plist:
+                np = _normalize_blueprint_exclusive_path(p_item)
+                if np not in norm_list:
+                    norm_list.append(np)
+            if not norm_list or len(norm_list) > 16:
+                raise ValueError("invalid_exclusive_paths")
+            new_ep[r_norm] = norm_list
+        role_items = list(new_ep.items())
+        for idx_a in range(len(role_items)):
+            for idx_b in range(idx_a + 1, len(role_items)):
+                if any(paths_overlap(pa, pb) for pa in role_items[idx_a][1] for pb in role_items[idx_b][1]):
+                    raise ValueError("cli_write_paths_overlap")
+        updated["exclusivePaths"] = new_ep
+        updated["pathsResolved"] = True
+        for variant in updated.get("strategies") or ():
+            if variant.get("id") == updated.get("strategyId"):
+                variant["exclusivePaths"] = copy.deepcopy(new_ep)
+                variant["pathsResolved"] = True
+        if "exclusivePaths" not in changed_fields:
+            changed_fields.append("exclusivePaths")
+
     if "gates" in mut:
         gates_mut = mut["gates"]
         if not isinstance(gates_mut, Mapping):
@@ -3309,12 +3774,16 @@ def revise_blueprint(
             raise ValueError("bad_model_override")
         catalog = models if models is not None else updated.get("availableModels")
         new_mo = dict(updated.get("modelOverrides") or {})
-        active_plan_roles = set((updated.get("plan") or {}).keys())
+        active_worker_roles = set((updated.get("exclusivePaths") or {}).keys())
         for raw_role, raw_model in raw_mo.items():
             if not isinstance(raw_role, str):
                 raise ValueError("bad_model_override")
             role_name = raw_role.strip().lower()
-            if (role_name not in ROLES and role_name != "zcode") or (active_plan_roles and role_name not in active_plan_roles):
+            if (
+                (role_name not in ROLES and role_name != "zcode")
+                or (allowed_set is not None and role_name not in allowed_set)
+                or (role_name not in active_worker_roles)
+            ):
                 raise ValueError("bad_model_override")
             if raw_model is None or (isinstance(raw_model, str) and not raw_model.strip()):
                 if role_name in new_mo:
@@ -3329,14 +3798,13 @@ def revise_blueprint(
                     changed_fields.append("modelOverrides")
         updated["modelOverrides"] = new_mo
 
-    # Prune modelOverrides for roles no longer in active plan
-    active_roles = set((updated.get("plan") or {}).keys())
-    if active_roles:
-        pruned_mo = {k: v for k, v in (updated.get("modelOverrides") or {}).items() if k in active_roles}
-        if pruned_mo != (updated.get("modelOverrides") or {}):
-            updated["modelOverrides"] = pruned_mo
-            if "modelOverrides" not in changed_fields:
-                changed_fields.append("modelOverrides")
+    # Prune modelOverrides for roles no longer in active worker exclusivePaths (excludes read-only lead)
+    active_roles = set((updated.get("exclusivePaths") or {}).keys())
+    pruned_mo = {k: v for k, v in (updated.get("modelOverrides") or {}).items() if k in active_roles}
+    if pruned_mo != (updated.get("modelOverrides") or {}):
+        updated["modelOverrides"] = pruned_mo
+        if "modelOverrides" not in changed_fields:
+            changed_fields.append("modelOverrides")
 
     previous_efforts = dict(updated.get("effortOverrides") or {})
     enabled_models = updated.get("modelOverrides") or {}
@@ -3350,8 +3818,12 @@ def revise_blueprint(
         raw_efforts = mut["effortOverrides"]
         if not isinstance(raw_efforts, Mapping):
             raise ValueError("bad_effort_override")
-        role_catalog = ((models or {}).get("roles") or {}) if isinstance(models, Mapping) else {}
-        for role, effort in raw_efforts.items():
+        catalog_for_effort = models if models is not None else updated.get("availableModels")
+        role_catalog = ((catalog_for_effort or {}).get("roles") or {}) if isinstance(catalog_for_effort, Mapping) else {}
+        for raw_role, effort in raw_efforts.items():
+            if not isinstance(raw_role, str):
+                raise ValueError("bad_effort_override")
+            role = raw_role.strip().lower()
             if role not in active_roles:
                 raise ValueError("bad_effort_override")
             if effort is None or effort == "":
@@ -3387,7 +3859,8 @@ def revise_blueprint(
                 if not txt:
                     continue
                 entry: dict[str, Any] = {"text": txt, "revision": current_rev + 1}
-                if isinstance(item.get("role"), str) and item["role"].strip().lower() in ROLES:
+                valid_comment_roles = allowed_set if allowed_set is not None else ROLES
+                if isinstance(item.get("role"), str) and item["role"].strip().lower() in valid_comment_roles:
                     entry["role"] = item["role"].strip().lower()
                 if isinstance(item.get("target"), str) and item["target"].strip():
                     entry["target"] = sanitize_draft_text(item["target"], max_chars=80)

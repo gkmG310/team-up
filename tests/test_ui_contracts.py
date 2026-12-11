@@ -1615,6 +1615,1192 @@ class UiContractHttpTests(unittest.TestCase):
         self.assertEqual(st_stale_sub, 409)
         self.assertEqual(body_stale_sub["code"], "discussion_state_stale")
 
+    def test_lead_blueprint_auto_complexity_and_role_filtering(self) -> None:
+        from trisession import lead_router
+        for sub in ("src", "window", "tests"):
+            (self.root / "repo" / sub).mkdir(parents=True, exist_ok=True)
+
+        # Capability advertised in /api/ops/status
+        st_ops, ops_body = self._request("GET", "/api/ops/status")
+        self.assertEqual(st_ops, 200)
+        self.assertTrue(ops_body["capabilities"]["leadBlueprint"]["wired"])
+
+        # L0 short backend demand -> dual strategy, gate2/gate3 off
+        st0, b0 = self._request("POST", "/api/lead/blueprint", {
+            "prompt": "修复后端接口时间戳格式",
+            "project_id": self.project["project_id"],
+            "lead_role": "codex",
+        })
+        self.assertEqual(st0, 200, b0)
+        bp0 = b0["blueprint"]
+        self.assertEqual(bp0["complexityTier"], "L0")
+        self.assertEqual(bp0["strategyId"], "dual")
+        self.assertTrue(bp0["gates"]["gate1"])
+        self.assertFalse(bp0["gates"]["gate2"])
+        self.assertFalse(bp0["gates"]["gate3"])
+        self.assertTrue(bp0["gates"]["gate4"])
+        self.assertEqual(bp0["blueprintDigest"], lead_router.compute_blueprint_digest(bp0))
+        self.assertEqual(set(bp0["executionModes"].keys()), set(bp0["exclusivePaths"].keys()))
+        self.assertTrue(all(v == "cli" for v in bp0["executionModes"].values()))
+        self.assertNotIn("kimiwork", bp0["plan"])
+
+        # L0 short frontend demand -> dual strategy with gate2 UI gate enabled automatically
+        st0_ui, b0_ui = self._request("POST", "/api/lead/blueprint", {
+            "prompt": "修复前端界面清除按钮",
+            "project_id": self.project["project_id"],
+            "lead_role": "codex",
+        })
+        self.assertEqual(st0_ui, 200, b0_ui)
+        self.assertEqual(b0_ui["blueprint"]["complexityTier"], "L0")
+        self.assertEqual(b0_ui["blueprint"]["strategyId"], "dual")
+        self.assertTrue(b0_ui["blueprint"]["gates"]["gate2"])
+        self.assertFalse(b0_ui["blueprint"]["gates"]["gate3"])
+
+        # L1 medium demand -> multi strategy, gate3 on
+        st1, b1 = self._request("POST", "/api/lead/blueprint", {
+            "prompt": "为任务详情页增加按时间范围筛选与导出 CSV 报表的功能，并补齐单元测试与接口文档",
+            "project_id": self.project["project_id"],
+            "lead_role": "codex",
+        })
+        self.assertEqual(st1, 200, b1)
+        bp1 = b1["blueprint"]
+        self.assertEqual(bp1["complexityTier"], "L1")
+        self.assertEqual(bp1["strategyId"], "multi")
+        self.assertTrue(bp1["gates"]["gate3"])
+
+        # L2 complex fullstack demand -> multi strategy, gate2 & gate3 on, never suggests kimiwork
+        st2, b2 = self._request("POST", "/api/lead/blueprint", {
+            "prompt": "重构前端工作台页面与弹窗样式，同时新增后端 API 鉴权接口与数据库 schema 迁移架构",
+            "project_id": self.project["project_id"],
+            "lead_role": "codex",
+        })
+        self.assertEqual(st2, 200, b2)
+        bp2 = b2["blueprint"]
+        self.assertEqual(bp2["complexityTier"], "L2")
+        self.assertEqual(bp2["strategyId"], "multi")
+        self.assertTrue(bp2["gates"]["gate2"])
+        self.assertTrue(bp2["gates"]["gate3"])
+        for strat in bp2["strategies"]:
+            self.assertNotIn("kimiwork", strat["plan"])
+            for role_id in strat["exclusivePaths"]:
+                self.assertIn(role_id, SUPPORTED_ROLES)
+
+        # Explicit zcode mention -> zcode included once (no duplicate insertion bug)
+        st_z, bz = self._request("POST", "/api/lead/blueprint", {
+            "prompt": "请安排 zcode 和 dsh 一起实现缓存层重构与压测脚本",
+            "project_id": self.project["project_id"],
+            "lead_role": "codex",
+        })
+        self.assertEqual(st_z, 200, bz)
+        bpz = bz["blueprint"]
+        self.assertIn("zcode", bpz["exclusivePaths"])
+        self.assertIn("dsh", bpz["exclusivePaths"])
+        multi_s = next(s for s in bpz["strategies"] if s["id"] == "multi")
+        self.assertEqual(list(multi_s["exclusivePaths"].keys()).count("zcode"), 1)
+
+        # Non-git proj-default supports read-only blueprint preview (200), but propose fails cleanly (400)
+        from unittest.mock import patch
+        with patch.object(self.app.runtime, "resolve_head_commit", side_effect=RuntimeError("not a git repo")):
+            st_def, bdef = self._request("POST", "/api/lead/blueprint", {
+                "prompt": "给工作台加个快捷键说明",
+                "project_id": "proj-default",
+                "lead_role": "codex",
+            })
+            self.assertEqual(st_def, 200, bdef)
+            self.assertEqual(bdef["blueprint"]["baseCommit"], "")
+            st_def_prop, err_def_prop = self._request("POST", "/api/drafts/propose", {
+                "projectId": "proj-default",
+                "title": bdef["blueprint"]["title"],
+                "scope": bdef["blueprint"]["scope"],
+                "plan": bdef["blueprint"]["plan"],
+                "exclusivePaths": bdef["blueprint"]["exclusivePaths"],
+                "leadRole": bdef["blueprint"]["leadRole"],
+                "blueprintId": bdef["blueprint"]["blueprintId"],
+                "revision": bdef["blueprint"]["revision"],
+                "expectedRevision": bdef["blueprint"]["revision"],
+                "blueprintDigest": bdef["blueprint"]["blueprintDigest"],
+            })
+            self.assertEqual(st_def_prop, 400)
+            self.assertEqual(err_def_prop["code"], "invalid_workspace_repo")
+
+        # Unknown field / empty prompt rejected cleanly
+        st_unk, body_unk = self._request("POST", "/api/lead/blueprint", {
+            "prompt": "ok", "project_id": self.project["project_id"], "evil": 1,
+        })
+        self.assertEqual(st_unk, 400)
+        self.assertEqual(body_unk["code"], "unknown_field")
+        st_empty, body_empty = self._request("POST", "/api/lead/blueprint", {
+            "prompt": "   ", "project_id": self.project["project_id"],
+        })
+        self.assertEqual(st_empty, 400)
+        self.assertEqual(body_empty["code"], "blueprint_prompt_required")
+
+    def test_lead_blueprint_revise_concurrency_overrides_and_propose_integrity(self) -> None:
+        from unittest.mock import patch
+        for sub in ("src", "window", "tests"):
+            (self.root / "repo" / sub).mkdir(parents=True, exist_ok=True)
+
+        mock_catalog = {
+            "ok": True,
+            "roles": {
+                r: {
+                    "defaultModel": "m-default",
+                    "selectedModel": "m-default",
+                    "supportsCliOverride": r != "zcode",
+                    "supportsEffortOverride": True,
+                    "stale": False,
+                    "availableModels": [
+                        {"id": "m-default", "displayName": "默认", "supportedEfforts": ["low", "medium", "high"]},
+                        {"id": "m-fast", "displayName": "高速", "supportedEfforts": ["low", "high"]},
+                    ],
+                }
+                for r in SUPPORTED_ROLES
+            },
+        }
+        with patch.object(self.app.quota_bridge, "get_models", return_value=mock_catalog):
+            st_c, bc = self._request("POST", "/api/lead/blueprint", {
+                "prompt": "重构前端卡片布局并新增后端接口与数据库迁移方案",
+                "project_id": self.project["project_id"],
+                "lead_role": "codex",
+            })
+            self.assertEqual(st_c, 200, bc)
+            bp = bc["blueprint"]
+            bp_id = bp["blueprintId"]
+            self.assertEqual(bp["revision"], 1)
+            self.assertEqual(bp["strategyId"], "multi")
+
+            # 1. Switch strategy multi -> dual (v1 -> v2)
+            st_r1, br1 = self._request("POST", "/api/lead/blueprint/revise", {
+                "blueprintId": bp_id,
+                "expectedRevision": 1,
+                "strategyId": "dual",
+            })
+            self.assertEqual(st_r1, 200, br1)
+            bp = br1["blueprint"]
+            self.assertEqual(bp["revision"], 2)
+            self.assertEqual(bp["strategyId"], "dual")
+            self.assertIn("strategyId", br1["diffSummary"]["changedFields"])
+
+            # 2. Switch back to multi + toggle gate2 + switch leadRole to antigravity (v2 -> v3)
+            st_r2, br2 = self._request("POST", "/api/lead/blueprint/revise", {
+                "blueprintId": bp_id,
+                "expectedRevision": 2,
+                "strategyId": "multi",
+                "leadRole": "antigravity",
+                "mutations": {"gates": {"gate2": False}},
+            })
+            self.assertEqual(st_r2, 200, br2)
+            bp = br2["blueprint"]
+            self.assertEqual(bp["revision"], 3)
+            self.assertEqual(bp["leadRole"], "antigravity")
+            self.assertFalse(bp["gates"]["gate2"])
+            self.assertNotIn("kimiwork", bp["plan"])
+
+            # 3. Hard gate disable -> 403 hard_gate_cannot_be_disabled
+            st_hg, bhg = self._request("POST", "/api/lead/blueprint/revise", {
+                "blueprintId": bp_id,
+                "expectedRevision": 3,
+                "mutations": {"gates": {"gate1": False}},
+            })
+            self.assertEqual(st_hg, 403)
+            self.assertEqual(bhg["code"], "hard_gate_cannot_be_disabled")
+
+            # 4. Stale expectedRevision -> 409 blueprint_revision_conflict with currentRevision
+            st_conf, bconf = self._request("POST", "/api/lead/blueprint/revise", {
+                "blueprintId": bp_id,
+                "expectedRevision": 1,
+                "strategyId": "dual",
+            })
+            self.assertEqual(st_conf, 409)
+            self.assertEqual(bconf["code"], "blueprint_revision_conflict")
+            self.assertEqual(bconf["currentRevision"], 3)
+
+            # 5. Model + effort overrides + inlineComments (v3 -> v4), invalid model -> 400
+            workers = [w for w in bp["exclusivePaths"].keys() if w != "zcode"]
+            self.assertGreaterEqual(len(workers), 2)
+            w0 = workers[0]
+            st_badm, bbadm = self._request("POST", "/api/lead/blueprint/revise", {
+                "blueprintId": bp_id,
+                "expectedRevision": 3,
+                "mutations": {"modelOverrides": {w0: "nonexistent-model"}},
+            })
+            self.assertEqual(st_badm, 400)
+            self.assertEqual(bbadm["code"], "bad_model_override")
+
+            st_r3, br3 = self._request("POST", "/api/lead/blueprint/revise", {
+                "blueprintId": bp_id,
+                "expectedRevision": 3,
+                "inlineComments": [{"text": "务必保留现有错误码兼容性", "role": w0}],
+                "mutations": {
+                    "modelOverrides": {w0: "m-fast"},
+                    "effortOverrides": {w0: "high"},
+                },
+            })
+            self.assertEqual(st_r3, 200, br3)
+            bp = br3["blueprint"]
+            self.assertEqual(bp["revision"], 4)
+            self.assertEqual(bp["modelOverrides"][w0], "m-fast")
+            self.assertEqual(bp["effortOverrides"][w0], "high")
+
+            # 6. workerRoles removal (v4 -> v5)
+            keep_workers = [w0]
+            st_r4, br4 = self._request("POST", "/api/lead/blueprint/revise", {
+                "blueprintId": bp_id,
+                "expectedRevision": 4,
+                "mutations": {"workerRoles": keep_workers},
+            })
+            self.assertEqual(st_r4, 200, br4)
+            bp = br4["blueprint"]
+            self.assertEqual(bp["revision"], 5)
+            self.assertEqual(list(bp["exclusivePaths"].keys()), [w0])
+
+            # 7. Propose security checks: cross-project, stale rev, tampered plan/paths/gates, bakeoff mix
+            base_propose = {
+                "projectId": self.project["project_id"],
+                "title": bp["title"],
+                "scope": bp["scope"],
+                "plan": bp["plan"],
+                "exclusivePaths": bp["exclusivePaths"],
+                "baseCommit": bp["baseCommit"],
+                "leadRole": bp["leadRole"],
+                "blueprintId": bp_id,
+                "revision": bp["revision"],
+                "expectedRevision": bp["revision"],
+                "blueprintDigest": bp["blueprintDigest"],
+                "modelOverrides": bp["modelOverrides"],
+                "effortOverrides": bp["effortOverrides"],
+                "workflow": {
+                    "complexityTier": bp["complexityTier"],
+                    "strategyId": bp["strategyId"],
+                    "gates": bp["gates"],
+                    "maxReviewRounds": bp["maxReviewRounds"],
+                },
+            }
+
+            st_xp, bxp = self._request("POST", "/api/drafts/propose", {**base_propose, "projectId": self.project2["project_id"]})
+            self.assertEqual(st_xp, 409)
+            self.assertEqual(bxp["code"], "project_id_mismatch")
+
+            st_sr, bsr = self._request("POST", "/api/drafts/propose", {**base_propose, "revision": 4, "expectedRevision": 4})
+            self.assertEqual(st_sr, 409)
+            self.assertEqual(bsr["code"], "blueprint_revision_conflict")
+
+            st_td, btd = self._request("POST", "/api/drafts/propose", {**base_propose, "blueprintDigest": "f" * 64})
+            self.assertEqual(st_td, 409)
+            self.assertEqual(btd["code"], "blueprint_revision_conflict")
+
+            st_tp, btp = self._request("POST", "/api/drafts/propose", {**base_propose, "exclusivePaths": {w0: ["*"]}})
+            self.assertEqual(st_tp, 409)
+            self.assertEqual(btp["code"], "blueprint_revision_conflict")
+
+            st_tw, btw = self._request("POST", "/api/drafts/propose", {
+                **base_propose,
+                "workflow": {**base_propose["workflow"], "gates": {**bp["gates"], "gate2": True}},
+            })
+            self.assertEqual(st_tw, 409)
+            self.assertEqual(btw["code"], "blueprint_revision_conflict")
+
+            st_bm, bbm = self._request("POST", "/api/drafts/propose", {**base_propose, "taskKind": "bakeoff"})
+            self.assertEqual(st_bm, 400)
+            self.assertEqual(bbm["code"], "invalid_blueprint_task_kind")
+
+            # 8. TOCTOU test: revise blueprint while propose is inside resolve_head_commit -> atomic 409
+            entered_git = threading.Event()
+            release_git = threading.Event()
+            orig_resolve = self.app.runtime.resolve_head_commit
+
+            def _slow_resolve(repo_path: Path) -> str:
+                entered_git.set()
+                release_git.wait(timeout=4.0)
+                return orig_resolve(repo_path)
+
+            toctou_out: list[tuple[int, dict[str, object]]] = []
+            self.app.runtime.resolve_head_commit = _slow_resolve  # type: ignore[method-assign]
+            try:
+                th = threading.Thread(
+                    target=lambda: toctou_out.append(self._request("POST", "/api/drafts/propose", base_propose)),
+                    daemon=True,
+                )
+                th.start()
+                self.assertTrue(entered_git.wait(timeout=3.0))
+                st_r5, br5 = self._request("POST", "/api/lead/blueprint/revise", {
+                    "blueprintId": bp_id,
+                    "expectedRevision": 5,
+                    "inlineComments": ["并发新增备注"],
+                })
+                self.assertEqual(st_r5, 200)
+                bp = br5["blueprint"]
+                release_git.set()
+                th.join(timeout=5.0)
+            finally:
+                self.app.runtime.resolve_head_commit = orig_resolve  # type: ignore[method-assign]
+
+            self.assertEqual(len(toctou_out), 1)
+            self.assertEqual(toctou_out[0][0], 409)
+            self.assertEqual(toctou_out[0][1]["code"], "blueprint_revision_conflict")
+            self.assertEqual(self.store.list_runs(project_id=self.project["project_id"]), [])
+
+            # 9. Valid propose at v6 -> 200, skips coordinator lead card, forwards overrides + inlineComments + workflow
+            final_propose = {
+                **base_propose,
+                "revision": bp["revision"],
+                "expectedRevision": bp["revision"],
+                "blueprintDigest": bp["blueprintDigest"],
+            }
+            st_ok, bok = self._request("POST", "/api/drafts/propose", final_propose)
+            self.assertEqual(st_ok, 200, bok)
+            det = self.store.get_run_detail(bok["taskRef"])
+            self.assertIsNotNone(det)
+            self.assertEqual([c["cardId"] for c in det["cards"]], [f"card-{w0}"])
+            self.assertNotIn("card-antigravity", [c["cardId"] for c in det["cards"]])
+            # Inspect DB card overrides & summary remarks directly
+            with self.store._read() as conn:
+                trow = conn.execute(
+                    "SELECT summary, model_overrides_json, effort_overrides_json FROM tasks WHERE card_id = ?",
+                    (f"card-{w0}",),
+                ).fetchone()
+                self.assertIn("务必保留现有错误码兼容性", trow["summary"])
+                self.assertIn("并发新增备注", trow["summary"])
+                self.assertEqual(json.loads(trow["model_overrides_json"]).get(w0), "m-fast")
+                self.assertEqual(json.loads(trow["effort_overrides_json"]).get(w0), "high")
+            self.store.cancel_run(bok["taskRef"])
+
+    def test_unified_natural_composer_routing_js_contract(self) -> None:
+        import subprocess
+        html_src = (REPO / "window" / "kimi_vendor" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('class="composer-mode-control approval-tier-control" hidden', html_src)
+        self.assertIn('<option value="dispatch" selected>直接派工</option>', html_src)
+
+        wb_src = (REPO / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+        start_idx = wb_src.index("const EXPLICIT_READONLY_HOLD_RE =")
+        end_idx = wb_src.index("\n  async function handleChatSend()", start_idx)
+        router_src = wb_src[start_idx:end_idx]
+
+        node_script = (
+            router_src + "\n"
+            "const cases = {\n"
+            "  l0: resolveNaturalComposerRoute('修复顶部搜索框按钮', {}),\n"
+            "  l2: resolveNaturalComposerRoute('重构前端页面与后端鉴权架构', {}),\n"
+            "  discussExplicit: resolveNaturalComposerRoute('先别派工，先讨论一下限流方案', {}),\n"
+            "  discussFollowup: resolveNaturalComposerRoute('那我们选方案A吧', { activeTask: { events: [{ kind: 'lead-discuss', mode: 'discuss' }] } }),\n"
+            "  discussToBlueprint: resolveNaturalComposerRoute('直接生成行动方案', { activeTask: { events: [{ kind: 'lead-discuss', mode: 'discuss' }] } }),\n"
+            "  bakeoffExplicit: resolveNaturalComposerRoute('做一个多端比稿对比缓存方案', {}),\n"
+            "  liveTask: resolveNaturalComposerRoute('先讨论一下这个报错', { isLiveTask: true }),\n"
+            "  afterBlueprint: resolveNaturalComposerRoute('补充一下权限校验', { activeTask: { events: [{ kind: 'lead-discuss', mode: 'discuss' }, { kind: 'action-plan' }] } }),\n"
+            "};\n"
+            "console.log(JSON.stringify(cases));\n"
+        )
+        cp = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=True)
+        out = json.loads(cp.stdout.strip())
+        self.assertEqual(out["l0"], "dispatch")
+        self.assertEqual(out["l2"], "dispatch")
+        self.assertEqual(out["discussExplicit"], "discuss")
+        self.assertEqual(out["discussFollowup"], "discuss")
+        self.assertEqual(out["discussToBlueprint"], "dispatch")
+        self.assertEqual(out["bakeoffExplicit"], "bakeoff")
+        self.assertEqual(out["liveTask"], "dispatch")
+        self.assertEqual(out["afterBlueprint"], "dispatch")
+
+    def test_blueprint_adversarial_a_and_b_regressions(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+
+        # B/P0-1 + B/P2-9: locked discussion cannot be deadlocked by EXPLICIT_BLUEPRINT_INTENT_RE;
+        # coding prompts with "只比较 JSON" are NOT hijacked; "不先讨论了，直接生成行动方案" routes to blueprint.
+        wb_src = (REPO / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+        start_idx = wb_src.index("const EXPLICIT_READONLY_HOLD_RE =")
+        end_idx = wb_src.index("\n  async function handleChatSend()", start_idx)
+        router_src = wb_src[start_idx:end_idx]
+        node_script = (
+            router_src + "\n"
+            "const lockedTask = { discussionId: 'disc-1', discussionStates: { 'disc-1': { dispatchLocked: true } }, events: [{ kind: 'action-plan' }] };\n"
+            "console.log(JSON.stringify({\n"
+            "  lockedBlueprintBypass: resolveNaturalComposerRoute('直接生成行动方案', { activeTask: lockedTask }),\n"
+            "  lockedUnlockPhrase: resolveNaturalComposerRoute('可以派工了', { activeTask: lockedTask }),\n"
+            "  codingCompareJson: resolveNaturalComposerRoute('写一个只比较 JSON 结构的工具函数', {}),\n"
+            "  overrideToBlueprint: resolveNaturalComposerRoute('不先讨论了，直接生成行动方案', {}),\n"
+            "}));\n"
+        )
+        cp = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=True)
+        js_res = json.loads(cp.stdout.strip())
+        self.assertEqual(js_res["lockedBlueprintBypass"], "discuss")
+        self.assertEqual(js_res["lockedUnlockPhrase"], "discuss")
+        self.assertEqual(js_res["codingCompareJson"], "dispatch")
+        self.assertEqual(js_res["overrideToBlueprint"], "dispatch")
+
+        for sub in ("src", "window", "tests"):
+            (self.root / "repo" / sub).mkdir(parents=True, exist_ok=True)
+
+        mock_catalog = {
+            "ok": True,
+            "roles": {
+                r: {
+                    "defaultModel": "m-default",
+                    "selectedModel": "m-default",
+                    "supportsCliOverride": r != "zcode",
+                    "supportsEffortOverride": True,
+                    "stale": False,
+                    "availableModels": [
+                        {"id": "m-default", "displayName": "默认", "supportedEfforts": ["low", "medium", "high"]},
+                        {"id": "m-fast", "displayName": "高速", "supportedEfforts": ["low", "high"]},
+                    ],
+                }
+                for r in SUPPORTED_ROLES
+            },
+        }
+        with patch.object(self.app.quota_bridge, "get_models", return_value=mock_catalog):
+            # A/P1-2: non-git project rejects --orphan (400 invalid_base_commit) and valid hex without git HEAD (409)
+            with patch.object(self.app.runtime, "resolve_head_commit", side_effect=RuntimeError("no git")):
+                st_opt, b_opt = self._request("POST", "/api/lead/blueprint", {
+                    "prompt": "修复后端接口", "project_id": "proj-default", "baseCommit": "--orphan",
+                })
+                self.assertEqual(st_opt, 400)
+                self.assertEqual(b_opt["code"], "invalid_base_commit")
+                st_hex, b_hex = self._request("POST", "/api/lead/blueprint", {
+                    "prompt": "修复后端接口", "project_id": "proj-default", "baseCommit": "a" * 40,
+                })
+                self.assertEqual(st_hex, 409)
+                self.assertEqual(b_hex["code"], "worktree_base_mismatch")
+
+            # Create blueprint on real project
+            st_bp, b_bp = self._request("POST", "/api/lead/blueprint", {
+                "prompt": "重构前端卡片布局并新增后端接口与数据库迁移方案",
+                "project_id": self.project["project_id"],
+                "lead_role": "codex",
+            })
+            self.assertEqual(st_bp, 200, b_bp)
+            bp = b_bp["blueprint"]
+            bp_id = bp["blueprintId"]
+
+            # A/P2-1: Read-only coordinator leadRole cannot receive modelOverrides; uppercase worker effort key works;
+            # A/P2-4: role="kimiwork" in inlineComments is stripped instead of persisted as unmatchable role
+            st_lead_ov, b_lead_ov = self._request("POST", "/api/lead/blueprint/revise", {
+                "blueprintId": bp_id,
+                "expectedRevision": 1,
+                "mutations": {"modelOverrides": {"codex": "m-fast"}},
+            })
+            self.assertEqual(st_lead_ov, 400)
+            self.assertEqual(b_lead_ov["code"], "bad_model_override")
+
+            w0 = next(iter(bp["exclusivePaths"].keys()))
+            st_uc, b_uc = self._request("POST", "/api/lead/blueprint/revise", {
+                "blueprintId": bp_id,
+                "expectedRevision": 1,
+                "inlineComments": [{"text": "全局备注检查", "role": "kimiwork"}],
+                "mutations": {
+                    "modelOverrides": {w0.upper(): "m-fast"},
+                    "effortOverrides": {w0.upper(): "high"},
+                },
+            })
+            self.assertEqual(st_uc, 200, b_uc)
+            bp = b_uc["blueprint"]
+            self.assertEqual(bp["modelOverrides"][w0], "m-fast")
+            self.assertEqual(bp["effortOverrides"][w0], "high")
+            self.assertNotIn("role", bp["inlineComments"][-1])
+
+            # A/P1-1: Malformed / falsy / float workflow.maxReviewRounds -> 409 (never 500, never bypass)
+            for bad_mrr in ("abc", [2], 0, False, 2.9):
+                st_mrr, b_mrr = self._request("POST", "/api/drafts/propose", {
+                    "projectId": self.project["project_id"],
+                    "blueprintId": bp_id,
+                    "expectedRevision": bp["revision"],
+                    "blueprintDigest": bp["blueprintDigest"],
+                    "workflow": {
+                        "complexityTier": bp["complexityTier"],
+                        "strategyId": bp["strategyId"],
+                        "gates": bp["gates"],
+                        "maxReviewRounds": bad_mrr,
+                    },
+                })
+                self.assertEqual(st_mrr, 409, f"bad_mrr={bad_mrr!r} got {st_mrr} {b_mrr}")
+                self.assertEqual(b_mrr["code"], "blueprint_revision_conflict")
+
+            # A/P2-2: bool revision, non-str blueprintId, conflicting alias keys -> 400
+            st_bool, b_bool = self._request("POST", "/api/drafts/propose", {
+                "projectId": self.project["project_id"],
+                "blueprintId": bp_id,
+                "expectedRevision": bp["revision"],
+                "revision": True,
+                "blueprintDigest": bp["blueprintDigest"],
+            })
+            self.assertEqual(st_bool, 400)
+            self.assertEqual(b_bool["code"], "invalid_blueprint_revision")
+
+            st_nstr, b_nstr = self._request("POST", "/api/drafts/propose", {
+                "projectId": self.project["project_id"],
+                "blueprintId": 12345,
+                "expectedRevision": bp["revision"],
+                "blueprintDigest": bp["blueprintDigest"],
+            })
+            self.assertEqual(st_nstr, 400)
+            self.assertEqual(b_nstr["code"], "invalid_blueprint_id")
+
+            st_alias, b_alias = self._request("POST", "/api/drafts/propose", {
+                "projectId": self.project["project_id"],
+                "blueprintId": "",
+                "blueprint_id": bp_id,
+                "expectedRevision": bp["revision"],
+                "blueprintDigest": bp["blueprintDigest"],
+            })
+            self.assertEqual(st_alias, 400)
+            self.assertEqual(b_alias["code"], "invalid_blueprint_id")
+
+            # A/P1-2: HEAD drift after blueprint creation -> 409 worktree_base_mismatch
+            with patch.object(self.app.runtime, "resolve_head_commit", return_value="b" * 40):
+                st_hd, b_hd = self._request("POST", "/api/drafts/propose", {
+                    "projectId": self.project["project_id"],
+                    "blueprintId": bp_id,
+                    "expectedRevision": bp["revision"],
+                    "blueprintDigest": bp["blueprintDigest"],
+                })
+                self.assertEqual(st_hd, 409)
+                self.assertEqual(b_hd["code"], "worktree_base_mismatch")
+
+            # A/P2-3 + B/P0-2 + A/P1-3: Minimal payload inherits stored title/scope, locks blueprint against revision,
+            # replays idempotently on same request_id, blocks cross-project request_id and new-request_id resubmission.
+            req_id = "start-idem-bp-0001"
+            st_sub, b_sub = self._request("POST", "/api/drafts/propose", {
+                "request_id": req_id,
+                "projectId": self.project["project_id"],
+                "blueprintId": bp_id,
+                "expectedRevision": bp["revision"],
+                "blueprintDigest": bp["blueprintDigest"],
+            })
+            self.assertEqual(st_sub, 200, b_sub)
+            det = self.store.get_run_detail(b_sub["taskRef"])
+            self.assertEqual(det["title"], bp["title"])
+            self.assertIn("重构前端卡片布局", det["scope"])
+
+            # Post-submit revise -> 409 blueprint_already_submitted
+            st_rev_after, b_rev_after = self._request("POST", "/api/lead/blueprint/revise", {
+                "blueprintId": bp_id,
+                "expectedRevision": bp["revision"],
+                "strategyId": "dual",
+            })
+            self.assertEqual(st_rev_after, 409)
+            self.assertEqual(b_rev_after["code"], "blueprint_already_submitted")
+
+            # Idempotent replay with same request_id + matching blueprint -> 200 same taskRef
+            st_rep, b_rep = self._request("POST", "/api/drafts/propose", {
+                "request_id": req_id,
+                "projectId": self.project["project_id"],
+                "blueprintId": bp_id,
+                "expectedRevision": bp["revision"],
+                "blueprintDigest": bp["blueprintDigest"],
+            })
+            self.assertEqual(st_rep, 200, b_rep)
+            self.assertEqual(b_rep["taskRef"], b_sub["taskRef"])
+
+            # Cross-project replay with same request_id -> 409 request_id_conflict
+            st_xreq, b_xreq = self._request("POST", "/api/drafts/propose", {
+                "request_id": req_id,
+                "projectId": self.project2["project_id"],
+                "blueprintId": bp_id,
+                "expectedRevision": bp["revision"],
+                "blueprintDigest": bp["blueprintDigest"],
+            })
+            self.assertEqual(st_xreq, 409)
+            self.assertEqual(b_xreq["code"], "request_id_conflict")
+
+            # New request_id reusing already-submitted blueprint -> 409 blueprint_already_submitted
+            st_dup, b_dup = self._request("POST", "/api/drafts/propose", {
+                "request_id": "start-idem-bp-0002",
+                "projectId": self.project["project_id"],
+                "blueprintId": bp_id,
+                "expectedRevision": bp["revision"],
+                "blueprintDigest": bp["blueprintDigest"],
+            })
+            self.assertEqual(st_dup, 409)
+            self.assertEqual(b_dup["code"], "blueprint_already_submitted")
+
+            self.store.cancel_run(b_sub["taskRef"])
+
+    def test_codex_optA_r1_regressions_readonly_real_paths_baseline_and_polling(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+        from teamupd.runtime import LocalWorktreeRuntime, _path_within_allowed, _run_git
+
+        wb_src = (REPO / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+
+        # P1-1: Explicit read-only / negated / hold-question prompts route to "discuss" BEFORE bakeoff/dispatch
+        start_idx = wb_src.index("const EXPLICIT_READONLY_HOLD_RE =")
+        end_idx = wb_src.index("\n  async function handleChatSend()", start_idx)
+        router_src = wb_src[start_idx:end_idx]
+        node_p11 = (
+            router_src + "\n"
+            "console.log(JSON.stringify({\n"
+            "  readonlyTypo: resolveNaturalComposerRoute('请只读检查 README 里的错别字，不要修改任何文件。', {}),\n"
+            "  holdBakeoffQ: resolveNaturalComposerRoute('先别派工，先讨论是否需要多端比稿', {}),\n"
+            "  askBakeoffQ: resolveNaturalComposerRoute('先讨论是否需要多端比稿', {}),\n"
+            "  realBakeoff: resolveNaturalComposerRoute('做一个多端比稿对比缓存方案', {}),\n"
+            "  realL0Write: resolveNaturalComposerRoute('只修改 README.md 首行', {}),\n"
+            "}));\n"
+        )
+        r11 = json.loads(subprocess.run(["node", "-e", node_p11], capture_output=True, text=True, check=True).stdout.strip())
+        self.assertEqual(r11["readonlyTypo"], "discuss")
+        self.assertEqual(r11["holdBakeoffQ"], "discuss")
+        self.assertEqual(r11["askBakeoffQ"], "discuss")
+        self.assertEqual(r11["realBakeoff"], "bakeoff")
+        self.assertEqual(r11["realL0Write"], "dispatch")
+        # Blueprint execution always binds to explicit confirmation (no prose-adverb auto-submit)
+        self.assertIn("const needsPlanReview = activeTier === \"strict\" || Boolean(composed.blueprintId);", wb_src)
+
+        # P1-2: Real isolated single-file git repo (README.md only) -> blueprint assigns real ["README.md"],
+        # NEVER fake src/worktrees/*_slice_1.py, passes real _path_within_allowed, AND preserves long tail constraints.
+        single_repo = self.root / "readme_only_repo"
+        single_repo.mkdir(parents=True, exist_ok=True)
+        (single_repo / "README.md").write_text("# Old Title\nBody\n", encoding="utf-8")
+        _run_git(single_repo, "init", "-b", "main")
+        _run_git(single_repo, "config", "user.email", "t@example.com")
+        _run_git(single_repo, "config", "user.name", "Test")
+        _run_git(single_repo, "add", "README.md")
+        _run_git(single_repo, "commit", "-m", "init")
+        real_rt = LocalWorktreeRuntime()
+        real_head = real_rt.resolve_head_commit(single_repo)
+        p_readme = self.store.create_project(name="ReadmeOnly", workspace_path=str(single_repo))
+
+        long_prompt = (
+            "只修改 README.md 首行标题，不要改动其它段落。"
+            + ("保持现有文档结构与章节编号清晰一致，" * 10)
+            + "尾部硬约束：TAIL_MUST_PRESERVE_9911 必须保留。"
+        )
+        with patch.object(self.app.runtime, "resolve_head_commit", return_value=real_head):
+            st_r, br = self._request("POST", "/api/lead/blueprint", {
+                "prompt": long_prompt,
+                "project_id": p_readme["project_id"],
+                "lead_role": "codex",
+            })
+            self.assertEqual(st_r, 200, br)
+            bp_r = br["blueprint"]
+            self.assertTrue(bp_r["pathsResolved"])
+            self.assertEqual(bp_r["strategyId"], "dual")
+            workers_r = list(bp_r["exclusivePaths"].keys())
+            self.assertEqual(len(workers_r), 1)
+            self.assertEqual(bp_r["exclusivePaths"][workers_r[0]], ["README.md"])
+            self.assertTrue(_path_within_allowed("README.md", bp_r["exclusivePaths"][workers_r[0]]))
+            for paths in bp_r["exclusivePaths"].values():
+                for p in paths:
+                    self.assertNotIn("src/worktrees/", p)
+
+            # Propose and confirm card summary preserves tail constraint TAIL_MUST_PRESERVE_9911
+            st_sub, b_sub = self._request("POST", "/api/drafts/propose", {
+                "projectId": p_readme["project_id"],
+                "blueprintId": bp_r["blueprintId"],
+                "expectedRevision": bp_r["revision"],
+                "blueprintDigest": bp_r["blueprintDigest"],
+            })
+            self.assertEqual(st_sub, 200, b_sub)
+            with self.store._read() as conn:
+                row = conn.execute(
+                    "SELECT summary, paths_json FROM tasks WHERE run_id = (SELECT run_id FROM runs WHERE task_ref = ?)",
+                    (b_sub["taskRef"],),
+                ).fetchone()
+                self.assertEqual(json.loads(row["paths_json"]), ["README.md"])
+                self.assertIn("TAIL_MUST_PRESERVE_9911", row["summary"])
+            self.store.cancel_run(b_sub["taskRef"])
+
+        # P1-2b: Editable exclusivePaths in revise_blueprint (real paths resolved + overlap rejected 409)
+        for sub in ("src", "window", "tests"):
+            (self.root / "repo" / sub).mkdir(parents=True, exist_ok=True)
+        st_amb, b_amb = self._request("POST", "/api/lead/blueprint", {
+            "prompt": "优化后端接口性能并升级前端交互体验与测试覆盖",
+            "project_id": self.project["project_id"],
+            "lead_role": "codex",
+        })
+        self.assertEqual(st_amb, 200, b_amb)
+        bp_amb = b_amb["blueprint"]
+        self.assertFalse(bp_amb["pathsResolved"])
+        w_list = list(bp_amb["exclusivePaths"].keys())
+        self.assertGreaterEqual(len(w_list), 2)
+        for paths in bp_amb["exclusivePaths"].values():
+            for p in paths:
+                self.assertNotIn("src/worktrees/", p)
+        # Overlap rejected 409
+        st_ov, b_ov = self._request("POST", "/api/lead/blueprint/revise", {
+            "blueprintId": bp_amb["blueprintId"],
+            "expectedRevision": 1,
+            "mutations": {"exclusivePaths": {w_list[0]: ["src"], w_list[1]: ["src/app.py"]}},
+        })
+        self.assertEqual(st_ov, 409)
+        self.assertEqual(b_ov["code"], "cli_write_paths_overlap")
+        # Disjoint user-confirmed paths succeed and flip pathsResolved -> True
+        st_ed, b_ed = self._request("POST", "/api/lead/blueprint/revise", {
+            "blueprintId": bp_amb["blueprintId"],
+            "expectedRevision": 1,
+            "mutations": {"exclusivePaths": {w_list[0]: ["src/auth.py"], w_list[1]: ["window/app.js"]}},
+        })
+        self.assertEqual(st_ed, 200, b_ed)
+        self.assertTrue(b_ed["blueprint"]["pathsResolved"])
+        self.assertEqual(b_ed["blueprint"]["exclusivePaths"][w_list[0]], ["src/auth.py"])
+
+        # P1-3: Blueprint preview created with empty baseCommit CANNOT be submitted even after git HEAD recovers
+        with patch.object(self.app.runtime, "resolve_head_commit", side_effect=RuntimeError("temp git err")):
+            st_eb, b_eb = self._request("POST", "/api/lead/blueprint", {
+                "prompt": "修复 src/app.py 异常处理",
+                "project_id": self.project["project_id"],
+                "lead_role": "codex",
+            })
+            self.assertEqual(st_eb, 200)
+            self.assertEqual(b_eb["blueprint"]["baseCommit"], "")
+        # Now HEAD recovers -> submitting empty-baseline blueprint must fail 409 blueprint_missing_base_commit
+        st_eb_sub, b_eb_sub = self._request("POST", "/api/drafts/propose", {
+            "projectId": self.project["project_id"],
+            "blueprintId": b_eb["blueprint"]["blueprintId"],
+            "expectedRevision": b_eb["blueprint"]["revision"],
+            "blueprintDigest": b_eb["blueprint"]["blueprintDigest"],
+        })
+        self.assertEqual(st_eb_sub, 409)
+        self.assertEqual(b_eb_sub["code"], "blueprint_missing_base_commit")
+
+        # P1-4 + P2: Real workbench.js verification of unknown-outcome catch polling & hidden newCopy for blueprints
+        self.assertIn('value.code === "draft_not_found"', wb_src)
+        self.assertIn("if (task?.archived || !draft?.title || draft?.blueprintId)", wb_src)
+        # Ensure catch block in submitDraft does NOT call restoreBlueprintReview
+        catch_start = wb_src.index("} catch (_) {\n      if (task) task.statusNote = \"网络波动")
+        catch_end = wb_src.index("} finally {", catch_start)
+        self.assertNotIn("restoreBlueprintReview", wb_src[catch_start:catch_end])
+
+    def test_codex_optA_r2_regressions_readonly_ref_paths_spaced_and_inflight_reconcile(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+        from teamupd.runtime import LocalWorktreeRuntime, _path_within_allowed, _run_git
+
+        wb_src = (REPO / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+
+        # R2/P1-1: Clause-level negated/readonly intent routes to "discuss" (Turbo zero-write)
+        start_idx = wb_src.index("const EXPLICIT_READONLY_HOLD_RE =")
+        end_idx = wb_src.index("\n  async function handleChatSend()", start_idx)
+        router_src = wb_src[start_idx:end_idx]
+        node_p11 = (
+            router_src + "\n"
+            "console.log(JSON.stringify({\n"
+            "  dontEditIt: resolveNaturalComposerRoute('请检查 README.md，不要修改它。', {}),\n"
+            "  dontEditReadme: resolveNaturalComposerRoute('请查看 README.md，不要修改 README.md。', {}),\n"
+            "  inspectOnly: resolveNaturalComposerRoute('帮我检查一下 README.md 有没有错别字', {}),\n"
+            "  refAndWrite: resolveNaturalComposerRoute('参考 docs/template.md，只改 README.md', {}),\n"
+            "  writeAffDontEditIt: hasAffirmativeWriteIntent('请检查 README.md，不要修改它。'),\n"
+            "  writeAffRefAndWrite: hasAffirmativeWriteIntent('参考 docs/template.md，只改 README.md'),\n"
+            "}));\n"
+        )
+        r11 = json.loads(subprocess.run(["node", "-e", node_p11], capture_output=True, text=True, check=True).stdout.strip())
+        self.assertEqual(r11["dontEditIt"], "discuss")
+        self.assertEqual(r11["dontEditReadme"], "discuss")
+        self.assertEqual(r11["inspectOnly"], "discuss")
+        self.assertEqual(r11["refAndWrite"], "dispatch")
+        self.assertFalse(r11["writeAffDontEditIt"])
+        self.assertTrue(r11["writeAffRefAndWrite"])
+
+        # R2/P1-2: Real isolated repo with docs/template.md, README.md, and space-named ui/Button View.tsx
+        r2_repo = self.root / "r2_paths_repo"
+        (r2_repo / "docs").mkdir(parents=True, exist_ok=True)
+        (r2_repo / "ui").mkdir(parents=True, exist_ok=True)
+        (r2_repo / "README.md").write_text("# Old\n", encoding="utf-8")
+        (r2_repo / "docs" / "template.md").write_text("# Template\n", encoding="utf-8")
+        (r2_repo / "ui" / "Button View.tsx").write_text("export const ButtonView = () => null;\n", encoding="utf-8")
+        _run_git(r2_repo, "init", "-b", "main")
+        _run_git(r2_repo, "config", "user.email", "t@example.com")
+        _run_git(r2_repo, "config", "user.name", "Test")
+        _run_git(r2_repo, "add", ".")
+        _run_git(r2_repo, "commit", "-m", "init")
+        r2_head = LocalWorktreeRuntime().resolve_head_commit(r2_repo)
+        p_r2 = self.store.create_project(name="R2Paths", workspace_path=str(r2_repo))
+
+        with patch.object(self.app.runtime, "resolve_head_commit", return_value=r2_head):
+            # Reference file MUST NOT enter exclusivePaths
+            st_ref, b_ref = self._request("POST", "/api/lead/blueprint", {
+                "prompt": "参考 docs/template.md，只改 README.md",
+                "project_id": p_r2["project_id"],
+                "lead_role": "codex",
+            })
+            self.assertEqual(st_ref, 200, b_ref)
+            bp_ref = b_ref["blueprint"]
+            self.assertTrue(bp_ref["pathsResolved"])
+            all_ref_paths = [p for ps in bp_ref["exclusivePaths"].values() for p in ps]
+            self.assertEqual(all_ref_paths, ["README.md"])
+            self.assertFalse(_path_within_allowed("docs/template.md", all_ref_paths))
+            self.assertTrue(_path_within_allowed("README.md", all_ref_paths))
+
+            # Space-containing real target (both unquoted and quoted) preserved as ONE path, never split
+            for spaced_prompt in (
+                "修改 ui/Button View.tsx 的按钮颜色",
+                '修改 "ui/Button View.tsx" 的按钮颜色',
+            ):
+                st_sp, b_sp = self._request("POST", "/api/lead/blueprint", {
+                    "prompt": spaced_prompt,
+                    "project_id": p_r2["project_id"],
+                    "lead_role": "codex",
+                })
+                self.assertEqual(st_sp, 200, b_sp)
+                bp_sp = b_sp["blueprint"]
+                self.assertTrue(bp_sp["pathsResolved"], spaced_prompt)
+                sp_paths = [p for ps in bp_sp["exclusivePaths"].values() for p in ps]
+                self.assertEqual(sp_paths, ["ui/Button View.tsx"], spaced_prompt)
+                self.assertTrue(_path_within_allowed("ui/Button View.tsx", sp_paths))
+
+            # Non-existent space-containing path -> NEVER split and pathsResolved == False (human review)
+            st_miss, b_miss = self._request("POST", "/api/lead/blueprint", {
+                "prompt": "修改 ui/Missing View.tsx 的按钮颜色",
+                "project_id": p_r2["project_id"],
+                "lead_role": "codex",
+            })
+            self.assertEqual(st_miss, 200, b_miss)
+            bp_miss = b_miss["blueprint"]
+            self.assertFalse(bp_miss["pathsResolved"])
+            miss_paths = [p for ps in bp_miss["exclusivePaths"].values() for p in ps]
+            self.assertNotIn("ui/Missing", miss_paths)
+            self.assertNotIn("View.tsx", miss_paths)
+
+            # R2/P1-3a: Server-side in-flight propose tracking prevents premature 404 while resolve_head_commit runs
+            entered = threading.Event()
+            release = threading.Event()
+
+            def _slow_head(repo_path: Path) -> str:
+                entered.set()
+                release.wait(timeout=4.0)
+                return r2_head
+
+            req_inf = "start-inflight-r2-0001"
+            post_res: list[tuple[int, dict[str, object]]] = []
+            with patch.object(self.app.runtime, "resolve_head_commit", side_effect=_slow_head):
+                th = threading.Thread(
+                    target=lambda: post_res.append(self._request("POST", "/api/drafts/propose", {
+                        "request_id": req_inf,
+                        "projectId": p_r2["project_id"],
+                        "blueprintId": bp_ref["blueprintId"],
+                        "expectedRevision": bp_ref["revision"],
+                        "blueprintDigest": bp_ref["blueprintDigest"],
+                    })),
+                    daemon=True,
+                )
+                th.start()
+                self.assertTrue(entered.wait(timeout=3.0))
+                # While POST is still inside resolve_head_commit, GET /api/drafts/status returns 200 submitting (NOT 404!)
+                st_mid, b_mid = self._request("GET", f"/api/drafts/status?request_id={req_inf}")
+                self.assertEqual(st_mid, 200, b_mid)
+                self.assertTrue(b_mid["ok"])
+                self.assertEqual(b_mid["state"], "submitting")
+                self.assertTrue(b_mid["inFlight"])
+                release.set()
+                th.join(timeout=5.0)
+
+            self.assertEqual(len(post_res), 1)
+            self.assertEqual(post_res[0][0], 200, post_res[0][1])
+            st_after, b_after = self._request("GET", f"/api/drafts/status?request_id={req_inf}")
+            self.assertEqual(st_after, 200, b_after)
+            self.assertEqual(b_after["state"], "committed")
+            self.assertEqual(b_after["taskRef"], post_res[0][1]["taskRef"])
+            self.store.cancel_run(post_res[0][1]["taskRef"])
+
+        # R2/P1-3b: Real workbench.js readDraftStatus handles 404 -> committed without premature stop,
+        # and only restores blueprint review after 2 consecutive 404s.
+        rd_start = wb_src.index("async function readDraftStatus()")
+        rd_end = wb_src.index("\n  let workbenchSyncRunning", rd_start)
+        rd_src = wb_src[rd_start:rd_end]
+        node_p13 = (
+            "let submitting = false, readingDrafts = false, pollOffset = 0, currentRequest = 'req-1';\n"
+            "const outstanding = new Set(['', 'submitting', 'pending', 'queued']);\n"
+            "const requests = new Map([['req-1', { state: '', task: { pendingStrict: false }, sourceProjectId: 'p1', sourceTaskId: 't1' }]]);\n"
+            "let reported = [], restored = 0, fetched = 0;\n"
+            "const seq = [\n"
+            "  { ok: false, status: 404, json: async () => ({ ok: false, code: 'draft_not_found' }) },\n"
+            "  { ok: true, status: 200, json: async () => ({ ok: true, state: 'committed', taskRef: 'TASK-12345678' }) },\n"
+            "];\n"
+            "globalThis.fetch = async () => seq[fetched++];\n"
+            "function report(id, v) { requests.get(id).state = v.state; reported.push(v); }\n"
+            "function restoreBlueprintReview() { restored++; }\n"
+            "function renderSidebarTree() {}\n"
+            "function isCurrentlyViewing() { return false; }\n"
+            "function renderActiveWorkspace() {}\n"
+            + rd_src + "\n"
+            "(async () => {\n"
+            "  await readDraftStatus();\n"
+            "  const after1 = { state: requests.get('req-1').state, restored, fetched };\n"
+            "  await readDraftStatus();\n"
+            "  const after2 = { state: requests.get('req-1').state, restored, fetched, reportedLen: reported.length };\n"
+            "  // Second case: two consecutive 404s safely restore\n"
+            "  requests.set('req-2', { state: '', task: { pendingStrict: false }, sourceProjectId: 'p1', sourceTaskId: 't2' });\n"
+            "  currentRequest = 'req-2';\n"
+            "  globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({ ok: false, code: 'draft_not_found' }) });\n"
+            "  await readDraftStatus();\n"
+            "  const nf1 = { state: requests.get('req-2').state, restored };\n"
+            "  await readDraftStatus();\n"
+            "  const nf2 = { state: requests.get('req-2').state, restored };\n"
+            "  console.log(JSON.stringify({ after1, after2, nf1, nf2 }));\n"
+            "})();\n"
+        )
+        r13 = json.loads(subprocess.run(["node", "-e", node_p13], capture_output=True, text=True, check=True).stdout.strip())
+        self.assertEqual(r13["after1"]["state"], "")
+        self.assertEqual(r13["after1"]["restored"], 0)
+        self.assertEqual(r13["after2"]["state"], "committed")
+        self.assertEqual(r13["after2"]["restored"], 0)
+        self.assertEqual(r13["after2"]["reportedLen"], 1)
+        self.assertEqual(r13["nf1"]["state"], "")
+        self.assertEqual(r13["nf1"]["restored"], 0)
+        self.assertEqual(r13["nf2"]["state"], "unsubmitted")
+        self.assertEqual(r13["nf2"]["restored"], 1)
+
+    def test_codex_optA_r3_regressions_question_subpath_exclusion_and_concurrent_retry_token_set(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+        from teamupd.runtime import LocalWorktreeRuntime, _path_within_allowed, _run_git
+
+        wb_src = (REPO / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+
+        # R3/P1-1: Interrogative / evaluative write question -> "discuss" + hasAffirmativeWriteIntent === false
+        start_idx = wb_src.index("const EXPLICIT_READONLY_HOLD_RE =")
+        end_idx = wb_src.index("\n  async function handleChatSend()", start_idx)
+        router_src = wb_src[start_idx:end_idx]
+        node_q = (
+            router_src + "\n"
+            "console.log(JSON.stringify({\n"
+            "  askEdit: resolveNaturalComposerRoute('检查 README.md 是否需要修改', {}),\n"
+            "  askEditAff: hasAffirmativeWriteIntent('检查 README.md 是否需要修改'),\n"
+            "  askRefactor: resolveNaturalComposerRoute('评估一下要不要重构 auth.py', {}),\n"
+            "  askMa: resolveNaturalComposerRoute('README.md 需要修改吗？', {}),\n"
+            "  realWrite: resolveNaturalComposerRoute('docs/template.md 作为参考来修改 README.md', {}),\n"
+            "  realWriteAff: hasAffirmativeWriteIntent('docs/template.md 作为参考来修改 README.md'),\n"
+            "}));\n"
+        )
+        rq = json.loads(subprocess.run(["node", "-e", node_q], capture_output=True, text=True, check=True).stdout.strip())
+        self.assertEqual(rq["askEdit"], "discuss")
+        self.assertFalse(rq["askEditAff"])
+        self.assertEqual(rq["askRefactor"], "discuss")
+        self.assertEqual(rq["askMa"], "discuss")
+        self.assertEqual(rq["realWrite"], "dispatch")
+        self.assertTrue(rq["realWriteAff"])
+
+        # R3/P1-2: Real git repo with docs/a/x.md, docs/a/y.md, docs/template.md, README.md
+        r3_repo = self.root / "r3_paths_repo"
+        (r3_repo / "docs" / "a").mkdir(parents=True, exist_ok=True)
+        (r3_repo / "docs" / "a" / "x.md").write_text("# Keep\n", encoding="utf-8")
+        (r3_repo / "docs" / "a" / "y.md").write_text("# Edit\n", encoding="utf-8")
+        (r3_repo / "docs" / "template.md").write_text("# Ref\n", encoding="utf-8")
+        (r3_repo / "README.md").write_text("# Readme\n", encoding="utf-8")
+        _run_git(r3_repo, "init", "-b", "main")
+        _run_git(r3_repo, "config", "user.email", "t@example.com")
+        _run_git(r3_repo, "config", "user.name", "Test")
+        _run_git(r3_repo, "add", ".")
+        _run_git(r3_repo, "commit", "-m", "init")
+        r3_head = LocalWorktreeRuntime().resolve_head_commit(r3_repo)
+        p_r3 = self.store.create_project(name="R3Paths", workspace_path=str(r3_repo))
+
+        with patch.object(self.app.runtime, "resolve_head_commit", return_value=r3_head):
+            # Directory minus child subpath exclusion -> CANNOT be resolved -> pathsResolved == False (human review)
+            st_sub, b_sub = self._request("POST", "/api/lead/blueprint", {
+                "prompt": "只改 docs/a，别动 docs/a/x.md",
+                "project_id": p_r3["project_id"],
+                "lead_role": "codex",
+            })
+            self.assertEqual(st_sub, 200, b_sub)
+            self.assertFalse(b_sub["blueprint"]["pathsResolved"])
+
+            # Mixed-clause prefix before reference marker -> reference prefix excluded, ONLY README.md writable
+            st_mix, b_mix = self._request("POST", "/api/lead/blueprint", {
+                "prompt": "docs/template.md 作为参考来修改 README.md",
+                "project_id": p_r3["project_id"],
+                "lead_role": "codex",
+            })
+            self.assertEqual(st_mix, 200, b_mix)
+            bp_mix = b_mix["blueprint"]
+            self.assertTrue(bp_mix["pathsResolved"])
+            mix_paths = [p for ps in bp_mix["exclusivePaths"].values() for p in ps]
+            self.assertEqual(mix_paths, ["README.md"])
+            self.assertFalse(_path_within_allowed("docs/template.md", mix_paths))
+            self.assertTrue(_path_within_allowed("README.md", mix_paths))
+
+            # R3/P1-3: Concurrent retry B failing 400 MUST NOT evict in-flight token of original A
+            entered_a = threading.Event()
+            release_a = threading.Event()
+            call_count = {"n": 0}
+            count_lock = threading.Lock()
+
+            def _resolve_ab(repo_path: Path) -> str:
+                with count_lock:
+                    call_count["n"] += 1
+                    idx = call_count["n"]
+                if idx == 1:
+                    entered_a.set()
+                    release_a.wait(timeout=4.0)
+                    return r3_head
+                raise RuntimeError("transient git failure on retry B")
+
+            req_same = "start-concurrent-r3-0001"
+            payload_same = {
+                "request_id": req_same,
+                "projectId": p_r3["project_id"],
+                "blueprintId": bp_mix["blueprintId"],
+                "expectedRevision": bp_mix["revision"],
+                "blueprintDigest": bp_mix["blueprintDigest"],
+            }
+            out_a: list[tuple[int, dict[str, object]]] = []
+            with patch.object(self.app.runtime, "resolve_head_commit", side_effect=_resolve_ab):
+                th_a = threading.Thread(
+                    target=lambda: out_a.append(self._request("POST", "/api/drafts/propose", payload_same)),
+                    daemon=True,
+                )
+                th_a.start()
+                self.assertTrue(entered_a.wait(timeout=3.0))
+
+                # Retry B arrives with same request_id and fails 400 invalid_workspace_repo
+                st_b, b_b = self._request("POST", "/api/drafts/propose", payload_same)
+                self.assertEqual(st_b, 400, b_b)
+
+                # While A is still in-flight, two consecutive status polls MUST still return 200 submitting (never 404)
+                for _ in range(2):
+                    st_chk, b_chk = self._request("GET", f"/api/drafts/status?request_id={req_same}")
+                    self.assertEqual(st_chk, 200, b_chk)
+                    self.assertEqual(b_chk["state"], "submitting")
+                    self.assertTrue(b_chk["inFlight"])
+
+                release_a.set()
+                th_a.join(timeout=5.0)
+
+            self.assertEqual(len(out_a), 1)
+            self.assertEqual(out_a[0][0], 200, out_a[0][1])
+            st_fin, b_fin = self._request("GET", f"/api/drafts/status?request_id={req_same}")
+            self.assertEqual(st_fin, 200, b_fin)
+            self.assertEqual(b_fin["state"], "committed")
+            self.assertEqual(b_fin["taskRef"], out_a[0][1]["taskRef"])
+            self.store.cancel_run(out_a[0][1]["taskRef"])
+
+    def test_codex_optA_r4_regressions_question_mark_choice_and_trailing_ref_modifier(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+        from teamupd.runtime import LocalWorktreeRuntime, _path_within_allowed, _run_git
+
+        wb_src = (REPO / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+        start_idx = wb_src.index("const EXPLICIT_READONLY_HOLD_RE =")
+        end_idx = wb_src.index("\n  async function handleChatSend()", start_idx)
+        router_src = wb_src[start_idx:end_idx]
+
+        # R4/P1-1: Trailing question mark and alternative "还是" route to "discuss" with hasAffirmativeWriteIntent === false
+        node_r4 = (
+            router_src + "\n"
+            "console.log(JSON.stringify({\n"
+            "  choiceQ: resolveNaturalComposerRoute('要先检查还是修改 README.md？', {}),\n"
+            "  choiceQAff: hasAffirmativeWriteIntent('要先检查还是修改 README.md？'),\n"
+            "  bareQ: resolveNaturalComposerRoute('现在修改 README.md？', {}),\n"
+            "  bareQAff: hasAffirmativeWriteIntent('现在修改 README.md？'),\n"
+            "  asciiQ: resolveNaturalComposerRoute('现在修改 README.md?', {}),\n"
+            "  asciiQAff: hasAffirmativeWriteIntent('现在修改 README.md?'),\n"
+            "}));\n"
+        )
+        r4 = json.loads(subprocess.run(["node", "-e", node_r4], capture_output=True, text=True, check=True).stdout.strip())
+        self.assertEqual(r4["choiceQ"], "discuss")
+        self.assertFalse(r4["choiceQAff"])
+        self.assertEqual(r4["bareQ"], "discuss")
+        self.assertFalse(r4["bareQAff"])
+        self.assertEqual(r4["asciiQ"], "discuss")
+        self.assertFalse(r4["asciiQAff"])
+
+        # R4/P1-2: Trailing suffix modifier "仅作参考" excludes docs/template.md and keeps pathsResolved == False (human review)
+        r4_repo = self.root / "r4_paths_repo"
+        (r4_repo / "docs").mkdir(parents=True, exist_ok=True)
+        (r4_repo / "docs" / "template.md").write_text("# Template\n", encoding="utf-8")
+        (r4_repo / "README.md").write_text("# Readme\n", encoding="utf-8")
+        _run_git(r4_repo, "init", "-b", "main")
+        _run_git(r4_repo, "config", "user.email", "t@example.com")
+        _run_git(r4_repo, "config", "user.name", "Test")
+        _run_git(r4_repo, "add", ".")
+        _run_git(r4_repo, "commit", "-m", "init")
+        r4_head = LocalWorktreeRuntime().resolve_head_commit(r4_repo)
+        p_r4 = self.store.create_project(name="R4Paths", workspace_path=str(r4_repo))
+
+        with patch.object(self.app.runtime, "resolve_head_commit", return_value=r4_head):
+            st_t, b_t = self._request("POST", "/api/lead/blueprint", {
+                "prompt": "修改 README.md 时 docs/template.md 仅作参考",
+                "project_id": p_r4["project_id"],
+                "lead_role": "codex",
+            })
+            self.assertEqual(st_t, 200, b_t)
+            bp_t = b_t["blueprint"]
+            self.assertFalse(bp_t["pathsResolved"])
+            t_paths = [p for ps in bp_t["exclusivePaths"].values() for p in ps]
+            self.assertEqual(t_paths, ["README.md"])
+            self.assertFalse(_path_within_allowed("docs/template.md", t_paths))
+            self.assertTrue(_path_within_allowed("README.md", t_paths))
+
+    def test_codex_optA_r5_regressions_cross_clause_question_and_wait_confirm_turbo_veto(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+        from teamupd.runtime import LocalWorktreeRuntime, _run_git
+
+        wb_src = (REPO / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+        start_idx = wb_src.index("const EXPLICIT_READONLY_HOLD_RE =")
+        end_idx = wb_src.index("\n  async function handleChatSend()", start_idx)
+        router_src = wb_src[start_idx:end_idx]
+
+        # Extract the exact needsPlanReview decision line from workbench.js (binds execution to explicit confirmation)
+        self.assertIn('const needsPlanReview = activeTier === "strict" || Boolean(composed.blueprintId);', wb_src)
+        self.assertNotIn("isTurboFastPath", wb_src)
+
+        node_r7 = (
+            router_src + "\n"
+            "function evalCase(txt) {\n"
+            "  const route = resolveNaturalComposerRoute(txt, {});\n"
+            "  const activeTier = 'turbo';\n"
+            "  const composed = route === 'dispatch' ? { blueprintId: 'bp-test', workflow: { complexityTier: 'L0' } } : {};\n"
+            "  const needsPlanReview = activeTier === 'strict' || Boolean(composed.blueprintId);\n"
+            "  const autoSubmitWithoutClick = route === 'dispatch' && !needsPlanReview;\n"
+            "  return { route, needsPlanReview, autoSubmitWithoutClick };\n"
+            "}\n"
+            "console.log(JSON.stringify({\n"
+            "  crossChoiceQ: evalCase('现在修改 README.md，还是先检查？'),\n"
+            "  negatedAdverb: evalCase('不要立即修改 README.md。'),\n"
+            "  noImmediateExec: evalCase('修复 README.md，不需要立刻执行。'),\n"
+            "  descriptiveAdverb: evalCase('修改 README.md，让读者立即看到安装命令。'),\n"
+            "  waitConfirm: evalCase('修改 README.md，等我确认再执行。'),\n"
+            "  needApproval: evalCase('修改 README.md，未经我批准不要执行。'),\n"
+            "  directWrite: evalCase('立即修改 README.md。'),\n"
+            "}));\n"
+        )
+        r7 = json.loads(subprocess.run(["node", "-e", node_r7], capture_output=True, text=True, check=True).stdout.strip())
+        # Negated adverb & cross-clause question route directly to read-only "discuss"
+        self.assertEqual(r7["crossChoiceQ"]["route"], "discuss")
+        self.assertEqual(r7["negatedAdverb"]["route"], "discuss")
+        # ALL blueprint routes (descriptive adverb, negated exec, wait-confirm, approval, direct write) pause at reviewable card;
+        # execution NEVER auto-submits without explicit user confirmation click.
+        for key in ("crossChoiceQ", "negatedAdverb", "noImmediateExec", "descriptiveAdverb", "waitConfirm", "needApproval", "directWrite"):
+            self.assertFalse(r7[key]["autoSubmitWithoutClick"], key)
+        for key in ("noImmediateExec", "descriptiveAdverb", "waitConfirm", "needApproval", "directWrite"):
+            self.assertEqual(r7[key]["route"], "dispatch", key)
+            self.assertTrue(r7[key]["needsPlanReview"], key)
+
+        # End-to-end chain: explicit confirmation on a real repo blueprint submits and starts immediately in turbo
+        r7_repo = self.root / "r7_confirm_repo"
+        r7_repo.mkdir(parents=True, exist_ok=True)
+        (r7_repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+        _run_git(r7_repo, "init", "-b", "main")
+        _run_git(r7_repo, "config", "user.email", "t@example.com")
+        _run_git(r7_repo, "config", "user.name", "Test")
+        _run_git(r7_repo, "add", "README.md")
+        _run_git(r7_repo, "commit", "-m", "init")
+        r7_head = LocalWorktreeRuntime().resolve_head_commit(r7_repo)
+        p_r7 = self.store.create_project(name="R7Confirm", workspace_path=str(r7_repo))
+        self.store.set_setting("approval_policy", "turbo")
+
+        with patch.object(self.app.runtime, "resolve_head_commit", return_value=r7_head):
+            st_bp, b_bp = self._request("POST", "/api/lead/blueprint", {
+                "prompt": "修改 README.md，让读者立即看到安装命令。",
+                "project_id": p_r7["project_id"],
+                "lead_role": "codex",
+            })
+            self.assertEqual(st_bp, 200, b_bp)
+            bp = b_bp["blueprint"]
+            # Before explicit user click on 确认分工, zero runs exist
+            self.assertEqual(self.store.list_runs(project_id=p_r7["project_id"]), [])
+            # After explicit confirmation click -> POST /api/drafts/propose commits immediately in turbo
+            st_ok, b_ok = self._request("POST", "/api/drafts/propose", {
+                "projectId": p_r7["project_id"],
+                "blueprintId": bp["blueprintId"],
+                "expectedRevision": bp["revision"],
+                "blueprintDigest": bp["blueprintDigest"],
+            })
+            self.assertEqual(st_ok, 200, b_ok)
+            self.assertEqual(b_ok["state"], "committed")
+            self.store.cancel_run(b_ok["taskRef"])
+        self.store.set_setting("approval_policy", "auto")
+
 
 if __name__ == "__main__":
     unittest.main()

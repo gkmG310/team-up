@@ -297,6 +297,17 @@ CREATE TABLE IF NOT EXISTS discussion_states (
     PRIMARY KEY(project_id, discussion_id)
 );
 
+CREATE TABLE IF NOT EXISTS blueprints (
+    blueprint_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    blueprint_digest TEXT NOT NULL,
+    blueprint_json TEXT NOT NULL,
+    committed_task_ref TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_id, archived, deleted);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, run_id);
 CREATE INDEX IF NOT EXISTS idx_dispatches_task ON dispatches(run_id, card_id, attempt);
@@ -305,6 +316,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_ref, id);
 CREATE INDEX IF NOT EXISTS idx_telemetry_events_created_at ON telemetry_events(created_at);
 CREATE INDEX IF NOT EXISTS idx_discussion_states_disc_id ON discussion_states(discussion_id);
 CREATE INDEX IF NOT EXISTS idx_discussion_states_updated ON discussion_states(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_blueprints_project ON blueprints(project_id, updated_at DESC);
 """
 
 
@@ -343,6 +355,9 @@ class TeamUpStore:
             conn = self._connect()
             try:
                 conn.executescript(_SCHEMA_SQL)
+                bp_cols = {r[1] for r in conn.execute("PRAGMA table_info(blueprints)").fetchall()}
+                if "committed_task_ref" not in bp_cols:
+                    conn.execute("ALTER TABLE blueprints ADD COLUMN committed_task_ref TEXT NOT NULL DEFAULT ''")
                 # Ensure default settings exist
                 defaults = {
                     "approval_policy": "auto",
@@ -741,6 +756,157 @@ class TeamUpStore:
                 })
             return out
 
+    # ── Blueprints (Auto-Complexity Lead Blueprint Persistence & Locking) ──────
+
+    def save_blueprint(self, blueprint: dict[str, Any]) -> dict[str, Any]:
+        bp_id = str(blueprint.get("blueprintId") or "").strip()
+        pid = str(blueprint.get("projectId") or "proj-default").strip() or "proj-default"
+        rev = int(blueprint.get("revision") or 1)
+        digest = str(blueprint.get("blueprintDigest") or "").strip()
+        if not bp_id or not digest:
+            raise StoreError("invalid_blueprint", "蓝图缺少必要标识或摘要", status=400)
+        now = utcnow()
+        payload = _json_dumps(blueprint)
+        with self._tx() as (conn, _):
+            conn.execute(
+                "INSERT INTO blueprints(blueprint_id, project_id, revision, blueprint_digest, blueprint_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(blueprint_id) DO UPDATE SET "
+                "project_id=excluded.project_id, revision=excluded.revision, "
+                "blueprint_digest=excluded.blueprint_digest, blueprint_json=excluded.blueprint_json, "
+                "updated_at=excluded.updated_at",
+                (bp_id, pid, rev, digest, payload, now, now),
+            )
+        return dict(blueprint)
+
+    def get_blueprint(self, blueprint_id: str) -> dict[str, Any] | None:
+        bp_id = str(blueprint_id or "").strip()
+        if not bp_id:
+            return None
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT blueprint_json FROM blueprints WHERE blueprint_id = ?",
+                (bp_id,),
+            ).fetchone()
+            if not row:
+                return None
+            obj = _json_loads(row["blueprint_json"], None)
+            return obj if isinstance(obj, dict) else None
+
+    def revise_blueprint_atomic(
+        self,
+        blueprint_id: str,
+        *,
+        expected_revision: int,
+        updater: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Atomically read, validate expected_revision, apply updater, and persist in one SQLite TX."""
+        bp_id = str(blueprint_id or "").strip()
+        if not bp_id:
+            raise StoreError("blueprint_not_found", "未找到蓝图", status=404)
+        now = utcnow()
+        with self._tx() as (conn, _):
+            row = conn.execute(
+                "SELECT project_id, revision, blueprint_json, committed_task_ref FROM blueprints WHERE blueprint_id = ?",
+                (bp_id,),
+            ).fetchone()
+            if not row:
+                raise StoreError("blueprint_not_found", f"未找到蓝图: {bp_id}", status=404)
+            if str(row["committed_task_ref"] or "").strip():
+                raise StoreError(
+                    "blueprint_already_submitted",
+                    "该蓝图已提交执行，无法再修改",
+                    status=409,
+                    details={"taskRef": str(row["committed_task_ref"]), "currentRevision": int(row["revision"])},
+                )
+            cur_rev = int(row["revision"])
+            if type(expected_revision) is not int or expected_revision != cur_rev:
+                raise StoreError(
+                    "blueprint_revision_conflict",
+                    "蓝图版本已更新，请刷新后再调整",
+                    status=409,
+                    details={"currentRevision": cur_rev, "expectedRevision": expected_revision},
+                )
+            cur_bp = _json_loads(row["blueprint_json"], None)
+            if not isinstance(cur_bp, dict):
+                raise StoreError("invalid_blueprint", "蓝图记录损坏", status=500)
+            updated = updater(cur_bp)
+            new_rev = int(updated.get("revision") or (cur_rev + 1))
+            new_digest = str(updated.get("blueprintDigest") or "").strip()
+            if not new_digest:
+                raise StoreError("invalid_blueprint", "蓝图更新后缺少摘要", status=500)
+            cur = conn.execute(
+                "UPDATE blueprints SET revision = ?, blueprint_digest = ?, blueprint_json = ?, updated_at = ? "
+                "WHERE blueprint_id = ? AND revision = ? AND committed_task_ref = ''",
+                (new_rev, new_digest, _json_dumps(updated), now, bp_id, cur_rev),
+            )
+            if cur.rowcount != 1:
+                raise StoreError(
+                    "blueprint_revision_conflict",
+                    "蓝图并发更新冲突，请重试",
+                    status=409,
+                    details={"currentRevision": cur_rev},
+                )
+            return dict(updated)
+
+    def _assert_blueprint_matches_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        project_id: str,
+        blueprint_id: str,
+        expected_revision: int,
+        blueprint_digest: str,
+    ) -> dict[str, Any]:
+        bp_id = str(blueprint_id or "").strip()
+        row = conn.execute(
+            "SELECT project_id, revision, blueprint_digest, blueprint_json, committed_task_ref FROM blueprints WHERE blueprint_id = ?",
+            (bp_id,),
+        ).fetchone()
+        if not row:
+            raise StoreError("blueprint_not_found", f"未找到蓝图: {bp_id}", status=404)
+        if str(row["project_id"]) != str(project_id):
+            raise StoreError("project_id_mismatch", "蓝图与所属项目不匹配", status=409)
+        if str(row["committed_task_ref"] or "").strip():
+            raise StoreError(
+                "blueprint_already_submitted",
+                "该蓝图已提交，请勿重复使用同一蓝图",
+                status=409,
+                details={"taskRef": str(row["committed_task_ref"]), "currentRevision": int(row["revision"])},
+            )
+        cur_rev = int(row["revision"])
+        cur_digest = str(row["blueprint_digest"] or "").strip().lower()
+        if type(expected_revision) is not int or expected_revision != cur_rev or str(blueprint_digest or "").strip().lower() != cur_digest:
+            raise StoreError(
+                "blueprint_revision_conflict",
+                "蓝图已有更新或摘要不匹配，请重新核对后提交",
+                status=409,
+                details={"currentRevision": cur_rev, "expectedRevision": expected_revision},
+            )
+        obj = _json_loads(row["blueprint_json"], None)
+        if not isinstance(obj, dict):
+            raise StoreError("invalid_blueprint", "蓝图记录损坏", status=500)
+        return obj
+
+    def get_run_by_request_id(self, request_id: str) -> dict[str, Any] | None:
+        req_id = str(request_id or "").strip()
+        if not req_id:
+            return None
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT task_ref, project_id, spec_json FROM runs WHERE request_id = ?",
+                (req_id,),
+            ).fetchone()
+            if not row:
+                return None
+            detail = self._project_run_detail_conn(conn, row["task_ref"])
+            return {
+                "taskRef": row["task_ref"],
+                "projectId": row["project_id"],
+                "spec": _json_loads(row["spec_json"], {}),
+                "detail": detail,
+            }
+
     # ── Projects ───────────────────────────────────────────────────────────────
 
     def _project_dict(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -1051,6 +1217,7 @@ class TeamUpStore:
         effort_overrides: dict[str, str] | None = None,
         discussion_ids: Iterable[str] | None = None,
         expected_discussion_seq: int | None = None,
+        blueprint_ref: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         is_bakeoff = isinstance(spec, dict) and (
             str(spec.get("taskKind") or "").strip().lower() == "bakeoff"
@@ -1085,15 +1252,38 @@ class TeamUpStore:
             if not proj:
                 raise StoreError("project_not_found", f"项目不存在: {project_id}", status=404)
 
-            # Idempotent replay on identical request_id
-            existing = conn.execute("SELECT task_ref FROM runs WHERE request_id = ?", (req_id,)).fetchone()
+            # Idempotent replay on identical request_id (scoped to same project & blueprint version)
+            existing = conn.execute(
+                "SELECT task_ref, project_id, spec_json FROM runs WHERE request_id = ?",
+                (req_id,),
+            ).fetchone()
             if existing:
+                if str(existing["project_id"]) != str(project_id):
+                    raise StoreError("request_id_conflict", "request_id 已被其他项目占用", status=409)
+                if blueprint_ref:
+                    ex_spec = _json_loads(existing["spec_json"], {})
+                    if not isinstance(ex_spec, dict) or (
+                        str(ex_spec.get("blueprintId") or "") != str(blueprint_ref.get("blueprintId") or "")
+                        or ex_spec.get("blueprintRevision") != blueprint_ref.get("expectedRevision")
+                        or str(ex_spec.get("blueprintDigest") or "").lower() != str(blueprint_ref.get("blueprintDigest") or "").lower()
+                    ):
+                        raise StoreError("request_id_conflict", "request_id 对应的蓝图版本不一致", status=409)
                 return self._project_run_detail_conn(conn, existing["task_ref"])
 
             # Atomic discussion lock, project ownership & stateSeq freshness check in the same write transaction
             if discussion_ids:
                 self._assert_discussion_unlocked_conn(
                     conn, project_id, discussion_ids, expected_state_seq=expected_discussion_seq,
+                )
+
+            # Atomic blueprint project ownership, revision & digest freshness check in the same write transaction
+            if blueprint_ref:
+                self._assert_blueprint_matches_conn(
+                    conn,
+                    project_id=project_id,
+                    blueprint_id=str(blueprint_ref.get("blueprintId") or ""),
+                    expected_revision=blueprint_ref.get("expectedRevision"),
+                    blueprint_digest=str(blueprint_ref.get("blueprintDigest") or ""),
                 )
 
             # Cross-run exclusive_paths conflict check (includes unmerged passed cards in ready_to_accept/running)
@@ -1149,6 +1339,14 @@ class TeamUpStore:
                     None if initial_status == "pending_approval" else now,
                 ),
             )
+            if blueprint_ref:
+                cur_bp_lock = conn.execute(
+                    "UPDATE blueprints SET committed_task_ref = ?, updated_at = ? "
+                    "WHERE blueprint_id = ? AND committed_task_ref = ''",
+                    (task_ref, now, str(blueprint_ref.get("blueprintId") or "")),
+                )
+                if cur_bp_lock.rowcount != 1:
+                    raise StoreError("blueprint_already_submitted", "该蓝图已提交，无法重复创建任务", status=409)
             conn.execute("UPDATE projects SET updated_at = ? WHERE project_id = ?", (now, project_id))
             self._append_event(
                 conn, pending,

@@ -331,7 +331,7 @@
 
   const sessions = new Map();
   const requests = new Map();
-  const outstanding = new Set(["", "pending", "queued"]);
+  const outstanding = new Set(["", "submitting", "pending", "queued"]);
   const maxTrackedDrafts = 16;
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -4274,8 +4274,14 @@
     const res = await apiJson("/api/lead/blueprint/revise", { method: "POST", body });
     if (!res.ok) {
       const code = res.data?.code || "";
-      if (code === "blueprint_revision_conflict") {
+      if (code === "blueprint_already_submitted") {
+        showToast("该方案已提交执行，无法再修改", "warn");
+      } else if (code === "blueprint_revision_conflict") {
         showToast("方案已被更新，请刷新当前方案后再调整", "warn");
+      } else if (code === "cli_write_paths_overlap") {
+        showToast("多个成员的负责路径存在重叠，请拆分后再保存", "warn");
+      } else if (code === "invalid_exclusive_paths") {
+        showToast("路径格式无效，请使用相对路径（如 README.md 或 src/app.py）", "warn");
       } else if (code === "hard_gate_cannot_be_disabled") {
         showToast("启动与终验门禁为安全硬边界，不可关闭", "warn");
       } else if (code === "bad_model_override") {
@@ -4291,6 +4297,7 @@
       if (task.draft) {
         task.draft.plan = { ...(nextBp.plan || task.draft.plan) };
         task.draft.exclusivePaths = { ...(nextBp.exclusivePaths || {}) };
+        task.draft.pathsResolved = Boolean(nextBp.pathsResolved);
         task.draft.leadRole = nextBp.leadRole;
         task.draft.projectId = nextBp.projectId;
         task.draft.baseCommit = nextBp.baseCommit;
@@ -4307,7 +4314,10 @@
         };
       }
       for (const ev of (task.events || [])) {
-        if (ev?.kind === "action-plan") ev.blueprint = nextBp;
+        if (ev?.kind === "action-plan" && ev.blueprint?.blueprintId === nextBp.blueprintId) {
+          ev.blueprint = nextBp;
+          if (task.draft) ev.draft = task.draft;
+        }
       }
       if (task._routingEvent && task.draft) task._routingEvent.draft = task.draft;
     }
@@ -4378,6 +4388,8 @@
       return;
     }
 
+    const editable = task.kind === "draft" && Boolean(task.pendingStrict) && !task.liveTaskId && !task.archived;
+
     if (blueprintDrawerMode === "compare") {
       if (blueprintDrawerTitle) blueprintDrawerTitle.textContent = "方案对比";
       const strategies = Array.isArray(bp.strategies) ? bp.strategies : [];
@@ -4401,10 +4413,10 @@
             node("td", rolesList.map((r) => `${humanRoleName(r)}`).join(" + ")),
           );
           const actTd = document.createElement("td");
-          const useBtn = node("button", isCur ? "当前使用" : "选用", "button " + (isCur ? "button-secondary" : "workbench-primary"));
+          const useBtn = node("button", isCur ? "当前使用" : (editable ? "选用" : "已锁定"), "button " + (isCur || !editable ? "button-secondary" : "workbench-primary"));
           useBtn.type = "button";
-          useBtn.disabled = isCur;
-          useBtn.addEventListener("click", () => void reviseBlueprint(task, { strategyId: st.id }));
+          useBtn.disabled = isCur || !editable;
+          useBtn.addEventListener("click", () => { if (editable) void reviseBlueprint(task, { strategyId: st.id }); });
           actTd.append(useBtn);
           tr.append(actTd);
           tbody.append(tr);
@@ -4433,8 +4445,9 @@
         const isActive = st.id === bp.strategyId;
         const btn = node("button", st.label || st.id, "seg-item" + (isActive ? " is-active" : ""));
         btn.type = "button";
+        btn.disabled = !editable && !isActive;
         btn.addEventListener("click", () => {
-          if (!isActive) void reviseBlueprint(task, { strategyId: st.id });
+          if (editable && !isActive) void reviseBlueprint(task, { strategyId: st.id });
         });
         segWrap.append(btn);
       });
@@ -4462,7 +4475,7 @@
       const roleCat = modelsCatalog?.[roleId];
       const avail = Array.isArray(roleCat?.availableModels) ? roleCat.availableModels : [];
       const curOverride = bp.modelOverrides?.[roleId] || "";
-      const canReviseExecution = avail.length > 0 && !roleCat.stale && !task.archived
+      const canReviseExecution = editable && avail.length > 0 && !roleCat.stale
         && (bp.executionModes?.[roleId] || hostModeFor(roleId)) === "cli"
         && bp.exclusivePaths?.[roleId]?.length && approvalTier !== "strict";
       const canReviseModel = Boolean(canReviseExecution && roleCat.supportsCliOverride);
@@ -4534,9 +4547,34 @@
       const epList = Array.isArray(bp.exclusivePaths?.[roleId]) ? bp.exclusivePaths[roleId] : [];
       const det = document.createElement("details");
       det.className = "scope-details";
-      det.append(node("summary", epList.length ? `负责范围（${epList.length} 项）` : "负责范围说明"));
+      if (editable && epList.length && bp.pathsResolved === false) det.open = true;
+      det.append(node("summary", epList.length
+        ? `负责范围（${epList.length} 项${bp.pathsResolved === false ? " · 待核对" : ""}）`
+        : "负责范围说明"));
       const detBody = node("div", "", "scope-details-body");
-      detBody.append(node("span", epList.length ? epList.join("、") : "只读协调或全仓库只读审查，不直接改源码"));
+      if (editable && epList.length) {
+        const pathForm = document.createElement("form");
+        pathForm.className = "comment-bar";
+        const pathIn = document.createElement("input");
+        pathIn.type = "text";
+        pathIn.value = epList.join(", ");
+        pathIn.placeholder = "如 README.md, src/app.py";
+        pathIn.setAttribute("aria-label", `${humanRoleName(roleId)} 负责路径`);
+        const pathSaveBtn = node("button", "保存路径", "button button-secondary");
+        pathSaveBtn.type = "submit";
+        pathForm.append(pathIn, pathSaveBtn);
+        pathForm.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const parsed = pathIn.value.split(/[,，\n]+/).map((s) => s.trim()).filter(Boolean);
+          if (!parsed.length) return;
+          pathSaveBtn.disabled = true;
+          await reviseBlueprint(task, { mutations: { exclusivePaths: { [roleId]: parsed } } });
+          pathSaveBtn.disabled = false;
+        });
+        detBody.append(pathForm);
+      } else {
+        detBody.append(node("span", epList.length ? epList.join("、") : "只读协调或全仓库只读审查，不直接改源码"));
+      }
       det.append(detBody);
       card.append(det);
 
@@ -4559,7 +4597,7 @@
       gTop.append(node("span", glabel));
       if (isHard) {
         gTop.append(node("span", "必经系统确认窗", "conc-pill is-ok"));
-      } else {
+      } else if (editable) {
         const swLabel = document.createElement("label");
         swLabel.className = "switch-ctrl";
         const cb = document.createElement("input");
@@ -4571,9 +4609,11 @@
         });
         swLabel.append(cb, node("span", enabled ? "已开启" : "已跳过"));
         gTop.append(swLabel);
+      } else {
+        gTop.append(node("span", enabled ? "已开启" : "已跳过", "conc-pill"));
       }
       gRow.append(gTop);
-      if (!isHard && enabled && (task.kind === "live" || task.liveTaskId)) {
+      if (!isHard && enabled && latestOpsCard?.capabilities?.taskGates?.wired === true && (task.kind === "live" || task.liveTaskId)) {
         const gState = task.gateStates?.[gid];
         const actRow = node("div", "", "drawer-row-controls");
         const roundText = gState?.status === "gate_escalation"
@@ -4595,25 +4635,43 @@
     }
     fragments.push(gatesSec);
 
-    const commentForm = document.createElement("form");
-    commentForm.className = "comment-bar";
-    const commentIn = document.createElement("input");
-    commentIn.type = "text";
-    commentIn.placeholder = "补充一条调整要求或边界备注…";
-    commentIn.maxLength = 300;
-    const commentBtn = node("button", "应用备注", "button button-secondary");
-    commentBtn.type = "submit";
-    commentForm.append(commentIn, commentBtn);
-    commentForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const txt = commentIn.value.trim();
-      if (!txt) return;
-      commentBtn.disabled = true;
-      const ok = await reviseBlueprint(task, { inlineComments: [{ text: txt, role: blueprintFocusRole || undefined }] });
-      commentBtn.disabled = false;
-      if (ok) commentIn.value = "";
-    });
-    fragments.push(commentForm);
+    const existingComments = Array.isArray(bp.inlineComments) ? bp.inlineComments : [];
+    if (existingComments.length) {
+      const notesSec = node("div", "", "drawer-section");
+      notesSec.append(node("div", `已附加备注（${existingComments.length}）`, "drawer-section-title"));
+      for (const c of existingComments) {
+        const cTxt = typeof c === "string" ? c : String(c?.text || "").trim();
+        if (!cTxt) continue;
+        const cRole = typeof c === "object" && c?.role ? humanRoleName(c.role) : "全体成员";
+        const cRow = node("div", "", "drawer-row-card");
+        cRow.append(node("span", cRole, "conc-pill"), node("p", cTxt, "chat-text"));
+        notesSec.append(cRow);
+      }
+      fragments.push(notesSec);
+    }
+
+    if (editable) {
+      const commentForm = document.createElement("form");
+      commentForm.className = "comment-bar";
+      const commentIn = document.createElement("input");
+      commentIn.type = "text";
+      commentIn.placeholder = "补充一条调整要求或边界备注…";
+      commentIn.maxLength = 300;
+      const commentBtn = node("button", "应用备注", "button button-secondary");
+      commentBtn.type = "submit";
+      commentForm.append(commentIn, commentBtn);
+      commentForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const txt = commentIn.value.trim();
+        if (!txt) return;
+        commentBtn.disabled = true;
+        const targetRole = (blueprintFocusRole && blueprintFocusRole !== bp.leadRole) ? blueprintFocusRole : undefined;
+        const ok = await reviseBlueprint(task, { inlineComments: [{ text: txt, role: targetRole }] });
+        commentBtn.disabled = false;
+        if (ok) commentIn.value = "";
+      });
+      fragments.push(commentForm);
+    }
 
     blueprintDrawerBody.replaceChildren(...fragments);
     if (blueprintDrawerFoot) {
@@ -4740,7 +4798,22 @@
         return;
       }
       if (res.ok && res.data?.requestId) {
-        if (res.data.state === "pending") {
+        if (res.data.applied === true || res.data.state === "applied") {
+          pendingControlRole = null;
+          confirmedControlRole = nextLead;
+          currentLeadRole = nextLead;
+          leadSelect.value = nextLead;
+          try { window.localStorage.setItem("teamup_v4_lead_role", currentLeadRole); } catch {}
+          updateComposerModelUi();
+          status.textContent = `总负责已切换为 ${humanRoleName(nextLead)}`;
+          showToast(`当前总负责：${humanRoleName(nextLead)}`, "ok");
+          const task = findActiveTask();
+          if (task?.blueprint && task.kind === "draft" && task.pendingStrict && !task.liveTaskId && !task.archived) {
+            void reviseBlueprint(task, { leadRole: nextLead });
+          } else if (activeView === "task") {
+            renderActiveWorkspace();
+          }
+        } else if (res.data.state === "pending") {
           pendingControlRole = { role: nextLead, expiresAt: Date.now() + 600000 };
           status.textContent = `已提交主控切换申请：${humanRoleName(nextLead)}（单号 ${res.data.requestId}，待桌面确认窗批准生效）`;
           showToast(`已提交主控切换申请：${humanRoleName(nextLead)}，请在桌面确认窗批准`, "ok");
@@ -4762,11 +4835,11 @@
   }
 
   const composerModePlaceholders = {
-    dispatch: "说下想做什么，我来安排分工和进度…",
+    dispatch: "说下想做什么，主控会按复杂度自动规划分工（说「先讨论」可先只读探讨）…",
     discuss: "和主控讨论方案细节、技术选型或拆单边界（只读不改文件）…",
     bakeoff: "描述比稿主题，主控将安排多端写入各自独立方案文件以便对比…",
   };
-  let lastComposerMode = composerModeSelect?.value || "discuss";
+  let lastComposerMode = composerModeSelect?.value || "dispatch";
   function syncModePlaceholder() {
     if (!composerModeSelect || !message) return;
     const m = composerModeSelect.value || "dispatch";
@@ -4774,8 +4847,8 @@
   }
   function syncComposerModeForTask(task) {
     if (!composerModeSelect) return;
-    const isLive = Boolean(task && (task.kind === "live" || task.liveTaskId));
-    const nextMode = isLive ? "dispatch" : "discuss";
+    void task;
+    const nextMode = "dispatch";
     composerModeSelect.value = nextMode;
     lastComposerMode = nextMode;
     syncModePlaceholder();
@@ -6547,7 +6620,7 @@
         const head = node("div", "", "chat-msg-head");
         head.append(
           node("strong", humanRoleName(bp.leadRole || currentLeadRole)),
-          node("span", `行动方案 · 修订 v${bp.revision || 1}`, "chat-msg-meta"),
+          node("span", `行动方案 · 修订 v${bp.revision || 1}${bp.pathsResolved === false ? " · 写域待核对" : ""}`, "chat-msg-meta"),
         );
         body.append(head);
 
@@ -6591,18 +6664,23 @@
         }
         card.append(roster);
 
-        const actions = node("div", "", "plan-actions");
-        const adjBtn = node("button", "调整分工与模型", "button button-secondary");
-        adjBtn.type = "button";
-        adjBtn.addEventListener("click", () => openBlueprintDrawer("plan"));
-        actions.append(adjBtn);
-        if (task.status === "approval" || task.pendingStrict || (task.kind === "draft" && (!task.status || task.status === "draft"))) {
-          const goBtn = node("button", task.pendingStrict ? "确认分工" : "查看审批", "button workbench-primary");
-          goBtn.type = "button";
-          goBtn.addEventListener("click", () => openApprovalModal(task.pendingStrict ? "strict-dispatch" : "high-il-pending", task.draft || ev.draft, task));
-          actions.append(goBtn);
+        const isCurrentBp = !ev.superseded && bp.blueprintId === task.blueprint?.blueprintId;
+        if (isCurrentBp) {
+          const actions = node("div", "", "plan-actions");
+          const isEditableBp = task.kind === "draft" && Boolean(task.pendingStrict) && !task.liveTaskId && !task.archived;
+          const adjBtn = node("button", isEditableBp ? "调整分工与模型" : "查看方案详情", "button button-secondary");
+          adjBtn.type = "button";
+          adjBtn.addEventListener("click", () => openBlueprintDrawer("plan"));
+          actions.append(adjBtn);
+          const isSubmittingBp = task._routingEvent?.state === "submitting";
+          if (!isSubmittingBp && (task.status === "approval" || task.pendingStrict)) {
+            const goBtn = node("button", task.pendingStrict ? "确认分工" : "查看审批", "button workbench-primary");
+            goBtn.type = "button";
+            goBtn.addEventListener("click", () => openApprovalModal(task.pendingStrict ? "strict-dispatch" : "high-il-pending", task.draft || ev.draft, task));
+            actions.append(goBtn);
+          }
+          card.append(actions);
         }
-        card.append(actions);
         body.append(card);
         li.append(body);
         history.append(li);
@@ -8019,14 +8097,19 @@
     if (mode === "strict-dispatch" && draftObj) {
       strictPendingDraft = cloneDraftSnapshot(draftObj);
       strictPendingTask = targetTask || findActiveTask();
+      const needsStrictGate = (approvalTier || "auto") === "strict";
       approvalModalTitle.textContent = "核对分工";
       approvalModalSummary.textContent = directApproval
-        ? `核对「${draftObj.title}」的分工，提交后可直接在本机工作台批准起跑。`
+        ? (needsStrictGate
+          ? `核对「${draftObj.title}」的分工，提交后可直接在本机工作台批准起跑。`
+          : `核对「${draftObj.title}」的分工，确认后将按当前蓝图立即开始执行。`)
         : `核对「${draftObj.title}」的分工。提交后由桌面确认窗批准起跑。`;
       renderModalPlanRows(draftObj.plan, targetTask?.blueprint?.executionModes);
       if (approvalModalBoundary) approvalModalBoundary.hidden = true;
       approvalModalDiff.hidden = true;
-      approvalModalConfirm.textContent = directApproval ? "提交并等待批准" : "提交到确认窗";
+      approvalModalConfirm.textContent = directApproval
+        ? (needsStrictGate ? "提交并等待批准" : "确认并开始执行")
+        : "提交到确认窗";
     } else {
       strictPendingDraft = null;
       strictPendingTask = null;
@@ -9971,13 +10054,81 @@
     return base;
   }
 
+  const EXPLICIT_READONLY_HOLD_RE = /(?:只读(?:检查|查看|审阅|审查|分析|巡检|排查|阅读)?|先别派工|不要派工|暂不派工|先不要派|先不派工|不要直接派|暂不提交|(?:是否|要不要|需不需要)(?:先)?(?:开启|发起|做|进行)?(?:多端)?比稿)/;
+  const EXPLICIT_BLUEPRINT_INTENT_RE = /(?:直接生成(?:行动)?(?:方案|蓝图)|直接(?:按此)?拆单|重新生成(?:行动)?(?:方案|蓝图))/;
+  const EXPLICIT_DISCUSS_INTENT_RE = /(?:先讨论|先聊聊|讨论一下|探讨一下|只讨论|仅讨论|先对齐方案|帮我评估一下|先分析方案|先比较(?:一下)?(?:方案|思路|架构|做法)|只比较(?:方案|思路|架构|做法)|先对比(?:一下)?(?:方案|思路|架构|做法)|只对比(?:方案|思路|架构|做法))/;
+  const EXPLICIT_BAKEOFF_INTENT_RE = /(?:多端比稿|发起比稿|开启比稿|做个比稿|来个比稿|比稿一下|比稿方案|先比稿|多端对比方案)/;
+  const CLAUSE_NEGATED_WRITE_RE = /(?:(?:不要|别|勿|禁止|切勿|严禁|不得|无需|不用|不需要|不(?:去|要|能|允许)?)(?:直接|立即|立刻|马上|现在)?(?:修改|改动|改写|改|写|编辑|提交|动|更新|删除|替换|执行|开工|开始|派工)|(?:只|仅)(?:看|查看|检查|审阅|审查|分析|阅读|排查))/;
+  const CLAUSE_QUESTION_OR_UNCERTAIN_RE = /(?:是否|能否|能不能|可不可以|要不要|需不需要|有没有必要|值不值得|应不应该|还是|怎么|如何|为什么|如果|假如|假设|要是|若|建议|评估|判断|确认一下|[?？]|(?:吗|呢)[。！!；;，,\s]*$)/;
+  const CLAUSE_AFFIRMATIVE_WRITE_RE = /(?:(?:只|仅)(?:修改|改动|改写|改|编辑|更新|替换)|修改|改动|改写|改一下|改成|改为|修复|修一下|新增|添加|补充|重构|实现|编写|写出|写一个|更新|删除|移除|替换|升级|优化|调整|创建|新建|补齐|加上|做个|做一个|开发|落地)/;
+  const CLAUSE_INSPECT_ONLY_RE = /(?:检查|查看|看看|看一下|审阅|审查|分析|读一下|阅读|排查|巡检)/;
+
+  function splitClausesPreservingEnd(rawText) {
+    const matched = String(rawText || "").match(/[^。！？!?\n；;，,]+[。！？!?\n；;，,]*/g);
+    return matched ? matched.map((s) => s.trim()).filter(Boolean) : [];
+  }
+
+  function hasAffirmativeWriteIntent(rawText) {
+    const text = String(rawText || "").trim();
+    if (!text || EXPLICIT_READONLY_HOLD_RE.test(text)) return false;
+    const clauses = splitClausesPreservingEnd(text);
+    if (clauses.some((c) => CLAUSE_QUESTION_OR_UNCERTAIN_RE.test(c))) return false;
+    return clauses.some(
+      (c) => !CLAUSE_NEGATED_WRITE_RE.test(c)
+        && CLAUSE_AFFIRMATIVE_WRITE_RE.test(c),
+    );
+  }
+
+  function resolveNaturalComposerRoute(rawText, { explicitMode = "dispatch", isLiveTask = false, activeTask = null } = {}) {
+    const text = String(rawText || "").trim();
+    if (explicitMode === "discuss" || explicitMode === "bakeoff") return explicitMode;
+    if (isLiveTask) return "dispatch";
+    const activeDiscId = activeTask?.discussionId || "";
+    const isLockedDiscussion = Boolean(
+      (activeDiscId && activeTask?.discussionStates?.[activeDiscId]?.dispatchLocked)
+      || activeTask?.discussionState?.dispatchLocked,
+    );
+    if (isLockedDiscussion) return "discuss";
+    if (EXPLICIT_READONLY_HOLD_RE.test(text)) return "discuss";
+    if (EXPLICIT_BLUEPRINT_INTENT_RE.test(text)) return "dispatch";
+    if (EXPLICIT_DISCUSS_INTENT_RE.test(text)) return "discuss";
+    if (EXPLICIT_BAKEOFF_INTENT_RE.test(text)) return "bakeoff";
+    const clauses = splitClausesPreservingEnd(text);
+    const hasQuestion = clauses.some((c) => CLAUSE_QUESTION_OR_UNCERTAIN_RE.test(c));
+    if (hasQuestion) return "discuss";
+    const hasAffWrite = clauses.some(
+      (c) => !CLAUSE_NEGATED_WRITE_RE.test(c)
+        && CLAUSE_AFFIRMATIVE_WRITE_RE.test(c),
+    );
+    const hasNegWrite = clauses.some((c) => CLAUSE_NEGATED_WRITE_RE.test(c));
+    const hasInspect = clauses.some((c) => CLAUSE_INSPECT_ONLY_RE.test(c));
+    if (!hasAffWrite && (hasNegWrite || hasInspect)) return "discuss";
+    const events = Array.isArray(activeTask?.events) ? activeTask.events : [];
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const k = events[i]?.kind;
+      if (k === "lead-discuss") return events[i]?.mode === "bakeoff" ? "bakeoff" : "discuss";
+      if (k === "action-plan" || k === "routing") break;
+    }
+    return "dispatch";
+  }
+
   async function handleChatSend() {
     if (isReadOnlyTask()) return;
     if (submitting || suggesting) return;
     const rawText = message.value.trim();
     if (!rawText) { message.focus(); return; }
 
-    const mode = composerModeSelect?.value || "dispatch";
+    const activeTaskBeforeSend = findActiveTask();
+    const isLiveBeforeSend = Boolean(
+      activeTaskBeforeSend
+      && (activeTaskBeforeSend.kind === "live" || activeTaskBeforeSend.liveTaskId)
+      && resolveTaskRef(activeTaskBeforeSend),
+    );
+    const mode = resolveNaturalComposerRoute(rawText, {
+      explicitMode: composerModeSelect?.value || "dispatch",
+      isLiveTask: isLiveBeforeSend,
+      activeTask: activeTaskBeforeSend,
+    });
     if (mode === "discuss" || mode === "bakeoff") {
       let discTask = findActiveTask();
       if (!discTask) {
@@ -9985,6 +10136,13 @@
       }
       if (!discTask.discussionId) {
         discTask.discussionId = "disc-" + (crypto?.randomUUID ? crypto.randomUUID().slice(0, 12) : String(Date.now()) + "-" + String(discTask.id || "t").replace(/[^A-Za-z0-9_-]/g, ""));
+      }
+      if (discTask.kind === "draft" && !discTask.liveTaskId) {
+        discTask.pendingStrict = false;
+        if (discTask.status === "approval") discTask.status = "draft";
+        for (const ev of (discTask.events || [])) {
+          if (ev?.kind === "action-plan") ev.superseded = true;
+        }
       }
       const sentTask = discTask;
       const sentTaskId = sentTask.id;
@@ -10237,12 +10395,16 @@
     });
     const bp = bpRes.ok && bpRes.data ? (bpRes.data.blueprint || bpRes.data) : null;
     if (bp && bp.blueprintId && bp.plan && typeof bp.plan === "object") {
+      for (const ev of (sentDraftTask.events || [])) {
+        if (ev?.kind === "action-plan") ev.superseded = true;
+      }
       sentDraftTask.blueprint = bp;
       composed = {
         title: cleanText(bp.title, rawText.split(/[\n。！？!?]/)[0].trim().slice(0, 40)),
-        scope: String(bp.scope || rawText).trim(),
+        scope: String(bp.prompt || rawText || bp.scope).trim(),
         plan: { ...bp.plan },
         exclusivePaths: { ...(bp.exclusivePaths || {}) },
+        pathsResolved: Boolean(bp.pathsResolved),
         leadRole: bp.leadRole || currentLeadRole,
         projectId: bp.projectId,
         baseCommit: bp.baseCommit,
@@ -10348,10 +10510,11 @@
     }
 
     sentDraftTask.draftTurns.push({ role: "assistant", content: `已整理「${composed.title}」分工。` });
-    if (sentDraftTask.title === "新任务" || sentDraftTask.leadPlan) sentDraftTask.title = composed.title;
+    if (sentDraftTask.title === "新任务" || sentDraftTask.leadPlan || sentDraftTask.blueprint) sentDraftTask.title = composed.title;
     sentDraftTask.draft = composed;
 
     const activeTier = approvalTier || "auto";
+    // Blueprint execution always binds to explicit user confirmation ("确认分工") rather than prose adverbs.
     const needsPlanReview = activeTier === "strict" || Boolean(composed.blueprintId);
     const stepsToShow = thinkingSteps && thinkingSteps.length ? thinkingSteps : buildLeadReasoning(rawText, composed.plan);
     const workerCount = Object.keys(composed.plan).length;
@@ -10390,7 +10553,9 @@
     if (needsPlanReview) {
       sentDraftTask.status = "approval";
       sentDraftTask.pendingStrict = true;
-      sentDraftTask.statusNote = "请核对分工后提交到确认窗";
+      sentDraftTask.statusNote = activeTier === "strict"
+        ? "请核对分工后提交审批"
+        : "主控已生成行动方案，可调整分工后点击「确认分工」";
       renderSidebarTree();
       if (isCurrentlyViewing(sentDraftProjectId, sentDraftTaskId)) {
         renderActiveWorkspace();
@@ -10422,7 +10587,7 @@
   function syncNewCopyButton() {
     const task = findActiveTask();
     const draft = cloneDraftSnapshot(task?.draft);
-    if (task?.archived || !draft?.title) { newCopy.hidden = true; return; }
+    if (task?.archived || !draft?.title || draft?.blueprintId) { newCopy.hidden = true; return; }
     const sourceProjId = task ? (taskOwnerProjectId(task) || activeProjectId) : activeProjectId;
     const dedupeKey = stableDraftKey(sourceProjId, task?.id || "", draft);
     const previous = [...requests.entries()].reverse().find(([, entry]) => entry.dedupeKey === dedupeKey);
@@ -10596,6 +10761,12 @@
               ? "比稿各参与端的提案路径存在重叠，请使用独立路径。"
             : value.code === "invalid_workspace_repo"
               ? "当前项目未绑定有效的 Git 仓库，请先切换或创建已绑定仓库的项目。"
+            : value.code === "blueprint_missing_base_commit"
+              ? "该蓝图未绑定有效 Git 基线，请重新生成行动方案后再提交。"
+            : value.code === "worktree_base_mismatch"
+              ? "项目代码 HEAD 已变化，请重新生成行动方案后再提交。"
+            : value.code === "blueprint_already_submitted"
+              ? "该蓝图已提交，无法重复使用。"
             : value.code === "controller_binding_required" ? "请在人工确认窗切换到草案所选主控。"
             : value.code === "blueprint_revision_conflict" ? "蓝图已有更新，请重新核对后提交。"
             : "暂时没能加入队列，请稍后重试。";
@@ -10614,6 +10785,7 @@
       submitting = false;
       draftControls();
       syncNewCopyButton();
+      renderSidebarTree();
       if (task?.pendingStrict && viewingAtReturn()) renderActiveWorkspace();
     }
   }
@@ -10634,6 +10806,7 @@
   });
   newCopy.addEventListener("click", () => {
     const task = findActiveTask();
+    if (task?.draft?.blueprintId) return;
     if (task?.sourceDiscussionTaskId) {
       const ownerProj = projects.find((p) => p.id === (taskOwnerProjectId(task) || activeProjectId)) || projects[0];
       const sourceTask = ownerProj?.tasks?.find((t) => t.id === task.sourceDiscussionTaskId) || null;
@@ -10664,13 +10837,27 @@
             { cache: "no-store", signal: AbortSignal.timeout(8000) });
           const value = await response.json();
           if (requests.get(id) !== tracked) return;
-          if (response.ok && value.ok === true) report(id, value);
-          else if (response.status === 404 && value.code === "task_draft_not_found" && tracked.state === "") {
-            tracked.state = "unsubmitted";
-            restoreBlueprintReview(tracked);
-            if (tracked.task?.pendingStrict && isCurrentlyViewing(tracked.sourceProjectId, tracked.sourceTaskId)) {
-              tracked.task.statusNote = "草案未保存，请核对分工后重新提交。";
-              renderActiveWorkspace();
+          if (response.ok && value.ok === true) {
+            tracked.notFoundCount = 0;
+            if (value.state === "submitting" || value.inFlight === true) {
+              tracked.state = "submitting";
+            } else {
+              report(id, value);
+            }
+          } else if (
+            response.status === 404
+            && (value.code === "task_draft_not_found" || value.code === "draft_not_found")
+            && (tracked.state === "" || tracked.state === "submitting")
+          ) {
+            tracked.notFoundCount = (tracked.notFoundCount || 0) + 1;
+            if (tracked.notFoundCount >= 2) {
+              tracked.state = "unsubmitted";
+              restoreBlueprintReview(tracked);
+              renderSidebarTree();
+              if (tracked.task?.pendingStrict && isCurrentlyViewing(tracked.sourceProjectId, tracked.sourceTaskId)) {
+                tracked.task.statusNote = "草案未保存，请核对分工后重新提交。";
+                renderActiveWorkspace();
+              }
             }
           }
         } catch (_) {
