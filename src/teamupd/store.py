@@ -650,6 +650,35 @@ class TeamUpStore:
                 return int(row["state_seq"]), cur_state, True
             return int(ingress_seq), dict(folded_state), False
 
+    def has_discussion_state(self, project_id: str, discussion_id: str) -> bool:
+        """Return True if (project_id, discussion_id) has a persisted row in discussion_states."""
+        pid = str(project_id or "").strip()
+        did = str(discussion_id or "").strip()
+        if not pid or not did:
+            return False
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM discussion_states WHERE project_id = ? AND discussion_id = ? LIMIT 1",
+                (pid, did),
+            ).fetchone()
+            return row is not None
+
+    def resolve_explicit_discussion_owner(self, discussion_id: str) -> str:
+        """Return the globally unique owning project_id when discussion_id has exactly ONE row
+        in discussion_states and that row is explicit (is_explicit=1). Returns '' whenever the ID
+        is implicit, unknown, or shared across multiple projects (mixed implicit/explicit)."""
+        did = str(discussion_id or "").strip()
+        if not did:
+            return ""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT project_id, is_explicit FROM discussion_states WHERE discussion_id = ? LIMIT 2",
+                (did,),
+            ).fetchall()
+            if len(rows) == 1 and int(rows[0]["is_explicit"] or 0) == 1:
+                return str(rows[0]["project_id"] or "")
+            return ""
+
     def _assert_discussion_unlocked_conn(
         self,
         conn: sqlite3.Connection,

@@ -32,6 +32,11 @@ import unicodedata
 import uuid
 
 from . import orchestration_primitives, quota_telemetry
+from .readable_diff import (
+    _PEM_BEGIN_RE as _SHARED_PEM_BEGIN_RE,
+    _PEM_END_RE as _SHARED_PEM_END_RE,
+    _REDACTED as _SHARED_REDACTED,
+)
 
 ROLES: tuple[str, ...] = (
     "codex",
@@ -104,8 +109,11 @@ def _worker_roles_for_lead(lead_role: str | None) -> tuple[str, ...]:
 LOW_REMAINING_THRESHOLD = 0.15
 HIGH_CONTEXT_THRESHOLD = 0.85
 DEFAULT_TIMEOUT_SEC = 3.0
-DEFAULT_DISCUSS_TIMEOUT_SEC = 20.0
+DEFAULT_DISCUSS_TIMEOUT_SEC = 55.0
 DISCUSS_CLI_REPLY_RESERVE_SEC = 6.0
+from .readable_diff import redact_secrets_only
+
+MAX_DISCUSS_THINKING_CHARS = 4000
 MAX_DISCUSS_TURN_CHARS = 2400
 MAX_CLI_STDOUT_BYTES = 65536
 MAX_CLI_CAPTURE_BYTES = 4 * 1024 * 1024
@@ -115,21 +123,28 @@ SESSION_REUSE_CONTEXT_CAP = 0.70
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._:-]{3,127}$")
 
 LEAD_DISCUSS_STATIC_PREFIX = (
-    "You are TeamUp's Lead coordinator helping the user analyze and design a technical plan "
+    "You are TeamUp's Lead coordinator helping the user analyze, troubleshoot, and design "
     "BEFORE dispatching workers. Operate strictly READ-ONLY: do NOT write code, edit files, "
     "or execute repo mutations.\n"
     "Rules:\n"
-    "1. Preserve prior settled constraints and the chosen option definition in 'conclusion' and 'constraints'.\n"
-    "2. Keep 'reply' in concise Chinese (<=2200 chars).\n"
-    "3. Output ONLY valid JSON (no markdown code fence) matching this exact schema:\n"
-    "4. Prefer assigning \"codex\" as primary executor for high-difficulty backend architecture, concurrency, security, and core-engine tasks when Codex quota is healthy.\n"
-    '{"reply":"<concise helpful analysis & next-step choices>",'
-    '"title":"<short title <=40 chars>",'
-    '"conclusion":"<concrete chosen option definition & scope when ready>",'
-    '"constraints":["<hard constraints to preserve in formal draft>"],'
-    '"suggestedRoles":["dsh","kimicode"],'
-    '"bakeoffSuggested":true,'
-    '"readyToDispatch":true}'
+    "1. Always answer the user's LATEST message directly and naturally in concise Chinese (<=2200 chars). "
+    "If the user switches topic, asks a meta/diagnostic question, or asks for an explanation, answer THAT "
+    "question directly and set readyToDispatch=false instead of forcing a dispatch plan.\n"
+    "2. When continuing the active engineering plan, preserve prior settled constraints and the chosen option "
+    "definition in 'conclusion' and 'constraints'.\n"
+    "3. Prefer assigning \"codex\" as primary executor for high-difficulty backend architecture, concurrency, "
+    "security, and core-engine tasks when Codex quota is healthy.\n"
+    "4. Output in this exact 3-part format (no outer markdown fence):\n"
+    "<thinking>\n"
+    "2-4 concise Chinese bullet points showing your reasoning (user intent, key trade-offs, whether ready to dispatch).\n"
+    "</thinking>\n"
+    "<concise natural Chinese reply directly answering the user>\n"
+    "<teamup_meta>{\"title\":\"<short title <=40 chars>\","
+    "\"conclusion\":\"<concrete chosen option & scope when ready, else empty string>\","
+    "\"constraints\":[\"<hard constraints to preserve in formal draft>\"],"
+    "\"suggestedRoles\":[\"dsh\",\"kimicode\"],"
+    "\"bakeoffSuggested\":false,"
+    "\"readyToDispatch\":false}</teamup_meta>"
 )
 
 LEAD_BAKEOFF_STATIC_PREFIX = (
@@ -1404,6 +1419,629 @@ def _build_discuss_cli_prompt(
     return "".join(parts)
 
 
+_PEM_BEGIN_RE = _SHARED_PEM_BEGIN_RE
+_PEM_END_RE = _SHARED_PEM_END_RE
+_UNCLOSED_PEM_RE = re.compile(_PEM_BEGIN_RE.pattern + r".*", re.DOTALL)
+_PEM_HEADER_PREFIX_RE = re.compile(r"-----BEGIN(?:\s+[A-Z0-9 ]*)?-{0,5}\Z")
+_STREAM_UNSAFE_LINE_RE = re.compile(
+    r"[:=]|-----|://|\b(?:bearer|basic|password|passwd|secret|token|dsn|api_?key|"
+    r"access_token|client_secret|private_key|authorization|auth_token|secret_key|credential)\b|"
+    r"sk-|gh[pousr]_|github_pat_|AKIA|ASIA|AIza|ya29\.|xox[baprs]-|eyJ",
+    re.IGNORECASE,
+)
+
+
+def _redact_complete_text(text: str) -> str:
+    """Apply full-context secret redaction including unclosed/truncated PEM blocks."""
+    out = redact_secrets_only(text)
+    if _PEM_BEGIN_RE.search(out):
+        out = _UNCLOSED_PEM_RE.sub(_SHARED_REDACTED, out)
+    return out
+
+
+class _StreamingRedactor:
+    """Line- and PEM-block-buffered secret redactor for incremental SSE delta emission.
+
+    Shares the exact PEM grammar from readable_diff.py so cross-chunk KV tokens, auth
+    headers, URL userinfo, and multiline/tabbed PEM blocks never leak before redaction.
+    """
+
+    def __init__(self, emit_fn: Callable[[str], None]) -> None:
+        self._emit_fn = emit_fn
+        self._buf = ""
+        self._in_pem = False
+
+    def _emit_redacted(self, segment: str) -> None:
+        if not segment:
+            return
+        safe = _redact_complete_text(segment)
+        if safe:
+            self._emit_fn(safe)
+
+    def feed(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self._buf += chunk
+        while self._buf:
+            if self._in_pem:
+                m_end = _PEM_END_RE.search(self._buf)
+                if not m_end:
+                    break
+                block = self._buf[:m_end.end()]
+                self._buf = self._buf[m_end.end():]
+                self._in_pem = False
+                self._emit_redacted(block)
+                continue
+
+            m_begin = _PEM_BEGIN_RE.search(self._buf)
+            if m_begin:
+                if m_begin.start() > 0:
+                    self._emit_redacted(self._buf[:m_begin.start()])
+                self._buf = self._buf[m_begin.start():]
+                self._in_pem = True
+                continue
+
+            # Hold an incomplete "-----BEGIN ..." header (including whitespace/tab/newline after BEGIN)
+            # until the closing dashes arrive or it proves not to be a PRIVATE KEY header.
+            cand_idx = self._buf.rfind("-----BEGIN")
+            if cand_idx >= 0 and len(self._buf) - cand_idx < 80 and _PEM_HEADER_PREFIX_RE.fullmatch(self._buf[cand_idx:]):
+                nl_before = self._buf.rfind("\n", 0, cand_idx)
+                if nl_before >= 0:
+                    self._emit_redacted(self._buf[:nl_before + 1])
+                    self._buf = self._buf[nl_before + 1:]
+                    continue
+                break
+
+            nl = self._buf.rfind("\n")
+            if nl >= 0:
+                self._emit_redacted(self._buf[:nl + 1])
+                self._buf = self._buf[nl + 1:]
+                continue
+
+            # Incomplete single line: flush up to the last CJK sentence terminator only when
+            # the prefix contains no secret-introducing marker.
+            last_cjk = max(self._buf.rfind(ch) for ch in ("。", "！", "？", "；"))
+            if last_cjk >= 0:
+                prefix = self._buf[:last_cjk + 1]
+                if not _STREAM_UNSAFE_LINE_RE.search(prefix):
+                    self._emit_redacted(prefix)
+                    self._buf = self._buf[last_cjk + 1:]
+                    continue
+            break
+
+    def flush(self) -> None:
+        if not self._buf:
+            self._in_pem = False
+            return
+        rem = self._buf
+        self._buf = ""
+        self._in_pem = False
+        self._emit_redacted(rem)
+
+    def reset(self) -> None:
+        self._buf = ""
+        self._in_pem = False
+
+
+class _DiscussStreamParser:
+    """Incremental parser splitting <thinking>...</thinking>, natural reply, and
+    <teamup_meta>{...}</teamup_meta>, while preserving legacy pure-JSON compatibility."""
+
+    _OPEN_THINK = "<thinking>"
+    _CLOSE_THINK = "</thinking>"
+    _OPEN_META = "<teamup_meta>"
+    _CLOSE_META = "</teamup_meta>"
+    _RE_OPEN_THINK = re.compile(r"<thinking>", re.IGNORECASE | re.ASCII)
+    _RE_CLOSE_THINK = re.compile(r"</thinking>", re.IGNORECASE | re.ASCII)
+    _RE_OPEN_META = re.compile(r"<teamup_meta>", re.IGNORECASE | re.ASCII)
+    _RE_CLOSE_META = re.compile(r"</teamup_meta>", re.IGNORECASE | re.ASCII)
+
+    _RE_FENCE_LINE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+
+    @staticmethod
+    def _ascii_lower(s: str) -> str:
+        # Length-preserving ASCII case fold (immune to Unicode expansion like İ -> i\u0307)
+        return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in s)
+
+    def __init__(
+        self,
+        *,
+        on_thinking: Callable[[str], None] | None = None,
+        on_reply: Callable[[str], None] | None = None,
+        expect_bakeoff_json: bool = False,
+    ) -> None:
+        self._on_thinking = on_thinking
+        self._on_reply = on_reply
+        self._expect_bakeoff_json = bool(expect_bakeoff_json)
+        self.state = "start"  # start | thinking | after_thinking | reply | meta | legacy_json
+        self._pending = ""
+        self._raw_parts: list[str] = []
+        self._thinking_parts: list[str] = []
+        self._reply_parts: list[str] = []
+        self._meta_pending = ""
+        self._meta_open_tag = self._OPEN_META
+        self._pending_meta_dict: dict[str, Any] | None = None
+        self._pending_meta_raw = ""
+        self._pending_meta_ws = ""
+        self._meta_dict: dict[str, Any] | None = None
+        self._legacy_parts: list[str] = []
+        self._in_fence_char = ""
+        self._in_fence_len = 0
+        self._line_buf = ""
+        self._after_think_saw_nl = False
+        self._open_think_stripped_nl = False
+
+    def _emit_thinking(self, text: str) -> None:
+        if not text:
+            return
+        self._thinking_parts.append(text)
+        if self._on_thinking is not None:
+            try:
+                self._on_thinking(text)
+            except Exception:
+                pass
+
+    def _update_fence_state(self, text: str) -> None:
+        idx = 0
+        n = len(text)
+        while idx < n:
+            nl = text.find("\n", idx)
+            if nl < 0:
+                self._line_buf += text[idx:]
+                if len(self._line_buf) > 512:
+                    # Keep prefix for fence detection + parity of backticks for inline code
+                    bt_tail = "`" if (self._line_buf.count("`") % 2 == 1) else ""
+                    self._line_buf = self._line_buf[:64] + bt_tail
+                break
+            line = (self._line_buf + text[idx:nl]).rstrip("\r")
+            self._line_buf = ""
+            m_f = self._RE_FENCE_LINE.match(line)
+            if not self._in_fence_char:
+                if m_f and (m_f.group(1)[0] == "~" or "`" not in m_f.group(2)):
+                    self._in_fence_char = m_f.group(1)[0]
+                    self._in_fence_len = len(m_f.group(1))
+            else:
+                if (
+                    m_f
+                    and m_f.group(1)[0] == self._in_fence_char
+                    and len(m_f.group(1)) >= self._in_fence_len
+                    and not m_f.group(2).strip()
+                ):
+                    self._in_fence_char = ""
+                    self._in_fence_len = 0
+            idx = nl + 1
+
+    def _emit_reply_raw(self, text: str) -> None:
+        if not text:
+            return
+        self._update_fence_state(text)
+        self._reply_parts.append(text)
+        if self._on_reply is not None:
+            try:
+                self._on_reply(text)
+            except Exception:
+                pass
+
+    def _demote_pending_meta(self) -> None:
+        if self._pending_meta_dict is None:
+            return
+        literal = self._pending_meta_raw + self._pending_meta_ws
+        self._pending_meta_dict = None
+        self._pending_meta_raw = ""
+        self._pending_meta_ws = ""
+        if literal:
+            self._emit_reply_raw(literal)
+
+    def _emit_reply(self, text: str) -> None:
+        if not text:
+            return
+        if self._pending_meta_dict is not None:
+            if not text.strip():
+                self._pending_meta_ws += text
+                return
+            self._demote_pending_meta()
+        self._emit_reply_raw(text)
+
+    @classmethod
+    def _is_json_fence_start(cls, s: str) -> tuple[str, bool]:
+        """Return ('yes' | 'wait' | 'no', is_json) for leading ``` fence detection."""
+        low = cls._ascii_lower(s)
+        if not low.startswith("`"):
+            return "no", False
+        if len(low) < 3:
+            return ("wait", False) if "```".startswith(low) else ("no", False)
+        if not low.startswith("```"):
+            return "no", False
+        rest = low[3:]
+        nl = rest.find("\n")
+        if nl < 0:
+            # Wait while fence language tag could still be "json" or empty before newline
+            stripped = rest.lstrip(" \t")
+            if stripped == "" or "json".startswith(stripped) or stripped.startswith("{"):
+                return ("wait", False) if len(rest) < 12 else ("no", False)
+            return "no", False
+        lang = rest[:nl].strip()
+        if lang in ("", "json"):
+            after = rest[nl + 1:].lstrip(" \t\r\n")
+            if not after:
+                return "wait", False
+            return ("yes", True) if after.startswith("{") else ("no", False)
+        return "no", False
+
+    @staticmethod
+    def _is_standalone_meta_line_prefix(prefix: str) -> bool:
+        """Allowlist for top-level standalone protocol lines: ONLY 0-3 ASCII spaces may precede
+        <teamup_meta> on its line (rejects inline prose, list items, blockquotes, inline code,
+        4-space/tab indented code blocks)."""
+        return len(prefix) <= 3 and prefix.strip(" ") == ""
+
+    @staticmethod
+    def _parse_standalone_json_doc(raw: str) -> dict[str, Any] | None:
+        """Parse a standalone JSON document (raw `{...}` or a single whole-document ```json fence)
+        with ZERO trailing prose after the JSON object/closing fence."""
+        s = raw.strip()
+        if not s:
+            return None
+        inner = s
+        if s.startswith("```"):
+            first_nl = s.find("\n")
+            if first_nl < 0:
+                return None
+            lang = s[3:first_nl].strip().lower()
+            if lang not in ("", "json"):
+                return None
+            rest = s[first_nl + 1:]
+            lines = rest.splitlines()
+            if not lines or lines[-1].strip() != "```":
+                return None
+            inner = "\n".join(lines[:-1]).strip()
+        if not inner.startswith("{"):
+            return None
+        try:
+            obj, end_idx = json.JSONDecoder().raw_decode(inner)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(obj, dict) or inner[end_idx:].strip() != "":
+            return None
+        return obj
+
+    def feed(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self._raw_parts.append(chunk)
+        if self.state == "legacy_json":
+            self._legacy_parts.append(chunk)
+            return
+        self._pending += chunk
+        while self._pending or (self.state == "meta" and self._meta_pending):
+            if self.state in ("start", "after_thinking"):
+                if self.state == "after_thinking" and not self._after_think_saw_nl:
+                    no_sp = self._pending.lstrip(" \t")
+                    if not no_sp:
+                        # Wait for either a newline (fresh physical line) or same-line content
+                        break
+                    if no_sp[0] in ("\r", "\n"):
+                        self._after_think_saw_nl = True
+                        self._pending = no_sp.lstrip("\r\n")
+                        if not self._pending:
+                            break
+                    else:
+                        # Content follows </thinking> on the SAME physical line: not at column 0
+                        self._line_buf = "</thinking>"
+                        self.state = "reply"
+                        continue
+                self._pending = self._pending.lstrip("\r\n")
+                if not self._pending:
+                    break
+                if self._pending.startswith("\t") or self._pending.startswith("    "):
+                    self.state = "reply"
+                    continue
+                if self._pending.strip(" ") == "":
+                    # Hold 1-3 leading spaces until we see whether a 4th space opens an indented code block
+                    break
+                lead_sp_len = len(self._pending) - len(self._pending.lstrip(" "))
+                if lead_sp_len > 3:
+                    self.state = "reply"
+                    continue
+                trimmed = self._pending[lead_sp_len:]
+                low = self._ascii_lower(trimmed)
+                if self.state == "start" and low.startswith(self._OPEN_THINK):
+                    tail_after_open = trimmed[len(self._OPEN_THINK):]
+                    self._open_think_stripped_nl = bool(tail_after_open and tail_after_open[0] in ("\r", "\n"))
+                    self._pending = tail_after_open.lstrip("\r\n") if self._open_think_stripped_nl else tail_after_open
+                    self.state = "thinking"
+                    continue
+                if low.startswith(self._OPEN_META):
+                    self._meta_open_tag = self._pending[:lead_sp_len] + trimmed[:len(self._OPEN_META)]
+                    self._pending = trimmed[len(self._OPEN_META):]
+                    self._meta_pending = ""
+                    self.state = "meta"
+                    continue
+                if trimmed.startswith("{"):
+                    self._legacy_parts.append(trimmed)
+                    self._pending = ""
+                    self.state = "legacy_json"
+                    break
+                fence_status, _ = self._is_json_fence_start(trimmed)
+                if fence_status == "yes":
+                    self._legacy_parts.append(trimmed)
+                    self._pending = ""
+                    self.state = "legacy_json"
+                    break
+                if fence_status == "wait":
+                    break
+                if (
+                    (self.state == "start" and self._OPEN_THINK.startswith(low))
+                    or self._OPEN_META.startswith(low)
+                ):
+                    break
+                # Keep leading indentation intact when transitioning to literal reply
+                self.state = "reply"
+                continue
+
+            if self.state == "thinking":
+                # Inside <thinking>, ONLY look for the closing </thinking> tag during streaming so
+                # fenced or literal <teamup_meta> examples inside valid thinking NEVER hijack reply_delta
+                # regardless of chunk boundaries. Unclosed <thinking> recovery runs solely at EOF in finalize().
+                m_close = self._RE_CLOSE_THINK.search(self._pending)
+                if m_close:
+                    self._emit_thinking(self._pending[:m_close.start()])
+                    tail_after_close = self._pending[m_close.end():]
+                    self._after_think_saw_nl = bool(tail_after_close and tail_after_close[0] in ("\r", "\n"))
+                    self._pending = tail_after_close.lstrip("\r\n") if self._after_think_saw_nl else tail_after_close
+                    self.state = "after_thinking"
+                    continue
+                lt = self._pending.rfind("<")
+                if lt >= 0:
+                    tail_low = self._ascii_lower(self._pending[lt:])
+                    if len(tail_low) < len(self._CLOSE_THINK) and self._CLOSE_THINK.startswith(tail_low):
+                        self._emit_thinking(self._pending[:lt])
+                        self._pending = self._pending[lt:]
+                        break
+                self._emit_thinking(self._pending)
+                self._pending = ""
+                break
+
+            if self.state == "reply":
+                if self._in_fence_char:
+                    nl_f = self._pending.find("\n")
+                    if nl_f >= 0:
+                        self._emit_reply(self._pending[:nl_f + 1])
+                        self._pending = self._pending[nl_f + 1:]
+                        continue
+                    self._emit_reply(self._pending)
+                    self._pending = ""
+                    break
+
+                m_meta = self._RE_OPEN_META.search(self._pending)
+                nl_pos = self._pending.find("\n")
+                if nl_pos >= 0 and (not m_meta or nl_pos < m_meta.start()):
+                    # Process line-by-line first so fenced code block delimiters toggle before inspecting next line
+                    self._emit_reply(self._pending[:nl_pos + 1])
+                    self._pending = self._pending[nl_pos + 1:]
+                    continue
+                if m_meta:
+                    before_meta = self._pending[:m_meta.start()]
+                    # ONLY a standalone top-level line (0-3 leading ASCII spaces) may open protocol metadata;
+                    # inline prose, list items, blockquotes, inline code, and indented code stay literal reply text.
+                    if not self._is_standalone_meta_line_prefix(self._line_buf + before_meta):
+                        self._emit_reply(self._pending[:m_meta.end()])
+                        self._pending = self._pending[m_meta.end():]
+                        continue
+                    self._demote_pending_meta()
+                    self._meta_open_tag = before_meta + m_meta.group(0)
+                    self._pending = self._pending[m_meta.end():]
+                    self._meta_pending = ""
+                    self.state = "meta"
+                    continue
+                lt = self._pending.rfind("<")
+                if lt >= 0:
+                    tail_low = self._ascii_lower(self._pending[lt:])
+                    if (
+                        len(tail_low) < len(self._OPEN_META)
+                        and self._OPEN_META.startswith(tail_low)
+                        and self._is_standalone_meta_line_prefix(self._line_buf + self._pending[:lt])
+                    ):
+                        # Hold leading 0-3 spaces with partial "<teamup_meta" until complete tag arrives
+                        break
+                self._emit_reply(self._pending)
+                self._pending = ""
+                break
+
+            if self.state == "meta":
+                self._meta_pending += self._pending
+                self._pending = ""
+                stripped = self._meta_pending.lstrip()
+                if not stripped:
+                    break
+                if stripped.startswith("{"):
+                    # JSON-string-aware boundary detection: decode complete JSON object first
+                    # so literal "</teamup_meta>" or "<teamup_meta>" inside JSON string values
+                    # never truncate valid metadata.
+                    try:
+                        parsed_obj, end_idx = json.JSONDecoder().raw_decode(stripped)
+                    except json.JSONDecodeError as exc:
+                        # Still streaming incomplete JSON at/near EOF -> wait for more bytes
+                        if exc.pos >= len(stripped) - 1 or "Unterminated" in exc.msg or "Expecting" in exc.msg:
+                            break
+                        m_nested = self._RE_OPEN_META.search(self._meta_pending)
+                        m_end = self._RE_CLOSE_META.search(self._meta_pending)
+                        if m_nested and (not m_end or m_nested.start() < m_end.start()):
+                            # Return to normal reply state so the secondary <teamup_meta> undergoes
+                            # the exact same standalone-line & fence qualification check.
+                            prose = self._meta_pending[:m_nested.start()]
+                            rest_from_nested = self._meta_pending[m_nested.start():]
+                            self._meta_pending = ""
+                            self._emit_reply(self._meta_open_tag + prose)
+                            self._pending = rest_from_nested
+                            self.state = "reply"
+                            continue
+                        if m_end:
+                            candidate_body = self._meta_pending[:m_end.start()]
+                            rest_after = self._meta_pending[m_end.end():]
+                            self._meta_pending = ""
+                            self._emit_reply(f"{self._meta_open_tag}{candidate_body}{m_end.group(0)}")
+                            self._pending = rest_after
+                            self.state = "reply"
+                            continue
+                        break
+                    lead_ws = self._meta_pending[:len(self._meta_pending) - len(stripped)]
+                    after = stripped[end_idx:]
+                    after_l = after.lstrip()
+                    after_low = self._ascii_lower(after_l)
+                    if after_low.startswith(self._CLOSE_META):
+                        close_tag = after_l[:len(self._CLOSE_META)]
+                        inner_ws = after[:len(after) - len(after_l)]
+                        raw_block = f"{self._meta_open_tag}{lead_ws}{stripped[:end_idx]}{inner_ws}{close_tag}"
+                        if isinstance(parsed_obj, dict):
+                            self._pending_meta_dict = parsed_obj
+                            self._pending_meta_raw = raw_block
+                            self._pending_meta_ws = ""
+                        else:
+                            self._emit_reply(raw_block)
+                        self._meta_pending = ""
+                        self._pending = after_l[len(self._CLOSE_META):]
+                        self.state = "reply"
+                        continue
+                    if not after_l or (len(after_low) < len(self._CLOSE_META) and self._CLOSE_META.startswith(after_low)):
+                        break
+                    # Non-whitespace text between JSON object and </teamup_meta> is malformed protocol:
+                    # keep verbatim as literal reply text and NEVER promote to control metadata.
+                    m_nested_after = self._RE_OPEN_META.search(after)
+                    m_end_after = self._RE_CLOSE_META.search(after)
+                    if m_nested_after and (not m_end_after or m_nested_after.start() < m_end_after.start()):
+                        # Route secondary <teamup_meta> back through canonical reply-state qualification
+                        self._emit_reply(f"{self._meta_open_tag}{lead_ws}{stripped[:end_idx]}{after[:m_nested_after.start()]}")
+                        self._pending = after[m_nested_after.start():]
+                        self._meta_pending = ""
+                        self.state = "reply"
+                        continue
+                    if m_end_after:
+                        raw_block = f"{self._meta_open_tag}{lead_ws}{stripped[:end_idx]}{after[:m_end_after.end()]}"
+                        self._emit_reply(raw_block)
+                        self._meta_pending = ""
+                        self._pending = after[m_end_after.end():]
+                        self.state = "reply"
+                        continue
+                    break
+
+                m_nested = self._RE_OPEN_META.search(self._meta_pending)
+                m_end = self._RE_CLOSE_META.search(self._meta_pending)
+                # If prose mentioned <teamup_meta> and a real <teamup_meta> appears before </teamup_meta>,
+                # flush the prose up to the new <teamup_meta> as reply first.
+                if m_nested and (not m_end or m_nested.start() < m_end.start()):
+                    # Route secondary <teamup_meta> back through canonical reply-state qualification
+                    # so inline/fenced/indented examples after a literal opener are never promoted.
+                    prose = self._meta_pending[:m_nested.start()]
+                    rest_from_nested = self._meta_pending[m_nested.start():]
+                    self._meta_pending = ""
+                    self._emit_reply(self._meta_open_tag + prose)
+                    self._pending = rest_from_nested
+                    self.state = "reply"
+                    continue
+                if m_end:
+                    candidate_body = self._meta_pending[:m_end.start()]
+                    rest_after = self._meta_pending[m_end.end():]
+                    self._meta_pending = ""
+                    cand_trim = candidate_body.strip()
+                    parsed_m = _extract_json_object(cand_trim) if cand_trim.startswith("{") else None
+                    raw_block = f"{self._meta_open_tag}{candidate_body}{m_end.group(0)}"
+                    if parsed_m is not None:
+                        self._pending_meta_dict = parsed_m
+                        self._pending_meta_raw = raw_block
+                        self._pending_meta_ws = ""
+                    else:
+                        # Literal prose mention like "<teamup_meta>...</teamup_meta>" without JSON
+                        self._emit_reply(raw_block)
+                    self._pending = rest_after
+                    self.state = "reply"
+                    continue
+                break
+
+    def finalize(self) -> tuple[str, str, dict[str, Any] | None]:
+        thinking_so_far = "".join(self._thinking_parts).strip()
+        if self.state == "legacy_json":
+            raw_leg = "".join(self._legacy_parts).strip()
+            parsed = self._parse_standalone_json_doc(raw_leg)
+            if parsed is not None and (
+                isinstance(parsed.get("reply"), str)
+                or (self._expect_bakeoff_json and ("summary" in parsed or "comparison" in parsed))
+            ):
+                t_val = str(parsed.get("thinking") or "").strip()
+                combined_t = "\n".join(p for p in (thinking_so_far, t_val) if p).strip()
+                r_val = str(parsed.get("reply") or "").strip()
+                return combined_t, r_val, parsed
+            # Not a standalone discuss/bakeoff envelope (e.g. a JSON code fence followed by prose)
+            sub = _DiscussStreamParser(expect_bakeoff_json=self._expect_bakeoff_json)
+            sub.state = "reply"
+            sub.feed(raw_leg)
+            _, r_sub, m_sub = sub.finalize()
+            if r_sub:
+                self._emit_reply(r_sub)
+            return thinking_so_far, r_sub, m_sub
+
+        if self.state in ("start", "after_thinking", "reply") and self._pending:
+            self._emit_reply(self._pending)
+            self._pending = ""
+        elif self.state == "thinking":
+            if self._pending:
+                self._emit_thinking(self._pending)
+                self._pending = ""
+            # Confirmed EOF without </thinking>: run canonical standalone-line parser on the
+            # complete unclosed thinking body so fenced/inline examples stay literal while a
+            # genuine trailing standalone <teamup_meta> is recovered identically across all chunkings.
+            raw_unclosed = "".join(self._thinking_parts)
+            sub_t = _DiscussStreamParser(expect_bakeoff_json=self._expect_bakeoff_json)
+            sub_t.state = "reply"
+            if not self._open_think_stripped_nl:
+                sub_t._line_buf = self._OPEN_THINK
+            sub_t.feed(raw_unclosed)
+            _, sub_body, sub_meta = sub_t.finalize()
+            if sub_meta is not None:
+                self._thinking_parts = [sub_body] if sub_body else []
+                self._meta_dict = sub_meta
+        elif self.state == "meta" and self._meta_pending:
+            # Unclosed <teamup_meta> at EOF is incomplete protocol syntax: keep verbatim as
+            # literal reply text and NEVER promote it to authoritative control metadata.
+            raw_meta_full = self._meta_pending
+            self._meta_pending = ""
+            self._emit_reply(self._meta_open_tag + raw_meta_full)
+
+        if self._pending_meta_dict is not None:
+            self._meta_dict = self._pending_meta_dict
+            self._pending_meta_dict = None
+            self._pending_meta_raw = ""
+            self._pending_meta_ws = ""
+
+        thinking_text = "".join(self._thinking_parts).strip()
+        reply_text = "".join(self._reply_parts).strip()
+        meta_dict = self._meta_dict
+
+        if not reply_text and thinking_text:
+            reply_text = thinking_text
+            thinking_text = ""
+
+        return thinking_text, reply_text, meta_dict
+
+
+def _extract_codex_reasoning_text(item: Mapping[str, Any]) -> str:
+    txt = item.get("text")
+    if isinstance(txt, str) and txt.strip():
+        return txt.strip()
+    summary = item.get("summary")
+    if isinstance(summary, list):
+        parts: list[str] = []
+        for s in summary:
+            if isinstance(s, str) and s.strip():
+                parts.append(s.strip())
+            elif isinstance(s, Mapping):
+                st = s.get("text") or s.get("summary_text")
+                if isinstance(st, str) and st.strip():
+                    parts.append(st.strip())
+        return "\n".join(parts).strip()
+    return ""
+
+
 def _run_local_lead_cli(
     controller: str,
     prompt_text: str,
@@ -1414,6 +2052,9 @@ def _run_local_lead_cli(
     require_pin: bool = False,
     cli_public_dir: Path | None = None,
     resume_session_id: str = "",
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+    expect_bakeoff_json: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
     if cli_public_dir is not None:
         pin = cli_pins.get(controller) if isinstance(cli_pins, Mapping) else None
@@ -1447,6 +2088,158 @@ def _run_local_lead_cli(
         else ""
     )
 
+    def _emit(payload: dict[str, Any]) -> None:
+        if on_event is not None:
+            try:
+                on_event(payload)
+            except Exception:
+                pass
+
+    thinking_redactor = _StreamingRedactor(
+        lambda safe_delta: _emit({
+            "type": "thinking_delta",
+            "controller": controller,
+            "delta": safe_delta,
+        })
+    )
+    reply_redactor = _StreamingRedactor(
+        lambda safe_delta: _emit({
+            "type": "reply_delta",
+            "controller": controller,
+            "delta": safe_delta,
+        })
+    )
+
+    def _make_parser() -> _DiscussStreamParser:
+        return _DiscussStreamParser(
+            on_thinking=thinking_redactor.feed,
+            on_reply=reply_redactor.feed,
+            expect_bakeoff_json=expect_bakeoff_json,
+        )
+
+    stream_parser = _make_parser()
+    native_thinking_parts: list[str] = []
+    stream_captured_sid = ""
+    stream_saw_jsonl = False
+    stream_final_response = ""
+    stream_result_status = ""
+    saw_codex_reasoning_delta = False
+    saw_codex_output_delta = False
+    codex_agent_message_count = 0
+    stream_raw_buf = bytearray()
+
+    def _emit_native_thinking(delta: str) -> None:
+        if not delta:
+            return
+        # Store raw unredacted deltas so finalization runs full-context redaction across chunk boundaries
+        native_thinking_parts.append(delta)
+        thinking_redactor.feed(delta)
+
+    def _consume_jsonl_line(line: str) -> None:
+        nonlocal stream_parser, stream_captured_sid, stream_saw_jsonl, stream_final_response
+        nonlocal stream_result_status, saw_codex_reasoning_delta, saw_codex_output_delta, codex_agent_message_count
+        s = line.strip()
+        if not s or not s.startswith("{"):
+            return
+        try:
+            obj = json.loads(s)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(obj, Mapping):
+            return
+        if controller == "antigravity":
+            ev_name = obj.get("event")
+            if ev_name in ("init", "step_update", "result"):
+                stream_saw_jsonl = True
+                raw_cid = obj.get("conversation_id")
+                if not raw_cid and isinstance(obj.get("result"), Mapping):
+                    raw_cid = obj["result"].get("conversation_id")
+                if not raw_cid and isinstance(obj.get("step_update"), Mapping):
+                    raw_cid = obj["step_update"].get("conversation_id")
+                if isinstance(raw_cid, str) and _SAFE_SESSION_ID_RE.fullmatch(raw_cid.strip()):
+                    stream_captured_sid = raw_cid.strip()
+                if ev_name == "step_update":
+                    su = obj.get("step_update")
+                    if isinstance(su, Mapping):
+                        st = str(su.get("step_type") or "").lower()
+                        td_txt = su.get("text_delta")
+                        if isinstance(td_txt, str) and td_txt:
+                            if st in ("thought", "thinking", "reasoning"):
+                                _emit_native_thinking(td_txt)
+                            elif st == "agent_response":
+                                stream_parser.feed(td_txt)
+                elif ev_name == "result":
+                    res_obj = obj.get("result")
+                    if isinstance(res_obj, Mapping):
+                        st_val = str(res_obj.get("status") or "").strip().upper()
+                        if st_val:
+                            stream_result_status = st_val
+                        resp_txt = res_obj.get("response")
+                        if isinstance(resp_txt, str) and resp_txt:
+                            stream_final_response = resp_txt
+        else:
+            ev_type = str(obj.get("type") or "")
+            if ev_type in (
+                "thread.started",
+                "turn.started",
+                "turn.completed",
+                "item.started",
+                "item.updated",
+                "item.completed",
+                "response.reasoning_summary_text.delta",
+                "response.output_text.delta",
+            ):
+                stream_saw_jsonl = True
+                if ev_type == "response.reasoning_summary_text.delta":
+                    d = obj.get("delta")
+                    if isinstance(d, str) and d:
+                        saw_codex_reasoning_delta = True
+                        _emit_native_thinking(d)
+                elif ev_type == "response.output_text.delta":
+                    d = obj.get("delta")
+                    if isinstance(d, str) and d:
+                        saw_codex_output_delta = True
+                        stream_parser.feed(d)
+                elif ev_type == "item.completed":
+                    item = obj.get("item")
+                    if isinstance(item, Mapping):
+                        itype = str(item.get("type") or "").lower()
+                        if itype in ("reasoning", "thought", "thinking"):
+                            if not saw_codex_reasoning_delta:
+                                rtxt = _extract_codex_reasoning_text(item)
+                                existing_t = "".join(native_thinking_parts)
+                                if rtxt and rtxt not in existing_t:
+                                    sep = "\n" if native_thinking_parts else ""
+                                    _emit_native_thinking(sep + rtxt)
+                        elif itype in ("agent_message", "message"):
+                            mtxt = item.get("text")
+                            if isinstance(mtxt, str) and mtxt:
+                                codex_agent_message_count += 1
+                                stream_final_response = mtxt
+                                if saw_codex_output_delta and codex_agent_message_count == 1:
+                                    # Current message was already streamed via output_text.delta
+                                    saw_codex_output_delta = False
+                                else:
+                                    if codex_agent_message_count > 1:
+                                        # Multi-step read-only tool turn: supersede earlier progress message
+                                        reply_redactor.reset()
+                                        _emit({"type": "reset", "controller": controller})
+                                        stream_parser = _make_parser()
+                                    stream_parser.feed(mtxt)
+                                    saw_codex_output_delta = False
+
+    def _on_stdout_chunk(stream_name: str, chunk: bytes) -> None:
+        if stream_name != "stdout" or not chunk:
+            return
+        stream_raw_buf.extend(chunk)
+        while True:
+            nl_idx = stream_raw_buf.find(b"\n")
+            if nl_idx < 0:
+                break
+            raw_line_bytes = bytes(stream_raw_buf[:nl_idx])
+            del stream_raw_buf[:nl_idx + 1]
+            _consume_jsonl_line(raw_line_bytes.decode("utf-8", errors="replace"))
+
     try:
         with ExitStack() as stack:
             if cli_public_dir is not None:
@@ -1476,6 +2269,7 @@ def _run_local_lead_cli(
                     return [
                         str(exe),
                         "exec",
+                        "--json",
                         "--ephemeral",
                         "--ignore-user-config",
                         "--sandbox",
@@ -1486,11 +2280,11 @@ def _run_local_lead_cli(
                         "notify=[]",
                         "-c",
                         'windows.sandbox="mxc"',
+                        "-c",
+                        'model_reasoning_summary="auto"',
                         "--skip-git-repo-check",
                         "-C",
                         td,
-                        "--color",
-                        "never",
                         prompt_arg,
                     ]
                 out_cmd = [
@@ -1500,7 +2294,7 @@ def _run_local_lead_cli(
                     "--sandbox",
                     "--disable-slash-commands",
                     "--output-format",
-                    "json",
+                    "stream-json",
                     "--print-timeout",
                     f"{max(10, int(math.ceil(effective_timeout)))}s",
                 ]
@@ -1524,14 +2318,19 @@ def _run_local_lead_cli(
             if os.name == "nt":
                 from .headless_job import run_headless_process
 
-                res = run_headless_process(
-                    cmd,
-                    td_path,
-                    timeout=max(0.05, effective_timeout),
-                    output_limit=MAX_CLI_CAPTURE_BYTES,
-                    env=env,
-                    use_default_desktop=(controller == "codex"),
-                )
+                hp_kwargs: dict[str, Any] = {
+                    "timeout": max(0.05, effective_timeout),
+                    "output_limit": MAX_CLI_CAPTURE_BYTES,
+                    "env": env,
+                    "use_default_desktop": (controller == "codex"),
+                }
+                if on_event is not None:
+                    hp_kwargs["on_output"] = _on_stdout_chunk
+                if cancelled is not None:
+                    hp_kwargs["cancelled"] = cancelled
+                res = run_headless_process(cmd, td_path, **hp_kwargs)
+                if res.status == "cancelled":
+                    return None, f"{controller}_cli_cancelled"
                 if res.status == "timeout":
                     return None, f"{controller}_cli_timeout"
                 if res.status == "output_limit":
@@ -1561,25 +2360,156 @@ def _run_local_lead_cli(
 
     if returncode != 0:
         return None, f"{controller}_cli_exit_{returncode}"
-    stdout_text = stdout_raw[:MAX_CLI_STDOUT_BYTES].strip()
+    # Flush any residual buffered bytes, or replay full stdout_raw (bounded by MAX_CLI_CAPTURE_BYTES)
+    # when running non-streaming so long JSONL streams are never truncated at 64KB before parsing.
+    if stream_raw_buf:
+        tail_line = bytes(stream_raw_buf).decode("utf-8", errors="replace")
+        stream_raw_buf.clear()
+        if tail_line.strip():
+            _consume_jsonl_line(tail_line)
+    elif not stream_saw_jsonl and stdout_raw.strip():
+        for raw_line in stdout_raw.splitlines():
+            _consume_jsonl_line(raw_line)
+
+    if stream_saw_jsonl:
+        if controller == "antigravity" and stream_result_status and stream_result_status != "SUCCESS":
+            thinking_redactor.reset()
+            reply_redactor.reset()
+            return None, f"{controller}_cli_status_{stream_result_status.lower()}"
+        captured_sid = stream_captured_sid if controller == "antigravity" else ""
+        had_streamed_parts = bool(stream_parser._raw_parts)
+        if not had_streamed_parts and stream_final_response:
+            stream_parser.feed(stream_final_response)
+        tag_thinking, reply_body, meta_dict = stream_parser.finalize()
+        thinking_redactor.flush()
+        reply_redactor.flush()
+        # Authoritative final response (AGY result.response / Codex item.completed agent_message)
+        # MUST replace (tag_thinking, reply_body, meta_dict) as a pair even when earlier deltas
+        # streamed prose or provisional metadata, so stale early meta never leaks into a plain
+        # diagnostic final frame.
+        if had_streamed_parts and stream_final_response:
+            auth_parser = _DiscussStreamParser(expect_bakeoff_json=expect_bakeoff_json)
+            auth_parser.feed(stream_final_response)
+            auth_thinking, auth_reply, auth_meta = auth_parser.finalize()
+            if auth_reply or auth_meta is not None:
+                tag_thinking = auth_thinking
+                reply_body = auth_reply
+                meta_dict = auth_meta
+        combined_thinking_parts = [p for p in ("".join(native_thinking_parts).strip(), tag_thinking) if p]
+        combined_thinking = sanitize_transcript_text(
+            _redact_complete_text("\n".join(combined_thinking_parts)),
+            max_chars=MAX_DISCUSS_THINKING_CHARS,
+        )
+        if meta_dict is not None and not reply_body and isinstance(meta_dict.get("reply"), str):
+            reply_body = meta_dict["reply"].strip()
+        if expect_bakeoff_json and meta_dict is not None and ("summary" in meta_dict or "comparison" in meta_dict) and not reply_body:
+            out_syn = dict(meta_dict)
+            out_syn.pop("_capturedSessionId", None)
+            if captured_sid:
+                out_syn["_capturedSessionId"] = captured_sid
+            return out_syn, ""
+        # Embedded JSON extraction is strictly limited to synthesize_bakeoff calls so a
+        # natural-language discuss reply containing a JSON example can never be overwritten
+        # or granted dispatch eligibility.
+        if expect_bakeoff_json and meta_dict is None and reply_body:
+            embedded = _extract_json_object(reply_body)
+            if isinstance(embedded, Mapping) and (
+                "summary" in embedded or "comparison" in embedded
+            ):
+                out_emb = dict(embedded)
+                out_emb.pop("_capturedSessionId", None)
+                if combined_thinking and not out_emb.get("thinking"):
+                    out_emb["thinking"] = combined_thinking
+                if captured_sid:
+                    out_emb["_capturedSessionId"] = captured_sid
+                return out_emb, ""
+        if reply_body:
+            out_obj: dict[str, Any] = dict(meta_dict) if isinstance(meta_dict, Mapping) else {}
+            out_obj.pop("_capturedSessionId", None)
+            out_obj["reply"] = sanitize_transcript_text(
+                _redact_complete_text(reply_body),
+                max_chars=MAX_DISCUSS_TURN_CHARS,
+            )
+            if combined_thinking:
+                out_obj["thinking"] = combined_thinking
+            if captured_sid:
+                out_obj["_capturedSessionId"] = captured_sid
+            return out_obj, ""
+        return None, f"{controller}_cli_unparseable_output"
+
+    stdout_text = stdout_raw[:MAX_CLI_STDOUT_BYTES]
     captured_sid = ""
+    # Legacy single-envelope / raw text / mock stdout compatibility path (preserve leading indentation
+    # so 4-space/tab indented examples obey the exact same standalone-line rule as JSONL).
     if controller == "antigravity":
         try:
-            outer = json.loads(stdout_text)
-            if isinstance(outer, Mapping) and outer.get("status") == "SUCCESS" and "reply" not in outer:
-                raw_cid = outer.get("conversation_id")
-                if isinstance(raw_cid, str) and _SAFE_SESSION_ID_RE.fullmatch(raw_cid.strip()):
-                    captured_sid = raw_cid.strip()
+            outer = json.loads(stdout_text.strip())
+            if isinstance(outer, Mapping) and "reply" not in outer:
+                outer_status = str(outer.get("status") or "").strip().upper()
+                if outer_status and outer_status != "SUCCESS":
+                    return None, f"{controller}_cli_status_{outer_status.lower()}"
+                if outer_status == "SUCCESS":
+                    raw_cid = outer.get("conversation_id")
+                    if isinstance(raw_cid, str) and _SAFE_SESSION_ID_RE.fullmatch(raw_cid.strip()):
+                        captured_sid = raw_cid.strip()
+                    outer_resp = outer.get("response")
+                    if isinstance(outer_resp, str) and outer_resp.strip():
+                        stdout_text = outer_resp
         except (ValueError, RecursionError):
             pass
-    parsed = _extract_json_object(stdout_text)
-    if parsed is not None:
-        parsed.pop("_capturedSessionId", None)
+
+    legacy_parser = _DiscussStreamParser(expect_bakeoff_json=expect_bakeoff_json)
+    legacy_parser.feed(stdout_text)
+    tag_thinking, reply_body, meta_dict = legacy_parser.finalize()
+    if meta_dict is not None:
+        out_parsed = dict(meta_dict)
+        out_parsed.pop("_capturedSessionId", None)
+        if reply_body and ("reply" not in out_parsed or legacy_parser.state != "legacy_json"):
+            out_parsed["reply"] = sanitize_transcript_text(
+                _redact_complete_text(reply_body),
+                max_chars=MAX_DISCUSS_TURN_CHARS,
+            )
+        elif isinstance(out_parsed.get("reply"), str):
+            out_parsed["reply"] = sanitize_transcript_text(
+                _redact_complete_text(out_parsed["reply"]),
+                max_chars=MAX_DISCUSS_TURN_CHARS,
+            )
+        if tag_thinking and not out_parsed.get("thinking"):
+            out_parsed["thinking"] = sanitize_transcript_text(
+                _redact_complete_text(tag_thinking),
+                max_chars=MAX_DISCUSS_THINKING_CHARS,
+            )
+        elif isinstance(out_parsed.get("thinking"), str) and out_parsed["thinking"]:
+            out_parsed["thinking"] = sanitize_transcript_text(
+                _redact_complete_text(out_parsed["thinking"]),
+                max_chars=MAX_DISCUSS_THINKING_CHARS,
+            )
         if captured_sid:
-            parsed["_capturedSessionId"] = captured_sid
-        return parsed, ""
-    if stdout_text and not stdout_text.startswith("{"):
-        out_msg: dict[str, Any] = {"reply": sanitize_transcript_text(stdout_text, max_chars=MAX_DISCUSS_TURN_CHARS)}
+            out_parsed["_capturedSessionId"] = captured_sid
+        return out_parsed, ""
+    # Embedded JSON extraction on legacy transports is likewise strictly limited to synthesize_bakeoff.
+    if expect_bakeoff_json:
+        parsed = _extract_json_object(stdout_text)
+        if isinstance(parsed, Mapping) and ("summary" in parsed or "comparison" in parsed):
+            out_leg_syn = dict(parsed)
+            out_leg_syn.pop("_capturedSessionId", None)
+            if captured_sid:
+                out_leg_syn["_capturedSessionId"] = captured_sid
+            return out_leg_syn, ""
+    if reply_body:
+        out_msg: dict[str, Any] = {
+            "reply": sanitize_transcript_text(_redact_complete_text(reply_body), max_chars=MAX_DISCUSS_TURN_CHARS)
+        }
+        if tag_thinking:
+            out_msg["thinking"] = sanitize_transcript_text(
+                _redact_complete_text(tag_thinking),
+                max_chars=MAX_DISCUSS_THINKING_CHARS,
+            )
+        if captured_sid:
+            out_msg["_capturedSessionId"] = captured_sid
+        return out_msg, ""
+    if stdout_text.strip() and not stdout_text.lstrip().startswith("{"):
+        out_msg = {"reply": sanitize_transcript_text(_redact_complete_text(stdout_text), max_chars=MAX_DISCUSS_TURN_CHARS)}
         if captured_sid:
             out_msg["_capturedSessionId"] = captured_sid
         return out_msg, ""
@@ -1865,6 +2795,8 @@ def discuss_with_lead(
     preferred_controller: str | None = None,
     lead_role: str | None = None,
     allowed_roles: Iterable[str] | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Conduct a read-only multi-turn architecture/solution discussion owned by Lead."""
     if mode not in ("discuss", "bakeoff"):
@@ -1977,6 +2909,8 @@ def discuss_with_lead(
     hit_deadline = False
 
     if callable(local_discusser):
+        if cancelled is not None and cancelled():
+            raise InterruptedError("lead_cancelled")
         rem = effective_deadline - time.monotonic()
         if deadline is not None and rem <= 0.0:
             raise TimeoutError("lead_timeout")
@@ -1999,6 +2933,8 @@ def discuss_with_lead(
             if name not in controller_order and callable(fn):
                 candidates.append((str(name), fn))
         for name, fn in candidates:
+            if cancelled is not None and cancelled():
+                raise InterruptedError("lead_cancelled")
             rem = effective_deadline - time.monotonic()
             if rem <= 0.0:
                 if deadline is not None:
@@ -2021,25 +2957,50 @@ def discuss_with_lead(
         cli_deadline = effective_deadline
         if deadline is not None:
             cli_deadline -= DISCUSS_CLI_REPLY_RESERVE_SEC
+
+        def _emit_ev(ev_obj: dict[str, Any]) -> None:
+            if on_event is not None:
+                try:
+                    on_event(ev_obj)
+                except Exception:
+                    pass
+
         for idx, name in enumerate(controller_order):
+            if cancelled is not None and cancelled():
+                raise InterruptedError("lead_cancelled")
             remaining = cli_deadline - time.monotonic()
             if remaining < 0.05:
                 warnings.append("主控 CLI 时间预算不足，已切换规则辅助。")
                 break
             rem_count = len(controller_order) - idx
             step_timeout = min(timeout_val, remaining / rem_count)
+            _emit_ev({
+                "type": "status",
+                "controller": name,
+                "stage": "connecting",
+                "message": f"正在连接 {('Antigravity' if name == 'antigravity' else 'Codex')} 主控…" if idx == 0 else f"正在切换至 {('Antigravity' if name == 'antigravity' else 'Codex')} 主控…",
+            })
+            cli_kwargs: dict[str, Any] = {
+                "timeout_sec": step_timeout,
+                "deadline": cli_deadline,
+                "cli_pins": cli_pins,
+                "require_pin": require_pin,
+                "cli_public_dir": cli_public_dir,
+                "resume_session_id": valid_resume_sid if (
+                    name == "antigravity" and (not resume_ctrl_clean or resume_ctrl_clean == name)
+                ) else "",
+            }
+            if on_event is not None:
+                cli_kwargs["on_event"] = on_event
+            if cancelled is not None:
+                cli_kwargs["cancelled"] = cancelled
             cli_out, cli_err = _run_local_lead_cli(
                 name,
                 cli_prompt,
-                timeout_sec=step_timeout,
-                deadline=cli_deadline,
-                cli_pins=cli_pins,
-                require_pin=require_pin,
-                cli_public_dir=cli_public_dir,
-                resume_session_id=valid_resume_sid if (
-                    name == "antigravity" and (not resume_ctrl_clean or resume_ctrl_clean == name)
-                ) else "",
+                **cli_kwargs,
             )
+            if cli_err == f"{name}_cli_cancelled" or (cancelled is not None and cancelled()):
+                raise InterruptedError("lead_cancelled")
             if _valid_discuss(cli_out):
                 raw_resp = cli_out
                 source = "local_cli"
@@ -2050,7 +3011,9 @@ def discuss_with_lead(
                 if cap_sid and _SAFE_SESSION_ID_RE.fullmatch(cap_sid):
                     returned_session_id = cap_sid
                 break
-            warnings.append(f"主控 CLI {name} 不可用（{cli_err}），尝试回退。")
+            warn_msg = f"主控 CLI {name} 不可用（{cli_err}），尝试回退。"
+            warnings.append(warn_msg)
+            _emit_ev({"type": "reset", "controller": name, "warning": warn_msg})
 
     if raw_resp is None and deadline is not None and (hit_deadline or time.monotonic() >= effective_deadline):
         raise TimeoutError("lead_timeout")
@@ -2069,8 +3032,18 @@ def discuss_with_lead(
         prior_goal=prior_goal,
     )
 
+    thinking_text = ""
     if raw_resp is not None:
-        reply_text = sanitize_transcript_text(raw_resp["reply"], max_chars=MAX_DISCUSS_TURN_CHARS)
+        reply_text = sanitize_transcript_text(
+            redact_secrets_only(raw_resp["reply"]),
+            max_chars=MAX_DISCUSS_TURN_CHARS,
+        )
+        raw_think = raw_resp.get("thinking")
+        if isinstance(raw_think, str) and raw_think.strip():
+            thinking_text = sanitize_transcript_text(
+                redact_secrets_only(raw_think),
+                max_chars=MAX_DISCUSS_THINKING_CHARS,
+            )
         raw_title = raw_resp.get("title")
         clean_title = (
             sanitize_draft_text(raw_title, max_chars=60)
@@ -2090,21 +3063,23 @@ def discuss_with_lead(
                     suggested_roles.append(candidate)
                     if len(suggested_roles) >= 2:
                         break
-        bakeoff_suggested = (
-            bool(raw_resp["bakeoffSuggested"])
-            if isinstance(raw_resp.get("bakeoffSuggested"), bool)
-            else (mode == "bakeoff" or len(suggested_roles) >= 2)
-        )
         no_dispatch_intent = dispatch_locked
-        if no_dispatch_intent:
-            bakeoff_suggested = False
+        # Local CLI output without an explicit boolean readyToDispatch stays unready so
+        # untagged prose or malformed metadata never triggers accidental dispatch drafts.
         ready_to_dispatch = (
             False if no_dispatch_intent else (
                 bool(raw_resp["readyToDispatch"])
                 if isinstance(raw_resp.get("readyToDispatch"), bool)
-                else True
+                else (source != "local_cli")
             )
         )
+        bakeoff_suggested = (
+            bool(raw_resp["bakeoffSuggested"])
+            if isinstance(raw_resp.get("bakeoffSuggested"), bool)
+            else (False if (no_dispatch_intent or not ready_to_dispatch) else (mode == "bakeoff" or len(suggested_roles) >= 2))
+        )
+        if no_dispatch_intent or not ready_to_dispatch:
+            bakeoff_suggested = False
     else:
         source = "rules_fallback"
         controller_used = "rules"
@@ -2119,10 +3094,16 @@ def discuss_with_lead(
         bakeoff_suggested = mode == "bakeoff" or len(suggested_roles) >= 2
         no_dispatch_intent = dispatch_locked
         unresolved = any(tok in latest_user for tok in _UNRESOLVED_DISCUSS_HINTS)
-        ready_to_dispatch = False if (no_dispatch_intent or (mode == "discuss" and unresolved)) else True
-        if no_dispatch_intent:
+        cli_degraded = bool(enable_local_cli and warnings)
+        ready_to_dispatch = False if (no_dispatch_intent or cli_degraded or (mode == "discuss" and unresolved)) else True
+        if no_dispatch_intent or cli_degraded:
             bakeoff_suggested = False
-        if no_dispatch_intent:
+        if cli_degraded:
+            raw_reply = (
+                "本轮主控 CLI 暂未返回有效回复，已临时降级为规则辅助（暂不自动生成派工草案）。\n"
+                "可点击下方「重试主控」重新发起真实主控推理，或检查对应主控登录与配额状态。"
+            )
+        elif no_dispatch_intent:
             raw_reply = (
                 f"收到讨论进展「{clean_title}」（当前仅做方案比较/讨论，暂不生成派工草案）。\n"
                 f"当前已记录要点：{synthesized_brief}\n"
@@ -2186,6 +3167,7 @@ def discuss_with_lead(
 
     return {
         "reply": reply_text,
+        "thinking": thinking_text,
         "source": source,
         "controllerUsed": controller_used,
         "leadRole": chosen_lead or (controller_used if controller_used in CONTROLLERS else "codex"),
@@ -2463,6 +3445,7 @@ def synthesize_bakeoff(
                 cli_pins=cli_pins,
                 require_pin=require_pin,
                 cli_public_dir=cli_public_dir,
+                expect_bakeoff_json=True,
             )
             if _valid_syn(cli_out):
                 raw_syn = cli_out

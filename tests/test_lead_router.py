@@ -1336,6 +1336,1138 @@ class LeadRouterTests(unittest.TestCase):
         sub_roles = [item["role"] for item in res["subtasks"]]
         self.assertEqual(sub_roles[0], "codex")
 
+    def test_v032_discuss_stream_parser_chunk_boundaries_tags_and_legacy_json(self) -> None:
+        from trisession.lead_router import _DiscussStreamParser
+
+        # 1) 1-char incremental feeding of <thinking> + reply (containing `<`) + <teamup_meta>
+        think_chunks: list[str] = []
+        reply_chunks: list[str] = []
+        parser = _DiscussStreamParser(on_thinking=think_chunks.append, on_reply=reply_chunks.append)
+        full_sample = (
+            "  <thinking>\n意图：诊断问题\n取舍：暂不派工\n</thinking>\n"
+            "这是正文回复，包含比较表达式 a < b 不会截断。\n"
+            "<teamup_meta>{\"title\":\"思考展示定位\",\"readyToDispatch\":false,\"suggestedRoles\":[\"opencode\"]}</teamup_meta>"
+        )
+        for ch in full_sample:
+            parser.feed(ch)
+        think_out, reply_out, meta_out = parser.finalize()
+        self.assertEqual("".join(think_chunks).strip(), "意图：诊断问题\n取舍：暂不派工")
+        self.assertEqual(think_out, "意图：诊断问题\n取舍：暂不派工")
+        self.assertEqual("".join(reply_chunks).strip(), "这是正文回复，包含比较表达式 a < b 不会截断。")
+        self.assertEqual(reply_out, "这是正文回复，包含比较表达式 a < b 不会截断。")
+        self.assertNotIn("<thinking>", "".join(reply_chunks))
+        self.assertNotIn("<teamup_meta>", "".join(reply_chunks))
+        self.assertIsInstance(meta_out, dict)
+        self.assertEqual(meta_out["title"], "思考展示定位")
+        self.assertFalse(meta_out["readyToDispatch"])
+
+        # 2) Legacy pure JSON buffered silently (zero raw `{` leaked to reply stream)
+        leg_reply: list[str] = []
+        p_leg = _DiscussStreamParser(on_reply=leg_reply.append)
+        raw_leg = json.dumps({"reply": "旧格式回复", "title": "兼容测试", "readyToDispatch": True}, ensure_ascii=False)
+        for i in range(0, len(raw_leg), 3):
+            p_leg.feed(raw_leg[i:i + 3])
+        self.assertEqual(leg_reply, [])
+        _, r_leg, m_leg = p_leg.finalize()
+        self.assertEqual(r_leg, "旧格式回复")
+        self.assertTrue(m_leg["readyToDispatch"])
+
+        # 3) Markdown code fence (non-JSON) falls back cleanly to plain reply
+        p_md = _DiscussStreamParser()
+        p_md.feed("```python\nprint(1)\n```")
+        _, r_md, m_md = p_md.finalize()
+        self.assertIn("print(1)", r_md)
+        self.assertIsNone(m_md)
+
+        # 4) Unclosed <thinking> before EOF never produces empty reply
+        p_unclosed = _DiscussStreamParser()
+        p_unclosed.feed("<thinking>模型未闭合标签的回复")
+        t_u, r_u, m_u = p_unclosed.finalize()
+        self.assertEqual(t_u, "")
+        self.assertEqual(r_u, "模型未闭合标签的回复")
+        self.assertIsNone(m_u)
+
+    def test_v032_stream_cli_agy_and_codex_jsonl_and_honest_cli_degraded_fallback(self) -> None:
+        from trisession.headless_job import HeadlessProcessResult
+
+        # 1) AGY stream-json emits live thinking_delta + reply_delta + captures conversation_id
+        agy_lines = [
+            json.dumps({"event": "init", "conversation_id": "ag-stream-001"}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "thought", "text_delta": "原生思考：检查配置"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "<thinking>补充判断：先不派工</thinking>\n这是流式"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "回复内容。\n<teamup_meta>{\"title\":\"流式测试\",\"readyToDispatch\":false}</teamup_meta>"}}),
+            json.dumps({"event": "result", "result": {"conversation_id": "ag-stream-001", "status": "SUCCESS", "response": ""}}),
+        ]
+        agy_bytes = ("\n".join(agy_lines) + "\n").encode("utf-8")
+
+        def fake_agy_headless(argv, _cwd, **kw):
+            on_out = kw.get("on_output")
+            if callable(on_out):
+                for raw_l in agy_lines:
+                    on_out("stdout", (raw_l + "\n").encode("utf-8"))
+            return HeadlessProcessResult("exited", 0, agy_bytes, b"")
+
+        events_seen: list[dict[str, object]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_exe = Path(tmp) / "agy.exe"
+            agy_exe.write_bytes(b"fake agy\n")
+            pin = {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}
+            with patch("trisession.headless_job.run_headless_process", side_effect=fake_agy_headless):
+                res = discuss_with_lead(
+                    [{"role": "user", "content": "你的思考过程为什么没展示？"}],
+                    mode="discuss",
+                    lead_role="antigravity",
+                    enable_local_cli=True,
+                    cli_pins={"antigravity": pin},
+                    require_pin=True,
+                    on_event=events_seen.append,
+                )
+        self.assertEqual(res["source"], "local_cli")
+        self.assertEqual(res["controllerUsed"], "antigravity")
+        self.assertEqual(res["reply"], "这是流式回复内容。")
+        self.assertIn("原生思考：检查配置", res["thinking"])
+        self.assertIn("补充判断：先不派工", res["thinking"])
+        self.assertFalse(res["readyToDispatch"])
+        self.assertEqual(res["cacheHints"]["returnedSessionId"], "ag-stream-001")
+        ev_types = [e["type"] for e in events_seen]
+        self.assertIn("status", ev_types)
+        self.assertIn("thinking_delta", ev_types)
+        self.assertIn("reply_delta", ev_types)
+
+        # 2) Codex exec --json emits reasoning + agent_message, NEVER captures _capturedSessionId
+        codex_lines = [
+            json.dumps({"type": "thread.started", "thread_id": "codex-thread-never-capture"}),
+            json.dumps({"type": "item.completed", "item": {"type": "reasoning", "text": "Codex 推理步骤"}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Codex 直接答复。\n<teamup_meta>{\"title\":\"Codex答复\",\"readyToDispatch\":false}</teamup_meta>"}}),
+            json.dumps({"type": "turn.completed"}),
+        ]
+        codex_bytes = ("\n".join(codex_lines) + "\n").encode("utf-8")
+
+        def fake_codex_headless(argv, _cwd, **kw):
+            on_out = kw.get("on_output")
+            if callable(on_out):
+                for raw_l in codex_lines:
+                    on_out("stdout", (raw_l + "\n").encode("utf-8"))
+            return HeadlessProcessResult("exited", 0, codex_bytes, b"")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cexe = Path(tmp) / "codex.exe"
+            cexe.write_bytes(b"fake codex\n")
+            cpin = {"path": str(cexe), "sha256": hashlib.sha256(cexe.read_bytes()).hexdigest()}
+            with patch("trisession.headless_job.run_headless_process", side_effect=fake_codex_headless):
+                res_c = discuss_with_lead(
+                    [{"role": "user", "content": "解释下超时原因"}],
+                    mode="discuss",
+                    lead_role="codex",
+                    enable_local_cli=True,
+                    cli_pins={"codex": cpin},
+                    require_pin=True,
+                )
+        self.assertEqual(res_c["source"], "local_cli")
+        self.assertEqual(res_c["controllerUsed"], "codex")
+        self.assertEqual(res_c["reply"], "Codex 直接答复。")
+        self.assertEqual(res_c["thinking"], "Codex 推理步骤")
+        self.assertEqual(res_c["cacheHints"]["returnedSessionId"], "")
+
+        # 3) Both CLIs timeout under enable_local_cli=True -> honest degraded fallback with readyToDispatch=False + reset events
+        degraded_events: list[dict[str, object]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_exe = Path(tmp) / "agy.exe"
+            codex_exe = Path(tmp) / "codex.exe"
+            agy_exe.write_bytes(b"a\n")
+            codex_exe.write_bytes(b"c\n")
+            pins = {
+                "antigravity": {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()},
+                "codex": {"path": str(codex_exe), "sha256": hashlib.sha256(codex_exe.read_bytes()).hexdigest()},
+            }
+            with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("timeout", 1, b"", b"")):
+                res_deg = discuss_with_lead(
+                    [{"role": "user", "content": "我想做一个闹钟工具"}],
+                    mode="discuss",
+                    lead_role="antigravity",
+                    enable_local_cli=True,
+                    cli_pins=pins,
+                    require_pin=True,
+                    on_event=degraded_events.append,
+                )
+        self.assertEqual(res_deg["source"], "rules_fallback")
+        self.assertFalse(res_deg["readyToDispatch"])
+        self.assertFalse(res_deg["bakeoffSuggested"])
+        self.assertIsNone(res_deg["dispatchDraft"])
+        self.assertEqual(len(res_deg["warnings"]), 2)
+        self.assertIn("reset", [e["type"] for e in degraded_events])
+
+        # 4) Cancelled discuss raises InterruptedError cleanly
+        with self.assertRaises(InterruptedError):
+            discuss_with_lead(
+                [{"role": "user", "content": "取消测试"}],
+                mode="discuss",
+                enable_local_cli=True,
+                cancelled=lambda: True,
+            )
+
+    def test_v032_adversarial_regressions_utf8_64k_fences_multistep_codex_and_secrets(self) -> None:
+        from trisession.headless_job import HeadlessProcessResult
+        from trisession.lead_router import _DiscussStreamParser, _run_local_lead_cli
+
+        # A-P0-3 + A-P1-1 + A-P2-1/P2-2/P2-3: Parser edge cases
+        p_code = _DiscussStreamParser()
+        p_code.feed('```python\ndef f(): return {"a": 1}\n```\n说明文本\n<teamup_meta>{"title":"代码","readyToDispatch":false}</teamup_meta>')
+        _, r_code, m_code = p_code.finalize()
+        self.assertIn("def f()", r_code)
+        self.assertIn("说明文本", r_code)
+        self.assertIsInstance(m_code, dict)
+        self.assertFalse(m_code["readyToDispatch"])
+
+        think_l: list[str] = []
+        reply_l: list[str] = []
+        p_tjson = _DiscussStreamParser(on_thinking=think_l.append, on_reply=reply_l.append)
+        p_tjson.feed('<thinking>\n用户在问诊断\n</thinking>\n{"reply":"这是诊断结论","title":"诊断","readyToDispatch":false}')
+        t_tj, r_tj, m_tj = p_tjson.finalize()
+        self.assertEqual(reply_l, [])  # zero raw JSON leaked during streaming
+        self.assertEqual(t_tj, "用户在问诊断")
+        self.assertEqual(r_tj, "这是诊断结论")
+        self.assertFalse(m_tj["readyToDispatch"])
+
+        p_uni = _DiscussStreamParser()
+        p_uni.feed("<thinking>İstanbul 思考</thinking>\n正文回复")
+        t_u, r_u, _ = p_uni.finalize()
+        self.assertEqual(t_u, "İstanbul 思考")
+        self.assertEqual(r_u, "正文回复")
+
+        p_unclosed_meta = _DiscussStreamParser()
+        p_unclosed_meta.feed('<thinking>忘了闭合\n<teamup_meta>{"title":"未闭合","readyToDispatch":false}</teamup_meta>')
+        _, r_um, m_um = p_unclosed_meta.finalize()
+        self.assertEqual(r_um, "忘了闭合")
+        self.assertIsInstance(m_um, dict)
+        self.assertEqual(m_um["title"], "未闭合")
+
+        p_prose_meta = _DiscussStreamParser()
+        p_prose_meta.feed('系统使用 <teamup_meta> 标签传递元数据。\n<teamup_meta>{"title":"说明","readyToDispatch":false}</teamup_meta>')
+        _, r_pm, m_pm = p_prose_meta.finalize()
+        self.assertIn("<teamup_meta>", r_pm)
+        self.assertIn("标签传递元数据", r_pm)
+        self.assertEqual(m_pm["title"], "说明")
+
+        # A-P0-1: Split multi-byte UTF-8 Chinese char across two Windows pipe chunks
+        raw_line = (
+            json.dumps({
+                "event": "step_update",
+                "step_update": {"step_type": "agent_response", "text_delta": "中文测试内容"},
+            }, ensure_ascii=False)
+            + "\n"
+        ).encode("utf-8")
+        split_at = raw_line.index("中".encode("utf-8")) + 2
+        c1, c2 = raw_line[:split_at], raw_line[split_at:]
+
+        def fake_split_utf8(_argv, _cwd, **kw):
+            on_out = kw.get("on_output")
+            if callable(on_out):
+                on_out("stdout", c1)
+                on_out("stdout", c2)
+            return HeadlessProcessResult("exited", 0, raw_line, b"")
+
+        deltas_utf8: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_exe = Path(tmp) / "agy.exe"
+            agy_exe.write_bytes(b"fake agy\n")
+            pin = {"antigravity": {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}}
+            with patch("trisession.headless_job.run_headless_process", side_effect=fake_split_utf8):
+                out_u, err_u = _run_local_lead_cli(
+                    "antigravity",
+                    "hi",
+                    cli_pins=pin,
+                    require_pin=True,
+                    on_event=lambda e: deltas_utf8.append(str(e.get("delta") or "")) if e.get("type") == "reply_delta" else None,
+                )
+        self.assertEqual(err_u, "")
+        self.assertEqual(out_u["reply"], "中文测试内容")
+        self.assertEqual("".join(deltas_utf8), "中文测试内容")
+
+        # A-P0-2: Non-streaming (on_event=None) AGY JSONL > 80KB must NOT be truncated at 64KB
+        big_lines = [
+            json.dumps({"event": "step_update", "step_update": {"step_type": "thought", "text_delta": "x" * 100}})
+            for _ in range(750)
+        ]
+        big_lines.append(json.dumps({
+            "event": "step_update",
+            "step_update": {"step_type": "agent_response", "text_delta": "超长流后的最终回答\n<teamup_meta>{\"title\":\"大流\",\"readyToDispatch\":false}</teamup_meta>"},
+        }, ensure_ascii=False))
+        big_lines.append(json.dumps({"event": "result", "result": {"conversation_id": "ag-big-001", "status": "SUCCESS"}}))
+        big_bytes = ("\n".join(big_lines) + "\n").encode("utf-8")
+        self.assertGreater(len(big_bytes), 75_000)
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_exe = Path(tmp) / "agy.exe"
+            agy_exe.write_bytes(b"fake agy\n")
+            pin = {"antigravity": {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}}
+            with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, big_bytes, b"")):
+                out_big, err_big = _run_local_lead_cli("antigravity", "hi", cli_pins=pin, require_pin=True)
+        self.assertEqual(err_big, "")
+        self.assertEqual(out_big["reply"], "超长流后的最终回答")
+        self.assertFalse(out_big["readyToDispatch"])
+
+        # A-P0-4 + A-P1-8 + A-P1-3: Multi-step Codex agent_message + reasoning delta dedup + secret redaction
+        codex_multi = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "th-1"}),
+            json.dumps({"type": "response.reasoning_summary_text.delta", "delta": "第一步思考 token=sk-proj-ABCDEF1234567890"}),
+            json.dumps({"type": "item.completed", "item": {"type": "reasoning", "text": "第一步思考 token=sk-proj-ABCDEF1234567890"}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "我先检查一下代码。"}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "<thinking>最终确认</thinking>\n最终答案，无泄露 sk-proj-ZZZZZZ1234567890\n<teamup_meta>{\"title\":\"多步\",\"readyToDispatch\":false}</teamup_meta>"}}),
+        ]).encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            cexe = Path(tmp) / "codex.exe"
+            cexe.write_bytes(b"fake codex\n")
+            cpin = {"codex": {"path": str(cexe), "sha256": hashlib.sha256(cexe.read_bytes()).hexdigest()}}
+            with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, codex_multi, b"")):
+                out_cm, err_cm = _run_local_lead_cli("codex", "hi", cli_pins=cpin, require_pin=True)
+        self.assertEqual(err_cm, "")
+        self.assertIn("最终答案", out_cm["reply"])
+        self.assertNotIn("我先检查一下代码", out_cm["reply"])
+        self.assertFalse(out_cm["readyToDispatch"])
+        self.assertEqual(out_cm["thinking"].count("第一步思考"), 1)
+        self.assertNotIn("sk-proj-ABCDEF1234567890", out_cm["thinking"])
+        self.assertNotIn("sk-proj-ZZZZZZ1234567890", out_cm["reply"])
+
+        # A-P1-7: AGY stream-json result with status ERROR on exit code 0 must NOT succeed
+        agy_err_stream = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "ag-err-001"}),
+            json.dumps({"event": "result", "result": {"conversation_id": "ag-err-001", "status": "ERROR", "response": "Error: quota exhausted"}}),
+        ]).encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_exe = Path(tmp) / "agy.exe"
+            agy_exe.write_bytes(b"fake agy\n")
+            pin = {"antigravity": {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}}
+            with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, agy_err_stream, b"")):
+                out_ae, err_ae = _run_local_lead_cli("antigravity", "hi", cli_pins=pin, require_pin=True)
+        self.assertIsNone(out_ae)
+        self.assertEqual(err_ae, "antigravity_cli_status_error")
+
+        # A-P1-2: synthesize_bakeoff with prose preamble + fenced JSON inside JSONL preserves recommendedRole
+        bakeoff_stream = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "th-b"}),
+            json.dumps({"type": "item.completed", "item": {
+                "type": "agent_message",
+                "text": "以下是比稿汇总：\n```json\n" + json.dumps({
+                    "summary": "综合对比两份提案，dsh 更稳妥。",
+                    "recommendation": "推荐选择 dsh 方案。",
+                    "recommendedRole": "dsh",
+                    "comparison": [
+                        {"role": "dsh", "strengths": ["边界清晰"], "risks": ["略慢"]},
+                        {"role": "opencode", "strengths": ["实现快"], "risks": ["缺边界"]},
+                    ],
+                }, ensure_ascii=False) + "\n```",
+            }}),
+        ]).encode("utf-8")
+        proposals_b = {
+            "dsh": {"state": "handed-back", "receipts": [{"kind": "returned", "publicRef": "R1"}], "diffMode": "readable", "files": [{"path": "docs/proposals/b-dsh.md", "contentText": "# A"}]},
+            "opencode": {"state": "handed-back", "receipts": [{"kind": "returned", "publicRef": "R2"}], "diffMode": "readable", "files": [{"path": "docs/proposals/b-oc.md", "contentText": "# B"}]},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cexe = Path(tmp) / "codex.exe"
+            cexe.write_bytes(b"fake codex\n")
+            cpin = {"codex": {"path": str(cexe), "sha256": hashlib.sha256(cexe.read_bytes()).hexdigest()}}
+            with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, bakeoff_stream, b"")):
+                syn_b = synthesize_bakeoff(
+                    {"task": {"id": "TASK-11223344", "title": "比稿"}},
+                    proposals_b,
+                    enable_local_cli=True,
+                    cli_pins=cpin,
+                    require_pin=True,
+                    lead_role="codex",
+                )
+        self.assertEqual(syn_b["source"], "local_cli")
+        self.assertEqual(syn_b["recommendedRole"], "dsh")
+
+    def test_v032_codex_r1_regressions_crossframe_secrets_authoritative_final_meta_and_bakeoff_map(self) -> None:
+        from trisession.headless_job import HeadlessProcessResult
+        from trisession.lead_router import _DiscussStreamParser
+
+        # P1-1: Cross-frame split KV token and 3-frame split PEM block must NEVER leak in SSE deltas or final text
+        pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
+        agy_secret_stream = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "ag-sec-01"}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "thought", "text_delta": "思考中 token="}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "thought", "text_delta": "sk-proj-SPLITTHINK9876543210\n-----BEGIN RSA PRIVATE KEY-----\n"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "thought", "text_delta": f"{pem_body}\n"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "thought", "text_delta": "-----END RSA PRIVATE KEY-----\n"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "答复如下 api_key="}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "sk-proj-SPLITREPLY1122334455\n-----BEGIN PRIVATE KEY-----\n"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": f"{pem_body}\n-----END PRIVATE KEY-----\n<teamup_meta>{{\"readyToDispatch\":false}}</teamup_meta>"}}),
+            json.dumps({"event": "result", "result": {"conversation_id": "ag-sec-01", "status": "SUCCESS"}}),
+        ]).encode("utf-8") + b"\n"
+
+        def _fake_stream_chunks(cmd, cwd, **kwargs):
+            on_output = kwargs.get("on_output")
+            if on_output:
+                for line in agy_secret_stream.splitlines(keepends=True):
+                    on_output("stdout", line)
+            return HeadlessProcessResult("exited", 0, agy_secret_stream, b"")
+
+        sse_ev_list: list[dict[str, object]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_exe = Path(tmp) / "agy.exe"
+            agy_exe.write_bytes(b"fake agy\n")
+            pin = {"antigravity": {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}}
+            with patch("trisession.headless_job.run_headless_process", side_effect=_fake_stream_chunks):
+                out_sec, err_sec = _run_local_lead_cli(
+                    "antigravity",
+                    "hi",
+                    cli_pins=pin,
+                    require_pin=True,
+                    on_event=sse_ev_list.append,
+                )
+        self.assertEqual(err_sec, "")
+        self.assertIsNotNone(out_sec)
+        for ev in sse_ev_list:
+            blob = json.dumps(ev, ensure_ascii=False)
+            self.assertNotIn("sk-proj-SPLITTHINK9876543210", blob)
+            self.assertNotIn("sk-proj-SPLITREPLY1122334455", blob)
+            self.assertNotIn(pem_body, blob)
+        self.assertNotIn("sk-proj-SPLITTHINK9876543210", out_sec["thinking"])
+        self.assertNotIn(pem_body, out_sec["thinking"])
+        self.assertIn("[SECRET_REDACTED]", out_sec["thinking"])
+        self.assertNotIn("sk-proj-SPLITREPLY1122334455", out_sec["reply"])
+        self.assertNotIn(pem_body, out_sec["reply"])
+        self.assertIn("[SECRET_REDACTED]", out_sec["reply"])
+        self.assertFalse(out_sec["readyToDispatch"])
+
+        # P1-2a: AGY result.response authoritative final frame must NOT be dropped after streamed prose deltas
+        agy_auth_stream = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "ag-auth-01"}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "先给出分析。"}}),
+            json.dumps({"event": "result", "result": {
+                "conversation_id": "ag-auth-01",
+                "status": "SUCCESS",
+                "response": '先给出分析。\n<teamup_meta>{"title":"暂不派工分析","readyToDispatch":false}</teamup_meta>',
+            }}, ensure_ascii=False),
+        ]).encode("utf-8") + b"\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_exe = Path(tmp) / "agy.exe"
+            agy_exe.write_bytes(b"fake agy\n")
+            pin = {"antigravity": {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}}
+            with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, agy_auth_stream, b"")):
+                out_ag_auth, err_ag_auth = _run_local_lead_cli("antigravity", "hi", cli_pins=pin, require_pin=True)
+        self.assertEqual(err_ag_auth, "")
+        self.assertFalse(out_ag_auth["readyToDispatch"])
+        self.assertEqual(out_ag_auth["title"], "暂不派工分析")
+
+        # P1-2b: Codex first item.completed authoritative final frame after output_text.delta
+        codex_auth_stream = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "th-auth-1"}),
+            json.dumps({"type": "response.output_text.delta", "delta": "先做诊断。"}),
+            json.dumps({"type": "item.completed", "item": {
+                "type": "agent_message",
+                "text": '先做诊断。\n<teamup_meta>{"title":"Codex终帧","readyToDispatch":false}</teamup_meta>',
+            }}, ensure_ascii=False),
+        ]).encode("utf-8") + b"\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            cexe = Path(tmp) / "codex.exe"
+            cexe.write_bytes(b"fake codex\n")
+            cpin = {"codex": {"path": str(cexe), "sha256": hashlib.sha256(cexe.read_bytes()).hexdigest()}}
+            with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, codex_auth_stream, b"")):
+                out_cx_auth, err_cx_auth = _run_local_lead_cli("codex", "hi", cli_pins=cpin, require_pin=True)
+        self.assertEqual(err_cx_auth, "")
+        self.assertFalse(out_cx_auth["readyToDispatch"])
+        self.assertEqual(out_cx_auth["title"], "Codex终帧")
+
+        # P1-2c: JSON-string-aware <teamup_meta> boundary containing literal </teamup_meta> & <teamup_meta>
+        p_meta = _DiscussStreamParser()
+        payload_with_literal_tags = (
+            '这里是回复正文。\n'
+            '<teamup_meta>{"title":"解释 </teamup_meta> 与 <teamup_meta> 用法","readyToDispatch":false}</teamup_meta>'
+        )
+        for i in range(0, len(payload_with_literal_tags), 5):
+            p_meta.feed(payload_with_literal_tags[i:i + 5])
+        _, r_meta, m_meta = p_meta.finalize()
+        self.assertEqual(r_meta, "这里是回复正文。")
+        self.assertIsInstance(m_meta, dict)
+        self.assertFalse(m_meta["readyToDispatch"])
+        self.assertIn("</teamup_meta>", m_meta["title"])
+
+        # P1-2d: Local CLI untagged plain prose without explicit boolean readyToDispatch stays unready (False)
+        with patch(
+            "trisession.lead_router._run_local_lead_cli",
+            return_value=({"reply": "这是一段没有元数据的诊断说明。"}, ""),
+        ):
+            res_untagged = discuss_with_lead(
+                [{"role": "user", "content": "解释一下这个接口的超时逻辑"}],
+                mode="discuss",
+                enable_local_cli=True,
+                lead_role="codex",
+            )
+        self.assertEqual(res_untagged["source"], "local_cli")
+        self.assertFalse(res_untagged["readyToDispatch"])
+        self.assertFalse(res_untagged["bakeoffSuggested"])
+        self.assertIsNone(res_untagged["dispatchDraft"])
+        self.assertIsNone(res_untagged["bakeoffDraft"])
+
+        # P1-5: synthesize_bakeoff with mapping local_synthesizer must NOT raise NameError on `cancelled`
+        proposals_map = {
+            "dsh": {"state": "handed-back", "receipts": [{"kind": "returned", "publicRef": "R1"}], "diffMode": "readable", "files": [{"path": "docs/proposals/m-dsh.md", "contentText": "# A"}]},
+            "opencode": {"state": "handed-back", "receipts": [{"kind": "returned", "publicRef": "R2"}], "diffMode": "readable", "files": [{"path": "docs/proposals/m-oc.md", "contentText": "# B"}]},
+        }
+        syn_map = synthesize_bakeoff(
+            {"task": {"id": "TASK-99887766", "title": "Mapping 汇总测试"}},
+            proposals_map,
+            local_synthesizer={
+                "codex": lambda _p, _c: {
+                    "summary": "Codex 映射汇总完成。",
+                    "recommendation": "建议采用 dsh。",
+                    "recommendedRole": "dsh",
+                    "comparison": [
+                        {"role": "dsh", "strengths": ["完整"], "risks": []},
+                        {"role": "opencode", "strengths": ["简洁"], "risks": []},
+                    ],
+                },
+            },
+            lead_role="codex",
+        )
+        self.assertEqual(syn_map["source"], "custom_synthesizer")
+        self.assertEqual(syn_map["recommendedRole"], "dsh")
+
+    def test_v032_codex_r2_regressions_paired_final_frame_fenced_examples_and_tabbed_pem(self) -> None:
+        from trisession.headless_job import HeadlessProcessResult
+        from trisession.lead_router import _DiscussStreamParser
+
+        # P1-2a: Plain-text authoritative final frame MUST clear stale early meta=true (AGY & Codex)
+        agy_plain_final = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "ag-pair-01"}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": '草稿\n<teamup_meta>{"readyToDispatch":true}</teamup_meta>'}}, ensure_ascii=False),
+            json.dumps({"event": "result", "result": {
+                "conversation_id": "ag-pair-01",
+                "status": "SUCCESS",
+                "response": "最终结论：这只是纯诊断说明，不派工。",
+            }}, ensure_ascii=False),
+        ]).encode("utf-8") + b"\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_exe = Path(tmp) / "agy.exe"
+            agy_exe.write_bytes(b"fake agy\n")
+            pin = {"antigravity": {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}}
+            with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, agy_plain_final, b"")):
+                out_ap, err_ap = _run_local_lead_cli("antigravity", "hi", cli_pins=pin, require_pin=True)
+        self.assertEqual(err_ap, "")
+        self.assertEqual(out_ap["reply"], "最终结论：这只是纯诊断说明，不派工。")
+        self.assertNotIn("readyToDispatch", out_ap)
+
+        codex_plain_final = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "th-pair-1"}),
+            json.dumps({"type": "response.output_text.delta", "delta": '草稿\n<teamup_meta>{"readyToDispatch":true}</teamup_meta>'}, ensure_ascii=False),
+            json.dumps({"type": "item.completed", "item": {
+                "type": "agent_message",
+                "text": "最终诊断：无派工元数据。",
+            }}, ensure_ascii=False),
+        ]).encode("utf-8") + b"\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            cexe = Path(tmp) / "codex.exe"
+            cexe.write_bytes(b"fake codex\n")
+            cpin = {"codex": {"path": str(cexe), "sha256": hashlib.sha256(cexe.read_bytes()).hexdigest()}}
+            with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, codex_plain_final, b"")):
+                res_cx = discuss_with_lead(
+                    [{"role": "user", "content": "诊断下状态"}],
+                    mode="discuss",
+                    enable_local_cli=True,
+                    cli_pins=cpin,
+                    require_pin=True,
+                    lead_role="codex",
+                )
+        self.assertEqual(res_cx["source"], "local_cli")
+        self.assertEqual(res_cx["reply"], "最终诊断：无派工元数据。")
+        self.assertFalse(res_cx["readyToDispatch"])
+        self.assertIsNone(res_cx["dispatchDraft"])
+
+        # P1-2b: Fenced XML example, inline backtick example, and non-terminal mid-reply example
+        # must stay verbatim in reply and NEVER become control metadata.
+        fenced_ex = '协议格式示例：\n```xml\n<teamup_meta>{"readyToDispatch":true}</teamup_meta>\n```'
+        p_fence = _DiscussStreamParser()
+        for ch in fenced_ex:
+            p_fence.feed(ch)
+        _, r_f, m_f = p_fence.finalize()
+        self.assertIsNone(m_f)
+        self.assertIn('<teamup_meta>{"readyToDispatch":true}</teamup_meta>', r_f)
+
+        inline_ex = '可用 `<teamup_meta>{"readyToDispatch":true}</teamup_meta>` 表示派工。'
+        p_inl = _DiscussStreamParser()
+        p_inl.feed(inline_ex)
+        _, r_i, m_i = p_inl.finalize()
+        self.assertIsNone(m_i)
+        self.assertIn('<teamup_meta>{"readyToDispatch":true}</teamup_meta>', r_i)
+
+        mid_ex = '例如：\n<teamup_meta>{"readyToDispatch":true}</teamup_meta>\n以上仅作示例，当前暂不派工。'
+        p_mid = _DiscussStreamParser()
+        p_mid.feed(mid_ex)
+        _, r_mid, m_mid = p_mid.finalize()
+        self.assertIsNone(m_mid)
+        self.assertIn('<teamup_meta>{"readyToDispatch":true}</teamup_meta>', r_mid)
+        self.assertIn("以上仅作示例", r_mid)
+
+        mid_plus_term = (
+            '示例：\n<teamup_meta>{"readyToDispatch":true}</teamup_meta>\n'
+            '结论如下。\n<teamup_meta>{"title":"终态控制","readyToDispatch":false}</teamup_meta>'
+        )
+        p_mt = _DiscussStreamParser()
+        p_mt.feed(mid_plus_term)
+        _, r_mt, m_mt = p_mt.finalize()
+        self.assertIn('<teamup_meta>{"readyToDispatch":true}</teamup_meta>', r_mt)
+        self.assertEqual(m_mt, {"title": "终态控制", "readyToDispatch": False})
+
+        # P1-3: Tabbed PEM header split across 3 frames with non-secret placeholder body must NOT leak in SSE deltas
+        placeholder_body = "PLACEHOLDER_PEM_LINE_NO_BASE64_TOKEN"
+        tabbed_pem_stream = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "ag-tpem-01"}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "证书示例：\n-----BEGIN\tRSA PRIVATE KEY-----\n"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": f"{placeholder_body}\n"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "-----END\tRSA PRIVATE KEY-----\n完成。"}}),
+            json.dumps({"event": "result", "result": {"conversation_id": "ag-tpem-01", "status": "SUCCESS"}}),
+        ]).encode("utf-8") + b"\n"
+
+        def _fake_tabbed(cmd, cwd, **kwargs):
+            on_output = kwargs.get("on_output")
+            if on_output:
+                for line in tabbed_pem_stream.splitlines(keepends=True):
+                    on_output("stdout", line)
+            return HeadlessProcessResult("exited", 0, tabbed_pem_stream, b"")
+
+        sse_tpem: list[dict[str, object]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_exe = Path(tmp) / "agy.exe"
+            agy_exe.write_bytes(b"fake agy\n")
+            pin = {"antigravity": {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}}
+            with patch("trisession.headless_job.run_headless_process", side_effect=_fake_tabbed):
+                out_tp, err_tp = _run_local_lead_cli(
+                    "antigravity",
+                    "hi",
+                    cli_pins=pin,
+                    require_pin=True,
+                    on_event=sse_tpem.append,
+                )
+        self.assertEqual(err_tp, "")
+        for ev in sse_tpem:
+            self.assertNotIn(placeholder_body, json.dumps(ev, ensure_ascii=False))
+        self.assertNotIn(placeholder_body, out_tp["reply"])
+        self.assertIn("[SECRET_REDACTED]", out_tp["reply"])
+
+    def test_v032_codex_r3_regressions_unclosed_meta_and_embedded_json_example(self) -> None:
+        from trisession.headless_job import HeadlessProcessResult
+
+        # P1a: AGY SUCCESS final frame with UNCLOSED <teamup_meta> must NOT grant dispatch eligibility
+        agy_unclosed = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "ag-unclosed-01"}),
+            json.dumps({"event": "result", "result": {
+                "conversation_id": "ag-unclosed-01",
+                "status": "SUCCESS",
+                "response": '这是诊断回复。\n<teamup_meta>{"title":"未闭合","readyToDispatch":true}',
+            }}, ensure_ascii=False),
+        ]).encode("utf-8") + b"\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_exe = Path(tmp) / "agy.exe"
+            agy_exe.write_bytes(b"fake agy\n")
+            pin = {"antigravity": {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}}
+            with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, agy_unclosed, b"")):
+                res_unc = discuss_with_lead(
+                    [{"role": "user", "content": "看下接口状态"}],
+                    mode="discuss",
+                    enable_local_cli=True,
+                    cli_pins=pin,
+                    require_pin=True,
+                    lead_role="antigravity",
+                )
+        self.assertEqual(res_unc["source"], "local_cli")
+        self.assertIn("这是诊断回复", res_unc["reply"])
+        self.assertFalse(res_unc["readyToDispatch"])
+        self.assertIsNone(res_unc["dispatchDraft"])
+
+        # P1b: Natural diagnostic prose containing an embedded fenced JSON example with "reply" +
+        # "readyToDispatch": true must NEVER overwrite the original reply or grant dispatch eligibility
+        agy_embedded = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "ag-emb-01"}),
+            json.dumps({"event": "result", "result": {
+                "conversation_id": "ag-emb-01",
+                "status": "SUCCESS",
+                "response": '以下是协议示例说明：\n```json\n{"reply":"示例字段","readyToDispatch":true}\n```\n当前仅做说明。',
+            }}, ensure_ascii=False),
+        ]).encode("utf-8") + b"\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_exe = Path(tmp) / "agy.exe"
+            agy_exe.write_bytes(b"fake agy\n")
+            pin = {"antigravity": {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}}
+            with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, agy_embedded, b"")):
+                res_emb = discuss_with_lead(
+                    [{"role": "user", "content": "解释一下协议结构"}],
+                    mode="discuss",
+                    enable_local_cli=True,
+                    cli_pins=pin,
+                    require_pin=True,
+                    lead_role="antigravity",
+                )
+        self.assertEqual(res_emb["source"], "local_cli")
+        self.assertIn("以下是协议示例说明", res_emb["reply"])
+        self.assertIn("当前仅做说明", res_emb["reply"])
+        self.assertFalse(res_emb["readyToDispatch"])
+        self.assertIsNone(res_emb["dispatchDraft"])
+
+        # P1c: Standalone legacy JSON document still works
+        agy_legacy = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "ag-leg-01"}),
+            json.dumps({"event": "result", "result": {
+                "conversation_id": "ag-leg-01",
+                "status": "SUCCESS",
+                "response": '{"reply":"独立旧协议JSON回复","title":"旧协议","readyToDispatch":true}',
+            }}, ensure_ascii=False),
+        ]).encode("utf-8") + b"\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_exe = Path(tmp) / "agy.exe"
+            agy_exe.write_bytes(b"fake agy\n")
+            pin = {"antigravity": {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}}
+            with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, agy_legacy, b"")):
+                res_leg = discuss_with_lead(
+                    [{"role": "user", "content": "按旧协议回复并准备派工"}],
+                    mode="discuss",
+                    enable_local_cli=True,
+                    cli_pins=pin,
+                    require_pin=True,
+                    lead_role="antigravity",
+                )
+        self.assertEqual(res_leg["reply"], "独立旧协议JSON回复")
+        self.assertTrue(res_leg["readyToDispatch"])
+
+    def test_v032_codex_r4_regressions_discuss_summary_json_fence_prose_blockquote_and_indented(self) -> None:
+        from trisession.headless_job import HeadlessProcessResult
+
+        def _run_agy_discuss(response_text: str) -> dict[str, object]:
+            stream = "\n".join([
+                json.dumps({"event": "init", "conversation_id": "ag-r4-01"}),
+                json.dumps({"event": "result", "result": {
+                    "conversation_id": "ag-r4-01",
+                    "status": "SUCCESS",
+                    "response": response_text,
+                }}, ensure_ascii=False),
+            ]).encode("utf-8") + b"\n"
+            with tempfile.TemporaryDirectory() as tmp:
+                agy_exe = Path(tmp) / "agy.exe"
+                agy_exe.write_bytes(b"fake agy\n")
+                pin = {"antigravity": {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}}
+                with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, stream, b"")):
+                    return discuss_with_lead(
+                        [{"role": "user", "content": "解释一下示例格式"}],
+                        mode="discuss",
+                        enable_local_cli=True,
+                        cli_pins=pin,
+                        require_pin=True,
+                        lead_role="antigravity",
+                    )
+
+        # P1-1a: Normal discuss with embedded JSON fence containing BOTH summary + reply + readyToDispatch=true
+        res_sum = _run_agy_discuss(
+            '这里是一个汇总 JSON 示例：\n```json\n{"summary":"示例汇总","reply":"覆盖正文","readyToDispatch":true}\n```\n仅作参考。'
+        )
+        self.assertIn("这里是一个汇总 JSON 示例", res_sum["reply"])
+        self.assertIn("仅作参考", res_sum["reply"])
+        self.assertFalse(res_sum["readyToDispatch"])
+        self.assertIsNone(res_sum["dispatchDraft"])
+
+        # P1-1b: Leading JSON fence followed by trailing natural-language prose is NOT a standalone legacy doc
+        res_lead_fence = _run_agy_discuss(
+            '```json\n{"reply":"示例字段","readyToDispatch":true}\n```\n以上是结构说明，当前不派工。'
+        )
+        self.assertIn("以上是结构说明", res_lead_fence["reply"])
+        self.assertFalse(res_lead_fence["readyToDispatch"])
+        self.assertIsNone(res_lead_fence["dispatchDraft"])
+
+        # P1-1c: Markdown blockquote & 4-space/tab indented code blocks at end of reply
+        for literal_tail in (
+            '引用示例：\n> <teamup_meta>{"readyToDispatch":true}</teamup_meta>',
+            '缩进代码示例：\n    <teamup_meta>{"readyToDispatch":true}</teamup_meta>',
+            '制表符缩进示例：\n\t<teamup_meta>{"readyToDispatch":true}</teamup_meta>',
+            '    <teamup_meta>{"readyToDispatch":true}</teamup_meta>',
+            '> <teamup_meta>{"readyToDispatch":true}</teamup_meta>',
+        ):
+            res_lit = _run_agy_discuss(literal_tail)
+            self.assertFalse(res_lit["readyToDispatch"], msg=f"Should NOT grant dispatch for: {literal_tail!r}")
+            self.assertIsNone(res_lit["dispatchDraft"])
+            self.assertIn("<teamup_meta>", res_lit["reply"])
+
+        # P1-1d: Positive controls — standalone fenced legacy JSON & explicit top-level closed terminal meta
+        res_ok_fence = _run_agy_discuss(
+            '```json\n{"reply":"完整独立旧协议","title":"旧协议","readyToDispatch":true}\n```'
+        )
+        self.assertEqual(res_ok_fence["reply"], "完整独立旧协议")
+        self.assertTrue(res_ok_fence["readyToDispatch"])
+
+        res_ok_meta = _run_agy_discuss(
+            '方案已确认，可开始派工。\n<teamup_meta>{"title":"正式确认","readyToDispatch":true}</teamup_meta>'
+        )
+        self.assertEqual(res_ok_meta["reply"], "方案已确认，可开始派工。")
+        self.assertTrue(res_ok_meta["readyToDispatch"])
+
+    def test_v032_codex_r5_regressions_legacy_envelope_embedded_json_and_junk_before_close_meta(self) -> None:
+        from trisession.headless_job import HeadlessProcessResult
+
+        def _run_raw(controller: str, raw_stdout: bytes) -> dict[str, object]:
+            with tempfile.TemporaryDirectory() as tmp:
+                exe = Path(tmp) / f"{controller}.exe"
+                exe.write_bytes(b"fake cli\n")
+                pin = {controller: {"path": str(exe), "sha256": hashlib.sha256(exe.read_bytes()).hexdigest()}}
+                with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, raw_stdout, b"")):
+                    return discuss_with_lead(
+                        [{"role": "user", "content": "解释下示例结构"}],
+                        mode="discuss",
+                        enable_local_cli=True,
+                        cli_pins=pin,
+                        require_pin=True,
+                        lead_role=controller,
+                    )
+
+        diag_with_json = '诊断正文如下：\n```json\n{"reply":"Sample only","readyToDispatch":true}\n```'
+
+        # P1-1a: Legacy AGY single-envelope SUCCESS + raw legacy stdout must obey the same strict rule as JSONL
+        agy_legacy_env = json.dumps({
+            "status": "SUCCESS",
+            "conversation_id": "ag-leg-env-1",
+            "response": diag_with_json,
+        }, ensure_ascii=False).encode("utf-8")
+        res_env = _run_raw("antigravity", agy_legacy_env)
+        self.assertIn("诊断正文如下", res_env["reply"])
+        self.assertNotEqual(res_env["reply"], "Sample only")
+        self.assertFalse(res_env["readyToDispatch"])
+        self.assertIsNone(res_env["dispatchDraft"])
+
+        res_raw = _run_raw("codex", diag_with_json.encode("utf-8"))
+        self.assertIn("诊断正文如下", res_raw["reply"])
+        self.assertNotEqual(res_raw["reply"], "Sample only")
+        self.assertFalse(res_raw["readyToDispatch"])
+        self.assertIsNone(res_raw["dispatchDraft"])
+
+        # P1-1b: Non-whitespace text between JSON `}` and `</teamup_meta>` must NOT be accepted as control meta
+        junk_meta_stream = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "ag-junk-1"}),
+            json.dumps({"event": "result", "result": {
+                "conversation_id": "ag-junk-1",
+                "status": "SUCCESS",
+                "response": '说明正文。\n<teamup_meta>{"readyToDispatch":true} 非空白注释</teamup_meta>',
+            }}, ensure_ascii=False),
+        ]).encode("utf-8") + b"\n"
+        res_junk = _run_raw("antigravity", junk_meta_stream)
+        self.assertFalse(res_junk["readyToDispatch"])
+        self.assertIsNone(res_junk["dispatchDraft"])
+        self.assertIn("非空白注释", res_junk["reply"])
+
+        # P1-1c: Positive controls — standalone legacy envelope JSON & whitespace-only gap before </teamup_meta>
+        agy_ok_env = json.dumps({
+            "status": "SUCCESS",
+            "conversation_id": "ag-leg-ok-1",
+            "response": '{"reply":"合法独立旧协议","title":"独立","readyToDispatch":true}',
+        }, ensure_ascii=False).encode("utf-8")
+        res_ok_env = _run_raw("antigravity", agy_ok_env)
+        self.assertEqual(res_ok_env["reply"], "合法独立旧协议")
+        self.assertTrue(res_ok_env["readyToDispatch"])
+
+        ws_meta_stream = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "ag-ws-1"}),
+            json.dumps({"event": "result", "result": {
+                "conversation_id": "ag-ws-1",
+                "status": "SUCCESS",
+                "response": '可以按此方案派工。\n<teamup_meta>{"title":"空白间隔","readyToDispatch":true}  \n</teamup_meta>',
+            }}, ensure_ascii=False),
+        ]).encode("utf-8") + b"\n"
+        res_ws = _run_raw("antigravity", ws_meta_stream)
+        self.assertEqual(res_ws["reply"], "可以按此方案派工。")
+        self.assertTrue(res_ws["readyToDispatch"])
+
+    def test_v032_codex_r6_regressions_standalone_protocol_line_only_across_all_transports(self) -> None:
+        from trisession.headless_job import HeadlessProcessResult
+
+        def _run_all_3_transports(response_text: str) -> list[dict[str, object]]:
+            out_list: list[dict[str, object]] = []
+            # 1) AGY JSONL stream
+            agy_jsonl = "\n".join([
+                json.dumps({"event": "init", "conversation_id": "ag-r6-j"}),
+                json.dumps({"event": "result", "result": {
+                    "conversation_id": "ag-r6-j",
+                    "status": "SUCCESS",
+                    "response": response_text,
+                }}, ensure_ascii=False),
+            ]).encode("utf-8") + b"\n"
+            # 2) Legacy AGY single-envelope SUCCESS
+            agy_env = json.dumps({
+                "status": "SUCCESS",
+                "conversation_id": "ag-r6-e",
+                "response": response_text,
+            }, ensure_ascii=False).encode("utf-8")
+            # 3) Raw legacy stdout
+            raw_bytes = response_text.encode("utf-8")
+            for ctrl, payload in (("antigravity", agy_jsonl), ("antigravity", agy_env), ("codex", raw_bytes)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    exe = Path(tmp) / f"{ctrl}.exe"
+                    exe.write_bytes(b"fake cli\n")
+                    pin = {ctrl: {"path": str(exe), "sha256": hashlib.sha256(exe.read_bytes()).hexdigest()}}
+                    with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, payload, b"")):
+                        out_list.append(discuss_with_lead(
+                            [{"role": "user", "content": "说明一下格式规范"}],
+                            mode="discuss",
+                            enable_local_cli=True,
+                            cli_pins=pin,
+                            require_pin=True,
+                            lead_role=ctrl,
+                        ))
+            return out_list
+
+        # Same-line prose example & Markdown bullet/numbered list items MUST stay literal across ALL 3 transports
+        for non_standalone in (
+            '末尾格式示例：<teamup_meta>{"readyToDispatch":true}</teamup_meta>',
+            '格式说明：\n- <teamup_meta>{"readyToDispatch":true}</teamup_meta>',
+            '格式说明：\n1. <teamup_meta>{"readyToDispatch":true}</teamup_meta>',
+            '  - <teamup_meta>{"readyToDispatch":true}</teamup_meta>',
+        ):
+            for res in _run_all_3_transports(non_standalone):
+                self.assertFalse(res["readyToDispatch"], msg=f"Leaked dispatch on {non_standalone!r}: {res}")
+                self.assertIsNone(res["dispatchDraft"])
+                self.assertIn("<teamup_meta>", res["reply"])
+
+        # Positive control: standalone top-level terminal protocol line works across ALL 3 transports
+        for res_ok in _run_all_3_transports(
+            '方案确认完成，可按此推进。\n<teamup_meta>{"title":"独立终态行","readyToDispatch":true}</teamup_meta>'
+        ):
+            self.assertEqual(res_ok["reply"], "方案确认完成，可按此推进。")
+            self.assertTrue(res_ok["readyToDispatch"])
+            self.assertIsNotNone(res_ok["dispatchDraft"])
+
+    def test_v032_codex_r7_regressions_nested_recovery_indented_legacy_and_chunk_parity(self) -> None:
+        from trisession.headless_job import HeadlessProcessResult
+        from trisession.lead_router import _DiscussStreamParser
+
+        def _run_all_3_transports(response_text: str) -> list[dict[str, object]]:
+            out_list: list[dict[str, object]] = []
+            agy_jsonl = "\n".join([
+                json.dumps({"event": "init", "conversation_id": "ag-r7-j"}),
+                json.dumps({"event": "result", "result": {
+                    "conversation_id": "ag-r7-j",
+                    "status": "SUCCESS",
+                    "response": response_text,
+                }}, ensure_ascii=False),
+            ]).encode("utf-8") + b"\n"
+            agy_env = json.dumps({
+                "status": "SUCCESS",
+                "conversation_id": "ag-r7-e",
+                "response": response_text,
+            }, ensure_ascii=False).encode("utf-8")
+            raw_bytes = response_text.encode("utf-8")
+            for ctrl, payload in (("antigravity", agy_jsonl), ("antigravity", agy_env), ("codex", raw_bytes)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    exe = Path(tmp) / f"{ctrl}.exe"
+                    exe.write_bytes(b"fake cli\n")
+                    pin = {ctrl: {"path": str(exe), "sha256": hashlib.sha256(exe.read_bytes()).hexdigest()}}
+                    with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, payload, b"")):
+                        out_list.append(discuss_with_lead(
+                            [{"role": "user", "content": "说明一下标签格式"}],
+                            mode="discuss",
+                            enable_local_cli=True,
+                            cli_pins=pin,
+                            require_pin=True,
+                            lead_role=ctrl,
+                        ))
+            return out_list
+
+        # P1-1a: Standalone literal opener followed by inline/fenced second <teamup_meta> must NEVER bypass reply checks
+        nested_inline = '格式说明：\n<teamup_meta>\n正文内示例：<teamup_meta>{"readyToDispatch":true}</teamup_meta>'
+        nested_after_json = '格式说明：\n<teamup_meta>{"a":1} 注释\n正文内示例：<teamup_meta>{"readyToDispatch":true}</teamup_meta>'
+        nested_fenced = '格式说明：\n<teamup_meta>\n```xml\n<teamup_meta>{"readyToDispatch":true}</teamup_meta>\n```'
+        # P1-1b: 4-space indented single-line example across JSONL, legacy AGY SUCCESS envelope, and raw stdout
+        indented_single = '    <teamup_meta>{"reply":"示例覆盖","readyToDispatch":true}</teamup_meta>'
+        for sample in (nested_inline, nested_after_json, nested_fenced, indented_single):
+            for res in _run_all_3_transports(sample):
+                self.assertFalse(res["readyToDispatch"], msg=f"Unexpected dispatch for {sample!r}: {res}")
+                self.assertIsNone(res["dispatchDraft"])
+                self.assertIn("<teamup_meta>", res["reply"])
+
+        # Positive controls still pass across all 3 transports
+        for res_ok in _run_all_3_transports(
+            '格式说明：\n<teamup_meta> 仅作标签名展示\n<teamup_meta>{"title":"真实终态","readyToDispatch":true}</teamup_meta>'
+        ):
+            self.assertTrue(res_ok["readyToDispatch"])
+            self.assertIsNotNone(res_ok["dispatchDraft"])
+
+        # P2: Unclosed <thinking> followed by standalone <teamup_meta> yields identical output across all chunk splits
+        unclosed_sample = '<thinking>忘了闭合\n<teamup_meta>{"title":"分片一致","readyToDispatch":false}</teamup_meta>'
+        p_whole = _DiscussStreamParser()
+        p_whole.feed(unclosed_sample)
+        res_whole = p_whole.finalize()
+
+        split_idx = unclosed_sample.index("\n") + 1
+        p_two = _DiscussStreamParser()
+        p_two.feed(unclosed_sample[:split_idx])
+        p_two.feed(unclosed_sample[split_idx:])
+        res_two = p_two.finalize()
+
+        p_char = _DiscussStreamParser()
+        for ch in unclosed_sample:
+            p_char.feed(ch)
+        res_char = p_char.finalize()
+
+        self.assertEqual(res_whole, res_two)
+        self.assertEqual(res_whole, res_char)
+        self.assertEqual(res_whole[2], {"title": "分片一致", "readyToDispatch": False})
+
+    def test_v032_codex_r8_regressions_same_line_after_thinking_and_closed_thinking_fenced_meta_splits(self) -> None:
+        from trisession.headless_job import HeadlessProcessResult
+        from trisession.lead_router import _DiscussStreamParser
+
+        def _run_all_3_transports(response_text: str) -> list[dict[str, object]]:
+            out_list: list[dict[str, object]] = []
+            agy_jsonl = "\n".join([
+                json.dumps({"event": "init", "conversation_id": "ag-r8-j"}),
+                json.dumps({"event": "result", "result": {
+                    "conversation_id": "ag-r8-j",
+                    "status": "SUCCESS",
+                    "response": response_text,
+                }}, ensure_ascii=False),
+            ]).encode("utf-8") + b"\n"
+            agy_env = json.dumps({
+                "status": "SUCCESS",
+                "conversation_id": "ag-r8-e",
+                "response": response_text,
+            }, ensure_ascii=False).encode("utf-8")
+            raw_bytes = response_text.encode("utf-8")
+            for ctrl, payload in (("antigravity", agy_jsonl), ("antigravity", agy_env), ("codex", raw_bytes)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    exe = Path(tmp) / f"{ctrl}.exe"
+                    exe.write_bytes(b"fake cli\n")
+                    pin = {ctrl: {"path": str(exe), "sha256": hashlib.sha256(exe.read_bytes()).hexdigest()}}
+                    with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, payload, b"")):
+                        out_list.append(discuss_with_lead(
+                            [{"role": "user", "content": "说明一下思考与标签示例"}],
+                            mode="discuss",
+                            enable_local_cli=True,
+                            cli_pins=pin,
+                            require_pin=True,
+                            lead_role=ctrl,
+                        ))
+            return out_list
+
+        # P1: Same physical line immediately after </thinking> MUST NOT be treated as column 0
+        for same_line_sample in (
+            '<thinking>讨论格式示例。</thinking> <teamup_meta>{"reply":"示例","readyToDispatch":true}</teamup_meta>',
+            '<thinking>讨论格式示例。</thinking><teamup_meta>{"readyToDispatch":true}</teamup_meta>',
+        ):
+            for res in _run_all_3_transports(same_line_sample):
+                self.assertFalse(res["readyToDispatch"], msg=f"Same-line after </thinking> granted dispatch: {res}")
+                self.assertIsNone(res["dispatchDraft"])
+                self.assertIn("<teamup_meta>", res["reply"])
+
+        # Positive control: next physical line after </thinking> STILL grants valid protocol metadata
+        for res_nl in _run_all_3_transports(
+            '<thinking>方案明确。</thinking>\n确认可按此派工。\n<teamup_meta>{"title":"跨行正例","readyToDispatch":true}</teamup_meta>'
+        ):
+            self.assertEqual(res_nl["reply"], "确认可按此派工。")
+            self.assertTrue(res_nl["readyToDispatch"])
+            self.assertIsNotNone(res_nl["dispatchDraft"])
+
+        # P2: Valid closed <thinking> containing fenced XML <teamup_meta> example + real reply + terminal meta
+        # MUST yield identical final (thinking, reply, meta) AND identical delta attribution across EVERY split!
+        full_doc = (
+            '<thinking>\n'
+            '先对照格式示例：\n'
+            '```xml\n'
+            '<teamup_meta>{"readyToDispatch":true}</teamup_meta>\n'
+            '```\n'
+            '确认后继续整理真实答复。\n'
+            '</thinking>\n'
+            '这里是给用户的真实回复。\n'
+            '<teamup_meta>{"title":"正确收口","readyToDispatch":false}</teamup_meta>'
+        )
+        t_whole: list[str] = []
+        r_whole: list[str] = []
+        p0 = _DiscussStreamParser(on_thinking=t_whole.append, on_reply=r_whole.append)
+        p0.feed(full_doc)
+        expected_final = p0.finalize()
+        self.assertIn("先对照格式示例", expected_final[0])
+        self.assertIn("确认后继续整理真实答复", expected_final[0])
+        self.assertEqual(expected_final[1], "这里是给用户的真实回复。")
+        self.assertEqual(expected_final[2], {"title": "正确收口", "readyToDispatch": False})
+        self.assertNotIn("</thinking>", "".join(r_whole))
+        self.assertNotIn("确认后继续整理真实答复", "".join(r_whole))
+
+        # Exhaustive every-2-char split point check (including splits right before </thinking> & inside XML fence)
+        for cut in range(1, len(full_doc), 2):
+            td: list[str] = []
+            rd: list[str] = []
+            ps = _DiscussStreamParser(on_thinking=td.append, on_reply=rd.append)
+            ps.feed(full_doc[:cut])
+            ps.feed(full_doc[cut:])
+            got = ps.finalize()
+            self.assertEqual(got, expected_final, msg=f"Mismatch at cut={cut}")
+            self.assertEqual("".join(td).strip(), expected_final[0], msg=f"thinking_delta mismatch at cut={cut}")
+            self.assertEqual("".join(rd).strip(), expected_final[1], msg=f"reply_delta mismatch at cut={cut}")
+
+    def test_v032_codex_r9_regressions_unclosed_thinking_same_line_vs_newline_parity(self) -> None:
+        from trisession.headless_job import HeadlessProcessResult
+        from trisession.lead_router import _DiscussStreamParser
+
+        def _run_all_3_transports(response_text: str) -> list[dict[str, object]]:
+            out_list: list[dict[str, object]] = []
+            agy_jsonl = "\n".join([
+                json.dumps({"event": "init", "conversation_id": "ag-r9-j"}),
+                json.dumps({"event": "result", "result": {
+                    "conversation_id": "ag-r9-j",
+                    "status": "SUCCESS",
+                    "response": response_text,
+                }}, ensure_ascii=False),
+            ]).encode("utf-8") + b"\n"
+            agy_env = json.dumps({
+                "status": "SUCCESS",
+                "conversation_id": "ag-r9-e",
+                "response": response_text,
+            }, ensure_ascii=False).encode("utf-8")
+            raw_bytes = response_text.encode("utf-8")
+            for ctrl, payload in (("antigravity", agy_jsonl), ("antigravity", agy_env), ("codex", raw_bytes)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    exe = Path(tmp) / f"{ctrl}.exe"
+                    exe.write_bytes(b"fake cli\n")
+                    pin = {ctrl: {"path": str(exe), "sha256": hashlib.sha256(exe.read_bytes()).hexdigest()}}
+                    with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, payload, b"")):
+                        out_list.append(discuss_with_lead(
+                            [{"role": "user", "content": "说明一下未闭合标签示例"}],
+                            mode="discuss",
+                            enable_local_cli=True,
+                            cli_pins=pin,
+                            require_pin=True,
+                            lead_role=ctrl,
+                        ))
+            return out_list
+
+        # Same physical line after unclosed <thinking> MUST NOT grant dispatch across ALL 3 transports
+        for same_line in (
+            '<thinking> <teamup_meta>{"reply":"示例","readyToDispatch":true}</teamup_meta>',
+            '<thinking><teamup_meta>{"reply":"示例","readyToDispatch":true}</teamup_meta>',
+        ):
+            for res in _run_all_3_transports(same_line):
+                self.assertFalse(res["readyToDispatch"], msg=f"Unclosed same-line granted dispatch: {res}")
+                self.assertIsNone(res["dispatchDraft"])
+                self.assertIn("<teamup_meta>", res["reply"])
+            # Chunk-split parity for same-line rejection
+            p_whole = _DiscussStreamParser()
+            p_whole.feed(same_line)
+            w_res = p_whole.finalize()
+            for cut in (10, 11, len(same_line) // 2):
+                p_split = _DiscussStreamParser()
+                p_split.feed(same_line[:cut])
+                p_split.feed(same_line[cut:])
+                self.assertEqual(p_split.finalize(), w_res)
+
+        # Real newline after unclosed <thinking> STILL recovers cleanly and identically across all splits
+        for nl_sample in (
+            '<thinking>\n<teamup_meta>{"title":"换行未闭合","readyToDispatch":false}</teamup_meta>',
+            '<thinking>忘了闭合\n<teamup_meta>{"title":"换行未闭合","readyToDispatch":false}</teamup_meta>',
+        ):
+            p_w = _DiscussStreamParser()
+            p_w.feed(nl_sample)
+            exp = p_w.finalize()
+            self.assertEqual(exp[2], {"title": "换行未闭合", "readyToDispatch": False})
+            for cut in (10, 11, nl_sample.index("\n") + 1):
+                p_s = _DiscussStreamParser()
+                p_s.feed(nl_sample[:cut])
+                p_s.feed(nl_sample[cut:])
+                self.assertEqual(p_s.finalize(), exp)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

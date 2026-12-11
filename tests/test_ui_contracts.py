@@ -2804,28 +2804,29 @@ class UiContractHttpTests(unittest.TestCase):
     def test_v031_version_deployment_and_locked_discuss_telemetry_no_false_alarm(self) -> None:
         from teamupd import DEPLOYMENT_ID, VERSION
 
-        self.assertEqual(VERSION, "0.3.1")
-        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V031-LOCAL")
+        self.assertEqual(VERSION, "0.3.2")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V032-LOCAL")
 
         st_ops, ops_body = self._request("GET", "/api/ops/status")
         self.assertEqual(st_ops, 200)
-        self.assertEqual(ops_body["statusCard"]["version"], "0.3.1")
-        self.assertEqual(ops_body["statusCard"]["deploymentId"], "TEAMUP-V031-LOCAL")
-        self.assertEqual(ops_body["statusCard"]["cliHealth"]["deploymentId"], "TEAMUP-V031-LOCAL")
-        self.assertIn("v0.3.1", ops_body["statusCard"]["probes"]["daemon"]["label"])
+        self.assertEqual(ops_body["statusCard"]["version"], VERSION)
+        self.assertEqual(ops_body["statusCard"]["deploymentId"], DEPLOYMENT_ID)
+        self.assertEqual(ops_body["statusCard"]["cliHealth"]["deploymentId"], DEPLOYMENT_ID)
+        self.assertIn(f"v{VERSION}", ops_body["statusCard"]["probes"]["daemon"]["label"])
+        self.assertTrue(ops_body["capabilities"]["leadDiscuss"]["streaming"])
 
         st_up, up_body = self._request("GET", "/api/ops/upgrade-status")
         self.assertEqual(st_up, 200)
-        self.assertEqual(up_body["version"], "0.3.1")
+        self.assertEqual(up_body["version"], VERSION)
 
         st_rw, rw_body = self._request("GET", "/api/ops/rewire-status")
         self.assertEqual(st_rw, 200)
-        self.assertIn("v0.3.1", rw_body["message"])
+        self.assertIn(f"v{VERSION}", rw_body["message"])
 
         st_hm, hm_body = self._request("GET", "/api/hosts/mode")
         self.assertEqual(st_hm, 200)
         for role_info in hm_body["roles"].values():
-            self.assertIn("v0.3.1", role_info["desktopReason"])
+            self.assertIn(f"v{VERSION}", role_info["desktopReason"])
 
         # Three read-only/locked discussions via HTTP must persist dispatchLocked=true
         # and must NOT trigger discuss_abandon_high in /api/telemetry/summary.
@@ -2843,6 +2844,792 @@ class UiContractHttpTests(unittest.TestCase):
         self.assertEqual(st_tel, 200, tel_body)
         bp_codes = {bp["code"] for bp in tel_body["summary"]["breakpoints"]}
         self.assertNotIn("discuss_abandon_high", bp_codes)
+
+    def test_v032_lead_discuss_sse_stream_thinking_persistence_and_frontend_contract(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+
+        # 1) Validation error before SSE headers returns normal HTTP 400 JSON
+        st_bad, b_bad = self._request("POST", "/api/lead/discuss/stream", {
+            "project_id": self.project["project_id"],
+            "mode": "invalid_mode",
+            "prompt": "hi",
+        })
+        self.assertEqual(st_bad, 400)
+        self.assertEqual(b_bad["code"], "invalid_discuss_mode")
+
+        # 2) Real HTTP POST /api/lead/discuss/stream streams started/status/thinking_delta/reply_delta/done
+        #    and persists meta.thinking to SQLite events for page reload hydration.
+        def _mock_stream_cli(controller: str, prompt_text: str, **kwargs: object) -> tuple[dict[str, object] | None, str]:
+            cb = kwargs.get("on_event")
+            if callable(cb):
+                cb({"type": "thinking_delta", "controller": controller, "delta": "先判断意图，"})
+                cb({"type": "thinking_delta", "controller": controller, "delta": "再给出回答"})
+                cb({"type": "reply_delta", "controller": controller, "delta": "这是实时"})
+                cb({"type": "reply_delta", "controller": controller, "delta": "流式回复。"})
+            return {
+                "reply": "这是实时流式回复。",
+                "thinking": "先判断意图，再给出回答",
+                "title": "流式思考验证",
+                "readyToDispatch": False,
+                "bakeoffSuggested": False,
+                "suggestedRoles": ["opencode"],
+            }, ""
+
+        old_enable = self.app.enable_local_lead_cli
+        self.app.enable_local_lead_cli = True
+        try:
+            with patch.object(self.app, "lead_cli_pins", return_value={"antigravity": {"path": "agy.exe", "sha256": "0" * 64}}), \
+                 patch("trisession.lead_router._run_local_lead_cli", side_effect=_mock_stream_cli):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                try:
+                    raw_req = json.dumps({
+                        "project_id": self.project["project_id"],
+                        "lead_role": "antigravity",
+                        "discussion_id": "v032-sse-01",
+                        "prompt": "你的思考过程为什么没展示？",
+                    }, ensure_ascii=False).encode("utf-8")
+                    conn.request(
+                        "POST",
+                        "/api/lead/discuss/stream",
+                        body=raw_req,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Origin": f"http://127.0.0.1:{self.port}",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("text/event-stream", resp.getheader("Content-Type") or "")
+                    sse_raw = resp.read().decode("utf-8")
+                finally:
+                    conn.close()
+        finally:
+            self.app.enable_local_lead_cli = old_enable
+
+        frames: list[tuple[str, dict[str, object]]] = []
+        for block in sse_raw.replace("\r\n", "\n").split("\n\n"):
+            if not block.strip():
+                continue
+            ev_name = ""
+            data_str = ""
+            for line in block.split("\n"):
+                if line.startswith("event:"):
+                    ev_name = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_str += line[5:].strip()
+            if ev_name and data_str:
+                frames.append((ev_name, json.loads(data_str)))
+
+        names = [n for n, _ in frames]
+        self.assertEqual(names[0], "started")
+        self.assertIn("status", names)
+        self.assertIn("thinking_delta", names)
+        self.assertIn("reply_delta", names)
+        self.assertEqual(names[-1], "done")
+        done_payload = frames[-1][1]
+        self.assertTrue(done_payload["ok"])
+        self.assertEqual(done_payload["discussion"]["thinking"], "先判断意图，再给出回答")
+        self.assertEqual(done_payload["discussion"]["reply"], "这是实时流式回复。")
+        self.assertEqual(done_payload["event"]["meta"]["thinking"], "先判断意图，再给出回答")
+
+        # Persisted event in /api/events preserves meta.thinking across page reloads
+        st_ev, ev_body = self._request("GET", f"/api/events?project_id={self.project['project_id']}")
+        self.assertEqual(st_ev, 200)
+        persisted = [
+            e for e in ev_body["events"]
+            if e.get("kind") == "lead_summary" and (e.get("meta") or {}).get("discussionId") == "v032-sse-01"
+        ]
+        self.assertTrue(persisted)
+        self.assertEqual(persisted[-1]["meta"]["thinking"], "先判断意图，再给出回答")
+
+        # 3) Frontend contract checks (SSE stream endpoint, thinking body, warning banner, retry & stop controls)
+        wb_src = (REPO / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+        for token in (
+            "/api/lead/discuss/stream",
+            "chat-thought-body",
+            "lead-discuss-warning",
+            "重试主控",
+            "停止生成",
+            "thinking_delta",
+            "reply_delta",
+            "suppressInitToggle",
+            "retryLeadDiscussCard",
+            "executeLeadDiscussTurn",
+            "drainSseBlocks",
+        ):
+            self.assertIn(token, wb_src)
+        cp = subprocess.run(["node", "--check", str(REPO / "window" / "kimi_vendor" / "workbench.js")], capture_output=True, text=True)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+
+    def test_v032_adversarial_sse_disconnect_deadline_inflight_and_secret_redaction(self) -> None:
+        import socket
+        import threading
+        import time
+        from unittest.mock import patch
+
+        # A-P1-3: Secret in thinking & reply redacted before persisting to SQLite events
+        old_disc = self.app.lead_discusser
+        self.app.lead_discusser = lambda _p, _c: {
+            "reply": "正常答复 api_key=sk-proj-REPLYSECRET1234567890",
+            "thinking": "推理步骤 token=sk-proj-THINKSECRET1234567890",
+            "title": "脱敏验证",
+            "readyToDispatch": False,
+        }
+        try:
+            st_r, body_r = self._request("POST", "/api/lead/discuss", {
+                "project_id": self.project["project_id"],
+                "lead_role": "codex",
+                "discussion_id": "v032-redact-01",
+                "prompt": "检查脱敏",
+            })
+            self.assertEqual(st_r, 200, body_r)
+            self.assertNotIn("sk-proj-REPLYSECRET1234567890", body_r["discussion"]["reply"])
+            self.assertNotIn("sk-proj-THINKSECRET1234567890", body_r["discussion"]["thinking"])
+            self.assertNotIn("sk-proj-THINKSECRET1234567890", body_r["event"]["meta"]["thinking"])
+        finally:
+            self.app.lead_discusser = old_disc
+
+        # A-P1-5: Closing raw TCP socket mid-stream prevents phantom SQLite event persistence
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_disc(_p: object, _c: object) -> dict[str, object]:
+            entered.set()
+            release.wait(timeout=3.0)
+            return {"reply": "不应该落库的幽灵回复", "thinking": "幽灵思考", "readyToDispatch": False}
+
+        self.app.lead_discusser = _slow_disc
+        try:
+            raw_body = json.dumps({
+                "project_id": self.project["project_id"],
+                "lead_role": "codex",
+                "discussion_id": "v032-disc-abort",
+                "prompt": "测试中途断开",
+            }, ensure_ascii=False).encode("utf-8")
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            req = (
+                f"POST /api/lead/discuss/stream HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Origin: http://127.0.0.1:{self.port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(raw_body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii") + raw_body
+            sock.sendall(req)
+            self.assertTrue(entered.wait(timeout=3.0))
+            sock.close()
+            # Give server poll (0.25s) time to detect peer close before releasing worker
+            time.sleep(0.4)
+            release.set()
+            time.sleep(0.3)
+            st_ev, ev_body = self._request("GET", f"/api/events?project_id={self.project['project_id']}")
+            self.assertEqual(st_ev, 200)
+            phantoms = [
+                e for e in ev_body["events"]
+                if (e.get("meta") or {}).get("discussionId") == "v032-disc-abort"
+                and "不应该落库的幽灵回复" in str(e.get("text") or "")
+            ]
+            self.assertEqual(phantoms, [])
+            # Verify no leaked inflight entry
+            self.assertEqual(self.app._lead_session_inflight, {})
+        finally:
+            release.set()
+            self.app.lead_discusser = old_disc
+
+        # A-P1-6: req_deadline enforced in SSE consumer loop even when worker stalls past budget
+        old_budget = self.app.lead_request_budget_sec
+        self.app.lead_request_budget_sec = 0.4
+        block_ev = threading.Event()
+        self.app.lead_discusser = lambda _p, _c: (block_ev.wait(timeout=3.0), {"reply": "too late"})[1]
+        try:
+            t0 = time.monotonic()
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                raw_req = json.dumps({
+                    "project_id": self.project["project_id"],
+                    "lead_role": "codex",
+                    "discussion_id": "v032-sse-deadline",
+                    "prompt": "测试超时",
+                }, ensure_ascii=False).encode("utf-8")
+                conn.request(
+                    "POST",
+                    "/api/lead/discuss/stream",
+                    body=raw_req,
+                    headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}"},
+                )
+                resp = conn.getresponse()
+                body_sse = resp.read().decode("utf-8")
+            finally:
+                conn.close()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.0)
+            self.assertIn("lead_timeout", body_sse)
+        finally:
+            block_ev.set()
+            time.sleep(0.15)
+            self.app.lead_request_budget_sec = old_budget
+            self.app.lead_discusser = old_disc
+
+    def test_v032_codex_r1_sse_single_verdict_and_reload_discuss_replay(self) -> None:
+        import re as _re
+        import socket
+        import threading
+        import time
+
+        old_disc = self.app.lead_discusser
+        old_budget = self.app.lead_request_budget_sec
+
+        # P1-3a: Slow emit_event crossing req_deadline MUST still have a single consistent verdict
+        # (never both SQLite success reply and SSE lead_timeout).
+        orig_emit = self.app.store.emit_event
+        orig_finalize = self.app.store.finalize_discussion_state
+
+        def _slow_emit(*args: object, **kwargs: object) -> dict[str, object]:
+            meta = kwargs.get("meta") if isinstance(kwargs.get("meta"), dict) else {}
+            if meta.get("discussionId") == "v032-r1-verdict-commit":
+                time.sleep(0.55)
+            return orig_emit(*args, **kwargs)
+
+        self.app.lead_request_budget_sec = 0.35
+        self.app.lead_discusser = lambda _p, _c: {
+            "reply": "已提交的最终回复",
+            "thinking": "推理步骤",
+            "readyToDispatch": False,
+        }
+        self.app.store.emit_event = _slow_emit  # type: ignore[method-assign]
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                raw_req = json.dumps({
+                    "project_id": self.project["project_id"],
+                    "lead_role": "codex",
+                    "discussion_id": "v032-r1-verdict-commit",
+                    "prompt": "测试单判决提交",
+                }, ensure_ascii=False).encode("utf-8")
+                conn.request(
+                    "POST",
+                    "/api/lead/discuss/stream",
+                    body=raw_req,
+                    headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}"},
+                )
+                resp = conn.getresponse()
+                body_sse = resp.read().decode("utf-8")
+            finally:
+                conn.close()
+            st_ev, ev_body = self._request("GET", f"/api/events?project_id={self.project['project_id']}")
+            self.assertEqual(st_ev, 200)
+            persisted = [
+                e for e in ev_body["events"]
+                if (e.get("meta") or {}).get("discussionId") == "v032-r1-verdict-commit"
+                and (e.get("meta") or {}).get("subkind") == "lead_discuss"
+            ]
+            has_done = "event: done\n" in body_sse
+            has_timeout = "lead_timeout" in body_sse
+            self.assertNotEqual(has_done, has_timeout, f"Split SSE verdict: {body_sse!r}")
+            if has_done:
+                self.assertEqual(len(persisted), 1)
+                self.assertEqual(persisted[0]["text"], "已提交的最终回复")
+            else:
+                self.assertEqual(persisted, [])
+        finally:
+            self.app.store.emit_event = orig_emit  # type: ignore[method-assign]
+            self.app.lead_request_budget_sec = old_budget
+            self.app.lead_discusser = old_disc
+
+        # P1-3b: Client disconnect during read-only finalize_discussion_state MUST NOT persist reply,
+        # while preserving the ingress dispatchLocked state in SQLite.
+        fin_entered = threading.Event()
+        fin_release = threading.Event()
+
+        def _paused_finalize(*args: object, **kwargs: object):
+            if kwargs.get("discussion_id") == "v032-r1-fin-disconnect":
+                fin_entered.set()
+                fin_release.wait(timeout=3.0)
+            return orig_finalize(*args, **kwargs)
+
+        self.app.lead_discusser = lambda _p, _c: {
+            "reply": "断连后不得落库的回复",
+            "thinking": "断连思考",
+            "readyToDispatch": True,
+        }
+        self.app.store.finalize_discussion_state = _paused_finalize  # type: ignore[method-assign]
+        try:
+            raw_body = json.dumps({
+                "project_id": self.project["project_id"],
+                "lead_role": "codex",
+                "discussion_id": "v032-r1-fin-disconnect",
+                "prompt": "只讨论方案，暂不派工",
+            }, ensure_ascii=False).encode("utf-8")
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            req = (
+                f"POST /api/lead/discuss/stream HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Origin: http://127.0.0.1:{self.port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(raw_body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii") + raw_body
+            sock.sendall(req)
+            self.assertTrue(fin_entered.wait(timeout=3.0))
+            sock.close()
+            time.sleep(0.35)
+            fin_release.set()
+            time.sleep(0.3)
+            st_ev2, ev_body2 = self._request("GET", f"/api/events?project_id={self.project['project_id']}")
+            self.assertEqual(st_ev2, 200)
+            ghosts = [
+                e for e in ev_body2["events"]
+                if (e.get("meta") or {}).get("discussionId") == "v032-r1-fin-disconnect"
+                and (e.get("meta") or {}).get("subkind") == "lead_discuss"
+            ]
+            self.assertEqual(ghosts, [])
+            # Ingress dispatchLocked state must remain persisted
+            dstates = self.app.store.list_discussion_states(project_id=self.project["project_id"])
+            matched = [s for s in dstates if s.get("discussionId") == "v032-r1-fin-disconnect"]
+            self.assertEqual(len(matched), 1)
+            self.assertTrue(matched[0]["discussionState"]["dispatchLocked"])
+        finally:
+            fin_release.set()
+            self.app.store.finalize_discussion_state = orig_finalize  # type: ignore[method-assign]
+            self.app.lead_discusser = old_disc
+
+        # P1-4: Persist redacted userPrompt in lead_discuss meta (both TASK-00000000 and TASK-*)
+        # and verify workbench.js reload/replay + showToast contracts.
+        self.app.lead_discusser = lambda _p, _c: {
+            "reply": "已记录讨论要点。",
+            "thinking": "分析中",
+            "title": "草稿讨论复原",
+            "readyToDispatch": False,
+        }
+        try:
+            st_d, body_d = self._request("POST", "/api/lead/discuss", {
+                "project_id": self.project["project_id"],
+                "lead_role": "codex",
+                "discussion_id": "v032-r1-userprompt",
+                "prompt": "帮我检查 api_key=sk-proj-USERPROMPT1234567890 的存储方案",
+            })
+            self.assertEqual(st_d, 200, body_d)
+            ev_meta = body_d["event"]["meta"]
+            self.assertIn("帮我检查", ev_meta["userPrompt"])
+            self.assertNotIn("sk-proj-USERPROMPT1234567890", ev_meta["userPrompt"])
+        finally:
+            self.app.lead_discusser = old_disc
+
+        wb_src = (REPO / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+        self.assertIsNone(_re.search(r"\btoast\(", wb_src), "Undefined bare toast(...) call found in workbench.js")
+        for token in (
+            'showToast("未找到可重试的上一条提问", "warn")',
+            'ev.meta?.subkind === "lead_discuss" && evTaskId === "TASK-00000000"',
+            'meta.userPrompt',
+            'loadProjects().finally(() => {',
+        ):
+            self.assertIn(token, wb_src)
+
+    def test_v032_codex_r2_consumer_first_timeout_retry_replay_and_draft_delete(self) -> None:
+        import time
+
+        old_disc = self.app.lead_discusser
+        old_budget = self.app.lead_request_budget_sec
+        orig_finalize = self.app.store.finalize_discussion_state
+
+        # P1-1: Deterministic consumer-first timeout (0.5s deadline, read-only finalize held 0.85s)
+        # MUST deliver HTTP 200 + started + error(lead_timeout) and NEVER persist a reply.
+        def _slow_finalize(*args: object, **kwargs: object):
+            if kwargs.get("discussion_id") == "v032-r2-consumer-timeout":
+                time.sleep(0.85)
+            return orig_finalize(*args, **kwargs)
+
+        self.app.lead_request_budget_sec = 0.5
+        self.app.lead_discusser = lambda _p, _c: {
+            "reply": "不应该提交的超时回复",
+            "thinking": "思考",
+            "readyToDispatch": False,
+        }
+        self.app.store.finalize_discussion_state = _slow_finalize  # type: ignore[method-assign]
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                raw_req = json.dumps({
+                    "project_id": self.project["project_id"],
+                    "lead_role": "codex",
+                    "discussion_id": "v032-r2-consumer-timeout",
+                    "prompt": "测试 consumer-first 超时终帧",
+                }, ensure_ascii=False).encode("utf-8")
+                conn.request(
+                    "POST",
+                    "/api/lead/discuss/stream",
+                    body=raw_req,
+                    headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}"},
+                )
+                resp = conn.getresponse()
+                status_c = resp.status
+                body_sse = resp.read().decode("utf-8")
+            finally:
+                conn.close()
+            self.assertEqual(status_c, 200)
+            self.assertIn("event: started\n", body_sse)
+            self.assertIn("event: error\n", body_sse)
+            self.assertIn("lead_timeout", body_sse)
+            self.assertNotIn("event: done\n", body_sse)
+            time.sleep(0.45)
+            st_ev, ev_body = self._request("GET", f"/api/events?project_id={self.project['project_id']}")
+            self.assertEqual(st_ev, 200)
+            leaked = [
+                e for e in ev_body["events"]
+                if (e.get("meta") or {}).get("discussionId") == "v032-r2-consumer-timeout"
+                and (e.get("meta") or {}).get("subkind") == "lead_discuss"
+            ]
+            self.assertEqual(leaked, [])
+        finally:
+            self.app.store.finalize_discussion_state = orig_finalize  # type: ignore[method-assign]
+            self.app.lead_request_budget_sec = old_budget
+            self.app.lead_discusser = old_disc
+
+        # P2-1: Retry carries replaces_event_id into persisted event meta while keeping historical events
+        self.app.lead_discusser = None
+        old_cli = self.app.enable_local_lead_cli
+        self.app.enable_local_lead_cli = False
+        try:
+            st_fb, body_fb = self._request("POST", "/api/lead/discuss", {
+                "project_id": self.project["project_id"],
+                "lead_role": "codex",
+                "discussion_id": "v032-r2-retry-pair",
+                "prompt": "请帮我评估离线存储方案",
+            })
+            self.assertEqual(st_fb, 200, body_fb)
+            fb_ev_id = body_fb["event"]["id"]
+            self.app.lead_discusser = lambda _p, _c: {
+                "reply": "建议先用 SQLite WAL。",
+                "thinking": "对比了 SQLite 和 JSON",
+                "readyToDispatch": False,
+            }
+            st_ok, body_ok = self._request("POST", "/api/lead/discuss", {
+                "project_id": self.project["project_id"],
+                "lead_role": "codex",
+                "discussion_id": "v032-r2-retry-pair",
+                "replaces_event_id": fb_ev_id,
+                "prompt": "请帮我评估离线存储方案",
+            })
+            self.assertEqual(st_ok, 200, body_ok)
+            self.assertEqual(body_ok["event"]["meta"]["replacesEventId"], fb_ev_id)
+        finally:
+            self.app.enable_local_lead_cli = old_cli
+            self.app.lead_discusser = old_disc
+
+        # P2-2: Deleting a draft discussion persists durable deletion marker and broadcasts lead_discuss_deleted
+        st_del, body_del = self._request("POST", "/api/tasks/draft-v032-r2-retry-pair/manage", {
+            "action": "delete",
+            "projectId": self.project["project_id"],
+        })
+        self.assertEqual(st_del, 200, body_del)
+        self.assertTrue(body_del["deleted"])
+        st_proj, body_proj = self._request("GET", "/api/projects")
+        self.assertEqual(st_proj, 200)
+        self.assertIn(
+            f"{self.project['project_id']}::v032-r2-retry-pair",
+            body_proj.get("deletedDraftDiscussions") or [],
+        )
+        wb_src = (REPO / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+        for token in (
+            "replacesEventId",
+            "replaces_event_id",
+            "isDraftDiscussionDeleted",
+            "markDraftDiscussionDeleted",
+            "lead_discuss_deleted",
+            "deletedDraftDiscussions",
+        ):
+            self.assertIn(token, wb_src)
+
+    def test_v032_codex_r3_independent_same_prompt_and_move_delete_reload(self) -> None:
+        old_disc = self.app.lead_discusser
+        old_cli = self.app.enable_local_lead_cli
+
+        # P2-1: Two independent same-prompt requests without replaces_event_id must stay distinct
+        self.app.lead_discusser = None
+        self.app.enable_local_lead_cli = False
+        try:
+            st1, b1 = self._request("POST", "/api/lead/discuss", {
+                "project_id": self.project["project_id"],
+                "lead_role": "codex",
+                "discussion_id": "v032-r3-indep-same",
+                "prompt": "继续帮我看下这个方案",
+            })
+            self.assertEqual(st1, 200, b1)
+            self.assertNotIn("replacesEventId", b1["event"]["meta"])
+
+            self.app.lead_discusser = lambda _p, _c: {
+                "reply": "第二轮独立回复。",
+                "thinking": "独立分析",
+                "readyToDispatch": False,
+            }
+            st2, b2 = self._request("POST", "/api/lead/discuss", {
+                "project_id": self.project["project_id"],
+                "lead_role": "codex",
+                "discussion_id": "v032-r3-indep-same",
+                "prompt": "继续帮我看下这个方案",
+            })
+            self.assertEqual(st2, 200, b2)
+            self.assertNotIn("replacesEventId", b2["event"]["meta"])
+        finally:
+            self.app.enable_local_lead_cli = old_cli
+            self.app.lead_discusser = old_disc
+
+        wb_src = (REPO / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+        # Heuristic same-prompt fallback replacement must NOT exist; only explicit replacesEventId replaces
+        self.assertNotIn('tailEv.source === "rules_fallback"', wb_src)
+        self.assertIn("task.originProjectId", wb_src)
+
+        # P2-2: Draft created in project A, moved to project B in UI, then deleted via project B
+        # MUST mark original project A deleted in SQLite so reload never resurrects under project A.
+        proj_b = self.app.store.create_project(
+            name="Move Target Project",
+            workspace_path=str(self.project["workspace_path"]),
+            repo_branch="main",
+        )
+        self.app.lead_discusser = lambda _p, _c: {
+            "reply": "原项目草稿讨论",
+            "thinking": "分析",
+            "title": "跨项目移动删除测试",
+            "readyToDispatch": False,
+        }
+        try:
+            st_a, b_a = self._request("POST", "/api/lead/discuss", {
+                "project_id": self.project["project_id"],
+                "lead_role": "codex",
+                "discussion_id": "v032-r3-move-del",
+                "prompt": "在项目A发起草稿讨论",
+            })
+            self.assertEqual(st_a, 200, b_a)
+        finally:
+            self.app.lead_discusser = old_disc
+
+        # Delete sending ONLY target project B (worst case: server still resolves original owner A from SQLite)
+        st_del, b_del = self._request("POST", "/api/tasks/draft-v032-r3-move-del/manage", {
+            "action": "delete",
+            "projectId": proj_b["project_id"],
+        })
+        self.assertEqual(st_del, 200, b_del)
+        st_p, b_p = self._request("GET", "/api/projects")
+        self.assertEqual(st_p, 200)
+        del_list = b_p.get("deletedDraftDiscussions") or []
+        self.assertIn(f"{self.project['project_id']}::v032-r3-move-del", del_list)
+        self.assertNotIn(f"{proj_b['project_id']}::v032-r3-move-del", del_list)
+
+    def test_v032_codex_r4_implicit_draft_isolation_and_over_100_owner_lookup(self) -> None:
+        old_disc = self.app.lead_discusser
+        proj_a = self.project
+        proj_b = self.app.store.create_project(
+            name="Peer Project B",
+            workspace_path=str(proj_a["workspace_path"]),
+            repo_branch="main",
+        )
+        self.app.lead_discusser = lambda _p, _c: {
+            "reply": "收到讨论。",
+            "thinking": "思考",
+            "title": "隐式讨论",
+            "readyToDispatch": False,
+        }
+        try:
+            # P1-2: Two independent discussions in A & B omitting discussion_id with identical first turn
+            shared_prompt = "帮我设计一套本地离线缓存策略"
+            st_a, ba = self._request("POST", "/api/lead/discuss", {
+                "project_id": proj_a["project_id"],
+                "lead_role": "codex",
+                "prompt": shared_prompt,
+            })
+            st_b, bb = self._request("POST", "/api/lead/discuss", {
+                "project_id": proj_b["project_id"],
+                "lead_role": "codex",
+                "prompt": shared_prompt,
+            })
+            self.assertEqual(st_a, 200, ba)
+            self.assertEqual(st_b, 200, bb)
+            implicit_did = ba["event"]["meta"]["discussionId"]
+            self.assertEqual(implicit_did, bb["event"]["meta"]["discussionId"])
+
+            # Deleting without projectId when discussion_id is implicit/ambiguous MUST fail (refuse to guess)
+            st_amb, b_amb = self._request("POST", f"/api/tasks/draft-{implicit_did}/manage", {
+                "action": "delete",
+            })
+            self.assertEqual(st_amb, 400, b_amb)
+            self.assertEqual(b_amb.get("code"), "project_id_required")
+
+            # Deleting with explicit projectId=A MUST tombstone ONLY A and NOT B
+            st_del_a, b_del_a = self._request("POST", f"/api/tasks/draft-{implicit_did}/manage", {
+                "action": "delete",
+                "projectId": proj_a["project_id"],
+            })
+            self.assertEqual(st_del_a, 200, b_del_a)
+            st_pr, b_pr = self._request("GET", "/api/projects")
+            self.assertEqual(st_pr, 200)
+            del_keys = b_pr.get("deletedDraftDiscussions") or []
+            self.assertIn(f"{proj_a['project_id']}::{implicit_did}", del_keys)
+            self.assertNotIn(f"{proj_b['project_id']}::{implicit_did}", del_keys)
+
+            # P2: Explicit draft in A followed by 105 newer discussions (>100 window),
+            # then deleted via compatibility target-only projectId=B -> MUST STILL tombstone A!
+            old_explicit = "v032-r4-old-explicit-001"
+            st_old, b_old = self._request("POST", "/api/lead/discuss", {
+                "project_id": proj_a["project_id"],
+                "lead_role": "codex",
+                "discussion_id": old_explicit,
+                "prompt": "早期显式草稿",
+            })
+            self.assertEqual(st_old, 200, b_old)
+            for idx in range(105):
+                self.app.store.begin_discussion_ingress(
+                    project_id=proj_a["project_id"],
+                    task_ref="",
+                    discussion_id=f"v032-r4-filler-{idx:03d}",
+                    messages=[{"role": "user", "content": f"填充讨论 {idx}"}],
+                    client_state=None,
+                    has_explicit_disc_id=True,
+                )
+            st_del_old, b_del_old = self._request("POST", f"/api/tasks/draft-{old_explicit}/manage", {
+                "action": "delete",
+                "projectId": proj_b["project_id"],
+            })
+            self.assertEqual(st_del_old, 200, b_del_old)
+            st_pr2, b_pr2 = self._request("GET", "/api/projects")
+            self.assertEqual(st_pr2, 200)
+            del_keys2 = b_pr2.get("deletedDraftDiscussions") or []
+            self.assertIn(f"{proj_a['project_id']}::{old_explicit}", del_keys2)
+            self.assertNotIn(f"{proj_b['project_id']}::{old_explicit}", del_keys2)
+        finally:
+            self.app.lead_discusser = old_disc
+
+    def test_v032_codex_r5_mixed_implicit_explicit_draft_delete_isolation(self) -> None:
+        old_disc = self.app.lead_discusser
+        proj_a = self.project
+        proj_b = self.app.store.create_project(
+            name="Mixed Peer B",
+            workspace_path=str(proj_a["workspace_path"]),
+            repo_branch="main",
+        )
+        self.app.lead_discusser = lambda _p, _c: {
+            "reply": "收到讨论。",
+            "thinking": "思考",
+            "title": "混合隐式显式测试",
+            "readyToDispatch": False,
+        }
+        try:
+            shared_first = "比较 SQLite 与 DuckDB 的嵌入式查询性能"
+            st_a1, ba1 = self._request("POST", "/api/lead/discuss", {
+                "project_id": proj_a["project_id"],
+                "lead_role": "codex",
+                "prompt": shared_first,
+            })
+            st_b1, bb1 = self._request("POST", "/api/lead/discuss", {
+                "project_id": proj_b["project_id"],
+                "lead_role": "codex",
+                "prompt": shared_first,
+            })
+            self.assertEqual(st_a1, 200, ba1)
+            self.assertEqual(st_b1, 200, bb1)
+            shared_did = ba1["event"]["meta"]["discussionId"]
+            self.assertEqual(shared_did, bb1["event"]["meta"]["discussionId"])
+
+            # A continues with its own receipt discussionId -> upgrades A's row to is_explicit=1
+            st_a2, ba2 = self._request("POST", "/api/lead/discuss", {
+                "project_id": proj_a["project_id"],
+                "lead_role": "codex",
+                "discussion_id": shared_did,
+                "messages": [
+                    {"role": "user", "content": shared_first},
+                    {"role": "assistant", "content": "收到讨论。"},
+                    {"role": "user", "content": "继续看写入并发表现"},
+                ],
+            })
+            self.assertEqual(st_a2, 200, ba2)
+
+            # Deleting with NO projectId MUST still refuse (HTTP 400) because shared_did exists in 2 projects
+            st_amb, b_amb = self._request("POST", f"/api/tasks/draft-{shared_did}/manage", {
+                "action": "delete",
+            })
+            self.assertEqual(st_amb, 400, b_amb)
+            self.assertEqual(b_amb.get("code"), "project_id_required")
+
+            # Deleting B with explicit projectId=B MUST tombstone ONLY B and NEVER touch A
+            st_del_b, b_del_b = self._request("POST", f"/api/tasks/draft-{shared_did}/manage", {
+                "action": "delete",
+                "projectId": proj_b["project_id"],
+                "projectIds": [proj_b["project_id"]],
+            })
+            self.assertEqual(st_del_b, 200, b_del_b)
+            st_pr, b_pr = self._request("GET", "/api/projects")
+            self.assertEqual(st_pr, 200)
+            del_keys = b_pr.get("deletedDraftDiscussions") or []
+            self.assertIn(f"{proj_b['project_id']}::{shared_did}", del_keys)
+            self.assertNotIn(f"{proj_a['project_id']}::{shared_did}", del_keys)
+        finally:
+            self.app.lead_discusser = old_disc
+
+    def test_v032_codex_r6_conflict_move_delete_preserves_destination_independent_draft(self) -> None:
+        old_disc = self.app.lead_discusser
+        proj_a = self.project
+        proj_b = self.app.store.create_project(
+            name="Conflict Dest B",
+            workspace_path=str(proj_a["workspace_path"]),
+            repo_branch="main",
+        )
+        self.app.lead_discusser = lambda _p, _c: {
+            "reply": "收到讨论。",
+            "thinking": "思考",
+            "title": "冲突移动删除测试",
+            "readyToDispatch": False,
+        }
+        try:
+            same_first = "对比本地文件索引与内存缓存的启动开销"
+            st_a1, ba1 = self._request("POST", "/api/lead/discuss", {
+                "project_id": proj_a["project_id"],
+                "lead_role": "codex",
+                "prompt": same_first,
+            })
+            st_b1, bb1 = self._request("POST", "/api/lead/discuss", {
+                "project_id": proj_b["project_id"],
+                "lead_role": "codex",
+                "prompt": same_first,
+            })
+            self.assertEqual(st_a1, 200, ba1)
+            self.assertEqual(st_b1, 200, bb1)
+            shared_did = ba1["event"]["meta"]["discussionId"]
+            self.assertEqual(shared_did, bb1["event"]["meta"]["discussionId"])
+
+            # Continue A with its own discussionId -> A upgraded to is_explicit=1 while B keeps its own independent row
+            st_a2, ba2 = self._request("POST", "/api/lead/discuss", {
+                "project_id": proj_a["project_id"],
+                "lead_role": "codex",
+                "discussion_id": shared_did,
+                "messages": [
+                    {"role": "user", "content": same_first},
+                    {"role": "assistant", "content": "收到讨论。"},
+                    {"role": "user", "content": "补充看冷启动耗时"},
+                ],
+            })
+            self.assertEqual(st_a2, 200, ba2)
+
+            # Even if a client sends projectId=A and projectIds=[A, B] after a local move A->B,
+            # deletion MUST anchor solely on persisted owner A and NEVER tombstone B's independent draft.
+            st_del, b_del = self._request("POST", f"/api/tasks/draft-{shared_did}/manage", {
+                "action": "delete",
+                "projectId": proj_a["project_id"],
+                "projectIds": [proj_a["project_id"], proj_b["project_id"]],
+            })
+            self.assertEqual(st_del, 200, b_del)
+            self.assertEqual(b_del.get("projectId"), proj_a["project_id"])
+            st_pr, b_pr = self._request("GET", "/api/projects")
+            self.assertEqual(st_pr, 200)
+            del_keys = b_pr.get("deletedDraftDiscussions") or []
+            self.assertIn(f"{proj_a['project_id']}::{shared_did}", del_keys)
+            self.assertNotIn(f"{proj_b['project_id']}::{shared_did}", del_keys)
+
+            # Frontend blocks conflicting move and anchors delete on single primaryPid
+            wb_src = (REPO / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+            self.assertIn("目标项目已存在同标识草稿讨论，无法移入", wb_src)
+            self.assertNotIn("projectIds: delPids", wb_src)
+        finally:
+            self.app.lead_discusser = old_disc
 
 
 if __name__ == "__main__":

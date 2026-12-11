@@ -15,8 +15,11 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
+import select
+import socket
 import sys
 import threading
 import time
@@ -31,6 +34,7 @@ from .scheduler import DispatchScheduler, terminate_pids
 from .store import StoreError, TeamUpStore, utcnow
 from .telemetry import build_telemetry_summary, record_telemetry_event, render_telemetry_report
 from trisession import lead_router
+from trisession.readable_diff import redact_secrets_only
 
 _HEX64 = re.compile(r"^[a-f0-9]{64}$", re.I)
 _COMMIT_SHA_RE = re.compile(r"^[a-f0-9]{7,64}$", re.I)
@@ -145,7 +149,7 @@ class TeamUpApp:
         enable_local_lead_cli: bool = True,
         lead_discusser: Any = None,
         lead_synthesizer: Any = None,
-        lead_request_budget_sec: float = 38.0,
+        lead_request_budget_sec: float = 110.0,
     ) -> None:
         self.store = store
         self.runtime = runtime
@@ -161,7 +165,7 @@ class TeamUpApp:
         self.enable_local_lead_cli = bool(enable_local_lead_cli)
         self.lead_discusser = lead_discusser
         self.lead_synthesizer = lead_synthesizer
-        self.lead_request_budget_sec = float(lead_request_budget_sec) if lead_request_budget_sec > 0 else 38.0
+        self.lead_request_budget_sec = float(lead_request_budget_sec) if lead_request_budget_sec > 0 else 110.0
         self._lead_session_lock = threading.Lock()
         self._lead_session_cache: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
         self._lead_session_gen: dict[tuple[str, str, str, str, str], int] = {}
@@ -339,6 +343,7 @@ class TeamUpApp:
                 "notifySinks": {"wired": False},
                 "leadDiscuss": {
                     "wired": True,
+                    "streaming": True,
                     "localCliEnabled": bool(self.enable_local_lead_cli),
                     "pinnedCliReady": lead_cli_ready,
                     "controllers": sorted(lead_pins.keys()),
@@ -794,10 +799,13 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/projects":
             inc = q1("include_archived", "0") in ("1", "true", "yes")
+            raw_del = self.app.store.get_setting("deleted_draft_discussions", []) or []
+            deleted_drafts = [str(x) for x in raw_del if isinstance(x, str) and x.strip()]
             self._send_json({
                 "ok": True,
                 "projects": self.app.store.list_projects(include_archived=inc),
                 "taskStates": self.app.store.task_states_map(include_archived=True),
+                "deletedDraftDiscussions": deleted_drafts,
             }, close=is_cli)
             return
 
@@ -1228,7 +1236,11 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/lead/discuss":
-            self._handle_lead_discuss(body, is_cli=is_cli)
+            self._handle_lead_discuss(body, is_cli=is_cli, stream=False)
+            return
+
+        if path == "/api/lead/discuss/stream":
+            self._handle_lead_discuss(body, is_cli=is_cli, stream=True)
             return
 
         if path == "/api/lead/blueprint":
@@ -1467,6 +1479,72 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     "requestId": (updated.get("finalApproval") or {}).get("requestId", ""),
                     "reapplied": newly_accepted,
                     **({"mergeResult": merge_res} if merge_res else {}),
+                }, close=is_cli)
+                return
+            if action == "delete" and ref.startswith("draft-"):
+                disc_id = ref[len("draft-"):].strip()
+                if not disc_id or not _DISC_ID_RE.fullmatch(disc_id):
+                    raise StoreError("invalid_discussion_id", f"无效的草稿讨论标识: {ref}", status=400)
+                pid_req = str(body.get("projectId") or body.get("project_id") or "").strip()
+                extra_pids: list[str] = []
+                raw_pids = body.get("projectIds") or body.get("project_ids")
+                if isinstance(raw_pids, list):
+                    for item in raw_pids:
+                        s_pid = str(item or "").strip()
+                        if s_pid and s_pid not in extra_pids:
+                            extra_pids.append(s_pid)
+                # Anchor draft deletion on ONE single persisted owner project so moving a draft
+                # into a destination project that already has its own independent discussion with
+                # the same ID can NEVER tombstone the destination project's discussion.
+                target_pid = ""
+                if pid_req and self.app.store.has_discussion_state(pid_req, disc_id):
+                    target_pid = pid_req
+                else:
+                    persisted_candidates = [p for p in extra_pids if self.app.store.has_discussion_state(p, disc_id)]
+                    if len(persisted_candidates) == 1:
+                        target_pid = persisted_candidates[0]
+                    elif len(persisted_candidates) > 1:
+                        raise StoreError("ambiguous_draft_owner", "草稿讨论在多个项目中存在独立记录，请明确原所属项目", status=409)
+                    else:
+                        # Compatibility path for target-only move->delete when destination has no row:
+                        # resolve globally unique explicit (is_explicit=1) owner without window limits.
+                        explicit_owner = self.app.store.resolve_explicit_discussion_owner(disc_id)
+                        if explicit_owner:
+                            target_pid = explicit_owner
+                        elif pid_req:
+                            target_pid = pid_req
+                        elif len(extra_pids) == 1:
+                            target_pid = extra_pids[0]
+                if not target_pid:
+                    raise StoreError("project_id_required", "删除草稿讨论需要明确所属项目", status=400)
+                del_key = f"{target_pid}::{disc_id}"
+                with self.app._lead_session_lock:
+                    cur_raw = self.app.store.get_setting("deleted_draft_discussions", []) or []
+                    cur_list = [str(x) for x in cur_raw if isinstance(x, str) and x.strip()]
+                    if del_key not in cur_list:
+                        cur_list.append(del_key)
+                    if len(cur_list) > 500:
+                        cur_list = cur_list[-500:]
+                    self.app.store.set_setting("deleted_draft_discussions", cur_list)
+                self.app.store.emit_event(
+                    kind="lead_summary",
+                    project_id=target_pid,
+                    task_ref="TASK-00000000",
+                    sender_role="system",
+                    text="草稿讨论已删除",
+                    meta={
+                        "subkind": "lead_discuss_deleted",
+                        "discussionId": disc_id,
+                    },
+                )
+                self._send_json({
+                    "ok": True,
+                    "action": "delete",
+                    "taskId": ref,
+                    "discussionId": disc_id,
+                    "projectId": target_pid,
+                    "deletedKeys": [del_key],
+                    "deleted": True,
                 }, close=is_cli)
                 return
             if action in ("rename", "archive", "unarchive", "delete", "move"):
@@ -1861,7 +1939,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             raise StoreError("invalid_discussion_id", "提供讨论状态序号时必须携带来源讨论标识", status=400)
         return next(iter(parsed))
 
-    def _handle_lead_discuss(self, body: dict[str, Any], *, is_cli: bool) -> None:
+    def _handle_lead_discuss(self, body: dict[str, Any], *, is_cli: bool, stream: bool = False) -> None:
         mode = str(body.get("mode") or "discuss").strip().lower()
         if mode not in ("discuss", "bakeoff"):
             raise StoreError("invalid_discuss_mode", "mode 仅支持 discuss 或 bakeoff", status=400)
@@ -1936,6 +2014,13 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 raise StoreError("invalid_discussion_id", f"无效的讨论标识: {ds}", status=400)
             discussion_id = ds
 
+        raw_replaces = body.get("replaces_event_id", body.get("replacesEventId"))
+        replaces_event_id = ""
+        if raw_replaces is not None and str(raw_replaces).strip() != "":
+            rs = str(raw_replaces).strip()
+            if len(rs) <= 80 and re.fullmatch(r"[A-Za-z0-9:_-]+", rs):
+                replaces_event_id = rs
+
         try:
             client_disc_state = _parse_client_discussion_state(
                 body.get("discussion_state", body.get("discussionState"))
@@ -2005,8 +2090,14 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     cached_resume_sid = str(entry.get("sessionId") or "")
                     cached_controller = "antigravity"
 
+        inflight_released = False
+
         def _release_inflight() -> None:
+            nonlocal inflight_released
             with self.app._lead_session_lock:
+                if inflight_released:
+                    return
+                inflight_released = True
                 rem = self.app._lead_session_inflight.get(cache_key, 0) - 1
                 if rem <= 0:
                     self.app._lead_session_inflight.pop(cache_key, None)
@@ -2014,7 +2105,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     self.app._lead_session_inflight[cache_key] = rem
                 self.app.evict_idle_session_gens_locked(protected_key=None, max_entries=128)
 
-        def _record_timeout() -> None:
+        def _record_timeout(*, send_http: bool = True) -> None:
             with self.app._lead_session_lock:
                 if self.app._lead_session_gen.get(cache_key, 0) <= ingress_seq:
                     self.app._lead_session_cache.pop(cache_key, None)
@@ -2053,7 +2144,445 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 })
             except Exception:
                 pass
-            self._send_json({"ok": False, "code": "lead_timeout", "error": "主控讨论超时"}, status=504, close=is_cli)
+            if send_http:
+                self._send_json({"ok": False, "code": "lead_timeout", "error": "主控讨论超时"}, status=504, close=is_cli)
+
+        latest_user_msg = next((m["content"] for m in reversed(messages_list) if m["role"] == "user"), "")
+        safe_user_prompt = lead_router.sanitize_transcript_text(
+            lead_router._redact_complete_text(latest_user_msg),
+            max_chars=lead_router.MAX_DISCUSS_TURN_CHARS,
+        )
+
+        def _prepare_final_result(result: dict[str, Any]) -> dict[str, Any]:
+            """Read-only reconciliation & sanitization prior to atomic verdict commit."""
+            final_seq, final_state, superseded = self.app.store.finalize_discussion_state(
+                project_id=pid,
+                task_ref=task_ref,
+                discussion_id=disc_scope,
+                ingress_seq=ingress_seq,
+                folded_state=folded_state,
+                has_explicit_disc_id=bool(discussion_id),
+            )
+            result["discussionState"] = {
+                **final_state,
+                "discussionId": disc_scope,
+                "stateSeq": final_seq,
+            }
+            if final_state.get("dispatchLocked") or superseded:
+                result["readyToDispatch"] = False
+                result["bakeoffSuggested"] = False
+                result["dispatchDraft"] = None
+                result["bakeoffDraft"] = None
+            if superseded:
+                result["warnings"] = list(result.get("warnings") or []) + [
+                    "检测到较新讨论状态，旧请求响应已自动按最新约束收口。"
+                ]
+            safe_reply = lead_router.sanitize_transcript_text(
+                lead_router._redact_complete_text(str(result.get("reply") or "")),
+                max_chars=lead_router.MAX_DISCUSS_TURN_CHARS,
+            )
+            safe_thinking = lead_router.sanitize_transcript_text(
+                lead_router._redact_complete_text(str(result.get("thinking") or "")),
+                max_chars=lead_router.MAX_DISCUSS_THINKING_CHARS,
+            )
+            result["reply"] = safe_reply
+            result["thinking"] = safe_thinking
+            sender_role = (
+                str(result.get("controllerUsed"))
+                if result.get("controllerUsed") in ALL_ROLES
+                else selected_lead
+            )
+            return {
+                "result": result,
+                "final_seq": final_seq,
+                "final_state": final_state,
+                "superseded": superseded,
+                "cache_hints": result.get("cacheHints") if isinstance(result.get("cacheHints"), dict) else {},
+                "sender_role": sender_role,
+                "safe_reply": safe_reply,
+                "safe_thinking": safe_thinking,
+            }
+
+        def _commit_prepared(prepared: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+            result = prepared["result"]
+            final_seq = prepared["final_seq"]
+            final_state = prepared["final_state"]
+            superseded = prepared["superseded"]
+            cache_hints = prepared["cache_hints"]
+            sender_role = prepared["sender_role"]
+            safe_reply = prepared["safe_reply"]
+            safe_thinking = prepared["safe_thinking"]
+
+            with self.app._lead_session_lock:
+                cur_gen = self.app._lead_session_gen.get(cache_key, 0)
+                if not superseded and cur_gen <= ingress_seq:
+                    if cache_hints.get("shouldResetSession") or result.get("source") == "rules_fallback":
+                        self.app._lead_session_cache.pop(cache_key, None)
+                    elif (
+                        result.get("source") == "local_cli"
+                        and result.get("controllerUsed") == "antigravity"
+                        and cache_hints.get("returnedSessionId")
+                    ):
+                        if len(self.app._lead_session_cache) >= 64 and cache_key not in self.app._lead_session_cache:
+                            self.app._lead_session_cache.pop(next(iter(self.app._lead_session_cache)))
+                        self.app._lead_session_cache[cache_key] = {
+                            "sessionId": str(cache_hints["returnedSessionId"]),
+                            "prefixSha256": str(cache_hints.get("prefixSha256") or expected_prefix_sha),
+                            "controller": "antigravity",
+                            "stateSeq": ingress_seq,
+                        }
+                    else:
+                        self.app._lead_session_cache.pop(cache_key, None)
+
+            elapsed_ms = int((time.monotonic() - started_mono) * 1000)
+            try:
+                record_telemetry_event(self.app.store.db_path, {
+                    "category": "lead",
+                    "action": "discuss",
+                    "outcome": "reused" if cache_hints.get("sessionReused") else "ok",
+                    "role": sender_role if result.get("controllerUsed") in ALL_ROLES else "rules",
+                    "mode": result["mode"],
+                    "projectId": pid,
+                    "taskId": task_ref,
+                    "meta": {
+                        "discussionId": disc_scope,
+                        "leadLatencyMs": elapsed_ms,
+                        "prefixSha256": str(cache_hints.get("prefixSha256") or ""),
+                        "contextRatio": float(cache_hints.get("contextRatio") or 0.0),
+                        "sessionReused": bool(cache_hints.get("sessionReused")),
+                        "dispatchLocked": bool(final_state.get("dispatchLocked")),
+                        "readyToDispatch": bool(result["readyToDispatch"]),
+                        "stateSeq": int(final_seq),
+                        "superseded": bool(superseded),
+                        "source": str(result["source"]),
+                        "controllerUsed": str(result["controllerUsed"]),
+                    },
+                })
+            except Exception:
+                pass
+
+            ev = self.app.store.emit_event(
+                kind="lead_summary",
+                project_id=pid,
+                task_ref=task_ref or "TASK-00000000",
+                sender_role=sender_role,
+                text=safe_reply,
+                meta={
+                    "subkind": "lead_discuss",
+                    "leadRole": result.get("leadRole") or selected_lead,
+                    "discussionId": disc_scope,
+                    "stateSeq": final_seq,
+                    "mode": result["mode"],
+                    "source": result["source"],
+                    "controllerUsed": result["controllerUsed"],
+                    "title": result.get("title") or "",
+                    "userPrompt": safe_user_prompt,
+                    **({"replacesEventId": replaces_event_id} if replaces_event_id else {}),
+                    "thinking": safe_thinking,
+                    "suggestedRoles": list(result.get("suggestedRoles") or []),
+                    "bakeoffSuggested": bool(result.get("bakeoffSuggested")),
+                    "readyToDispatch": bool(result.get("readyToDispatch")),
+                    "discussionState": result["discussionState"],
+                    "warnings": list(result.get("warnings") or []),
+                    "bakeoffDraft": result.get("bakeoffDraft"),
+                    "dispatchDraft": result.get("dispatchDraft"),
+                },
+            )
+            return result, ev
+
+        def _finalize_and_persist(result: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+            return _commit_prepared(_prepare_final_result(result))
+
+        if stream:
+            # Separate TCP transport closure from worker cancellation so consumer-first
+            # timeout can cancel the worker while still delivering the terminal SSE frame.
+            tcp_closed = threading.Event()
+            worker_cancelled = threading.Event()
+            verdict_lock = threading.Lock()
+            # Single atomic terminal verdict: None -> "committed" | "timed_out" | "cancelled" | "errored"
+            verdict: str | None = None
+            committed_payload: dict[str, Any] | None = None
+            terminal_error_payload: dict[str, Any] | None = None
+            ev_q: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+            def _socket_peer_closed() -> bool:
+                if tcp_closed.is_set():
+                    return True
+                conn_sock = getattr(self, "connection", None)
+                if conn_sock is None:
+                    return False
+                try:
+                    if conn_sock.fileno() < 0:
+                        tcp_closed.set()
+                        worker_cancelled.set()
+                        return True
+                    readable, _, errored = select.select([conn_sock], [], [conn_sock], 0.0)
+                    if errored:
+                        tcp_closed.set()
+                        worker_cancelled.set()
+                        return True
+                    if readable:
+                        try:
+                            peek = conn_sock.recv(1, socket.MSG_PEEK)
+                            if peek == b"":
+                                tcp_closed.set()
+                                worker_cancelled.set()
+                                return True
+                        except BlockingIOError:
+                            return False
+                        except OSError:
+                            tcp_closed.set()
+                            worker_cancelled.set()
+                            return True
+                except (OSError, ValueError):
+                    tcp_closed.set()
+                    worker_cancelled.set()
+                    return True
+                return False
+
+            def _write_sse(ev_name: str, payload_obj: Any) -> bool:
+                if _socket_peer_closed():
+                    return False
+                try:
+                    frame = f"event: {ev_name}\ndata: {json.dumps(payload_obj, ensure_ascii=False)}\n\n"
+                    self.wfile.write(frame.encode("utf-8"))
+                    self.wfile.flush()
+                    return True
+                except OSError:
+                    tcp_closed.set()
+                    worker_cancelled.set()
+                    return False
+
+            def _write_keepalive() -> bool:
+                if _socket_peer_closed():
+                    return False
+                try:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    return True
+                except OSError:
+                    tcp_closed.set()
+                    worker_cancelled.set()
+                    return False
+
+            worker_started = False
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                self.end_headers()
+
+                if not _write_sse("started", {
+                    "discussionId": disc_scope,
+                    "stateSeq": ingress_seq,
+                    "leadRole": selected_lead,
+                    "mode": mode,
+                    "serverEpoch": self.app.server_epoch,
+                }):
+                    _release_inflight()
+                    return
+
+                def _worker() -> None:
+                    nonlocal verdict, committed_payload, terminal_error_payload
+                    try:
+                        def _on_stream_ev(ev_obj: dict[str, Any]) -> None:
+                            if not worker_cancelled.is_set():
+                                ev_q.put((str(ev_obj.get("type") or "status"), ev_obj))
+
+                        res = lead_router.discuss_with_lead(
+                            messages_list,
+                            mode=mode,
+                            lead_role=selected_lead,
+                            quotas=quotas,
+                            preferred_roles=preferred_roles,
+                            local_discusser=self.app.lead_discusser,
+                            enable_local_cli=bool(self.app.enable_local_lead_cli),
+                            cli_pins=resolved_pins,
+                            cli_public_dir=None,
+                            require_pin=bool(self.app.enable_local_lead_cli and self.app.lead_discusser is None),
+                            resume_session_id=cached_resume_sid,
+                            resume_controller=cached_controller,
+                            discussion_state=effective_prior,
+                            deadline=req_deadline,
+                            timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, budget),
+                            allowed_roles=SUPPORTED_ROLES,
+                            on_event=_on_stream_ev,
+                            cancelled=lambda: worker_cancelled.is_set() or _socket_peer_closed(),
+                        )
+                        # Read-only reconciliation runs outside verdict_lock so disconnect/timeout
+                        # detection never stalls on read-only checks.
+                        prepared = _prepare_final_result(res)
+                        with verdict_lock:
+                            if verdict is not None:
+                                return
+                            if worker_cancelled.is_set() or _socket_peer_closed():
+                                verdict = "cancelled"
+                                worker_cancelled.set()
+                                return
+                            if time.monotonic() >= req_deadline:
+                                verdict = "timed_out"
+                                worker_cancelled.set()
+                                _record_timeout(send_http=False)
+                                err_p = {"ok": False, "code": "lead_timeout", "error": "主控讨论超时"}
+                                terminal_error_payload = err_p
+                                ev_q.put(("__error__", err_p))
+                                return
+                            final_res, final_ev = _commit_prepared(prepared)
+                            done_p = {
+                                "ok": True,
+                                "discussion": final_res,
+                                "event": final_ev,
+                                "serverEpoch": self.app.server_epoch,
+                            }
+                            verdict = "committed"
+                            committed_payload = done_p
+                            ev_q.put(("__done__", done_p))
+                    except InterruptedError:
+                        with verdict_lock:
+                            if verdict is None:
+                                verdict = "cancelled"
+                                worker_cancelled.set()
+                        return
+                    except TimeoutError:
+                        with verdict_lock:
+                            if verdict is not None:
+                                return
+                            if worker_cancelled.is_set() or _socket_peer_closed():
+                                verdict = "cancelled"
+                                worker_cancelled.set()
+                                return
+                            verdict = "timed_out"
+                            worker_cancelled.set()
+                            _record_timeout(send_http=False)
+                            err_p = {"ok": False, "code": "lead_timeout", "error": "主控讨论超时"}
+                            terminal_error_payload = err_p
+                            ev_q.put(("__error__", err_p))
+                    except StoreError as exc:
+                        with verdict_lock:
+                            if verdict is not None or worker_cancelled.is_set() or _socket_peer_closed():
+                                if verdict is None:
+                                    verdict = "cancelled"
+                                    worker_cancelled.set()
+                                return
+                            verdict = "errored"
+                            err_p = {"ok": False, "code": exc.code, "error": exc.message, **exc.details}
+                            terminal_error_payload = err_p
+                            ev_q.put(("__error__", err_p))
+                    except (ValueError, TypeError) as exc:
+                        with verdict_lock:
+                            if verdict is not None or worker_cancelled.is_set() or _socket_peer_closed():
+                                if verdict is None:
+                                    verdict = "cancelled"
+                                    worker_cancelled.set()
+                                return
+                            verdict = "errored"
+                            try:
+                                record_telemetry_event(self.app.store.db_path, {
+                                    "category": "lead",
+                                    "action": "discuss",
+                                    "outcome": "error",
+                                    "role": selected_lead,
+                                    "mode": mode,
+                                    "projectId": pid,
+                                    "taskId": task_ref,
+                                    "meta": {
+                                        "discussionId": disc_scope,
+                                        "reasonCode": str(exc) or "bad_lead_discuss_request",
+                                        "leadLatencyMs": int((time.monotonic() - started_mono) * 1000),
+                                        "dispatchLocked": bool(folded_state.get("dispatchLocked")),
+                                        "readyToDispatch": False,
+                                        "stateSeq": int(ingress_seq),
+                                        "superseded": False,
+                                    },
+                                })
+                            except Exception:
+                                pass
+                            err_p = {"ok": False, "code": "bad_lead_discuss_request", "error": str(exc) or "讨论请求参数无效"}
+                            terminal_error_payload = err_p
+                            ev_q.put(("__error__", err_p))
+                    except Exception as exc:
+                        with verdict_lock:
+                            if verdict is not None or worker_cancelled.is_set() or _socket_peer_closed():
+                                if verdict is None:
+                                    verdict = "cancelled"
+                                    worker_cancelled.set()
+                                return
+                            verdict = "errored"
+                            err_p = {"ok": False, "code": "lead_stream_error", "error": str(exc)[:300]}
+                            terminal_error_payload = err_p
+                            ev_q.put(("__error__", err_p))
+                    finally:
+                        _release_inflight()
+                        ev_q.put(("__eof__", None))
+
+                worker_t = threading.Thread(target=_worker, name="teamup-lead-stream", daemon=True)
+                worker_t.start()
+                worker_started = True
+            except Exception:
+                if not worker_started:
+                    _release_inflight()
+                return
+
+            last_keepalive = time.monotonic()
+            while True:
+                if _socket_peer_closed():
+                    with verdict_lock:
+                        if verdict is None:
+                            verdict = "cancelled"
+                        worker_cancelled.set()
+                    break
+                now_mono = time.monotonic()
+                if now_mono >= req_deadline:
+                    with verdict_lock:
+                        cur_v = verdict
+                        done_copy = committed_payload
+                        err_copy = terminal_error_payload
+                        if cur_v is None:
+                            verdict = "timed_out"
+                            _record_timeout(send_http=False)
+                            worker_cancelled.set()
+                            err_copy = {"ok": False, "code": "lead_timeout", "error": "主控讨论超时"}
+                            terminal_error_payload = err_copy
+                            cur_v = "timed_out"
+                    if cur_v == "committed" and done_copy is not None:
+                        _write_sse("done", done_copy)
+                    elif err_copy is not None:
+                        _write_sse("error", err_copy)
+                    break
+                wait_slice = min(0.25, max(0.02, req_deadline - now_mono))
+                try:
+                    kind_s, payload_s = ev_q.get(timeout=wait_slice)
+                except queue.Empty:
+                    if time.monotonic() - last_keepalive >= 2.0:
+                        last_keepalive = time.monotonic()
+                        if not _write_keepalive():
+                            with verdict_lock:
+                                if verdict is None:
+                                    verdict = "cancelled"
+                                worker_cancelled.set()
+                            break
+                    if not worker_t.is_alive() and ev_q.empty():
+                        break
+                    continue
+                if kind_s == "__eof__":
+                    break
+                if kind_s == "__done__":
+                    _write_sse("done", payload_s)
+                    break
+                if kind_s == "__error__":
+                    _write_sse("error", payload_s)
+                    break
+                if not _write_sse(kind_s, payload_s):
+                    with verdict_lock:
+                        if verdict is None:
+                            verdict = "cancelled"
+                        worker_cancelled.set()
+                    break
+            return
 
         try:
             try:
@@ -2076,7 +2605,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     allowed_roles=SUPPORTED_ROLES,
                 )
             except TimeoutError:
-                _record_timeout()
+                _record_timeout(send_http=True)
                 return
             except (ValueError, TypeError) as exc:
                 try:
@@ -2103,112 +2632,13 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 raise StoreError("bad_lead_discuss_request", str(exc) or "讨论请求参数无效", status=400) from exc
 
             if time.monotonic() >= req_deadline:
-                _record_timeout()
+                _record_timeout(send_http=True)
                 return
 
-            final_seq, final_state, superseded = self.app.store.finalize_discussion_state(
-                project_id=pid,
-                task_ref=task_ref,
-                discussion_id=disc_scope,
-                ingress_seq=ingress_seq,
-                folded_state=folded_state,
-                has_explicit_disc_id=bool(discussion_id),
-            )
-            result["discussionState"] = {
-                **final_state,
-                "discussionId": disc_scope,
-                "stateSeq": final_seq,
-            }
-            if final_state.get("dispatchLocked") or superseded:
-                result["readyToDispatch"] = False
-                result["bakeoffSuggested"] = False
-                result["dispatchDraft"] = None
-                result["bakeoffDraft"] = None
-            if superseded:
-                result["warnings"] = list(result.get("warnings") or []) + [
-                    "检测到较新讨论状态，旧请求响应已自动按最新约束收口。"
-                ]
-
-            cache_hints = result.get("cacheHints") if isinstance(result.get("cacheHints"), dict) else {}
-            with self.app._lead_session_lock:
-                cur_gen = self.app._lead_session_gen.get(cache_key, 0)
-                if not superseded and cur_gen <= ingress_seq:
-                    if cache_hints.get("shouldResetSession") or result.get("source") == "rules_fallback":
-                        self.app._lead_session_cache.pop(cache_key, None)
-                    elif (
-                        result.get("source") == "local_cli"
-                        and result.get("controllerUsed") == "antigravity"
-                        and cache_hints.get("returnedSessionId")
-                    ):
-                        if len(self.app._lead_session_cache) >= 64 and cache_key not in self.app._lead_session_cache:
-                            self.app._lead_session_cache.pop(next(iter(self.app._lead_session_cache)))
-                        self.app._lead_session_cache[cache_key] = {
-                            "sessionId": str(cache_hints["returnedSessionId"]),
-                            "prefixSha256": str(cache_hints.get("prefixSha256") or expected_prefix_sha),
-                            "controller": "antigravity",
-                            "stateSeq": ingress_seq,
-                        }
-                    else:
-                        self.app._lead_session_cache.pop(cache_key, None)
+            result, ev = _finalize_and_persist(result)
         finally:
             _release_inflight()
 
-        sender_role = (
-            str(result.get("controllerUsed"))
-            if result.get("controllerUsed") in ALL_ROLES
-            else selected_lead
-        )
-        elapsed_ms = int((time.monotonic() - started_mono) * 1000)
-        try:
-            record_telemetry_event(self.app.store.db_path, {
-                "category": "lead",
-                "action": "discuss",
-                "outcome": "reused" if cache_hints.get("sessionReused") else "ok",
-                "role": sender_role if result.get("controllerUsed") in ALL_ROLES else "rules",
-                "mode": result["mode"],
-                "projectId": pid,
-                "taskId": task_ref,
-                "meta": {
-                    "discussionId": disc_scope,
-                    "leadLatencyMs": elapsed_ms,
-                    "prefixSha256": str(cache_hints.get("prefixSha256") or ""),
-                    "contextRatio": float(cache_hints.get("contextRatio") or 0.0),
-                    "sessionReused": bool(cache_hints.get("sessionReused")),
-                    "dispatchLocked": bool(final_state.get("dispatchLocked")),
-                    "readyToDispatch": bool(result["readyToDispatch"]),
-                    "stateSeq": int(final_seq),
-                    "superseded": bool(superseded),
-                    "source": str(result["source"]),
-                    "controllerUsed": str(result["controllerUsed"]),
-                },
-            })
-        except Exception:
-            pass
-
-        ev = self.app.store.emit_event(
-            kind="lead_summary",
-            project_id=pid,
-            task_ref=task_ref or "TASK-00000000",
-            sender_role=sender_role,
-            text=result["reply"],
-            meta={
-                "subkind": "lead_discuss",
-                "leadRole": result.get("leadRole") or selected_lead,
-                "discussionId": disc_scope,
-                "stateSeq": final_seq,
-                "mode": result["mode"],
-                "source": result["source"],
-                "controllerUsed": result["controllerUsed"],
-                "title": result.get("title") or "",
-                "suggestedRoles": list(result.get("suggestedRoles") or []),
-                "bakeoffSuggested": bool(result.get("bakeoffSuggested")),
-                "readyToDispatch": bool(result.get("readyToDispatch")),
-                "discussionState": result["discussionState"],
-                "warnings": list(result.get("warnings") or []),
-                "bakeoffDraft": result.get("bakeoffDraft"),
-                "dispatchDraft": result.get("dispatchDraft"),
-            },
-        )
         self._send_json({
             "ok": True,
             "discussion": result,

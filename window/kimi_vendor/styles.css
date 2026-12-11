@@ -610,6 +610,11 @@ main { padding: 16px 0 32px; }
   display: grid; gap: 4px; font-size: 12px; color: var(--ink-secondary);
 }
 .chat-thought-steps li { line-height: 1.45; }
+.chat-thought-body {
+  margin: 5px 0 6px 4px; padding-left: 10px; border-left: 2px solid var(--line-strong);
+  font-size: 12px; line-height: 1.5; color: var(--ink-secondary); white-space: pre-wrap;
+  word-break: break-word; max-height: 220px; overflow-y: auto;
+}
 
 /* Frameless Lightweight Assignment List */
 .chat-plan-list { display: grid; gap: 0; margin-top: 2px; border-top: 1px solid var(--line); }
@@ -1241,6 +1246,15 @@ main { padding: 16px 0 32px; }
 /* Lead Multi-turn Discussion & Bake-off Cards */
 .composer-mode-control { padding: 2px 6px; }
 .lead-discuss-reply { white-space: pre-wrap; line-height: 1.55; }
+.lead-discuss-reply.is-streaming::after {
+  content: "▍"; display: inline-block; margin-left: 2px; color: var(--accent);
+  animation: lead-caret-blink 1s steps(1) infinite;
+}
+@keyframes lead-caret-blink { 0%, 50% { opacity: 1; } 51%, 100% { opacity: 0; } }
+.lead-discuss-warning {
+  margin-top: 6px; padding: 5px 9px; border-radius: 7px; font-size: 12px; line-height: 1.45;
+  color: var(--ink-secondary); background: var(--surface-subtle); border: 1px solid var(--line-strong);
+}
 .lead-discuss-source {
   display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
   background: var(--surface-subtle); border: 1px solid var(--line);

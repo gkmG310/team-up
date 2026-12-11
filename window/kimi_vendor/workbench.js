@@ -405,6 +405,35 @@
   let ccSwitchAvailable = false;
   let quotaSourceLabel = "";
   const serverTaskStates = new Map();
+  const DELETED_DRAFTS_STORAGE_KEY = "teamup_deleted_draft_discussions";
+  const deletedDraftDiscussionIds = new Set();
+  try {
+    const rawSavedDeleted = window.localStorage?.getItem?.(DELETED_DRAFTS_STORAGE_KEY);
+    if (rawSavedDeleted) {
+      const parsedDel = JSON.parse(rawSavedDeleted);
+      if (Array.isArray(parsedDel)) {
+        for (const item of parsedDel) {
+          if (typeof item === "string" && item.trim()) deletedDraftDiscussionIds.add(item.trim());
+        }
+      }
+    }
+  } catch {}
+  function markDraftDiscussionDeleted(projectId, discId) {
+    const did = String(discId || "").trim();
+    if (!did) return;
+    const pid = String(projectId || "").trim();
+    deletedDraftDiscussionIds.add(pid ? `${pid}::${did}` : did);
+    try {
+      const arr = Array.from(deletedDraftDiscussionIds).slice(-500);
+      window.localStorage?.setItem?.(DELETED_DRAFTS_STORAGE_KEY, JSON.stringify(arr));
+    } catch {}
+  }
+  function isDraftDiscussionDeleted(projectId, discId) {
+    const did = String(discId || "").trim();
+    if (!did) return false;
+    const pid = String(projectId || "").trim();
+    return Boolean((pid && deletedDraftDiscussionIds.has(`${pid}::${did}`)) || deletedDraftDiscussionIds.has(did));
+  }
   let taskContextMenuEl = null;
   let latestOpsCard = null;
   let latestAnalyticsSummary = null;
@@ -487,13 +516,19 @@
     if (options.body !== undefined && !headers["Content-Type"]) {
       headers["Content-Type"] = "application/json";
     }
+    let reqSignal = AbortSignal.timeout(timeoutMs);
+    if (options.signal) {
+      reqSignal = typeof AbortSignal.any === "function"
+        ? AbortSignal.any([reqSignal, options.signal])
+        : options.signal;
+    }
     try {
       const response = await fetch(url, {
         method: options.method || "GET",
         headers,
         body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
         cache: "no-store",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: reqSignal,
       });
       const data = await response.json().catch(() => null);
       const unavailable = response.status === 404 || response.status === 501;
@@ -1514,9 +1549,15 @@
           && syncedState.stateSeq > evStateSeq
         );
         const isLockedEvent = Boolean(syncedState?.dispatchLocked || meta.discussionState?.dispatchLocked);
-        task.events.push({
+        const userPromptText = typeof meta.userPrompt === "string" ? sanitizeTurnText(meta.userPrompt, 2400) : "";
+        const recEventId = String(rec.id || rec.event_id || "").trim();
+        const replacesEventId = typeof meta.replacesEventId === "string" ? meta.replacesEventId.trim() : "";
+        const finalizedDiscussEv = {
           kind: "lead-discuss",
+          eventId: recEventId,
           reply: text,
+          thinking: typeof meta.thinking === "string" ? meta.thinking : "",
+          retryPrompt: userPromptText,
           source: meta.source || "rules_fallback",
           controllerUsed: meta.controllerUsed || "rules",
           leadRole: meta.leadRole || meta.bakeoffDraft?.leadRole || "codex",
@@ -1532,7 +1573,55 @@
           warnings: Array.isArray(meta.warnings) ? meta.warnings : [],
           bakeoffDraft: (isLockedEvent || isStaleEvent) ? null : (meta.bakeoffDraft || null),
           dispatchDraft: (isLockedEvent || isStaleEvent) ? null : (meta.dispatchDraft || null),
-        });
+        };
+        const streamIdx = task.events.findIndex(
+          (item) => item && item.kind === "lead-discuss" && item.streaming
+            && item.stateSeq > 0 && evStateSeq > 0 && item.stateSeq === evStateSeq
+            && (!evDiscId || !item.discussionId || item.discussionId === evDiscId)
+        );
+        if (streamIdx >= 0) {
+          const prevStream = task.events[streamIdx];
+          if (!finalizedDiscussEv.thinking && typeof prevStream.thinking === "string" && prevStream.thinking) {
+            finalizedDiscussEv.thinking = prevStream.thinking;
+          }
+          finalizedDiscussEv.thinkingOpen = Boolean(prevStream.userToggledThinking && prevStream.thinkingOpen);
+          finalizedDiscussEv.retryPrompt = prevStream.retryPrompt || userPromptText;
+          task.events.splice(streamIdx, 1, finalizedDiscussEv);
+        } else {
+          if (!Array.isArray(task.draftTurns)) task.draftTurns = [];
+          let replacedIdx = -1;
+          if (replacesEventId) {
+            replacedIdx = task.events.findIndex(
+              (item) => item && item.kind === "lead-discuss" && item.eventId === replacesEventId
+            );
+          }
+          if (replacedIdx >= 0) {
+            task.events.splice(replacedIdx, 1, finalizedDiscussEv);
+          } else {
+            if (userPromptText) {
+              const lastEv = task.events[task.events.length - 1];
+              const samePrevUser = lastEv && lastEv.kind === "user" && sanitizeTurnText(lastEv.text || "", 2400) === userPromptText;
+              if (!samePrevUser) {
+                task.events.push({ kind: "user", text: userPromptText, timeText });
+              }
+              const lastTurn = task.draftTurns[task.draftTurns.length - 1];
+              if (!lastTurn || lastTurn.role !== "user" || sanitizeTurnText(lastTurn.content || "", 2400) !== userPromptText) {
+                task.draftTurns.push({ role: "user", content: userPromptText });
+              }
+            }
+            task.events.push(finalizedDiscussEv);
+          }
+          if (finalizedDiscussEv.source !== "rules_fallback" && finalizedDiscussEv.reply) {
+            const cleanReply = sanitizeTurnText(finalizedDiscussEv.reply, 2400);
+            const lastTurn = task.draftTurns[task.draftTurns.length - 1];
+            if (cleanReply && (!lastTurn || lastTurn.role !== "assistant" || sanitizeTurnText(lastTurn.content || "", 2400) !== cleanReply)) {
+              task.draftTurns.push({ role: "assistant", content: cleanReply });
+            }
+          }
+          if (task.title === "新任务" && finalizedDiscussEv.title) {
+            task.title = finalizedDiscussEv.title;
+          }
+        }
         return true;
       }
       if (meta.subkind === "bakeoff_summary") {
@@ -2563,6 +2652,11 @@
       if (action === "move" && targetProjectId) {
         const destProj = projects.find((p) => p.id === targetProjectId);
         if (!destProj || destProj === proj) return;
+        if (task.discussionId && destProj.tasks.some((item) => item !== task && item.discussionId === task.discussionId)) {
+          showToast("目标项目已存在同标识草稿讨论，无法移入", "warn");
+          return;
+        }
+        if (!task.originProjectId) task.originProjectId = task.projectId || proj.id;
         proj.tasks = proj.tasks.filter((item) => item !== task);
         task.projectId = destProj.id;
         task.archived = false;
@@ -2583,6 +2677,14 @@
         return;
       }
       if (action === "delete") {
+        if (task.discussionId) {
+          const primaryPid = task.originProjectId || task.projectId || proj.id;
+          markDraftDiscussionDeleted(primaryPid, task.discussionId);
+          void apiJson(`/api/tasks/${encodeURIComponent("draft-" + task.discussionId)}/manage`, {
+            method: "POST",
+            body: { action: "delete", projectId: primaryPid },
+          });
+        }
         proj.tasks = proj.tasks.filter((item) => item !== task);
         archivedLiveTasks.delete(task.id);
         if (activeTaskId === task.id) {
@@ -3417,6 +3519,11 @@
       if (!activeIds.has(existing.id)) {
         existing.folderDeleted = true;
         existing.collapsed = true;
+      }
+    }
+    if (Array.isArray(res.data.deletedDraftDiscussions)) {
+      for (const item of res.data.deletedDraftDiscussions) {
+        if (typeof item === "string" && item.trim()) deletedDraftDiscussionIds.add(item.trim());
       }
     }
     if (seqBefore === taskManageSeq && res.data.taskStates && typeof res.data.taskStates === "object") {
@@ -6433,20 +6540,83 @@
         history.append(li);
       } else if (ev.kind === "lead-discuss") {
         const li = node("li", "", "chat-msg is-lead");
+        if (ev.streamId) li.dataset.streamId = ev.streamId;
         li.append(agentAvatar("lead", "is-md"));
         const body = node("div", "", "chat-msg-body");
         const head = node("div", "", "chat-msg-head");
-        const srcText = ev.source === "local_cli"
-          ? `本机主控 · ${humanRoleName(ev.controllerUsed)}`
-          : ev.source === "custom_discusser"
-            ? "主控讨论"
-            : "规则辅助";
+        const srcText = ev.streaming
+          ? `本机主控 · ${humanRoleName(ev.controllerUsed || ev.leadRole || "codex")}`
+          : ev.source === "local_cli"
+            ? `本机主控 · ${humanRoleName(ev.controllerUsed)}`
+            : ev.source === "custom_discusser"
+              ? "主控讨论"
+              : "规则辅助";
         head.append(
           node("strong", "主控"),
           node("span", srcText, "lead-discuss-source"),
           node("span", ev.mode === "bakeoff" ? "比稿规划" : "方案讨论", "chat-msg-meta"),
         );
-        body.append(head, node("p", ev.reply || "", "chat-text lead-discuss-reply"));
+        body.append(head);
+
+        const thinkingText = typeof ev.thinking === "string" ? ev.thinking.trim() : "";
+        if (ev.streaming || thinkingText) {
+          const thought = document.createElement("details");
+          thought.className = "chat-thought";
+          const initialOpen = ev.streaming
+            ? (ev.userToggledThinking ? Boolean(ev.thinkingOpen) : true)
+            : Boolean(ev.thinkingOpen);
+          thought.open = initialOpen;
+          let suppressInitToggle = initialOpen;
+          const sum = document.createElement("summary");
+          const sumLabel = node(
+            "span",
+            ev.streaming ? (ev.streamStatus || "思考中…") : "思考过程",
+            "chat-thought-label",
+          );
+          sum.append(svgIcon("icon-chevron-right"), sumLabel);
+          const thoughtBody = node(
+            "div",
+            ev.streaming ? (ev.thinking || ev.streamStatus || "正在连接主控…") : thinkingText,
+            "chat-thought-body",
+          );
+          thought.addEventListener("toggle", () => {
+            if (suppressInitToggle && thought.open === initialOpen) {
+              suppressInitToggle = false;
+              return;
+            }
+            suppressInitToggle = false;
+            ev.userToggledThinking = true;
+            ev.thinkingOpen = thought.open;
+          });
+          thought.append(sum, thoughtBody);
+          body.append(thought);
+        }
+
+        const replyEl = node(
+          "p",
+          ev.reply || "",
+          "chat-text lead-discuss-reply" + (ev.streaming ? " is-streaming" : ""),
+        );
+        body.append(replyEl);
+
+        if (ev.streaming) {
+          const streamActs = node("div", "", "chat-msg-actions");
+          if (typeof ev.onCancel === "function") {
+            const stopBtn = node("button", "停止生成", "chat-link-btn");
+            stopBtn.type = "button";
+            stopBtn.addEventListener("click", () => ev.onCancel());
+            streamActs.append(stopBtn);
+          }
+          body.append(streamActs);
+          li.append(body);
+          history.append(li);
+          continue;
+        }
+
+        const warns = Array.isArray(ev.warnings) ? ev.warnings.filter((w) => typeof w === "string" && w.trim()) : [];
+        if (warns.length > 0) {
+          body.append(node("p", warns.join("；"), "lead-discuss-warning"));
+        }
 
         const lead = ev.leadRole || ev.bakeoffDraft?.leadRole || "codex";
         const selectableRoles = ["dsh", "kimicode", "opencode", "zcode", "antigravity", "codex"].filter(r => r !== lead);
@@ -6483,8 +6653,19 @@
         if (!isReady) {
           const waitText = isStaleCard
             ? "已有更新的讨论结论，请基于最新一条发起派工。"
-            : "讨论尚未收敛，请补充约束或选择方向后再派工。";
+            : ev.source === "rules_fallback" && warns.length > 0
+              ? "主控 CLI 暂未响应，已降级为规则辅助。"
+              : "讨论尚未收敛，请补充约束或选择方向后再派工。";
           acts.append(node("span", waitText, "chat-msg-meta"));
+        }
+        if (ev.source === "rules_fallback" && warns.length > 0 && !isStaleCard) {
+          const retryBtn = node("button", "重试主控", "chat-link-btn is-pill");
+          retryBtn.type = "button";
+          retryBtn.disabled = Boolean(suggesting || submitting);
+          retryBtn.addEventListener("click", () => {
+            void retryLeadDiscussCard(task, ev);
+          });
+          acts.append(retryBtn);
         }
         const bakeoffBtn = node("button", "发起比稿", "chat-link-btn is-pill");
         bakeoffBtn.type = "button";
@@ -10112,6 +10293,434 @@
     return "dispatch";
   }
 
+  async function retryLeadDiscussCard(task, degradedEv) {
+    if (!task || !degradedEv) return;
+    if (isReadOnlyTask() || submitting || suggesting) return;
+    const evIdx = (task.events || []).indexOf(degradedEv);
+    let retryText = sanitizeTurnText(degradedEv.retryPrompt || "", 2400);
+    if (!retryText && evIdx > 0) {
+      for (let i = evIdx - 1; i >= 0; i -= 1) {
+        const prev = task.events[i];
+        if (prev?.kind === "user" && typeof prev.text === "string" && prev.text.trim()) {
+          retryText = sanitizeTurnText(prev.text, 2400);
+          break;
+        }
+      }
+    }
+    if (!retryText && Array.isArray(task.draftTurns)) {
+      const lastUser = [...task.draftTurns].reverse().find((t) => t && t.role === "user" && t.content);
+      if (lastUser) retryText = sanitizeTurnText(lastUser.content, 2400);
+    }
+    if (!retryText) {
+      showToast("未找到可重试的上一条提问", "warn");
+      return;
+    }
+
+    // Rehydrate draftTurns from persisted events after page reload if empty,
+    // and strip the failed rules_fallback assistant turn so it never poisons LLM context.
+    if (!Array.isArray(task.draftTurns) || task.draftTurns.length === 0) {
+      task.draftTurns = [];
+      const limit = evIdx >= 0 ? evIdx : (task.events || []).length;
+      for (let i = 0; i < limit; i += 1) {
+        const item = task.events[i];
+        if (item?.kind === "user" && item.text) {
+          task.draftTurns.push({ role: "user", content: sanitizeTurnText(item.text, 2400) });
+        } else if (item?.kind === "lead-discuss" && item.reply && item.source !== "rules_fallback") {
+          task.draftTurns.push({ role: "assistant", content: sanitizeTurnText(item.reply, 2400) });
+        }
+      }
+      if (!task.draftTurns.length || task.draftTurns[task.draftTurns.length - 1].role !== "user") {
+        task.draftTurns.push({ role: "user", content: retryText });
+      }
+    } else {
+      const lastTurn = task.draftTurns[task.draftTurns.length - 1];
+      if (lastTurn && lastTurn.role === "assistant" && degradedEv.reply && lastTurn.content === sanitizeTurnText(degradedEv.reply, 2400)) {
+        task.draftTurns.pop();
+      }
+      if (!task.draftTurns.length || task.draftTurns[task.draftTurns.length - 1].role !== "user") {
+        task.draftTurns.push({ role: "user", content: retryText });
+      }
+    }
+
+    const mode = degradedEv.mode === "bakeoff" ? "bakeoff" : "discuss";
+    await executeLeadDiscussTurn(task, {
+      sentUserText: retryText,
+      mode,
+      isRetry: true,
+      replaceEvent: degradedEv,
+      replacesEventId: degradedEv.eventId || "",
+    });
+  }
+
+  async function executeLeadDiscussTurn(sentTask, opts) {
+    const { sentUserText, mode, isRetry = false, replaceEvent = null, replacesEventId = "" } = opts;
+    if (!sentTask.discussionId) {
+      sentTask.discussionId = "disc-" + (crypto?.randomUUID ? crypto.randomUUID().slice(0, 12) : String(Date.now()) + "-" + String(sentTask.id || "t").replace(/[^A-Za-z0-9_-]/g, ""));
+    }
+    const sentTaskId = sentTask.id;
+    const sentProjectId = taskOwnerProjectId(sentTask) || activeProjectId;
+    const sentTaskRef = (sentTask.kind === "live" || sentTask.liveTaskId) ? resolveTaskRef(sentTask) : "";
+    let priorDiscussionState = sentTask.discussionState && typeof sentTask.discussionState === "object"
+      ? {
+        dispatchLocked: Boolean(sentTask.discussionState.dispatchLocked),
+        constraints: Array.isArray(sentTask.discussionState.constraints) ? [...sentTask.discussionState.constraints] : [],
+        pinnedGoal: String(sentTask.discussionState.pinnedGoal || ""),
+        stateSeq: sentTask.discussionState.stateSeq,
+      }
+      : null;
+    if (!priorDiscussionState) {
+      const priorUserTurns = (sentTask.draftTurns || [])
+        .filter((t) => t && t.role === "user" && typeof t.content === "string")
+        .map((t) => sanitizeTurnText(t.content, 2400))
+        .filter(Boolean);
+      if (priorUserTurns.length) {
+        let folded = null;
+        for (const pt of priorUserTurns) folded = foldDiscussionState(folded, pt);
+        priorDiscussionState = folded;
+      }
+    }
+
+    let pushedUserTurn = false;
+    if (!isRetry) {
+      sentTask.events.push({ kind: "user", text: sentUserText });
+      sentTask.draftTurns.push({ role: "user", content: sentUserText });
+      pushedUserTurn = true;
+      const optimisticFold = foldDiscussionState(priorDiscussionState, sentUserText);
+      if (optimisticFold.dispatchLocked || (optimisticFold.constraints?.length || 0) > (priorDiscussionState?.constraints?.length || 0)) {
+        applyDiscussionStateToTask(sentTask, {
+          dispatchLocked: Boolean(priorDiscussionState?.dispatchLocked || optimisticFold.dispatchLocked),
+          constraints: optimisticFold.constraints,
+          pinnedGoal: optimisticFold.pinnedGoal,
+        }, { discussionId: sentTask.discussionId, optimistic: true });
+      }
+    }
+
+    const normalizedTurns = (sentTask.draftTurns || [])
+      .map((t) => ({ role: t.role, content: sanitizeTurnText(t.content, 2400) }))
+      .filter((t) => t.content);
+    const pinnedTurnRe = /要求|约束|禁止|必须|保留|严禁|不得|不能|不要|仅限|只允许|别派工|不派工|先不要派|先别派|暂不派工|暂不提交|只比较|只对比|先比较|先对比|仅讨论|只讨论|只分析|可以派工|开始派工|发起派工|按此派工|确认派工|批准派工|进入派工|正式派工|可以比稿|开始比稿|发起比稿|确认比稿|正式比稿|确认执行|立即执行|可以开始|定稿派工|解除暂不派工|取消暂不派工|去掉暂不派工限制|(?:确认|按|就按)\s*方案\s*[A-Za-z0-9]+.*?(?:推进|执行|派工|比稿)/;
+    let context = [];
+    if (normalizedTurns.length <= 12) {
+      context = [...normalizedTurns];
+    } else {
+      const firstTurn = normalizedTurns[0];
+      const middleTurns = normalizedTurns.slice(1, -10);
+      const pinnedMiddle = [];
+      const seenMid = new Set([firstTurn.content]);
+      for (const t of middleTurns) {
+        if (t.role === "user" && pinnedTurnRe.test(t.content) && !seenMid.has(t.content)) {
+          seenMid.add(t.content);
+          pinnedMiddle.push(t);
+        }
+      }
+      const pinnedSlice = pinnedMiddle.slice(0, 5);
+      const tailBudget = Math.max(2, 12 - 1 - pinnedSlice.length);
+      const tailSlice = normalizedTurns.slice(1).slice(-tailBudget);
+      context = [firstTurn, ...pinnedSlice, ...tailSlice];
+    }
+    while (context.length > 2 && new TextEncoder().encode(JSON.stringify({ messages: context })).length > 28672) {
+      const dropAsst = context.findIndex((t, idx) => idx > 0 && idx < context.length - 1 && t.role === "assistant" && !pinnedTurnRe.test(t.content));
+      if (dropAsst > 0) {
+        context.splice(dropAsst, 1);
+        continue;
+      }
+      const dropUser = context.findIndex((t, idx) => idx > 0 && idx < context.length - 1 && !pinnedTurnRe.test(t.content));
+      context.splice(dropUser > 0 ? dropUser : 1, 1);
+    }
+    while (context.length > 1 && new TextEncoder().encode(JSON.stringify({ messages: context })).length > 28672) {
+      context.splice(1, 1);
+    }
+
+    suggesting = true;
+    draftControls();
+    const initialStatus = mode === "bakeoff" ? "主控正在规划多端比稿…" : "主控正在思考讨论…";
+    sentTask.statusNote = initialStatus;
+    if (isCurrentlyViewing(sentProjectId, sentTaskId, sentTaskRef)) {
+      status.textContent = initialStatus;
+    }
+
+    const streamAbort = new AbortController();
+    const streamId = `stream-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const streamEv = {
+      kind: "lead-discuss",
+      streamId,
+      streaming: true,
+      streamStatus: `正在连接 ${humanRoleName(currentLeadRole)} 主控…`,
+      thinking: "",
+      reply: "",
+      source: "local_cli",
+      controllerUsed: currentLeadRole,
+      leadRole: currentLeadRole,
+      mode,
+      title: "",
+      discussionId: sentTask.discussionId || "",
+      stateSeq: 0,
+      retryPrompt: sentUserText,
+      userToggledThinking: false,
+      thinkingOpen: true,
+      warnings: [],
+      onCancel: () => {
+        streamAbort.abort("user_cancel");
+      },
+    };
+    const replaceIdx = replaceEvent ? sentTask.events.indexOf(replaceEvent) : -1;
+    if (replaceIdx >= 0) {
+      sentTask.events.splice(replaceIdx, 1, streamEv);
+    } else {
+      sentTask.events.push(streamEv);
+    }
+    if (isCurrentlyViewing(sentProjectId, sentTaskId, sentTaskRef)) {
+      renderActiveWorkspace();
+    }
+
+    const patchStreamDom = () => {
+      if (!isCurrentlyViewing(sentProjectId, sentTaskId, sentTaskRef)) return;
+      const liEl = history?.querySelector?.(`li[data-stream-id="${streamId}"]`);
+      if (!liEl) return;
+      const scrollHost = document.getElementById("workbench-stream");
+      const nearBottom = Boolean(scrollHost && (scrollHost.scrollHeight - scrollHost.scrollTop - scrollHost.clientHeight < 120));
+      const srcEl = liEl.querySelector(".lead-discuss-source");
+      if (srcEl) srcEl.textContent = `本机主控 · ${humanRoleName(streamEv.controllerUsed || currentLeadRole)}`;
+      const lblEl = liEl.querySelector(".chat-thought-label");
+      if (lblEl) lblEl.textContent = streamEv.streamStatus || "思考中…";
+      const thinkEl = liEl.querySelector(".chat-thought-body");
+      if (thinkEl) thinkEl.textContent = streamEv.thinking || streamEv.streamStatus || "正在连接主控…";
+      const repEl = liEl.querySelector(".lead-discuss-reply");
+      if (repEl) repEl.textContent = streamEv.reply || "";
+      if (nearBottom && scrollHost) {
+        scrollHost.scrollTop = scrollHost.scrollHeight;
+      }
+    };
+
+    const discussPayload = {
+      messages: context,
+      mode,
+      lead_role: currentLeadRole,
+      project_id: sentProjectId,
+      task_ref: sentTaskRef || undefined,
+      discussion_id: sentTask.discussionId,
+      replaces_event_id: replacesEventId || undefined,
+      discussion_state: priorDiscussionState || undefined,
+    };
+
+    let discRes = null;
+    let userCancelled = false;
+    const streamTimeout = setTimeout(() => streamAbort.abort("timeout"), 125000);
+    try {
+      const resp = await fetch("/api/lead/discuss/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(discussPayload),
+        signal: streamAbort.signal,
+      });
+      const ctype = String(resp.headers.get("content-type") || "").toLowerCase();
+      if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+        discRes = await apiJson("/api/lead/discuss", {
+          method: "POST",
+          body: discussPayload,
+          timeoutMs: 120000,
+          signal: streamAbort.signal,
+        });
+        if (streamAbort.signal.aborted && streamAbort.signal.reason !== "timeout") {
+          userCancelled = true;
+        }
+      } else if (!resp.ok || !ctype.includes("text/event-stream") || !resp.body) {
+        let errJson = null;
+        try { errJson = await resp.json(); } catch {}
+        discRes = { ok: false, status: resp.status, data: errJson };
+      } else {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let sseBuf = "";
+        let doneData = null;
+        let errData = null;
+        const processSseBlock = (rawBlock) => {
+          if (!rawBlock || !rawBlock.trim()) return;
+          let evName = "message";
+          const dataLines = [];
+          for (const rawLine of rawBlock.split("\n")) {
+            const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+            if (line.startsWith(":")) continue;
+            if (line.startsWith("event:")) evName = line.slice(6).trim();
+            else if (line.startsWith("data:")) {
+              const after = line.slice(5);
+              dataLines.push(after.startsWith(" ") ? after.slice(1) : after);
+            }
+          }
+          if (!dataLines.length) return;
+          let parsedEv = null;
+          try { parsedEv = JSON.parse(dataLines.join("\n")); } catch { return; }
+          if (evName === "started") {
+            if (parsedEv.discussionId) streamEv.discussionId = parsedEv.discussionId;
+            if (Number.isInteger(parsedEv.stateSeq) && parsedEv.stateSeq > 0) streamEv.stateSeq = parsedEv.stateSeq;
+          } else if (evName === "status") {
+            if (parsedEv.controller) streamEv.controllerUsed = parsedEv.controller;
+            if (parsedEv.message) {
+              streamEv.streamStatus = parsedEv.message;
+              sentTask.statusNote = parsedEv.message;
+              if (isCurrentlyViewing(sentProjectId, sentTaskId, sentTaskRef)) status.textContent = parsedEv.message;
+            }
+            patchStreamDom();
+          } else if (evName === "thinking_delta") {
+            if (parsedEv.controller) streamEv.controllerUsed = parsedEv.controller;
+            streamEv.streamStatus = "正在思考…";
+            if (typeof parsedEv.delta === "string") streamEv.thinking += parsedEv.delta;
+            patchStreamDom();
+          } else if (evName === "reply_delta") {
+            if (parsedEv.controller) streamEv.controllerUsed = parsedEv.controller;
+            streamEv.streamStatus = "正在生成回复…";
+            if (typeof parsedEv.delta === "string") streamEv.reply += parsedEv.delta;
+            patchStreamDom();
+          } else if (evName === "reset") {
+            streamEv.thinking = "";
+            streamEv.reply = "";
+            if (parsedEv.warning) {
+              streamEv.streamStatus = parsedEv.warning;
+              sentTask.statusNote = parsedEv.warning;
+            }
+            patchStreamDom();
+          } else if (evName === "done") {
+            doneData = parsedEv;
+          } else if (evName === "error") {
+            errData = parsedEv;
+          }
+        };
+
+        const drainSseBlocks = (flushAll) => {
+          const sepRe = /\r?\n\r?\n/;
+          let m = sepRe.exec(sseBuf);
+          while (m) {
+            const rawBlock = sseBuf.slice(0, m.index);
+            sseBuf = sseBuf.slice(m.index + m[0].length);
+            processSseBlock(rawBlock);
+            m = sepRe.exec(sseBuf);
+          }
+          if (flushAll && sseBuf.trim()) {
+            const rem = sseBuf;
+            sseBuf = "";
+            processSseBlock(rem);
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) {
+            sseBuf += decoder.decode();
+            drainSseBlocks(true);
+            break;
+          }
+          sseBuf += decoder.decode(value, { stream: true });
+          drainSseBlocks(false);
+        }
+        if (doneData && doneData.ok) {
+          discRes = { ok: true, status: 200, data: doneData };
+        } else {
+          discRes = { ok: false, status: 500, data: errData || doneData };
+        }
+      }
+    } catch (_err) {
+      if (streamAbort.signal.aborted && streamAbort.signal.reason !== "timeout") {
+        userCancelled = true;
+      }
+      discRes = { ok: false, status: 0, data: null };
+    } finally {
+      clearTimeout(streamTimeout);
+    }
+
+    suggesting = false;
+    draftControls();
+    const stillViewing = isCurrentlyViewing(sentProjectId, sentTaskId, sentTaskRef);
+    const placeholderIdx = sentTask.events.indexOf(streamEv);
+    const disc = discRes?.data?.discussion;
+    if (!userCancelled && discRes?.ok && disc && typeof disc.reply === "string") {
+      const evtId = discRes.data?.event?.id;
+      const evScope = sentTaskRef || sentTask.id;
+      const alreadyRendered = Boolean(evtId && seenChatEventIds.has(`${sentTask.id}::${evScope}::${evtId}`));
+      markPostEventSeen(discRes.data?.event);
+      if (evtId) {
+        seenChatEventIds.add(`${sentTask.id}::${evScope}::${evtId}`);
+      }
+      sentTask.draftTurns.push({ role: "assistant", content: sanitizeTurnText(disc.reply, 2400) });
+      const incomingDiscState = (disc.discussionState && typeof disc.discussionState === "object")
+        ? disc.discussionState
+        : foldDiscussionState(priorDiscussionState, sentUserText);
+      const responseStateSeq = Number.isInteger(incomingDiscState.stateSeq) && incomingDiscState.stateSeq > 0
+        ? incomingDiscState.stateSeq
+        : 0;
+      const appliedDiscState = applyDiscussionStateToTask(sentTask, incomingDiscState, {
+        discussionId: incomingDiscState.discussionId || sentTask.discussionId,
+        stateSeq: responseStateSeq,
+        eventSeq: Number.isInteger(discRes.data?.event?.seq) ? discRes.data.event.seq : 0,
+      }) || incomingDiscState;
+      const latestAppliedSeq = Number.isInteger(appliedDiscState.stateSeq) ? appliedDiscState.stateSeq : 0;
+      const isStaleResponse = Boolean(responseStateSeq > 0 && latestAppliedSeq > responseStateSeq);
+      const cardBlocked = Boolean(appliedDiscState.dispatchLocked || incomingDiscState.dispatchLocked || isStaleResponse);
+      if (sentTask.title === "新任务" && disc.title) sentTask.title = disc.title;
+      if (alreadyRendered) {
+        if (placeholderIdx >= 0) sentTask.events.splice(placeholderIdx, 1);
+      } else {
+        const suggested = Array.isArray(disc.suggestedRoles)
+          ? disc.suggestedRoles.filter((r) => typeof r === "string" && r && r !== disc.leadRole)
+          : [];
+        const finalEvObj = {
+          kind: "lead-discuss",
+          eventId: String(evtId || ""),
+          reply: disc.reply,
+          thinking: typeof disc.thinking === "string" ? disc.thinking : (streamEv.thinking || ""),
+          thinkingOpen: Boolean(streamEv.userToggledThinking && streamEv.thinkingOpen),
+          retryPrompt: sentUserText,
+          source: disc.source || "rules_fallback",
+          controllerUsed: disc.controllerUsed || "rules",
+          leadRole: disc.bakeoffDraft?.leadRole || disc.leadRole || "codex",
+          mode: disc.mode || mode,
+          title: disc.title || "",
+          discussionId: incomingDiscState.discussionId || appliedDiscState.discussionId || sentTask.discussionId || "",
+          stateSeq: responseStateSeq,
+          suggestedRoles: suggested,
+          selectedRoles: [...suggested],
+          bakeoffSuggested: Boolean(disc.bakeoffSuggested) && !cardBlocked,
+          readyToDispatch: Boolean(disc.readyToDispatch) && !cardBlocked,
+          discussionState: { ...incomingDiscState, stateSeq: responseStateSeq },
+          warnings: Array.isArray(disc.warnings) ? disc.warnings : [],
+          bakeoffDraft: cardBlocked ? null : (disc.bakeoffDraft || null),
+          dispatchDraft: cardBlocked ? null : (disc.dispatchDraft || null),
+        };
+        if (placeholderIdx >= 0) sentTask.events.splice(placeholderIdx, 1, finalEvObj);
+        else sentTask.events.push(finalEvObj);
+      }
+      sentTask.statusNote = disc.readyToDispatch === false
+        ? "主控已整理待确认点，请补充目标或约束后再发起派工"
+        : mode === "bakeoff"
+          ? "已生成多端比稿方案，可调整成员后点击「发起比稿」"
+          : "主控已回复，可继续讨论或点击「发起比稿」/「按此派工」";
+      renderSidebarTree();
+      if (stillViewing) {
+        status.textContent = sentTask.statusNote;
+        renderActiveWorkspace();
+      }
+      return;
+    }
+
+    // Roll back unanswered user turn on cancel/error (when non-retry) and restore degraded card on retry failure
+    if (pushedUserTurn && sentTask.draftTurns.length) {
+      const tailTurn = sentTask.draftTurns[sentTask.draftTurns.length - 1];
+      if (tailTurn && tailTurn.role === "user" && tailTurn.content === sentUserText) {
+        sentTask.draftTurns.pop();
+      }
+    }
+    if (placeholderIdx >= 0) {
+      if (isRetry && replaceEvent) sentTask.events.splice(placeholderIdx, 1, replaceEvent);
+      else sentTask.events.splice(placeholderIdx, 1);
+    }
+    sentTask.statusNote = userCancelled
+      ? "已停止本次主控生成。"
+      : (discRes?.data?.error || "主控讨论请求失败，请稍后重试。");
+    if (stillViewing) {
+      status.textContent = sentTask.statusNote;
+      renderActiveWorkspace();
+    }
+  }
+
   async function handleChatSend() {
     if (isReadOnlyTask()) return;
     if (submitting || suggesting) return;
@@ -10134,9 +10743,6 @@
       if (!discTask) {
         discTask = createTaskInProject(activeProjectId);
       }
-      if (!discTask.discussionId) {
-        discTask.discussionId = "disc-" + (crypto?.randomUUID ? crypto.randomUUID().slice(0, 12) : String(Date.now()) + "-" + String(discTask.id || "t").replace(/[^A-Za-z0-9_-]/g, ""));
-      }
       if (discTask.kind === "draft" && !discTask.liveTaskId) {
         discTask.pendingStrict = false;
         if (discTask.status === "approval") discTask.status = "draft";
@@ -10144,165 +10750,10 @@
           if (ev?.kind === "action-plan") ev.superseded = true;
         }
       }
-      const sentTask = discTask;
-      const sentTaskId = sentTask.id;
-      const sentProjectId = taskOwnerProjectId(sentTask) || activeProjectId;
-      const sentTaskRef = (sentTask.kind === "live" || sentTask.liveTaskId) ? resolveTaskRef(sentTask) : "";
       const sentUserText = sanitizeTurnText(rawText, 2400);
       if (!sentUserText) { message.focus(); return; }
-      let priorDiscussionState = sentTask.discussionState && typeof sentTask.discussionState === "object"
-        ? {
-          dispatchLocked: Boolean(sentTask.discussionState.dispatchLocked),
-          constraints: Array.isArray(sentTask.discussionState.constraints) ? [...sentTask.discussionState.constraints] : [],
-          pinnedGoal: String(sentTask.discussionState.pinnedGoal || ""),
-          stateSeq: sentTask.discussionState.stateSeq,
-        }
-        : null;
-      if (!priorDiscussionState) {
-        const priorUserTurns = sentTask.draftTurns
-          .filter((t) => t && t.role === "user" && typeof t.content === "string")
-          .map((t) => sanitizeTurnText(t.content, 2400))
-          .filter(Boolean);
-        if (priorUserTurns.length) {
-          let folded = null;
-          for (const pt of priorUserTurns) folded = foldDiscussionState(folded, pt);
-          priorDiscussionState = folded;
-        }
-      }
-      sentTask.events.push({ kind: "user", text: sentUserText });
-      sentTask.draftTurns.push({ role: "user", content: sentUserText });
-      const optimisticFold = foldDiscussionState(priorDiscussionState, sentUserText);
-      if (optimisticFold.dispatchLocked || (optimisticFold.constraints?.length || 0) > (priorDiscussionState?.constraints?.length || 0)) {
-        applyDiscussionStateToTask(sentTask, {
-          dispatchLocked: Boolean(priorDiscussionState?.dispatchLocked || optimisticFold.dispatchLocked),
-          constraints: optimisticFold.constraints,
-          pinnedGoal: optimisticFold.pinnedGoal,
-        }, { discussionId: sentTask.discussionId, optimistic: true });
-      }
       if (message.value.trim() === rawText) message.value = "";
-      renderActiveWorkspace();
-
-      const normalizedTurns = sentTask.draftTurns
-        .map((t) => ({ role: t.role, content: sanitizeTurnText(t.content, 2400) }))
-        .filter((t) => t.content);
-      const pinnedTurnRe = /要求|约束|禁止|必须|保留|严禁|不得|不能|不要|仅限|只允许|别派工|不派工|先不要派|先别派|暂不派工|暂不提交|只比较|只对比|先比较|先对比|仅讨论|只讨论|只分析|可以派工|开始派工|发起派工|按此派工|确认派工|批准派工|进入派工|正式派工|可以比稿|开始比稿|发起比稿|确认比稿|正式比稿|确认执行|立即执行|可以开始|定稿派工|解除暂不派工|取消暂不派工|去掉暂不派工限制|(?:确认|按|就按)\s*方案\s*[A-Za-z0-9]+.*?(?:推进|执行|派工|比稿)/;
-      let context = [];
-      if (normalizedTurns.length <= 12) {
-        context = [...normalizedTurns];
-      } else {
-        const firstTurn = normalizedTurns[0];
-        const middleTurns = normalizedTurns.slice(1, -10);
-        const pinnedMiddle = [];
-        const seenMid = new Set([firstTurn.content]);
-        for (const t of middleTurns) {
-          if (t.role === "user" && pinnedTurnRe.test(t.content) && !seenMid.has(t.content)) {
-            seenMid.add(t.content);
-            pinnedMiddle.push(t);
-          }
-        }
-        const pinnedSlice = pinnedMiddle.slice(0, 5);
-        const tailBudget = Math.max(2, 12 - 1 - pinnedSlice.length);
-        const tailSlice = normalizedTurns.slice(1).slice(-tailBudget);
-        context = [firstTurn, ...pinnedSlice, ...tailSlice];
-      }
-      while (context.length > 2 && new TextEncoder().encode(JSON.stringify({ messages: context })).length > 28672) {
-        const dropAsst = context.findIndex((t, idx) => idx > 0 && idx < context.length - 1 && t.role === "assistant" && !pinnedTurnRe.test(t.content));
-        if (dropAsst > 0) {
-          context.splice(dropAsst, 1);
-          continue;
-        }
-        const dropUser = context.findIndex((t, idx) => idx > 0 && idx < context.length - 1 && !pinnedTurnRe.test(t.content));
-        context.splice(dropUser > 0 ? dropUser : 1, 1);
-      }
-      while (context.length > 1 && new TextEncoder().encode(JSON.stringify({ messages: context })).length > 28672) {
-        context.splice(1, 1);
-      }
-
-      suggesting = true;
-      draftControls();
-      status.textContent = mode === "bakeoff" ? "主控正在规划多端比稿…" : "主控正在思考讨论…";
-
-      const discRes = await apiJson("/api/lead/discuss", {
-        method: "POST",
-        body: {
-          messages: context,
-          mode,
-          lead_role: currentLeadRole,
-          project_id: sentProjectId,
-          task_ref: sentTaskRef || undefined,
-          discussion_id: sentTask.discussionId,
-          discussion_state: priorDiscussionState || undefined,
-        },
-        timeoutMs: 50000,
-      });
-
-      suggesting = false;
-      draftControls();
-      const stillViewing = isCurrentlyViewing(sentProjectId, sentTaskId, sentTaskRef);
-      const disc = discRes.data?.discussion;
-      if (discRes.ok && disc && typeof disc.reply === "string") {
-        const evtId = discRes.data?.event?.id;
-        const evScope = sentTaskRef || sentTask.id;
-        const alreadyRendered = Boolean(evtId && seenChatEventIds.has(`${sentTask.id}::${evScope}::${evtId}`));
-        markPostEventSeen(discRes.data?.event);
-        if (evtId) {
-          seenChatEventIds.add(`${sentTask.id}::${evScope}::${evtId}`);
-        }
-        sentTask.draftTurns.push({ role: "assistant", content: sanitizeTurnText(disc.reply, 2400) });
-        const incomingDiscState = (disc.discussionState && typeof disc.discussionState === "object")
-          ? disc.discussionState
-          : foldDiscussionState(priorDiscussionState, sentUserText);
-        const responseStateSeq = Number.isInteger(incomingDiscState.stateSeq) && incomingDiscState.stateSeq > 0
-          ? incomingDiscState.stateSeq
-          : 0;
-        const appliedDiscState = applyDiscussionStateToTask(sentTask, incomingDiscState, {
-          discussionId: incomingDiscState.discussionId || sentTask.discussionId,
-          stateSeq: responseStateSeq,
-          eventSeq: Number.isInteger(discRes.data?.event?.seq) ? discRes.data.event.seq : 0,
-        }) || incomingDiscState;
-        const latestAppliedSeq = Number.isInteger(appliedDiscState.stateSeq) ? appliedDiscState.stateSeq : 0;
-        const isStaleResponse = Boolean(responseStateSeq > 0 && latestAppliedSeq > responseStateSeq);
-        const cardBlocked = Boolean(appliedDiscState.dispatchLocked || incomingDiscState.dispatchLocked || isStaleResponse);
-        if (sentTask.title === "新任务" && disc.title) sentTask.title = disc.title;
-        if (!alreadyRendered) {
-          const suggested = Array.isArray(disc.suggestedRoles)
-            ? disc.suggestedRoles.filter((r) => typeof r === "string" && r && r !== disc.leadRole)
-            : [];
-          sentTask.events.push({
-            kind: "lead-discuss",
-            reply: disc.reply,
-            source: disc.source || "rules_fallback",
-            controllerUsed: disc.controllerUsed || "rules",
-            leadRole: disc.bakeoffDraft?.leadRole || disc.leadRole || "codex",
-            mode: disc.mode || mode,
-            title: disc.title || "",
-            discussionId: incomingDiscState.discussionId || appliedDiscState.discussionId || sentTask.discussionId || "",
-            stateSeq: responseStateSeq,
-            suggestedRoles: suggested,
-            selectedRoles: [...suggested],
-            bakeoffSuggested: Boolean(disc.bakeoffSuggested) && !cardBlocked,
-            readyToDispatch: Boolean(disc.readyToDispatch) && !cardBlocked,
-            discussionState: { ...incomingDiscState, stateSeq: responseStateSeq },
-            warnings: Array.isArray(disc.warnings) ? disc.warnings : [],
-            bakeoffDraft: cardBlocked ? null : (disc.bakeoffDraft || null),
-            dispatchDraft: cardBlocked ? null : (disc.dispatchDraft || null),
-          });
-        }
-        sentTask.statusNote = disc.readyToDispatch === false
-          ? "主控已整理待确认点，请补充目标或约束后再发起派工"
-          : mode === "bakeoff"
-            ? "已生成多端比稿方案，可调整成员后点击「发起比稿」"
-            : "主控已回复，可继续讨论或点击「发起比稿」/「按此派工」";
-        renderSidebarTree();
-        if (stillViewing) {
-          status.textContent = sentTask.statusNote;
-          renderActiveWorkspace();
-        }
-        return;
-      }
-
-      sentTask.statusNote = "主控讨论请求失败，请稍后重试。";
-      if (stillViewing) status.textContent = sentTask.statusNote;
+      await executeLeadDiscussTurn(discTask, { sentUserText, mode });
       return;
     }
 
@@ -10948,6 +11399,50 @@
       applyDiscussionSnapshots([{ ...ev.meta, projectId: evProjectId, taskId: "" }]);
       return;
     }
+    if (ev.meta?.subkind === "lead_discuss_deleted" && evTaskId === "TASK-00000000") {
+      const delDiscId = String(ev.meta?.discussionId || "").trim();
+      if (delDiscId) {
+        markDraftDiscussionDeleted(evProjectId, delDiscId);
+        const proj = evProjectId ? projects.find((p) => p.id === evProjectId) : null;
+        if (proj) {
+          const beforeLen = proj.tasks.length;
+          proj.tasks = proj.tasks.filter((t) => !(t.kind === "draft" && t.discussionId === delDiscId));
+          if (proj.tasks.length !== beforeLen) renderSidebarTree();
+        }
+      }
+      return;
+    }
+    if (ev.meta?.subkind === "lead_discuss" && evTaskId === "TASK-00000000") {
+      const evDiscId = String(ev.meta?.discussionId || ev.meta?.discussionState?.discussionId || "").trim();
+      const proj = evProjectId ? projects.find((p) => p.id === evProjectId) : null;
+      if (!proj || !evDiscId || isDraftDiscussionDeleted(evProjectId, evDiscId)) return;
+      let draftTask = proj.tasks.find((t) => t.discussionId === evDiscId) || null;
+      let createdDraft = false;
+      if (!draftTask) {
+        draftTask = buildDraftTask(proj.id);
+        draftTask.id = "draft-" + evDiscId;
+        draftTask.discussionId = evDiscId;
+        draftTask.originProjectId = proj.id;
+        draftTask.title = cleanText(ev.meta?.title, "新任务");
+        if (ev.ts) {
+          draftTask.createdAt = ev.ts;
+          draftTask.lastActivityAt = ev.ts;
+        }
+        proj.tasks.unshift(draftTask);
+        createdDraft = true;
+      } else if (ev.ts && parseActivityTs(ev.ts) > parseActivityTs(draftTask.lastActivityAt)) {
+        draftTask.lastActivityAt = ev.ts;
+      }
+      const prevTitle = draftTask.title;
+      const changed = ingestChatRecord(draftTask, ev);
+      if (createdDraft || draftTask.title !== prevTitle) {
+        renderSidebarTree();
+      }
+      if (changed && activeView === "task" && findActiveTask() === draftTask) {
+        renderActiveWorkspace();
+      }
+      return;
+    }
     let targetTask = evTaskId ? (findTaskByRef(evTaskId, evProjectId) || findTaskByRef(evTaskId)) : null;
     if (!targetTask && !evTaskId) {
       const proj = evProjectId ? projects.find((p) => p.id === evProjectId) : findActiveProject();
@@ -11120,12 +11615,13 @@
 
   updateSessions();
   applyFilter();
-  void loadProjects();
+  void loadProjects().finally(() => {
+    connectEventStream();
+  });
   void refreshQuotasApi();
   void loadModelsCatalog();
   void loadHostModes();
   void loadPendingDrafts();
   void loadOpsStatus();
-  connectEventStream();
   window.setTimeout(poll, 8000);
 })();
