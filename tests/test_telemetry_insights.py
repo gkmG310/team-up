@@ -362,6 +362,183 @@ class TelemetryInsightsTests(unittest.TestCase):
         codes = {b["code"] for b in summary["breakpoints"]}
         self.assertIn("infra_runner_interrupted", codes)
         self.assertNotIn("host_unstable_dsh", codes)
+        infra_bp = next(b for b in summary["breakpoints"] if b["code"] == "infra_runner_interrupted")
+        self.assertNotIn("-InstallStartup", infra_bp["recommendation"])
+
+    def test_timeout_exit_1_not_double_counted_as_early_crash_and_baseline_cutoff(self) -> None:
+        store = self._store()
+        project = store.create_project(name="DeDup", workspace_path=str(self.root))
+        run_old = self._create_run(
+            store,
+            project["project_id"],
+            "OLD_TIMEOUT",
+            [self._card("t1", "dsh", attempts=1)],
+        )
+        job_old = store.claim_next_dispatch(available_roles={"dsh"})
+        self.assertIsNotNone(job_old)
+        store.finish_dispatch(
+            job_old["dispatchId"],
+            passed=False,
+            exit_code=1,
+            reason_code="headless_timed_out",
+            stats={"elapsedSec": 900.0},
+        )
+        # Also test telemetry_events timeout with exitCode=1
+        self._record(
+            "worker",
+            "dispatch_failed",
+            outcome="timeout",
+            role="opencode",
+            meta={"reasonCode": "headless_stalled", "exitCode": 1},
+        )
+
+        summary_before = build_telemetry_summary(self.db_path, window_hours=24)
+        codes_before = {b["code"] for b in summary_before["breakpoints"]}
+        self.assertIn("timeout_or_stall", codes_before)
+        self.assertNotIn("early_crash_or_nonzero_exit", codes_before)
+        self.assertIsNone(summary_before["baselineAt"])
+        self.assertFalse(summary_before["baselineApplied"])
+
+        # Set baseline to a timestamp strictly after run_old, then create a clean run after baseline
+        baseline_dt = datetime.now(timezone.utc) - timedelta(seconds=10)
+        old_ts = (baseline_dt - timedelta(minutes=30)).isoformat()
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("UPDATE runs SET created_at = ?, updated_at = ? WHERE task_ref = ?", (old_ts, old_ts, run_old["taskRef"]))
+            conn.execute("UPDATE tasks SET started_at = ?, ended_at = ?, updated_at = ?", (old_ts, old_ts, old_ts))
+            conn.execute("UPDATE dispatches SET started_at = ?, ended_at = ?", (old_ts, old_ts))
+            conn.execute("UPDATE telemetry_events SET created_at = ?", (old_ts,))
+            conn.execute("UPDATE events SET ts = ?", (old_ts,))
+            conn.commit()
+
+        summary_after = build_telemetry_summary(
+            self.db_path, window_hours=168, since_ts=baseline_dt.isoformat()
+        )
+        self.assertEqual(summary_after["baselineAt"], baseline_dt.isoformat())
+        self.assertTrue(summary_after["baselineApplied"])
+        self.assertEqual(summary_after["breakpoints"], [])
+        md = render_telemetry_report(self.db_path, window_hours=168, since_ts=baseline_dt.isoformat())
+        self.assertIn("统计基线", md)
+
+        # Baseline older than window_hours must NOT set baselineApplied or print 统计基线
+        very_old_baseline = (datetime.now(timezone.utc) - timedelta(hours=72)).isoformat()
+        summary_unapplied = build_telemetry_summary(self.db_path, window_hours=24, since_ts=very_old_baseline)
+        self.assertEqual(summary_unapplied["baselineAt"], very_old_baseline)
+        self.assertFalse(summary_unapplied["baselineApplied"])
+        md_unapplied = render_telemetry_report(self.db_path, window_hours=24, since_ts=very_old_baseline)
+        self.assertNotIn("统计基线", md_unapplied)
+
+        # Successful/salvaged telemetry_event with exitCode=1 must NOT trigger early_crash_or_nonzero_exit
+        self._record(
+            "worker",
+            "dispatch_passed",
+            outcome="ok",
+            role="kimicode",
+            meta={"exitCode": 1, "salvaged": True},
+        )
+        summary_ok_exit = build_telemetry_summary(self.db_path, window_hours=168, since_ts=baseline_dt.isoformat())
+        self.assertNotIn("early_crash_or_nonzero_exit", {b["code"] for b in summary_ok_exit["breakpoints"]})
+
+    def test_baseline_submillisecond_old_event_excluded_and_same_second_new_run_included(self) -> None:
+        store = self._store()
+        project = store.create_project(name="SubSec", workspace_path=str(self.root))
+
+        # Anchor baseline at T.123456 in the recent past
+        base_sec = (datetime.now(timezone.utc) - timedelta(seconds=5)).replace(microsecond=0)
+        baseline_dt = base_sec.replace(microsecond=123456)
+        old_subms_ts = base_sec.replace(microsecond=123400).isoformat()
+        new_samesec_ts = base_sec.replace(microsecond=500001).isoformat()
+
+        # 1) Old event 56 microseconds BEFORE baseline (same julianday float millisecond!) must be excluded
+        self._record(
+            "lead",
+            "discuss",
+            meta={"discussionId": "old-subms"},
+            created_at=old_subms_ts,
+        )
+        # 2) New run created via store in the SAME second AFTER baseline must have microsecond precision & be included
+        run_new = self._create_run(
+            store, project["project_id"], "SAME_SEC_NEW", [self._card("n1", "codex")]
+        )
+        # Confirm store.utcnow() itself emits microsecond-level timestamps (not truncated to :00)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            raw_created = conn.execute(
+                "SELECT created_at FROM runs WHERE task_ref = ?", (run_new["taskRef"],)
+            ).fetchone()[0]
+            self.assertIn(".", raw_created)
+            conn.execute(
+                "UPDATE runs SET created_at = ?, updated_at = ? WHERE task_ref = ?",
+                (new_samesec_ts, new_samesec_ts, run_new["taskRef"]),
+            )
+            conn.commit()
+
+        summary = build_telemetry_summary(self.db_path, window_hours=24, since_ts=baseline_dt.isoformat())
+        self.assertEqual(summary["kpis"]["discussCount"], 0)
+        self.assertEqual(summary["funnel"][0]["count"], 1)
+
+    def test_accept_then_baseline_reset_then_rename_does_not_recount_and_cancel_merges_early_stopped(self) -> None:
+        store = self._store()
+        project = store.create_project(name="ImmutableAccept", workspace_path=str(self.root))
+        run = self._create_run(store, project["project_id"], "OLD_ACCEPTED", [self._card("a1", "codex")])
+        job = store.claim_next_dispatch(available_roles={"codex"})
+        self.assertIsNotNone(job)
+        store.finish_dispatch(job["dispatchId"], passed=True, commit_sha="a" * 40)
+        store.mark_run_accepted(run["taskRef"], merge_result={"mergedCards": ["a1"]})
+
+        # Reset baseline strictly after acceptance, then rename the old accepted run
+        baseline_ts = (datetime.now(timezone.utc) + timedelta(microseconds=50)).isoformat()
+        import time
+        time.sleep(0.01)
+        store.update_run_meta(run["taskRef"], action="rename", title="OLD_ACCEPTED_RENAMED")
+
+        summary = build_telemetry_summary(self.db_path, window_hours=24, since_ts=baseline_ts)
+        self.assertEqual(summary["kpis"]["completedTaskCount"], 0)
+        funnel = {stage["key"]: stage for stage in summary["funnel"]}
+        self.assertEqual(funnel["run_accepted"]["count"], 0)
+
+        # P2-1: cancel_run followed by worker finish_dispatch preserves cancelled status AND merges earlyStopped stats
+        run2 = self._create_run(store, project["project_id"], "CANCEL_STATS", [self._card("c1", "opencode")])
+        job2 = store.claim_next_dispatch(available_roles={"opencode"})
+        self.assertIsNotNone(job2)
+        store.cancel_run(run2["taskRef"], prune=False)
+        store.finish_dispatch(
+            job2["dispatchId"],
+            passed=False,
+            reason_code="task_cancelled",
+            stats={"earlyStopped": True, "elapsedSec": 12.3},
+        )
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            st_row = conn.execute(
+                "SELECT status, stats_json FROM dispatches WHERE dispatch_id = ?",
+                (job2["dispatchId"],),
+            ).fetchone()
+        self.assertEqual(st_row[0], "cancelled")
+        self.assertTrue(json.loads(st_row[1])["earlyStopped"])
+
+        # P2-2: Dual-source acceptance skew (final_accept.decided_at < baseline < approval_decided.ts)
+        # must NOT re-add the already-excluded run via event fallback.
+        base_sec = (datetime.now(timezone.utc) - timedelta(seconds=10)).replace(microsecond=0)
+        decided_ts = base_sec.replace(microsecond=123456).isoformat()
+        baseline_mid = base_sec.replace(microsecond=200000).isoformat()
+        event_ts = base_sec.replace(microsecond=234567).isoformat()
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "UPDATE runs SET created_at = ?, updated_at = ? WHERE task_ref = ?",
+                (decided_ts, decided_ts, run["taskRef"]),
+            )
+            conn.execute(
+                "UPDATE approvals SET decided_at = ?, created_at = ? WHERE task_ref = ? AND kind = 'final_accept'",
+                (decided_ts, decided_ts, run["taskRef"]),
+            )
+            conn.execute(
+                "UPDATE events SET ts = ? WHERE task_ref = ? AND kind = 'approval_decided'",
+                (event_ts, run["taskRef"]),
+            )
+            conn.commit()
+        summary_skew = build_telemetry_summary(self.db_path, window_hours=24, since_ts=baseline_mid)
+        self.assertEqual(summary_skew["kpis"]["completedTaskCount"], 0)
+        funnel_skew = {stage["key"]: stage for stage in summary_skew["funnel"]}
+        self.assertEqual(funnel_skew["run_accepted"]["count"], 0)
+        self.assertEqual(funnel_skew["run_accepted"]["rawCount"], 0)
 
 
 if __name__ == "__main__":

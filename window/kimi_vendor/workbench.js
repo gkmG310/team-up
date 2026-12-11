@@ -277,6 +277,8 @@
   const analyticsDrawer = document.getElementById("workbench-analytics-drawer");
   const analyticsDrawerClose = document.getElementById("analytics-drawer-close");
   const analyticsRefreshBtn = document.getElementById("analytics-refresh-btn");
+  const analyticsBaselineResetBtn = document.getElementById("analytics-baseline-reset-btn");
+  const analyticsBaselineClearBtn = document.getElementById("analytics-baseline-clear-btn");
   const analyticsCopyBtn = document.getElementById("analytics-copy-btn");
   const analyticsWindowSelect = document.getElementById("analytics-window-select");
   const analyticsStatusMsg = document.getElementById("analytics-status-msg");
@@ -4623,6 +4625,8 @@
   navAnalyticsBtn?.addEventListener("click", () => setDrawer("analytics"));
   analyticsDrawerClose?.addEventListener("click", () => setDrawer(""));
   analyticsRefreshBtn?.addEventListener("click", () => void loadAnalyticsSummary());
+  analyticsBaselineResetBtn?.addEventListener("click", () => void updateAnalyticsBaseline("reset"));
+  analyticsBaselineClearBtn?.addEventListener("click", () => void updateAnalyticsBaseline("clear"));
   analyticsWindowSelect?.addEventListener("change", () => void loadAnalyticsSummary());
   analyticsCopyBtn?.addEventListener("click", () => void copyAnalyticsReport());
   navApprovalsBtn?.addEventListener("click", () => setDrawer("approvals"));
@@ -9422,7 +9426,17 @@
     const summary = res.data?.summary;
     if (res.ok && summary && typeof summary === "object") {
       latestAnalyticsSummary = summary;
-      if (analyticsStatusMsg) analyticsStatusMsg.textContent = `已加载近 ${windowHours} 小时真实使用数据（仅本地 SQLite，无原文外传）`;
+      const hasBaseline = Boolean(summary.baselineAt);
+      if (analyticsBaselineClearBtn) analyticsBaselineClearBtn.hidden = !hasBaseline;
+      if (analyticsStatusMsg) {
+        if (summary.baselineApplied && summary.baselineAt) {
+          const dt = new Date(summary.baselineAt);
+          const label = Number.isNaN(dt.getTime()) ? String(summary.baselineAt) : dt.toLocaleString("zh-CN", { hour12: false });
+          analyticsStatusMsg.textContent = `已从基线 ${label} 起汇总（本地 SQLite）`;
+        } else {
+          analyticsStatusMsg.textContent = `已加载近 ${windowHours} 小时真实使用数据（本地 SQLite）`;
+        }
+      }
       renderAnalyticsSummary(latestAnalyticsSummary);
       return;
     }
@@ -9431,6 +9445,26 @@
       return;
     }
     if (analyticsStatusMsg) analyticsStatusMsg.textContent = "暂无法读取使用洞察数据。";
+  }
+
+  async function updateAnalyticsBaseline(action) {
+    if (analyticsBaselineResetBtn) analyticsBaselineResetBtn.disabled = true;
+    if (analyticsBaselineClearBtn) analyticsBaselineClearBtn.disabled = true;
+    try {
+      const res = await apiJson("/api/telemetry/baseline", {
+        method: "POST",
+        body: { action },
+      });
+      if (!res.ok) {
+        showToast("更新统计基线失败，请稍后重试", "error");
+        return;
+      }
+      showToast(action === "reset" ? "已重置统计基线" : "已恢复全量统计", "ok");
+      await loadAnalyticsSummary();
+    } finally {
+      if (analyticsBaselineResetBtn) analyticsBaselineResetBtn.disabled = false;
+      if (analyticsBaselineClearBtn) analyticsBaselineClearBtn.disabled = false;
+    }
   }
 
   async function copyAnalyticsReport() {

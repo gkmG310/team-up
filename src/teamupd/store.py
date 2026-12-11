@@ -61,7 +61,7 @@ REASON_ZH: dict[str, str] = {
 
 
 def utcnow() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _iso_to_epoch_ms(ts: str | None) -> int | None:
@@ -1083,6 +1083,15 @@ class TeamUpStore:
                 raise StoreError("task_not_found", "任务记录缺失", status=404)
 
             if disp["status"] in ("passed", "failed", "cancelled"):
+                if disp["status"] == "cancelled" and stats:
+                    existing = _json_loads(disp["stats_json"], {})
+                    if not isinstance(existing, dict):
+                        existing = {}
+                    merged = {**existing, **stats}
+                    conn.execute(
+                        "UPDATE dispatches SET stats_json = ? WHERE dispatch_id = ?",
+                        (_json_dumps(merged), dispatch_id),
+                    )
                 return self._project_run_detail_conn(conn, run["task_ref"])
 
             code_norm, zh_norm = reason_label("completed" if passed else (reason_code or "headless_cli_failed"))

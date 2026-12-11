@@ -221,6 +221,351 @@ class TestEarlyStopP01(unittest.TestCase):
         )
         self.assertIn("严格禁止派生子 Agent", prompt)
 
+    def test_large_chunked_zcode_result_and_unnewlined_kimicode_trigger_early_stop(self) -> None:
+        from teamupd.scheduler import DispatchScheduler
+
+        # 1) >20 KiB zcode terminal result split across chunks must not truncate leading '{'
+        big_zcode = json.dumps({
+            "type": "result",
+            "sessionId": "z-big",
+            "response": "ok " + ("x" * 24_000),
+            "projection": {"status": "idle"},
+        }).encode("utf-8") + b"\n"
+        split = 18_000
+
+        def fake_zcode(_argv, _workspace, **kwargs):
+            on_output = kwargs["on_output"]
+            on_output("stdout", big_zcode[:split])
+            self.clock.now = 10.0
+            self.assertFalse(kwargs["cancelled"]())
+            on_output("stdout", big_zcode[split:])
+            self.clock.now = 15.0
+            self.assertTrue(kwargs["cancelled"]())
+            return HeadlessProcessResult("cancelled", 1, big_zcode, b"")
+
+        outcome_z = self._run_fake("zcode", fake_zcode)
+        self.assertTrue(outcome_z.completed)
+        self.assertTrue(outcome_z.early_stopped)
+        st = DispatchScheduler._build_stats(outcome_z)
+        self.assertTrue(st.get("earlyStopped"))
+
+        # 2) Un-newlined kimicode terminal event triggers 5s early-stop without waiting for EOF
+        kimi_events = (
+            b'{"role":"assistant","content":"all done"}\n'
+            b'{"role":"meta","type":"session.resume_hint","session_id":"k-1"}'
+        )
+
+        def fake_kimi(_argv, _workspace, **kwargs):
+            kwargs["on_output"]("stdout", kimi_events)
+            self.clock.now = 20.0
+            self.assertTrue(kwargs["cancelled"]())
+            return HeadlessProcessResult("cancelled", 1, kimi_events, b"")
+
+        outcome_k = self._run_fake("kimicode", fake_kimi)
+        self.assertTrue(outcome_k.completed)
+        self.assertTrue(outcome_k.early_stopped)
+
+    def test_trailing_json_in_grace_kimicode_tool_only_and_corrupted_unnewlined_failed_event(self) -> None:
+        # 1) Trailing shutdown JSON during 5s grace must not break zcode/kimicode/dsh
+        zcode_raw = (
+            b'{"type":"result","sessionId":"z2","response":"done","projection":{"status":"idle"}}\n'
+            b'{"type":"session.telemetry","ok":true}\n'
+        )
+        ok, sid, _m, summary = workers.parse_worker_output("zcode", zcode_raw)
+        self.assertTrue(ok)
+        self.assertEqual(sid, "z2")
+        self.assertEqual(summary, "done")
+
+        # 2) kimicode tool-only turn with session.resume_hint followed by neutral session.closed
+        #    must preserve the confirmed 5s early-stop timer AND parse completed=True
+        kimi_tool_part1 = (
+            b'{"role":"assistant","tool_calls":[{"id":"t1","function":{"name":"Edit"}}]}\n'
+            b'{"role":"tool","tool_call_id":"t1","content":"ok"}\n'
+            b'{"role":"meta","type":"session.resume_hint","session_id":"k-tool"}\n'
+        )
+        kimi_tool_part2 = b'{"role":"meta","type":"session.closed"}\n'
+        ok_k, sid_k, _mk, _sk = workers.parse_worker_output("kimicode", kimi_tool_part1 + kimi_tool_part2)
+        self.assertTrue(ok_k)
+        self.assertEqual(sid_k, "k-tool")
+
+        self.clock.now = 0.0
+
+        def fake_kimi_tool_closed(_argv, _workspace, **kwargs):
+            on_output = kwargs["on_output"]
+            on_output("stdout", kimi_tool_part1)
+            self.clock.now = 1.0
+            on_output("stdout", kimi_tool_part2)
+            self.clock.now = 4.999
+            self.assertFalse(kwargs["cancelled"]())
+            self.clock.now = 5.0
+            self.assertTrue(kwargs["cancelled"]())
+            return HeadlessProcessResult("cancelled", 1, kimi_tool_part1 + kimi_tool_part2, b"")
+
+        out_k_tool = self._run_fake("kimicode", fake_kimi_tool_closed)
+        self.assertTrue(out_k_tool.completed)
+        self.assertTrue(out_k_tool.early_stopped)
+        self.assertEqual(out_k_tool.session_id, "k-tool")
+
+        # 3) Un-newlined FAILED terminal event later corrupted by trailing text must NOT return completed=True
+        first_chunk = b'{"event":"result","result":{"status":"FAILED"}}'
+        corrupted_full = first_chunk + b' trailing_non_json_garbage'
+
+        def fake_corrupted(_argv, _workspace, **kwargs):
+            kwargs["on_output"]("stdout", first_chunk)
+            self.clock.now = 10.0
+            self.assertTrue(kwargs["cancelled"]())
+            return HeadlessProcessResult("cancelled", 1, corrupted_full, b"")
+
+        outcome_bad = self._run_fake("antigravity", fake_corrupted)
+        self.assertFalse(outcome_bad.completed)
+        self.assertFalse(outcome_bad.parsed_completed)
+        self.assertEqual(outcome_bad.reason_code, "headless_cli_failed")
+
+        # 4) Codex counterexample: provisional un-newlined result invalidated by trailing suffix on same line
+        #    MUST revoke early-stop timer so worker continues to real terminal event
+        bad_prefix = b'{"type":"result","sessionId":"z-bad","response":"x"}'
+        bad_suffix = b' garbage_suffix\n'
+        real_final = b'{"type":"result","sessionId":"z-real","response":"real done","projection":{"status":"idle"}}\n'
+
+        def fake_revoked_provisional(_argv, _workspace, **kwargs):
+            on_output = kwargs["on_output"]
+            on_output("stdout", bad_prefix)
+            self.clock.now = 1.0
+            on_output("stdout", bad_suffix)
+            self.clock.now = 10.0
+            # Must NOT trigger early stop after provisional line was invalidated!
+            self.assertFalse(kwargs["cancelled"]())
+            on_output("stdout", real_final)
+            self.clock.now = 15.0
+            self.assertTrue(kwargs["cancelled"]())
+            return HeadlessProcessResult("cancelled", 1, bad_prefix + bad_suffix + real_final, b"")
+
+        out_revoked = self._run_fake("zcode", fake_revoked_provisional)
+        self.assertTrue(out_revoked.completed)
+        self.assertEqual(out_revoked.session_id, "z-real")
+        self.assertEqual(out_revoked.summary, "real done")
+
+        # 5) Codex counterexample: kimicode explicit failure must beat session.resume_hint;
+        #    bare hint, empty assistant + hint, and hint followed by unclosed tool_calls all fail
+        kimi_failed = (
+            b'{"role":"assistant","tool_calls":[{"id":"t1","function":{"name":"Edit"}}]}\n'
+            b'{"type":"turn.failed","error":"boom"}\n'
+            b'{"role":"meta","type":"session.resume_hint","session_id":"k-fail"}\n'
+        )
+        self.assertFalse(workers.parse_worker_output("kimicode", kimi_failed)[0])
+        kimi_bare_hint = b'{"role":"meta","type":"session.resume_hint","session_id":"k-bare"}\n'
+        self.assertFalse(workers.parse_worker_output("kimicode", kimi_bare_hint)[0])
+
+        kimi_empty_asst = (
+            b'{"role":"assistant"}\n'
+            b'{"role":"meta","type":"session.resume_hint","session_id":"k-empty"}\n'
+        )
+
+        def fake_kimi_empty(_argv, _workspace, **kwargs):
+            kwargs["on_output"]("stdout", kimi_empty_asst)
+            self.clock.now = 20.0
+            self.assertFalse(kwargs["cancelled"]())
+            return HeadlessProcessResult("exited", 0, kimi_empty_asst, b"")
+
+        out_k_empty = self._run_fake("kimicode", fake_kimi_empty)
+        self.assertFalse(out_k_empty.completed)
+        self.assertFalse(out_k_empty.parsed_completed)
+
+        kimi_old_hint_then_tool = (
+            b'{"role":"assistant","content":"step1"}\n'
+            b'{"role":"meta","type":"session.resume_hint","session_id":"k-old"}\n'
+        )
+        kimi_unclosed_tool = b'{"role":"assistant","tool_calls":[{"id":"t2","function":{"name":"Read"}}]}\n'
+
+        def fake_kimi_reopened(_argv, _workspace, **kwargs):
+            on_output = kwargs["on_output"]
+            on_output("stdout", kimi_old_hint_then_tool)
+            self.clock.now = 2.0
+            on_output("stdout", kimi_unclosed_tool)
+            self.clock.now = 20.0
+            self.assertFalse(kwargs["cancelled"]())
+            return HeadlessProcessResult("exited", 0, kimi_old_hint_then_tool + kimi_unclosed_tool, b"")
+
+        out_k_reopen = self._run_fake("kimicode", fake_kimi_reopened)
+        self.assertFalse(out_k_reopen.completed)
+        self.assertFalse(out_k_reopen.parsed_completed)
+
+        # 6) Codex counterexample: U+2028 inside valid JSON string must NOT break parse_jsonl_events
+        u2028_line = ('{"type":"result","sessionId":"z-u","response":"line1\u2028line2","projection":{"status":"idle"}}\n').encode("utf-8")
+        ok_u, sid_u, _mu, sum_u = workers.parse_worker_output("zcode", u2028_line)
+        self.assertTrue(ok_u)
+        self.assertEqual(sid_u, "z-u")
+        self.assertIn("line1", sum_u)
+
+        # 7) Codex counterexample: confirmed terminal timer must NOT be overwritten/revoked by later bad provisional JSON
+        self.clock.now = 0.0
+        confirmed_step = b'{"type":"step_finish","sessionID":"op-c","part":{"reason":"stop"}}\n'
+        later_provisional = b'{"type":"session.idle","sessionID":"op-c"}'
+        later_invalid_tail = b' broken_tail\n'
+
+        def fake_opencode_confirmed_preserved(_argv, _workspace, **kwargs):
+            on_output = kwargs["on_output"]
+            on_output("stdout", confirmed_step)
+            self.clock.now = 2.0
+            on_output("stdout", later_provisional)
+            self.clock.now = 3.0
+            on_output("stdout", later_invalid_tail)
+            self.clock.now = 5.0
+            # Confirmed timer from t=0.0 must still fire at t=5.0!
+            self.assertTrue(kwargs["cancelled"]())
+            return HeadlessProcessResult("cancelled", 1, confirmed_step + later_provisional + later_invalid_tail, b"")
+
+        out_op_conf = self._run_fake("opencode", fake_opencode_confirmed_preserved)
+        self.assertTrue(out_op_conf.completed)
+        self.assertTrue(out_op_conf.early_stopped)
+
+        # 8) Codex R3 P1-1: orphan tool + hint fails; 2 tool_calls with only 1 closed + assistant text + hint fails
+        self.clock.now = 0.0
+        kimi_orphan_tool = (
+            b'{"role":"tool"}\n'
+            b'{"role":"meta","type":"session.resume_hint","session_id":"k-orph"}\n'
+        )
+
+        def fake_kimi_orphan(_argv, _workspace, **kwargs):
+            kwargs["on_output"]("stdout", kimi_orphan_tool)
+            self.clock.now = 10.0
+            self.assertFalse(kwargs["cancelled"]())
+            return HeadlessProcessResult("exited", 0, kimi_orphan_tool, b"")
+
+        out_k_orph = self._run_fake("kimicode", fake_kimi_orphan)
+        self.assertFalse(out_k_orph.completed)
+        self.assertFalse(out_k_orph.parsed_completed)
+
+        self.clock.now = 0.0
+        kimi_partial_tools = (
+            b'{"role":"assistant","tool_calls":[{"id":"a","function":{"name":"Read"}},{"id":"b","function":{"name":"Edit"}}]}\n'
+            b'{"role":"tool","tool_call_id":"a","content":"ok"}\n'
+            b'{"role":"assistant","content":"checking"}\n'
+            b'{"role":"meta","type":"session.resume_hint","session_id":"k-part"}\n'
+        )
+
+        def fake_kimi_partial(_argv, _workspace, **kwargs):
+            kwargs["on_output"]("stdout", kimi_partial_tools)
+            self.clock.now = 10.0
+            self.assertFalse(kwargs["cancelled"]())
+            return HeadlessProcessResult("exited", 0, kimi_partial_tools, b"")
+
+        out_k_part = self._run_fake("kimicode", fake_kimi_partial)
+        self.assertFalse(out_k_part.completed)
+        self.assertFalse(out_k_part.parsed_completed)
+
+        # 9) Codex R3 P1-2: opencode step_finish(stop) -> step_finish(error | tool-calls) and text(status=completed)
+        for bad_follow in (
+            b'{"type":"step_finish","part":{"reason":"error"}}\n',
+            b'{"type":"step_finish","part":{"reason":"tool-calls"}}\n',
+            b'{"type":"text","status":"completed","part":{"text":"still working"}}\n',
+        ):
+            self.clock.now = 0.0
+            seq = b'{"type":"step_finish","part":{"reason":"stop"}}\n' + bad_follow
+
+            def fake_op_bad(_argv, _workspace, _seq=seq, **kwargs):
+                kwargs["on_output"]("stdout", _seq)
+                self.clock.now = 10.0
+                self.assertFalse(kwargs["cancelled"]())
+                return HeadlessProcessResult("exited", 0, _seq, b"")
+
+            out_op_bad = self._run_fake("opencode", fake_op_bad)
+            self.assertFalse(out_op_bad.completed)
+            self.assertFalse(out_op_bad.parsed_completed)
+
+        # 10) Codex R3 P2-1: provisional un-newlined turn.failed invalidated by trailing suffix must NOT poison kimicode
+        self.clock.now = 0.0
+        bad_err_prefix = b'{"type":"turn.failed"}'
+        bad_err_tail = b' trailing\n'
+        good_kimi_turn = (
+            b'{"role":"assistant","content":"OK"}\n'
+            b'{"role":"meta","type":"session.resume_hint","session_id":"k-clean"}\n'
+        )
+
+        def fake_kimi_provisional_err(_argv, _workspace, **kwargs):
+            on_output = kwargs["on_output"]
+            on_output("stdout", bad_err_prefix)
+            on_output("stdout", bad_err_tail)
+            on_output("stdout", good_kimi_turn)
+            self.clock.now = 5.0
+            self.assertTrue(kwargs["cancelled"]())
+            return HeadlessProcessResult("cancelled", 1, bad_err_prefix + bad_err_tail + good_kimi_turn, b"")
+
+        out_k_clean = self._run_fake("kimicode", fake_kimi_provisional_err)
+        self.assertTrue(out_k_clean.completed)
+        self.assertTrue(out_k_clean.early_stopped)
+        self.assertEqual(out_k_clean.session_id, "k-clean")
+
+    def test_workers_wires_ignore_stderr_and_waiting_background_for_opencode_and_zcode(self) -> None:
+        # 1) opencode: retry does NOT clear waiting_bg; foreground step_start/tool_use clears both waiting_bg and early_done_at
+        def fake_opencode(_argv, _workspace, **kwargs):
+            self.assertTrue(kwargs.get("ignore_stderr_activity"))
+            is_bg = kwargs.get("is_waiting_background")
+            self.assertTrue(callable(is_bg))
+            self.assertFalse(is_bg())
+            on_output = kwargs["on_output"]
+            # step_finish arms early stop, then foreground step_start cancels early stop within 5s
+            on_output("stdout", b'{"type":"step_finish","part":{"reason":"stop"}}\n')
+            self.clock.now = 2.0
+            on_output("stdout", b'{"type":"step_start"}\n')
+            self.clock.now = 10.0
+            self.assertFalse(kwargs["cancelled"]())
+            # background_wait sets waiting_bg True; retry keeps it True; text clears it
+            on_output("stdout", b'{"type":"background_wait","jobs":[{"id":"j1"}]}\n')
+            self.assertTrue(is_bg())
+            on_output("stdout", b'{"type":"retry","attempt":1}\n')
+            self.assertTrue(is_bg())
+            on_output("stdout", b'{"type":"text","part":{"text":"resumed"}}\n')
+            self.assertFalse(is_bg())
+            on_output("stdout", b'{"type":"session.idle","sessionID":"op-1"}\n')
+            self.assertFalse(is_bg())
+            return HeadlessProcessResult("exited", 0, b'{"type":"session.idle","sessionID":"op-1"}\n', b"")
+
+        out_op = self._run_fake("opencode", fake_opencode)
+        self.assertTrue(out_op.completed)
+        # opencode killed/exited after step_finish -> step_start / text / reasoning must NOT parse as completed
+        for trailing in (
+            b'{"type":"step_start"}\n',
+            b'{"type":"text","part":{"text":"more"}}\n',
+            b'{"type":"reasoning","part":{"text":"thinking"}}\n',
+        ):
+            raw_div = b'{"type":"step_finish","part":{"reason":"stop"}}\n' + trailing
+            self.assertFalse(workers.parse_worker_output("opencode", raw_div)[0])
+
+        # 2) zcode: real turn.completed & BackgroundTask events set waiting_bg; active stream events clear it (clear-before-set)
+        def fake_zcode(_argv, _workspace, **kwargs):
+            self.assertTrue(kwargs.get("ignore_stderr_activity"))
+            is_bg = kwargs.get("is_waiting_background")
+            self.assertTrue(callable(is_bg))
+            on_output = kwargs["on_output"]
+            on_output("stdout", b'{"type":"turn.completed"}\n')
+            self.assertTrue(is_bg())
+            on_output("stdout", b'{"type":"model.streaming"}\n')
+            self.assertFalse(is_bg())
+            on_output("stdout", b'{"type":"session.updated","payload":{"taskId":"bg-1","status":"running"}}\n')
+            self.assertTrue(is_bg())
+            # Priority test: model_request_started must clear even if projection.status == idle
+            on_output("stdout", b'{"type":"session.updated","projection":{"status":"idle"},"payload":{"type":"model_request_started"}}\n')
+            self.assertFalse(is_bg())
+            on_output("stdout", b'{"type":"turn.completed"}\n')
+            self.assertTrue(is_bg())
+            final = b'{"type":"result","sessionId":"z-bg","response":"ok","projection":{"status":"idle"}}\n'
+            on_output("stdout", final)
+            self.assertFalse(is_bg())
+            return HeadlessProcessResult("exited", 0, final, b"")
+
+        out_z = self._run_fake("zcode", fake_zcode)
+        self.assertTrue(out_z.completed)
+
+        # 3) kimicode keeps ignore_stderr_activity=False so stderr tool streaming stays tracked
+        def fake_kimi_stderr(_argv, _workspace, **kwargs):
+            self.assertFalse(kwargs.get("ignore_stderr_activity"))
+            raw = b'{"role":"assistant","content":"ok"}\n{"role":"meta","type":"session.resume_hint","session_id":"k-se"}\n'
+            return HeadlessProcessResult("exited", 0, raw, b"")
+
+        out_k = self._run_fake("kimicode", fake_kimi_stderr)
+        self.assertTrue(out_k.completed)
+
 
 if __name__ == "__main__":
     unittest.main()

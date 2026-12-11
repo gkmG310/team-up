@@ -208,9 +208,19 @@ class DispatchScheduler:
         return "\n".join(fallback_lines)[:600] if fallback_lines else ""
 
     @staticmethod
-    def _build_stats(outcome: Any, *, salvaged: bool = False) -> dict[str, Any]:
+    def _build_stats(
+        outcome: Any,
+        *,
+        salvaged: bool = False,
+        early_stopped: bool = False,
+    ) -> dict[str, Any]:
         if outcome is None:
-            return {"salvaged": salvaged} if salvaged else {}
+            st_empty: dict[str, Any] = {}
+            if salvaged:
+                st_empty["salvaged"] = True
+            if early_stopped:
+                st_empty["earlyStopped"] = True
+            return st_empty
         st: dict[str, Any] = {
             "elapsedSec": outcome.elapsed_sec,
             "cpuSeconds": outcome.cpu_seconds,
@@ -221,6 +231,8 @@ class DispatchScheduler:
         }
         if salvaged:
             st["salvaged"] = True
+        if early_stopped or getattr(outcome, "early_stopped", False):
+            st["earlyStopped"] = True
         return st
 
     @staticmethod
@@ -515,6 +527,8 @@ class DispatchScheduler:
         worktree_dir = self.worktrees_root / job["taskRef"] / job["cardId"] / f"a{job['attempt']}-{dispatch_id[-6:]}"
         handle: WorktreeHandle | None = None
         keep_worktree_mounts_detached = False
+        last_outcome = None
+        any_early_stopped = False
 
         try:
             try:
@@ -553,14 +567,18 @@ class DispatchScheduler:
             rework_feedback = self._format_handoff(prior_handoff) if (
                 prior_handoff and (int(job["attempt"]) > 1 or prior_handoff.get("reasonCode") == "headless_runner_interrupted")
             ) else ""
-            last_outcome = None
             last_verify = None
             salvaged = False
 
             for turn in range(2):
                 if self._is_cancelled(dispatch_id, cancel_ev):
                     self._clear_handoff(*handoff_key)
-                    self.store.finish_dispatch(dispatch_id, passed=False, reason_code="task_cancelled")
+                    self.store.finish_dispatch(
+                        dispatch_id,
+                        passed=False,
+                        reason_code="task_cancelled",
+                        stats=self._build_stats(last_outcome, early_stopped=any_early_stopped),
+                    )
                     return
 
                 prompt = build_worker_prompt(
@@ -618,6 +636,7 @@ class DispatchScheduler:
                     cancel_check=lambda: self._is_cancelled(dispatch_id, cancel_ev),
                 )
                 last_outcome = outcome
+                any_early_stopped = any_early_stopped or bool(getattr(outcome, "early_stopped", False))
                 if outcome.session_id:
                     session_id = outcome.session_id
 
@@ -672,7 +691,7 @@ class DispatchScheduler:
                             actual_model=outcome.actual_model,
                             summary=self._best_summary(outcome),
                             verify_failure=salvage_verify.failure,
-                            stats=self._build_stats(outcome),
+                            stats=self._build_stats(outcome, early_stopped=any_early_stopped),
                         )
                         return
 
@@ -698,7 +717,7 @@ class DispatchScheduler:
                         actual_model=outcome.actual_model,
                         summary=self._best_summary(outcome),
                         verify_failure=(last_verify.failure if turn > 0 and last_verify else None),
-                        stats=self._build_stats(outcome),
+                        stats=self._build_stats(outcome, early_stopped=any_early_stopped),
                         is_infra_crash=is_fast_crash,
                     )
                     return
@@ -741,13 +760,18 @@ class DispatchScheduler:
                     actual_model=outcome.actual_model,
                     summary=self._best_summary(outcome),
                     verify_failure=verify_res.failure,
-                    stats=self._build_stats(outcome),
+                    stats=self._build_stats(outcome, early_stopped=any_early_stopped),
                 )
                 return
 
             if self._is_cancelled(dispatch_id, cancel_ev):
                 self._clear_handoff(*handoff_key)
-                self.store.finish_dispatch(dispatch_id, passed=False, reason_code="task_cancelled")
+                self.store.finish_dispatch(
+                    dispatch_id,
+                    passed=False,
+                    reason_code="task_cancelled",
+                    stats=self._build_stats(last_outcome, early_stopped=any_early_stopped),
+                )
                 return
 
             # Strict exclusive_paths diff gate + clean commit
@@ -768,13 +792,18 @@ class DispatchScheduler:
                     session_id=session_id,
                     actual_model=last_outcome.actual_model if last_outcome else "",
                     summary=summary_msg,
-                    stats=self._build_stats(last_outcome),
+                    stats=self._build_stats(last_outcome, early_stopped=any_early_stopped),
                 )
                 return
 
             if self._is_cancelled(dispatch_id, cancel_ev):
                 self._clear_handoff(*handoff_key)
-                self.store.finish_dispatch(dispatch_id, passed=False, reason_code="task_cancelled")
+                self.store.finish_dispatch(
+                    dispatch_id,
+                    passed=False,
+                    reason_code="task_cancelled",
+                    stats=self._build_stats(last_outcome, early_stopped=any_early_stopped),
+                )
                 return
 
             final_summary = self._best_summary(last_outcome)
@@ -799,7 +828,7 @@ class DispatchScheduler:
                     "deliverySummary": final_summary,
                     "salvaged": salvaged,
                 },
-                stats=self._build_stats(last_outcome, salvaged=salvaged),
+                stats=self._build_stats(last_outcome, salvaged=salvaged, early_stopped=any_early_stopped),
             )
             self._clear_handoff(*handoff_key)
             if not self._is_cancelled(dispatch_id, cancel_ev):
@@ -810,6 +839,7 @@ class DispatchScheduler:
                 passed=False,
                 reason_code="headless_cli_failed",
                 summary=redact_secrets_only(str(exc))[:400],
+                stats=self._build_stats(last_outcome, early_stopped=any_early_stopped),
             )
         finally:
             if handle is not None and not keep_worktree_mounts_detached:

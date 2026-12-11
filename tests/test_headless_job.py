@@ -73,3 +73,151 @@ class HeadlessJobTests(unittest.TestCase):
                             api.CloseHandle(handle)
                     else:
                         self.assertEqual(ctypes.get_last_error(), 87)
+
+    def test_ignore_stderr_activity_stalls_despite_stderr_noise(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            noisy_stderr = (
+                "import sys, time\n"
+                "for _ in range(40):\n"
+                "    print('ZCode Built-in skipped (not-due)', file=sys.stderr, flush=True)\n"
+                "    time.sleep(0.1)\n"
+            )
+            cmd = [sys.executable, "-I", "-B", "-c", noisy_stderr]
+            seen = []
+            res = run_headless_process(
+                cmd,
+                root,
+                timeout=6,
+                stall_timeout=0.7,
+                ignore_stderr_activity=True,
+                on_output=lambda label, chunk: seen.append(label),
+            )
+            self.assertEqual(res.status, "stalled")
+            self.assertIn("stderr", seen)
+
+            # Default ignore_stderr_activity=False keeps backward compatibility (stderr counts as IO)
+            short_stderr = (
+                "import sys, time\n"
+                "for _ in range(16):\n"
+                "    print('keepalive', file=sys.stderr, flush=True)\n"
+                "    time.sleep(0.1)\n"
+            )
+            res_default = run_headless_process(
+                [sys.executable, "-I", "-B", "-c", short_stderr],
+                root,
+                timeout=6,
+                stall_timeout=1.0,
+                on_output=lambda _l, _c: None,
+            )
+            self.assertEqual(res_default.status, "exited")
+
+    def test_drain_observed_output_reads_buffered_bytes_before_cancel_check(self):
+        from contextlib import ExitStack
+        import msvcrt
+        import threading
+        import time
+        from trisession.headless_job import _drain_observed_output, _kernel
+
+        # 1) Already-buffered background_wait must be delivered to observer BEFORE cancelled() fires
+        with ExitStack() as stack:
+            r_out, w_out = os.pipe()
+            wo = stack.enter_context(os.fdopen(w_out, "wb", buffering=0))
+            ro = stack.enter_context(os.fdopen(r_out, "rb", buffering=0))
+            r_err, w_err = os.pipe()
+            we = stack.enter_context(os.fdopen(w_err, "wb", buffering=0))
+            re_ = stack.enter_context(os.fdopen(r_err, "rb", buffering=0))
+
+            payload = b'{"type":"background_wait","jobs":[{"id":"j1"}]}\n'
+            wo.write(payload)
+            state = {"seen_bg": False}
+
+            def observer(label, chunk):
+                if label == "stdout" and b"background_wait" in chunk:
+                    state["seen_bg"] = True
+
+            captured = (bytearray(), bytearray())
+            within = _drain_observed_output(
+                [ro, re_], captured, 1024 * 1024, observer,
+                cancelled=lambda: not state["seen_bg"],
+            )
+            self.assertTrue(within)
+            self.assertTrue(state["seen_bg"])
+            self.assertEqual(bytes(captured[0]), payload)
+
+            # 2) Continuous stdout flood under external cancel stops at 64 KiB AND still drains stderr
+            flood = b"x" * (72 * 1024)
+            we.write(b"err-tail\n")
+
+            def _writer():
+                try:
+                    wo.write(flood)
+                except OSError:
+                    pass
+
+            writer_thread = threading.Thread(target=_writer, daemon=True)
+            writer_thread.start()
+            try:
+                api = _kernel()
+                ro_handle = msvcrt.get_osfhandle(ro.fileno())
+                deadline = time.monotonic() + 2.0
+                avail = win.DWORD()
+                while time.monotonic() < deadline:
+                    if api.PeekNamedPipe(ro_handle, None, 0, None, ctypes.byref(avail), None) and avail.value >= 4096:
+                        break
+                    time.sleep(0.01)
+                captured2 = (bytearray(), bytearray())
+                within2 = _drain_observed_output(
+                    [ro, re_], captured2, 1024 * 1024, lambda _l, _c: None,
+                    cancelled=lambda: True,
+                )
+                self.assertTrue(within2)
+                self.assertEqual(len(captured2[0]), 64 * 1024)
+                self.assertEqual(bytes(captured2[1]), b"err-tail\n")
+            finally:
+                ro.close()
+                writer_thread.join(timeout=2)
+
+    def test_drain_per_stream_budget_independent_of_cancel_preserves_stderr(self):
+        import io
+        from trisession.headless_job import _drain_observed_output
+
+        # Codex P2-2 counterexample: stdout=128 KiB, stderr=1 B, total limit=96 KiB, cancelled=False
+        # Single call must cap stdout at 64 KiB and still drain stderr=1 B without tripping output_limit.
+        class _FakeStream(io.BytesIO):
+            def __init__(self, data: bytes, fd: int):
+                super().__init__(data)
+                self._fd = fd
+
+            def fileno(self) -> int:
+                return self._fd
+
+        s_out = _FakeStream(b"A" * (128 * 1024), 101)
+        s_err = _FakeStream(b"E", 102)
+        streams = {101: s_out, 102: s_err}
+
+        class _FakeApi:
+            def PeekNamedPipe(self, handle, _buf, _sz, _read, avail_ptr, _left):
+                st = streams[handle]
+                rem = len(st.getbuffer()) - st.tell()
+                ctypes.cast(avail_ptr, ctypes.POINTER(win.DWORD)).contents.value = rem
+                return 1
+
+        captured = (bytearray(), bytearray())
+        with patch("msvcrt.get_osfhandle", side_effect=lambda fd: fd):
+            within = _drain_observed_output(
+                [s_out, s_err], captured, 96 * 1024, lambda _l, _c: None,
+                api=_FakeApi(), cancelled=lambda: False,
+            )
+            self.assertTrue(within)
+            self.assertEqual(len(captured[0]), 64 * 1024)
+            self.assertEqual(bytes(captured[1]), b"E")
+
+            # Second pass hits total 96 KiB limit once remaining drops to 0 with unread stdout bytes
+            within2 = _drain_observed_output(
+                [s_out, s_err], captured, 96 * 1024, lambda _l, _c: None,
+                api=_FakeApi(), cancelled=lambda: False,
+            )
+            self.assertFalse(within2)
+            self.assertEqual(len(captured[0]) + len(captured[1]), 96 * 1024)
+            self.assertEqual(bytes(captured[1]), b"E")

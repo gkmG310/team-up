@@ -6,6 +6,7 @@ and `scripts/teamup_cli.py` on `127.0.0.1:8766`.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import hmac
 from http import HTTPStatus
@@ -752,6 +753,11 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self._send_json(data, close=is_cli)
             return
 
+        if path == "/api/telemetry/baseline":
+            baseline_at = str(self.app.store.get_setting("telemetry_baseline_at", "") or "")
+            self._send_json({"ok": True, "baselineAt": baseline_at or None}, close=is_cli)
+            return
+
         if path == "/api/hosts/mode":
             modes = self.app.store.get_setting("host_modes", {}) or {}
             clis = self.app.scheduler.clis()
@@ -779,7 +785,13 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/telemetry/summary":
             window_hours = self._parse_int_param(q1("window_hours", "168"), 168, min_val=1, max_val=2160)
-            summary = build_telemetry_summary(self.app.store.db_path, window_hours=window_hours)
+            ignore_baseline = q1("ignore_baseline", "0") in ("1", "true", "yes")
+            baseline_at = "" if ignore_baseline else str(self.app.store.get_setting("telemetry_baseline_at", "") or "")
+            summary = build_telemetry_summary(
+                self.app.store.db_path,
+                window_hours=window_hours,
+                since_ts=baseline_at or None,
+            )
             self._send_json({
                 "ok": True,
                 "summary": summary,
@@ -790,7 +802,13 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/telemetry/report":
             window_hours = self._parse_int_param(q1("window_hours", "168"), 168, min_val=1, max_val=2160)
-            markdown = render_telemetry_report(self.app.store.db_path, window_hours=window_hours)
+            ignore_baseline = q1("ignore_baseline", "0") in ("1", "true", "yes")
+            baseline_at = "" if ignore_baseline else str(self.app.store.get_setting("telemetry_baseline_at", "") or "")
+            markdown = render_telemetry_report(
+                self.app.store.db_path,
+                window_hours=window_hours,
+                since_ts=baseline_at or None,
+            )
             self._send_json({"ok": True, "markdown": markdown}, close=is_cli)
             return
 
@@ -1057,6 +1075,19 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             data = self.app.quota_bridge.get_models(force_refresh=False, defaults=defaults)
             self._send_json({"ok": True, "role": role, "modelId": model, "selectedEffort": effort, "roles": data["roles"]}, close=is_cli)
             return
+
+        if path == "/api/telemetry/baseline":
+            action = str(body.get("action") or "").strip().lower()
+            if action == "reset":
+                ts = datetime.now(timezone.utc).isoformat()
+                self.app.store.set_setting("telemetry_baseline_at", ts)
+                self._send_json({"ok": True, "baselineAt": ts}, close=is_cli)
+                return
+            if action == "clear":
+                self.app.store.set_setting("telemetry_baseline_at", "")
+                self._send_json({"ok": True, "baselineAt": None}, close=is_cli)
+                return
+            raise StoreError("invalid_baseline_action", "仅支持 reset 或 clear", status=400)
 
         if path == "/api/hosts/mode":
             role = str(body.get("role") or "").strip().lower()

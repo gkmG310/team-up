@@ -1106,7 +1106,8 @@ main { padding: 16px 0 32px; }
 }
 
 /* Ops Self-Check Drawer */
-.ops-header-actions { display: flex; align-items: center; gap: 6px; }
+.ops-header-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.workbench-analytics-drawer .workbench-review-header { flex-wrap: wrap; align-items: flex-start; }
 .ops-status-msg { font-size: 12px; color: var(--ink-secondary); margin-bottom: 8px; }
 .ops-status-card { display: grid; gap: 10px; }
 .ops-overview {

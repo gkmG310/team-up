@@ -471,6 +471,51 @@ class UiContractHttpTests(unittest.TestCase):
         )
         self.assertEqual(status, 403)
 
+        # Baseline reset / clear / ignore_baseline HTTP contract
+        status, body = self._request("POST", "/api/telemetry/baseline", {"action": "bad"})
+        self.assertEqual(status, 400)
+        self.assertEqual(body["code"], "invalid_baseline_action")
+
+        status, _ = self._request(
+            "POST", "/api/telemetry/baseline", {"action": "reset"}, origin="https://evil.example"
+        )
+        self.assertEqual(status, 403)
+
+        status, body = self._request("GET", "/api/telemetry/baseline")
+        self.assertEqual(status, 200)
+        self.assertIsNone(body["baselineAt"])
+
+        status, body = self._request("POST", "/api/telemetry/baseline", {"action": "reset"})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["baselineAt"])
+
+        status, body = self._request("GET", "/api/telemetry/baseline")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["baselineAt"])
+
+        status, body = self._request("GET", "/api/telemetry/summary?window_hours=24")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["summary"]["baselineAt"])
+        self.assertTrue(body["summary"]["baselineApplied"])
+
+        status, body = self._request("GET", "/api/telemetry/summary?window_hours=24&ignore_baseline=1")
+        self.assertEqual(status, 200)
+        self.assertIsNone(body["summary"]["baselineAt"])
+        self.assertFalse(body["summary"]["baselineApplied"])
+
+        status, body = self._request("GET", "/api/telemetry/report?window_hours=24")
+        self.assertEqual(status, 200)
+        self.assertIn("统计基线", body["markdown"])
+
+        status, body = self._request("GET", "/api/telemetry/report?window_hours=24&ignore_baseline=1")
+        self.assertEqual(status, 200)
+        self.assertNotIn("统计基线", body["markdown"])
+
+        status, body = self._request("POST", "/api/telemetry/baseline", {"action": "clear"})
+        self.assertEqual(status, 200)
+        self.assertIsNone(body["baselineAt"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -49,6 +49,7 @@ class WorkerRunOutcome:
     fs_changes: int = 0
     stdout_tail: str = ""
     stderr_tail: str = ""
+    early_stopped: bool = False
 
 
 def _discover_codex_exe() -> str:
@@ -373,7 +374,9 @@ def build_worker_argv(
 def parse_jsonl_events(raw_stdout: bytes) -> list[dict[str, Any]]:
     text = raw_stdout.decode("utf-8", errors="replace")
     events: list[dict[str, Any]] = []
-    for line in text.splitlines():
+    # Split strictly on LF (\n), NOT str.splitlines(), because RFC 8259 JSON strings
+    # may contain unescaped U+2028/U+2029 line/paragraph separators.
+    for line in text.split("\n"):
         s = line.strip()
         if not s or not s.startswith("{"):
             continue
@@ -408,6 +411,109 @@ def _is_terminal_worker_event(role: str, event: dict[str, Any]) -> bool:
     if role == "zcode":
         return event_type == "result"
     return False
+
+
+def _kimi_has_content(ev: dict[str, Any]) -> bool:
+    raw_c = ev.get("content")
+    if isinstance(raw_c, list):
+        return any(isinstance(b, dict) and bool(str(b.get("text") or "").strip()) for b in raw_c)
+    return bool(isinstance(raw_c, str) and raw_c.strip())
+
+
+def _new_kimi_state() -> dict[str, Any]:
+    return {
+        "has_error": False,
+        "has_valid_work": False,
+        "open_ids": set(),
+        "open_anon": 0,
+        "completed": False,
+        "sid": "",
+    }
+
+
+def _copy_kimi_state(state: dict[str, Any]) -> dict[str, Any]:
+    return {**state, "open_ids": set(state["open_ids"])}
+
+
+def _advance_kimi_state(state: dict[str, Any], ev: dict[str, Any]) -> None:
+    ev_type = ev.get("type")
+    if ev_type in ("error", "turn.failed") or ev.get("status") in ("failed", "FAILED", "error"):
+        state["has_error"] = True
+        state["completed"] = False
+        return
+    role_ev = ev.get("role")
+    if role_ev == "assistant":
+        state["completed"] = False
+        tcs = ev.get("tool_calls") if isinstance(ev.get("tool_calls"), list) else []
+        if tcs:
+            for tc in tcs:
+                tc_id = tc.get("id") if isinstance(tc, dict) else None
+                if isinstance(tc_id, str) and tc_id:
+                    state["open_ids"].add(tc_id)
+                else:
+                    state["open_anon"] += 1
+        elif _kimi_has_content(ev):
+            # Interim assistant text records work evidence but MUST NOT clear pending tool calls.
+            state["has_valid_work"] = True
+    elif role_ev == "tool":
+        state["completed"] = False
+        tc_id = ev.get("tool_call_id")
+        if isinstance(tc_id, str) and tc_id in state["open_ids"]:
+            state["open_ids"].discard(tc_id)
+            state["has_valid_work"] = True
+        elif state["open_anon"] > 0:
+            state["open_anon"] -= 1
+            state["has_valid_work"] = True
+    elif ev_type == "session.resume_hint":
+        state["sid"] = str(ev.get("session_id") or state["sid"])
+        state["completed"] = bool(
+            state["has_valid_work"]
+            and not state["open_ids"]
+            and state["open_anon"] == 0
+            and not state["has_error"]
+        )
+
+
+def _new_opencode_state() -> dict[str, Any]:
+    return {"has_error": False, "completed": False, "waiting_bg": False}
+
+
+def _advance_opencode_state(state: dict[str, Any], ev: dict[str, Any]) -> None:
+    t = ev.get("type")
+    part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+    # 1. Explicit errors always take precedence.
+    if t == "error" or ev.get("status") in ("failed", "FAILED", "error"):
+        state["has_error"] = True
+        state["completed"] = False
+        state["waiting_bg"] = False
+        return
+    # 2. Explicit background wait revokes prior completion and marks waiting_bg.
+    if t == "background_wait":
+        state["completed"] = False
+        state["waiting_bg"] = True
+        return
+    # 3. Explicit foreground activity revokes prior completion even if status=='completed'.
+    if t in ("step_start", "tool_use", "text", "reasoning", "retry"):
+        state["completed"] = False
+        if t != "retry":
+            state["waiting_bg"] = False
+        return
+    # 4. Step finish distinguishes error/cancelled, intermediate tool/length, and clean stop.
+    if t == "step_finish":
+        step_reason = str(part.get("reason") or ev.get("reason") or "").lower()
+        state["waiting_bg"] = False
+        if step_reason in ("error", "cancelled"):
+            state["has_error"] = True
+            state["completed"] = False
+        elif step_reason in ("tool-calls", "tool_calls", "length"):
+            state["completed"] = False
+        else:
+            state["completed"] = not state["has_error"]
+        return
+    # 5. Terminal idle/completed markers succeed only if no explicit error occurred.
+    if t in ("message.completed", "session.idle") or ev.get("status") in ("completed", "SUCCESS"):
+        state["waiting_bg"] = False
+        state["completed"] = not state["has_error"]
 
 
 def parse_worker_output(role: str, raw_stdout: bytes) -> tuple[bool, str, str, str]:
@@ -456,22 +562,12 @@ def parse_worker_output(role: str, raw_stdout: bytes) -> tuple[bool, str, str, s
 
     elif role == "opencode":
         text_chunks: list[str] = []
-        has_error = False
+        op_state = _new_opencode_state()
         for ev in events:
             t = ev.get("type")
             props = ev.get("properties") if isinstance(ev.get("properties"), dict) else {}
             part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
-            if t == "error" or ev.get("status") in ("failed", "FAILED", "error"):
-                has_error = True
-            if t in ("message.completed", "session.idle") or ev.get("status") in ("completed", "SUCCESS"):
-                completed = True
-            elif t == "background_wait":
-                completed = False
-            elif t == "step_finish":
-                step_reason = str(part.get("reason") or ev.get("reason") or "").lower()
-                # Intermediate tool-call steps emit reason="tool-calls"; do not treat them as turn completion
-                if step_reason not in ("tool-calls", "tool_calls", "length", "error", "cancelled"):
-                    completed = True
+            _advance_opencode_state(op_state, ev)
             cand_sid = ev.get("sessionID") or ev.get("session_id") or props.get("sessionID") or part.get("sessionID")
             if cand_sid:
                 sid = str(cand_sid)
@@ -482,49 +578,63 @@ def parse_worker_output(role: str, raw_stdout: bytes) -> tuple[bool, str, str, s
                     model = f"{pid}/{mid}" if pid else str(mid)
             if t == "text" and isinstance(part.get("text"), str):
                 text_chunks.append(part["text"])
-        if has_error:
-            completed = False
+        completed = bool(op_state["completed"] and not op_state["has_error"])
         if text_chunks:
             summary = "\n".join(text_chunks[-3:])
 
     elif role == "kimicode":
-        if events and events[-1].get("type") == "session.resume_hint":
-            sid = str(events[-1].get("session_id") or "")
+        k_state = _new_kimi_state()
+        for ev in events:
+            _advance_kimi_state(k_state, ev)
+        sid = str(k_state["sid"] or sid)
+        completed = bool(k_state["completed"] and not k_state["has_error"])
+        if completed:
             for ev in reversed(events):
-                if ev.get("role") == "assistant" and not ev.get("tool_calls") and ev.get("content"):
-                    completed = True
-                    model = str(ev.get("actualModel") or ev.get("model") or model)
+                if ev.get("role") == "assistant" and _kimi_has_content(ev) and (not ev.get("tool_calls") or not summary):
+                    if not model:
+                        model = str(ev.get("actualModel") or ev.get("model") or "")
                     raw_c = ev.get("content")
-                    if isinstance(raw_c, list):
-                        summary = "\n".join(
-                            str(b.get("text") or "") for b in raw_c if isinstance(b, dict) and b.get("text")
-                        )
-                    else:
-                        summary = str(raw_c)
-                    break
+                    text_c = (
+                        "\n".join(str(b.get("text") or "") for b in raw_c if isinstance(b, dict) and b.get("text"))
+                        if isinstance(raw_c, list)
+                        else str(raw_c)
+                    )
+                    if text_c:
+                        summary = text_c
+                        if not ev.get("tool_calls"):
+                            break
 
     elif role == "dsh":
-        if events and events[-1].get("type") == "final":
-            last = events[-1]
-            rk = (last.get("reason") or {}).get("kind") if isinstance(last.get("reason"), dict) else ""
-            if rk == "completed" and last.get("sessionId"):
-                completed = True
-                sid = str(last["sessionId"])
-                model = str(last.get("actualModel") or last.get("model") or "")
-                summary = str(last.get("result") or last.get("response") or last.get("text") or "")
+        for ev in reversed(events):
+            if ev.get("type") in ("error", "turn.failed") or ev.get("status") in ("failed", "FAILED", "error"):
+                completed = False
+                break
+            if ev.get("type") == "final":
+                rk = (ev.get("reason") or {}).get("kind") if isinstance(ev.get("reason"), dict) else ""
+                if rk == "completed" and ev.get("sessionId"):
+                    completed = True
+                    sid = str(ev["sessionId"])
+                    model = str(ev.get("actualModel") or ev.get("model") or "")
+                    summary = str(ev.get("result") or ev.get("response") or ev.get("text") or "")
+                break
 
     elif role == "zcode":
-        if events and events[-1].get("type") == "result":
-            last = events[-1]
-            proj = last.get("projection") if isinstance(last.get("projection"), dict) else {}
-            if (not last.get("is_error") and not last.get("error")
-                    and last.get("status") not in ("failed", "cancelled")
+        for ev in reversed(events):
+            if ev.get("type") in ("error", "turn.failed") or ev.get("is_error") or ev.get("error"):
+                completed = False
+                break
+            if ev.get("type") == "result":
+                proj = ev.get("projection") if isinstance(ev.get("projection"), dict) else {}
+                if (
+                    ev.get("status") not in ("failed", "cancelled")
                     and proj.get("status") not in ("failed", "cancelled")
-                    and isinstance(last.get("response"), str)):
-                completed = True
-                sid = str(last.get("sessionId") or "")
-                model = str(last.get("actualModel") or last.get("model") or "")
-                summary = last["response"]
+                    and isinstance(ev.get("response"), str)
+                ):
+                    completed = True
+                    sid = str(ev.get("sessionId") or "")
+                    model = str(ev.get("actualModel") or ev.get("model") or "")
+                    summary = ev["response"]
+                break
 
     return completed, sid, model, summary
 
@@ -665,34 +775,124 @@ def run_worker_cli(
     last_stats = {"cpu": 0.0, "bytes": 0, "fs": 0}
     pid_reported = {"done": False}
     early_done_at: list[float | None] = [None]
+    early_done_provisional = [False]
     early_stop_requested = {"done": False}
+    waiting_bg = [False]
+    kimi_state = _new_kimi_state()
+    opencode_state = _new_opencode_state()
     partial_line = [""]
+    discarding_oversized = [False]
+    max_partial_chars = 2 * 1024 * 1024
+
+    def _inspect_jsonl_candidate(raw_line: str, *, provisional: bool = False) -> tuple[bool, bool]:
+        """Inspect one JSONL candidate line; return (stop_scanning, is_terminal).
+
+        Provisional (un-newlined) lines NEVER mutate persistent state machines so an
+        invalidated prefix can never leave irreversible side effects like has_error=True.
+        """
+        if len(raw_line) > max_partial_chars:
+            return False, False
+        candidate = raw_line.strip()
+        if not candidate.startswith("{"):
+            return False, False
+        try:
+            event = json.loads(candidate)
+        except ValueError:
+            return False, False
+        if not isinstance(event, dict):
+            return False, False
+        ev_type = event.get("type")
+        if cli.role == "opencode":
+            target_state = dict(opencode_state) if provisional else opencode_state
+            _advance_opencode_state(target_state, event)
+            if not provisional:
+                waiting_bg[0] = bool(target_state["waiting_bg"])
+            is_term = bool(target_state["completed"] and not target_state["has_error"])
+            if not is_term:
+                if not provisional:
+                    early_done_at[0] = None
+                    early_done_provisional[0] = False
+                return False, False
+        elif cli.role == "kimicode":
+            target_state = _copy_kimi_state(kimi_state) if provisional else kimi_state
+            _advance_kimi_state(target_state, event)
+            is_complete = bool(target_state["completed"] and not target_state["has_error"])
+            if not is_complete:
+                if not provisional:
+                    early_done_at[0] = None
+                    early_done_provisional[0] = False
+                return False, False
+            is_term = ev_type == "session.resume_hint"
+            if not is_term:
+                # Neutral trailing event (e.g. session.closed) preserves an already-armed timer.
+                return False, False
+        else:
+            if cli.role == "zcode" and not provisional:
+                proj = event.get("projection") if isinstance(event.get("projection"), dict) else {}
+                payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+                if (
+                    ev_type in ("result", "turn.started", "model.streaming", "tool.updated", "message.upserted", "part.started", "part.delta", "part.upserted")
+                    or payload.get("type") == "model_request_started"
+                    or proj.get("status") not in (None, "", "idle")
+                ):
+                    waiting_bg[0] = False
+                elif ev_type == "turn.completed" or (
+                    ev_type == "session.updated"
+                    and ((payload.get("taskId") and payload.get("status") == "running") or proj.get("status") == "idle")
+                ):
+                    waiting_bg[0] = True
+            is_term = _is_terminal_worker_event(cli.role, event)
+        if is_term:
+            if early_done_at[0] is None:
+                early_done_at[0] = time.monotonic()
+                early_done_provisional[0] = provisional
+            elif not provisional:
+                early_done_provisional[0] = False
+            waiting_bg[0] = False
+            return (cli.role not in ("opencode", "kimicode") and not early_done_provisional[0]), True
+        return False, False
 
     def _output_cb(label: str, chunk: bytes) -> None:
         if label != "stdout":
             return
-        if early_done_at[0] is not None and cli.role != "opencode":
+        if early_done_at[0] is not None and not early_done_provisional[0] and cli.role not in ("opencode", "kimicode"):
             return
-        text = partial_line[0] + chunk.decode("utf-8", errors="replace")
+        decoded = chunk.decode("utf-8", errors="replace")
+        if discarding_oversized[0]:
+            nl_idx = decoded.find("\n")
+            if nl_idx < 0:
+                return
+            decoded = decoded[nl_idx + 1:]
+            discarding_oversized[0] = False
+        text = partial_line[0] + decoded
         lines = text.split("\n")
-        partial_line[0] = lines.pop()[-16 * 1024:]
-        for line in lines:
-            candidate = line.strip()
-            if not candidate.startswith("{"):
-                continue
-            try:
-                event = json.loads(candidate)
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            if cli.role == "opencode" and event.get("type") == "background_wait":
+        rem = lines.pop()
+        if len(rem) > max_partial_chars:
+            partial_line[0] = ""
+            discarding_oversized[0] = True
+            if early_done_provisional[0]:
                 early_done_at[0] = None
-                continue
-            if early_done_at[0] is None and _is_terminal_worker_event(cli.role, event):
-                early_done_at[0] = time.monotonic()
-                if cli.role != "opencode":
-                    break
+                early_done_provisional[0] = False
+        else:
+            partial_line[0] = rem
+        for idx, line in enumerate(lines):
+            was_provisional = idx == 0 and early_done_provisional[0]
+            stop_scan, is_term = _inspect_jsonl_candidate(line, provisional=False)
+            if was_provisional and not is_term:
+                early_done_at[0] = None
+                early_done_provisional[0] = False
+            if stop_scan:
+                return
+        if not discarding_oversized[0]:
+            rem_stripped = partial_line[0].strip()
+            if rem_stripped.startswith("{") and rem_stripped.endswith("}"):
+                _, is_term = _inspect_jsonl_candidate(rem_stripped, provisional=True)
+                if early_done_provisional[0] and not is_term:
+                    early_done_at[0] = None
+                    early_done_provisional[0] = False
+            elif early_done_provisional[0]:
+                early_done_at[0] = None
+                early_done_provisional[0] = False
 
     def _cancelled() -> bool:
         if cancel_check and cancel_check():
@@ -732,6 +932,8 @@ def run_worker_cli(
         output_limit=out_limit,
         env=env,
         use_default_desktop=(cli.role == "codex"),
+        ignore_stderr_activity=(cli.role != "kimicode"),
+        is_waiting_background=lambda: waiting_bg[0],
         on_output=_output_cb,
         on_progress=_progress_cb,
         cancelled=_cancelled,
@@ -805,7 +1007,7 @@ def run_worker_cli(
 
     # Check if structured JSONL output explicitly reported a failure despite exit code 0
     raw_events = parse_jsonl_events(stdout_bytes)
-    if raw_events and not parsed_ok:
+    if (raw_events or early_stopped) and not parsed_ok:
         return WorkerRunOutcome(
             completed=False, exit_code=0, reason_code="headless_cli_failed",
             session_id=sid, actual_model=actual_model,
@@ -813,11 +1015,13 @@ def run_worker_cli(
             parsed_completed=False,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
+            early_stopped=early_stopped,
         )
 
     return WorkerRunOutcome(
         completed=True, exit_code=0, reason_code="completed",
-        session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=True,
+        session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
         elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
         fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
+        early_stopped=early_stopped,
     )

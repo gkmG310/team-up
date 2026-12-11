@@ -216,17 +216,19 @@ def _output_streams(observer):
         yield writers, readers
 
 
-def _drain_observed_output(readers, captured, limit, observer, *, api=None, cancelled=None):
-    """Read only already-available bytes and never exceed the caller's cap."""
+def _drain_observed_output(
+    readers, captured, limit, observer, *, api=None, cancelled=None, per_stream_budget=64 * 1024
+):
+    """Read only already-available bytes with fair per-stream budget and never exceed limit."""
     import msvcrt
 
+    del cancelled
     peek = api.PeekNamedPipe if api is not None else _kernel().PeekNamedPipe
     remaining = limit - sum(map(len, captured))
     for index, (label, reader) in enumerate(zip(("stdout", "stderr"), readers)):
         handle = msvcrt.get_osfhandle(reader.fileno())
+        drained = 0
         while True:
-            if cancelled is not None and cancelled():
-                return True
             count = win.DWORD()
             if not peek(handle, None, 0, None, ctypes.byref(count), None):
                 if ctypes.get_last_error() in (109, 233):  # Child closed its pipe.
@@ -236,11 +238,17 @@ def _drain_observed_output(readers, captured, limit, observer, *, api=None, canc
                 break
             if not remaining:
                 return False
-            chunk = reader.read(min(count.value, remaining, 4096))
+            if per_stream_budget is not None and drained >= per_stream_budget:
+                break
+            step = min(count.value, remaining, 4096)
+            if per_stream_budget is not None:
+                step = min(step, per_stream_budget - drained)
+            chunk = reader.read(step)
             if not chunk:
                 break
             captured[index].extend(chunk)
             remaining -= len(chunk)
+            drained += len(chunk)
             observer(label, chunk)
     return True
 
@@ -269,7 +277,8 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                          on_output=None, stall_timeout: float | None = None,
                          on_progress=None, is_waiting_background=None,
                          no_fs_change_timeout: float | None = None,
-                         use_default_desktop: bool = False) -> HeadlessProcessResult:
+                         use_default_desktop: bool = False,
+                         ignore_stderr_activity: bool = False) -> HeadlessProcessResult:
     """Run an approved command after enrolling it in a non-breakaway job."""
     if (os.name != "nt" or not argv or not Path(argv[0]).is_absolute() or not workspace.is_absolute()
             or not 0 < timeout <= 3600 or not 0 < output_limit <= 64 * 1024 * 1024
@@ -335,7 +344,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             loop_started = time.monotonic()
             last_io_activity = loop_started
             last_cpu_activity = loop_started
-            last_output_size = 0
+            last_activity_output_size = 0
             last_cpu_seconds = 0.0
             last_progress_report = loop_started
             fs_changes = 0
@@ -346,10 +355,13 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                 if readers:
                     within_limit = _drain_observed_output(readers, captured, output_limit, on_output,
                                                           api=api, cancelled=cancelled)
-                    output_size = sum(map(len, captured))
+                    stdout_size = len(captured[0])
+                    output_size = stdout_size + len(captured[1])
                 else:
-                    output_size = sum(os.fstat(stream.fileno()).st_size for stream in (stdout, stderr))
+                    stdout_size = os.fstat(stdout.fileno()).st_size
+                    output_size = stdout_size + os.fstat(stderr.fileno()).st_size
                     within_limit = output_size <= output_limit
+                activity_output_size = stdout_size if ignore_stderr_activity else output_size
                 if not within_limit:
                     status = "output_limit"
                     break
@@ -373,10 +385,10 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                         changed_fs = True
                     elif changed != 258:
                         raise ctypes.WinError(ctypes.get_last_error())
-                io_changed = changed_fs or output_size != last_output_size
+                io_changed = changed_fs or activity_output_size != last_activity_output_size
                 if io_changed:
                     last_io_activity = now
-                    last_output_size = output_size
+                    last_activity_output_size = activity_output_size
                 need_cpu = (on_progress is not None and (changed_fs or now - last_progress_report >= 2.0)) or (
                     change_watch and not io_changed and now - last_progress_report >= 2.0
                 )
@@ -457,9 +469,14 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             code = win.DWORD()
             _checked(api.GetExitCodeProcess(process.process, ctypes.byref(code)))
             if readers:
-                if (status == "exited"
-                        and not _drain_observed_output(readers, captured, output_limit, on_output, api=api)):
-                    status = "output_limit"
+                if status == "exited":
+                    while True:
+                        before = len(captured[0]) + len(captured[1])
+                        if not _drain_observed_output(readers, captured, output_limit, on_output, api=api):
+                            status = "output_limit"
+                            break
+                        if len(captured[0]) + len(captured[1]) == before:
+                            break
                 return HeadlessProcessResult(status, code.value, bytes(captured[0]), bytes(captured[1]))
             stdout.seek(0)
             stderr.seek(0)

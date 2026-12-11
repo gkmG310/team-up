@@ -31,7 +31,6 @@ _EARLY_CRASH_REASONS = frozenset({
     "headless_launch_failed",
     "headless_sandbox_failed",
     "headless_output_parse",
-    "headless_zero_progress_stalled",
 })
 _INFRA_OR_MANUAL_REASONS = frozenset({
     "headless_runner_interrupted",
@@ -300,16 +299,28 @@ def _fetch_window(
     ).fetchone()
     if not exists:
         return []
+    cutoff_dt = _parse_ts(cutoff_iso)
+    end_dt = _parse_ts(end_iso)
+    if cutoff_dt is None or end_dt is None:
+        return []
+    # Pad SQL julianday coarse pre-filter by 1 second so IEEE-754 float rounding
+    # never drops boundary rows, then enforce exact microsecond datetime bounds in Python.
+    sql_cutoff = (cutoff_dt - timedelta(seconds=1)).isoformat()
+    sql_end = (end_dt + timedelta(seconds=1)).isoformat()
     clauses = " OR ".join(
         f"(julianday({column}) >= julianday(?) AND julianday({column}) <= julianday(?))"
         for column in time_columns
     )
     params: list[str] = []
     for _ in time_columns:
-        params.extend((cutoff_iso, end_iso))
-    return list(conn.execute(
+        params.extend((sql_cutoff, sql_end))
+    rows = conn.execute(
         f"SELECT {columns} FROM {table} WHERE {clauses} ORDER BY rowid ASC", params
-    ).fetchall())
+    ).fetchall()
+    return [
+        row for row in rows
+        if any(_in_window(row[column], cutoff_dt, end_dt) for column in time_columns)
+    ]
 
 
 def _event_identity(row: sqlite3.Row, meta: dict[str, Any], *, discussion: bool) -> str:
@@ -365,10 +376,24 @@ def _breakpoint(code: str, title: str, severity: str, metric: str, recommendatio
     }
 
 
-def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _build_from_conn(
+    conn: sqlite3.Connection,
+    window_hours: object,
+    since_ts: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     hours = _clamp_window(window_hours)
     end = _utcnow()
     cutoff = end - timedelta(hours=hours)
+    baseline_dt = _parse_ts(since_ts) if since_ts else None
+    effective_baseline_iso: str | None = None
+    baseline_applied = False
+    if baseline_dt is not None:
+        if baseline_dt > end:
+            baseline_dt = end
+        effective_baseline_iso = baseline_dt.isoformat()
+        if baseline_dt > cutoff:
+            cutoff = baseline_dt
+            baseline_applied = True
     cutoff_iso, end_iso = cutoff.isoformat(), end.isoformat()
 
     telemetry = _fetch_window(
@@ -382,7 +407,7 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
     runs = _fetch_window(
         conn,
         "runs",
-        "run_id, task_ref, project_id, lead_role, status, created_at, updated_at",
+        "run_id, task_ref, project_id, lead_role, status, final_request_id, created_at, updated_at",
         ("created_at", "updated_at"),
         cutoff_iso,
         end_iso,
@@ -412,10 +437,57 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
         end_iso,
     )
 
+    # Map each accepted run to its immutable acceptance timestamp (from approval_decided event
+    # or final_accept approval record) so post-baseline rename/archive updates to runs.updated_at
+    # never re-count an old pre-baseline acceptance.
+    accepted_at_by_ref: dict[str, datetime] = {}
+    accepted_at_by_req: dict[str, datetime] = {}
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'").fetchone():
+        for ev_row in conn.execute(
+            "SELECT task_ref, ts, meta_json FROM events WHERE kind = 'approval_decided'"
+        ).fetchall():
+            meta = _json_obj(ev_row["meta_json"])
+            if str(meta.get("status") or "") != "accepted":
+                continue
+            ts_dt = _parse_ts(ev_row["ts"])
+            t_ref = str(ev_row["task_ref"] or "")
+            if ts_dt is not None and t_ref:
+                prev = accepted_at_by_ref.get(t_ref)
+                if prev is None or ts_dt < prev:
+                    accepted_at_by_ref[t_ref] = ts_dt
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'approvals'").fetchone():
+        for ap_row in conn.execute(
+            "SELECT request_id, task_ref, decided_at, created_at FROM approvals "
+            "WHERE kind = 'final_accept' AND outcome = 'approved'"
+        ).fetchall():
+            ts_dt = _parse_ts(ap_row["decided_at"] or ap_row["created_at"])
+            if ts_dt is None:
+                continue
+            req_id = str(ap_row["request_id"] or "")
+            if req_id:
+                accepted_at_by_req[req_id] = ts_dt
+            t_ref = str(ap_row["task_ref"] or "")
+            if t_ref:
+                prev = accepted_at_by_ref.get(t_ref)
+                if prev is None or ts_dt < prev:
+                    accepted_at_by_ref[t_ref] = ts_dt
+
+    def _run_accepted_ts(row: sqlite3.Row) -> object:
+        cands: list[datetime] = []
+        ref_dt = accepted_at_by_ref.get(str(row["task_ref"] or ""))
+        if ref_dt is not None:
+            cands.append(ref_dt)
+        req_dt = accepted_at_by_req.get(str(row["final_request_id"] or ""))
+        if req_dt is not None:
+            cands.append(req_dt)
+        if cands:
+            return min(cands).isoformat()
+        return row["created_at"]
+
     created_runs = [row for row in runs if _in_window(row["created_at"], cutoff, end)]
     accepted_runs = [
         row for row in runs
-        if row["status"] == "accepted" and _in_window(row["updated_at"], cutoff, end)
+        if row["status"] == "accepted" and _in_window(_run_accepted_ts(row), cutoff, end)
     ]
     run_refs = {str(row["run_id"]): str(row["task_ref"] or row["run_id"]) for row in runs}
 
@@ -582,9 +654,10 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
             elif outcome not in ("cancelled", "canceled") and reason not in _INFRA_OR_MANUAL_REASONS:
                 host = hosts.setdefault(role, _new_host(role))
                 host["total"] += 1
+                is_timeout_ev = outcome == "timeout" or reason in _TIMEOUT_REASONS or "timed_out" in reason or "stalled" in reason
                 if outcome in _SUCCESS_OUTCOMES:
                     host["passedCount"] += 1
-                elif outcome == "timeout" or reason in _TIMEOUT_REASONS:
+                elif is_timeout_ev:
                     host["timeoutCount"] += 1
                 elif outcome in _FAILURE_OUTCOMES:
                     host["blockedCount"] += 1
@@ -593,7 +666,14 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
                 if meta.get("salvaged") is True:
                     host["salvagedCount"] += 1
                 exit_code = meta.get("exitCode")
-                if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
+                if (
+                    outcome in _FAILURE_OUTCOMES
+                    and isinstance(exit_code, int)
+                    and not isinstance(exit_code, bool)
+                    and exit_code != 0
+                    and not is_timeout_ev
+                    and reason not in _VERIFY_REASONS
+                ):
                     early_crash_ids.add(dispatch_id or f"telemetry:{int(row['id'])}")
 
     for row in events:
@@ -627,8 +707,18 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
 
     accepted_keys = {str(row["run_id"]) for row in accepted_runs}
     accepted_refs = {str(row["task_ref"]) for row in accepted_runs}
+    known_run_keys: set[str] = set(accepted_keys) | set(accepted_refs)
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'").fetchone():
+        for run_key_row in conn.execute("SELECT run_id, task_ref FROM runs").fetchall():
+            if run_key_row["run_id"]:
+                known_run_keys.add(str(run_key_row["run_id"]))
+            if run_key_row["task_ref"]:
+                known_run_keys.add(str(run_key_row["task_ref"]))
+    # Event-only fallback applies ONLY when no authoritative `runs` record exists for the task,
+    # preventing dual-source clock skew (e.g. final_accept.decided_at < baseline < approval_decided.ts)
+    # from re-adding an already excluded run.
     completed_count = len(accepted_runs) + sum(
-        1 for item in completed_event_ids if item not in accepted_keys and item not in accepted_refs
+        1 for item in completed_event_ids if item not in known_run_keys
     )
     handback_count = len(passed_tasks) + sum(
         1 for key in handback_event_keys if key not in passed_tasks
@@ -654,9 +744,10 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
         fast = isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) and elapsed <= 30
         nonzero_exit = isinstance(exit_code, int) and exit_code != 0
         explicit_crash = reason.startswith("headless_cli_exit_")
-        early_reason = reason in _EARLY_CRASH_REASONS and (fast or reason != "headless_zero_progress_stalled")
+        early_reason = reason in _EARLY_CRASH_REASONS
         cli_crash = reason == "headless_cli_failed" and fast
-        if row["status"] == "failed" and reason not in _VERIFY_REASONS and (
+        is_timeout = reason in _TIMEOUT_REASONS or "timed_out" in reason or "stalled" in reason
+        if row["status"] == "failed" and reason not in _VERIFY_REASONS and not is_timeout and (
             nonzero_exit or explicit_crash or early_reason or cli_crash
         ):
             early_crash_count += 1
@@ -767,7 +858,7 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
             "守护进程重启中断执行（非宿主故障）",
             "low",
             f"重启中断 {infra_interrupted_count} 次（已从各端故障率中剔除）",
-            "确认 teamupd 已通过 start_teamupd.ps1 -InstallStartup 脱离会话常驻运行，避免任务进行中重启服务。",
+            "确认通过桌面图标或 teamup.cmd 按需拉起独立常驻的 teamupd，避免任务执行中手动重启后台服务。",
         ))
     if early_crash_count:
         breakpoints.append(_breakpoint(
@@ -880,6 +971,8 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
     summary = {
         "windowHours": hours,
         "generatedAt": end.isoformat(),
+        "baselineAt": effective_baseline_iso,
+        "baselineApplied": baseline_applied,
         "kpis": kpis,
         "funnel": funnel,
         "breakpoints": breakpoints,
@@ -888,14 +981,19 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
     return summary, recent_failures
 
 
-def build_telemetry_summary(db_path: Path | str, *, window_hours: int = 168) -> dict[str, Any]:
+def build_telemetry_summary(
+    db_path: Path | str,
+    *,
+    window_hours: int = 168,
+    since_ts: str | None = None,
+) -> dict[str, Any]:
     """Build the exact analytics structure consumed by workbench.js."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(str(path), timeout=5.0)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 5000")
-        summary, _ = _build_from_conn(conn, window_hours)
+        summary, _ = _build_from_conn(conn, window_hours, since_ts=since_ts)
         return summary
 
 
@@ -914,20 +1012,29 @@ def _md(value: object, max_len: int = 240) -> str:
     return text.replace("|", "\\|")[:max_len]
 
 
-def render_telemetry_report(db_path: Path | str, *, window_hours: int = 168) -> str:
+def render_telemetry_report(
+    db_path: Path | str,
+    *,
+    window_hours: int = 168,
+    since_ts: str | None = None,
+) -> str:
     """Render a Chinese Markdown report without titles, prompt text, or log tails."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(str(path), timeout=5.0)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 5000")
-        summary, recent_failures = _build_from_conn(conn, window_hours)
+        summary, recent_failures = _build_from_conn(conn, window_hours, since_ts=since_ts)
 
     k = summary["kpis"]
     lines = [
         f"# Team Up 数据洞察与断点分析报告（近 {summary['windowHours']} 小时）",
         "",
         f"- 生成时间：`{_md(summary['generatedAt'])}`",
+    ]
+    if summary.get("baselineApplied") and summary.get("baselineAt"):
+        lines.append(f"- 统计基线：`{_md(summary['baselineAt'])}`")
+    lines.extend([
         "- 数据范围：本地 SQLite 真实任务、派发、事件与脱敏行为记录。",
         "",
         "## 核心 KPI",
@@ -945,7 +1052,7 @@ def render_telemetry_report(db_path: Path | str, *, window_hours: int = 168) -> 
         "",
         "| 阶段 | 数量 | 占比 | 原始执行记录 |",
         "| --- | ---: | ---: | ---: |",
-    ]
+    ])
     for stage in summary["funnel"]:
         raw = f"{stage.get('rawCount', stage['count'])} {stage.get('rawUnit', '')}".strip()
         lines.append(f"| {_md(stage['label'])} | {stage['count']} | {stage['pct']}% | {_md(raw)} |")
