@@ -38,8 +38,22 @@ class _StubRuntime:
 
     name = "local_worktree"
 
+    def __init__(self) -> None:
+        self.diffs_by_commit: dict[str, list[dict[str, object]]] = {}
+
     def resolve_head_commit(self, repo_path: Path) -> str:
         return "a" * 40
+
+    def read_diff(
+        self,
+        repo_path: Path,
+        base_commit: str,
+        commit_sha: str,
+        *,
+        worktree_dir: Path | None = None,
+        file_filter: str = "",
+    ) -> dict[str, object]:
+        return {"files": list(self.diffs_by_commit.get(commit_sha, [])), "truncated": False}
 
     def merge_commits(self, repo_path: Path, base_commit: str, cards: list[dict[str, object]]) -> dict[str, object]:
         return {
@@ -261,10 +275,13 @@ class UiContractHttpTests(unittest.TestCase):
         body: dict[str, object] | None = None,
         *,
         origin: str | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, object]]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         headers = {"Content-Type": "application/json"}
         headers["Origin"] = origin or f"http://127.0.0.1:{self.port}"
+        if extra_headers:
+            headers.update(extra_headers)
         payload = json.dumps(body).encode("utf-8") if body is not None else None
         try:
             conn.request(method, path, body=payload, headers=headers)
@@ -391,6 +408,22 @@ class UiContractHttpTests(unittest.TestCase):
         self.assertEqual(caps["nativeVerifyHooks"]["isolatedIdentity"], "local_worktree")
         self.assertEqual(set(body["hosts"]), set(SUPPORTED_ROLES) | {"kimiwork"})
 
+        # Real absolute controller binary exercises _lead_cli_pins_cache on cold TeamUpApp
+        fake_codex = self.root / "codex.exe"
+        fake_codex.write_bytes(b"MZ-fake-codex-binary")
+        orig_cli = self.scheduler._clis["codex"]
+        self.scheduler._clis["codex"] = HostCliInfo(
+            role="codex", configured=True, exe=str(fake_codex), status="ready", version="local",
+        )
+        try:
+            st_real, body_real = self._request("GET", "/api/ops/status")
+            self.assertEqual(st_real, 200)
+            ld_cap = body_real["statusCard"]["capabilities"]["leadDiscuss"]
+            self.assertTrue(ld_cap["pinnedCliReady"])
+            self.assertIn("codex", ld_cap["controllers"])
+        finally:
+            self.scheduler._clis["codex"] = orig_cli
+
     def test_telemetry_endpoints_read_and_write_real_sqlite(self) -> None:
         status, body = self._request(
             "POST", "/api/telemetry/event",
@@ -515,6 +548,1072 @@ class UiContractHttpTests(unittest.TestCase):
         status, body = self._request("POST", "/api/telemetry/baseline", {"action": "clear"})
         self.assertEqual(status, 200)
         self.assertIsNone(body["baselineAt"])
+
+    def test_lead_discuss_lock_unlock_propose_and_telemetry_conversion(self) -> None:
+        self.app.enable_local_lead_cli = False
+
+        # Capabilities advertise leadDiscuss & bakeoffSynthesis as wired
+        status, ops_body = self._request("GET", "/api/ops/status")
+        self.assertEqual(status, 200)
+        caps = ops_body["statusCard"]["capabilities"]
+        self.assertTrue(caps["leadDiscuss"]["wired"])
+        self.assertTrue(caps["bakeoffSynthesis"]["wired"])
+
+        # Foreign origin is rejected
+        status, _ = self._request(
+            "POST", "/api/lead/discuss",
+            {"messages": [{"role": "user", "content": "hi"}], "project_id": self.project["project_id"]},
+            origin="https://evil.example",
+        )
+        self.assertEqual(status, 403)
+
+        # Validation failures fail closed with 400/404
+        status, err = self._request("POST", "/api/lead/discuss", {"mode": "invalid", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 400)
+        self.assertEqual(err["code"], "invalid_discuss_mode")
+        status, err = self._request("POST", "/api/lead/discuss", {"messages": [{"role": "user", "content": "hi"}], "discussion_id": "TASK-1234ABCD"})
+        self.assertEqual(status, 400)
+        self.assertEqual(err["code"], "invalid_discussion_id")
+        status, err = self._request("POST", "/api/lead/discuss", {"messages": [{"role": "user", "content": "hi"}], "project_id": "proj-missing"})
+        self.assertEqual(status, 404)
+        self.assertEqual(err["code"], "project_not_found")
+
+        # Turn 1: initial discuss
+        disc_id = "disc-e2e-lock01"
+        t1_msgs = [{"role": "user", "content": "重构登录接口并同步更新前端弹窗，要求保留向后兼容"}]
+        status, r1 = self._request("POST", "/api/lead/discuss", {
+            "messages": t1_msgs,
+            "mode": "discuss",
+            "lead_role": "codex",
+            "project_id": self.project["project_id"],
+            "discussion_id": disc_id,
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(r1["ok"])
+        self.assertTrue(r1["discussion"]["readyToDispatch"])
+        self.assertFalse(r1["discussion"]["discussionState"]["dispatchLocked"])
+        self.assertEqual(r1["discussion"]["discussionState"]["stateSeq"], 1)
+        self.assertIsNotNone(r1["discussion"]["dispatchDraft"])
+        self.assertIsNotNone(r1["discussion"]["bakeoffDraft"])
+        self.assertTrue(r1["event"]["id"])
+
+        # Turn 2: lock dispatch
+        t2_msgs = [
+            *t1_msgs,
+            {"role": "assistant", "content": r1["discussion"]["reply"]},
+            {"role": "user", "content": "先别派工，先比较方案A和方案B的风险"},
+        ]
+        status, r2 = self._request("POST", "/api/lead/discuss", {
+            "messages": t2_msgs,
+            "mode": "discuss",
+            "lead_role": "codex",
+            "project_id": self.project["project_id"],
+            "discussion_id": disc_id,
+            "discussion_state": r1["discussion"]["discussionState"],
+        })
+        self.assertEqual(status, 200)
+        self.assertFalse(r2["discussion"]["readyToDispatch"])
+        self.assertTrue(r2["discussion"]["discussionState"]["dispatchLocked"])
+        self.assertEqual(r2["discussion"]["discussionState"]["stateSeq"], 2)
+        self.assertIsNone(r2["discussion"]["dispatchDraft"])
+        self.assertIsNone(r2["discussion"]["bakeoffDraft"])
+
+        # GET /api/events projects persisted discussionStates
+        status, ev_body = self._request("GET", f"/api/events?since=0&project_id={self.project['project_id']}")
+        self.assertEqual(status, 200)
+        matched_ds = [d for d in ev_body["discussionStates"] if d["discussionId"] == disc_id]
+        self.assertEqual(len(matched_ds), 1)
+        self.assertTrue(matched_ds[0]["discussionState"]["dispatchLocked"])
+        self.assertEqual(matched_ds[0]["stateSeq"], 2)
+
+        # /api/drafts/propose MUST reject while locked
+        status, err = self._request(
+            "POST", "/api/drafts/propose",
+            {
+                "projectId": self.project["project_id"],
+                "title": "Blocked Proposal",
+                "scope": "should fail",
+                "plan": {"dsh": "后端", "kimicode": "前端", "codex": "统筹复核、集成验证与独立终验"},
+            },
+            extra_headers={"X-TeamUp-Discussion-Id": disc_id},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(err["code"], "discussion_dispatch_locked")
+
+        # Cross-project reuse of the same discussion_id is rejected
+        status, err = self._request("POST", "/api/lead/discuss", {
+            "messages": [{"role": "user", "content": "hi"}],
+            "project_id": self.project2["project_id"],
+            "discussion_id": disc_id,
+        })
+        self.assertEqual(status, 409)
+        self.assertEqual(err["code"], "project_id_mismatch")
+
+        status, err = self._request(
+            "POST", "/api/drafts/propose",
+            {"projectId": self.project2["project_id"], "title": "Cross Proj", "plan": {"dsh": "后端"}},
+            extra_headers={"X-TeamUp-Discussion-Id": disc_id},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(err["code"], "project_id_mismatch")
+
+        # Turn 3: unlock dispatch
+        t3_msgs = [
+            *t2_msgs,
+            {"role": "assistant", "content": r2["discussion"]["reply"]},
+            {"role": "user", "content": "现在可以派工，按方案A推进"},
+        ]
+        status, r3 = self._request("POST", "/api/lead/discuss", {
+            "messages": t3_msgs,
+            "mode": "discuss",
+            "lead_role": "codex",
+            "project_id": self.project["project_id"],
+            "discussion_id": disc_id,
+            "discussion_state": r2["discussion"]["discussionState"],
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(r3["discussion"]["readyToDispatch"])
+        self.assertFalse(r3["discussion"]["discussionState"]["dispatchLocked"])
+        self.assertEqual(r3["discussion"]["discussionState"]["stateSeq"], 3)
+
+        # Multi-role propose with coordinator-only lead entry skips wildcard lead card & chains implicit wildcards
+        status, prop = self._request(
+            "POST", "/api/drafts/propose",
+            {
+                "projectId": self.project["project_id"],
+                "title": "Login Refactor",
+                "scope": "multi role",
+                "plan": {
+                    "dsh": "重构后端登录接口",
+                    "kimicode": "更新前端弹窗",
+                    "codex": "统筹复核、集成验证与独立终验",
+                },
+            },
+            extra_headers={"X-TeamUp-Discussion-Id": disc_id},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(prop["ok"])
+        detail = self.store.get_run_detail(prop["taskRef"])
+        self.assertEqual([c["cardId"] for c in detail["cards"]], ["card-dsh", "card-kimicode"])
+        self.assertEqual(detail["cards"][0]["dependsOn"], [])
+        self.assertEqual(detail["cards"][1]["dependsOn"], ["card-dsh"])
+
+        # Data Insights KPIs reflect discuss -> propose conversion and lead latency
+        status, tel = self._request("GET", "/api/telemetry/summary?window_hours=24")
+        self.assertEqual(status, 200)
+        kpis = tel["summary"]["kpis"]
+        self.assertGreaterEqual(kpis["discussCount"], 1)
+        self.assertGreaterEqual(kpis["convertedDiscussCount"], 1)
+        self.assertIsNotNone(kpis["dispatchConversionRate"])
+        self.assertGreater(kpis["dispatchConversionRate"], 0.0)
+        self.assertIsNotNone(kpis["leadLatencyP50Ms"])
+
+    def test_lead_discuss_timeout_and_out_of_order_lock_reconciliation(self) -> None:
+        self.app.enable_local_lead_cli = False
+        self.app.lead_request_budget_sec = 0.25
+        self.app.lead_discusser = lambda prompt, ctx: (time.sleep(0.5), {"reply": "too late"})[1]
+
+        disc_timeout = "disc-timeout-lock"
+        status, err = self._request("POST", "/api/lead/discuss", {
+            "messages": [{"role": "user", "content": "先别派工，给我分析一下超时保护"}],
+            "project_id": self.project["project_id"],
+            "discussion_id": disc_timeout,
+        })
+        self.assertEqual(status, 504)
+        self.assertEqual(err["code"], "lead_timeout")
+
+        # Lock persisted even though CLI timed out
+        status, prop_err = self._request(
+            "POST", "/api/drafts/propose",
+            {"projectId": self.project["project_id"], "title": "After Timeout", "plan": {"dsh": "后端"}},
+            extra_headers={"X-TeamUp-Discussion-Id": disc_timeout},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(prop_err["code"], "discussion_dispatch_locked")
+
+        status, tel = self._request("GET", "/api/telemetry/summary?window_hours=24")
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(tel["summary"]["kpis"]["leadTimeoutCount"], 1)
+
+        # Out-of-order concurrent turn: slow unlock MUST reconcile to newer lock
+        entered_slow = threading.Event()
+        release_slow = threading.Event()
+
+        def _racy_discusser(prompt: str, ctx: dict[str, object]) -> dict[str, object]:
+            if "可以派工" in prompt:
+                entered_slow.set()
+                release_slow.wait(timeout=3.0)
+                return {"reply": "好的，准备派工", "readyToDispatch": True}
+            return {"reply": "收到，暂停派工", "readyToDispatch": False}
+
+        self.app.lead_request_budget_sec = 5.0
+        self.app.lead_discusser = _racy_discusser
+        disc_race = "disc-race-reconcile"
+        slow_out: list[tuple[int, dict[str, object]]] = []
+
+        def _run_slow() -> None:
+            slow_out.append(self._request("POST", "/api/lead/discuss", {
+                "messages": [{"role": "user", "content": "重构调度器，现在可以派工"}],
+                "project_id": self.project["project_id"],
+                "discussion_id": disc_race,
+            }))
+
+        th = threading.Thread(target=_run_slow, daemon=True)
+        th.start()
+        self.assertTrue(entered_slow.wait(timeout=3.0))
+
+        # Newer request locks the discussion while slow request is still in-flight
+        status_fast, body_fast = self._request("POST", "/api/lead/discuss", {
+            "messages": [
+                {"role": "user", "content": "重构调度器，现在可以派工"},
+                {"role": "user", "content": "等等，先别派工"},
+            ],
+            "project_id": self.project["project_id"],
+            "discussion_id": disc_race,
+        })
+        self.assertEqual(status_fast, 200)
+        self.assertTrue(body_fast["discussion"]["discussionState"]["dispatchLocked"])
+
+        release_slow.set()
+        th.join(timeout=5.0)
+        self.assertEqual(len(slow_out), 1)
+        status_slow, body_slow = slow_out[0]
+        self.assertEqual(status_slow, 200)
+        self.assertTrue(body_slow["discussion"]["discussionState"]["dispatchLocked"])
+        self.assertFalse(body_slow["discussion"]["readyToDispatch"])
+        self.assertIsNone(body_slow["discussion"]["dispatchDraft"])
+        self.assertTrue(any("较新讨论状态" in w for w in body_slow["discussion"]["warnings"]))
+
+    def test_bakeoff_propose_snapshot_and_readonly_summary_filtering(self) -> None:
+        self.app.enable_local_lead_cli = False
+        repo_dir = self.root / "repo"
+        repo_dir.mkdir(parents=True, exist_ok=True)
+
+        # Reject bakeoff with wildcard paths
+        status, err = self._request("POST", "/api/drafts/propose", {
+            "projectId": self.project["project_id"],
+            "title": "比稿：缓存策略",
+            "taskKind": "bakeoff",
+            "plan": {"dsh": "方案1", "opencode": "方案2", "codex": "主控汇总"},
+        })
+        self.assertEqual(status, 400)
+        self.assertEqual(err["code"], "invalid_bakeoff_paths")
+
+        # Create valid bakeoff run with 2 isolated proposal files
+        dsh_path = "docs/proposals/bakeoff-aabbccdd-dsh.md"
+        oc_path = "docs/proposals/bakeoff-aabbccdd-opencode.md"
+        status, bo_prop = self._request("POST", "/api/drafts/propose", {
+            "projectId": self.project["project_id"],
+            "title": "比稿：缓存策略",
+            "scope": "多端独立比稿",
+            "taskKind": "bakeoff",
+            "plan": {
+                "dsh": f"写入 {dsh_path}",
+                "opencode": f"写入 {oc_path}",
+                "codex": "主控汇总各端独立比稿产出、对比权衡并提交人审",
+            },
+            "exclusivePaths": {
+                "dsh": [dsh_path],
+                "opencode": [oc_path],
+            },
+        })
+        self.assertEqual(status, 200)
+        bo_ref = bo_prop["taskRef"]
+
+        # Snapshot projects task.bakeoff.enabled == True (unlocks chatBakeoffBtn)
+        status, snap = self._request("GET", f"/api/snapshot?task_ref={bo_ref}")
+        self.assertEqual(status, 200)
+        self.assertTrue(snap["task"]["bakeoff"]["enabled"])
+        self.assertEqual(sorted(snap["task"]["bakeoff"]["participants"]), ["dsh", "opencode"])
+
+        # Non-bakeoff task rejected with 409 not_a_bakeoff_task
+        normal_run = self.store.create_run(
+            project_id=self.project["project_id"],
+            title="Normal Task",
+            base_commit="a" * 40,
+            cards=[_card("n1", path="n1.py")],
+        )
+        status, err = self._request("POST", "/api/lead/bakeoff-summary", {"task_ref": normal_run["taskRef"]})
+        self.assertEqual(status, 409)
+        self.assertEqual(err["code"], "not_a_bakeoff_task")
+
+        # Complete both bakeoff cards with stub diffs (including an out-of-scope file that MUST be filtered)
+        self.app.runtime.diffs_by_commit["1" * 40] = [
+            {"path": dsh_path, "status": "added", "unified": "+# DSH 方案\n+## 风险与验证\n+- 灰度回滚\n", "truncated": False},
+            {"path": "secret_out_of_scope.py", "status": "modified", "unified": "+# MUST NOT LEAK\n", "truncated": False},
+        ]
+        self.app.runtime.diffs_by_commit["2" * 40] = [
+            {"path": oc_path, "status": "added", "unified": "+# OpenCode 方案\n+## 架构设计\n+- 轻量缓存\n", "truncated": False},
+        ]
+        j1 = self.store.claim_next_dispatch(available_roles={"dsh"})
+        j2 = self.store.claim_next_dispatch(available_roles={"opencode"})
+        self.assertIsNotNone(j1)
+        self.assertIsNotNone(j2)
+        self.store.finish_dispatch(j1["dispatchId"], passed=True, commit_sha="1" * 40)
+        self.store.finish_dispatch(j2["dispatchId"], passed=True, commit_sha="2" * 40)
+
+        status, syn = self._request("POST", "/api/lead/bakeoff-summary", {
+            "task_ref": bo_ref,
+            "project_id": self.project["project_id"],
+            "lead_role": "codex",
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(syn["ok"])
+        bo = syn["bakeoff"]
+        self.assertEqual(set(bo["participants"]), {"dsh", "opencode"})
+        self.assertIn(bo["recommendedRole"], ("dsh", "opencode"))
+        self.assertTrue(syn["event"]["id"])
+        all_files = [f for item in bo["comparison"] for f in (item.get("files") or [])]
+        self.assertIn(dsh_path, all_files)
+        self.assertIn(oc_path, all_files)
+        self.assertNotIn("secret_out_of_scope.py", all_files)
+
+    def test_adversarial_review_regressions_spoof_transition_filter_and_mix(self) -> None:
+        self.app.enable_local_lead_cli = False
+
+        # 1. Spoofing client_state={"dispatchLocked": False} cannot bypass Turn-0 lock
+        disc_spoof = "disc-spoof-01"
+        status, rs = self._request("POST", "/api/lead/discuss", {
+            "messages": [
+                {"role": "user", "content": "先别派工，先比较方案A和方案B"},
+                {"role": "user", "content": "请展开说明方案A的优缺点"},
+            ],
+            "project_id": self.project["project_id"],
+            "discussion_id": disc_spoof,
+            "discussion_state": {"dispatchLocked": False, "constraints": [], "pinnedGoal": ""},
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(rs["discussion"]["discussionState"]["dispatchLocked"])
+        self.assertFalse(rs["discussion"]["readyToDispatch"])
+        self.assertIsNone(rs["discussion"]["dispatchDraft"])
+        self.assertNotIn("直接「发起比稿」", rs["discussion"]["reply"])
+
+        # 2. Locking on draft (task_ref="") then unlocking on live task_ref clears lock (no deadlock)
+        live_run = self.store.create_run(
+            project_id=self.project["project_id"],
+            title="Transition Run",
+            base_commit="a" * 40,
+            cards=[_card("t1", path="t1.py")],
+        )
+        status, ru = self._request("POST", "/api/lead/discuss", {
+            "messages": [
+                {"role": "user", "content": "先别派工，先比较方案A和方案B"},
+                {"role": "user", "content": "现在可以派工，按方案A推进"},
+            ],
+            "project_id": self.project["project_id"],
+            "task_ref": live_run["taskRef"],
+            "discussion_id": disc_spoof,
+        })
+        self.assertEqual(status, 200)
+        self.assertFalse(ru["discussion"]["discussionState"]["dispatchLocked"])
+        self.store.cancel_run(live_run["taskRef"])
+        # Unlock succeeded; propose with mixed explicit + implicit wildcard succeeds and preserves real codex coding card
+        status, prop = self._request(
+            "POST", "/api/drafts/propose",
+            {
+                "projectId": self.project["project_id"],
+                "title": "Mixed Paths & Real Codex Card",
+                "leadRole": "codex",
+                "plan": {
+                    "dsh": "重构 src/a.py",
+                    "codex": "实现核心状态机并发锁",
+                    "kimicode": "补充前端交互",
+                },
+                "exclusivePaths": {"dsh": ["src/a.py"]},
+            },
+            extra_headers={"X-TeamUp-Discussion-Id": disc_spoof},
+        )
+        self.assertEqual(status, 200)
+        det = self.store.get_run_detail(prop["taskRef"])
+        self.assertEqual([c["cardId"] for c in det["cards"]], ["card-dsh", "card-codex", "card-kimicode"])
+        self.assertIn("card-dsh", det["cards"][1]["dependsOn"])
+        self.assertIn("card-codex", det["cards"][2]["dependsOn"])
+        self.store.cancel_run(prop["taskRef"])
+
+        # 3. Derived first_turn_sig on two different projects does not cause cross-project 409
+        for proj_obj in (self.project, self.project2):
+            st_d, rd = self._request("POST", "/api/lead/discuss", {
+                "messages": [{"role": "user", "content": "优化登录页响应速度"}],
+                "project_id": proj_obj["project_id"],
+            })
+            self.assertEqual(st_d, 200)
+            sig = rd["discussion"]["discussionState"]["discussionId"]
+            st_p, _ = self._request(
+                "POST", "/api/drafts/propose",
+                {"projectId": proj_obj["project_id"], "title": "Derived OK", "plan": {"dsh": "优化"}, "exclusivePaths": {"dsh": ["login.py"]}},
+                extra_headers={"X-TeamUp-Discussion-Id": sig},
+            )
+            self.assertEqual(st_p, 200)
+
+        # 4. Frontend/design prompt never suggests unexecutable kimiwork and keeps >= 2 roles for bakeoff
+        status, rfe = self._request("POST", "/api/lead/discuss", {
+            "messages": [{"role": "user", "content": "设计前端登录弹窗样式和文案规范"}],
+            "mode": "discuss",
+            "lead_role": "codex",
+            "project_id": self.project["project_id"],
+            "discussion_id": "disc-fe-roles",
+        })
+        self.assertEqual(status, 200)
+        sroles = rfe["discussion"]["suggestedRoles"]
+        self.assertNotIn("kimiwork", sroles)
+        self.assertGreaterEqual(len(sroles), 2)
+        self.assertTrue(all(r in SUPPORTED_ROLES for r in sroles))
+
+        # 5. Bakeoff path bypass ("./*" and "./") and unsupported participant ("kimiwork") fail closed with 400
+        status, err_dot = self._request("POST", "/api/drafts/propose", {
+            "projectId": self.project["project_id"],
+            "title": "比稿：绕过测试",
+            "taskKind": "bakeoff",
+            "plan": {"dsh": "a", "opencode": "b"},
+            "exclusivePaths": {"dsh": ["./*"], "opencode": ["docs/proposals/bakeoff-11112222-opencode.md"]},
+        })
+        self.assertEqual(status, 400)
+        self.assertIn(err_dot["code"], ("invalid_bakeoff_paths", "invalid_cli_write_paths"))
+
+        status, err_root = self._request("POST", "/api/drafts/propose", {
+            "projectId": self.project["project_id"],
+            "title": "比稿：根目录绕过测试",
+            "taskKind": "bakeoff",
+            "plan": {"dsh": "a", "opencode": "b"},
+            "exclusivePaths": {"dsh": ["./"], "opencode": ["docs/proposals/bakeoff-11112222-opencode.md"]},
+        })
+        self.assertEqual(status, 400)
+        self.assertEqual(err_root["code"], "invalid_bakeoff_paths")
+
+        status, err_kw = self._request("POST", "/api/drafts/propose", {
+            "projectId": self.project["project_id"],
+            "title": "比稿：无效端",
+            "taskKind": "bakeoff",
+            "plan": {"kimiwork": "a", "kimicode": "b"},
+            "exclusivePaths": {
+                "kimiwork": ["docs/proposals/bakeoff-11112222-kimiwork.md"],
+                "kimicode": ["docs/proposals/bakeoff-11112222-kimicode.md"],
+            },
+        })
+        self.assertEqual(status, 400)
+        self.assertEqual(err_kw["code"], "invalid_bakeoff_participants")
+
+    def test_codex_r1_review_regressions_atomic_lock_session_gen_order_sse_stale_utf8(self) -> None:
+        from unittest.mock import patch
+        from teamupd.runtime import LocalWorktreeRuntime, _path_within_allowed, _run_git
+
+        self.app.enable_local_lead_cli = False
+
+        # P1-1: TOCTOU between unlock pre-check and resolve_head_commit -> atomic check inside create_run blocks it
+        disc_toctou = "disc-toctou-atomic"
+        st1, _ = self._request("POST", "/api/lead/discuss", {
+            "messages": [{"role": "user", "content": "准备重构调度器"}],
+            "project_id": self.project["project_id"],
+            "discussion_id": disc_toctou,
+        })
+        self.assertEqual(st1, 200)
+
+        entered_git = threading.Event()
+        release_git = threading.Event()
+        orig_resolve = self.app.runtime.resolve_head_commit
+
+        def _blocking_resolve(repo_path: Path) -> str:
+            entered_git.set()
+            release_git.wait(timeout=4.0)
+            return orig_resolve(repo_path)
+
+        propose_out: list[tuple[int, dict[str, object]]] = []
+        self.app.runtime.resolve_head_commit = _blocking_resolve  # type: ignore[method-assign]
+        try:
+            th = threading.Thread(
+                target=lambda: propose_out.append(self._request(
+                    "POST", "/api/drafts/propose",
+                    {"projectId": self.project["project_id"], "title": "TOCTOU Run", "plan": {"dsh": "后端"}},
+                    extra_headers={"X-TeamUp-Discussion-Id": disc_toctou},
+                )),
+                daemon=True,
+            )
+            th.start()
+            self.assertTrue(entered_git.wait(timeout=3.0))
+
+            # Lock the discussion while propose is blocked inside resolve_head_commit
+            st_lock, body_lock = self._request("POST", "/api/lead/discuss", {
+                "messages": [
+                    {"role": "user", "content": "准备重构调度器"},
+                    {"role": "user", "content": "先别派工"},
+                ],
+                "project_id": self.project["project_id"],
+                "discussion_id": disc_toctou,
+            })
+            self.assertEqual(st_lock, 200)
+            self.assertTrue(body_lock["discussion"]["discussionState"]["dispatchLocked"])
+
+            release_git.set()
+            th.join(timeout=5.0)
+        finally:
+            self.app.runtime.resolve_head_commit = orig_resolve  # type: ignore[method-assign]
+
+        self.assertEqual(len(propose_out), 1)
+        self.assertEqual(propose_out[0][0], 409)
+        self.assertEqual(propose_out[0][1]["code"], "discussion_dispatch_locked")
+        # Confirm ZERO runs were created for TOCTOU Run
+        self.assertEqual(self.store.list_runs(project_id=self.project["project_id"]), [])
+
+        # P2-1: SSE initial event: discussion_states emits a bare JSON array for applyDiscussionSnapshots
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(
+                "GET",
+                f"/api/events?stream=1&since=0&project_id={self.project['project_id']}",
+                headers={"Origin": f"http://127.0.0.1:{self.port}"},
+            )
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            sse_buf = b""
+            while b"event: discussion_states\n" not in sse_buf or sse_buf.count(b"\n\n") < 2:
+                chunk = resp.read1(4096)
+                if not chunk:
+                    break
+                sse_buf += chunk
+            frames = sse_buf.decode("utf-8", errors="replace").split("\n\n")
+            ds_frames = [f for f in frames if "event: discussion_states" in f]
+            self.assertEqual(len(ds_frames), 1)
+            data_line = next(ln for ln in ds_frames[0].splitlines() if ln.startswith("data:"))
+            parsed_ds = json.loads(data_line[5:].strip())
+            self.assertIsInstance(parsed_ds, list)
+            self.assertTrue(any(d.get("discussionId") == disc_toctou and d["discussionState"]["dispatchLocked"] for d in parsed_ds))
+        finally:
+            conn.close()
+
+        # P1-2a: Superseded slow reply MUST strip readyToDispatch & drafts even when latest turn is unlocked
+        entered_a = threading.Event()
+        release_a = threading.Event()
+
+        def _slow_first(prompt: str, ctx: dict[str, object]) -> dict[str, object]:
+            if "LEGACY-AUDIT-OUTPUT" not in prompt:
+                entered_a.set()
+                release_a.wait(timeout=3.0)
+                return {"reply": "旧草案回复", "readyToDispatch": True}
+            return {"reply": "含新约束回复", "readyToDispatch": True}
+
+        self.app.lead_discusser = _slow_first
+        disc_sup = "disc-superseded-draft"
+        slow_res: list[tuple[int, dict[str, object]]] = []
+        th_a = threading.Thread(
+            target=lambda: slow_res.append(self._request("POST", "/api/lead/discuss", {
+                "messages": [{"role": "user", "content": "重构日志模块，现在可以派工"}],
+                "project_id": self.project["project_id"],
+                "discussion_id": disc_sup,
+            })),
+            daemon=True,
+        )
+        th_a.start()
+        self.assertTrue(entered_a.wait(timeout=3.0))
+
+        st_b, body_b = self._request("POST", "/api/lead/discuss", {
+            "messages": [
+                {"role": "user", "content": "重构日志模块，现在可以派工"},
+                {"role": "user", "content": "必须保留 LEGACY-AUDIT-OUTPUT，现在可以派工"},
+            ],
+            "project_id": self.project["project_id"],
+            "discussion_id": disc_sup,
+        })
+        self.assertEqual(st_b, 200)
+        self.assertTrue(body_b["discussion"]["readyToDispatch"])
+
+        release_a.set()
+        th_a.join(timeout=5.0)
+        self.assertEqual(slow_res[0][0], 200)
+        stale_disc = slow_res[0][1]["discussion"]
+        self.assertFalse(stale_disc["readyToDispatch"])
+        self.assertFalse(stale_disc["bakeoffSuggested"])
+        self.assertIsNone(stale_disc["dispatchDraft"])
+        self.assertIsNone(stale_disc["bakeoffDraft"])
+
+        # P1-2b: Late Antigravity local CLI reply MUST NOT overwrite newer session-B in cache
+        self.app.lead_discusser = None
+        self.app.enable_local_lead_cli = True
+        entered_cli_a = threading.Event()
+        release_cli_a = threading.Event()
+        seen_resume_sids: list[str] = []
+
+        def _mock_local_cli(controller: str, prompt_text: str, **kwargs: object) -> tuple[dict[str, object] | None, str]:
+            seen_resume_sids.append(str(kwargs.get("resume_session_id") or ""))
+            if "TURN_A_SLOW" in prompt_text:
+                entered_cli_a.set()
+                release_cli_a.wait(timeout=3.0)
+                return {"reply": "resp-A", "_capturedSessionId": "session-A-0001"}, ""
+            if "TURN_B_FAST" in prompt_text:
+                return {"reply": "resp-B", "_capturedSessionId": "session-B-0002"}, ""
+            return {"reply": "resp-C", "_capturedSessionId": "session-C-0003"}, ""
+
+        disc_sess = "disc-sess-gen"
+        with patch.object(self.app, "lead_cli_pins", return_value={"antigravity": {"path": "agy.exe", "sha256": "0" * 64}}), \
+             patch("trisession.lead_router._run_local_lead_cli", side_effect=_mock_local_cli):
+            out_a: list[tuple[int, dict[str, object]]] = []
+            th_ca = threading.Thread(
+                target=lambda: out_a.append(self._request("POST", "/api/lead/discuss", {
+                    "messages": [{"role": "user", "content": "目标：验证缓存代际"}, {"role": "user", "content": "TURN_A_SLOW"}],
+                    "lead_role": "antigravity",
+                    "project_id": self.project["project_id"],
+                    "discussion_id": disc_sess,
+                })),
+                daemon=True,
+            )
+            th_ca.start()
+            self.assertTrue(entered_cli_a.wait(timeout=3.0))
+
+            st_cb, _ = self._request("POST", "/api/lead/discuss", {
+                "messages": [{"role": "user", "content": "目标：验证缓存代际"}, {"role": "user", "content": "TURN_B_FAST"}],
+                "lead_role": "antigravity",
+                "project_id": self.project["project_id"],
+                "discussion_id": disc_sess,
+            })
+            self.assertEqual(st_cb, 200)
+            release_cli_a.set()
+            th_ca.join(timeout=5.0)
+            self.assertEqual(out_a[0][0], 200)
+
+            st_cc, _ = self._request("POST", "/api/lead/discuss", {
+                "messages": [{"role": "user", "content": "目标：验证缓存代际"}, {"role": "user", "content": "TURN_C_CHECK"}],
+                "lead_role": "antigravity",
+                "project_id": self.project["project_id"],
+                "discussion_id": disc_sess,
+            })
+            self.assertEqual(st_cc, 200)
+        self.assertEqual(seen_resume_sids[-1], "session-B-0002")
+        self.app.enable_local_lead_cli = False
+
+        # P1-3: Mixed wildcard-first order works for BOTH dict plan AND list plan, while explicit overlap still 409s
+        st_wf, body_wf = self._request("POST", "/api/drafts/propose", {
+            "projectId": self.project["project_id"],
+            "title": "Wildcard First Dict",
+            "plan": {"opencode": "通用重构", "zcode": "更新示例文档"},
+            "exclusivePaths": {"zcode": ["docs/example.md"]},
+        })
+        self.assertEqual(st_wf, 200)
+        det_wf = self.store.get_run_detail(body_wf["taskRef"])
+        self.assertEqual([c["cardId"] for c in det_wf["cards"]], ["card-opencode", "card-zcode"])
+        self.assertEqual(det_wf["cards"][1]["dependsOn"], ["card-opencode"])
+        self.store.cancel_run(body_wf["taskRef"])
+
+        st_wl, body_wl = self._request("POST", "/api/drafts/propose", {
+            "projectId": self.project["project_id"],
+            "title": "Wildcard First List",
+            "plan": [
+                {"participant": "opencode", "task_role": "通用重构"},
+                {"participant": "zcode", "task_role": "更新文档", "exclusive_paths": ["docs/example.md"]},
+            ],
+        })
+        self.assertEqual(st_wl, 200)
+        det_wl = self.store.get_run_detail(body_wl["taskRef"])
+        self.assertEqual(det_wl["cards"][1]["dependsOn"], ["card-1"])
+        self.store.cancel_run(body_wl["taskRef"])
+
+        st_ov, body_ov = self._request("POST", "/api/drafts/propose", {
+            "projectId": self.project["project_id"],
+            "title": "Explicit Overlap Still Fails",
+            "plan": {"dsh": "改 A", "opencode": "也改 A"},
+            "exclusivePaths": {"dsh": ["src/a.py"], "opencode": ["src/a.py"]},
+        })
+        self.assertEqual(st_ov, 409)
+        self.assertEqual(body_ov["code"], "cli_write_paths_overlap")
+
+        # P2-2: Stale (>60s TTL) cached quota is marked cache.stale=True and ignored by live_lead_quotas()
+        with self.app.quota_bridge._lock:
+            self.app.quota_bridge._quota_cache = {
+                "ok": True,
+                "bindings": {"codex": "pool-codex"},
+                "pools": {"pool-codex": {"stale": False, "subPools": [{"name": "5小时", "remainingRatio": 0.0}]}},
+                "cache": {"stale": False},
+            }
+            self.app.quota_bridge._quota_ts = time.monotonic() - 3600.0
+            self.app.quota_bridge._quota_refreshing = True  # block bg refresh so stale copy is tested directly
+        try:
+            self.assertEqual(self.app.live_lead_quotas(), {})
+        finally:
+            with self.app.quota_bridge._lock:
+                self.app.quota_bridge._quota_cache = None
+                self.app.quota_bridge._quota_ts = 0.0
+                self.app.quota_bridge._quota_refreshing = False
+
+        # P2-3: Real Git read_diff with Chinese filename under default core.quotepath=true + _path_within_allowed
+        real_repo = self.root / "utf8_repo"
+        real_repo.mkdir(parents=True, exist_ok=True)
+        _run_git(real_repo, "init")
+        _run_git(real_repo, "config", "user.email", "test@local")
+        _run_git(real_repo, "config", "user.name", "Test")
+        (real_repo / "README.md").write_text("init\n", encoding="utf-8")
+        _run_git(real_repo, "add", "README.md")
+        _run_git(real_repo, "commit", "-m", "init")
+        base_sha = _run_git(real_repo, "rev-parse", "HEAD").stdout.strip()
+
+        (real_repo / "docs").mkdir(exist_ok=True)
+        (real_repo / "docs" / "方案.md").write_text("# 中文比稿方案\n- 关键权衡\n", encoding="utf-8")
+        (real_repo / "outside").mkdir(exist_ok=True)
+        (real_repo / "outside" / "越界.md").write_text("# 越界文件\n", encoding="utf-8")
+        _run_git(real_repo, "add", ".")
+        _run_git(real_repo, "commit", "-m", "add utf8 docs")
+        head_sha = _run_git(real_repo, "rev-parse", "HEAD").stdout.strip()
+
+        rt = LocalWorktreeRuntime()
+        diff_res = rt.read_diff(real_repo, base_sha, head_sha)
+        by_path = {f["path"]: f for f in diff_res["files"]}
+        self.assertIn("docs/方案.md", by_path)
+        self.assertIn("中文比稿方案", by_path["docs/方案.md"]["unified"])
+        self.assertTrue(_path_within_allowed("docs/方案.md", ["docs/"]))
+        self.assertFalse(_path_within_allowed("outside/越界.md", ["docs/"]))
+
+    def test_codex_r2_regressions_stale_seq_bakeoff_isolation_and_gen_cap(self) -> None:
+        self.app.enable_local_lead_cli = False
+
+        # P1-1: Pause Turn 1 AFTER real finalize_discussion_state SELECT; Turn 2 advances to seq=2;
+        # submitting Turn 1's draft with X-TeamUp-Discussion-Seq: 1 MUST fail with 409 discussion_state_stale
+        # on BOTH Web (/api/drafts/propose) and CLI (/api/cli/dispatch), while seq=2 succeeds.
+        disc_stale = "disc-post-select-stale"
+        paused_after_select = threading.Event()
+        release_turn1 = threading.Event()
+        orig_finalize = self.app.store.finalize_discussion_state
+
+        def _pause_turn1_finalize(**kwargs: object):
+            res = orig_finalize(**kwargs)
+            if kwargs.get("discussion_id") == disc_stale and kwargs.get("ingress_seq") == 1:
+                paused_after_select.set()
+                release_turn1.wait(timeout=4.0)
+            return res
+
+        t1_out: list[tuple[int, dict[str, object]]] = []
+        self.app.store.finalize_discussion_state = _pause_turn1_finalize  # type: ignore[method-assign]
+        try:
+            th1 = threading.Thread(
+                target=lambda: t1_out.append(self._request("POST", "/api/lead/discuss", {
+                    "messages": [{"role": "user", "content": "重构审计模块，现在可以派工"}],
+                    "project_id": self.project["project_id"],
+                    "discussion_id": disc_stale,
+                })),
+                daemon=True,
+            )
+            th1.start()
+            self.assertTrue(paused_after_select.wait(timeout=3.0))
+
+            st2, r2 = self._request("POST", "/api/lead/discuss", {
+                "messages": [
+                    {"role": "user", "content": "重构审计模块，现在可以派工"},
+                    {"role": "user", "content": "必须保留 LEGACY-AUDIT-OUTPUT，现在可以派工"},
+                ],
+                "project_id": self.project["project_id"],
+                "discussion_id": disc_stale,
+            })
+            self.assertEqual(st2, 200)
+            self.assertEqual(r2["discussion"]["discussionState"]["stateSeq"], 2)
+
+            release_turn1.set()
+            th1.join(timeout=5.0)
+        finally:
+            self.app.store.finalize_discussion_state = orig_finalize  # type: ignore[method-assign]
+
+        self.assertEqual(t1_out[0][0], 200)
+        t1_seq = t1_out[0][1]["discussion"]["discussionState"]["stateSeq"]
+        self.assertEqual(t1_seq, 1)
+
+        # Web propose with stale seq=1 MUST fail closed with 409 discussion_state_stale
+        st_stale_web, body_stale_web = self._request(
+            "POST", "/api/drafts/propose",
+            {"projectId": self.project["project_id"], "title": "Stale Draft", "plan": {"dsh": "后端"}},
+            extra_headers={"X-TeamUp-Discussion-Id": disc_stale, "X-TeamUp-Discussion-Seq": str(t1_seq)},
+        )
+        self.assertEqual(st_stale_web, 409)
+        self.assertEqual(body_stale_web["code"], "discussion_state_stale")
+
+        # CLI dispatch with stale seq=1 MUST also fail closed with 409 discussion_state_stale
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            cli_payload = json.dumps({
+                "projectId": self.project["project_id"],
+                "title": "Stale CLI Dispatch",
+                "discussionId": disc_stale,
+                "discussionStateSeq": t1_seq,
+                "cards": [_card("cli1", role="dsh", path="src/cli1.py")],
+            }).encode("utf-8")
+            conn.request("POST", "/api/cli/dispatch", body=cli_payload, headers={
+                "Content-Type": "application/json",
+                "X-TeamUp-CLI-Token": self.app.cli_token,
+            })
+            resp = conn.getresponse()
+            cli_body = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 409)
+            self.assertEqual(cli_body["code"], "discussion_state_stale")
+        finally:
+            conn.close()
+
+        self.assertEqual(self.store.list_runs(project_id=self.project["project_id"]), [])
+
+        # Submitting with current seq=2 succeeds
+        st_fresh, body_fresh = self._request(
+            "POST", "/api/drafts/propose",
+            {"projectId": self.project["project_id"], "title": "Fresh Draft", "plan": {"dsh": "后端"}},
+            extra_headers={"X-TeamUp-Discussion-Id": disc_stale, "X-TeamUp-Discussion-Seq": "2"},
+        )
+        self.assertEqual(st_fresh, 200)
+        self.store.cancel_run(body_fresh["taskRef"])
+
+        # P1-2: Bakeoff rejects dependsOn smuggling and overlapping paths independently of normal DAG rules
+        st_dep, body_dep = self._request("POST", "/api/drafts/propose", {
+            "projectId": self.project["project_id"],
+            "title": "比稿：依赖走私测试",
+            "taskKind": "bakeoff",
+            "cards": [
+                {"cardId": "card-dsh", "title": "dsh", "summary": "a", "paths": ["docs/p.md"], "eligibleRoles": ["dsh"]},
+                {"cardId": "card-opencode", "title": "oc", "summary": "b", "paths": ["docs/p.md"], "eligibleRoles": ["opencode"], "dependsOn": ["card-dsh"]},
+            ],
+        })
+        self.assertEqual(st_dep, 400)
+        self.assertEqual(body_dep["code"], "invalid_bakeoff_dependencies")
+
+        st_ov, body_ov = self._request("POST", "/api/drafts/propose", {
+            "projectId": self.project["project_id"],
+            "title": "比稿：路径重叠测试",
+            "taskKind": "bakeoff",
+            "cards": [
+                {"cardId": "card-dsh", "title": "dsh", "summary": "a", "paths": ["docs/"], "eligibleRoles": ["dsh"]},
+                {"cardId": "card-opencode", "title": "oc", "summary": "b", "paths": ["docs/p.md"], "eligibleRoles": ["opencode"]},
+            ],
+        })
+        self.assertEqual(st_ov, 409)
+        self.assertEqual(body_ov["code"], "bakeoff_write_paths_overlap")
+
+        # P2: _lead_session_gen stays bounded <= 128 across 135 distinct discussions while preserving in-flight keys
+        entered_inf = threading.Event()
+        release_inf = threading.Event()
+
+        def _inf_discusser(prompt: str, ctx: dict[str, object]) -> dict[str, object]:
+            if "INFLIGHT_HOLD" in prompt:
+                entered_inf.set()
+                release_inf.wait(timeout=30.0)
+            return {"reply": "ok", "readyToDispatch": True}
+
+        self.app.lead_discusser = _inf_discusser
+        inf_out: list[tuple[int, dict[str, object]]] = []
+        th_inf = threading.Thread(
+            target=lambda: inf_out.append(self._request("POST", "/api/lead/discuss", {
+                "messages": [{"role": "user", "content": "INFLIGHT_HOLD"}],
+                "project_id": self.project["project_id"],
+                "discussion_id": "disc-inflight-pinned",
+            })),
+            daemon=True,
+        )
+        th_inf.start()
+        self.assertTrue(entered_inf.wait(timeout=3.0))
+
+        for i in range(135):
+            st_i, _ = self._request("POST", "/api/lead/discuss", {
+                "messages": [{"role": "user", "content": f"讨论主题 {i}"}],
+                "project_id": self.project["project_id"],
+                "discussion_id": f"disc-cap-{i:03d}",
+            })
+            self.assertEqual(st_i, 200)
+
+        inf_key = (self.project["project_id"], "", "disc-inflight-pinned", "discuss", "codex")
+        with self.app._lead_session_lock:
+            self.assertIn(inf_key, self.app._lead_session_gen)
+            self.assertLessEqual(len(self.app._lead_session_gen), 129)
+
+        release_inf.set()
+        th_inf.join(timeout=5.0)
+        self.assertEqual(inf_out[0][0], 200)
+        with self.app._lead_session_lock:
+            self.assertLessEqual(len(self.app._lead_session_gen), 128)
+            self.assertEqual(self.app._lead_session_inflight, {})
+
+    def test_codex_r3_regressions_js_stale_seq_cli_bakeoff_and_unknown_source(self) -> None:
+        import subprocess
+
+        self.app.enable_local_lead_cli = False
+
+        def _cli_post(payload: dict[str, object], extra_headers: dict[str, str] | None = None) -> tuple[int, dict[str, object]]:
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "X-TeamUp-CLI-Token": self.app.cli_token,
+                }
+                if extra_headers:
+                    hdrs.update(extra_headers)
+                conn.request("POST", "/api/cli/dispatch", body=json.dumps(payload).encode("utf-8"), headers=hdrs)
+                resp = conn.getresponse()
+                return int(resp.status), json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+
+        # P1-2: CLI bakeoff enforces distinct participants & zero dependsOn in BOTH dryRun and real commit
+        same_role_spec = {
+            "title": "CLI Single-Role Bakeoff",
+            "bakeoff": {"enabled": True},
+            "cards": [
+                _card("b1", role="dsh", path="docs/proposals/a.md"),
+                _card("b2", role="dsh", path="docs/proposals/b.md"),
+            ],
+        }
+        for dry_flag in (True, False):
+            st, body = _cli_post({"projectId": self.project["project_id"], "dryRun": dry_flag, "spec": same_role_spec})
+            self.assertEqual(st, 400, f"dryRun={dry_flag} body={body}")
+            self.assertEqual(body["code"], "invalid_bakeoff_participants")
+
+        dep_bakeoff_spec = {
+            "title": "CLI Dependent Bakeoff",
+            "bakeoff": {"enabled": True},
+            "cards": [
+                _card("b1", role="dsh", path="docs/proposals/a.md"),
+                {**_card("b2", role="opencode", path="docs/proposals/b.md"), "dependsOn": ["b1"]},
+            ],
+        }
+        for dry_flag in (True, False):
+            st, body = _cli_post({"projectId": self.project["project_id"], "dryRun": dry_flag, "spec": dep_bakeoff_spec})
+            self.assertEqual(st, 400, f"dryRun={dry_flag} body={body}")
+            self.assertEqual(body["code"], "invalid_bakeoff_dependencies")
+
+        # R4 P1: Top-level taskKind='bakeoff' matches identically between dryRun and real commit (valid, invalid, conflicting)
+        top_invalid_cards = [
+            _card("tb1", role="dsh", path="docs/proposals/tb1.md"),
+            _card("tb2", role="dsh", path="docs/proposals/tb2.md"),
+        ]
+        for dry_flag in (True, False):
+            st, body = _cli_post({
+                "projectId": self.project["project_id"],
+                "taskKind": "bakeoff",
+                "dryRun": dry_flag,
+                "cards": top_invalid_cards,
+            })
+            self.assertEqual(st, 400, f"top invalid dryRun={dry_flag} body={body}")
+            self.assertEqual(body["code"], "invalid_bakeoff_participants")
+
+        top_valid_cards = [
+            _card("tv1", role="dsh", path="docs/proposals/tv1.md"),
+            _card("tv2", role="opencode", path="docs/proposals/tv2.md"),
+        ]
+        st_tdry, body_tdry = _cli_post({
+            "projectId": self.project["project_id"],
+            "taskKind": "bakeoff",
+            "dryRun": True,
+            "cards": top_valid_cards,
+        })
+        self.assertEqual(st_tdry, 200, body_tdry)
+        st_tcom, body_tcom = _cli_post({
+            "projectId": self.project["project_id"],
+            "taskKind": "bakeoff",
+            "dryRun": False,
+            "cards": top_valid_cards,
+        })
+        self.assertEqual(st_tcom, 200, body_tcom)
+        tv_ref = body_tcom["taskRef"]
+        tv_detail = self.store.get_run_detail(tv_ref)
+        self.assertTrue(tv_detail["bakeoff"]["enabled"])
+        st_tsyn, body_tsyn = self._request("POST", "/api/lead/bakeoff-summary", {"task_ref": tv_ref})
+        self.assertEqual(st_tsyn, 200, body_tsyn)
+        self.assertEqual(set(body_tsyn["bakeoff"]["participants"]), {"dsh", "opencode"})
+        self.store.cancel_run(tv_ref)
+
+        for conflict_payload in (
+            {"projectId": self.project["project_id"], "taskKind": "bakeoff", "spec": {"taskKind": "dispatch"}, "cards": top_valid_cards},
+            {"projectId": self.project["project_id"], "taskKind": "bakeoff", "spec": {"bakeoff": {"enabled": False}}, "cards": top_valid_cards},
+            {"projectId": self.project["project_id"], "taskKind": "dispatch", "spec": {"bakeoff": {"enabled": True}}, "cards": top_valid_cards},
+        ):
+            for dry_flag in (True, False):
+                st_c, body_c = _cli_post({**conflict_payload, "dryRun": dry_flag})
+                self.assertEqual(st_c, 400, f"conflict dryRun={dry_flag} body={body_c}")
+                self.assertEqual(body_c["code"], "conflicting_task_kind")
+
+        # P2: Unknown source discussion with positive Seq -> 409 discussion_state_stale;
+        # scope-only with Seq -> 400 invalid_discussion_id;
+        # known source + unpersisted child scope + matching Seq -> 200 ok.
+        st_unk, body_unk = self._request(
+            "POST", "/api/drafts/propose",
+            {"projectId": self.project["project_id"], "title": "Unknown Source", "plan": {"dsh": "后端"}},
+            extra_headers={"X-TeamUp-Discussion-Id": "disc-never-existed", "X-TeamUp-Discussion-Seq": "2"},
+        )
+        self.assertEqual(st_unk, 409)
+        self.assertEqual(body_unk["code"], "discussion_state_stale")
+
+        st_sc_only, body_sc_only = self._request(
+            "POST", "/api/drafts/propose",
+            {"projectId": self.project["project_id"], "title": "Scope Only Seq", "plan": {"dsh": "后端"}},
+            extra_headers={"X-TeamUp-Discussion-Scope": "disc-only-scope", "X-TeamUp-Discussion-Seq": "1"},
+        )
+        self.assertEqual(st_sc_only, 400)
+        self.assertEqual(body_sc_only["code"], "invalid_discussion_id")
+
+        disc_known = "disc-known-src-r3"
+        st_d1, r_d1 = self._request("POST", "/api/lead/discuss", {
+            "messages": [{"role": "user", "content": "实现缓存模块，现在可以派工"}],
+            "project_id": self.project["project_id"],
+            "discussion_id": disc_known,
+        })
+        self.assertEqual(st_d1, 200)
+        self.assertEqual(r_d1["discussion"]["discussionState"]["stateSeq"], 1)
+
+        st_child_ok, body_child_ok = self._request(
+            "POST", "/api/drafts/propose",
+            {"projectId": self.project["project_id"], "title": "Known Source + Fresh Child Scope", "plan": {"dsh": "后端"}},
+            extra_headers={
+                "X-TeamUp-Discussion-Id": disc_known,
+                "X-TeamUp-Discussion-Scope": "disc-child-unpersisted-01",
+                "X-TeamUp-Discussion-Seq": "1",
+            },
+        )
+        self.assertEqual(st_child_ok, 200)
+        self.store.cancel_run(body_child_ok["taskRef"])
+
+        # P1-1: Real workbench.js stale response handling via Node.js -> late seq=1 response keeps stateSeq=1 & blocked
+        # even when seq=2 already applied, and submitting with child scope fails with 409 discussion_state_stale.
+        st_d2, r_d2 = self._request("POST", "/api/lead/discuss", {
+            "messages": [
+                {"role": "user", "content": "实现缓存模块，现在可以派工"},
+                {"role": "user", "content": "必须保留 LEGACY-AUDIT-OUTPUT，现在可以派工"},
+            ],
+            "project_id": self.project["project_id"],
+            "discussion_id": disc_known,
+        })
+        self.assertEqual(st_d2, 200)
+        self.assertEqual(r_d2["discussion"]["discussionState"]["stateSeq"], 2)
+
+        wb_src = (REPO / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+        # Extract real applyDiscussionStateToTask function and verify late seq=1 response projection
+        start_fn = wb_src.index("function applyDiscussionStateToTask(")
+        end_fn = wb_src.index("\n  function ", start_fn + 1)
+        fn_src = wb_src[start_fn:end_fn]
+        # Verify workbench.js response handler preserves responseStateSeq and computes isStaleResponse
+        self.assertIn("const responseStateSeq =", wb_src)
+        self.assertIn("const isStaleResponse =", wb_src)
+        self.assertIn("stateSeq: responseStateSeq,", wb_src)
+
+        node_script = (
+            fn_src + "\n"
+            "const disc1 = " + json.dumps(r_d1["discussion"], ensure_ascii=False) + ";\n"
+            "const disc2 = " + json.dumps(r_d2["discussion"], ensure_ascii=False) + ";\n"
+            "const sentTask = { id: 't1', discussionId: disc1.discussionState.discussionId, discussionStates: {}, discussionState: null, events: [] };\n"
+            "applyDiscussionStateToTask(sentTask, disc2.discussionState, { discussionId: disc2.discussionState.discussionId, stateSeq: disc2.discussionState.stateSeq });\n"
+            "const incomingDiscState = disc1.discussionState;\n"
+            "const responseStateSeq = Number.isInteger(incomingDiscState.stateSeq) && incomingDiscState.stateSeq > 0 ? incomingDiscState.stateSeq : 0;\n"
+            "const appliedDiscState = applyDiscussionStateToTask(sentTask, incomingDiscState, { discussionId: incomingDiscState.discussionId, stateSeq: responseStateSeq }) || incomingDiscState;\n"
+            "const latestAppliedSeq = Number.isInteger(appliedDiscState.stateSeq) ? appliedDiscState.stateSeq : 0;\n"
+            "const isStaleResponse = Boolean(responseStateSeq > 0 && latestAppliedSeq > responseStateSeq);\n"
+            "const cardBlocked = Boolean(appliedDiscState.dispatchLocked || incomingDiscState.dispatchLocked || isStaleResponse);\n"
+            "console.log(JSON.stringify({ responseStateSeq, latestAppliedSeq, isStaleResponse, cardBlocked }));\n"
+        )
+        cp = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=True)
+        js_out = json.loads(cp.stdout.strip())
+        self.assertEqual(js_out["responseStateSeq"], 1)
+        self.assertEqual(js_out["latestAppliedSeq"], 2)
+        self.assertTrue(js_out["isStaleResponse"])
+        self.assertTrue(js_out["cardBlocked"])
+
+        # Even if a stale seq=1 card were submitted with child scope, server rejects 409 discussion_state_stale
+        st_stale_sub, body_stale_sub = self._request(
+            "POST", "/api/drafts/propose",
+            {"projectId": self.project["project_id"], "title": "Stale Card Submit", "plan": {"dsh": "后端"}},
+            extra_headers={
+                "X-TeamUp-Discussion-Id": disc_known,
+                "X-TeamUp-Discussion-Scope": "disc-child-unpersisted-02",
+                "X-TeamUp-Discussion-Seq": str(js_out["responseStateSeq"]),
+            },
+        )
+        self.assertEqual(st_stale_sub, 409)
+        self.assertEqual(body_stale_sub["code"], "discussion_state_stale")
 
 
 if __name__ == "__main__":

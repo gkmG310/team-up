@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 import uuid
 
 from trisession.dispatch_spec import normalize_exclusive_path, paths_overlap
@@ -286,12 +286,25 @@ CREATE TABLE IF NOT EXISTS telemetry_events (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS discussion_states (
+    project_id TEXT NOT NULL,
+    discussion_id TEXT NOT NULL,
+    task_ref TEXT NOT NULL DEFAULT '',
+    is_explicit INTEGER NOT NULL DEFAULT 1,
+    state_seq INTEGER NOT NULL DEFAULT 0,
+    state_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(project_id, discussion_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_id, archived, deleted);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, run_id);
 CREATE INDEX IF NOT EXISTS idx_dispatches_task ON dispatches(run_id, card_id, attempt);
 CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_ref, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_ref, id);
 CREATE INDEX IF NOT EXISTS idx_telemetry_events_created_at ON telemetry_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_discussion_states_disc_id ON discussion_states(discussion_id);
+CREATE INDEX IF NOT EXISTS idx_discussion_states_updated ON discussion_states(updated_at DESC);
 """
 
 
@@ -509,6 +522,225 @@ class TeamUpStore:
                 (key, _json_dumps(value), utcnow()),
             )
 
+    # ── Discussion State Persistence (leadDiscuss / lock enforcement) ─────────
+
+    def begin_discussion_ingress(
+        self,
+        *,
+        project_id: str,
+        task_ref: str,
+        discussion_id: str,
+        messages: list[dict[str, str]],
+        client_state: dict[str, Any] | None = None,
+        has_explicit_disc_id: bool = False,
+    ) -> tuple[int, dict[str, Any] | None, dict[str, Any], bool]:
+        """Atomically fold and persist discussion lock/constraints before invoking slow Lead CLI."""
+        from trisession.lead_router import advance_discussion_state
+
+        pid = str(project_id or "proj-default").strip() or "proj-default"
+        tref = str(task_ref or "").strip()
+        did = str(discussion_id or "").strip()
+        explicit_flag = 1 if has_explicit_disc_id else 0
+        now = utcnow()
+        with self._tx() as (conn, _):
+            if has_explicit_disc_id and did:
+                owner = conn.execute(
+                    "SELECT project_id FROM discussion_states WHERE discussion_id = ? AND is_explicit = 1 LIMIT 1",
+                    (did,),
+                ).fetchone()
+                if owner and str(owner["project_id"]) != pid:
+                    raise StoreError("project_id_mismatch", "讨论标识与所属项目不匹配", status=409)
+            row = conn.execute(
+                "SELECT task_ref, is_explicit, state_seq, state_json FROM discussion_states "
+                "WHERE project_id = ? AND discussion_id = ?",
+                (pid, did),
+            ).fetchone()
+            prev_seq = int(row["state_seq"]) if row else 0
+            prev_tref = str(row["task_ref"] or "") if row else ""
+            prev_explicit = int(row["is_explicit"]) if row else 0
+            stored_state = _json_loads(row["state_json"], None) if row else None
+            prev_locked = bool(stored_state.get("dispatchLocked")) if isinstance(stored_state, dict) else False
+
+            effective_prior: dict[str, Any] | None = None
+            if isinstance(stored_state, dict):
+                effective_prior = {
+                    "dispatchLocked": bool(stored_state.get("dispatchLocked")),
+                    "constraints": list(stored_state.get("constraints") or []),
+                    "pinnedGoal": str(stored_state.get("pinnedGoal") or ""),
+                }
+                if isinstance(client_state, dict):
+                    if client_state.get("dispatchLocked") is True:
+                        effective_prior["dispatchLocked"] = True
+                    for c in client_state.get("constraints") or []:
+                        if isinstance(c, str) and c and c not in effective_prior["constraints"] and len(effective_prior["constraints"]) < 24:
+                            effective_prior["constraints"].append(c)
+                    if not effective_prior["pinnedGoal"] and isinstance(client_state.get("pinnedGoal"), str):
+                        effective_prior["pinnedGoal"] = client_state["pinnedGoal"][:120]
+            elif isinstance(client_state, dict):
+                # Without a persisted server state, a client may only strengthen lock (True),
+                # NEVER pass dispatchLocked=False to skip scanning earlier turns in messages.
+                prior_seed: dict[str, Any] = {
+                    "constraints": list(client_state.get("constraints") or [])[:24],
+                    "pinnedGoal": str(client_state.get("pinnedGoal") or "")[:120],
+                }
+                if client_state.get("dispatchLocked") is True:
+                    prior_seed["dispatchLocked"] = True
+                if prior_seed["constraints"] or prior_seed["pinnedGoal"] or prior_seed.get("dispatchLocked"):
+                    effective_prior = prior_seed
+
+            folded = advance_discussion_state(effective_prior, messages)
+            next_seq = prev_seq + 1
+            next_tref = tref or prev_tref
+            next_explicit = 1 if (explicit_flag or prev_explicit) else 0
+            conn.execute(
+                "INSERT INTO discussion_states(project_id, discussion_id, task_ref, is_explicit, state_seq, state_json, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(project_id, discussion_id) DO UPDATE SET "
+                "task_ref=excluded.task_ref, is_explicit=excluded.is_explicit, "
+                "state_seq=excluded.state_seq, state_json=excluded.state_json, updated_at=excluded.updated_at",
+                (pid, did, next_tref, next_explicit, next_seq, _json_dumps(folded), now),
+            )
+            return next_seq, effective_prior, folded, prev_locked
+
+    def finalize_discussion_state(
+        self,
+        *,
+        project_id: str,
+        task_ref: str,
+        discussion_id: str,
+        ingress_seq: int,
+        folded_state: dict[str, Any],
+        has_explicit_disc_id: bool = False,
+    ) -> tuple[int, dict[str, Any], bool]:
+        """Reconcile against any newer concurrent turn so stale replies never overwrite newer lock state."""
+        pid = str(project_id or "proj-default").strip() or "proj-default"
+        did = str(discussion_id or "").strip()
+        with self._read() as conn:
+            if has_explicit_disc_id and did:
+                owner = conn.execute(
+                    "SELECT project_id FROM discussion_states WHERE discussion_id = ? AND is_explicit = 1 LIMIT 1",
+                    (did,),
+                ).fetchone()
+                if owner and str(owner["project_id"]) != pid:
+                    raise StoreError("project_id_mismatch", "讨论标识与所属项目不匹配", status=409)
+            row = conn.execute(
+                "SELECT state_seq, state_json FROM discussion_states "
+                "WHERE project_id = ? AND discussion_id = ?",
+                (pid, did),
+            ).fetchone()
+            if row and int(row["state_seq"]) > int(ingress_seq):
+                cur_state = _json_loads(row["state_json"], folded_state)
+                if not isinstance(cur_state, dict):
+                    cur_state = dict(folded_state)
+                return int(row["state_seq"]), cur_state, True
+            return int(ingress_seq), dict(folded_state), False
+
+    def _assert_discussion_unlocked_conn(
+        self,
+        conn: sqlite3.Connection,
+        project_id: str,
+        discussion_ids: Iterable[str],
+        *,
+        expected_state_seq: int | None = None,
+    ) -> None:
+        pid = str(project_id or "proj-default").strip() or "proj-default"
+        clean_ids = list(dict.fromkeys(str(d or "").strip() for d in discussion_ids if str(d or "").strip()))
+        if not clean_ids:
+            return
+        primary_did = clean_ids[0]
+        for did in clean_ids:
+            foreign = conn.execute(
+                "SELECT project_id FROM discussion_states "
+                "WHERE discussion_id = ? AND is_explicit = 1 AND project_id != ? LIMIT 1",
+                (did, pid),
+            ).fetchone()
+            if foreign:
+                raise StoreError("project_id_mismatch", "讨论标识与所属项目不匹配", status=409)
+            row = conn.execute(
+                "SELECT state_seq, state_json FROM discussion_states WHERE project_id = ? AND discussion_id = ?",
+                (pid, did),
+            ).fetchone()
+            if row:
+                st = _json_loads(row["state_json"], {})
+                if isinstance(st, dict) and st.get("dispatchLocked") is True:
+                    raise StoreError(
+                        "discussion_dispatch_locked",
+                        "当前讨论已锁定暂不派工，请先在讨论中解除限制后再提交",
+                        status=409,
+                        details={"discussionId": did},
+                    )
+                if expected_state_seq is not None and did == primary_did:
+                    cur_seq = int(row["state_seq"])
+                    if cur_seq != int(expected_state_seq):
+                        raise StoreError(
+                            "discussion_state_stale",
+                            "讨论已有较新轮次或约束更新，请基于最新讨论回复重新派工",
+                            status=409,
+                            details={
+                                "discussionId": did,
+                                "expectedStateSeq": int(expected_state_seq),
+                                "currentStateSeq": cur_seq,
+                            },
+                        )
+            elif expected_state_seq is not None and did == primary_did:
+                raise StoreError(
+                    "discussion_state_stale",
+                    "未找到对应的来源讨论状态，请基于最新讨论回复重新派工",
+                    status=409,
+                    details={
+                        "discussionId": did,
+                        "expectedStateSeq": int(expected_state_seq),
+                        "currentStateSeq": 0,
+                    },
+                )
+
+    def assert_discussion_unlocked(
+        self,
+        project_id: str,
+        discussion_ids: Iterable[str],
+        *,
+        expected_state_seq: int | None = None,
+    ) -> None:
+        """Fail closed if any referenced discussion belongs to another project, is locked, or is stale."""
+        clean_ids = [str(d or "").strip() for d in discussion_ids if str(d or "").strip()]
+        if not clean_ids:
+            return
+        with self._read() as conn:
+            self._assert_discussion_unlocked_conn(
+                conn, project_id, clean_ids, expected_state_seq=expected_state_seq,
+            )
+
+    def list_discussion_states(self, *, project_id: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        pid = str(project_id or "").strip()
+        with self._read() as conn:
+            if pid:
+                rows = conn.execute(
+                    "SELECT project_id, task_ref, discussion_id, state_seq, state_json "
+                    "FROM discussion_states WHERE project_id = ? ORDER BY updated_at DESC LIMIT ?",
+                    (pid, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT project_id, task_ref, discussion_id, state_seq, state_json "
+                    "FROM discussion_states ORDER BY updated_at DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                st = _json_loads(r["state_json"], {})
+                if not isinstance(st, dict):
+                    continue
+                did = str(r["discussion_id"])
+                seq = int(r["state_seq"])
+                out.append({
+                    "projectId": str(r["project_id"]),
+                    "taskId": str(r["task_ref"]),
+                    "discussionId": did,
+                    "stateSeq": seq,
+                    "discussionState": {**st, "discussionId": did, "stateSeq": seq},
+                })
+            return out
+
     # ── Projects ───────────────────────────────────────────────────────────────
 
     def _project_dict(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -641,7 +873,13 @@ class TeamUpStore:
 
     # ── Runs & Tasks (DAG + exclusive_paths) ───────────────────────────────────
 
-    def _validate_dag_and_paths(self, cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _validate_dag_and_paths(
+        self,
+        cards: list[dict[str, Any]],
+        *,
+        is_bakeoff: bool = False,
+        bakeoff_lead_role: str = "codex",
+    ) -> list[dict[str, Any]]:
         if not isinstance(cards, list) or not cards:
             raise StoreError("invalid_cards", "至少需要 1 张工作卡")
         normalized: list[dict[str, Any]] = []
@@ -699,6 +937,9 @@ class TeamUpStore:
                 "maxAttempts": max_att,
             })
 
+        if is_bakeoff:
+            self._validate_bakeoff_cards(normalized, lead_role=bakeoff_lead_role)
+
         # Check dependsOn references + cycle detection (Kahn's algorithm)
         indeg: dict[str, int] = {c["cardId"]: 0 for c in normalized}
         adj: dict[str, list[str]] = {c["cardId"]: [] for c in normalized}
@@ -746,6 +987,53 @@ class TeamUpStore:
                     )
         return normalized
 
+    def _validate_bakeoff_cards(
+        self,
+        norm_cards: list[dict[str, Any]],
+        *,
+        lead_role: str = "codex",
+    ) -> dict[str, Any]:
+        """Validate strict cross-role independence, non-overlapping paths, and zero dependencies for bakeoff runs."""
+        eff_lead = str(lead_role or "codex").strip().lower()
+        if len(norm_cards) < 2:
+            raise StoreError("bakeoff_requires_at_least_two_participants", "多端比稿至少需要 2 个参与端", status=400)
+        participants: list[str] = []
+        proposal_paths: dict[str, list[str]] = {}
+        for c in norm_cards:
+            if c["dependsOn"]:
+                raise StoreError(
+                    "invalid_bakeoff_dependencies",
+                    f"比稿卡片 {c['cardId']} 必须相互独立，禁止声明 dependsOn 依赖",
+                    status=400,
+                    details={"cardId": c["cardId"], "dependsOn": c["dependsOn"]},
+                )
+            if not c["paths"] or any(p == "*" for p in c["paths"]):
+                raise StoreError("invalid_bakeoff_paths", "比稿任务每个参与端必须声明独立的提案文件路径", status=400)
+            c_roles = c.get("eligibleRoles") or []
+            if len(c_roles) != 1:
+                raise StoreError("invalid_bakeoff_participants", "比稿任务每张卡必须对应唯一且受支持的执行端", status=400)
+            r0 = str(c_roles[0]).strip().lower()
+            if r0 not in SUPPORTED_ROLES or r0 == eff_lead or r0 in participants:
+                raise StoreError("invalid_bakeoff_participants", f"无效或重复的比稿参与端: {r0}", status=400)
+            participants.append(r0)
+            proposal_paths[r0] = list(c["paths"])
+        if len(participants) < 2:
+            raise StoreError("bakeoff_requires_at_least_two_participants", "多端比稿至少需要 2 个不同的参与端", status=400)
+        for i in range(len(norm_cards)):
+            for j in range(i + 1, len(norm_cards)):
+                if _path_lists_overlap(norm_cards[i]["paths"], norm_cards[j]["paths"]):
+                    raise StoreError(
+                        "bakeoff_write_paths_overlap",
+                        f"比稿卡片 {norm_cards[i]['cardId']} 与 {norm_cards[j]['cardId']} 的提案路径存在重叠",
+                        status=409,
+                        details={"cards": [norm_cards[i]["cardId"], norm_cards[j]["cardId"]]},
+                    )
+        return {
+            "enabled": True,
+            "participants": participants,
+            "proposalPaths": proposal_paths,
+        }
+
     def create_run(
         self,
         *,
@@ -761,8 +1049,17 @@ class TeamUpStore:
         spec: dict[str, Any] | None = None,
         model_overrides: dict[str, str] | None = None,
         effort_overrides: dict[str, str] | None = None,
+        discussion_ids: Iterable[str] | None = None,
+        expected_discussion_seq: int | None = None,
     ) -> dict[str, Any]:
-        norm_cards = self._validate_dag_and_paths(cards)
+        is_bakeoff = isinstance(spec, dict) and (
+            str(spec.get("taskKind") or "").strip().lower() == "bakeoff"
+            or (isinstance(spec.get("bakeoff"), dict) and spec["bakeoff"].get("enabled") is True)
+        )
+        norm_cards = self._validate_dag_and_paths(cards, is_bakeoff=is_bakeoff, bakeoff_lead_role=lead_role)
+        if is_bakeoff:
+            validated_bakeoff = self._validate_bakeoff_cards(norm_cards, lead_role=lead_role)
+            spec = {**(spec or {}), "taskKind": "bakeoff", "bakeoff": validated_bakeoff}
         top_models = dict(model_overrides or {})
         top_efforts = dict(effort_overrides or {})
         if top_models or top_efforts:
@@ -792,6 +1089,12 @@ class TeamUpStore:
             existing = conn.execute("SELECT task_ref FROM runs WHERE request_id = ?", (req_id,)).fetchone()
             if existing:
                 return self._project_run_detail_conn(conn, existing["task_ref"])
+
+            # Atomic discussion lock, project ownership & stateSeq freshness check in the same write transaction
+            if discussion_ids:
+                self._assert_discussion_unlocked_conn(
+                    conn, project_id, discussion_ids, expected_state_seq=expected_discussion_seq,
+                )
 
             # Cross-run exclusive_paths conflict check (includes unmerged passed cards in ready_to_accept/running)
             active_tasks = conn.execute(
@@ -2067,7 +2370,11 @@ class TeamUpStore:
                     "status": c["status"],
                     "attempt": c["attempt"],
                 }
-        return {
+        spec_obj = _json_loads(run["spec_json"], {})
+        if not isinstance(spec_obj, dict):
+            spec_obj = {}
+        bakeoff_meta = spec_obj.get("bakeoff") if isinstance(spec_obj.get("bakeoff"), dict) else None
+        out_detail: dict[str, Any] = {
             "runId": run["run_id"],
             "taskRef": run["task_ref"],
             "projectId": run["project_id"],
@@ -2111,6 +2418,10 @@ class TeamUpStore:
             "createdAt": run["created_at"],
             "updatedAt": run["updated_at"],
         }
+        if bakeoff_meta and bakeoff_meta.get("enabled") is True:
+            out_detail["taskKind"] = "bakeoff"
+            out_detail["bakeoff"] = bakeoff_meta
+        return out_detail
 
     def get_retry_failed_spec(self, ref: str) -> dict[str, Any]:
         with self._read() as conn:

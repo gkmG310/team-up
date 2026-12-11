@@ -1507,6 +1507,13 @@
             eventSeq: evSeq,
           });
         }
+        const isStaleEvent = Boolean(
+          evStateSeq > 0
+          && syncedState
+          && Number.isInteger(syncedState.stateSeq)
+          && syncedState.stateSeq > evStateSeq
+        );
+        const isLockedEvent = Boolean(syncedState?.dispatchLocked || meta.discussionState?.dispatchLocked);
         task.events.push({
           kind: "lead-discuss",
           reply: text,
@@ -1519,12 +1526,12 @@
           stateSeq: evStateSeq,
           suggestedRoles: suggested,
           selectedRoles: [...suggested],
-          bakeoffSuggested: Boolean(meta.bakeoffSuggested),
-          readyToDispatch: Boolean(meta.readyToDispatch),
+          bakeoffSuggested: Boolean(meta.bakeoffSuggested) && !isLockedEvent && !isStaleEvent,
+          readyToDispatch: Boolean(meta.readyToDispatch) && !isLockedEvent && !isStaleEvent,
           discussionState: meta.discussionState || syncedState || null,
           warnings: Array.isArray(meta.warnings) ? meta.warnings : [],
-          bakeoffDraft: meta.bakeoffDraft || null,
-          dispatchDraft: meta.dispatchDraft || null,
+          bakeoffDraft: (isLockedEvent || isStaleEvent) ? null : (meta.bakeoffDraft || null),
+          dispatchDraft: (isLockedEvent || isStaleEvent) ? null : (meta.dispatchDraft || null),
         });
         return true;
       }
@@ -3198,6 +3205,7 @@
     focusedRole = "";
     status.textContent = "";
     const targetTask = findActiveTask();
+    syncComposerModeForTask(targetTask);
     reviewRequestSeq += 1;
     if (reviewRunBtn) reviewRunBtn.disabled = latestOpsCard?.capabilities?.reviewCommittee?.wired === false;
     if (reviewStatus) reviewStatus.textContent = "";
@@ -4758,12 +4766,21 @@
     discuss: "和主控讨论方案细节、技术选型或拆单边界（只读不改文件）…",
     bakeoff: "描述比稿主题，主控将安排多端写入各自独立方案文件以便对比…",
   };
+  let lastComposerMode = composerModeSelect?.value || "discuss";
+  function syncModePlaceholder() {
+    if (!composerModeSelect || !message) return;
+    const m = composerModeSelect.value || "dispatch";
+    if (composerModePlaceholders[m]) message.placeholder = composerModePlaceholders[m];
+  }
+  function syncComposerModeForTask(task) {
+    if (!composerModeSelect) return;
+    const isLive = Boolean(task && (task.kind === "live" || task.liveTaskId));
+    const nextMode = isLive ? "dispatch" : "discuss";
+    composerModeSelect.value = nextMode;
+    lastComposerMode = nextMode;
+    syncModePlaceholder();
+  }
   if (composerModeSelect && message) {
-    let lastComposerMode = composerModeSelect.value || "dispatch";
-    const syncModePlaceholder = () => {
-      const m = composerModeSelect.value || "dispatch";
-      if (composerModePlaceholders[m]) message.placeholder = composerModePlaceholders[m];
-    };
     composerModeSelect.addEventListener("change", () => {
       const nextMode = composerModeSelect.value || "dispatch";
       if (nextMode !== lastComposerMode) {
@@ -6359,7 +6376,7 @@
         body.append(head, node("p", ev.reply || "", "chat-text lead-discuss-reply"));
 
         const lead = ev.leadRole || ev.bakeoffDraft?.leadRole || "codex";
-        const selectableRoles = ["dsh", "kimicode", "opencode", "kimiwork", "antigravity", "codex"].filter(r => r !== lead);
+        const selectableRoles = ["dsh", "kimicode", "opencode", "zcode", "antigravity", "codex"].filter(r => r !== lead);
         const selected = (Array.isArray(ev.selectedRoles) ? ev.selectedRoles : [])
           .filter((r) => selectableRoles.includes(r));
         ev.selectedRoles = selected;
@@ -6386,9 +6403,15 @@
         const cardDiscId = ev.discussionId || ev.discussionState?.discussionId || task.discussionId || "_default";
         const discStateById = task.discussionStates?.[cardDiscId] || null;
         const isLockedByLatest = Boolean(discStateById ? discStateById.dispatchLocked : task.discussionState?.dispatchLocked);
-        const isReady = ev.readyToDispatch !== false && !ev.discussionState?.dispatchLocked && !isLockedByLatest;
+        const latestStateSeq = Number(discStateById?.stateSeq || task.discussionState?.stateSeq || 0);
+        const cardStateSeq = Number(ev.stateSeq || ev.discussionState?.stateSeq || 0);
+        const isStaleCard = Boolean(cardStateSeq > 0 && latestStateSeq > cardStateSeq);
+        const isReady = ev.readyToDispatch !== false && !ev.discussionState?.dispatchLocked && !isLockedByLatest && !isStaleCard;
         if (!isReady) {
-          acts.append(node("span", "讨论尚未收敛，请补充约束或选择方向后再派工。", "chat-msg-meta"));
+          const waitText = isStaleCard
+            ? "已有更新的讨论结论，请基于最新一条发起派工。"
+            : "讨论尚未收敛，请补充约束或选择方向后再派工。";
+          acts.append(node("span", waitText, "chat-msg-meta"));
         }
         const bakeoffBtn = node("button", "发起比稿", "chat-link-btn is-pill");
         bakeoffBtn.type = "button";
@@ -9755,18 +9778,28 @@
     const scope = origScope
       ? (rolesChanged ? `${origScope}（已调整参与端：${rolesList.join(", ")}）`.slice(0, 2400) : origScope)
       : `多端独立比稿（参与端：${rolesList.join(", ")}；方案隔离互不覆盖）`;
-    return { title, scope, plan, taskKind: "bakeoff", exclusivePaths, ...(lead !== "codex" ? { leadRole: lead } : {}) };
+    return { title, scope, plan, taskKind: "bakeoff", exclusivePaths, leadRole: lead };
   }
 
   function buildDispatchDraftForRoles(ev, selectedRoles) {
     const rolesList = [...new Set((selectedRoles || []).filter((r) => typeof r === "string" && r))];
     const baseTitle = cleanText(ev?.dispatchDraft?.title || ev?.title, "协作任务");
     const basePlan = ev?.dispatchDraft?.plan && typeof ev.dispatchDraft.plan === "object" ? ev.dispatchDraft.plan : {};
+    const basePaths = ev?.dispatchDraft?.exclusivePaths && typeof ev.dispatchDraft.exclusivePaths === "object"
+      ? ev.dispatchDraft.exclusivePaths
+      : null;
     const partial = {};
+    const exclusivePaths = {};
     for (const rId of rolesList) {
       partial[rId] = typeof basePlan[rId] === "string" && basePlan[rId].trim()
         ? basePlan[rId].trim()
         : `完成「${baseTitle}」中属于 ${humanRoleName(rId)} 的分工项`;
+      if (basePaths && basePaths[rId]) {
+        const pList = Array.isArray(basePaths[rId])
+          ? basePaths[rId].filter((p) => typeof p === "string" && p.trim())
+          : (typeof basePaths[rId] === "string" && basePaths[rId].trim() ? [basePaths[rId].trim()] : []);
+        if (pList.length) exclusivePaths[rId] = pList;
+      }
     }
     const lead = ev?.leadRole || "codex";
     if (lead === "antigravity") partial[lead] = "主控汇总各端交回并提交人审";
@@ -9774,7 +9807,8 @@
       title: baseTitle.slice(0, 60),
       scope: cleanText(ev?.dispatchDraft?.scope, ev?.reply || baseTitle).slice(0, 2400),
       plan: lead === "codex" ? autoRoutePlan(ev?.reply || baseTitle, partial) : partial,
-      ...(lead !== "codex" ? { leadRole: lead } : {}),
+      ...(Object.keys(exclusivePaths).length ? { exclusivePaths } : {}),
+      leadRole: lead,
     };
   }
 
@@ -9787,7 +9821,9 @@
       sourceEv?.discussionState?.dispatchLocked
       || (discStateById ? discStateById.dispatchLocked : sourceTask?.discussionState?.dispatchLocked)
     );
-    if (locked) return;
+    const latestSeq = Number(discStateById?.stateSeq || sourceTask?.discussionState?.stateSeq || 0);
+    const cardSeq = Number(sourceEv?.stateSeq || sourceEv?.discussionState?.stateSeq || 0);
+    if (locked || (cardSeq > 0 && latestSeq > cardSeq)) return;
     const frozenDraft = cloneDraftSnapshot(draftObj);
     if (!frozenDraft) return;
     trackUiEvent("draft", "launch", {
@@ -9836,6 +9872,7 @@
       : createTaskInProject(ownerProjectId);
     targetTask.sourceDiscussionTaskId = sourceTask?.id || targetTask.id;
     targetTask.sourceDiscussionId = cardDiscId === "_default" ? "" : cardDiscId;
+    targetTask.sourceDiscussionSeq = cardSeq > 0 ? cardSeq : 0;
     targetTask._draftFingerprint = draftFp;
     targetTask._hasSubmittedDraft = true;
     const sentProjectId = taskOwnerProjectId(targetTask) || activeProjectId;
@@ -10057,11 +10094,17 @@
         const incomingDiscState = (disc.discussionState && typeof disc.discussionState === "object")
           ? disc.discussionState
           : foldDiscussionState(priorDiscussionState, sentUserText);
+        const responseStateSeq = Number.isInteger(incomingDiscState.stateSeq) && incomingDiscState.stateSeq > 0
+          ? incomingDiscState.stateSeq
+          : 0;
         const appliedDiscState = applyDiscussionStateToTask(sentTask, incomingDiscState, {
           discussionId: incomingDiscState.discussionId || sentTask.discussionId,
-          stateSeq: Number.isInteger(incomingDiscState.stateSeq) ? incomingDiscState.stateSeq : 0,
+          stateSeq: responseStateSeq,
           eventSeq: Number.isInteger(discRes.data?.event?.seq) ? discRes.data.event.seq : 0,
         }) || incomingDiscState;
+        const latestAppliedSeq = Number.isInteger(appliedDiscState.stateSeq) ? appliedDiscState.stateSeq : 0;
+        const isStaleResponse = Boolean(responseStateSeq > 0 && latestAppliedSeq > responseStateSeq);
+        const cardBlocked = Boolean(appliedDiscState.dispatchLocked || incomingDiscState.dispatchLocked || isStaleResponse);
         if (sentTask.title === "新任务" && disc.title) sentTask.title = disc.title;
         if (!alreadyRendered) {
           const suggested = Array.isArray(disc.suggestedRoles)
@@ -10075,16 +10118,16 @@
             leadRole: disc.bakeoffDraft?.leadRole || disc.leadRole || "codex",
             mode: disc.mode || mode,
             title: disc.title || "",
-            discussionId: appliedDiscState.discussionId || sentTask.discussionId || "",
-            stateSeq: appliedDiscState.stateSeq || 0,
+            discussionId: incomingDiscState.discussionId || appliedDiscState.discussionId || sentTask.discussionId || "",
+            stateSeq: responseStateSeq,
             suggestedRoles: suggested,
             selectedRoles: [...suggested],
-            bakeoffSuggested: Boolean(disc.bakeoffSuggested),
-            readyToDispatch: Boolean(disc.readyToDispatch) && !appliedDiscState.dispatchLocked,
-            discussionState: appliedDiscState,
+            bakeoffSuggested: Boolean(disc.bakeoffSuggested) && !cardBlocked,
+            readyToDispatch: Boolean(disc.readyToDispatch) && !cardBlocked,
+            discussionState: { ...incomingDiscState, stateSeq: responseStateSeq },
             warnings: Array.isArray(disc.warnings) ? disc.warnings : [],
-            bakeoffDraft: appliedDiscState.dispatchLocked ? null : (disc.bakeoffDraft || null),
-            dispatchDraft: appliedDiscState.dispatchLocked ? null : (disc.dispatchDraft || null),
+            bakeoffDraft: cardBlocked ? null : (disc.bakeoffDraft || null),
+            dispatchDraft: cardBlocked ? null : (disc.dispatchDraft || null),
           });
         }
         sentTask.statusNote = disc.readyToDispatch === false
@@ -10482,8 +10525,13 @@
       if (/^[A-Za-z0-9_.:-]{1,64}$/.test(lockScope) && lockScope !== discRef) {
         postHeaders["X-TeamUp-Discussion-Scope"] = lockScope;
       }
+      const discSeq = Number(task?.sourceDiscussionSeq || 0);
+      if (Number.isInteger(discSeq) && discSeq > 0 && discRef) {
+        postHeaders["X-TeamUp-Discussion-Seq"] = String(discSeq);
+      }
       const wirePlan = { ...(frozenDraft.plan || {}) };
-      if (!frozenDraft.blueprintId && !frozenDraft.leadRole && !wirePlan.codex) {
+      const implicitCodexLead = !frozenDraft.blueprintId && !frozenDraft.leadRole;
+      if (implicitCodexLead && !wirePlan.codex) {
         wirePlan.codex = "统筹复核、集成验证与独立终验";
       }
       const wireDraft = {
@@ -10493,6 +10541,7 @@
       };
       if (frozenDraft.baseCommit) wireDraft.baseCommit = frozenDraft.baseCommit;
       if (frozenDraft.leadRole) wireDraft.leadRole = frozenDraft.leadRole;
+      else if (implicitCodexLead) wireDraft.leadRole = "codex";
       if (frozenDraft.projectId || sentProjectId && sentProjectId !== "proj-default") {
         wireDraft.projectId = frozenDraft.projectId || sentProjectId;
       }
@@ -10539,6 +10588,14 @@
               ? `桌面端 ${humanRoleName(det.busyRole || "")} 已有任务占用（${det.conflictRef || ""}），请调整分工或切回 CLI。`
             : (value.code === "task_paused" || value.code === "unconfirmed_write_lock")
               ? "当前有任务暂停或写锁待核，暂不能起跑。"
+            : value.code === "discussion_dispatch_locked"
+              ? "当前讨论已锁定暂不派工，请先在讨论中解除限制后再提交。"
+            : value.code === "discussion_state_stale"
+              ? "讨论已有更新的约束或轮次，请基于最新讨论回复重新发起派工。"
+            : value.code === "bakeoff_write_paths_overlap"
+              ? "比稿各参与端的提案路径存在重叠，请使用独立路径。"
+            : value.code === "invalid_workspace_repo"
+              ? "当前项目未绑定有效的 Git 仓库，请先切换或创建已绑定仓库的项目。"
             : value.code === "controller_binding_required" ? "请在人工确认窗切换到草案所选主控。"
             : value.code === "blueprint_revision_conflict" ? "蓝图已有更新，请重新核对后提交。"
             : "暂时没能加入队列，请稍后重试。";
@@ -10581,7 +10638,10 @@
       const ownerProj = projects.find((p) => p.id === (taskOwnerProjectId(task) || activeProjectId)) || projects[0];
       const sourceTask = ownerProj?.tasks?.find((t) => t.id === task.sourceDiscussionTaskId) || null;
       if (sourceTask && task.draft) {
-        void launchDraftFromDiscussion(sourceTask, task.draft, true, { discussionId: task.sourceDiscussionId });
+        void launchDraftFromDiscussion(sourceTask, task.draft, true, {
+          discussionId: task.sourceDiscussionId,
+          stateSeq: task.sourceDiscussionSeq,
+        });
         return;
       }
     }

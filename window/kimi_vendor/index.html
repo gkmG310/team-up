@@ -273,18 +273,18 @@
             <section class="workbench-composer todos-composer" aria-label="发布需求或补充要求">
               <form id="teamup-draft" novalidate>
                 <div class="draft-chat">
-                  <label class="sr-only" for="draft-message">说下想做什么，我来安排分工和进度</label>
-                  <textarea id="draft-message" maxlength="2400" rows="2" placeholder="说下想做什么，我来安排分工和进度…"></textarea>
+                  <label class="sr-only" for="draft-message">和主控讨论方案细节、技术选型或拆单边界</label>
+                  <textarea id="draft-message" maxlength="2400" rows="2" placeholder="和主控讨论方案细节、技术选型或拆单边界（只读不改文件）…"></textarea>
                   <p id="draft-status" role="status" aria-live="polite"></p>
                   <button id="draft-mode-help" class="button button-secondary" type="button" hidden>检查成员执行方式</button>
                 </div>
                 <div class="composer-toolbar">
                   <div class="composer-meta">
-                    <div class="composer-mode-control approval-tier-control" hidden>
+                    <div class="composer-mode-control approval-tier-control">
                       <label class="sr-only" for="composer-mode">协作模式</label>
-                      <select id="composer-mode" class="approval-tier-select" title="协作模式" hidden>
+                      <select id="composer-mode" class="approval-tier-select" title="协作模式">
+                        <option value="discuss" selected>方案讨论</option>
                         <option value="dispatch">直接派工</option>
-                        <option value="discuss">方案讨论</option>
                         <option value="bakeoff">多端比稿</option>
                       </select>
                     </div>

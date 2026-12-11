@@ -26,13 +26,53 @@ import uuid
 
 from . import ALL_ROLES, DEPLOYMENT_ID, SUPPORTED_ROLES, VERSION
 from .quota_bridge import QuotaAndModelBridge
-from .runtime import RuntimeAdapter
+from .runtime import RuntimeAdapter, _path_within_allowed
 from .scheduler import DispatchScheduler, terminate_pids
 from .store import StoreError, TeamUpStore, utcnow
 from .telemetry import build_telemetry_summary, record_telemetry_event, render_telemetry_report
+from trisession import lead_router
 
 _HEX64 = re.compile(r"^[a-f0-9]{64}$", re.I)
 _CLI_PROOF_PREFIX = "teamup.cli_session.v1:"
+_DISC_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{4,64}$")
+_TASK_REF_LIKE_RE = re.compile(r"^(?:TASK-[0-9A-F]{8}|T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6})$")
+_MAX_DISCUSS_TURNS = 24
+_MAX_DISCUSS_PAYLOAD_BYTES = 32 * 1024
+_COORDINATOR_PLACEHOLDER_RE = re.compile(r"^(?:主控汇总|统筹复核|汇总各方产出|由主控统筹)")
+
+
+def _parse_client_discussion_state(raw: object) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("invalid_discussion_state")
+    locked = raw.get("dispatchLocked", False)
+    if not isinstance(locked, bool):
+        raise ValueError("invalid_discussion_state")
+    raw_constraints = raw.get("constraints", [])
+    if not isinstance(raw_constraints, list) or len(raw_constraints) > 32:
+        raise ValueError("invalid_discussion_state")
+    constraints: list[str] = []
+    for item in raw_constraints:
+        if not isinstance(item, str):
+            raise ValueError("invalid_discussion_state")
+        cleaned = lead_router.sanitize_draft_text(item, max_chars=200)
+        if cleaned and cleaned not in constraints and len(constraints) < 24:
+            constraints.append(cleaned)
+    raw_goal = raw.get("pinnedGoal", "")
+    if raw_goal is not None and not isinstance(raw_goal, str):
+        raise ValueError("invalid_discussion_state")
+    goal = lead_router.sanitize_draft_text(raw_goal or "", max_chars=120)
+    return {"dispatchLocked": locked, "constraints": constraints, "pinnedGoal": goal}
+
+
+def _normalize_exclusive_paths(raw: object) -> list[str]:
+    if isinstance(raw, str):
+        s = raw.strip()
+        return [s] if s else []
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if isinstance(x, str) and x.strip()]
+    return []
 
 
 class EventBroadcaster:
@@ -74,6 +114,10 @@ class TeamUpApp:
         static_dir: Path,
         port: int,
         cli_token: str | None = None,
+        enable_local_lead_cli: bool = True,
+        lead_discusser: Any = None,
+        lead_synthesizer: Any = None,
+        lead_request_budget_sec: float = 38.0,
     ) -> None:
         self.store = store
         self.runtime = runtime
@@ -86,6 +130,105 @@ class TeamUpApp:
         self.broadcaster = EventBroadcaster()
         self.store._on_event = self.broadcaster.notify
         self.store._on_live_progress = self.broadcaster.notify_live_progress
+        self.enable_local_lead_cli = bool(enable_local_lead_cli)
+        self.lead_discusser = lead_discusser
+        self.lead_synthesizer = lead_synthesizer
+        self.lead_request_budget_sec = float(lead_request_budget_sec) if lead_request_budget_sec > 0 else 38.0
+        self._lead_session_lock = threading.Lock()
+        self._lead_session_cache: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+        self._lead_session_gen: dict[tuple[str, str, str, str, str], int] = {}
+        self._lead_session_inflight: dict[tuple[str, str, str, str, str], int] = {}
+        self._lead_cli_pins_lock = threading.Lock()
+        self._lead_cli_pins_cache: dict[str, tuple[str, int, int, str]] = {}
+
+    def evict_idle_session_gens_locked(self, protected_key: tuple[str, str, str, str, str] | None = None, max_entries: int = 128) -> None:
+        """Bound _lead_session_gen while preserving every key with an in-flight discuss turn."""
+        if len(self._lead_session_gen) <= max_entries:
+            return
+        idle_keys = [
+            k for k in self._lead_session_gen
+            if k != protected_key and self._lead_session_inflight.get(k, 0) <= 0
+        ]
+        overflow = len(self._lead_session_gen) - max_entries
+        for k in idle_keys[:overflow]:
+            self._lead_session_gen.pop(k, None)
+            self._lead_session_cache.pop(k, None)
+
+    def lead_cli_pins(self) -> dict[str, dict[str, str]]:
+        """Build verified SHA-256 pins for ready local Lead CLIs (codex / antigravity)."""
+        clis = self.scheduler.clis()
+        pins: dict[str, dict[str, str]] = {}
+        with self._lead_cli_pins_lock:
+            for ctrl in lead_router.CONTROLLERS:
+                info = clis.get(ctrl)
+                if not info or info.status != "ready" or not info.exe:
+                    continue
+                cand = Path(info.exe)
+                if not lead_router._is_safe_regular_file(cand):
+                    continue
+                try:
+                    st = cand.stat()
+                except OSError:
+                    continue
+                key_path = str(cand)
+                cached = self._lead_cli_pins_cache.get(ctrl)
+                if cached and cached[0] == key_path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+                    sha = cached[3]
+                else:
+                    try:
+                        h = hashlib.sha256()
+                        with cand.open("rb") as fh:
+                            for chunk in iter(lambda: fh.read(65536), b""):
+                                h.update(chunk)
+                        sha = h.hexdigest().lower()
+                    except OSError:
+                        continue
+                    self._lead_cli_pins_cache[ctrl] = (key_path, st.st_mtime_ns, st.st_size, sha)
+                pins[ctrl] = {"path": key_path, "sha256": sha}
+        return pins
+
+    def live_lead_quotas(self) -> dict[str, dict[str, Any]]:
+        """Project non-blocking cached quota_bridge pools into lead_router's per-role ratio format."""
+        try:
+            qdata = self.quota_bridge.get_cached_quota_pools()
+        except Exception:
+            return {}
+        if not isinstance(qdata, dict) or not qdata:
+            return {}
+        cache_meta = qdata.get("cache")
+        if isinstance(cache_meta, dict) and cache_meta.get("stale") is True:
+            return {}
+        bindings = qdata.get("bindings") if isinstance(qdata.get("bindings"), dict) else {}
+        pools = qdata.get("pools") if isinstance(qdata.get("pools"), dict) else {}
+        out: dict[str, dict[str, Any]] = {}
+        for role, pool_id in bindings.items():
+            if role not in lead_router.ROLES or not isinstance(pool_id, str):
+                continue
+            pool = pools.get(pool_id)
+            if not isinstance(pool, dict) or pool.get("stale") is True:
+                continue
+            ratios: list[float] = []
+            entry: dict[str, Any] = {"source": "native"}
+            for sp in pool.get("subPools") or []:
+                if not isinstance(sp, dict):
+                    continue
+                r = sp.get("remainingRatio")
+                if isinstance(r, (int, float)) and not isinstance(r, bool) and 0.0 <= float(r) <= 1.0:
+                    rv = round(float(r), 4)
+                    ratios.append(rv)
+                    sp_name = str(sp.get("name") or "")
+                    if "5" in sp_name and ("小时" in sp_name or "hour" in sp_name.lower()):
+                        entry["fiveHourRatio"] = min(rv, entry.get("fiveHourRatio", 1.0))
+                    elif "周" in sp_name or "week" in sp_name.lower():
+                        entry["weeklyRatio"] = min(rv, entry.get("weeklyRatio", 1.0))
+            if ratios:
+                entry["remainingRatio"] = min(ratios)
+            chr_val = pool.get("cacheHitRatio")
+            if isinstance(chr_val, (int, float)) and not isinstance(chr_val, bool) and 0.0 <= float(chr_val) <= 1.0:
+                entry["cacheHitRatio"] = round(float(chr_val), 4)
+            if "remainingRatio" in entry or "fiveHourRatio" in entry or "weeklyRatio" in entry:
+                out[role] = entry
+        return out
 
     def build_status_card(self, *, for_cli: bool = False) -> dict[str, Any]:
         clis = self.scheduler.clis()
@@ -133,6 +276,8 @@ class TeamUpApp:
         hosts["kimiwork"] = {"status": "ready", "reason": "桌面协作端", "suggestedAction": "none"}
 
         overall_status = "degraded" if (configured_count > 0 and ready_count == 0) else "healthy"
+        lead_pins = self.lead_cli_pins() if self.enable_local_lead_cli else {}
+        lead_cli_ready = bool(lead_pins)
         card: dict[str, Any] = {
             "deploymentId": DEPLOYMENT_ID,
             "version": VERSION,
@@ -162,14 +307,24 @@ class TeamUpApp:
                 "quotaTelemetry": {"wired": True, "source": "local_quota_pool"},
                 "providerSwitch": {"wired": False},
                 "notifySinks": {"wired": False},
-                "leadDiscuss": {"wired": False},
+                "leadDiscuss": {
+                    "wired": True,
+                    "localCliEnabled": bool(self.enable_local_lead_cli),
+                    "pinnedCliReady": lead_cli_ready,
+                    "controllers": sorted(lead_pins.keys()),
+                    "source": "local_cli" if (self.enable_local_lead_cli and lead_cli_ready) else "rules_fallback",
+                },
                 "workerSessionReuse": {
                     "wired": True,
                     "withinLeaseRework": True,
                     "maxReworkTurns": 2,
                     "contextResetThreshold": 0.7,
                 },
-                "bakeoffSynthesis": {"wired": False},
+                "bakeoffSynthesis": {
+                    "wired": True,
+                    "localCliEnabled": bool(self.enable_local_lead_cli),
+                    "source": "local_cli" if (self.enable_local_lead_cli and lead_cli_ready) else "rules_fallback",
+                },
                 "nativeVerifyHooks": {"wired": True, "isolatedIdentity": "local_worktree"},
             },
             "lockHolders": [],
@@ -459,6 +614,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
         if not write_chunk(f"event: server_epoch\ndata: {json.dumps({'serverEpoch': self.app.server_epoch})}\n\n"):
             return
+        init_disc = self.app.store.list_discussion_states(project_id=project_id)
+        if init_disc:
+            if not write_chunk(f"event: discussion_states\ndata: {json.dumps(init_disc, ensure_ascii=False)}\n\n"):
+                return
 
         cursor = since
         live_tick = self.app.broadcaster._live_tick
@@ -825,7 +984,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 "cursor": latest,
                 "fellBehind": False,
                 "latestSeq": latest,
-                "discussionStates": [],
+                "discussionStates": self.app.store.list_discussion_states(project_id=pid),
                 "serverEpoch": self.app.server_epoch,
             }, close=is_cli)
             return
@@ -912,6 +1071,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             proj = self.app.store.get_project(pid)
             if not proj:
                 raise StoreError("project_not_found", f"项目不存在: {pid}", status=404)
+            cli_disc_ids, has_cli_source_disc = self._extract_discussion_ids(body)
+            cli_disc_seq = self._extract_expected_discussion_seq(body, has_source_disc_id=has_cli_source_disc)
+            if cli_disc_ids:
+                self.app.store.assert_discussion_unlocked(pid, cli_disc_ids, expected_state_seq=cli_disc_seq)
             spec = body.get("spec") if isinstance(body.get("spec"), dict) else {}
             cards = spec.get("cards") or body.get("cards") or []
             title = str(spec.get("title") or body.get("title") or body.get("prompt") or "新任务").strip()[:160]
@@ -957,8 +1120,27 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             top_models = spec.get("modelOverrides") or body.get("modelOverrides") or {}
             top_efforts = spec.get("effortOverrides") or body.get("effortOverrides") or {}
 
+            top_kind = str(body.get("taskKind") or "").strip().lower()
+            spec_kind = str(spec.get("taskKind") or "").strip().lower()
+            raw_spec_bo = spec.get("bakeoff")
+            spec_bo_enabled = isinstance(raw_spec_bo, dict) and raw_spec_bo.get("enabled") is True
+            spec_bo_disabled = isinstance(raw_spec_bo, dict) and raw_spec_bo.get("enabled") is False
+            if top_kind and spec_kind and top_kind != spec_kind:
+                raise StoreError("conflicting_task_kind", f"顶层与嵌套 taskKind 冲突: {top_kind} != {spec_kind}", status=400)
+            eff_kind = top_kind or spec_kind
+            if (eff_kind == "bakeoff" and spec_bo_disabled) or (eff_kind and eff_kind != "bakeoff" and spec_bo_enabled):
+                raise StoreError("conflicting_task_kind", "taskKind 与 spec.bakeoff.enabled 存在冲突", status=400)
+            is_cli_bakeoff = (eff_kind == "bakeoff") or spec_bo_enabled
+            effective_spec = dict(spec)
+            if is_cli_bakeoff:
+                effective_spec["taskKind"] = "bakeoff"
+            elif eff_kind:
+                effective_spec["taskKind"] = eff_kind
+
             if body.get("dryRun"):
-                norm = self.app.store._validate_dag_and_paths(cards)
+                norm = self.app.store._validate_dag_and_paths(
+                    cards, is_bakeoff=is_cli_bakeoff, bakeoff_lead_role=lead,
+                )
                 self._send_json({
                     "ok": True,
                     "dryRun": True,
@@ -980,9 +1162,11 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 request_id=str(body.get("requestId") or ""),
                 approval_mode=approval_mode,
                 allow_partial=allow_partial,
-                spec=spec,
+                spec=effective_spec,
                 model_overrides=top_models if isinstance(top_models, dict) else None,
                 effort_overrides=top_efforts if isinstance(top_efforts, dict) else None,
+                discussion_ids=cli_disc_ids,
+                expected_discussion_seq=cli_disc_seq,
             )
             self.app.scheduler.wake()
             self._send_json({
@@ -993,41 +1177,110 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             }, status=202 if detail["status"] == "pending_approval" else 200, close=is_cli)
             return
 
+        if path == "/api/lead/discuss":
+            self._handle_lead_discuss(body, is_cli=is_cli)
+            return
+
+        if path == "/api/lead/bakeoff-summary":
+            self._handle_bakeoff_summary(body, is_cli=is_cli)
+            return
+
         if path == "/api/drafts/propose":
             pid = str(body.get("projectId") or "proj-default").strip() or "proj-default"
             proj = self.app.store.get_project(pid)
             if not proj:
                 raise StoreError("project_not_found", f"项目不存在: {pid}", status=404)
-            base_commit = str(body.get("baseCommit") or "").strip() or self.app.runtime.resolve_head_commit(Path(proj["workspace_path"]))
-            cards = body.get("cards") or []
+
+            disc_ids, has_source_disc = self._extract_discussion_ids(body)
+            disc_seq = self._extract_expected_discussion_seq(body, has_source_disc_id=has_source_disc)
+            if disc_ids:
+                self.app.store.assert_discussion_unlocked(pid, disc_ids, expected_state_seq=disc_seq)
+
+            try:
+                base_commit = str(body.get("baseCommit") or "").strip() or self.app.runtime.resolve_head_commit(Path(proj["workspace_path"]))
+            except RuntimeError as exc:
+                raise StoreError("invalid_workspace_repo", f"项目目录不是有效的 Git 仓库: {proj['workspace_path']}", status=400) from exc
+
+            lead_role = str(body.get("leadRole") or self.app.store.get_setting("control_role", "codex") or "codex").strip().lower()
+            if lead_role not in SUPPORTED_ROLES:
+                lead_role = "codex"
+            task_kind = str(body.get("taskKind") or "").strip().lower()
+            raw_cards = body.get("cards") or []
+            cards: list[dict[str, Any]] = list(raw_cards) if isinstance(raw_cards, list) else []
             if not cards:
                 plan = body.get("plan") or []
-                ex_map = body.get("exclusivePaths") if isinstance(body.get("exclusivePaths"), dict) else {}
-                ex_list = body.get("exclusivePaths") if isinstance(body.get("exclusivePaths"), list) else None
+                raw_ex = body.get("exclusivePaths")
+                ex_map: dict[str, list[str]] = {}
+                if isinstance(raw_ex, dict):
+                    for ek, ev in raw_ex.items():
+                        ek_norm = str(ek or "").strip().lower()
+                        ep = _normalize_exclusive_paths(ev)
+                        if ek_norm and ep:
+                            ex_map[ek_norm] = ep
+                ex_list = _normalize_exclusive_paths(raw_ex) if isinstance(raw_ex, list) else []
                 if isinstance(plan, dict):
-                    cards = [
-                        {
-                            "cardId": f"card-{str(r).strip().lower()}",
-                            "title": str(desc or r)[:120],
-                            "summary": str(desc or body.get("scope") or body.get("title") or ""),
-                            "paths": ex_map.get(r) or ex_list or ["*"],
-                            "eligibleRoles": [str(r).strip().lower()] if str(r).strip().lower() in SUPPORTED_ROLES else list(SUPPORTED_ROLES),
-                        }
+                    plan_items = [
+                        (str(r).strip().lower(), str(desc or "").strip())
                         for r, desc in plan.items()
-                        if str(desc or "").strip()
+                        if str(r or "").strip() and str(desc or "").strip()
                     ]
-                elif isinstance(plan, list):
-                    cards = [
-                        {
-                            "cardId": f"card-{i + 1}",
-                            "title": str(p.get("task_role") or p.get("participant") or f"card-{i + 1}")[:120],
-                            "summary": str(p.get("task_role") or body.get("scope") or body.get("title") or ""),
-                            "paths": p.get("exclusive_paths") or ex_map.get(p.get("participant")) or ex_list or ["*"],
-                            "eligibleRoles": [p["participant"]] if p.get("participant") in SUPPORTED_ROLES else list(SUPPORTED_ROLES),
+                    non_lead_items = [(r, d) for r, d in plan_items if r != lead_role]
+                    prev_card_ids: list[str] = []
+                    last_implicit_wildcard_id = ""
+                    for r_norm, desc_text in plan_items:
+                        is_coord_placeholder = (
+                            bool(non_lead_items)
+                            and r_norm == lead_role
+                            and (r_norm not in ex_map)
+                            and (task_kind == "bakeoff" or bool(_COORDINATOR_PLACEHOLDER_RE.match(desc_text)))
+                        )
+                        if is_coord_placeholder:
+                            continue
+                        explicit_paths = ex_map.get(r_norm) or list(ex_list)
+                        is_implicit_wildcard = not explicit_paths
+                        card_paths = explicit_paths if explicit_paths else ["*"]
+                        cid = f"card-{r_norm}"
+                        card_obj: dict[str, Any] = {
+                            "cardId": cid,
+                            "title": desc_text[:120],
+                            "summary": desc_text or str(body.get("scope") or body.get("title") or ""),
+                            "paths": card_paths,
+                            "eligibleRoles": [r_norm] if r_norm in SUPPORTED_ROLES else list(SUPPORTED_ROLES),
                         }
-                        for i, p in enumerate(plan)
-                        if isinstance(p, dict) and p.get("write_scope") != "scope:readonly"
-                    ]
+                        if is_implicit_wildcard and prev_card_ids:
+                            card_obj["dependsOn"] = list(prev_card_ids)
+                        elif not is_implicit_wildcard and last_implicit_wildcard_id:
+                            card_obj["dependsOn"] = [last_implicit_wildcard_id]
+                        if is_implicit_wildcard:
+                            last_implicit_wildcard_id = cid
+                        prev_card_ids.append(cid)
+                        cards.append(card_obj)
+                elif isinstance(plan, list):
+                    prev_card_ids = []
+                    last_implicit_wildcard_id = ""
+                    for i, p in enumerate(plan):
+                        if not isinstance(p, dict) or p.get("write_scope") == "scope:readonly":
+                            continue
+                        part = str(p.get("participant") or "").strip().lower()
+                        explicit_paths = _normalize_exclusive_paths(p.get("exclusive_paths")) or ex_map.get(part) or list(ex_list)
+                        is_implicit_wildcard = not explicit_paths
+                        p_paths = explicit_paths if explicit_paths else ["*"]
+                        cid = f"card-{i + 1}"
+                        card_obj = {
+                            "cardId": cid,
+                            "title": str(p.get("task_role") or part or cid)[:120],
+                            "summary": str(p.get("task_role") or body.get("scope") or body.get("title") or ""),
+                            "paths": p_paths,
+                            "eligibleRoles": [part] if part in SUPPORTED_ROLES else list(SUPPORTED_ROLES),
+                        }
+                        if is_implicit_wildcard and prev_card_ids:
+                            card_obj["dependsOn"] = list(prev_card_ids)
+                        elif not is_implicit_wildcard and last_implicit_wildcard_id:
+                            card_obj["dependsOn"] = [last_implicit_wildcard_id]
+                        if is_implicit_wildcard:
+                            last_implicit_wildcard_id = cid
+                        prev_card_ids.append(cid)
+                        cards.append(card_obj)
             if not cards:
                 cards = [{
                     "cardId": "card-1",
@@ -1036,16 +1289,47 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     "paths": ["*"],
                     "eligibleRoles": list(SUPPORTED_ROLES),
                 }]
+
+            run_spec: dict[str, Any] | None = None
+            if task_kind == "bakeoff":
+                norm_bo = self.app.store._validate_dag_and_paths(
+                    cards, is_bakeoff=True, bakeoff_lead_role=lead_role,
+                )
+                bo_meta = self.app.store._validate_bakeoff_cards(norm_bo, lead_role=lead_role)
+                run_spec = {"taskKind": "bakeoff", "bakeoff": bo_meta}
+
             detail = self.app.store.create_run(
                 project_id=pid,
                 title=str(body.get("title") or "新任务"),
                 scope=str(body.get("scope") or ""),
-                lead_role=str(body.get("leadRole") or "codex"),
+                lead_role=lead_role,
                 base_commit=base_commit,
                 cards=cards,
                 request_id=str(body.get("request_id") or ""),
                 approval_mode=self.app.store.get_setting("approval_policy", "auto") or "auto",
+                spec=run_spec,
+                discussion_ids=disc_ids,
+                expected_discussion_seq=disc_seq,
             )
+            primary_disc_id = disc_ids[0] if disc_ids else ""
+            try:
+                record_telemetry_event(self.app.store.db_path, {
+                    "category": "draft",
+                    "action": "propose",
+                    "outcome": "ok",
+                    "role": lead_role,
+                    "mode": task_kind or "dispatch",
+                    "projectId": pid,
+                    "taskId": detail["taskRef"],
+                    "meta": {
+                        "discussionId": primary_disc_id,
+                        "requestId": detail["startRequestId"],
+                        "taskKind": task_kind or "dispatch",
+                        "roleCount": len(cards),
+                    },
+                })
+            except Exception:
+                pass
             self.app.scheduler.wake()
             self._send_json({
                 "ok": True,
@@ -1221,3 +1505,600 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json({"ok": False, "code": "not_found"}, status=404, close=is_cli)
+
+    def _extract_discussion_ids(self, body: dict[str, Any]) -> tuple[list[str], bool]:
+        source_ids: list[str] = []
+        scope_ids: list[str] = []
+        for raw_d in (
+            *(self.headers.get_all("X-TeamUp-Discussion-Id") or []),
+            body.get("discussionId"),
+            body.get("discussion_id"),
+        ):
+            if raw_d is None:
+                continue
+            ds = str(raw_d).strip()
+            if not ds:
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", ds):
+                raise StoreError("invalid_discussion_id", f"无效的讨论标识: {ds}", status=400)
+            if ds not in source_ids:
+                source_ids.append(ds)
+        for raw_d in (self.headers.get_all("X-TeamUp-Discussion-Scope") or []):
+            if raw_d is None:
+                continue
+            ds = str(raw_d).strip()
+            if not ds:
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", ds):
+                raise StoreError("invalid_discussion_id", f"无效的讨论标识: {ds}", status=400)
+            if ds not in source_ids and ds not in scope_ids:
+                scope_ids.append(ds)
+        return source_ids + scope_ids, bool(source_ids)
+
+    def _extract_expected_discussion_seq(self, body: dict[str, Any], *, has_source_disc_id: bool) -> int | None:
+        raw_values: list[object] = []
+        raw_values.extend(self.headers.get_all("X-TeamUp-Discussion-Seq") or [])
+        for key in ("discussionStateSeq", "discussion_state_seq", "stateSeq"):
+            if key in body and body[key] is not None and str(body[key]).strip() != "":
+                raw_values.append(body[key])
+        parsed: set[int] = set()
+        for raw in raw_values:
+            if isinstance(raw, bool):
+                raise StoreError("invalid_discussion_seq", "无效的讨论状态序号", status=400)
+            s = str(raw).strip()
+            if not s:
+                continue
+            if not re.fullmatch(r"[1-9][0-9]{0,9}", s):
+                raise StoreError("invalid_discussion_seq", f"无效的讨论状态序号: {s}", status=400)
+            parsed.add(int(s))
+        if not parsed:
+            return None
+        if len(parsed) > 1:
+            raise StoreError("invalid_discussion_seq", "讨论状态序号冲突", status=400)
+        if not has_source_disc_id:
+            raise StoreError("invalid_discussion_id", "提供讨论状态序号时必须携带来源讨论标识", status=400)
+        return next(iter(parsed))
+
+    def _handle_lead_discuss(self, body: dict[str, Any], *, is_cli: bool) -> None:
+        mode = str(body.get("mode") or "discuss").strip().lower()
+        if mode not in ("discuss", "bakeoff"):
+            raise StoreError("invalid_discuss_mode", "mode 仅支持 discuss 或 bakeoff", status=400)
+
+        raw_lead = body.get("lead_role", body.get("leadRole"))
+        if raw_lead is not None and str(raw_lead).strip() != "":
+            selected_lead = str(raw_lead).strip().lower()
+            if selected_lead not in lead_router.CONTROLLERS:
+                raise StoreError("invalid_lead_role", f"不支持的主控角色: {selected_lead}", status=400)
+        else:
+            stored_ctrl = str(self.app.store.get_setting("control_role", "codex") or "codex").strip().lower()
+            selected_lead = stored_ctrl if stored_ctrl in lead_router.CONTROLLERS else "codex"
+
+        raw_messages = body.get("messages")
+        raw_prompt = body.get("prompt")
+        messages_list: list[dict[str, str]] = []
+        if raw_messages is not None:
+            if not isinstance(raw_messages, list) or not raw_messages or len(raw_messages) > _MAX_DISCUSS_TURNS:
+                raise StoreError("invalid_discuss_messages", "讨论消息列表无效或超出轮次上限", status=400)
+            if len(json.dumps(raw_messages, ensure_ascii=False).encode("utf-8")) > _MAX_DISCUSS_PAYLOAD_BYTES:
+                raise StoreError("invalid_discuss_messages", "讨论上下文超过大小上限", status=400)
+            for turn in raw_messages:
+                if not isinstance(turn, dict):
+                    raise StoreError("invalid_discuss_messages", "讨论消息项格式无效", status=400)
+                t_role = turn.get("role")
+                t_content = turn.get("content")
+                if t_role not in ("user", "assistant") or not isinstance(t_content, str):
+                    raise StoreError("invalid_discuss_messages", "讨论消息缺少有效的 role/content", status=400)
+                norm = lead_router.sanitize_transcript_text(t_content, max_chars=lead_router.MAX_DISCUSS_TURN_CHARS)
+                if norm:
+                    messages_list.append({"role": t_role, "content": norm})
+        elif isinstance(raw_prompt, str):
+            norm = lead_router.sanitize_transcript_text(raw_prompt, max_chars=lead_router.MAX_DISCUSS_TURN_CHARS)
+            if norm:
+                messages_list = [{"role": "user", "content": norm}]
+        if not any(t["role"] == "user" for t in messages_list):
+            raise StoreError("invalid_discuss_messages", "至少需要一条有效的用户消息", status=400)
+
+        pid = str(body.get("project_id", body.get("projectId", "proj-default")) or "proj-default").strip() or "proj-default"
+        proj = self.app.store.get_project(pid)
+        if not proj:
+            raise StoreError("project_not_found", f"项目不存在: {pid}", status=404)
+
+        task_ref = str(
+            body.get("task_ref", body.get("taskRef", body.get("task_id", body.get("taskId", "")))) or ""
+        ).strip()
+        if task_ref:
+            detail = self.app.store.get_run_detail(task_ref)
+            if not detail:
+                raise StoreError("task_not_found", f"未找到任务: {task_ref}", status=404)
+            if detail["projectId"] != pid:
+                raise StoreError("project_id_mismatch", "任务与所属项目不匹配", status=409)
+            task_ref = detail["taskRef"]
+
+        worker_roles = tuple(r for r in lead_router._worker_roles_for_lead(selected_lead) if r in SUPPORTED_ROLES)
+        raw_pref = body.get("preferred_roles", body.get("preferredRoles"))
+        preferred_roles: list[str] | None = None
+        if raw_pref is not None:
+            if (
+                not isinstance(raw_pref, list)
+                or len(raw_pref) > len(lead_router.ROLES) * 2
+                or any(not isinstance(r, str) or r.strip().lower() not in worker_roles for r in raw_pref)
+            ):
+                raise StoreError("invalid_preferred_roles", "preferred_roles 包含无效角色", status=400)
+            preferred_roles = list(dict.fromkeys(r.strip().lower() for r in raw_pref))
+
+        raw_disc = body.get("discussion_id", body.get("discussionId"))
+        discussion_id = ""
+        if raw_disc is not None and str(raw_disc).strip() != "":
+            ds = str(raw_disc).strip()
+            if not _DISC_ID_RE.fullmatch(ds) or _TASK_REF_LIKE_RE.fullmatch(ds):
+                raise StoreError("invalid_discussion_id", f"无效的讨论标识: {ds}", status=400)
+            discussion_id = ds
+
+        try:
+            client_disc_state = _parse_client_discussion_state(
+                body.get("discussion_state", body.get("discussionState"))
+            )
+        except (ValueError, TypeError) as exc:
+            raise StoreError("invalid_discussion_state", "discussion_state 格式无效", status=400) from exc
+
+        first_turn_sig = hashlib.sha256(messages_list[0]["content"].encode("utf-8")).hexdigest()[:16]
+        disc_scope = discussion_id or first_turn_sig
+        ingress_seq, effective_prior, folded_state, prev_locked = self.app.store.begin_discussion_ingress(
+            project_id=pid,
+            task_ref=task_ref,
+            discussion_id=disc_scope,
+            messages=messages_list,
+            client_state=client_disc_state,
+            has_explicit_disc_id=bool(discussion_id),
+        )
+        cur_locked = bool(folded_state.get("dispatchLocked"))
+        if cur_locked or (cur_locked != prev_locked):
+            self.app.store.emit_event(
+                kind="lead_summary",
+                project_id=pid,
+                task_ref=task_ref or "TASK-00000000",
+                sender_role=selected_lead,
+                text="讨论已暂停派工。" if cur_locked else "讨论已解除暂停派工限制。",
+                meta={
+                    "subkind": "lead_discuss_state",
+                    "discussionId": disc_scope,
+                    "stateSeq": ingress_seq,
+                    "discussionState": {**folded_state, "discussionId": disc_scope, "stateSeq": ingress_seq},
+                },
+            )
+
+        quotas = self.app.live_lead_quotas()
+        budget = self.app.lead_request_budget_sec
+        started_mono = time.monotonic()
+        req_deadline = started_mono + budget
+        resolved_pins = self.app.lead_cli_pins() if self.app.enable_local_lead_cli else None
+
+        cache_key = (pid, task_ref, disc_scope, mode, selected_lead)
+        expected_prefix_sha = lead_router.compute_prefix_sha256(
+            lead_router.LEAD_DISCUSS_STATIC_PREFIX,
+            lead_router._extract_pinned_spec(messages_list, mode=mode),
+        )
+        cached_resume_sid = ""
+        cached_controller = ""
+        with self.app._lead_session_lock:
+            self.app._lead_session_inflight[cache_key] = self.app._lead_session_inflight.get(cache_key, 0) + 1
+            prev_gen = self.app._lead_session_gen.get(cache_key, 0)
+            if ingress_seq > prev_gen:
+                self.app._lead_session_gen.pop(cache_key, None)
+                self.app._lead_session_gen[cache_key] = ingress_seq
+                self.app.evict_idle_session_gens_locked(protected_key=cache_key, max_entries=128)
+            # Pop (claim) cached session ID only if it belongs to an older generation than this turn.
+            entry = self.app._lead_session_cache.get(cache_key)
+            if (
+                isinstance(entry, dict)
+                and int(entry.get("stateSeq") or 0) < ingress_seq
+                and ingress_seq >= prev_gen
+            ):
+                self.app._lead_session_cache.pop(cache_key, None)
+                if (
+                    len(messages_list) > 1
+                    and entry.get("controller") == "antigravity"
+                    and entry.get("prefixSha256") == expected_prefix_sha
+                ):
+                    cached_resume_sid = str(entry.get("sessionId") or "")
+                    cached_controller = "antigravity"
+
+        def _release_inflight() -> None:
+            with self.app._lead_session_lock:
+                rem = self.app._lead_session_inflight.get(cache_key, 0) - 1
+                if rem <= 0:
+                    self.app._lead_session_inflight.pop(cache_key, None)
+                else:
+                    self.app._lead_session_inflight[cache_key] = rem
+                self.app.evict_idle_session_gens_locked(protected_key=None, max_entries=128)
+
+        def _record_timeout() -> None:
+            with self.app._lead_session_lock:
+                if self.app._lead_session_gen.get(cache_key, 0) <= ingress_seq:
+                    self.app._lead_session_cache.pop(cache_key, None)
+            if folded_state.get("dispatchLocked"):
+                self.app.store.emit_event(
+                    kind="lead_summary",
+                    project_id=pid,
+                    task_ref=task_ref or "TASK-00000000",
+                    sender_role=selected_lead,
+                    text="讨论已暂停派工（请求超时，已保留暂停限制）。",
+                    meta={
+                        "subkind": "lead_discuss_state",
+                        "discussionId": disc_scope,
+                        "stateSeq": ingress_seq,
+                        "discussionState": {**folded_state, "discussionId": disc_scope, "stateSeq": ingress_seq},
+                    },
+                )
+            try:
+                record_telemetry_event(self.app.store.db_path, {
+                    "category": "lead",
+                    "action": "discuss",
+                    "outcome": "timeout",
+                    "role": selected_lead,
+                    "mode": mode,
+                    "projectId": pid,
+                    "taskId": task_ref,
+                    "meta": {
+                        "discussionId": disc_scope,
+                        "reasonCode": "lead_timeout",
+                        "leadLatencyMs": int((time.monotonic() - started_mono) * 1000),
+                    },
+                })
+            except Exception:
+                pass
+            self._send_json({"ok": False, "code": "lead_timeout", "error": "主控讨论超时"}, status=504, close=is_cli)
+
+        try:
+            try:
+                result = lead_router.discuss_with_lead(
+                    messages_list,
+                    mode=mode,
+                    lead_role=selected_lead,
+                    quotas=quotas,
+                    preferred_roles=preferred_roles,
+                    local_discusser=self.app.lead_discusser,
+                    enable_local_cli=bool(self.app.enable_local_lead_cli),
+                    cli_pins=resolved_pins,
+                    cli_public_dir=None,
+                    require_pin=bool(self.app.enable_local_lead_cli and self.app.lead_discusser is None),
+                    resume_session_id=cached_resume_sid,
+                    resume_controller=cached_controller,
+                    discussion_state=effective_prior,
+                    deadline=req_deadline,
+                    timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, budget),
+                    allowed_roles=SUPPORTED_ROLES,
+                )
+            except TimeoutError:
+                _record_timeout()
+                return
+            except (ValueError, TypeError) as exc:
+                try:
+                    record_telemetry_event(self.app.store.db_path, {
+                        "category": "lead",
+                        "action": "discuss",
+                        "outcome": "error",
+                        "role": selected_lead,
+                        "mode": mode,
+                        "projectId": pid,
+                        "taskId": task_ref,
+                        "meta": {
+                            "discussionId": disc_scope,
+                            "reasonCode": str(exc) or "bad_lead_discuss_request",
+                            "leadLatencyMs": int((time.monotonic() - started_mono) * 1000),
+                        },
+                    })
+                except Exception:
+                    pass
+                raise StoreError("bad_lead_discuss_request", str(exc) or "讨论请求参数无效", status=400) from exc
+
+            if time.monotonic() >= req_deadline:
+                _record_timeout()
+                return
+
+            final_seq, final_state, superseded = self.app.store.finalize_discussion_state(
+                project_id=pid,
+                task_ref=task_ref,
+                discussion_id=disc_scope,
+                ingress_seq=ingress_seq,
+                folded_state=folded_state,
+                has_explicit_disc_id=bool(discussion_id),
+            )
+            result["discussionState"] = {
+                **final_state,
+                "discussionId": disc_scope,
+                "stateSeq": final_seq,
+            }
+            if final_state.get("dispatchLocked") or superseded:
+                result["readyToDispatch"] = False
+                result["bakeoffSuggested"] = False
+                result["dispatchDraft"] = None
+                result["bakeoffDraft"] = None
+            if superseded:
+                result["warnings"] = list(result.get("warnings") or []) + [
+                    "检测到较新讨论状态，旧请求响应已自动按最新约束收口。"
+                ]
+
+            cache_hints = result.get("cacheHints") if isinstance(result.get("cacheHints"), dict) else {}
+            with self.app._lead_session_lock:
+                cur_gen = self.app._lead_session_gen.get(cache_key, 0)
+                if not superseded and cur_gen <= ingress_seq:
+                    if cache_hints.get("shouldResetSession") or result.get("source") == "rules_fallback":
+                        self.app._lead_session_cache.pop(cache_key, None)
+                    elif (
+                        result.get("source") == "local_cli"
+                        and result.get("controllerUsed") == "antigravity"
+                        and cache_hints.get("returnedSessionId")
+                    ):
+                        if len(self.app._lead_session_cache) >= 64 and cache_key not in self.app._lead_session_cache:
+                            self.app._lead_session_cache.pop(next(iter(self.app._lead_session_cache)))
+                        self.app._lead_session_cache[cache_key] = {
+                            "sessionId": str(cache_hints["returnedSessionId"]),
+                            "prefixSha256": str(cache_hints.get("prefixSha256") or expected_prefix_sha),
+                            "controller": "antigravity",
+                            "stateSeq": ingress_seq,
+                        }
+                    else:
+                        self.app._lead_session_cache.pop(cache_key, None)
+        finally:
+            _release_inflight()
+
+        sender_role = (
+            str(result.get("controllerUsed"))
+            if result.get("controllerUsed") in ALL_ROLES
+            else selected_lead
+        )
+        elapsed_ms = int((time.monotonic() - started_mono) * 1000)
+        try:
+            record_telemetry_event(self.app.store.db_path, {
+                "category": "lead",
+                "action": "discuss",
+                "outcome": "reused" if cache_hints.get("sessionReused") else "ok",
+                "role": sender_role if result.get("controllerUsed") in ALL_ROLES else "rules",
+                "mode": result["mode"],
+                "projectId": pid,
+                "taskId": task_ref,
+                "meta": {
+                    "discussionId": disc_scope,
+                    "leadLatencyMs": elapsed_ms,
+                    "prefixSha256": str(cache_hints.get("prefixSha256") or ""),
+                    "contextRatio": float(cache_hints.get("contextRatio") or 0.0),
+                    "sessionReused": bool(cache_hints.get("sessionReused")),
+                    "readyToDispatch": bool(result["readyToDispatch"]),
+                    "source": str(result["source"]),
+                    "controllerUsed": str(result["controllerUsed"]),
+                },
+            })
+        except Exception:
+            pass
+
+        ev = self.app.store.emit_event(
+            kind="lead_summary",
+            project_id=pid,
+            task_ref=task_ref or "TASK-00000000",
+            sender_role=sender_role,
+            text=result["reply"],
+            meta={
+                "subkind": "lead_discuss",
+                "leadRole": result.get("leadRole") or selected_lead,
+                "discussionId": disc_scope,
+                "stateSeq": final_seq,
+                "mode": result["mode"],
+                "source": result["source"],
+                "controllerUsed": result["controllerUsed"],
+                "title": result.get("title") or "",
+                "suggestedRoles": list(result.get("suggestedRoles") or []),
+                "bakeoffSuggested": bool(result.get("bakeoffSuggested")),
+                "readyToDispatch": bool(result.get("readyToDispatch")),
+                "discussionState": result["discussionState"],
+                "warnings": list(result.get("warnings") or []),
+                "bakeoffDraft": result.get("bakeoffDraft"),
+                "dispatchDraft": result.get("dispatchDraft"),
+            },
+        )
+        self._send_json({
+            "ok": True,
+            "discussion": result,
+            "event": ev,
+            "serverEpoch": self.app.server_epoch,
+        }, close=is_cli)
+
+    def _handle_bakeoff_summary(self, body: dict[str, Any], *, is_cli: bool) -> None:
+        task_ref = str(body.get("task_ref", body.get("taskRef", body.get("task_id", body.get("taskId", "")))) or "").strip()
+        if not task_ref:
+            raise StoreError("invalid_task_ref", "缺少 task_ref", status=400)
+        detail = self.app.store.get_run_detail(task_ref)
+        if not detail:
+            raise StoreError("task_not_found", f"未找到任务: {task_ref}", status=404)
+
+        pid = str(body.get("project_id", body.get("projectId", "")) or "").strip()
+        if pid and pid != detail["projectId"]:
+            raise StoreError("project_id_mismatch", "任务与所属项目不匹配", status=409)
+        trusted_pid = detail["projectId"]
+        live_task_ref = detail["taskRef"]
+
+        bakeoff_meta = detail.get("bakeoff")
+        if not (isinstance(bakeoff_meta, dict) and bakeoff_meta.get("enabled") is True):
+            raise StoreError("not_a_bakeoff_task", "该任务不是多端比稿任务", status=409)
+
+        raw_lead = body.get("lead_role", body.get("leadRole"))
+        if raw_lead is not None and str(raw_lead).strip() != "":
+            lead_role = str(raw_lead).strip().lower()
+            if lead_role not in lead_router.CONTROLLERS:
+                raise StoreError("invalid_lead_role", f"不支持的主控角色: {lead_role}", status=400)
+        else:
+            dl = str(detail.get("leadRole") or "codex").strip().lower()
+            lead_role = dl if dl in lead_router.CONTROLLERS else "codex"
+
+        worker_roles = lead_router._worker_roles_for_lead(lead_role)
+        raw_roles = body.get("roles")
+        requested_roles: list[str] | None = None
+        if raw_roles is not None:
+            if not isinstance(raw_roles, list) or any(
+                not isinstance(r, str) or r.strip().lower() not in worker_roles for r in raw_roles
+            ):
+                raise StoreError("invalid_roles", "roles 包含无效的参与端", status=400)
+            requested_roles = list(dict.fromkeys(r.strip().lower() for r in raw_roles))
+
+        prompt_text = str(body.get("prompt") or "").strip()[:800]
+        proj = self.app.store.get_project(trusted_pid)
+        repo_path = Path(proj["workspace_path"]) if proj and proj.get("workspace_path") else None
+        base_commit = str(detail.get("baseCommit") or "").strip()
+
+        started_mono = time.monotonic()
+        budget = self.app.lead_request_budget_sec
+        req_deadline = started_mono + budget
+
+        proposals: dict[str, dict[str, Any]] = {}
+        for c in detail.get("cards") or []:
+            role = str(c.get("assignedRole") or ((c.get("eligibleRoles") or [""])[0])).strip().lower()
+            if not role or role == lead_role or role not in worker_roles:
+                continue
+            if requested_roles is not None and role not in requested_roles:
+                continue
+            if time.monotonic() >= req_deadline:
+                self._send_json({"ok": False, "code": "bakeoff_summary_timeout", "error": "比稿汇总超时"}, status=504, close=is_cli)
+                return
+
+            allowed_paths = [str(p).strip() for p in (c.get("paths") or []) if str(p).strip()]
+            is_returned = c.get("status") == "passed"
+            prev_prop = proposals.get(role)
+            if prev_prop is not None and prev_prop.get("returned") is True and not is_returned:
+                continue
+            commit_sha = str(c.get("commitSha") or "").strip()
+            wt_raw = str(c.get("worktreePath") or "").strip()
+            wt_dir = Path(wt_raw) if wt_raw else None
+            diff_files: list[dict[str, Any]] = []
+            diff_truncated = False
+            diff_mode = "none"
+            if is_returned and commit_sha and base_commit and repo_path and repo_path.exists():
+                try:
+                    diff_res = self.app.runtime.read_diff(
+                        repo_path,
+                        base_commit,
+                        commit_sha,
+                        worktree_dir=wt_dir,
+                    )
+                    raw_files = diff_res.get("files") if isinstance(diff_res, dict) else []
+                    diff_truncated = bool(diff_res.get("truncated")) if isinstance(diff_res, dict) else False
+                    for fitem in raw_files or []:
+                        if not isinstance(fitem, dict):
+                            continue
+                        fpath = str(fitem.get("path") or "").strip()
+                        if not fpath:
+                            continue
+                        if allowed_paths and "*" not in allowed_paths:
+                            if not _path_within_allowed(fpath, allowed_paths):
+                                continue
+                        diff_files.append(fitem)
+                    if diff_files:
+                        diff_mode = "local_worktree_diff"
+                except Exception:
+                    diff_files = []
+            proposals[role] = {
+                "state": "handed-back" if is_returned else str(c.get("status") or ""),
+                "returned": is_returned,
+                "diffMode": diff_mode,
+                "files": diff_files,
+                "truncated": diff_truncated,
+                "receipts": [],
+                "assignment": {"cardId": c.get("cardId"), "paths": allowed_paths},
+            }
+
+        if not proposals:
+            raise StoreError("no_bakeoff_proposals", "未找到可对比的比稿参与端", status=409)
+
+        snapshot_for_syn = self.app.build_snapshot(live_task_ref)
+        quotas = self.app.live_lead_quotas()
+        resolved_pins = self.app.lead_cli_pins() if self.app.enable_local_lead_cli else None
+        try:
+            result = lead_router.synthesize_bakeoff(
+                snapshot_for_syn,
+                proposals,
+                prompt=prompt_text,
+                quotas=quotas,
+                local_synthesizer=self.app.lead_synthesizer,
+                enable_local_cli=bool(self.app.enable_local_lead_cli),
+                cli_pins=resolved_pins,
+                cli_public_dir=None,
+                require_pin=bool(self.app.enable_local_lead_cli and self.app.lead_synthesizer is None),
+                deadline=req_deadline,
+                timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, max(0.05, req_deadline - time.monotonic())),
+                lead_role=lead_role,
+            )
+        except TimeoutError:
+            try:
+                record_telemetry_event(self.app.store.db_path, {
+                    "category": "bakeoff",
+                    "action": "summary",
+                    "outcome": "timeout",
+                    "role": lead_role,
+                    "mode": "bakeoff",
+                    "projectId": trusted_pid,
+                    "taskId": live_task_ref,
+                    "meta": {
+                        "reasonCode": "bakeoff_summary_timeout",
+                        "leadLatencyMs": int((time.monotonic() - started_mono) * 1000),
+                    },
+                })
+            except Exception:
+                pass
+            self._send_json({"ok": False, "code": "bakeoff_summary_timeout", "error": "比稿汇总超时"}, status=504, close=is_cli)
+            return
+        except (ValueError, TypeError) as exc:
+            raise StoreError("bakeoff_summary_unavailable", str(exc) or "无法生成比稿汇总", status=409) from exc
+
+        if time.monotonic() >= req_deadline:
+            self._send_json({"ok": False, "code": "bakeoff_summary_timeout", "error": "比稿汇总超时"}, status=504, close=is_cli)
+            return
+
+        sender_role = (
+            str(result.get("controllerUsed"))
+            if result.get("controllerUsed") in ALL_ROLES
+            else lead_role
+        )
+        bo_cache = result.get("cacheHints") if isinstance(result.get("cacheHints"), dict) else {}
+        try:
+            record_telemetry_event(self.app.store.db_path, {
+                "category": "bakeoff",
+                "action": "summary",
+                "outcome": "ok",
+                "role": sender_role if result.get("controllerUsed") in ALL_ROLES else "rules",
+                "mode": "bakeoff",
+                "projectId": trusted_pid,
+                "taskId": live_task_ref,
+                "meta": {
+                    "leadLatencyMs": int((time.monotonic() - started_mono) * 1000),
+                    "prefixSha256": str(bo_cache.get("prefixSha256") or ""),
+                    "participantCount": len(result.get("participants") or []),
+                    "recommendedRole": str(result.get("recommendedRole") or ""),
+                    "source": str(result.get("source") or ""),
+                },
+            })
+        except Exception:
+            pass
+
+        ev = self.app.store.emit_event(
+            kind="lead_summary",
+            project_id=trusted_pid,
+            task_ref=live_task_ref,
+            sender_role=sender_role,
+            text=result["summary"],
+            meta={
+                "subkind": "bakeoff_summary",
+                "taskRef": live_task_ref,
+                "source": result["source"],
+                "controllerUsed": result["controllerUsed"],
+                "participants": list(result["participants"]),
+                "recommendation": result["recommendation"],
+                "recommendedRole": result["recommendedRole"],
+                "comparison": list(result["comparison"]),
+                "warnings": list(result["warnings"]),
+            },
+        )
+        self._send_json({
+            "ok": True,
+            "bakeoff": result,
+            "event": ev,
+            "serverEpoch": self.app.server_epoch,
+        }, close=is_cli)

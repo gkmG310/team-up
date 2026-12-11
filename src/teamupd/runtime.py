@@ -852,19 +852,38 @@ class LocalWorktreeRuntime:
         file_filter: str = "",
     ) -> dict[str, Any]:
         cwd = worktree_dir if (worktree_dir and worktree_dir.exists()) else repo_path
-        args = ["diff", "--name-status", base_commit, commit_sha]
+        args = ["-c", "core.quotepath=false", "diff", "--name-status", "-z", base_commit, commit_sha]
         if file_filter:
             args.extend(["--", file_filter])
         status_out = _run_git(cwd, *args, check=False).stdout
         files: list[dict[str, Any]] = []
-        status_map = {"A": "added", "M": "modified", "D": "deleted", "R": "modified"}
-        for line in status_out.splitlines():
-            parts = line.split("\t")
-            if len(parts) < 2:
+        status_map = {"A": "added", "M": "modified", "D": "deleted", "R": "modified", "C": "added"}
+        tokens = status_out.split("\x00")
+        idx = 0
+        while idx < len(tokens):
+            raw_status = tokens[idx]
+            idx += 1
+            if not raw_status:
                 continue
-            st_code = parts[0][:1].upper()
-            rel = parts[-1]
-            patch_proc = _run_git(cwd, "diff", "--unified=3", base_commit, commit_sha, "--", rel, check=False)
+            st_code = raw_status[:1].upper()
+            if st_code in ("R", "C"):
+                if idx + 1 >= len(tokens):
+                    break
+                # Skip old path and take destination path
+                idx += 1
+                rel = tokens[idx]
+                idx += 1
+            else:
+                if idx >= len(tokens):
+                    break
+                rel = tokens[idx]
+                idx += 1
+            if not rel:
+                continue
+            patch_proc = _run_git(
+                cwd, "-c", "core.quotepath=false", "--literal-pathspecs",
+                "diff", "--unified=3", base_commit, commit_sha, "--", rel, check=False,
+            )
             patch = redact_secrets_only(patch_proc.stdout)
             truncated = len(patch) > 64_000
             if truncated:

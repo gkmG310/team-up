@@ -16,8 +16,32 @@ class QuotaAndModelBridge:
         self._lock = threading.Lock()
         self._quota_cache: dict[str, Any] | None = None
         self._quota_ts: float = 0.0
+        self._quota_refreshing: bool = False
         self._models_cache: dict[str, Any] | None = None
         self._models_ts: float = 0.0
+
+    def get_cached_quota_pools(self) -> dict[str, Any]:
+        """Non-blocking cached quota snapshot for latency-sensitive endpoints; refreshes in background if stale."""
+        now = time.monotonic()
+        need_bg = False
+        with self._lock:
+            cached = dict(self._quota_cache) if self._quota_cache else {}
+            stale = (not cached) or ((now - self._quota_ts) >= 60.0)
+            if stale and not self._quota_refreshing:
+                self._quota_refreshing = True
+                need_bg = True
+        if cached and stale:
+            prev_cache = cached.get("cache") if isinstance(cached.get("cache"), dict) else {}
+            cached["cache"] = {**prev_cache, "stale": True}
+        if need_bg:
+            def _bg() -> None:
+                try:
+                    self.get_quota_pools(force_refresh=False)
+                finally:
+                    with self._lock:
+                        self._quota_refreshing = False
+            threading.Thread(target=_bg, daemon=True, name="teamup-quota-bg").start()
+        return cached
 
     def get_quota_pools(self, *, force_refresh: bool = False, roles: list[str] | None = None) -> dict[str, Any]:
         now = time.monotonic()
