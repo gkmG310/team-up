@@ -2,7 +2,7 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项并更新版本锚点；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.3.2`（tag `refs/tags/v0.3.2`，commit `f58abeb`，最后同步日期：2026-12-11）
+> **现网基线**：`v0.3.3`（tag `refs/tags/v0.3.3`，代码基线 `ca91e9f`，最后同步日期：2026-12-12）
 > **推进总路线（已拍板）**：**先 A（自用极致吞吐、透明与交付质量：`v0.3.3`–`v0.3.4`）→ 后 B（开源架构解耦、瘦身与跨平台：`v0.4.0`–`v1.0.0`）**
 
 ---
@@ -23,21 +23,17 @@
   - 真流式主控讨论（`POST /api/lead/discuss/stream` SSE + `agy --output-format stream-json` + `codex exec --json`）
   - 讨论气泡实时流式渲染、可折叠思考面板（完成后自动折叠）、停止生成与原地「重试主控」
   - 跨帧敏感信息脱敏（共享 `readable_diff.py` PEM 语法）、严格独立终态协议行白名单、草稿讨论刷新回放与单归属持久删除
+- [x] **`v0.3.3`**（`refs/tags/v0.3.3` / `ca91e9f`）
+  - **跨端只读技术顾问会诊（三级修复漏斗）**：Stage 1 原端热会话自修失败后触发 1 次强端（`codex` / `antigravity`，句柄绑定 Authenticode + OS `WindowsApps` 内核证明）隔离只读临时目录会诊（60s 硬超时、全量脱敏与预算保底 diff、严格 JSON `patch_plan` / `escalate_execution`），喂回原端热 `resumeSessionId` 微修，`advisor_consult` 单列遥测与事件流
+  - **基于近 7 天贝叶斯胜率与归一化配额的智能端路由**：`store.role_recent_reliability`（剔除基础设施中断与取消单 + 世代同步缓存）联合 `quota_bridge` 打分并暴露于 `/api/ops/status`
+  - **按 `HEAD^{tree}` 缓存的只读 `.teamup/repo-map.md`**：基于 `git ls-tree` 构建、原生验测前自动摘除、纯 Python 无跟随链接安全清理
+  - **6 端 JSONL 执行中实时观测上屏**：闭集安全命令摘要、增量 UTF-8 解码、Kimi 多工具去重与 AGY `step_update` 解析，工作台实时动作条与 `advisor_consult` 状态展示
 
 ---
 
 ## 二、阶段 A：自用极致吞吐、过程透明与质量把关（当前优先）
 
-### `v0.3.3`（当前开发版本）— 研发吞吐引擎 + 执行中实时观测
-
-- [ ] **A1. 研发吞吐引擎增强**
-  - [ ] **跨端只读技术顾问会诊（三级修复漏斗）**：Stage 1 原端热会话自修失败后，派健康强端在独立只读临时目录做单轮低 token 诊断（输入 `advisor-brief.md`：卡目标 + 脱敏 diff + `verifyFailure` + 堆栈命中的最多 3 个仓内只读源码切片 + `repo-map.md`，硬超时 60s，输出严格 JSON `patch_plan` / `escalate_execution`），喂回原端热 `resumeSessionId` 微修（单 attempt 最多会诊 1 次，失败再换端；账单/遥测单列 `advisor_consult`）。
-  - [ ] **基于近 7 天真实胜率与配额的智能端路由**：结合 `dispatches` 近 7 天真实非基础设施故障胜率（带贝叶斯平滑，剔除 `headless_runner_interrupted` / `task_cancelled`）与额度健康度联合打分派卡。
-  - [ ] **按 `baseCommit` 缓存的只读 `.teamup/repo-map.md`**：将当前 Prompt 内联升级为按 `baseCommit` 缓存并写入 worktree 的只读文件（严格排除在 git diff/commit 与 `exclusive_paths` 检查之外），避免重复扫描与 Windows 32K 命令行截断。
-- [ ] **A2. 执行中实时观测上屏**
-  - [ ] 复用 `workers.py` 现有 6 端 JSONL 实时流解析与 `on_progress` / SSE 通道，提取当前动作摘要（正在读/改哪个文件、执行的测试/命令、工具调用计数、当前阶段）并实时展示在工作台任务卡上，消除长任务黑盒感。
-
-### `v0.3.4` — 只读多端对抗评审会
+### `v0.3.4`（下一开发版本）— 只读多端对抗评审会
 
 - [ ] **A3. 只读多端对抗评审会（`reviewCommittee`）**
   - [ ] 后端打通 `server.py` 中 `capabilities.reviewCommittee.wired = True`：验收/合入前一键（或按配置自动）触发 2+ 异构端在只读视图并行对抗审查，输出结构化 P0/P1/P2 阻断项与文件行号引用。
