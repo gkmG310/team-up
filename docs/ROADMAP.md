@@ -2,8 +2,8 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项并更新版本锚点；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.3.3`（tag `refs/tags/v0.3.3`，代码基线 `ca91e9f`，最后同步日期：2026-12-12）
-> **推进总路线（已拍板）**：**先 A（自用极致吞吐、透明与交付质量：`v0.3.3`–`v0.3.4`）→ 后 B（开源架构解耦、瘦身与跨平台：`v0.4.0`–`v1.0.0`）**
+> **现网基线**：`v0.3.4`（tag `refs/tags/v0.3.4`，代码基线 `799b6ac`，最后同步日期：2026-12-12）
+> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）已完成 → 进入阶段 B（开源架构解耦、瘦身与跨平台：`v0.4.0`–`v1.0.0`）**
 
 ---
 
@@ -28,25 +28,15 @@
   - **基于近 7 天贝叶斯胜率与归一化配额的智能端路由**：`store.role_recent_reliability`（剔除基础设施中断与取消单 + 世代同步缓存）联合 `quota_bridge` 打分并暴露于 `/api/ops/status`
   - **按 `HEAD^{tree}` 缓存的只读 `.teamup/repo-map.md`**：基于 `git ls-tree` 构建、原生验测前自动摘除、纯 Python 无跟随链接安全清理
   - **6 端 JSONL 执行中实时观测上屏**：闭集安全命令摘要、增量 UTF-8 解码、Kimi 多工具去重与 AGY `step_update` 解析，工作台实时动作条与 `advisor_consult` 状态展示
+- [x] **`v0.3.4`**（`refs/tags/v0.3.4` / `799b6ac`）
+  - **A3. 只读多端对抗评审会（`reviewCommittee`）**：复用句柄绑定 Authenticode + 隔离只读临时目录与 14,000 字总预算脱敏 diff 底座，支持 `committee`（`codex` 正确性/竞态 + `antigravity` 安全/回归并行）与 `advisor` 单端模式；`turbo` 自动合入按 Option A 阈值（≥2 卡 或 ≥3 文件 或 ≥150 行）自动触发合入前门禁并在阻断/无评审端时 fail-closed 暂停合入；`POST /api/reviews/run` 与 `POST /api/reviews/rework` 及人工放行均强绑定 `reviewId + diffFingerprint`（含 `projectId`）并在验收锁与一致 WAL MVCC 读快照下校验；工作台支持结构化 `file:line` 展示、一键转返工（传递重置下游 DAG）与人工复核放行合入。
+  - **A4. 轻量浏览器桌面通知（`notifySinks`）**：零外部依赖接入浏览器 `Notification` API，显式开关，仅在后台且任务完成/评审阻断/失败时去重弹窗并写入提醒审计区（支持历史回放与过期事件水位抑制）。
 
 ---
 
-## 二、阶段 A：自用极致吞吐、过程透明与质量把关（当前优先）
+## 二、阶段 B：开源架构基座与发布就绪（下一里程碑）
 
-### `v0.3.4`（当前开发版本）— 只读多端对抗评审会 + 轻量桌面通知
-
-- [ ] **A3. 只读多端对抗评审会（`reviewCommittee`）**
-  - [ ] 后端打通 `capabilities.reviewCommittee.wired = True`：复用 `v0.3.3` 句柄绑定 Authenticode + 隔离只读临时目录与全量脱敏 diff 底座，支持 `committee`（2 端并行异构视角：`codex` 正确性/竞态 + `antigravity` 安全/回归）与 `advisor`（单端综合审查）；支持手动随时触发，并在 `turbo` 自动合入模式下对多卡（≥2 卡）或较大改动（≥150 行或 ≥3 文件）自动触发合入前门禁（发现 `blocker` 阻断自动合入并保留在待验收状态）。
-  - [ ] 持久化评审结果（绑定提交指纹防陈旧覆盖）与返工意见注入，新增 `POST /api/reviews/run` 与 `POST /api/reviews/rework` 接口。
-  - [ ] 前端工作台接通既有审查面板，展示结构化 `blocker`/`concern`/`info` 与 `file:line` 引用，支持一键「按评审意见转返工」与「人工复核放行合入」。
-- [ ] **A4. 轻量浏览器桌面通知（`notifySinks`）**
-  - [ ] 零外部依赖接入浏览器 `Notification` API：提供显式开关，仅在页面处于后台且任务完成（`accepted`/`ready_to_accept`）、评审阻断或失败时弹系统通知，点击聚焦对应任务并记录至提醒审计区。
-
----
-
-## 三、阶段 B：开源架构基座与发布就绪（阶段 A 完成后启动）
-
-### `v0.4.0` — 各端 CLI 彻底解耦与插件化适配
+### `v0.4.0`（下一开发版本）— 各端 CLI 彻底解耦与插件化适配
 
 - [ ] **B1. 各端 CLI 彻底解耦与插件化适配（开源必需）**
   - [ ] 抽象统一 `CliAdapter` 接口（`discover` / `build_argv` / `parse_stream_event` / `health_check` / `capabilities`）与注册表，内置适配器（Codex / Antigravity / OpenCode / Kimi Code / Z-Code / DSH / Claude Code / Gemini CLI 等）按独立模块拆出。
@@ -65,7 +55,7 @@
 
 ---
 
-## 四、已裁剪项说明（奥卡姆剃刀）
+## 三、已裁剪项说明（奥卡姆剃刀）
 
 - ~~`providerSwitch`（工作台在线切换外部 CLI 上游 Provider）~~：已从路线图移除，上游 Provider 与密钥统一由用户现有 `cc-switch` 管理，Team Up 专注多端熔断与健康路由。
 - ~~`MicroVM / 容器级强隔离运行时`~~：已从路线图移除，Team Up 锚定 Orca 同款本机 A 级定位（Git worktree + 写域门禁 + 原生 CLI 只读沙箱），避免破坏本机 CLI 登录与依赖联结。
