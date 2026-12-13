@@ -1,10 +1,10 @@
-"""Team Up v0.5.x — Lean local-first multi-agent orchestrator daemon with pluggable CLI adapters."""
+"""Team Up v0.6.x — Lean local-first multi-agent orchestrator daemon with U1 workbench, multi-artifact acceptance, and pluggable CLI adapters."""
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 DEPLOYMENT_ID = f"TEAMUP-V{VERSION.replace('.', '')}-LOCAL"
 DEFAULT_PORT = 8766
 

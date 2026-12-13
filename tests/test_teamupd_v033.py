@@ -1547,8 +1547,8 @@ console.log('WORKBENCH_RENDER_PROBE_OK');
         self.assertIn("WORKBENCH_RENDER_PROBE_OK", proc.stdout)
 
     def test_version_anchor_is_v033(self) -> None:
-        self.assertEqual(VERSION, "0.5.0")
-        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V050-LOCAL")
+        self.assertEqual(VERSION, "0.6.0")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V060-LOCAL")
 
 
 if __name__ == "__main__":

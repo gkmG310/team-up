@@ -441,7 +441,7 @@ for _ in $(seq 1 60); do
   STATE="$(probe_ready "${DAEMON_PID}")"
   if [[ "${STATE}" == "ready" ]]; then
     write_pid_atomic "${DAEMON_PID}"
-    VER="$("${PYTHON_EXE}" -B -c "import sys; sys.path.insert(0, sys.argv[1]); import teamupd; print(teamupd.VERSION)" "${REPO_ROOT}/src" 2>/dev/null || echo "0.5.0")"
+    VER="$("${PYTHON_EXE}" -B -c "import sys; sys.path.insert(0, sys.argv[1]); import teamupd; print(teamupd.VERSION)" "${REPO_ROOT}/src" 2>/dev/null || echo "0.6.0")"
     echo "teamupd v${VER} started (PID ${DAEMON_PID}) -> http://127.0.0.1:${PORT} (data=${DATA_DIR_CANON})"
     open_url
     exit 0
