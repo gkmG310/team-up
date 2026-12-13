@@ -205,11 +205,15 @@
   let currentTheme = storedTheme === "dark" ? "dark" : "light";
   document.body.dataset.theme = currentTheme;
 
+  const U1_MOBILE_BREAKPOINT = 820;
+  const U1_DEFAULT_SIDEBAR_W = 250;
+  const U1_DEFAULT_CHAT_PCT = 42;
+
   const storedPct = (() => {
     try {
       const n = Number(window.localStorage.getItem("teamup_todos_chat_pct"));
-      return Number.isFinite(n) && n >= 26 && n <= 58 ? n : 40;
-    } catch { return 40; }
+      return Number.isFinite(n) && n >= 26 && n <= 62 ? n : U1_DEFAULT_CHAT_PCT;
+    } catch { return U1_DEFAULT_CHAT_PCT; }
   })();
   let chatPct = storedPct;
   splitPane.style.setProperty("--chat-pct", chatPct + "%");
@@ -217,11 +221,20 @@
   const storedSidebarW = (() => {
     try {
       const n = Number(window.localStorage.getItem("teamup_sidebar_width"));
-      return Number.isFinite(n) && n >= 180 && n <= 440 ? n : 228;
-    } catch { return 228; }
+      return Number.isFinite(n) && n >= 180 && n <= 440 ? n : U1_DEFAULT_SIDEBAR_W;
+    } catch { return U1_DEFAULT_SIDEBAR_W; }
   })();
   let sidebarWidth = storedSidebarW;
+  let effectiveSidebarW = storedSidebarW;
+  let effectiveChatPct = chatPct;
   shell.style.setProperty("--sidebar-w", sidebarWidth + "px");
+  let sidebarSearchQuery = "";
+  let mobileBoardOpen = false;
+  const taskDraftInputs = new Map();
+  const taskScrollTops = new Map();
+  let pendingScrollRestoreTaskId = "";
+  let scrollRestoreSeq = 0;
+  let suppressScrollCapture = false;
 
   const storedTier = (() => {
     try { return window.localStorage.getItem("teamup_v4_tier"); } catch { return null; }
@@ -309,6 +322,14 @@
   const taskEmptyHalo = document.getElementById("task-empty-halo");
   const sidebarSplitter = document.getElementById("sidebar-splitter");
   const splitter = document.getElementById("todos-splitter");
+  const mobileSidebarBackdrop = document.getElementById("mobile-sidebar-backdrop");
+  const mobilePaneToggle = document.getElementById("mobile-pane-toggle");
+  const mobileBackChatBtn = document.getElementById("mobile-back-chat-btn");
+  const sidebarSearchInput = document.getElementById("sidebar-search-input");
+  const sidebarSearchClear = document.getElementById("sidebar-search-clear");
+  const boardThemeBtn = document.getElementById("board-theme-btn");
+  const boardThemeIcon = document.getElementById("board-theme-icon");
+  const boardThemeLabel = document.getElementById("board-theme-label");
   const boardUnfoldChat = document.getElementById("board-unfold-chat");
   const boardFullscreenBtn = document.getElementById("board-fullscreen-btn");
   const boardViewButtons = [...document.querySelectorAll("#board-view-switch .board-view-pill")];
@@ -2297,7 +2318,7 @@
           requestId: "",
         };
         mainProj.tasks.push(welcomeTask);
-        if (activeTaskId === "live-task") activeTaskId = welcomeTask.id;
+        if (activeTaskId === "live-task") switchActiveTaskIds(mainProj.id, welcomeTask.id);
       }
       return;
     }
@@ -2402,8 +2423,7 @@
       const activeExistsAnywhere = projects.some((p) => p.tasks.some((t) => t.id === activeTaskId));
       if (isPrimary && (wasViewingLive || !activeExistsAnywhere)) {
         reviewRequestSeq += 1;
-        activeProjectId = destProj.id;
-        activeTaskId = liveTask.id;
+        switchActiveTaskIds(destProj.id, liveTask.id);
         syncReviewRunButtonState();
         if (reviewStatus) reviewStatus.textContent = "";
         clearDiff();
@@ -2439,8 +2459,7 @@
       viewedDraft.followedLiveRef = liveId;
       liveTask.draft ||= JSON.parse(submitted.body);
       if (submitted.blueprintJson) liveTask.blueprint ||= JSON.parse(submitted.blueprintJson);
-      activeProjectId = taskOwnerProjectId(liveTask) || destProj.id;
-      activeTaskId = liveTask.id;
+      switchActiveTaskIds(taskOwnerProjectId(liveTask) || destProj.id, liveTask.id, { clearOldDraft: true });
     }
 
     const stardust = !isSnapshotStale() ? snapshot.stardust : null;
@@ -3030,7 +3049,10 @@
       if (action === "archive" || action === "unarchive") {
         const nextArchived = action === "archive";
         task.archived = nextArchived;
-        if (nextArchived) proj.showArchived = true;
+        if (nextArchived) {
+          proj.showArchived = true;
+          clearTaskEphemeralState(task.id);
+        }
         renderSidebarTree();
         if (activeView === "task") renderActiveWorkspace();
         if (activeDrawer === "archive") renderArchiveDrawer();
@@ -3048,7 +3070,9 @@
         }
         proj.tasks = proj.tasks.filter((item) => item !== task);
         archivedLiveTasks.delete(task.id);
+        clearTaskEphemeralState(task.id);
         if (activeTaskId === task.id) {
+          activeTaskId = "";
           const nextTask = proj.tasks.find((item) => !item.archived);
           if (nextTask) selectTask(proj.id, nextTask.id);
           else createTaskInProject(proj.id);
@@ -3081,7 +3105,9 @@
           || (action === "move" && !st.deleted && targetProjectId && st.project_id === targetProjectId)
         ));
         if (confirmed) {
+          if (action === "delete" || action === "archive") clearTaskEphemeralState(task.id);
           if (action === "delete" && activeTaskId === task.id) {
+            activeTaskId = "";
             const nextTask = proj.tasks.find((t) => !t.archived);
             if (nextTask) {
               selectTask(proj.id, nextTask.id);
@@ -3145,7 +3171,10 @@
     if (action === "archive" || action === "unarchive") {
       const nextArchived = action === "archive";
       task.archived = nextArchived;
-      if (nextArchived) proj.showArchived = true;
+      if (nextArchived) {
+        proj.showArchived = true;
+        clearTaskEphemeralState(task.id);
+      }
       const prevSt = serverTaskStates.get(manageRef) || serverTaskStates.get(task.id) || {};
       serverTaskStates.set(manageRef, {
         ...prevSt,
@@ -3167,10 +3196,12 @@
     if (action === "delete") {
       proj.tasks = proj.tasks.filter((t) => t !== task);
       archivedLiveTasks.delete(task.id);
+      clearTaskEphemeralState(task.id);
       serverTaskStates.set(manageRef, { task_id: manageRef, project_id: proj.id, archived: false, deleted: true, title: "" });
       if (manageRef !== task.id) serverTaskStates.delete(task.id);
       persistLocalTaskStates();
       if (activeTaskId === task.id) {
+        activeTaskId = "";
         const nextTask = proj.tasks.find((t) => !t.archived);
         if (nextTask) {
           selectTask(proj.id, nextTask.id);
@@ -3390,15 +3421,55 @@
     if (pendingProject !== activeProjectId) void loadPendingDrafts();
     if (!projectTree) return;
     const nodes = [];
+    const q = sidebarSearchQuery.trim().toLowerCase();
+    const taskMatchesQuery = (proj, task) => {
+      if (!q) return true;
+      const hay = [
+        proj?.name || "",
+        proj?.workspacePath || "",
+        displayTaskTitle(task) || "",
+        task?.id || "",
+        task?.taskRef || "",
+      ].join(" ").toLowerCase();
+      return hay.includes(q);
+    };
+    const projectMatchesQuery = (proj) => {
+      if (!q) return true;
+      const hay = `${proj?.name || ""} ${proj?.workspacePath || ""}`.toLowerCase();
+      return hay.includes(q);
+    };
     const visibleProjects = projects
       .filter((p) => !p.folderDeleted)
       .sort((a, b) => projectActivityTs(b) - projectActivityTs(a));
     for (const proj of visibleProjects) {
-      const group = node("div", "", "project-group" + (proj.collapsed ? " is-collapsed" : ""));
+      const projHit = projectMatchesQuery(proj);
+      const matchedActive = proj.tasks
+        .filter((t) => !t.archived && (projHit || taskMatchesQuery(proj, t)))
+        .sort((a, b) => taskActivityTs(b) - taskActivityTs(a));
+      const matchedArchived = proj.tasks
+        .filter((t) => t.archived && (projHit || taskMatchesQuery(proj, t)))
+        .sort((a, b) => taskActivityTs(b) - taskActivityTs(a));
+      if (q && !projHit && !matchedActive.length && !matchedArchived.length) continue;
+
+      const isCollapsed = q ? false : Boolean(proj.collapsed);
+      const group = node("div", "", "project-group" + (isCollapsed ? " is-collapsed" : ""));
       const head = node("button", "", "project-group-head");
       head.type = "button";
       head.append(svgIcon("icon-chevron-down", "project-chevron"), svgIcon("icon-folder"), node("span", proj.name, "project-group-name"));
       head.addEventListener("click", () => {
+        if (q) {
+          // While searching, project groups are forced open; select matching task or select empty project without mutating collapsed state
+          const firstMatch = matchedActive[0] || matchedArchived[0];
+          if (firstMatch) {
+            selectTask(proj.id, firstMatch.id);
+          } else if (!proj.tasks.length) {
+            createTaskInProject(proj.id, { preserveCollapsed: true });
+          } else {
+            activeProjectId = proj.id;
+            renderSidebarTree();
+          }
+          return;
+        }
         proj.collapsed = !proj.collapsed;
         if (!proj.collapsed && proj.id !== activeProjectId) {
           activeProjectId = proj.id;
@@ -3417,24 +3488,20 @@
         openProjectContextMenu(proj, ev.clientX, ev.clientY);
       });
       group.append(head);
-      if (proj.workspacePath && !proj.collapsed) {
+      if (proj.workspacePath && !isCollapsed) {
         const metaText = proj.repoBranch ? `${proj.workspacePath} (${proj.repoBranch})` : proj.workspacePath;
         group.append(node("div", metaText, "project-group-meta"));
       }
 
       const list = node("div", "", "project-task-list");
-      const activeTasks = proj.tasks
-        .filter((t) => !t.archived)
-        .sort((a, b) => taskActivityTs(b) - taskActivityTs(a));
-      const archivedTasks = proj.tasks
-        .filter((t) => t.archived)
-        .sort((a, b) => taskActivityTs(b) - taskActivityTs(a));
-      const folded = activeTasks.length > 3 && !proj.showAllTasks;
+      const activeTasks = matchedActive;
+      const archivedTasks = matchedArchived;
+      const folded = !q && activeTasks.length > 3 && !proj.showAllTasks;
       const shownActive = folded ? activeTasks.slice(0, 3) : activeTasks;
       for (const task of shownActive) {
         list.append(buildTaskNavRow(proj, task));
       }
-      if (activeTasks.length > 3) {
+      if (!q && activeTasks.length > 3) {
         const foldBtn = node("button", folded ? "···" : "收起", "task-fold-toggle");
         foldBtn.type = "button";
         foldBtn.title = folded ? `展开其余 ${activeTasks.length - 3} 个任务` : "收起任务列表";
@@ -3446,14 +3513,16 @@
         list.append(foldBtn);
       }
       if (archivedTasks.length) {
-        const archToggle = node("button", `${proj.showArchived ? "▾" : "▸"} 已归档 (${archivedTasks.length})`, "task-archive-toggle");
+        const showArch = Boolean(q || proj.showArchived);
+        const archToggle = node("button", `${showArch ? "▾" : "▸"} 已归档 (${archivedTasks.length})`, "task-archive-toggle");
         archToggle.type = "button";
         archToggle.addEventListener("click", () => {
+          if (q) return;
           proj.showArchived = !proj.showArchived;
           renderSidebarTree();
         });
         list.append(archToggle);
-        if (proj.showArchived) {
+        if (showArch) {
           for (const task of archivedTasks) {
             list.append(buildTaskNavRow(proj, task));
           }
@@ -3468,6 +3537,7 @@
       if (!proj.folderDeleted) continue;
       for (const task of proj.tasks) {
         if (task.archived) continue;
+        if (q && !taskMatchesQuery(proj, task)) continue;
         ungroupedEntries.push({ proj, task });
       }
     }
@@ -3480,6 +3550,9 @@
       nodes.push(outerList);
     }
 
+    if (q && !nodes.length) {
+      nodes.push(node("div", `未找到匹配「${sidebarSearchQuery.trim()}」的项目或会话`, "sidebar-search-empty"));
+    }
     projectTree.replaceChildren(...nodes);
     renderArchiveDrawer();
   }
@@ -3634,7 +3707,12 @@
   function setActiveView(view) {
     hideGanttTooltip();
     const prevView = activeView;
-    activeView = view === "quota" ? "quota" : "task";
+    const nextView = view === "quota" ? "quota" : "task";
+    const wasChatVisible = isChatStreamVisible();
+    if (nextView === "quota" && wasChatVisible) {
+      saveActiveTaskScrollTop();
+    }
+    activeView = nextView;
     const isQuota = activeView === "quota";
     if (isQuota && activeDrawer) {
       setDrawer("");
@@ -3658,19 +3736,183 @@
     } else {
       syncQuotaAutoRefreshTimer();
       renderActiveWorkspace();
+      if (!wasChatVisible && activeTaskId) {
+        scheduleTaskScrollRestore(activeTaskId);
+      }
     }
   }
 
   navQuotaBtn?.addEventListener("click", () => {
     setActiveView(activeView === "quota" ? "task" : "quota");
-    if (window.innerWidth <= 1024) {
+    if (window.innerWidth <= U1_MOBILE_BREAKPOINT) {
       setMobileSidebarOpen(false);
       (activeView === "quota" ? quotaSidebarExpand : sidebarExpandBtn)?.focus({ preventScroll: true });
     }
   });
   quotaBackBtn?.addEventListener("click", () => setActiveView("task"));
 
+  function _setBoundedMap(map, key, value, maxEntries = 64) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > maxEntries) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  function clearTaskEphemeralState(taskId) {
+    if (!taskId) return;
+    taskDraftInputs.delete(taskId);
+    taskScrollTops.delete(taskId);
+    if (pendingScrollRestoreTaskId === taskId) pendingScrollRestoreTaskId = "";
+    if (activeTaskId === taskId && message) {
+      message.value = "";
+      message.style.height = "auto";
+    }
+  }
+
+  function isChatStreamVisible() {
+    return Boolean(
+      stream
+      && activeView === "task"
+      && !boardFullscreen
+      && !mobileBoardOpen
+      && !splitPane.hidden
+      && ((stream.clientHeight || 0) > 0 || (stream.scrollTop || 0) > 0),
+    );
+  }
+
+  function saveActiveTaskScrollTop() {
+    if (!activeTaskId || !isChatStreamVisible()) return;
+    if (pendingScrollRestoreTaskId === activeTaskId) return;
+    const top = stream.scrollTop || 0;
+    const canScroll = (stream.scrollHeight || 0) > (stream.clientHeight || 0);
+    if (top === 0 && !canScroll && !taskScrollTops.has(activeTaskId)) return;
+    _setBoundedMap(taskScrollTops, activeTaskId, top);
+  }
+
+  function applyTaskScrollNow(taskId, { keepPending = false } = {}) {
+    if (!stream || !taskId || activeTaskId !== taskId) return false;
+    if (!isChatStreamVisible()) {
+      pendingScrollRestoreTaskId = taskId;
+      return false;
+    }
+    const hasSaved = taskScrollTops.has(taskId);
+    const targetTop = hasSaved ? (taskScrollTops.get(taskId) || 0) : (stream.scrollHeight || 0);
+    suppressScrollCapture = true;
+    try {
+      stream.scrollTop = targetTop;
+    } finally {
+      suppressScrollCapture = false;
+    }
+    if (!keepPending && pendingScrollRestoreTaskId === taskId) pendingScrollRestoreTaskId = "";
+    return true;
+  }
+
+  function scheduleTaskScrollRestore(taskId) {
+    if (!stream || !taskId) return;
+    scrollRestoreSeq += 1;
+    const seq = scrollRestoreSeq;
+    if (!isChatStreamVisible()) {
+      pendingScrollRestoreTaskId = taskId;
+      return;
+    }
+    pendingScrollRestoreTaskId = taskId;
+    applyTaskScrollNow(taskId, { keepPending: true });
+    window.requestAnimationFrame(() => {
+      if (seq !== scrollRestoreSeq || activeTaskId !== taskId) return;
+      applyTaskScrollNow(taskId);
+    });
+  }
+
+  function saveActiveTaskEphemeralState() {
+    if (!activeTaskId) return;
+    if (message) {
+      if (message.value) _setBoundedMap(taskDraftInputs, activeTaskId, message.value);
+      else taskDraftInputs.delete(activeTaskId);
+    }
+    saveActiveTaskScrollTop();
+  }
+
+  function restoreActiveTaskEphemeralState(taskId) {
+    if (message) {
+      const saved = taskDraftInputs.get(taskId) || "";
+      if (message.value !== saved) {
+        message.value = saved;
+        message.style.height = "auto";
+        if (saved) message.style.height = Math.min(message.scrollHeight, 180) + "px";
+      }
+    }
+    if (stream) {
+      scheduleTaskScrollRestore(taskId);
+    }
+  }
+
+  if (stream) {
+    stream.addEventListener("scroll", () => {
+      if (suppressScrollCapture || !activeTaskId) return;
+      saveActiveTaskScrollTop();
+    }, { passive: true });
+  }
+
+  if (message) {
+    message.addEventListener("input", () => {
+      if (!activeTaskId) return;
+      if (message.value) _setBoundedMap(taskDraftInputs, activeTaskId, message.value);
+      else taskDraftInputs.delete(activeTaskId);
+    });
+  }
+
+  if (sidebarSearchInput) {
+    const syncSearch = () => {
+      sidebarSearchQuery = sidebarSearchInput.value || "";
+      if (sidebarSearchClear) sidebarSearchClear.hidden = !sidebarSearchQuery.trim();
+      renderSidebarTree();
+    };
+    sidebarSearchInput.addEventListener("input", syncSearch);
+    sidebarSearchInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && sidebarSearchInput.value) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        sidebarSearchInput.value = "";
+        syncSearch();
+      }
+    });
+    sidebarSearchClear?.addEventListener("click", () => {
+      sidebarSearchInput.value = "";
+      syncSearch();
+      sidebarSearchInput.focus();
+    });
+  }
+
+  function switchActiveTaskIds(nextProjectId, nextTaskId, { clearOldDraft = false } = {}) {
+    const prevTaskId = activeTaskId;
+    if (prevTaskId && prevTaskId !== nextTaskId) {
+      if (clearOldDraft) clearTaskEphemeralState(prevTaskId);
+      else saveActiveTaskEphemeralState();
+    }
+    activeProjectId = nextProjectId;
+    activeTaskId = nextTaskId;
+    if (prevTaskId !== nextTaskId) {
+      restoreActiveTaskEphemeralState(nextTaskId);
+      return true;
+    }
+    return false;
+  }
+
   function selectTask(projectId, taskId) {
+    const isSameTask = activeTaskId === taskId && activeProjectId === projectId;
+    const wasChatVisible = isChatStreamVisible();
+    const liveScrollTop = isSameTask && wasChatVisible ? stream.scrollTop : null;
+    if (activeTaskId && activeTaskId !== taskId) {
+      saveActiveTaskEphemeralState();
+    } else if (isSameTask && liveScrollTop !== null) {
+      const canScroll = (stream.scrollHeight || 0) > (stream.clientHeight || 0);
+      if (liveScrollTop > 0 || canScroll || taskScrollTops.has(taskId)) {
+        _setBoundedMap(taskScrollTops, taskId, liveScrollTop);
+      }
+    }
     activeProjectId = projectId;
     activeTaskId = taskId;
     focusedRole = "";
@@ -3696,7 +3938,12 @@
       renderSidebarTree();
       renderActiveWorkspace();
     }
-    if (window.innerWidth <= 1024) setMobileSidebarOpen(false);
+    if (!isSameTask) {
+      restoreActiveTaskEphemeralState(taskId);
+    } else if (liveScrollTop !== null || (!wasChatVisible && isChatStreamVisible())) {
+      scheduleTaskScrollRestore(taskId);
+    }
+    if (window.innerWidth <= U1_MOBILE_BREAKPOINT) setMobileSidebarOpen(false);
   }
 
   function buildDraftTask(projectId) {
@@ -3725,9 +3972,9 @@
     };
   }
 
-  function createTaskInProject(projectId) {
+  function createTaskInProject(projectId, { preserveCollapsed = false } = {}) {
     const proj = projects.find((p) => p.id === projectId) || projects[0];
-    if (!proj.folderDeleted) proj.collapsed = false;
+    if (!proj.folderDeleted && !preserveCollapsed && !sidebarSearchQuery.trim()) proj.collapsed = false;
     const nextTask = buildDraftTask(proj.id);
     proj.tasks.unshift(nextTask);
     selectTask(proj.id, nextTask.id);
@@ -4028,18 +4275,132 @@
     createTaskInProject(activeProjectId);
   });
 
-  function setMobileSidebarOpen(open) {
-    shell.classList.toggle("is-mobile-sidebar-open", Boolean(open));
+  let activeSplitterCancel = null;
+  function cancelActiveSplitterDrag() {
+    if (typeof activeSplitterCancel === "function") {
+      const fn = activeSplitterCancel;
+      activeSplitterCancel = null;
+      fn();
+    }
+  }
+
+  function getSidebarWidthBounds() {
+    const totalW = (typeof shell.getBoundingClientRect === "function" ? shell.getBoundingClientRect().width : 0) || window.innerWidth || 1280;
+    const minW = 180;
+    const maxW = Math.max(minW, Math.min(440, Math.floor(totalW - 560)));
+    return { minW, maxW, totalW };
+  }
+
+  function getChatPctBounds() {
+    const splitW = (typeof splitPane.getBoundingClientRect === "function" ? splitPane.getBoundingClientRect().width : 0) || 0;
+    const boardMin = window.innerWidth <= 1050 ? 220 : 260;
+    const chatMin = window.innerWidth <= 1050 ? 220 : 260;
+    let minPct = 26;
+    let maxPct = 62;
+    if (splitW > 0) {
+      const dynMin = Math.ceil((chatMin / splitW) * 1000) / 10;
+      const dynMax = Math.floor(((splitW - 7 - boardMin) / splitW) * 1000) / 10;
+      minPct = Math.max(26, Math.min(55, dynMin));
+      maxPct = Math.max(minPct, Math.min(62, dynMax));
+    }
+    return { minPct, maxPct };
+  }
+
+  function syncSidebarExpandVisibility() {
+    const isMobile = window.innerWidth <= U1_MOBILE_BREAKPOINT;
+    const showExpand = isMobile
+      ? !shell.classList.contains("is-mobile-sidebar-open")
+      : shell.classList.contains("is-sidebar-collapsed");
+    if (sidebarExpandBtn) sidebarExpandBtn.hidden = !showExpand;
+    if (quotaSidebarExpand) quotaSidebarExpand.hidden = !showExpand;
+  }
+
+  function setMobileSidebarOpen(open, { moveFocus = false } = {}) {
+    const isOpen = Boolean(open);
+    const wasOpen = shell.classList.contains("is-mobile-sidebar-open");
+    shell.classList.toggle("is-mobile-sidebar-open", isOpen);
+    if (mobileSidebarBackdrop) mobileSidebarBackdrop.hidden = !isOpen;
+    syncSidebarExpandVisibility();
+    if (!moveFocus && wasOpen === isOpen) return;
+    if (isOpen && moveFocus) {
+      (sidebarSearchInput || sidebarCollapseBtn)?.focus?.();
+    } else if (!isOpen && wasOpen) {
+      const sbEl = document.getElementById("project-sidebar");
+      const active = document.activeElement;
+      if (moveFocus || (sbEl && active && sbEl.contains?.(active))) {
+        const target = activeView === "quota" ? quotaSidebarExpand : sidebarExpandBtn;
+        if (target && !target.hidden) target.focus?.();
+      }
+    }
+  }
+  mobileSidebarBackdrop?.addEventListener("click", () => setMobileSidebarOpen(false, { moveFocus: true }));
+
+  function setMobileBoardOpen(open, { moveFocus = false, exitFullscreen = false } = {}) {
+    const wasOpen = mobileBoardOpen;
+    const wasChatVisible = isChatStreamVisible();
+    const nextOpen = Boolean(open);
+    if (nextOpen && wasChatVisible) {
+      saveActiveTaskScrollTop();
+    }
+    mobileBoardOpen = nextOpen;
+    splitPane.classList.toggle("is-mobile-board", mobileBoardOpen);
+    mobilePaneToggle?.setAttribute("aria-pressed", String(mobileBoardOpen));
+    if (!mobileBoardOpen && exitFullscreen && boardFullscreen) {
+      boardFullscreen = false;
+      splitPane.classList.remove("is-board-fullscreen");
+      if (boardUnfoldChat) boardUnfoldChat.hidden = true;
+      boardFullscreenBtn?.setAttribute("aria-pressed", "false");
+    }
+    if (!mobileBoardOpen && !wasChatVisible && activeTaskId && isChatStreamVisible()) {
+      scheduleTaskScrollRestore(activeTaskId);
+    }
+    if (wasOpen === mobileBoardOpen) return;
+    if (mobileBoardOpen && moveFocus) {
+      mobileBackChatBtn?.focus?.();
+    } else if (!mobileBoardOpen) {
+      const bpEl = document.getElementById("todos-board-pane");
+      const active = document.activeElement;
+      if (moveFocus || (bpEl && active && bpEl.contains?.(active))) {
+        mobilePaneToggle?.focus?.();
+      }
+    }
+  }
+  mobilePaneToggle?.addEventListener("click", () => setMobileBoardOpen(true, { moveFocus: true }));
+  mobileBackChatBtn?.addEventListener("click", () => setMobileBoardOpen(false, { moveFocus: true, exitFullscreen: true }));
+
+  function applyResponsiveClamps() {
+    if (window.innerWidth <= U1_MOBILE_BREAKPOINT) {
+      cancelActiveSplitterDrag();
+      shell.classList.remove("is-sidebar-collapsed");
+      syncSidebarExpandVisibility();
+      return;
+    }
+    setMobileSidebarOpen(false);
+    setMobileBoardOpen(false);
+    const { minW, maxW } = getSidebarWidthBounds();
+    const effSidebar = Math.max(minW, Math.min(maxW, sidebarWidth));
+    effectiveSidebarW = effSidebar;
+    shell.style.setProperty("--sidebar-w", effSidebar + "px");
+    sidebarSplitter?.setAttribute("aria-valuemax", String(maxW));
+    sidebarSplitter?.setAttribute("aria-valuenow", String(Math.round(effSidebar)));
+    const { minPct, maxPct } = getChatPctBounds();
+    const effChat = Math.max(minPct, Math.min(maxPct, chatPct));
+    effectiveChatPct = effChat;
+    splitPane.style.setProperty("--chat-pct", effChat + "%");
+    splitter?.setAttribute("aria-valuemin", String(Math.round(minPct)));
+    splitter?.setAttribute("aria-valuemax", String(Math.round(maxPct)));
+    splitter?.setAttribute("aria-valuenow", String(Math.round(effChat)));
+    syncSidebarExpandVisibility();
   }
 
   function setSidebarCollapsed(collapsed) {
-    if (window.innerWidth <= 1024) {
-      setMobileSidebarOpen(!collapsed);
+    if (window.innerWidth <= U1_MOBILE_BREAKPOINT) {
+      setMobileSidebarOpen(!collapsed, { moveFocus: true });
       return;
     }
+    if (collapsed) cancelActiveSplitterDrag();
     shell.classList.toggle("is-sidebar-collapsed", collapsed);
-    if (sidebarExpandBtn) sidebarExpandBtn.hidden = !collapsed;
-    if (quotaSidebarExpand) quotaSidebarExpand.hidden = !collapsed;
+    applyResponsiveClamps();
   }
   sidebarCollapseBtn?.addEventListener("click", () => setSidebarCollapsed(true));
   sidebarExpandBtn?.addEventListener("click", () => setSidebarCollapsed(false));
@@ -4050,22 +4411,51 @@
     const isDark = currentTheme === "dark";
     railTheme?.setAttribute("aria-pressed", String(isDark));
     railThemeIcon?.setAttribute("href", isDark ? "#icon-sun" : "#icon-moon");
+    if (boardThemeBtn) {
+      boardThemeBtn.setAttribute("aria-pressed", String(isDark));
+      boardThemeBtn.title = isDark ? "切换为浅色主题" : "切换为深色主题";
+      if (boardThemeIcon) boardThemeIcon.setAttribute("href", isDark ? "#icon-sun" : "#icon-moon");
+      if (boardThemeLabel) boardThemeLabel.textContent = isDark ? "浅色" : "深色";
+      else boardThemeBtn.textContent = isDark ? "浅色" : "深色";
+    }
     try { window.localStorage.setItem("teamup_v4_theme", currentTheme); } catch {}
   }
-  syncThemeUI();
-  railTheme?.addEventListener("click", () => {
+  function toggleTheme() {
     currentTheme = currentTheme === "dark" ? "light" : "dark";
     syncThemeUI();
-  });
+  }
+  syncThemeUI();
+  railTheme?.addEventListener("click", toggleTheme);
+  boardThemeBtn?.addEventListener("click", toggleTheme);
 
   function setBoardFullscreen(full) {
-    boardFullscreen = full;
-    splitPane.classList.toggle("is-board-fullscreen", full);
-    boardUnfoldChat.hidden = !full;
-    boardFullscreenBtn.setAttribute("aria-pressed", String(full));
+    const nextFull = Boolean(full);
+    const wasChatVisible = isChatStreamVisible();
+    if (nextFull && wasChatVisible) {
+      saveActiveTaskScrollTop();
+    }
+    if (nextFull) cancelActiveSplitterDrag();
+    boardFullscreen = nextFull;
+    splitPane.classList.toggle("is-board-fullscreen", nextFull);
+    if (boardUnfoldChat) boardUnfoldChat.hidden = !nextFull;
+    boardFullscreenBtn?.setAttribute("aria-pressed", String(nextFull));
+    if (!nextFull && mobileBoardOpen) {
+      mobileBoardOpen = false;
+      splitPane.classList.remove("is-mobile-board");
+      mobilePaneToggle?.setAttribute("aria-pressed", "false");
+    }
+    if (!nextFull) {
+      applyResponsiveClamps();
+      if (!wasChatVisible && activeTaskId && isChatStreamVisible()) {
+        scheduleTaskScrollRestore(activeTaskId);
+      }
+    }
   }
   boardFullscreenBtn?.addEventListener("click", () => setBoardFullscreen(!boardFullscreen));
   boardUnfoldChat?.addEventListener("click", () => setBoardFullscreen(false));
+  window.addEventListener("resize", applyResponsiveClamps);
+  window.addEventListener("blur", cancelActiveSplitterDrag);
+  applyResponsiveClamps();
 
   const drawerRegistry = [
     ["review", review, railReview, reviewClose],
@@ -4105,7 +4495,7 @@
     if (next && activeView === "quota") setActiveView("task");
     const prev = activeDrawer;
     activeDrawer = next === prev && !opts.keepOpen ? "" : next;
-    if (activeDrawer && window.innerWidth <= 1024) setMobileSidebarOpen(false);
+    if (activeDrawer && window.innerWidth <= U1_MOBILE_BREAKPOINT) setMobileSidebarOpen(false);
     for (const [name, el, trigger] of drawerRegistry) {
       const isOpen = activeDrawer === name;
       setDrawerState(el, isOpen);
@@ -4139,7 +4529,7 @@
       }
     } else if (prev) {
       blueprintFocusRole = "";
-      if (window.innerWidth <= 1024) sidebarExpandBtn?.focus({ preventScroll: true });
+      if (window.innerWidth <= U1_MOBILE_BREAKPOINT) sidebarExpandBtn?.focus({ preventScroll: true });
       else drawerRegistry.find(([name]) => name === prev)?.[2]?.focus({ preventScroll: true });
     }
   }
@@ -5470,7 +5860,7 @@
       if (projectModal && !projectModal.hidden) { event.preventDefault(); closeProjectModal(); return; }
       if (approvalModal && !approvalModal.hidden) { event.preventDefault(); closeApprovalModal(); return; }
       if (activeDrawer) { event.preventDefault(); setDrawer(""); return; }
-      if (shell.classList.contains("is-mobile-sidebar-open")) { event.preventDefault(); setMobileSidebarOpen(false); }
+      if (shell.classList.contains("is-mobile-sidebar-open")) { event.preventDefault(); setMobileSidebarOpen(false, { moveFocus: true }); }
     }
   });
 
@@ -5568,57 +5958,135 @@
   }
 
   if (splitter) {
-    const updateSplit = (pct) => {
-      chatPct = Math.max(26, Math.min(58, Math.round(pct * 10) / 10));
-      splitPane.style.setProperty("--chat-pct", chatPct + "%");
-      try { window.localStorage.setItem("teamup_todos_chat_pct", String(chatPct)); } catch {}
+    const updateSplit = (pct, { persist = true } = {}) => {
+      const { minPct, maxPct } = getChatPctBounds();
+      const clamped = Math.max(minPct, Math.min(maxPct, Math.round(pct * 10) / 10));
+      effectiveChatPct = clamped;
+      chatPct = clamped;
+      splitPane.style.setProperty("--chat-pct", clamped + "%");
+      splitter.setAttribute("aria-valuemin", String(Math.round(minPct)));
+      splitter.setAttribute("aria-valuemax", String(Math.round(maxPct)));
+      splitter.setAttribute("aria-valuenow", String(Math.round(clamped)));
+      if (persist) {
+        try { window.localStorage.setItem("teamup_todos_chat_pct", String(clamped)); } catch {}
+      }
     };
     splitter.addEventListener("pointerdown", (event) => {
-      if (window.innerWidth < 1024) return;
+      if (event.button !== 0 || window.innerWidth <= U1_MOBILE_BREAKPOINT) return;
       event.preventDefault();
+      cancelActiveSplitterDrag();
       const rect = splitPane.getBoundingClientRect();
       if (!rect.width) return;
+      const pointerId = event.pointerId;
+      try { splitter.setPointerCapture(pointerId); } catch {}
       splitter.classList.add("is-dragging");
-      const onMove = (moveEvent) => updateSplit(((moveEvent.clientX - rect.left) / rect.width) * 100);
-      const onUp = () => {
-        splitter.classList.remove("is-dragging");
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
+      document.body.classList.add("is-resizing-pane");
+      const onMove = (moveEvent) => {
+        if (moveEvent.pointerId !== pointerId || window.innerWidth <= U1_MOBILE_BREAKPOINT) return;
+        const curRect = splitPane.getBoundingClientRect();
+        if (!curRect.width) return;
+        updateSplit(((moveEvent.clientX - curRect.left) / curRect.width) * 100);
       };
+      const finishDrag = (endEvent) => {
+        if (endEvent && endEvent.pointerId !== undefined && endEvent.pointerId !== pointerId) return;
+        if (activeSplitterCancel === cleanup) activeSplitterCancel = null;
+        cleanup();
+      };
+      const cleanup = () => {
+        splitter.classList.remove("is-dragging");
+        document.body.classList.remove("is-resizing-pane");
+        try { splitter.releasePointerCapture(pointerId); } catch {}
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", finishDrag);
+        window.removeEventListener("pointercancel", finishDrag);
+        splitter.removeEventListener("lostpointercapture", finishDrag);
+      };
+      activeSplitterCancel = cleanup;
       window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointerup", finishDrag);
+      window.addEventListener("pointercancel", finishDrag);
+      splitter.addEventListener("lostpointercapture", finishDrag);
     });
-    splitter.addEventListener("dblclick", () => updateSplit(40));
+    splitter.addEventListener("dblclick", () => updateSplit(U1_DEFAULT_CHAT_PCT));
     splitter.addEventListener("keydown", (event) => {
-      if (event.key === "ArrowLeft") { event.preventDefault(); updateSplit(chatPct - 3); }
-      else if (event.key === "ArrowRight") { event.preventDefault(); updateSplit(chatPct + 3); }
+      const { minPct, maxPct } = getChatPctBounds();
+      const curEff = Math.max(minPct, Math.min(maxPct, effectiveChatPct));
+      if (event.key === "ArrowLeft") { event.preventDefault(); updateSplit(curEff - 3); }
+      else if (event.key === "ArrowRight") { event.preventDefault(); updateSplit(curEff + 3); }
+      else if (event.key === "Home") { event.preventDefault(); updateSplit(minPct); }
+      else if (event.key === "End") { event.preventDefault(); updateSplit(maxPct); }
     });
   }
 
   if (sidebarSplitter) {
-    const updateSidebarW = (px) => {
-      sidebarWidth = Math.max(180, Math.min(440, Math.round(px)));
-      shell.style.setProperty("--sidebar-w", sidebarWidth + "px");
-      try { window.localStorage.setItem("teamup_sidebar_width", String(sidebarWidth)); } catch {}
+    const updateSidebarW = (px, { persist = true } = {}) => {
+      const { minW, maxW } = getSidebarWidthBounds();
+      const clamped = Math.max(minW, Math.min(maxW, Math.round(px)));
+      effectiveSidebarW = clamped;
+      // Preserve a user's wider saved preference when squeezed at narrow maxW,
+      // while always updating saved preference if they widen up to maxW from below or narrow below maxW.
+      if (maxW >= 320 || clamped < maxW || sidebarWidth < clamped) {
+        sidebarWidth = clamped;
+        if (persist) {
+          try { window.localStorage.setItem("teamup_sidebar_width", String(sidebarWidth)); } catch {}
+        }
+      }
+      shell.style.setProperty("--sidebar-w", clamped + "px");
+      sidebarSplitter.setAttribute("aria-valuemax", String(maxW));
+      sidebarSplitter.setAttribute("aria-valuenow", String(clamped));
+      const { minPct, maxPct } = getChatPctBounds();
+      const effChat = Math.max(minPct, Math.min(maxPct, chatPct));
+      effectiveChatPct = effChat;
+      splitPane.style.setProperty("--chat-pct", effChat + "%");
+      splitter?.setAttribute("aria-valuemin", String(Math.round(minPct)));
+      splitter?.setAttribute("aria-valuemax", String(Math.round(maxPct)));
+      splitter?.setAttribute("aria-valuenow", String(Math.round(effChat)));
     };
     sidebarSplitter.addEventListener("pointerdown", (event) => {
-      if (window.innerWidth < 1024) return;
+      if (event.button !== 0 || window.innerWidth <= U1_MOBILE_BREAKPOINT) return;
       event.preventDefault();
-      const rect = shell.getBoundingClientRect();
+      cancelActiveSplitterDrag();
+      const pointerId = event.pointerId;
+      try { sidebarSplitter.setPointerCapture(pointerId); } catch {}
       sidebarSplitter.classList.add("is-dragging");
-      const onMove = (moveEvent) => updateSidebarW(moveEvent.clientX - rect.left);
-      const onUp = () => {
-        sidebarSplitter.classList.remove("is-dragging");
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
+      document.body.classList.add("is-resizing-pane");
+      const onMove = (moveEvent) => {
+        if (moveEvent.pointerId !== pointerId || window.innerWidth <= U1_MOBILE_BREAKPOINT) return;
+        const rect = shell.getBoundingClientRect();
+        updateSidebarW(moveEvent.clientX - rect.left);
       };
+      const finishDrag = (endEvent) => {
+        if (endEvent && endEvent.pointerId !== undefined && endEvent.pointerId !== pointerId) return;
+        if (activeSplitterCancel === cleanup) activeSplitterCancel = null;
+        cleanup();
+      };
+      const cleanup = () => {
+        sidebarSplitter.classList.remove("is-dragging");
+        document.body.classList.remove("is-resizing-pane");
+        try { sidebarSplitter.releasePointerCapture(pointerId); } catch {}
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", finishDrag);
+        window.removeEventListener("pointercancel", finishDrag);
+        sidebarSplitter.removeEventListener("lostpointercapture", finishDrag);
+      };
+      activeSplitterCancel = cleanup;
       window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointerup", finishDrag);
+      window.addEventListener("pointercancel", finishDrag);
+      sidebarSplitter.addEventListener("lostpointercapture", finishDrag);
     });
-    sidebarSplitter.addEventListener("dblclick", () => updateSidebarW(228));
+    sidebarSplitter.addEventListener("dblclick", () => {
+      sidebarWidth = U1_DEFAULT_SIDEBAR_W;
+      try { window.localStorage.setItem("teamup_sidebar_width", String(U1_DEFAULT_SIDEBAR_W)); } catch {}
+      applyResponsiveClamps();
+    });
     sidebarSplitter.addEventListener("keydown", (event) => {
-      if (event.key === "ArrowLeft") { event.preventDefault(); updateSidebarW(sidebarWidth - 16); }
-      else if (event.key === "ArrowRight") { event.preventDefault(); updateSidebarW(sidebarWidth + 16); }
+      const { minW, maxW } = getSidebarWidthBounds();
+      const curEff = Math.max(minW, Math.min(maxW, effectiveSidebarW));
+      if (event.key === "ArrowLeft") { event.preventDefault(); updateSidebarW(curEff - 16); }
+      else if (event.key === "ArrowRight") { event.preventDefault(); updateSidebarW(curEff + 16); }
+      else if (event.key === "Home") { event.preventDefault(); updateSidebarW(minW); }
+      else if (event.key === "End") { event.preventDefault(); updateSidebarW(maxW); }
     });
   }
 
@@ -6883,21 +7351,25 @@
   }
 
   function renderTaskChatHistory(task) {
-    const switchingTask = (task?.id || "") !== lastRenderedChatTaskId;
-    const prevScrollTop = stream ? stream.scrollTop : 0;
-    const wasNearBottom = switchingTask || !stream
+    const taskId = task?.id || "";
+    const switchingTask = taskId !== lastRenderedChatTaskId;
+    const chatVisibleNow = isChatStreamVisible();
+    const prevScrollTop = stream && chatVisibleNow ? stream.scrollTop : null;
+    const wasNearBottom = switchingTask || !stream || !chatVisibleNow
       || (stream.scrollHeight - stream.scrollTop - stream.clientHeight) < 80;
-    lastRenderedChatTaskId = task?.id || "";
-    history.replaceChildren();
-    if (taskEmptyHalo) {
-      taskEmptyHalo.hidden = !(task?.kind === "draft" && task.status === "draft" && !task.archived
-        && !task.events.length && !task.draftTurns?.length);
-    }
-    if (!task || !task.events.length) {
-      history.hidden = true;
-      return;
-    }
-    history.hidden = false;
+    lastRenderedChatTaskId = taskId;
+    suppressScrollCapture = true;
+    try {
+      history.replaceChildren();
+      if (taskEmptyHalo) {
+        taskEmptyHalo.hidden = !(task?.kind === "draft" && task.status === "draft" && !task.archived
+          && !task.events.length && !task.draftTurns?.length);
+      }
+      if (!task || !task.events.length) {
+        history.hidden = true;
+        return;
+      }
+      history.hidden = false;
 
     for (let idx = 0; idx < task.events.length; idx += 1) {
       const ev = task.events[idx];
@@ -7452,9 +7924,23 @@
         history.append(li);
       }
     }
-    if (stream) {
-      if (wasNearBottom) stream.scrollTop = stream.scrollHeight;
-      else stream.scrollTop = prevScrollTop;
+      if (stream) {
+        if (!chatVisibleNow) {
+          if (taskId) pendingScrollRestoreTaskId = taskId;
+        } else if (switchingTask || pendingScrollRestoreTaskId === taskId) {
+          if (taskId && taskScrollTops.has(taskId)) {
+            stream.scrollTop = taskScrollTops.get(taskId) || 0;
+          } else {
+            stream.scrollTop = stream.scrollHeight;
+          }
+        } else if (wasNearBottom) {
+          stream.scrollTop = stream.scrollHeight;
+        } else if (prevScrollTop !== null) {
+          stream.scrollTop = prevScrollTop;
+        }
+      }
+    } finally {
+      suppressScrollCapture = false;
     }
   }
 
@@ -11813,7 +12299,9 @@
         return;
       }
       let discTask = findActiveTask();
+      const prevStaleId = !discTask ? activeTaskId : "";
       if (!discTask) {
+        if (prevStaleId) taskDraftInputs.delete(prevStaleId);
         discTask = createTaskInProject(activeProjectId);
       }
       if (discTask.kind === "draft" && !discTask.liveTaskId) {
@@ -11825,7 +12313,10 @@
       }
       const sentUserText = sanitizeTurnText(rawText, 2400);
       if (!sentUserText) { message.focus(); return; }
-      if (message.value.trim() === rawText) message.value = "";
+      if (message.value.trim() === rawText) {
+        message.value = "";
+        taskDraftInputs.delete(discTask.id);
+      }
       await executeLeadDiscussTurn(discTask, { sentUserText, mode });
       return;
     }
@@ -11853,6 +12344,9 @@
       if (followupRes.ok) {
         if (stillViewing && message.value.trim() === sentText) {
           message.value = "";
+        }
+        if ((taskDraftInputs.get(sentTaskId) || "").trim() === sentText) {
+          taskDraftInputs.delete(sentTaskId);
         }
         const saved = followupRes.data?.message || followupRes.data;
         const evtId = followupRes.data?.event?.id;
@@ -11885,6 +12379,8 @@
         return;
       }
       // If /api/tasks/<ref>/messages is not wired yet, start an isolated draft task as before.
+      taskDraftInputs.delete(sentTaskId);
+      if (message.value.trim() === sentText) message.value = "";
       createTaskInProject(sentProjectId);
       targetTask = findActiveTask();
     } else if (!targetTask) {
@@ -11913,6 +12409,7 @@
     sentDraftTask.events.push({ kind: "user", text: rawText });
     sentDraftTask.draftTurns.push({ role: "user", content: rawText });
     message.value = "";
+    taskDraftInputs.delete(sentDraftTaskId);
     renderActiveWorkspace();
 
     const context = sentDraftTask.draftTurns.slice(-11);
