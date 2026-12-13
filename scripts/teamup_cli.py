@@ -352,6 +352,54 @@ def json_object(raw):
         raise CliError("invalid_json_object") from None
 
 
+def _cli_session_dir() -> Path | None:
+    override = str(os.environ.get("TEAMUP_SESSION_DIR") or "").strip()
+    if override:
+        base = Path(override).expanduser()
+        if base.is_absolute():
+            return base
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+        if not local_app:
+            return None
+        base = Path(local_app)
+        return (base / "TeamUp") if base.is_absolute() else None
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "TeamUp"
+    xdg_state = str(os.environ.get("XDG_STATE_HOME") or "").strip()
+    xdg_path = Path(xdg_state).expanduser() if xdg_state else None
+    base = xdg_path if (xdg_path is not None and xdg_path.is_absolute()) else (Path.home() / ".local" / "state")
+    return (base / "teamup") if base.is_absolute() else None
+
+
+def _default_data_root_str() -> str:
+    env_root = str(os.environ.get("TEAMUP_DATA_ROOT") or "").strip()
+    if env_root:
+        return str(Path(env_root).expanduser())
+    if os.name == "nt":
+        legacy = Path(r"D:\Teamup\data")
+        if legacy.exists():
+            return str(legacy)
+    return str(Path.home() / ".teamup" / "data")
+
+
+def _is_under_tempdir(path: Path) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    roots = [Path(tempfile.gettempdir())]
+    if os.name != "nt":
+        roots.append(Path("/tmp"))
+    for root in roots:
+        try:
+            if resolved.is_relative_to(root.resolve()):
+                return True
+        except OSError:
+            pass
+    return False
+
+
 class Workbench:
     def __init__(self):
         self.port = 0
@@ -393,26 +441,42 @@ class Workbench:
 
     @staticmethod
     def _try_autostart_daemon():
-        if os.name != "nt" or os.environ.get("TEAMUP_NO_AUTO_START") == "1":
+        if os.environ.get("TEAMUP_NO_AUTO_START") == "1":
             return False
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        if not local_app or local_app.lower().startswith(tempfile.gettempdir().lower()):
+        sess_dir = _cli_session_dir()
+        if sess_dir is None or _is_under_tempdir(sess_dir):
             return False
-        start_ps1 = Path(__file__).resolve().parent / "start_teamupd.ps1"
-        if not start_ps1.is_file():
+        data_dir = _default_data_root_str()
+        if os.name == "nt":
+            start_ps1 = Path(__file__).resolve().parent / "start_teamupd.ps1"
+            if not start_ps1.is_file():
+                return False
+            try:
+                res = subprocess.run(
+                    [
+                        "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
+                        "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+                        "-File", str(start_ps1), "-DataDir", data_dir, "-Port", "8766",
+                        "-PythonExe", sys.executable,
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=45,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    check=False,
+                )
+                return res.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                return False
+        start_sh = Path(__file__).resolve().parent / "start_teamupd.sh"
+        if not start_sh.is_file():
             return False
-        data_dir = os.environ.get("TEAMUP_DATA_ROOT") or r"D:\Teamup\data"
         try:
             res = subprocess.run(
-                [
-                    "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
-                    "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
-                    "-File", str(start_ps1), "-DataDir", data_dir, "-Port", "8766",
-                ],
+                ["bash", str(start_sh), "--data-dir", data_dir, "--port", "8766", "--python", sys.executable],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=45,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 check=False,
             )
             return res.returncode == 0
@@ -421,15 +485,30 @@ class Workbench:
 
     def _reload_session(self):
         try:
-            session = Path(os.environ["LOCALAPPDATA"]) / "TeamUp" / "cli-session.json"
+            sess_dir = _cli_session_dir()
+            if sess_dir is None:
+                raise ValueError
+            session = sess_dir / "cli-session.json"
             if not session.is_absolute():
                 raise ValueError
-            for part in (session, *session.parents):
-                info = part.lstat()
-                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-                    raise ValueError
+            if os.name == "nt":
+                for part in (session, *session.parents):
+                    info = part.lstat()
+                    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                        raise ValueError
+            else:
+                # Reject symlinks on session & sess_dir, and any non-root-owned symlinked ancestor
+                # (tolerates OS-standard root symlinks like macOS /var->/private/var and /home->/var/home).
+                for part in (session, sess_dir):
+                    info = part.lstat()
+                    if stat.S_ISLNK(info.st_mode):
+                        raise ValueError
+                for part in sess_dir.parents:
+                    info = part.lstat()
+                    if stat.S_ISLNK(info.st_mode) and getattr(info, "st_uid", 0) != 0:
+                        raise ValueError
             data = json_object(read_file(session, 4096))
-            port, token = data.get("port"), data.get("token")
+            port, token, pid = data.get("port"), data.get("token"), data.get("pid")
             if (data.get("schema") != "teamup.cli_session.v1" or type(port) is not int or not 1 <= port <= 65535
                     or not isinstance(token, str) or not re.fullmatch("[0-9a-f]{64}", token)):
                 raise ValueError
@@ -437,6 +516,9 @@ class Workbench:
             raise CliError("cli_session_unavailable", "Start the Team Up workbench first.") from None
         self.port = port
         self.token = token
+        self.pid = pid if type(pid) is int else None
+        raw_dd = data.get("dataDir")
+        self.data_dir = str(raw_dd).strip() if isinstance(raw_dd, str) and raw_dd.strip() else None
 
     @staticmethod
     def _limit_socket(sock, deadline):
@@ -687,26 +769,22 @@ class Workbench:
                 conn.close()
 
 
-def probe_cli_ready(owner_pid, expected_port, timeout_sec=1.0):
-    """Verify published teamup.cmd + cli-session.json using exact Workbench rules
-    and bounded loopback HMAC proof without triggering auto-start.
-    Returns: 'ready' | 'recovering' | 'not_ready'.
+def probe_cli_ready(owner_pid, expected_port, timeout_sec=1.0, expected_data_dir=None):
+    """Verify published CLI shim (`teamup.cmd` / `teamup`) + `cli-session.json` using exact
+    Workbench rules and bounded loopback HMAC proof without triggering auto-start.
+    Returns: 'ready' | 'recovering' | 'not_ready' | 'data_dir_mismatch'.
     """
-    local_app = os.environ.get("LOCALAPPDATA") or ""
-    if not local_app:
+    teamup_dir = _cli_session_dir()
+    if teamup_dir is None:
         return "not_ready"
-    base = Path(local_app)
-    if not base.is_absolute():
-        return "not_ready"
-    teamup_dir = base / "TeamUp"
-    shim = teamup_dir / "teamup.cmd"
-    session = teamup_dir / "cli-session.json"
+    shim = teamup_dir / ("teamup.cmd" if os.name == "nt" else "teamup")
     try:
         shim_st = shim.lstat()
         if (
             not stat.S_ISREG(shim_st.st_mode)
             or stat.S_ISLNK(shim_st.st_mode)
             or (getattr(shim_st, "st_file_attributes", 0) & 0x400)
+            or (os.name != "nt" and not (shim_st.st_mode & 0o111))
         ):
             return "not_ready"
         shim_body = read_file(shim, 8192)
@@ -718,12 +796,20 @@ def probe_cli_ready(owner_pid, expected_port, timeout_sec=1.0):
     wb = Workbench.__new__(Workbench)
     try:
         wb._reload_session()
-        data = json_object(read_file(session, 4096))
     except (OSError, CliError):
         return "not_ready"
-    sess_pid = data.get("pid")
+    sess_pid = getattr(wb, "pid", None)
     if type(sess_pid) is not int or sess_pid != int(owner_pid) or wb.port != int(expected_port):
         return "not_ready"
+    if expected_data_dir:
+        sess_dd = getattr(wb, "data_dir", None)
+        if not sess_dd:
+            return "data_dir_mismatch"
+        try:
+            if Path(sess_dd).expanduser().resolve() != Path(str(expected_data_dir)).expanduser().resolve():
+                return "data_dir_mismatch"
+        except OSError:
+            return "data_dir_mismatch"
 
     bound = max(0.2, float(timeout_sec))
     deadline = time.monotonic() + bound

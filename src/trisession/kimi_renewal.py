@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import ctypes
-from ctypes import wintypes
 from dataclasses import dataclass
 import hashlib
 import json
@@ -14,6 +13,11 @@ from pathlib import Path
 import tempfile
 import time
 import tomllib
+
+if os.name == "nt":
+    from ctypes import wintypes
+else:
+    wintypes = None
 
 from . import cc_switch_engine as profile_io
 

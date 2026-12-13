@@ -11,8 +11,9 @@ import subprocess
 import threading
 import time
 from typing import Any, Callable
+import uuid
 
-from trisession.headless_job import run_headless_process
+from trisession.headless_job import JobLaunchUnstarted, run_headless_process
 from trisession.readable_diff import redact_secrets_only
 from trisession.repo_map import build_repo_map_summary
 
@@ -292,6 +293,7 @@ def run_worker_cli(
     effort: str | None = None,
     resume_session_id: str = "",
     on_pid: Callable[[int], None] | None = None,
+    on_proc_meta: Callable[[dict[str, Any]], None] | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     adapter: Any | None = None,
@@ -433,13 +435,66 @@ def run_worker_cli(
             return True
         return False
 
-    def _progress_cb(info: dict[str, Any]) -> None:
-        if on_pid and info.get("pid") and not pid_reported["done"]:
-            pid_reported["done"] = True
+    run_token = uuid.uuid4().hex
+    if env is None:
+        env = dict(os.environ)
+    else:
+        env = dict(env)
+    env["TEAMUP_RUN_TOKEN"] = run_token
+
+    if on_proc_meta is not None:
+        last_launch_err: Exception | None = None
+        launch_saved = False
+        for _attempt in range(3):
             try:
-                on_pid(int(info["pid"]))
-            except Exception:
-                pass
+                on_proc_meta({
+                    "state": "launching",
+                    "runToken": run_token,
+                    "workspace": str(workspace),
+                    "phase": "worker",
+                })
+                launch_saved = True
+                break
+            except Exception as exc:
+                last_launch_err = exc
+                if getattr(exc, "code", "") == "dispatch_already_cancelled":
+                    break
+                time.sleep(0.05)
+        if not launch_saved:
+            raise JobLaunchUnstarted(
+                f"failed to persist pre-launch worker state before spawn: {last_launch_err}"
+            ) from last_launch_err
+
+    def _progress_cb(info: dict[str, Any]) -> None:
+        if info.get("pid") and not pid_reported["done"]:
+            pid_val = int(info["pid"])
+            pgid_val = int(info["pgid"]) if info.get("pgid") else (pid_val if os.name != "nt" else None)
+            meta_payload: dict[str, Any] = {
+                "state": "running",
+                "pid": pid_val,
+                "pgid": pgid_val,
+                "sid": pgid_val,
+                "runToken": str(info.get("runToken") or run_token),
+                "workspace": str(workspace),
+                "phase": "worker",
+            }
+            if info.get("startTicks") is not None:
+                meta_payload["startTicks"] = int(info["startTicks"])
+            if on_proc_meta is not None:
+                try:
+                    on_proc_meta(meta_payload)
+                    pid_reported["done"] = True
+                except Exception:
+                    # Leave pid_reported["done"] = False so subsequent ticks retry atomic registration
+                    pass
+            elif on_pid is not None:
+                try:
+                    on_pid(pid_val)
+                    pid_reported["done"] = True
+                except Exception:
+                    pass
+            else:
+                pid_reported["done"] = True
         last_stats["cpu"] = round(float(info.get("cpuSeconds") or last_stats["cpu"]), 1)
         last_stats["bytes"] = int(info.get("outputBytes") or last_stats["bytes"])
         last_stats["fs"] = int(info.get("fsChanges") or last_stats["fs"])
@@ -459,21 +514,45 @@ def run_worker_cli(
                 "lastEventAt": act_snap.get("lastEventAt"),
             })
 
-    res = run_headless_process(
-        argv,
-        workspace,
-        timeout=max(60, int(timeout_seconds)),
-        stall_timeout=int(caps.stall_timeout_sec),
-        no_fs_change_timeout=None,
-        output_limit=out_limit,
-        env=env,
-        use_default_desktop=bool(caps.use_default_desktop),
-        ignore_stderr_activity=bool(caps.ignore_stderr_activity),
-        is_waiting_background=lambda: waiting_bg[0],
-        on_output=_output_cb,
-        on_progress=_progress_cb,
-        cancelled=_cancelled,
-    )
+    try:
+        res = run_headless_process(
+            argv,
+            workspace,
+            timeout=max(60, int(timeout_seconds)),
+            stall_timeout=int(caps.stall_timeout_sec),
+            no_fs_change_timeout=None,
+            output_limit=out_limit,
+            env=env,
+            use_default_desktop=bool(caps.use_default_desktop),
+            ignore_stderr_activity=bool(caps.ignore_stderr_activity),
+            is_waiting_background=lambda: waiting_bg[0],
+            on_output=_output_cb,
+            on_progress=_progress_cb,
+            cancelled=_cancelled,
+        )
+    except JobLaunchUnstarted:
+        if on_proc_meta is not None:
+            try:
+                on_proc_meta({
+                    "state": "drained",
+                    "runToken": run_token,
+                    "workspace": str(workspace),
+                    "phase": "worker",
+                })
+            except Exception:
+                pass
+        raise
+
+    if on_proc_meta is not None:
+        try:
+            on_proc_meta({
+                "state": "drained",
+                "runToken": run_token,
+                "workspace": str(workspace),
+                "phase": "worker",
+            })
+        except Exception:
+            pass
 
     early_stopped = res.status == "cancelled" and early_stop_requested["done"]
     status = "exited" if early_stopped else res.status

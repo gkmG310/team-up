@@ -1,6 +1,0 @@
-{
-  "codex": { "transport": "self" },
-  "dsh": { "transport": "bridge" },
-  "kimi": { "transport": "bridge" },
-  "synthetic-extra": { "transport": "synthetic" }
-}

@@ -37,7 +37,7 @@ from .review_committee import (
     AUTO_REVIEW_MIN_LINES,
 )
 from .runtime import RuntimeAdapter, _path_within_allowed
-from .scheduler import DispatchScheduler, terminate_pids
+from .scheduler import DispatchScheduler, drain_orphaned_dispatch_process
 from .store import StoreError, TeamUpStore, utcnow
 from .telemetry import build_telemetry_summary, record_telemetry_event, render_telemetry_report
 from trisession import lead_router
@@ -1646,9 +1646,24 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 expected_review_fingerprint=exp_fp,
                 require_review_identity=True,
                 exclude_previous_role=exclude_prev,
+                drain_orphan=drain_orphaned_dispatch_process,
             )
             self.app.scheduler.mark_cancelled(cancelled_ids)
-            terminate_pids(pids)
+            ok_drained, _ = self.app.store.drain_dispatches(
+                cancelled_ids,
+                drain_orphan=drain_orphaned_dispatch_process,
+            )
+            if not ok_drained:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "code": "orphan_process_drain_unverified",
+                        "message": "旧执行进程组排空尚未核实，已阻断返工派发，请先确认旧进程已退出。",
+                    },
+                    status=409,
+                    close=is_cli,
+                )
+                return
             self.app.scheduler.wake()
             self._send_json({
                 "ok": True,
@@ -1682,7 +1697,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     prune=False,
                 )
                 self.app.scheduler.mark_cancelled(cancelled_ids)
-                terminate_pids(pids)
+                self.app.store.drain_dispatches(
+                    cancelled_ids,
+                    drain_orphan=drain_orphaned_dispatch_process,
+                )
                 self.app.store.prune_terminal_worktrees(self.app.runtime, detail["taskRef"])
                 resp = {"ok": True, "state": "cancelled", "taskRef": detail["taskRef"]}
                 if ref.startswith("start-"):
@@ -1696,9 +1714,29 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 return
             if action == "retry_card":
                 cid = str(body.get("card_id") or body.get("cardId") or "")
-                detail, pids, cancelled_ids = self.app.store.retry_card(ref, card_id=cid, exclude_role=str(body.get("exclude_role") or ""))
+                detail, pids, cancelled_ids = self.app.store.retry_card(
+                    ref,
+                    card_id=cid,
+                    exclude_role=str(body.get("exclude_role") or ""),
+                    drain_orphan=drain_orphaned_dispatch_process,
+                )
                 self.app.scheduler.mark_cancelled(cancelled_ids)
-                terminate_pids(pids)
+                ok_drained, _ = self.app.store.drain_dispatches(
+                    cancelled_ids,
+                    drain_orphan=drain_orphaned_dispatch_process,
+                )
+                if not ok_drained:
+                    self._send_json(
+                        {
+                            "ok": False,
+                            "code": "orphan_process_drain_unverified",
+                            "message": f"卡片 {cid} 的旧执行进程组排空尚未核实，已阻断重派，请先确认旧进程已退出。",
+                        },
+                        status=409,
+                        close=is_cli,
+                    )
+                    return
+                self.app.scheduler.wake()
                 self._send_json({"ok": True, "state": "queued", "taskRef": detail["taskRef"], "cardId": cid}, close=is_cli)
                 return
             if action == "accept":

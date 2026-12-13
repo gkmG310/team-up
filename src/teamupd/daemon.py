@@ -1,23 +1,34 @@
-"""Team Up v0.3.0 single-process local daemon entrypoint (`teamupd`).
+"""Team Up single-process local daemon entrypoint (`teamupd`).
 
 - Zero Windows SCM services, zero local SAM user accounts, zero UAC popups.
-- Persists all data in `D:\\TeamUpData` (or `--data-dir` / `TEAMUP_DATA_ROOT`).
-- Publishes `%LOCALAPPDATA%\\TeamUp\\cli-session.json` and `teamup.cmd` so both
-  the Workbench UI (`http://127.0.0.1:8766`) and `teamup.cmd` CLI work out of the box.
+- Persists all data in `DEFAULT_DATA_ROOT` (or `--data-dir` / `TEAMUP_DATA_ROOT`).
+- Publishes `cli-session.json` and the `teamup` CLI shim (`teamup.cmd` on Windows,
+  executable `teamup` on macOS/Linux) so both the Workbench UI (`http://127.0.0.1:8766`)
+  and CLI work out of the box.
 """
 from __future__ import annotations
 
 import argparse
 import ctypes
-from ctypes import wintypes
+import errno
 import json
 import os
 from pathlib import Path
 import secrets
 import signal
+import stat
 import sys
 import threading
 import uuid
+
+if os.name == "nt":
+    from ctypes import wintypes
+else:
+    wintypes = None
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover
+        fcntl = None
 
 from . import DEFAULT_DATA_ROOT, DEFAULT_PORT, DEPLOYMENT_ID, VERSION
 from .quota_bridge import QuotaAndModelBridge
@@ -27,51 +38,151 @@ from .server import TeamUpApp, TeamUpHTTPServer
 from .store import TeamUpStore, utcnow
 
 
-def _acquire_single_instance_mutex(name: str = "Local\\TeamUpDaemonV030") -> int | None:
-    if os.name != "nt":
+def cli_session_dir() -> Path:
+    """Resolve the per-user directory holding `cli-session.json` and the `teamup` CLI shim."""
+    override = str(os.environ.get("TEAMUP_SESSION_DIR") or "").strip()
+    if override:
+        cand = Path(override).expanduser()
+        if cand.is_absolute():
+            return cand
+    if os.name == "nt":
+        local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return local_app / "TeamUp"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "TeamUp"
+    xdg_state = str(os.environ.get("XDG_STATE_HOME") or "").strip()
+    xdg_path = Path(xdg_state).expanduser() if xdg_state else None
+    base = xdg_path if (xdg_path is not None and xdg_path.is_absolute()) else (Path.home() / ".local" / "state")
+    return base / "teamup"
+
+
+def _atomic_write_posix(target: Path, data: bytes, *, mode: int) -> None:
+    """Create a unique temp file with O_CREAT|O_EXCL|O_NOFOLLOW at strict mode, fsync, and os.replace."""
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    tmp_path = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(str(tmp_path), flags, mode)
+    try:
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _acquire_single_instance_mutex(name: str = "Local\\TeamUpDaemonV030", *, lock_dir: Path | None = None) -> int | None:
+    if os.name == "nt":
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        handle = k32.CreateMutexW(None, False, name)
+        if not handle:
+            return None
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(handle)
+            raise SystemExit("teamupd is already running.")
+        return int(handle)
+    if fcntl is None:
         return None
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
-    k32.CreateMutexW.restype = wintypes.HANDLE
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    k32.CloseHandle.restype = wintypes.BOOL
-    handle = k32.CreateMutexW(None, False, name)
-    if not handle:
-        return None
-    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
-        k32.CloseHandle(handle)
-        raise SystemExit("teamupd is already running.")
-    return int(handle)
+    target_dir = Path(lock_dir) if lock_dir is not None else cli_session_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target_dir, 0o700)
+    except OSError:
+        pass
+    lock_path = target_dir / "teamupd.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("teamupd.lock is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)):
+            raise SystemExit("teamupd is already running.") from None
+        raise
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    except OSError:
+        pass
+    return int(fd)
 
 
 def _close_mutex(handle: int | None) -> None:
-    if not handle or os.name != "nt":
+    if handle is None:
         return
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    k32.CloseHandle.restype = wintypes.BOOL
-    k32.CloseHandle(wintypes.HANDLE(handle))
+    if os.name == "nt":
+        if not handle:
+            return
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.CloseHandle(wintypes.HANDLE(handle))
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(int(handle), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(int(handle))
+    except OSError:
+        pass
 
 
-def _publish_cli_session_and_shim(*, repo_root: Path, port: int, cli_token: str) -> Path:
-    local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-    teamup_dir = local_app / "TeamUp"
+def _publish_cli_session_and_shim(*, repo_root: Path, port: int, cli_token: str, data_root: Path | None = None) -> Path:
+    teamup_dir = cli_session_dir()
     teamup_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(teamup_dir, 0o700)
+        except OSError:
+            pass
 
-    # Publish teamup.cmd shim FIRST so cli-session.json serves as the atomic
+    # Publish CLI shim FIRST so cli-session.json serves as the atomic
     # commit marker guaranteeing both shim and session file are ready together.
     cli_script = repo_root / "scripts" / "teamup_cli.py"
     if cli_script.is_file():
-        shim = teamup_dir / "teamup.cmd"
-        shim_tmp = teamup_dir / "teamup.cmd.tmp"
-        cmd_body = (
-            "@echo off\r\n"
-            "chcp 65001 >nul\r\n"
-            f'"{sys.executable}" -B "{cli_script}" %*\r\n'
-        )
-        with open(shim_tmp, "w", encoding="utf-8", newline="") as fh:
-            fh.write(cmd_body)
-        os.replace(shim_tmp, shim)
+        if os.name == "nt":
+            shim = teamup_dir / "teamup.cmd"
+            shim_tmp = teamup_dir / "teamup.cmd.tmp"
+            cmd_body = (
+                "@echo off\r\n"
+                "chcp 65001 >nul\r\n"
+                f'"{sys.executable}" -B "{cli_script}" %*\r\n'
+            )
+            with open(shim_tmp, "w", encoding="utf-8", newline="") as fh:
+                fh.write(cmd_body)
+            os.replace(shim_tmp, shim)
+        else:
+            import shlex
+            shim = teamup_dir / "teamup"
+            sh_body = (
+                "#!/bin/sh\n"
+                f"exec {shlex.quote(sys.executable)} -B {shlex.quote(str(cli_script))} \"$@\"\n"
+            )
+            _atomic_write_posix(shim, sh_body.encode("utf-8"), mode=0o700)
 
     session_file = teamup_dir / "cli-session.json"
     payload = {
@@ -81,14 +192,21 @@ def _publish_cli_session_and_shim(*, repo_root: Path, port: int, cli_token: str)
         "pid": os.getpid(),
         "token": cli_token,
         "issuedAt": utcnow(),
+        **({"dataDir": str(Path(data_root).expanduser().resolve())} if data_root is not None else {}),
     }
-    tmp = session_file.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp, session_file)
+    session_bytes = json.dumps(payload, indent=2).encode("utf-8")
+    if os.name == "nt":
+        tmp = session_file.with_suffix(".json.tmp")
+        tmp.write_bytes(session_bytes)
+        os.replace(tmp, session_file)
+    else:
+        _atomic_write_posix(session_file, session_bytes, mode=0o600)
     return session_file
 
 
 def _find_latest_legacy_workbench_db() -> Path | None:
+    if os.name != "nt":
+        return None
     local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     wb_dir = local_app / "TeamUp" / "workbench"
     if not wb_dir.is_dir():
@@ -115,7 +233,8 @@ def run_daemon(
     data_root.mkdir(parents=True, exist_ok=True)
     (data_root / "logs").mkdir(parents=True, exist_ok=True)
 
-    mutex = None if skip_mutex else _acquire_single_instance_mutex()
+    mutex_dir = data_root if skip_session_publish else cli_session_dir()
+    mutex = None if skip_mutex else _acquire_single_instance_mutex(lock_dir=mutex_dir)
     scheduler: DispatchScheduler | None = None
     httpd: TeamUpHTTPServer | None = None
     try:
@@ -152,7 +271,7 @@ def run_daemon(
         httpd = TeamUpHTTPServer(("127.0.0.1", int(port)), app)
 
         if not skip_session_publish:
-            _publish_cli_session_and_shim(repo_root=repo_root, port=port, cli_token=cli_token)
+            _publish_cli_session_and_shim(repo_root=repo_root, port=port, cli_token=cli_token, data_root=data_root)
 
         scheduler.start()
         print(f"teamupd v{VERSION} listening on http://127.0.0.1:{port} (data={data_root}, runtime={runtime.name})", flush=True)
@@ -180,7 +299,7 @@ def run_daemon(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="teamupd", description=f"Team Up v{VERSION} local-first orchestrator daemon")
-    parser.add_argument("--data-dir", default=str(DEFAULT_DATA_ROOT), help="Persistent data root (default: D:\\Teamup\\data)")
+    parser.add_argument("--data-dir", default=str(DEFAULT_DATA_ROOT), help=f"Persistent data root (default: {DEFAULT_DATA_ROOT})")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Local HTTP/SSE port (default: 8766)")
     parser.add_argument("--runtime", choices=("local_worktree", "microvm_sbx"), default="local_worktree")
     args = parser.parse_args(argv)

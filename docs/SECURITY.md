@@ -1,105 +1,24 @@
-# 安全边界与信任模型
+# Team Up 安全边界与威胁模型（`v0.5.0`）
 
-本实现处理本机协作。合成模式使用隔离账本及夹具，真实模式的 Windows 部署要求见第 4 节。
+## 1. 安全定位（本机 A 级）
 
-## 1. 代码层面防住的事
+Team Up 是运行在当前用户会话内的本机多端编排守护进程（`teamupd`）：
 
-| 风险 | 机制 |
-| --- | --- |
-| 误投真实会话 | 三端原生适配器默认 blocked；要求绑定核验 + 证据字段齐全 + 24h 内 + `TRISESSION_ALLOW_REAL_DELIVERY=1`；传输未接入前仍 blocked |
-| 重复投递 / 并发双投 | 跨进程文件锁 + 活动尝试互斥（4 进程并发回归用例） |
-| 错会话 / 错宿主 | 投递前比对绑定的 host 与 session_id；合成宿主可注入错值回归 |
-| 错轮次 / 迟到 / 重复回执 | 拒绝并留档 rejected 回执，不推进状态 |
-| 交回被误当成验收 | 交回/评审/验收三级分离；评审绑定"当前轮次最近一次交回"，验收要求三分支评审回执都属于当前轮次 |
-| 超时后双写 | 必须 `stop-confirm` 且子任务确认 + 适配器 `stop()` 读回 confirmed，才允许新尝试 |
-| 投递结果未知 | 禁止重派与停写确认，只允许 `verify-delivery` 读回 |
-| 冻结候选被替换 | 开工与回执都核对 commit / EXE / ASAR 哈希 |
-| 看板泄露正文/会话 | 默认要求 token；消息只返回元数据与 `body_len`；会话 ID 脱敏；库不存在返回 503 且不建库；非回环需 `--allow-remote` |
-| 越权写看板 | 仅 GET/HEAD，其他方法 405 |
+- **监听范围**：严格绑定 `127.0.0.1` 回环地址，不对外暴露公网或局域网端口。
+- **权限最小化**：无需管理员权限、不安装 Windows SCM 系统服务、不创建本地 SAM 服务账号、不修改宿主 CLI 登录态与上游 Provider 密钥。
 
-## 2. 合成模式与共同环境约束
+## 2. 内置安全门禁
 
-1. **同用户进程可直改状态库**：SQLite 是明文，事件日志无签名；改库即可改验收状态、绑定与证据。
-   → 真实阶段使用隔离的协调器服务身份和受保护的状态目录。由系统 ACL 限制直接访问。
-2. **`--actor` 是自报字符串**：合成模式下本地进程可使用角色字符串模拟 `codex` 做评审/验收。代码内的职责分离只防误操作，不是身份认证。
-   → 真实阶段由协调器校验独立 Codex 签发授权、会话和当前代次。
-3. **证据文件是可伪造的本地 JSON**：`host/session_id/checked_at` 均可自填。
-   → 真实阶段：证据需附带截图/录屏/宿主版本等可人工核对的材料；更高要求时改为宿主侧签名或独立密钥 HMAC。
-4. **开关是进程环境变量**：能运行本程序的人就能设置 `TRISESSION_ALLOW_REAL_DELIVERY=1`。
-   → 真实阶段：由人工在受控终端设置，测完立即取消；不要在长期服务里常开。
-5. **`--token` 走 argv** 会被同机进程列表看到。
-   → 优先 `TRISESSION_BOARD_TOKEN` 环境变量；token 由服务启动时随机生成并只打印一次。
-6. **`runs/` 会原样归档 CLI 输出**（当前只含合成夹具，无敏感数据）。
-   → 真实阶段：归档前脱敏（去掉正文、绝对路径、会话 ID），并设保留期与访问控制。
-7. **写串行化在 CLI 层**：`hub.lock` 由 CLI 每条命令持有；脚本直接调用 Service/Store 必须自行持锁，
-   否则并发读-改-写可能重复投递。真实写入由受保护协调器执行。
+| 门禁 | 机制说明 | 代码位置 |
+| --- | --- | --- |
+| **CLI 回环 HMAC 证明** | 守护进程以最小权限原子发布 `cli-session.json`（POSIX `0600` + `O_CREAT\|O_EXCL\|O_NOFOLLOW`）与 CLI 入口；`teamup_cli.py` 每次连接均通过 `/api/cli/proof` 校验 64 位随机十六进制 token 的 HMAC-SHA256 证明。 | `src/teamupd/daemon.py`, `scripts/teamup_cli.py` |
+| **Git Worktree 与写域门禁** | 每张卡片在独立 worktree 中执行；交回前严格校验改动路径落入批准的 `exclusive_paths`，越界改动立即阻断合入。 | `src/teamupd/runtime.py`, `src/trisession/dispatch_spec.py` |
+| **无跟随清理与只读依赖挂载** | 依赖挂载（NTFS Junction / POSIX symlink）与 `.teamup/repo-map.md` 在验测和清理前按 `lstat` 无跟随摘除，绝不跨边界删除或 `chmod` 宿主机目录。 | `src/teamupd/runtime.py` |
+| **子进程隔离与环境清洗** | 子进程启动前剥离 `PYTHONPATH`、`PYTHONSTARTUP`、`NODE_OPTIONS` 等敏感注入变量；Windows 通过非逃逸 Job Object，macOS/Linux 通过独立进程组（`start_new_session=True` + `os.killpg`）收口整个进程树。 | `src/teamupd/adapters/base.py`, `src/trisession/headless_job.py` |
+| **强端只读会诊与评审沙箱** | `advisor` 与 `reviewCommittee` 仅在隔离只读临时目录运行；Windows 通过句柄锁定校验 Authenticode 签名与 OS `WindowsApps` 内核路径，POSIX 采用 `O_NOFOLLOW` 句柄 SHA-256 钉扎（fail-closed）；所有输入 diff 与上下文均经敏感密钥/PEM 脱敏。 | `src/teamupd/advisor.py`, `src/teamupd/review_committee.py`, `src/trisession/readable_diff.py` |
+| **配置与自定义适配器护栏** | `~/.teamup/hosts.json` 经无重解析点句柄/FD 读取；`DeclarativeCliAdapter` 严禁 shell 拼接，并自动剥离用户 `extra` 中的受信任保留键（`sha256`、`publisher`、`verified` 等）。 | `src/teamupd/adapters/registry.py`, `src/teamupd/adapters/base.py`, `src/teamupd/adapters/custom.py` |
 
-## 3. 真实阶段加固清单
+## 3. 明确不防御的威胁
 
-- [ ] Windows 状态目录 ACL 按协调器服务身份和第 4 节配置。
-- [ ] 看板 token 仅从环境变量传入；非回环地址默认拒绝。
-- [ ] 投递前人工核对证据材料（截图 + 版本 + 时间），并记录受影响项。
-- [ ] 真实消息正文不入看板、不入 `runs/`；如需留档，单独加密目录。
-- [ ] 验收以三端原会话截图 + 回执 + 哈希为准，复核库内状态。
-- [ ] 不同部署使用各自的受保护目录与信任材料。
-
-## 4. 返修轮新增边界（2026-11-20）
-
-- **只读连接**：看板/窗口以 `mode=ro` 打开状态库；缺库返回 503，不创建目录或库。
-- **统一最小投影**：所有读取路由只输出 `snapshot.build_snapshot`；正文、原始会话 ID、回执/工件原文与完整哈希均不出现。
-- **token 只在受控进程**：窗口由 Python 进程读取 `TRISESSION_BOARD_TOKEN` 并代理快照，浏览器页面不含 token。
-- **分源存储**：`state/real` 与 `state/synthetic` 独立；合成数据不会进入真实库，快照标注来源。
-- **桥接 token**：HostBridge token 存于受限文件/环境变量，不打印、不写日志；桥接不可达→blocked，连接后中断→unknown（只读回）。
-- **仍是本地信任域**：`--actor` 自报、库/证据同用户可改、桥接清单可伪造；真实阶段按第 3 节加固清单执行。
-
-## 5. 对抗性审查后的加固（2026-11-20）
-
-- **只读启动**：`board-serve`/`window-check` 不创建状态目录或库；缺库由看板返回 503，目录保持不变；状态库改用 DELETE 日志，避免读连接产生 `-wal/-shm`。
-- **token**：`board-serve` 把 token 写入 `config/board-token` 受控文件（不打印到终端）；窗口进程读取后只在回环请求使用，浏览器子进程不继承 `TRISESSION_*` 环境变量。
-- **桥接**：`/health` `/deliver` `/receipt` `/stop` 全部受 `TRISESSION_ALLOW_REAL_DELIVERY=1` 与回环地址约束；`token_file` 必须位于 config 目录内。
-- **消息投影**：未确认送达/排队/未知的消息不进入消息区，仅以异常“待核”提示，避免窗口默认渲染为已送达。
-- **窗口**：快照通过同源 `/snapshot.js` 注入，兼容冻结页 CSP；来源标识按快照 synthetic/connected 切换，离线保留最后快照并标注。
-
-
-## 6. 第二轮复验加固（2026-11-20）
-
-- 交回证据/工件：路径必须真实可读，SHA-256 实算并落库；缺失/不可读/漂移 → 待核或评审失效。
-- 公共投影：只输出设计契约允许的编号、状态、脱敏字段；工件不可读按项降级，不阻断其他卡片；
-  `receiptHash` 仅在登记摘要与当前重算一致且工件可读时输出。
-- 桥接：`/health` 四字段双向核对；缺令牌拒绝；token_file 解析到 config 真实路径内；禁止重定向。
-- 只读启动：`board-serve` 要求已存在 config 目录，不创建目录或令牌文件；缺状态库 503 保持原样。
-
-## 4. R8 Windows 部署与合成验证边界
-
-- 客户端读取经 Windows 所有者、DACL 和祖先路径核验的 `config/coordinator-client.json`。描述包含 `deployment_id`、本地 `coordinator_pipe`、`service_sid`、`service_sid_mode` 和可选 `pipe_io_timeout_sec`。该描述禁止签发材料及其他字段。CLI 和 MCP 在身份确认前发送业务载荷为 0。
-- 私有 `config/deployment.json` 只交给受信安装管理员和协调器服务身份。它包含签发材料、真实状态根及客户端允许 SID。真实命名空间目录需要管理员预配。配置、状态根及 SQLite 伴随文件要求适用的 DACL。服务身份与管道对端使用进程令牌核对。管道的对象所有者仅表示对象归属。配置、状态根或对端无法核验时拒绝。
-- Windows 的安装程序身份 `TrustedInstaller` 仅作为受保护路径祖先的系统归属使用，私有配置、账本根和公开描述仍使用原叶子归属规则。所有祖先仍检查 DACL。协调器在其自身进程及令牌上仅给能由 Windows 解析为用户的已登记账号 SID 授予 `PROCESS_QUERY_LIMITED_INFORMATION` 和 `TOKEN_QUERY`。普通操作者仍须通过真实管道身份及每次操作授权。组 SID、无法解析的 SID 或权限设置失败均阻止管道启动。
-- 真实 MCP 的五个工具由协调器处理。宿主桥在已核验的原会话通道为每条可信连接创建随机 32 字节凭证并保存 SHA-256，登记端点、会话摘要、Windows 客户端 SID、绑定代次和有限截止时间。模型参数保持五工具原契约。可信宿主传输层在调用元数据 `params._meta.trisessionConnectionProof` 中传入凭证。凭证仅由宿主层处理，不写日志或归档。协调器继续校验该调用的工具、参数摘要、任务及单次证明。
-- 证明库须是受保护的本机持久 SQLite 文件，位于主账本同一卷。跨库提交使用持久的 DELETE 回滚日志和 FULL 同步。账本与证明在同一事务提交。提交失败或进程退出时复查两库；结果未知时按原回执读回。
-- 真实工具调用还须在 `params._meta.trisessionProofNonce` 提供该次已签发的证明编号。协调器通过命名管道转发该编号，按精确编号匹配受保护的记录及调用范围。缺失、格式无效、重复或已消费一律拒绝。连接凭证和证明编号都由宿主传输层注入，不能作为模型工具入参。发现投递结果未知时只核对原回执，不自动申请新证明补发。
-- 真实调用传入 `taskId` 时，证明表还须提供整数 `attempt_no`。同一事务在写入前核对分支仍处于核验时的尝试，最终只消耗与实际业务尝试对应的证明。首次创建尝试 a1 的领取证明须绑定 1，同一尝试的幂等领取仍绑定该尝试，开启下一次尝试须绑定新编号。任务已登记但还未开工的查单可绑定 0。真实收件箱须指定 `taskId`。旧表的任务范围证明需重新签发。
-- 终验提交时复核当前 Codex 绑定、主控代次、根代次及当前评审所对应的交回字节。已接受工件后来漂移时进入历史待核。
-- 配置了受控部署，或账本已有部署绑定时，终验先要求已登记的 Codex 信任根。即使使用合成传输，纯合成账本的角色标签通道也不能用于受控终验。
-- 受控部署可为 Codex 终验签发者登记 `acceptor_p256` 与 `acceptor_session_sha256`。前者是 P-256 公钥坐标 X、Y 各 32 字节的顺序拼接，以十六进制编码。材料指纹为这 64 字节的 SHA-256。后者为规范化宿主和会话 ID 对象的完整 SHA-256，由受控登记落账。已登记独立公钥的账本禁止通过配置缺失、轮换或恢复退回共享签发。协调器用 Windows CNG 验证由独立进程签发的 `r || s`，签名授权绑定当前任务的计划、分支尝试与已评审回执摘要，最长有效期 60 秒。验证后同一事务写入签名回执、nonce 消费及终验事件。旧共享签发账本必须迁移后才能通过独立终验验收。真实原会话对独立签发者的调用与密钥托管仍需宿主证据。
-- 迁移到独立签发的部署在私有配置登记 `acceptor_client_sid`。该 Windows 用户必须与管理员、协调器实际 TokenUser 及普通 MCP 账号不同。命名管道读取完整系统令牌，拒绝提权、管理员组成员（含仅用于拒绝的组）或令牌信息不完整的调用。该账号只允许 `accept_intent` 和 `accept_task`。通过 `tri.cmd --source real --mode native accept-intent --task <ID>` 可读取一份待签陈述及其确切 UTF-8 字节的 Base64 编码，读取不消耗 nonce。签发者须先独立验证原会话来源。协调器提交时重新核对状态、工件和签发账号。带公钥签名的成功回执只返回任务 ID、应用结果和签名授权摘要。
-- 真实模式下，停写签发者须具有 `stop_observer` 角色，并在自己的 `stop_observer` 配置对象登记 `host` 与 `type`。协调器要求两者分别匹配尝试冻结的宿主和签名证据来源类型。缺失或不匹配时拒绝确认并保留原写锁，未交回的活动尝试进入暂停。真实宿主签发与签发方的独立托管仍待验证。
-- 当前 Windows 验证使用单权限上下文和隔离管道。宿主对真实原会话的凭证签发、独立 Codex 正式签发、真实停写、三个 Windows 权限上下文的跨账号 ACL、真实七端联测与生产部署均为 BLOCKED。测试夹具仅提供协议与拒绝路径的证据。
-
-
-## 5. R9 DSH 人工确认试点
-
-试点沿用七个旧桌面会话的目标，首包仅开放受控 DSH 端点。宿主侧输入不承诺抗同 Windows 账号本机恶意进程。宿主守卫核对正常运行中的原会话、原生工具执行和挂载生命周期，外部确认证明本次精确操作获得授权。若同账号进程取得完整的已批准请求材料，仍可能抢先完成该次已批准操作。协调器限制为批准的动作、参数和一次消费。
-
-- 私有部署在验证后的 token_user 配置中登记 approval_client_sid。默认 separate_session 模式使用独立确认账号，与实际协调器、部署管理员、普通 MCP 操作者及 Codex 独立终验账号分离，审批决定入口要求未提权身份。同桌面模式见第 6 节。DSH 私有接入登记固定 hostType=dsh、目标 sessionId、workspace、roots、protected proofDb 和唯一普通 allowedClientSids。确认程序启动链、证据库及状态库均须由受保护身份配置和写入。
-- Windows 本机管理员在已审核的试点部署中，从受保护客户端使用 scripts/approval_window.py 的 register 模式提交 scoped connection ID 和随机凭证字符串的 SHA-256。服务会先核对当前已登记的绑定与 ACL，再在同卷的预留空 SQLite 文件内建立或迁移证明库。仅协调器持有数据库写权限。配置只显式开启试点，带试点列的证明库在关闭配置时保持拒绝，配置改变需重新审核并重启。原 R9 的封存候选和历史验收数据单独保存。
-- 确认账号在自己的交互桌面从受保护安装运行 approval_window.py --config-dir <公开连接描述目录> window。窗口和 MCP 子进程均在发送资料前校验实际本机协调器管道对端令牌。窗口只展示当前审批凭据的结构化摘要。点批准先记录内存决定，原生调用仍在线且在约 12 秒轮询租期内取回时，才提交一条约 30 秒有效的 proofDb 记录。硬等待上限 120 秒。Reject、到期和批准前后断连不自动发送或续办。签发成功的旧编号和已提交回执可用原作用域只读查询。
-- 真实试点仅开放对指定 taskId 的 list_tasks、read_inbox、claim_task、submit_result。前两项作用域按现有绑定、任务和尝试自行校验，试点禁历史收件箱。后两项要求受保护的 human_confirmed 行和请求号、nonce 成对验真，并将精确回执 ID 同一次事务写入证明库。工件使用拒绝写入和删除的 Windows 共享方式持有只读句柄到事务完成。未知结果只按原审批号回查，严禁重发。
-- 第①项试点关闭 send_message 和真实终验。第二阶段沿用 Codex 独立 P-256 验签路线。第三阶段的原生精确停写和独立零待写标准继续适用。未授权接入真实 DSH 或变更 Windows 账号、ACL、宿主和生产会话时，只运行隔离合成验收。
-
-## 6. DSH 当前 Windows 账号的未提权试点
-
-- 在受保护的 deployment.json 同时登记 dsh_medium_client_sid 和 dsh_windows_session_id。DSH 只使用当前旧会话所对应的实际账户和 Windows 登录会话。准入从本机命名管道的模拟令牌核验精确 TokenUser SID、未提权、Medium IL 及 BUILTIN\\Administrators DENY_ONLY 且未启用。只开放四个已登记 MCP 工具与本次审批申请/读回。指定 SID 的所有令牌均无应用管理、协调器或 Codex 终验权限。
-- 试点部署根、协调器运行代码树、私有配置根、账本、证明库及伴随文件的 Owner 与每个 DACL ACE 只允许 SYSTEM、BUILTIN\\Administrators 组、协调器独立账户。实际桌面用户 SID 无任何 ACE；私有树内所有中间目录也核查。受保护本机根之外的系统祖先继续核对替换权。公开客户端描述与脱敏注册单独放在只读发布目录，普通端点不从私有配置树读取。证明库限于已核验的私有根。
-- 默认 separate_session 模式要求不同 SID 及不同 Windows 登录会话。在受控部署显式选择 same_desktop_high 时，approval_client_sid 必须等于已登记的 dsh_medium_client_sid，登录会话必须精确匹配。MCP 和申请端令牌还须 uiAccess=False。读取审批卡和提交决定要求本机管道令牌具有同 SID、同登录会话、High IL、elevated=True、已启用的管理员组、uiAccess=False。服务核验受信任 High 身份及精确审批卡绑定。服务不证明决定来自某个特定进程或物理鼠标。其他已提权的同账号进程属于受信任范围，Windows 管理员仍具备系统管理员权限。
-- 同桌面窗口由管理员从已校验完整字节和 ACL 的本机安装目录启动，以其中 runtime/python.exe -I -S -B 运行 scripts/approval_window.py --config-dir <公开连接描述目录> window --same-desktop-high。部署启动链须固定解释器、标准库、脚本、依赖和工作目录，并以受控环境运行。High 窗口启用进程与 UI 线程保护，Tk 库固定在受保护运行时内。批准要求在同一已显示卡片上的鼠标按下和释放，键盘没有批准动作。窗口沿用 Windows 的默认消息过滤。UIPI 的威胁边界是无 UIAccess 的较低完整性进程，不能据此推断所有 Windows 输入或钩子调用都被拒绝。
-- Windows ACL 夹具可验证当前 Medium / DENY_ONLY 令牌访问文件及隔离桌面对象的有效权限。夹具使用 LocalService SID 代表示例专用服务主体并且没有真实审批窗口。该结果及同账号管道路由探针不覆盖独立审批窗口实机、真实两个账号的启动链或 DSH 旧会话业务验收。
+- 同一操作系统用户下运行的恶意本地进程（可直接读取用户主目录与 SQLite 账本）。
+- 用户显式在 `verifyCommands` 或自定义 CLI 适配器中配置并授权执行的任意本机命令。

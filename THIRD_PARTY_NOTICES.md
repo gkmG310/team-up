@@ -47,17 +47,14 @@ SOFTWARE.
 
 ## 运行时依赖
 
-无第三方包。仅使用 Python 3.12+ 标准库（`sqlite3`、`http.server`、`json`、`hashlib`、
+无第三方包。仅使用 Python 3.11+ 标准库（`sqlite3`、`http.server`、`json`、`hashlib`、
 `subprocess`、`argparse`、`pathlib`、`datetime` 等）。
 
-## 3. 窗口设计资产（Kimi 原创设计，冻结副本）
+## 3. 工作台前端资产（`window/kimi_vendor/`）
 
-- 来源：`design/`（Kimi 设计目录），冻结于 `window/vendor/`。
-- 契约版本：`contractVersion 2.0.0`；逐文件 SHA256 见 `window/FROZEN.json`（`window-check` 校验）。
-- 许可与参考边界：见 `window/vendor/THIRD-PARTY-NOTICES.md`（设计方声明：原创，未复用参考项目布局/组件/样式/图片/数据）。
-- 本实现仅做只读集成（快照内联、状态条、降级），不修改视觉设计。
+- 本机工作台页面由 `window/kimi_vendor/` 静态提供（原生 HTML / CSS / JavaScript，无外部 CDN 或第三方打包依赖）。
 
-## 4. CC Switch（MIT，设计模式与数据结构兼容参考）
+## 4. CC Switch（MIT，可选只读配额与缓存统计兼容参考）
 
 - 仓库：https://github.com/farion1231/cc-switch
 - 许可证：MIT License

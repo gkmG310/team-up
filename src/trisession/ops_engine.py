@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable, Mapping
 import ctypes
-from ctypes import wintypes
 import json
 import math
 import os
@@ -22,6 +21,11 @@ import sys
 import tempfile
 import time
 from typing import Any
+
+if os.name == "nt":
+    from ctypes import wintypes
+else:
+    wintypes = None
 
 ALL_HOSTS: tuple[str, ...] = (
     "codex",

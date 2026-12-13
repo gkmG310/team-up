@@ -1,17 +1,25 @@
-"""Bound the lifetime and output of a desktop CLI process tree on Windows."""
+"""Bound the lifetime and output of a headless CLI process tree (Windows Job Objects + POSIX process groups)."""
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 import ctypes
-from ctypes import wintypes as win
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import selectors
+import signal
 import subprocess
 import tempfile
 import threading
 import time
+from typing import Any
+
+if os.name == "nt":
+    from ctypes import wintypes as win
+else:
+    win = None
 
 _ERROR_MODE_LOCK = threading.Lock()
 _CHILD_ERROR_MODE = 0x0001 | 0x0002 | 0x8000  # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX
@@ -29,43 +37,44 @@ class JobDrainUnverified(OSError):
     """The process tree could still hold handles to its work directory."""
 
 
-class _StartupInfo(ctypes.Structure):
-    _fields_ = [
-        ("size", win.DWORD), ("reserved", win.LPWSTR), ("desktop", win.LPWSTR), ("title", win.LPWSTR),
-        *[(name, win.DWORD) for name in ("x", "y", "width", "height", "columns", "rows", "fill", "flags")],
-        ("show", win.WORD), ("reserved_size", win.WORD), ("reserved_bytes", ctypes.c_void_p),
-        ("stdin", win.HANDLE), ("stdout", win.HANDLE), ("stderr", win.HANDLE),
-    ]
+if os.name == "nt":
+    class _StartupInfo(ctypes.Structure):
+        _fields_ = [
+            ("size", win.DWORD), ("reserved", win.LPWSTR), ("desktop", win.LPWSTR), ("title", win.LPWSTR),
+            *[(name, win.DWORD) for name in ("x", "y", "width", "height", "columns", "rows", "fill", "flags")],
+            ("show", win.WORD), ("reserved_size", win.WORD), ("reserved_bytes", ctypes.c_void_p),
+            ("stdin", win.HANDLE), ("stdout", win.HANDLE), ("stderr", win.HANDLE),
+        ]
 
 
-class _StartupInfoEx(ctypes.Structure):
-    _fields_ = [("info", _StartupInfo), ("attributes", ctypes.c_void_p)]
+    class _StartupInfoEx(ctypes.Structure):
+        _fields_ = [("info", _StartupInfo), ("attributes", ctypes.c_void_p)]
 
 
-class _SecurityCapabilities(ctypes.Structure):
-    _fields_ = [("appcontainer", ctypes.c_void_p), ("capabilities", ctypes.c_void_p),
-                ("capability_count", win.DWORD), ("reserved", win.DWORD)]
+    class _SecurityCapabilities(ctypes.Structure):
+        _fields_ = [("appcontainer", ctypes.c_void_p), ("capabilities", ctypes.c_void_p),
+                    ("capability_count", win.DWORD), ("reserved", win.DWORD)]
 
 
-class _ProcessInfo(ctypes.Structure):
-    _fields_ = [("process", win.HANDLE), ("thread", win.HANDLE), ("pid", win.DWORD), ("tid", win.DWORD)]
+    class _ProcessInfo(ctypes.Structure):
+        _fields_ = [("process", win.HANDLE), ("thread", win.HANDLE), ("pid", win.DWORD), ("tid", win.DWORD)]
 
 
-class _BasicLimits(ctypes.Structure):
-    _fields_ = [("process_time", ctypes.c_longlong), ("job_time", ctypes.c_longlong), ("flags", win.DWORD),
-                ("min_ws", ctypes.c_size_t), ("max_ws", ctypes.c_size_t), ("active", win.DWORD),
-                ("affinity", ctypes.c_size_t), ("priority", win.DWORD), ("scheduling", win.DWORD)]
+    class _BasicLimits(ctypes.Structure):
+        _fields_ = [("process_time", ctypes.c_longlong), ("job_time", ctypes.c_longlong), ("flags", win.DWORD),
+                    ("min_ws", ctypes.c_size_t), ("max_ws", ctypes.c_size_t), ("active", win.DWORD),
+                    ("affinity", ctypes.c_size_t), ("priority", win.DWORD), ("scheduling", win.DWORD)]
 
 
-class _ExtendedLimits(ctypes.Structure):
-    _fields_ = [("basic", _BasicLimits), ("io", ctypes.c_ulonglong * 6),
-                ("process_mem", ctypes.c_size_t), ("job_mem", ctypes.c_size_t),
-                ("peak_process_mem", ctypes.c_size_t), ("peak_job_mem", ctypes.c_size_t)]
+    class _ExtendedLimits(ctypes.Structure):
+        _fields_ = [("basic", _BasicLimits), ("io", ctypes.c_ulonglong * 6),
+                    ("process_mem", ctypes.c_size_t), ("job_mem", ctypes.c_size_t),
+                    ("peak_process_mem", ctypes.c_size_t), ("peak_job_mem", ctypes.c_size_t)]
 
 
-class _Accounting(ctypes.Structure):
-    _fields_ = [("times", ctypes.c_longlong * 4), ("faults", win.DWORD), ("processes", win.DWORD),
-                ("active", win.DWORD), ("terminated", win.DWORD)]
+    class _Accounting(ctypes.Structure):
+        _fields_ = [("times", ctypes.c_longlong * 4), ("faults", win.DWORD), ("processes", win.DWORD),
+                    ("active", win.DWORD), ("terminated", win.DWORD)]
 
 
 @dataclass(frozen=True)
@@ -271,6 +280,666 @@ def _stop_and_wait(api, job, process):
         raise JobDrainUnverified("headless process tree stop not verified") from exc
 
 
+_FS_SKIP_DIRS = frozenset((
+    ".git", "node_modules", ".venv", "venv", "__pycache__",
+    ".pytest_cache", ".mypy_cache", ".tox", "target", "dist", "build",
+))
+
+
+def _workspace_fs_fingerprint(
+    workspace: Path,
+    *,
+    max_entries: int = 2000,
+    max_scan_sec: float = 0.15,
+) -> tuple[int, int, int]:
+    """Bounded BFS no-follow directory tree fingerprint (count, total_size, mtime_xor)."""
+    count = 0
+    total_size = 0
+    mtime_xor = 0
+    queue: deque[Path] = deque([workspace])
+    scan_deadline = time.monotonic() + max_scan_sec if max_scan_sec > 0 else float("inf")
+    while queue and count < max_entries:
+        if time.monotonic() >= scan_deadline:
+            break
+        cur = queue.popleft()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    if entry.name in _FS_SKIP_DIRS:
+                        continue
+                    count += 1
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    total_size += int(getattr(st, "st_size", 0))
+                    mtime_xor ^= int(getattr(st, "st_mtime_ns", 0))
+                    if entry.is_dir(follow_symlinks=False) and count < max_entries:
+                        queue.append(Path(entry.path))
+                    if count >= max_entries or (count % 128 == 0 and time.monotonic() >= scan_deadline):
+                        break
+        except OSError:
+            continue
+    return (count, total_size, mtime_xor)
+
+
+class _WorkspaceScanCursor:
+    """Rotating chunked BFS scanner covering the entire worktree across ticks without starving the event loop."""
+
+    def __init__(self, workspace: Path, *, chunk_entries: int = 1000, max_scan_sec: float = 0.15) -> None:
+        self.workspace = workspace
+        self.chunk_entries = max(64, int(chunk_entries))
+        self.max_scan_sec = max(0.02, float(max_scan_sec))
+        self._queue: deque[Path] = deque([workspace])
+        self._cur_entries: list[Any] = []
+        self._cur_offset: int = 0
+        self._prev_meta: dict[str, tuple[int, int]] = {}
+        self._epoch_seen: set[str] = set()
+        self._seeded = False
+        self._incomplete_epoch = False
+
+    def step(self, *, full_sweep: bool = False, max_total_sec: float = 0.5) -> bool:
+        """Advance scanning by one bounded chunk (or full sweep before declaring stall). Returns True if any FS change observed."""
+        changed = False
+        deadline = time.monotonic() + (max_total_sec if full_sweep else self.max_scan_sec)
+        budget = 200_000 if full_sweep else self.chunk_entries
+        scanned = 0
+
+        if full_sweep and self._seeded:
+            # Restart from root to cover the whole tree cleanly before stall verdict
+            self._queue = deque([self.workspace])
+            self._cur_entries = []
+            self._cur_offset = 0
+            self._epoch_seen.clear()
+
+        while (self._cur_offset < len(self._cur_entries) or self._queue) and scanned < budget:
+            if time.monotonic() >= deadline:
+                break
+            if self._cur_offset >= len(self._cur_entries):
+                cur = self._queue.popleft()
+                try:
+                    with os.scandir(cur) as it:
+                        self._cur_entries = [e for e in it if e.name not in _FS_SKIP_DIRS]
+                    self._cur_offset = 0
+                except OSError:
+                    self._cur_entries = []
+                    self._cur_offset = 0
+                    continue
+
+            while self._cur_offset < len(self._cur_entries) and scanned < budget:
+                entry = self._cur_entries[self._cur_offset]
+                self._cur_offset += 1
+                scanned += 1
+                key = entry.path
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                sig = (int(getattr(st, "st_size", 0)), int(getattr(st, "st_mtime_ns", 0)))
+                self._epoch_seen.add(key)
+                prev = self._prev_meta.get(key)
+                if prev is None:
+                    self._prev_meta[key] = sig
+                    if self._seeded:
+                        changed = True
+                elif prev != sig:
+                    self._prev_meta[key] = sig
+                    changed = True
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        self._queue.append(Path(key))
+                except OSError:
+                    pass
+                if scanned % 128 == 0 and time.monotonic() >= deadline:
+                    break
+
+        if self._cur_offset >= len(self._cur_entries) and not self._queue:
+            # Completed a full pass of the worktree: detect deletions too
+            if self._seeded and len(self._epoch_seen) < len(self._prev_meta):
+                removed = [k for k in self._prev_meta if k not in self._epoch_seen]
+                for k in removed:
+                    self._prev_meta.pop(k, None)
+                if removed:
+                    changed = True
+            self._seeded = True
+            self._incomplete_epoch = False
+            self._cur_entries = []
+            self._cur_offset = 0
+            self._queue = deque([self.workspace])
+            self._epoch_seen.clear()
+        else:
+            self._incomplete_epoch = True
+        return changed
+
+    def verify_before_stall(
+        self,
+        *,
+        deadline: float,
+        cancelled: Callable[[], bool] | None = None,
+        slice_sec: float = 0.15,
+    ) -> tuple[bool, bool]:
+        """Continue scanning from the current cursor without resetting until either a change is
+        detected, a full worktree pass completes with zero changes, or deadline/cancel is hit.
+        Returns (changed, completed_full_pass).
+        """
+        passes_needed = 2 if self._incomplete_epoch else 1
+        passes_done = 0
+        while passes_done < passes_needed:
+            if cancelled is not None and cancelled():
+                return False, False
+            now = time.monotonic()
+            if now >= deadline:
+                return False, False
+            budget_sec = min(slice_sec, max(0.01, deadline - now))
+            was_incomplete = self._incomplete_epoch
+            orig_max_scan = self.max_scan_sec
+            try:
+                self.max_scan_sec = budget_sec
+                if self.step(full_sweep=False):
+                    return True, False
+            finally:
+                self.max_scan_sec = orig_max_scan
+            if not self._incomplete_epoch:
+                passes_done += 1
+                # If we started from root (was_incomplete == False), 1 pass covered 100% of entries.
+                if not was_incomplete and passes_done >= 1:
+                    break
+        return False, True
+
+
+def _read_linux_start_ticks(pid: int) -> int | None:
+    """Return Linux /proc/<pid>/stat starttime (field 22, index 19 after ')') when available."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="ignore")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 1:].strip().split()
+    if len(fields) < 20:
+        return None
+    try:
+        return int(fields[19])
+    except ValueError:
+        return None
+
+
+def _posix_group_active_state(pgid: int) -> str:
+    """Return 'gone' | 'active' | 'unknown' for a POSIX process group.
+
+    Fail-closed: never infer 'gone' from partial /proc visibility. Only return 'gone' when
+    os.killpg(pgid, 0) raises ProcessLookupError (ESRCH) OR when killpg confirms the group
+    exists and a complete, 100%-readable /proc scan positively confirms all members are 'Z'.
+    """
+    if type(pgid) is not int or pgid <= 0:
+        return "gone"
+    killpg_fn = getattr(os, "killpg", None)
+    if killpg_fn is None:
+        return "unknown"
+    try:
+        killpg_fn(pgid, 0)
+    except ProcessLookupError:
+        return "gone"
+    except PermissionError:
+        return "unknown"
+    except OSError:
+        return "unknown"
+
+    # Kernel confirmed process group `pgid` exists right now.
+    # On Linux, check whether every member in `pgid` is an unreaped zombie ('Z').
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            saw_live = False
+            saw_zombie = False
+            unreadable_entries = 0
+            with os.scandir(proc_root) as it:
+                for entry in it:
+                    if not entry.name.isdigit():
+                        continue
+                    try:
+                        raw = Path(entry.path, "stat").read_text(encoding="ascii", errors="ignore")
+                    except OSError:
+                        unreadable_entries += 1
+                        continue
+                    rparen = raw.rfind(")")
+                    if rparen < 0:
+                        unreadable_entries += 1
+                        continue
+                    fields = raw[rparen + 1:].strip().split()
+                    if len(fields) < 3:
+                        unreadable_entries += 1
+                        continue
+                    state = fields[0]
+                    try:
+                        pgrp = int(fields[2])
+                    except ValueError:
+                        unreadable_entries += 1
+                        continue
+                    if pgrp == pgid:
+                        if state != "Z":
+                            saw_live = True
+                            break
+                        saw_zombie = True
+            if saw_live:
+                return "active"
+            if saw_zombie and unreadable_entries == 0:
+                return "gone"
+            return "unknown"
+        except OSError:
+            return "unknown"
+    return "active"
+
+
+def _posix_group_alive(pgid: int) -> bool:
+    return _posix_group_active_state(pgid) != "gone"
+
+
+def _stop_posix_process_group(proc: subprocess.Popen[bytes], pgid: int | None) -> None:
+    """Terminate an isolated POSIX process group (SIGTERM -> wait -> SIGKILL) and verify group drain."""
+    own_pgid = None
+    try:
+        if hasattr(os, "getpgrp"):
+            own_pgid = os.getpgrp()
+    except OSError:
+        own_pgid = None
+
+    use_pgid = bool(pgid and pgid > 0 and pgid != own_pgid and hasattr(os, "killpg"))
+    killpg_fn = getattr(os, "killpg", None)
+    sigterm = getattr(signal, "SIGTERM", 15)
+    sigkill = getattr(signal, "SIGKILL", 9)
+
+    def _send(sig: int, *, force: bool = False) -> bool:
+        """Returns False if target was already confirmed absent (ProcessLookupError)."""
+        if use_pgid and killpg_fn is not None:
+            try:
+                killpg_fn(pgid, sig)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                pass
+        try:
+            if force:
+                proc.kill()
+            else:
+                proc.terminate()
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return False
+
+    def _all_drained() -> bool:
+        if proc.poll() is None:
+            return False
+        if use_pgid and pgid is not None and _posix_group_alive(pgid):
+            return False
+        return True
+
+    if not _all_drained():
+        sent_term = _send(sigterm, force=False)
+        if sent_term:
+            term_deadline = time.monotonic() + 2.0
+            while time.monotonic() < term_deadline:
+                if _all_drained():
+                    break
+                time.sleep(0.05)
+        if not _all_drained():
+            _send(sigkill, force=True)
+
+    try:
+        proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+        _send(sigkill, force=True)
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired as exc:
+            raise JobDrainUnverified("POSIX headless process group stop not verified") from exc
+
+    if use_pgid and pgid is not None and _posix_group_alive(pgid):
+        kill_deadline = time.monotonic() + 2.0
+        while time.monotonic() < kill_deadline and _posix_group_alive(pgid):
+            time.sleep(0.05)
+        if _posix_group_alive(pgid):
+            raise JobDrainUnverified("POSIX headless process group stop not verified")
+
+
+def _drain_posix_streams(
+    streams: list[tuple[int, str, Any]],
+    captured: list[bytearray],
+    output_limit: int,
+    on_output,
+) -> bool:
+    """Drain all remaining buffered bytes from closed/exited child pipes until EOF/EAGAIN or output_limit."""
+    for idx, label, stream in streams:
+        if stream is None:
+            continue
+        fd = stream.fileno()
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not chunk:
+                break
+            remaining = output_limit - (len(captured[0]) + len(captured[1]))
+            if remaining < len(chunk):
+                if remaining > 0:
+                    part = chunk[:remaining]
+                    captured[idx].extend(part)
+                    if on_output is not None:
+                        on_output(label, part)
+                return False
+            captured[idx].extend(chunk)
+            if on_output is not None:
+                on_output(label, chunk)
+    return True
+
+
+def _run_headless_process_posix(
+    argv: list[str],
+    workspace: Path,
+    *,
+    timeout: float,
+    output_limit: int = 8 * 1024 * 1024,
+    cancelled=None,
+    env: Mapping[str, str] | None = None,
+    on_output=None,
+    stall_timeout: float | None = None,
+    on_progress=None,
+    is_waiting_background=None,
+    no_fs_change_timeout: float | None = None,
+    ignore_stderr_activity: bool = False,
+) -> HeadlessProcessResult:
+    """POSIX implementation using `start_new_session=True`, `selectors` fair pipe draining, and `os.killpg`."""
+    deadline = time.monotonic() + timeout
+    if cancelled is not None and cancelled():
+        return HeadlessProcessResult("cancelled", 1, b"", b"")
+    proc_env: dict[str, str] | None = None
+    if env is not None:
+        proc_env = {}
+        for k, v in env.items():
+            if not isinstance(k, str) or not isinstance(v, str) or "\x00" in k or "\x00" in v or "=" in k or not k:
+                raise ValueError("invalid headless process environment")
+            proc_env[k] = v
+
+    # Allocate selector BEFORE spawning child so EMFILE fails cleanly before any child exists.
+    try:
+        sel = selectors.DefaultSelector()
+    except OSError as exc:
+        raise JobLaunchUnstarted(exc) from exc
+
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(workspace),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=proc_env,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        try:
+            sel.close()
+        except Exception:
+            pass
+        raise JobLaunchUnstarted(exc) from exc
+
+    pgid: int | None = proc.pid
+    captured = [bytearray(), bytearray()]
+    status = "exited"
+    stopped = False
+    stream_pairs: list[tuple[int, str, Any]] = [
+        (idx, label, stream)
+        for idx, (label, stream) in enumerate((("stdout", proc.stdout), ("stderr", proc.stderr)))
+        if stream is not None
+    ]
+    try:
+        try:
+            if hasattr(os, "getpgid"):
+                pgid = os.getpgid(proc.pid)
+        except OSError:
+            pgid = proc.pid
+
+        for idx, label, stream in stream_pairs:
+            if hasattr(os, "set_blocking"):
+                try:
+                    os.set_blocking(stream.fileno(), False)
+                except OSError:
+                    pass
+            sel.register(stream, selectors.EVENT_READ, (idx, label))
+
+        start_ticks = _read_linux_start_ticks(proc.pid)
+        run_token = str((proc_env or {}).get("TEAMUP_RUN_TOKEN") or "")
+        if on_progress is not None:
+            try:
+                on_progress({
+                    "pid": int(proc.pid),
+                    "pgid": int(pgid) if pgid is not None else int(proc.pid),
+                    **({"startTicks": start_ticks} if start_ticks is not None else {}),
+                    **({"runToken": run_token} if run_token else {}),
+                    "cpuSeconds": 0.0,
+                    "fsChanges": 0,
+                    "outputBytes": 0,
+                    "elapsedSec": 0.0,
+                })
+            except Exception:
+                pass
+
+        loop_started = time.monotonic()
+        last_io_activity = loop_started
+        last_activity_output_size = 0
+        last_progress_report = loop_started
+        last_fs_poll = loop_started
+        watch_fs = stall_timeout is not None or no_fs_change_timeout is not None
+        fs_scanner = _WorkspaceScanCursor(workspace) if watch_fs else None
+        if fs_scanner is not None:
+            fs_scanner.step(full_sweep=False)
+        fs_changes = 0
+        zero_progress_warned = False
+        waiting_bg_since: float | None = None
+
+        while True:
+            remaining_sec = deadline - time.monotonic()
+            if remaining_sec <= 0:
+                status = "timeout"
+                break
+            events = sel.select(timeout=min(0.1, remaining_sec))
+            limit_hit = False
+            for key, _ in events:
+                idx, label = key.data
+                stream = key.fileobj
+                try:
+                    chunk = os.read(stream.fileno(), 65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    try:
+                        sel.unregister(stream)
+                    except (KeyError, ValueError):
+                        pass
+                    continue
+                remaining = output_limit - (len(captured[0]) + len(captured[1]))
+                if remaining < len(chunk):
+                    if remaining > 0:
+                        part = chunk[:remaining]
+                        captured[idx].extend(part)
+                        if on_output is not None:
+                            on_output(label, part)
+                    limit_hit = True
+                    break
+                captured[idx].extend(chunk)
+                if on_output is not None:
+                    on_output(label, chunk)
+
+            stdout_size = len(captured[0])
+            output_size = stdout_size + len(captured[1])
+            activity_output_size = stdout_size if ignore_stderr_activity else output_size
+
+            if limit_hit:
+                status = "output_limit"
+                break
+            if cancelled is not None and cancelled():
+                status = "cancelled"
+                break
+            now = time.monotonic()
+            if now >= deadline:
+                status = "timeout"
+                break
+            if proc.poll() is not None:
+                break
+
+            changed_fs = False
+            if fs_scanner is not None and (now - last_fs_poll) >= 0.5:
+                last_fs_poll = now
+                if fs_scanner.step(full_sweep=False):
+                    fs_changes += 1
+                    changed_fs = True
+                now = time.monotonic()
+                if now >= deadline:
+                    status = "timeout"
+                    break
+
+            io_changed = changed_fs or activity_output_size != last_activity_output_size
+            if io_changed:
+                last_io_activity = now
+                last_activity_output_size = activity_output_size
+
+            if on_progress is not None and (changed_fs or now - last_progress_report >= 2.0):
+                last_progress_report = now
+                try:
+                    on_progress({
+                        "pid": int(proc.pid),
+                        "pgid": int(pgid) if pgid is not None else int(proc.pid),
+                        **({"startTicks": start_ticks} if start_ticks is not None else {}),
+                        **({"runToken": run_token} if run_token else {}),
+                        "cpuSeconds": 0.0,
+                        "fsChanges": fs_changes,
+                        "outputBytes": output_size,
+                        "elapsedSec": round(now - loop_started, 1),
+                        **({"zeroProgressWarning": True} if zero_progress_warned and fs_changes == 0 else {}),
+                    })
+                except Exception:
+                    pass
+
+            if no_fs_change_timeout is not None and fs_changes == 0 and (now - loop_started) >= no_fs_change_timeout:
+                sweep_changed = False
+                sweep_done = True
+                if fs_scanner is not None:
+                    sweep_changed, sweep_done = fs_scanner.verify_before_stall(deadline=deadline, cancelled=cancelled)
+                if sweep_changed:
+                    fs_changes += 1
+                    last_io_activity = time.monotonic()
+                elif cancelled is not None and cancelled():
+                    status = "cancelled"
+                    break
+                elif time.monotonic() >= deadline:
+                    status = "timeout"
+                    break
+                elif sweep_done:
+                    if not zero_progress_warned:
+                        zero_progress_warned = True
+                        if on_progress is not None:
+                            try:
+                                on_progress({
+                                    "pid": int(proc.pid),
+                                    "pgid": int(pgid) if pgid is not None else int(proc.pid),
+                                    **({"startTicks": start_ticks} if start_ticks is not None else {}),
+                                    **({"runToken": run_token} if run_token else {}),
+                                    "cpuSeconds": 0.0,
+                                    "fsChanges": 0,
+                                    "outputBytes": output_size,
+                                    "elapsedSec": round(now - loop_started, 1),
+                                    "zeroProgressWarning": True,
+                                })
+                            except Exception:
+                                pass
+                    base_nf = float(no_fs_change_timeout)
+                    idle_window = min(120.0, base_nf * 0.5, float(stall_timeout) if stall_timeout is not None else base_nf)
+                    io_idle = (now - last_io_activity) >= idle_window
+                    if io_idle or (now - loop_started) >= base_nf * 3.0:
+                        status = "zero_progress_stalled"
+                        break
+
+            if stall_timeout is not None:
+                silent_for = now - last_io_activity
+                waiting_bg = False
+                if is_waiting_background is not None:
+                    try:
+                        waiting_bg = bool(is_waiting_background())
+                    except Exception:
+                        waiting_bg = False
+                if changed_fs or not waiting_bg:
+                    waiting_bg_since = None
+                elif waiting_bg_since is None:
+                    waiting_bg_since = last_io_activity
+                stall_due = (
+                    (waiting_bg and waiting_bg_since is not None and (now - waiting_bg_since) >= min(float(stall_timeout), 300.0))
+                    or (not waiting_bg and silent_for >= float(stall_timeout))
+                )
+                if stall_due:
+                    # Continue from current cursor without resetting until full pass completes or change/timeout/cancel occurs.
+                    sweep_changed = False
+                    sweep_done = True
+                    if fs_scanner is not None:
+                        sweep_changed, sweep_done = fs_scanner.verify_before_stall(deadline=deadline, cancelled=cancelled)
+                    if sweep_changed:
+                        fs_changes += 1
+                        last_io_activity = time.monotonic()
+                        waiting_bg_since = None
+                    elif cancelled is not None and cancelled():
+                        status = "cancelled"
+                        break
+                    elif time.monotonic() >= deadline:
+                        status = "timeout"
+                        break
+                    elif sweep_done:
+                        status = "stalled"
+                        break
+
+        stopped = True
+        _stop_posix_process_group(proc, pgid)
+        if status == "exited":
+            if not _drain_posix_streams(stream_pairs, captured, output_limit, on_output):
+                status = "output_limit"
+    except BaseException:
+        if not stopped:
+            stopped = True
+            _stop_posix_process_group(proc, pgid)
+        raise
+    finally:
+        try:
+            sel.close()
+        except Exception:
+            pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    raw_rc = proc.returncode
+    if raw_rc is None:
+        exit_code = 1
+    elif raw_rc < 0:
+        exit_code = 128 + abs(int(raw_rc))
+    else:
+        exit_code = int(raw_rc)
+    if status != "exited" and exit_code == 0:
+        exit_code = 1
+    return HeadlessProcessResult(status, exit_code, bytes(captured[0]), bytes(captured[1]))
+
+
 def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                          output_limit: int = 8 * 1024 * 1024, cancelled=None,
                          env: Mapping[str, str] | None = None, appcontainer=None, job_name: str | None = None,
@@ -279,17 +948,33 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                          no_fs_change_timeout: float | None = None,
                          use_default_desktop: bool = False,
                          ignore_stderr_activity: bool = False) -> HeadlessProcessResult:
-    """Run an approved command after enrolling it in a non-breakaway job."""
-    if (os.name != "nt" or not argv or not Path(argv[0]).is_absolute() or not workspace.is_absolute()
+    """Run an approved command after enrolling it in an OS-isolated process tree."""
+    if (not argv or not Path(argv[0]).is_absolute() or not workspace.is_absolute()
             or not 0 < timeout <= 3600 or not 0 < output_limit <= 64 * 1024 * 1024
             or (use_default_desktop and appcontainer is not None)
+            or (os.name != "nt" and appcontainer is not None)
             or (env is not None and not isinstance(env, Mapping))
             or (on_output is not None and not callable(on_output))
             or (on_progress is not None and not callable(on_progress))
             or (is_waiting_background is not None and not callable(is_waiting_background))
             or (stall_timeout is not None and not 0 < stall_timeout <= 3600)
             or (no_fs_change_timeout is not None and not 0 < no_fs_change_timeout <= 3600)):
-        raise ValueError("invalid Windows headless process inputs")
+        raise ValueError("invalid headless process inputs")
+    if os.name != "nt":
+        return _run_headless_process_posix(
+            argv,
+            workspace,
+            timeout=timeout,
+            output_limit=output_limit,
+            cancelled=cancelled,
+            env=env,
+            on_output=on_output,
+            stall_timeout=stall_timeout,
+            on_progress=on_progress,
+            is_waiting_background=is_waiting_background,
+            no_fs_change_timeout=no_fs_change_timeout,
+            ignore_stderr_activity=ignore_stderr_activity,
+        )
     deadline = time.monotonic() + timeout
     if cancelled is not None and cancelled():
         return HeadlessProcessResult("cancelled", 1, b"", b"")

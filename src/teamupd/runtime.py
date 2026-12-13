@@ -22,11 +22,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any, Callable, Iterable, Protocol
 import uuid
 
 from trisession.dispatch_spec import normalize_exclusive_path
-from trisession.headless_job import run_headless_process
+from trisession.headless_job import JobLaunchUnstarted, run_headless_process
 from trisession.readable_diff import redact_secrets_only
 from trisession.repo_map import build_repo_map_base, build_repo_map_base_from_paths, build_repo_map_focus
 
@@ -257,6 +258,7 @@ class RuntimeAdapter(Protocol):
         *,
         timeout_default: int = 180,
         cancel_check: Callable[[], bool] | None = None,
+        on_proc_meta: Callable[[dict[str, Any]], None] | None = None,
     ) -> VerifyResult: ...
     def has_worktree_changes(self, handle: WorktreeHandle) -> bool: ...
     def worktree_diff_stat(self, worktree_dir: Path | str, linked_mounts: list[str] | None = None) -> str: ...
@@ -770,6 +772,7 @@ class LocalWorktreeRuntime:
         *,
         timeout_default: int = 180,
         cancel_check: Callable[[], bool] | None = None,
+        on_proc_meta: Callable[[dict[str, Any]], None] | None = None,
     ) -> VerifyResult:
         if cancel_check and cancel_check():
             return VerifyResult(ok=False, passed_count=0, total_count=len(commands), reason_code="task_cancelled")
@@ -831,15 +834,100 @@ class LocalWorktreeRuntime:
                     reason_code="verify_hook_config_invalid",
                     failure={"checkName": name, "exitCode": -1, "outputPreview": f"disallowed or missing executable: {argv[0] if argv else ''}"},
                 )
-            res = run_headless_process(
-                resolved_argv,
-                cwd,
-                timeout=timeout_s,
-                stall_timeout=timeout_s,
-                output_limit=2 * 1024 * 1024,
-                env=env,
-                cancelled=cancel_check,
-            )
+            run_token = uuid.uuid4().hex
+            cmd_env = dict(env)
+            cmd_env["TEAMUP_RUN_TOKEN"] = run_token
+            verify_reported = {"done": False}
+            if on_proc_meta is not None:
+                last_v_err: Exception | None = None
+                v_launch_saved = False
+                for _attempt in range(3):
+                    try:
+                        on_proc_meta({
+                            "state": "launching",
+                            "runToken": run_token,
+                            "workspace": str(wt_resolved),
+                            "phase": "verify",
+                            "checkName": name,
+                        })
+                        v_launch_saved = True
+                        break
+                    except Exception as exc:
+                        last_v_err = exc
+                        if getattr(exc, "code", "") == "dispatch_already_cancelled":
+                            break
+                        time.sleep(0.05)
+                if not v_launch_saved:
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=passed,
+                        total_count=len(commands),
+                        reason_code="headless_launch_failed",
+                        failure={
+                            "checkName": name,
+                            "exitCode": -1,
+                            "outputPreview": f"failed to persist pre-launch verify state: {last_v_err}",
+                        },
+                    )
+
+            def _verify_progress(info: dict[str, Any]) -> None:
+                if on_proc_meta is None or verify_reported["done"] or not info.get("pid"):
+                    return
+                pid_val = int(info["pid"])
+                pgid_val = int(info["pgid"]) if info.get("pgid") else (pid_val if os.name != "nt" else None)
+                meta_payload: dict[str, Any] = {
+                    "state": "running",
+                    "pid": pid_val,
+                    "pgid": pgid_val,
+                    "sid": pgid_val,
+                    "runToken": str(info.get("runToken") or run_token),
+                    "workspace": str(wt_resolved),
+                    "phase": "verify",
+                    "checkName": name,
+                }
+                if info.get("startTicks") is not None:
+                    meta_payload["startTicks"] = int(info["startTicks"])
+                try:
+                    on_proc_meta(meta_payload)
+                    verify_reported["done"] = True
+                except Exception:
+                    pass
+
+            try:
+                res = run_headless_process(
+                    resolved_argv,
+                    cwd,
+                    timeout=timeout_s,
+                    stall_timeout=timeout_s,
+                    output_limit=2 * 1024 * 1024,
+                    env=cmd_env,
+                    on_progress=_verify_progress if on_proc_meta is not None else None,
+                    cancelled=cancel_check,
+                )
+            except JobLaunchUnstarted:
+                if on_proc_meta is not None:
+                    try:
+                        on_proc_meta({
+                            "state": "drained",
+                            "runToken": run_token,
+                            "workspace": str(wt_resolved),
+                            "phase": "verify",
+                            "checkName": name,
+                        })
+                    except Exception:
+                        pass
+                raise
+            if on_proc_meta is not None:
+                try:
+                    on_proc_meta({
+                        "state": "drained",
+                        "runToken": run_token,
+                        "workspace": str(wt_resolved),
+                        "phase": "verify",
+                        "checkName": name,
+                    })
+                except Exception:
+                    pass
             combined = ((res.stdout or b"") + b"\n" + (res.stderr or b"")).decode("utf-8", errors="replace").strip()
             # Redact a wider 16 KiB window BEFORE taking the final 1200 chars so boundary-straddling secrets/PEMs are redacted
             preview = redact_secrets_only(combined[-16384:])[-1200:] if combined else ""

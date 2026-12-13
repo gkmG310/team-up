@@ -41,6 +41,7 @@ NON_RETRYABLE_REASONS = frozenset((
     "verify_hook_config_invalid",
     "upstream_dependency_failed",
     "task_cancelled",
+    "orphan_process_drain_unverified",
 ))
 MAX_INFRA_RETRIES = 3
 
@@ -62,6 +63,7 @@ REASON_ZH: dict[str, str] = {
     "headless_output_limit": "输出超过上限",
     "headless_output_parse": "CLI 输出解析失败",
     "headless_runner_interrupted": "守护进程重启中断，自动续跑",
+    "orphan_process_drain_unverified": "旧进程排空未核实，已暂停续派待核查",
     "pool_card_retry_requested": "人工单卡重试切池",
     "upstream_dependency_failed": "上游依赖卡未通过",
     "task_cancelled": "已取消",
@@ -227,6 +229,8 @@ CREATE TABLE IF NOT EXISTS dispatches (
     worktree_path TEXT,
     branch_name TEXT,
     pid INTEGER,
+    pgid INTEGER,
+    proc_meta_json TEXT,
     incarnation_id TEXT,
     status TEXT NOT NULL CHECK(status IN ('running','verifying','passed','failed','cancelled')),
     exit_code INTEGER,
@@ -379,6 +383,11 @@ class TeamUpStore:
                 task_cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
                 if "review_feedback" not in task_cols:
                     conn.execute("ALTER TABLE tasks ADD COLUMN review_feedback TEXT")
+                dispatch_cols = {r[1] for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
+                if "pgid" not in dispatch_cols:
+                    conn.execute("ALTER TABLE dispatches ADD COLUMN pgid INTEGER")
+                if "proc_meta_json" not in dispatch_cols:
+                    conn.execute("ALTER TABLE dispatches ADD COLUMN proc_meta_json TEXT")
                 # Ensure default settings exist
                 defaults = {
                     "approval_policy": "auto",
@@ -1623,9 +1632,22 @@ class TeamUpStore:
                         _dfs(d)
                     return ordered
 
+                run_held_rows = conn.execute(
+                    "SELECT card_id, reason_code, proc_meta_json FROM dispatches "
+                    "WHERE run_id = ? "
+                    "AND (reason_code = 'orphan_process_drain_unverified' OR proc_meta_json LIKE '%\"drainHeld\":true%')",
+                    (run_id,),
+                ).fetchall()
+                held_card_ids = {str(hr["card_id"]) for hr in run_held_rows if self._is_dispatch_drain_held(hr)}
+
                 for task in all_tasks:
                     if task["status"] != "queued":
                         continue
+                    if held_card_ids:
+                        task_cid = str(task["card_id"])
+                        dep_cids = {str(dr["card_id"]) for dr in self._collect_transitive_dependents(all_tasks, {task_cid})}
+                        if task_cid in held_card_ids or (dep_cids & held_card_ids):
+                            continue
                     deps = _json_loads(task["depends_on_json"], [])
                     if any(status_by_id.get(d) != "passed" for d in deps):
                         continue
@@ -1721,20 +1743,85 @@ class TeamUpStore:
                     }
             return None
 
-    def mark_dispatch_runtime(self, dispatch_id: str, *, worktree_path: str = "", pid: int | None = None, status: str = "") -> None:
+    def mark_dispatch_runtime(
+        self,
+        dispatch_id: str,
+        *,
+        worktree_path: str = "",
+        pid: int | None = None,
+        pgid: int | None = None,
+        proc_meta: dict[str, Any] | None = None,
+        clear_pid: bool = False,
+        status: str = "",
+    ) -> None:
         now = utcnow()
         with self._tx() as (conn, _):
-            row = conn.execute("SELECT run_id, card_id, status FROM dispatches WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
-            if not row or row["status"] in ("passed", "failed", "cancelled"):
+            row = conn.execute(
+                "SELECT run_id, card_id, status, pid, pgid, reason_code, proc_meta_json "
+                "FROM dispatches WHERE dispatch_id = ?",
+                (dispatch_id,),
+            ).fetchone()
+            if not row or row["status"] in ("passed", "failed"):
+                return
+            if row["status"] == "cancelled":
+                incoming_state = str(proc_meta.get("state") or "") if isinstance(proc_meta, dict) else ""
+                if incoming_state == "launching":
+                    raise StoreError("dispatch_already_cancelled", "执行记录已取消，禁止启动新子进程", status=409)
+                if not self._is_dispatch_drain_held(row):
+                    return
+                # Late same-generation runtime registration or drain completion on a cancelled drain-held dispatch:
+                # update ONLY this dispatch row (never overwrite `tasks` or any newer attempt!).
+                existing_meta = _json_loads(row["proc_meta_json"], {})
+                if not isinstance(existing_meta, dict):
+                    existing_meta = {}
+                merged_meta = {**existing_meta, **(proc_meta if isinstance(proc_meta, dict) else {})}
+                c_updates: list[str] = []
+                c_params: list[Any] = []
+                if worktree_path:
+                    c_updates.append("worktree_path = ?")
+                    c_params.append(worktree_path)
+                if incoming_state == "drained":
+                    merged_meta["state"] = "drained"
+                    merged_meta["drainHeld"] = False
+                    c_updates.extend(["pid = NULL", "pgid = NULL", "proc_meta_json = ?"])
+                    c_params.append(_json_dumps(merged_meta))
+                else:
+                    merged_meta["drainHeld"] = True
+                    if merged_meta.get("state") == "drained":
+                        merged_meta["state"] = "running"
+                    if clear_pid:
+                        c_updates.extend(["pid = NULL", "pgid = NULL"])
+                    else:
+                        if pid is not None:
+                            c_updates.append("pid = ?")
+                            c_params.append(int(pid))
+                        if pgid is not None:
+                            c_updates.append("pgid = ?")
+                            c_params.append(int(pgid))
+                    c_updates.append("proc_meta_json = ?")
+                    c_params.append(_json_dumps(merged_meta))
+                if c_updates:
+                    c_params.append(dispatch_id)
+                    conn.execute(f"UPDATE dispatches SET {', '.join(c_updates)} WHERE dispatch_id = ?", c_params)
                 return
             updates = []
             params: list[Any] = []
             if worktree_path:
                 updates.append("worktree_path = ?")
                 params.append(worktree_path)
-            if pid is not None:
-                updates.append("pid = ?")
-                params.append(int(pid))
+            if clear_pid:
+                updates.append("pid = NULL")
+                updates.append("pgid = NULL")
+            else:
+                if pid is not None:
+                    updates.append("pid = ?")
+                    params.append(int(pid))
+                if pgid is not None:
+                    updates.append("pgid = ?")
+                    params.append(int(pgid))
+            if isinstance(proc_meta, dict) and proc_meta:
+                updates.append("proc_meta_json = ?")
+                params.append(_json_dumps(proc_meta))
             if status in ("running", "verifying"):
                 updates.append("status = ?")
                 params.append(status)
@@ -1791,24 +1878,64 @@ class TeamUpStore:
                         "UPDATE dispatches SET stats_json = ? WHERE dispatch_id = ?",
                         (_json_dumps(merged), dispatch_id),
                     )
+                # Reverse-timing guard (P1-1 / P1-2): even if cancel_run or retry_card logically
+                # cancelled this dispatch before JobDrainUnverified arrived, record physical drainHeld
+                # so restart recovery still re-verifies drain, pruning skips its worktree, and any
+                # racing re-queued task is blocked until drain is confirmed.
+                # Monotonic guard (R7 P1): never flip an already-confirmed-drained dispatch back to held!
+                if disp["status"] == "cancelled" and str(reason_code or "") == "orphan_process_drain_unverified":
+                    if self._is_dispatch_confirmed_drained(disp):
+                        return self._project_run_detail_conn(conn, run["task_ref"])
+                    existing_meta = _json_loads(disp["proc_meta_json"], {})
+                    if not isinstance(existing_meta, dict):
+                        existing_meta = {}
+                    held_meta = {**existing_meta, "drainHeld": True}
+                    if held_meta.get("state") == "drained":
+                        held_meta["state"] = "running"
+                    _, zh_held = reason_label("orphan_process_drain_unverified")
+                    conn.execute(
+                        "UPDATE dispatches SET reason_code = ?, reason_zh = ?, proc_meta_json = ?, "
+                        "summary = COALESCE(?, summary) WHERE dispatch_id = ?",
+                        ("orphan_process_drain_unverified", zh_held, _json_dumps(held_meta), summary or None, dispatch_id),
+                    )
+                    if task["status"] == "queued":
+                        conn.execute(
+                            "UPDATE tasks SET status = 'blocked_failed', active_dispatch_id = NULL, "
+                            "reason_code = ?, reason_zh = ?, ended_at = ?, updated_at = ? "
+                            "WHERE run_id = ? AND card_id = ?",
+                            ("orphan_process_drain_unverified", zh_held, now, now, run_id, card_id),
+                        )
+                        self._cascade_upstream_failure(conn, run_id, now)
+                        self._recompute_run_status(conn, pending, run_id, now)
                 return self._project_run_detail_conn(conn, run["task_ref"])
 
             code_norm, zh_norm = reason_label("completed" if passed else (reason_code or "headless_cli_failed"))
             if run["status"] == "cancelled":
                 disp_status = "cancelled"
-                code_norm, zh_norm = reason_label("task_cancelled")
+                if code_norm != "orphan_process_drain_unverified":
+                    code_norm, zh_norm = reason_label("task_cancelled")
             else:
                 disp_status = "passed" if passed else "failed"
+
+            proc_meta_upd = disp["proc_meta_json"]
+            if code_norm == "orphan_process_drain_unverified":
+                existing_meta = _json_loads(disp["proc_meta_json"], {})
+                if not isinstance(existing_meta, dict):
+                    existing_meta = {}
+                held_meta = {**existing_meta, "drainHeld": True}
+                if held_meta.get("state") == "drained":
+                    held_meta["state"] = "running"
+                proc_meta_upd = _json_dumps(held_meta)
 
             conn.execute(
                 "UPDATE dispatches SET status = ?, exit_code = ?, session_id = ?, actual_model = ?, "
                 "commit_sha = ?, summary = ?, reason_code = ?, reason_zh = ?, verify_failure_json = ?, "
-                "stats_json = ?, ended_at = ? WHERE dispatch_id = ?",
+                "stats_json = ?, proc_meta_json = ?, ended_at = ? WHERE dispatch_id = ?",
                 (
                     disp_status, exit_code, session_id or None, actual_model or None,
                     commit_sha or None, summary or None, code_norm, zh_norm,
                     _json_dumps(verify_failure) if verify_failure else None,
-                    _json_dumps(stats) if stats else None, now, dispatch_id,
+                    _json_dumps(stats) if stats else None, proc_meta_upd, now, dispatch_id,
                 ),
             )
 
@@ -2017,6 +2144,7 @@ class TeamUpStore:
         with self._read() as conn:
             rows = conn.execute(
                 "SELECT d.dispatch_id, d.run_id, d.card_id, d.attempt, d.role, d.incarnation_id, "
+                "d.pid, d.pgid, d.proc_meta_json, "
                 "d.worktree_path, d.branch_name, r.task_ref, r.base_commit, t.paths_json, "
                 "p.workspace_path, p.readonly_mounts_json "
                 "FROM dispatches d "
@@ -2042,6 +2170,9 @@ class TeamUpStore:
                 "cardId": str(row["card_id"]),
                 "attempt": int(row["attempt"] or 1),
                 "role": str(row["role"] or ""),
+                "pid": int(row["pid"]) if row["pid"] is not None else None,
+                "pgid": int(row["pgid"]) if row["pgid"] is not None else None,
+                "procMeta": _json_loads(row["proc_meta_json"], {}),
                 "repoPath": str(row["workspace_path"] or ""),
                 "baseCommit": str(row["base_commit"] or "HEAD"),
                 "paths": _json_loads(row["paths_json"], []),
@@ -2051,28 +2182,429 @@ class TeamUpStore:
             })
         return out
 
+    @staticmethod
+    def _is_dispatch_drain_held(row: sqlite3.Row) -> bool:
+        """True iff this dispatch row represents a physically unverified process drain
+        (including legacy pre-v0.5.0 cancelled rows that still carry a PID/PGID with no drain proof)."""
+        meta = _json_loads(row["proc_meta_json"], {})
+        if not isinstance(meta, dict):
+            meta = {}
+        if str(meta.get("state") or "") == "drained" and not meta.get("drainHeld"):
+            return False
+        if meta.get("drainHeld") is True:
+            return True
+        if str(row["reason_code"] or "") == "orphan_process_drain_unverified":
+            return True
+        keys = row.keys()
+        if "status" in keys and str(row["status"] or "") == "cancelled":
+            has_pid = "pid" in keys and row["pid"] is not None
+            has_pgid = "pgid" in keys and row["pgid"] is not None
+            if has_pid or has_pgid:
+                return True
+        return False
+
+    def _collect_drain_held_sets(self, conn: sqlite3.Connection) -> tuple[set[tuple[str, str]], set[str]]:
+        """Single shared source of truth for unverified drain holds across startup recovery and terminal pruning."""
+        held_rows = conn.execute(
+            "SELECT run_id, card_id, status, pid, pgid, worktree_path, reason_code, proc_meta_json "
+            "FROM dispatches "
+            "WHERE reason_code = 'orphan_process_drain_unverified' "
+            "   OR proc_meta_json LIKE '%\"drainHeld\":true%' "
+            "   OR (status = 'cancelled' AND (pid IS NOT NULL OR pgid IS NOT NULL))"
+        ).fetchall()
+        held_cards: set[tuple[str, str]] = set()
+        held_wts: set[str] = set()
+        for hr in held_rows:
+            if not self._is_dispatch_drain_held(hr):
+                continue
+            held_cards.add((str(hr["run_id"]), str(hr["card_id"])))
+            if hr["worktree_path"]:
+                held_wts.add(str(hr["worktree_path"]))
+        return held_cards, held_wts
+
+    @staticmethod
+    def _is_dispatch_confirmed_drained(row: sqlite3.Row) -> bool:
+        """True iff this dispatch has already been authoritatively confirmed physically drained."""
+        meta = _json_loads(row["proc_meta_json"], {})
+        if not isinstance(meta, dict):
+            meta = {}
+        return (
+            str(meta.get("state") or "") == "drained"
+            and not meta.get("drainHeld")
+            and row["pid"] is None
+            and row["pgid"] is None
+        )
+
+    def _card_has_unverified_drain(self, conn: sqlite3.Connection, run_id: str, card_id: str) -> bool:
+        rows = conn.execute(
+            "SELECT reason_code, proc_meta_json FROM dispatches "
+            "WHERE run_id = ? AND card_id = ? "
+            "AND (reason_code = 'orphan_process_drain_unverified' OR proc_meta_json LIKE '%\"drainHeld\":true%')",
+            (run_id, card_id),
+        ).fetchall()
+        return any(self._is_dispatch_drain_held(r) for r in rows)
+
+    def _verify_and_clear_card_drain_holds(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        card_ids: Iterable[str],
+        drain_orphan: Callable[[dict[str, Any]], tuple[bool, list[int]]] | None = None,
+    ) -> None:
+        """Fail-closed check: refuse re-queueing any card whose prior generation has an unverified drain.
+
+        If `drain_orphan` is supplied and confirms the held dispatch is now drained, clears the hold.
+        """
+        cids = list(dict.fromkeys(str(c) for c in card_ids if c))
+        if not cids:
+            return
+        placeholders = ",".join("?" for _ in cids)
+        rows = conn.execute(
+            f"SELECT dispatch_id, card_id, pid, pgid, reason_code, proc_meta_json, worktree_path "
+            f"FROM dispatches WHERE run_id = ? AND card_id IN ({placeholders}) "
+            f"AND (reason_code = 'orphan_process_drain_unverified' OR proc_meta_json LIKE '%\"drainHeld\":true%')",
+            [run_id, *cids],
+        ).fetchall()
+        for r in rows:
+            if not self._is_dispatch_drain_held(r):
+                continue
+            pid = int(r["pid"]) if r["pid"] is not None else None
+            pgid = int(r["pgid"]) if r["pgid"] is not None else None
+            meta = _json_loads(r["proc_meta_json"], {})
+            if not isinstance(meta, dict):
+                meta = {}
+            drained = False
+            if drain_orphan is not None:
+                drained, _ = drain_orphan({
+                    "dispatchId": str(r["dispatch_id"]),
+                    "pid": pid,
+                    "pgid": pgid,
+                    "procMeta": meta,
+                    "worktreePath": str(r["worktree_path"] or ""),
+                })
+            if not drained:
+                raise StoreError(
+                    "orphan_process_drain_unverified",
+                    f"卡片 {r['card_id']} 的旧执行进程组排空尚未核实，禁止重派，请先确认旧进程已退出。",
+                    status=409,
+                    details={"cardId": str(r["card_id"]), "dispatchId": str(r["dispatch_id"])},
+                )
+            conn.execute(
+                "UPDATE dispatches SET pid = NULL, pgid = NULL, proc_meta_json = ? WHERE dispatch_id = ?",
+                (_json_dumps({**meta, "state": "drained", "drainHeld": False}), r["dispatch_id"]),
+            )
+
+    def _cancel_active_dispatch_locked(
+        self,
+        conn: sqlite3.Connection,
+        dispatch_id: str,
+        *,
+        reason_code: str,
+        reason_zh: str,
+        now: str,
+    ) -> tuple[int | None, bool]:
+        """Atomically cancel an active dispatch inside `_tx()`, stamping `drainHeld: true` whenever
+        a subprocess was launched (`launching`/`running`) or registered (`pid`/`pgid`).
+
+        Any concurrent scheduler claim, duplicate cancel/prune, or daemon restart immediately sees
+        `drainHeld: true` in the same SQLite transaction until `drain_dispatches` or restart recovery
+        verifies physical process-group drain.
+        """
+        row = conn.execute(
+            "SELECT dispatch_id, pid, pgid, proc_meta_json FROM dispatches "
+            "WHERE dispatch_id = ? AND status IN ('running','verifying')",
+            (dispatch_id,),
+        ).fetchone()
+        if not row:
+            return None, False
+        self.clear_live_progress(dispatch_id)
+        meta = _json_loads(row["proc_meta_json"], {})
+        if not isinstance(meta, dict):
+            meta = {}
+        meta_state = str(meta.get("state") or "")
+        needs_hold = (
+            row["pid"] is not None
+            or row["pgid"] is not None
+            or meta_state in ("launching", "running")
+            or meta.get("drainHeld") is True
+        )
+        if needs_hold:
+            held_meta = {**meta, "drainHeld": True}
+            if held_meta.get("state") == "drained":
+                held_meta["state"] = "running"
+            proc_meta_sql = _json_dumps(held_meta)
+        else:
+            proc_meta_sql = row["proc_meta_json"]
+        conn.execute(
+            "UPDATE dispatches SET status = 'cancelled', reason_code = ?, reason_zh = ?, "
+            "proc_meta_json = ?, ended_at = ? WHERE dispatch_id = ?",
+            (reason_code, reason_zh, proc_meta_sql, now, dispatch_id),
+        )
+        return (int(row["pid"]) if row["pid"] else None), needs_hold
+
+    def _apply_drain_held_locked(
+        self,
+        conn: sqlite3.Connection,
+        pending: list[dict[str, Any]],
+        row: sqlite3.Row,
+        *,
+        now: str,
+    ) -> bool:
+        """Atomically persist unverified drain-hold on `row` and block any still-queued task for that card.
+
+        Monotonic: never overwrites a dispatch already authoritatively confirmed `drained`.
+        Returns True if the hold was applied, False if the dispatch was already confirmed drained.
+        """
+        if self._is_dispatch_confirmed_drained(row):
+            return False
+        _, zh_held = reason_label("orphan_process_drain_unverified")
+        meta = _json_loads(row["proc_meta_json"], {})
+        if not isinstance(meta, dict):
+            meta = {}
+        held_meta = {**meta, "drainHeld": True}
+        if held_meta.get("state") == "drained":
+            held_meta["state"] = "running"
+        conn.execute(
+            "UPDATE dispatches SET reason_code = ?, reason_zh = ?, proc_meta_json = ? WHERE dispatch_id = ?",
+            ("orphan_process_drain_unverified", zh_held, _json_dumps(held_meta), row["dispatch_id"]),
+        )
+        task = conn.execute(
+            "SELECT status FROM tasks WHERE run_id = ? AND card_id = ?",
+            (row["run_id"], row["card_id"]),
+        ).fetchone()
+        if task and task["status"] == "queued":
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked_failed', active_dispatch_id = NULL, "
+                "reason_code = ?, reason_zh = ?, ended_at = ?, updated_at = ? "
+                "WHERE run_id = ? AND card_id = ?",
+                ("orphan_process_drain_unverified", zh_held, now, now, row["run_id"], row["card_id"]),
+            )
+            self._cascade_upstream_failure(conn, str(row["run_id"]), now)
+            self._recompute_run_status(conn, pending, str(row["run_id"]), now)
+        return True
+
+    def drain_dispatches(
+        self,
+        dispatch_ids: Iterable[str],
+        *,
+        drain_orphan: Callable[[dict[str, Any]], tuple[bool, list[int]]],
+    ) -> tuple[bool, list[str]]:
+        """Verify physical drain of cancelled dispatches using full persisted identity (pid/pgid/procMeta/worktree).
+
+        Symmetric CAS on BOTH success and failure:
+        - Clears `drainHeld` ONLY on the exact verified generation.
+        - On failure, re-checks current DB state inside `_tx()`: if the dispatch was already
+          confirmed `drained` concurrently (by worker or another request), never overwrites it;
+          if its identity updated (e.g., `launching` gained a real PID/PGID), re-probes it.
+        """
+        ids = list(dict.fromkeys(str(d) for d in dispatch_ids if d))
+        if not ids:
+            return True, []
+        unverified: list[str] = []
+        for did in ids:
+            verified_clean = False
+            recorded_unverified = False
+            for _attempt in range(3):
+                with self._read() as conn:
+                    row = conn.execute(
+                        "SELECT dispatch_id, run_id, card_id, pid, pgid, reason_code, proc_meta_json, worktree_path "
+                        "FROM dispatches WHERE dispatch_id = ?",
+                        (did,),
+                    ).fetchone()
+                if not row or not self._is_dispatch_drain_held(row):
+                    verified_clean = True
+                    break
+                snap_pid = row["pid"]
+                snap_pgid = row["pgid"]
+                snap_meta_raw = row["proc_meta_json"]
+                meta = _json_loads(snap_meta_raw, {})
+                if not isinstance(meta, dict):
+                    meta = {}
+                drained, _ = drain_orphan({
+                    "dispatchId": did,
+                    "pid": int(snap_pid) if snap_pid is not None else None,
+                    "pgid": int(snap_pgid) if snap_pgid is not None else None,
+                    "procMeta": meta,
+                    "worktreePath": str(row["worktree_path"] or ""),
+                })
+                with self._tx() as (conn, pending):
+                    cur = conn.execute(
+                        "SELECT dispatch_id, run_id, card_id, pid, pgid, reason_code, proc_meta_json "
+                        "FROM dispatches WHERE dispatch_id = ?",
+                        (did,),
+                    ).fetchone()
+                    if not cur or not self._is_dispatch_drain_held(cur):
+                        # Already authoritatively drained by worker or concurrent request — monotonic!
+                        verified_clean = True
+                        break
+                    if (cur["pid"], cur["pgid"], cur["proc_meta_json"]) != (snap_pid, snap_pgid, snap_meta_raw):
+                        # Late registration updated this dispatch while probing -> re-probe updated identity!
+                        continue
+                    if drained:
+                        conn.execute(
+                            "UPDATE dispatches SET pid = NULL, pgid = NULL, proc_meta_json = ? WHERE dispatch_id = ?",
+                            (_json_dumps({**meta, "state": "drained", "drainHeld": False}), did),
+                        )
+                        verified_clean = True
+                        break
+                    # Same unverified held generation: persist fail-closed hold atomically inside this tx.
+                    self._apply_drain_held_locked(conn, pending, cur, now=utcnow())
+                    recorded_unverified = True
+                    verified_clean = False
+                    break
+            if not verified_clean:
+                if not recorded_unverified:
+                    with self._tx() as (conn, pending):
+                        cur = conn.execute(
+                            "SELECT dispatch_id, run_id, card_id, pid, pgid, reason_code, proc_meta_json "
+                            "FROM dispatches WHERE dispatch_id = ?",
+                            (did,),
+                        ).fetchone()
+                        if not cur or not self._is_dispatch_drain_held(cur):
+                            verified_clean = True
+                        else:
+                            self._apply_drain_held_locked(conn, pending, cur, now=utcnow())
+                if not verified_clean:
+                    unverified.append(did)
+        if unverified:
+            return False, unverified
+        return True, []
+
+    def mark_dispatches_drain_held(self, dispatch_ids: Iterable[str]) -> None:
+        """Mark cancelled dispatches physically drain-held when drain could not be verified (monotonic: never flips confirmed drained)."""
+        ids = [str(d) for d in dispatch_ids if d]
+        if not ids:
+            return
+        now = utcnow()
+        with self._tx() as (conn, pending):
+            for did in ids:
+                row = conn.execute(
+                    "SELECT dispatch_id, run_id, card_id, pid, pgid, reason_code, proc_meta_json "
+                    "FROM dispatches WHERE dispatch_id = ?",
+                    (did,),
+                ).fetchone()
+                if not row:
+                    continue
+                self._apply_drain_held_locked(conn, pending, row, now=now)
+
     def recover_orphaned_dispatches(
         self,
         *,
         is_pid_alive: Callable[[int], bool] | None = None,
+        drain_orphan: Callable[[dict[str, Any]], tuple[bool, list[int]]] | None = None,
         current_incarnation_id: str = "",
+        runtime: Any | None = None,
     ) -> tuple[int, list[int]]:
-        """On daemon startup, settle ALL prior-incarnation running dispatches and return orphan PIDs to kill."""
+        """On daemon startup, drain & verify prior-incarnation active or drain-held dispatches before settling."""
         with self._read() as conn:
             stale = conn.execute(
-                "SELECT dispatch_id, pid, incarnation_id FROM dispatches WHERE status IN ('running','verifying')"
+                "SELECT d.dispatch_id, d.status, d.reason_code, d.pid, d.pgid, d.proc_meta_json, "
+                "d.worktree_path, d.incarnation_id, r.task_ref "
+                "FROM dispatches d "
+                "LEFT JOIN runs r ON r.run_id = d.run_id "
+                "WHERE d.status IN ('running','verifying') "
+                "   OR d.reason_code = 'orphan_process_drain_unverified' "
+                "   OR d.proc_meta_json LIKE '%\"drainHeld\":true%'"
             ).fetchall()
         recovered = 0
         orphan_pids: list[int] = []
+        cleared_task_refs: list[str] = []
         for row in stale:
             inc = str(row["incarnation_id"] or "")
             if current_incarnation_id and inc == current_incarnation_id:
                 continue
-            pid = row["pid"]
-            if pid and (is_pid_alive is None or is_pid_alive(int(pid))):
-                orphan_pids.append(int(pid))
+            pid = int(row["pid"]) if row["pid"] is not None else None
+            pgid = int(row["pgid"]) if row["pgid"] is not None else None
+            proc_meta = _json_loads(row["proc_meta_json"], {})
+            if not isinstance(proc_meta, dict):
+                proc_meta = {}
+            was_settled_held = str(row["status"] or "") in ("failed", "cancelled")
+            if was_settled_held and not self._is_dispatch_drain_held(row):
+                continue
+            if drain_orphan is not None:
+                drained, killed_ids = drain_orphan({
+                    "dispatchId": str(row["dispatch_id"]),
+                    "pid": pid,
+                    "pgid": pgid,
+                    "procMeta": proc_meta,
+                    "worktreePath": str(row["worktree_path"] or ""),
+                })
+                orphan_pids.extend(int(x) for x in killed_ids if type(x) is int and x > 0)
+                if was_settled_held:
+                    if drained:
+                        cleared_ok = False
+                        with self._tx() as (conn, _):
+                            cur = conn.execute(
+                                "SELECT pid, pgid, reason_code, proc_meta_json FROM dispatches WHERE dispatch_id = ?",
+                                (row["dispatch_id"],),
+                            ).fetchone()
+                            if (
+                                cur
+                                and self._is_dispatch_drain_held(cur)
+                                and (cur["pid"], cur["pgid"], cur["proc_meta_json"])
+                                == (row["pid"], row["pgid"], row["proc_meta_json"])
+                            ):
+                                cur_meta = _json_loads(cur["proc_meta_json"], {})
+                                if not isinstance(cur_meta, dict):
+                                    cur_meta = {}
+                                conn.execute(
+                                    "UPDATE dispatches SET pid = NULL, pgid = NULL, proc_meta_json = ? WHERE dispatch_id = ?",
+                                    (_json_dumps({**cur_meta, "state": "drained", "drainHeld": False}), row["dispatch_id"]),
+                                )
+                                cleared_ok = True
+                        if cleared_ok:
+                            recovered += 1
+                            if row["task_ref"] and str(row["task_ref"]) not in cleared_task_refs:
+                                cleared_task_refs.append(str(row["task_ref"]))
+                    else:
+                        self.mark_dispatches_drain_held([str(row["dispatch_id"])])
+                    continue
+                if not drained:
+                    self.finish_dispatch(
+                        row["dispatch_id"],
+                        passed=False,
+                        reason_code="orphan_process_drain_unverified",
+                        summary="重启恢复时无法确认旧执行进程组已排空，已阻断自动续派，请人工核查后再重试。",
+                    )
+                    recovered += 1
+                    continue
+            else:
+                if was_settled_held:
+                    continue
+                if pid and (is_pid_alive is None or is_pid_alive(pid)):
+                    orphan_pids.append(pid)
             self.finish_dispatch(row["dispatch_id"], passed=False, reason_code="headless_runner_interrupted")
             recovered += 1
+        if runtime is not None:
+            # Also catch terminal non-held worktrees whose drain was confirmed & persisted right before
+            # an abrupt exit skipped scheduler._execute_job's finally cleanup (R8 P2). Uses the shared
+            # `_collect_drain_held_sets` (protecting both v0.5.0 holds and legacy v0.4.0 cancelled rows
+            # with unverified PID/PGID) and `existing_only=True` so already-removed paths never re-run Git.
+            with self._read() as conn:
+                terminal_wt_rows = conn.execute(
+                    "SELECT DISTINCT r.run_id, r.task_ref, t.card_id, "
+                    "t.worktree_path AS task_wt, d.worktree_path AS disp_wt "
+                    "FROM runs r "
+                    "JOIN tasks t ON t.run_id = r.run_id "
+                    "LEFT JOIN dispatches d ON d.run_id = t.run_id AND d.card_id = t.card_id "
+                    "WHERE r.status IN ('accepted','failed','cancelled') "
+                    "AND t.status IN ('passed','failed_exhausted','blocked_failed','cancelled') "
+                    "AND (r.status = 'accepted' OR t.status != 'passed') "
+                    "AND (COALESCE(t.worktree_path, '') != '' OR COALESCE(d.worktree_path, '') != '')"
+                ).fetchall()
+                held_cards, held_wts = self._collect_drain_held_sets(conn)
+            for tr in terminal_wt_rows:
+                tref = str(tr["task_ref"] or "")
+                if not tref or tref in cleared_task_refs:
+                    continue
+                if (str(tr["run_id"]), str(tr["card_id"])) in held_cards:
+                    continue
+                for wt_cand in (tr["task_wt"], tr["disp_wt"]):
+                    if wt_cand and str(wt_cand) not in held_wts and Path(str(wt_cand)).exists():
+                        cleared_task_refs.append(tref)
+                        break
+            for tref in cleared_task_refs:
+                self.prune_terminal_worktrees(runtime, tref, existing_only=True)
         return recovered, orphan_pids
 
     # ── Task management actions (cancel / retry_card / accept / archive / rename / delete / move) ──
@@ -2086,7 +2618,7 @@ class TeamUpStore:
             (clean, clean, clean),
         ).fetchone()
 
-    def prune_terminal_worktrees(self, runtime: Any, ref: str = "") -> None:
+    def prune_terminal_worktrees(self, runtime: Any, ref: str = "", *, existing_only: bool = False) -> None:
         params: list[Any] = []
         ref_clause = ""
         if ref:
@@ -2094,7 +2626,8 @@ class TeamUpStore:
             params.extend((ref, ref, ref))
         with self._read() as conn:
             rows = conn.execute(
-                "SELECT p.workspace_path AS repo_path, t.worktree_path AS task_worktree_path, "
+                "SELECT r.run_id AS run_id, t.card_id AS card_id, "
+                "p.workspace_path AS repo_path, t.worktree_path AS task_worktree_path, "
                 "t.branch_name AS task_branch_name, d.worktree_path AS dispatch_worktree_path, "
                 "d.branch_name AS dispatch_branch_name "
                 "FROM runs r "
@@ -2106,15 +2639,21 @@ class TeamUpStore:
                 "AND (r.status = 'accepted' OR t.status != 'passed')" + ref_clause,
                 params,
             ).fetchall()
+            held_cards, held_worktrees = self._collect_drain_held_sets(conn)
 
         candidates: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
         for row in rows:
+            card_key = (str(row["run_id"]), str(row["card_id"]))
             for worktree_path, branch_name in (
                 (row["task_worktree_path"], row["task_branch_name"]),
                 (row["dispatch_worktree_path"], row["dispatch_branch_name"]),
             ):
                 if not worktree_path:
+                    continue
+                if card_key in held_cards or str(worktree_path) in held_worktrees:
+                    continue
+                if existing_only and not Path(str(worktree_path)).exists():
                     continue
                 key = (str(row["repo_path"]), str(worktree_path))
                 if key in seen:
@@ -2183,18 +2722,20 @@ class TeamUpStore:
                 else:
                     run_id = row["run_id"]
                     for d in conn.execute(
-                        "SELECT dispatch_id, pid FROM dispatches WHERE run_id = ? AND status IN ('running','verifying')",
+                        "SELECT dispatch_id FROM dispatches WHERE run_id = ? AND status IN ('running','verifying')",
                         (run_id,),
                     ).fetchall():
-                        cancelled_ids.append(str(d["dispatch_id"]))
-                        if d["pid"]:
-                            pids.append(int(d["pid"]))
-                        self.clear_live_progress(d["dispatch_id"])
-                    conn.execute(
-                        "UPDATE dispatches SET status = 'cancelled', reason_code = 'task_cancelled', reason_zh = '已取消', "
-                        "ended_at = ? WHERE run_id = ? AND status IN ('running','verifying')",
-                        (now, run_id),
-                    )
+                        did = str(d["dispatch_id"])
+                        cancelled_ids.append(did)
+                        d_pid, _ = self._cancel_active_dispatch_locked(
+                            conn,
+                            did,
+                            reason_code="task_cancelled",
+                            reason_zh="已取消",
+                            now=now,
+                        )
+                        if d_pid is not None:
+                            pids.append(d_pid)
                     conn.execute(
                         "UPDATE tasks SET status = 'cancelled', active_dispatch_id = NULL, "
                         "reason_code = 'task_cancelled', reason_zh = '已取消', ended_at = ?, updated_at = ? "
@@ -2279,7 +2820,14 @@ class TeamUpStore:
                 paths.extend(_json_loads(r["paths_json"], []))
         return paths
 
-    def retry_card(self, ref: str, *, card_id: str, exclude_role: str = "") -> tuple[dict[str, Any], list[int], list[str]]:
+    def retry_card(
+        self,
+        ref: str,
+        *,
+        card_id: str,
+        exclude_role: str = "",
+        drain_orphan: Callable[[dict[str, Any]], tuple[bool, list[int]]] | None = None,
+    ) -> tuple[dict[str, Any], list[int], list[str]]:
         resolved_ref = self._resolve_task_ref_unlocked(ref)
         if not resolved_ref:
             raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
@@ -2302,6 +2850,13 @@ class TeamUpStore:
 
                 all_rows = conn.execute("SELECT * FROM tasks WHERE run_id = ?", (run_id,)).fetchall()
                 downstream_rows = self._collect_transitive_dependents(all_rows, {card_id})
+                # Fail-closed physical drain check on root card and all reopened downstream cards (P1-2)
+                self._verify_and_clear_card_drain_holds(
+                    conn,
+                    run_id,
+                    [card_id, *(str(dr["card_id"]) for dr in downstream_rows)],
+                    drain_orphan=drain_orphan,
+                )
 
                 # Always check cross-run write-path conflict for all reacquired root + reset/reopened dependent paths
                 # (never exempt `running` parent runs — failed cards may have been legitimately claimed by another run!)
@@ -2324,16 +2879,17 @@ class TeamUpStore:
                             )
 
                 if task["active_dispatch_id"]:
-                    cancelled_ids.append(str(task["active_dispatch_id"]))
-                    d = conn.execute("SELECT pid FROM dispatches WHERE dispatch_id = ?", (task["active_dispatch_id"],)).fetchone()
-                    if d and d["pid"]:
-                        pids.append(int(d["pid"]))
-                    self.clear_live_progress(task["active_dispatch_id"])
-                    conn.execute(
-                        "UPDATE dispatches SET status = 'cancelled', reason_code = 'pool_card_retry_requested', "
-                        "reason_zh = '人工单卡重试切池', ended_at = ? WHERE dispatch_id = ?",
-                        (now, task["active_dispatch_id"]),
+                    did = str(task["active_dispatch_id"])
+                    cancelled_ids.append(did)
+                    d_pid, _ = self._cancel_active_dispatch_locked(
+                        conn,
+                        did,
+                        reason_code="pool_card_retry_requested",
+                        reason_zh="人工单卡重试切池",
+                        now=now,
                     )
+                    if d_pid is not None:
+                        pids.append(d_pid)
                 excluded = set(_json_loads(task["excluded_roles_json"], []))
                 if exclude_role:
                     excluded.add(exclude_role.strip().lower())
@@ -2354,16 +2910,17 @@ class TeamUpStore:
                 for dr in downstream_rows:
                     dr_cid = str(dr["card_id"])
                     if dr["active_dispatch_id"]:
-                        cancelled_ids.append(str(dr["active_dispatch_id"]))
-                        dd = conn.execute("SELECT pid FROM dispatches WHERE dispatch_id = ?", (dr["active_dispatch_id"],)).fetchone()
-                        if dd and dd["pid"]:
-                            pids.append(int(dd["pid"]))
-                        self.clear_live_progress(dr["active_dispatch_id"])
-                        conn.execute(
-                            "UPDATE dispatches SET status = 'cancelled', reason_code = 'upstream_rework_reset', "
-                            "reason_zh = '上游卡片重试，重新排队', ended_at = ? WHERE dispatch_id = ?",
-                            (now, dr["active_dispatch_id"]),
+                        dr_did = str(dr["active_dispatch_id"])
+                        cancelled_ids.append(dr_did)
+                        dr_pid, _ = self._cancel_active_dispatch_locked(
+                            conn,
+                            dr_did,
+                            reason_code="upstream_rework_reset",
+                            reason_zh="上游卡片重试，重新排队",
+                            now=now,
                         )
+                        if dr_pid is not None:
+                            pids.append(dr_pid)
                     if dr["status"] in ("passed", "running", "verifying"):
                         dr_max = max(int(dr["max_attempts"]), int(dr["attempt"]) + 1)
                         conn.execute(
@@ -2486,6 +3043,7 @@ class TeamUpStore:
         expected_review_fingerprint: str = "",
         require_review_identity: bool = False,
         exclude_previous_role: bool = False,
+        drain_orphan: Callable[[dict[str, Any]], tuple[bool, list[int]]] | None = None,
     ) -> tuple[dict[str, Any], list[int], list[str], list[str]]:
         """Re-queue targeted cards (plus transitive downstream DAG dependents) with `[REVIEW_COMMITTEE_FEEDBACK]`.
 
@@ -2550,6 +3108,13 @@ class TeamUpStore:
                     root_ids.add(cid)
 
                 downstream_rows = self._collect_transitive_dependents(all_rows, root_ids)
+                # Fail-closed physical drain check on all reworked root + reopened downstream cards (P1-2)
+                self._verify_and_clear_card_drain_holds(
+                    conn,
+                    run_id,
+                    [*root_ids, *(str(dr["card_id"]) for dr in downstream_rows)],
+                    drain_orphan=drain_orphan,
+                )
                 # Always check cross-run write-path conflicts transactionally for all reacquired root + dependent paths
                 # (never exempt `running` parent runs — failed cards may have been legitimately claimed by another run!)
                 all_target_paths = self._collect_reacquired_paths(all_rows, root_ids, downstream_rows)
@@ -2573,16 +3138,17 @@ class TeamUpStore:
                 for t, fb_text in target_rows:
                     cid = str(t["card_id"])
                     if t["active_dispatch_id"]:
-                        cancelled_ids.append(str(t["active_dispatch_id"]))
-                        d = conn.execute("SELECT pid FROM dispatches WHERE dispatch_id = ?", (t["active_dispatch_id"],)).fetchone()
-                        if d and d["pid"]:
-                            pids.append(int(d["pid"]))
-                        self.clear_live_progress(t["active_dispatch_id"])
-                        conn.execute(
-                            "UPDATE dispatches SET status = 'cancelled', reason_code = 'review_rework_requested', "
-                            "reason_zh = '按评审意见转返工', ended_at = ? WHERE dispatch_id = ?",
-                            (now, t["active_dispatch_id"]),
+                        did = str(t["active_dispatch_id"])
+                        cancelled_ids.append(did)
+                        d_pid, _ = self._cancel_active_dispatch_locked(
+                            conn,
+                            did,
+                            reason_code="review_rework_requested",
+                            reason_zh="按评审意见转返工",
+                            now=now,
                         )
+                        if d_pid is not None:
+                            pids.append(d_pid)
                     excluded = set(_json_loads(t["excluded_roles_json"], []))
                     if exclude_previous_role and t["assigned_role"]:
                         excluded.add(str(t["assigned_role"]).lower())
@@ -2604,16 +3170,17 @@ class TeamUpStore:
                 for dr in downstream_rows:
                     dr_cid = str(dr["card_id"])
                     if dr["active_dispatch_id"]:
-                        cancelled_ids.append(str(dr["active_dispatch_id"]))
-                        dd = conn.execute("SELECT pid FROM dispatches WHERE dispatch_id = ?", (dr["active_dispatch_id"],)).fetchone()
-                        if dd and dd["pid"]:
-                            pids.append(int(dd["pid"]))
-                        self.clear_live_progress(dr["active_dispatch_id"])
-                        conn.execute(
-                            "UPDATE dispatches SET status = 'cancelled', reason_code = 'upstream_rework_reset', "
-                            "reason_zh = '上游卡片返工，等待重新执行', ended_at = ? WHERE dispatch_id = ?",
-                            (now, dr["active_dispatch_id"]),
+                        dr_did = str(dr["active_dispatch_id"])
+                        cancelled_ids.append(dr_did)
+                        dr_pid, _ = self._cancel_active_dispatch_locked(
+                            conn,
+                            dr_did,
+                            reason_code="upstream_rework_reset",
+                            reason_zh="上游卡片返工，等待重新执行",
+                            now=now,
                         )
+                        if dr_pid is not None:
+                            pids.append(dr_pid)
                     if dr["status"] in ("passed", "running", "verifying"):
                         dr_max = max(int(dr["max_attempts"]), int(dr["attempt"]) + 1)
                         conn.execute(

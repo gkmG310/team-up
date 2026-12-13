@@ -17,6 +17,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from trisession.headless_job import JobDrainUnverified
 from trisession.readable_diff import redact_secrets_only
 
 from .adapters import get_registry
@@ -37,7 +38,7 @@ from .workers import HostCliInfo, build_worker_prompt, clean_worker_summary, dis
 
 
 def _is_pid_alive(pid: int) -> bool:
-    if pid <= 0:
+    if type(pid) is not int or pid <= 0:
         return False
     if os.name == "nt":
         import ctypes
@@ -54,22 +55,342 @@ def _is_pid_alive(pid: int) -> bool:
             k32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    # On Linux, treat unreaped zombie processes ('Z') as already exited
+    try:
+        stat_path = Path(f"/proc/{pid}/stat")
+        if stat_path.is_file():
+            raw = stat_path.read_text(encoding="ascii", errors="ignore")
+            rparen = raw.rfind(")")
+            if rparen >= 0:
+                fields = raw[rparen + 1:].strip().split()
+                if fields and fields[0] == "Z":
+                    return False
+    except OSError:
+        pass
+    return True
 
 
-def terminate_pids(pids: list[int]) -> None:
-    for pid in pids:
-        if pid <= 0:
+def _posix_group_inspect(
+    pgid: int,
+    *,
+    expected_sid: int | None = None,
+    expected_token: str = "",
+    expected_start_ticks: int | None = None,
+    worktree_path: str = "",
+) -> str:
+    """Inspect a POSIX process group and return 'gone' | 'owned_active' | 'unverified_active'.
+
+    Fail-closed invariants:
+    - Never infer 'gone' from partial /proc readability; probe os.killpg(pgid, 0) first.
+    - Never infer 'owned_active' from numeric PGID/SID coincidence alone; require cross-generation
+      proof (TEAMUP_RUN_TOKEN in process environ, verified worktree cwd + sid, or leader startTicks).
+    - Never let ps failure or TimeoutExpired leak or default to 'owned_active'.
+    """
+    if type(pgid) is not int or pgid <= 0:
+        return "gone"
+    killpg_fn = getattr(os, "killpg", None)
+    if killpg_fn is None:
+        return "unverified_active"
+    try:
+        killpg_fn(pgid, 0)
+    except ProcessLookupError:
+        return "gone"
+    except PermissionError:
+        return "unverified_active"
+    except OSError:
+        return "unverified_active"
+
+    # Kernel confirmed process group `pgid` exists right now.
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            unreadable_entries = 0
+            zombie_members = 0
+            live_members: list[tuple[int, int, int | None]] = []  # (pid, sid, start_ticks)
+            with os.scandir(proc_root) as it:
+                for entry in it:
+                    if not entry.name.isdigit():
+                        continue
+                    try:
+                        raw = Path(entry.path, "stat").read_text(encoding="ascii", errors="ignore")
+                    except OSError:
+                        unreadable_entries += 1
+                        continue
+                    rparen = raw.rfind(")")
+                    if rparen < 0:
+                        unreadable_entries += 1
+                        continue
+                    fields = raw[rparen + 1:].strip().split()
+                    if len(fields) < 4:
+                        unreadable_entries += 1
+                        continue
+                    state = fields[0]
+                    try:
+                        pgrp = int(fields[2])
+                        sid = int(fields[3])
+                        start_ticks = int(fields[19]) if len(fields) >= 20 else None
+                    except ValueError:
+                        unreadable_entries += 1
+                        continue
+                    if pgrp == pgid:
+                        if state == "Z":
+                            zombie_members += 1
+                        else:
+                            live_members.append((int(entry.name), sid, start_ticks))
+            if not live_members:
+                if zombie_members > 0 and unreadable_entries == 0:
+                    return "gone"
+                return "unverified_active"
+
+            # Leader startTicks mismatch immediately proves PID reuse -> never kill.
+            if expected_start_ticks is not None:
+                for m_pid, _, m_ticks in live_members:
+                    if m_pid == pgid and m_ticks is not None and m_ticks != expected_start_ticks:
+                        return "unverified_active"
+
+            # 1) Strongest cross-generation proof: TEAMUP_RUN_TOKEN in /proc/<pid>/environ
+            if expected_token:
+                expected_env = f"TEAMUP_RUN_TOKEN={expected_token}"
+                for m_pid, _, _ in live_members:
+                    try:
+                        env_raw = Path(f"/proc/{m_pid}/environ").read_bytes()
+                    except OSError:
+                        continue
+                    entries = [seg.decode("utf-8", errors="ignore") for seg in env_raw.split(b"\x00") if seg]
+                    if expected_env in entries:
+                        return "owned_active"
+                    for item in entries:
+                        if item.startswith("TEAMUP_RUN_TOKEN=") and item != expected_env:
+                            return "unverified_active"
+
+            # 2) Worktree cwd containment (must also match expected_sid when known)
+            if worktree_path:
+                try:
+                    wt_resolved = str(Path(worktree_path).resolve())
+                    for m_pid, m_sid, _ in live_members:
+                        if expected_sid is not None and m_sid != expected_sid:
+                            continue
+                        try:
+                            cwd = str(Path(f"/proc/{m_pid}/cwd").resolve())
+                            if cwd == wt_resolved or cwd.startswith(wt_resolved + os.sep):
+                                return "owned_active"
+                        except OSError:
+                            continue
+                except OSError:
+                    pass
+
+            # 3) Exact leader startTicks match (same leader generation still alive)
+            if expected_start_ticks is not None:
+                for m_pid, m_sid, m_ticks in live_members:
+                    if m_pid == pgid and m_ticks == expected_start_ticks and (expected_sid is None or m_sid == expected_sid):
+                        return "owned_active"
+
+            return "unverified_active"
+        except OSError:
+            return "unverified_active"
+
+    # Non-Linux POSIX (macOS/BSD): verify via ps; fail-closed on non-zero exit, timeout, or mismatch.
+    try:
+        res = subprocess.run(
+            ["ps", "-ww", "-ax", "-o", "pid=,pgid=,sess=,state="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unverified_active"
+    if res.returncode != 0:
+        return "unverified_active"
+
+    live_members_ps: list[tuple[int, str]] = []
+    zombie_members_ps = 0
+    for ln in res.stdout.splitlines():
+        parts = ln.split()
+        if len(parts) < 4:
             continue
         try:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=10)
+            m_pid = int(parts[0])
+            m_pgid = int(parts[1])
+        except ValueError:
+            continue
+        if m_pgid == pgid:
+            if parts[3].startswith("Z"):
+                zombie_members_ps += 1
             else:
-                os.kill(pid, 15)
-        except Exception:
+                live_members_ps.append((m_pid, parts[2]))
+    if not live_members_ps:
+        return "gone" if zombie_members_ps > 0 else "unverified_active"
+
+    # Verify session field when numeric (reject mismatched numeric session IDs immediately).
+    if expected_sid is not None:
+        for _, sess_raw in live_members_ps:
+            if sess_raw.isdigit() and int(sess_raw) != expected_sid:
+                return "unverified_active"
+
+    # Require cross-generation proof via TEAMUP_RUN_TOKEN in `ps eww` environment output.
+    if expected_token:
+        pid_list = ",".join(str(p) for p, _ in live_members_ps)
+        try:
+            env_res = subprocess.run(
+                ["ps", "eww", "-p", pid_list],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return "unverified_active"
+        if env_res.returncode == 0 and f"TEAMUP_RUN_TOKEN={expected_token}" in (env_res.stdout or ""):
+            return "owned_active"
+    return "unverified_active"
+
+
+def terminate_pids(pids: list[int], *, pgids: list[int] | None = None) -> bool:
+    """Terminate tracked worker processes/groups and return True iff all targets are confirmed drained."""
+    own_pid = os.getpid()
+    parent_pid = os.getppid() if hasattr(os, "getppid") else -1
+    valid = [p for p in pids if type(p) is int and p > 0 and p != own_pid and p != parent_pid]
+    explicit_pgids = [g for g in (pgids or []) if type(g) is int and g > 0]
+    if not valid and not explicit_pgids:
+        return True
+    if os.name == "nt":
+        for pid in valid:
+            try:
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=10)
+            except Exception:
+                pass
+        return not any(_is_pid_alive(pid) for pid in valid)
+
+    import signal as _signal
+
+    sigterm = getattr(_signal, "SIGTERM", 15)
+    sigkill = getattr(_signal, "SIGKILL", 9)
+    own_pgid = None
+    try:
+        if hasattr(os, "getpgrp"):
+            own_pgid = os.getpgrp()
+    except OSError:
+        own_pgid = None
+
+    # Snapshot isolated process-group leaders (pgid == pid != own_pgid) AND explicit verified pgids
+    # BEFORE signaling so surviving grandchildren still receive SIGKILL even after the leader exits.
+    pgid_targets: set[int] = {g for g in explicit_pgids if g != own_pgid}
+    pid_targets: list[int] = []
+    for pid in valid:
+        if pid in pgid_targets:
+            continue
+        pgid = None
+        if hasattr(os, "getpgid") and hasattr(os, "killpg"):
+            try:
+                pgid = os.getpgid(pid)
+            except OSError:
+                pgid = None
+        if pgid is not None and pgid == pid and pgid > 0 and pgid != own_pgid:
+            pgid_targets.add(pgid)
+        else:
+            pid_targets.append(pid)
+
+    def _group_alive(pgid: int) -> bool:
+        return _posix_group_inspect(pgid, expected_sid=pgid) != "gone"
+
+    for pgid in pgid_targets:
+        try:
+            os.killpg(pgid, sigterm)
+        except OSError:
             pass
+    for pid in pid_targets:
+        try:
+            os.kill(pid, sigterm)
+        except OSError:
+            pass
+
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        if not any(_group_alive(pg) for pg in pgid_targets) and not any(_is_pid_alive(p) for p in pid_targets):
+            return True
+        time.sleep(0.05)
+
+    for pgid in pgid_targets:
+        if _group_alive(pgid):
+            try:
+                os.killpg(pgid, sigkill)
+            except OSError:
+                pass
+    for pid in pid_targets:
+        if _is_pid_alive(pid):
+            try:
+                os.kill(pid, sigkill)
+            except OSError:
+                pass
+
+    kill_deadline = time.monotonic() + 1.5
+    while time.monotonic() < kill_deadline:
+        if not any(_group_alive(pg) for pg in pgid_targets) and not any(_is_pid_alive(p) for p in pid_targets):
+            return True
+        time.sleep(0.05)
+    return not any(_group_alive(pg) for pg in pgid_targets) and not any(_is_pid_alive(p) for p in pid_targets)
+
+
+def drain_orphaned_dispatch_process(item: dict[str, Any]) -> tuple[bool, list[int]]:
+    """Fail-closed orphan process drain verification before recovery/handoff/retry."""
+    pid = item.get("pid")
+    pgid = item.get("pgid")
+    proc_meta = item.get("procMeta") if isinstance(item.get("procMeta"), dict) else {}
+    meta_state = str(proc_meta.get("state") or "")
+    worktree_path = str(item.get("worktreePath") or proc_meta.get("workspace") or "")
+    pid_int = pid if type(pid) is int and pid > 0 else None
+    pgid_int = pgid if type(pgid) is int and pgid > 0 else None
+
+    if meta_state == "launching" and pid_int is None and pgid_int is None:
+        # Subprocess launch was initiated, but PID/PGID registration never completed:
+        # fail closed so recovery never resumes concurrent writes over an unknown live child.
+        return False, []
+    if meta_state == "drained" and pid_int is None and pgid_int is None:
+        return True, []
+    if pid_int is None and pgid_int is None:
+        return True, []
+
+    if os.name == "nt":
+        if pid_int is None or not _is_pid_alive(pid_int):
+            return True, []
+        drained = terminate_pids([pid_int])
+        return drained, [pid_int]
+
+    own_pid = os.getpid()
+    parent_pid = os.getppid() if hasattr(os, "getppid") else -1
+    own_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
+    target_pgid = pgid_int or pid_int
+    if target_pgid in (own_pid, parent_pid, own_pgid):
+        # Recycled PID/PGID collides with current daemon/parent: never kill, hold unverified!
+        return False, []
+
+    # Mixed generation check: if pid and pgid disagree (e.g. legacy partial write), check both fail-closed.
+    if pid_int is not None and pgid_int is not None and pid_int != pgid_int:
+        return False, []
+
+    expected_sid = proc_meta.get("sid") if type(proc_meta.get("sid")) is int else pgid_int
+    expected_token = str(proc_meta.get("runToken") or "")
+    expected_start_ticks = proc_meta.get("startTicks") if type(proc_meta.get("startTicks")) is int else None
+    state = _posix_group_inspect(
+        target_pgid,
+        expected_sid=expected_sid,
+        expected_token=expected_token,
+        expected_start_ticks=expected_start_ticks,
+        worktree_path=worktree_path,
+    )
+    if state == "gone":
+        if pid_int is not None and pid_int != target_pgid and _is_pid_alive(pid_int):
+            return False, []
+        return True, []
+    if state == "owned_active":
+        drained = terminate_pids([pid_int] if pid_int else [], pgids=[target_pgid])
+        return drained, [target_pgid]
+    # Unverified active process (e.g. recycled PID in unrelated session or no ownership proof):
+    # Do NOT blindly kill; keep dispatch held for manual verification.
+    return False, []
 
 
 class DispatchScheduler:
@@ -113,12 +434,28 @@ class DispatchScheduler:
         self._worker_runner = worker_runner or run_worker_cli
         try:
             _wr_sig = inspect.signature(self._worker_runner)
-            self._worker_runner_accepts_adapter = (
-                "adapter" in _wr_sig.parameters
-                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _wr_sig.parameters.values())
+            _wr_params = _wr_sig.parameters
+            _has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _wr_params.values())
+            self._worker_runner_accepts_adapter = "adapter" in _wr_params or _has_var_kw
+            _on_pid_param = _wr_params.get("on_pid")
+            _has_explicit_on_pid = _on_pid_param is not None
+            _requires_on_pid = (
+                _on_pid_param is not None
+                and _on_pid_param.default is inspect.Parameter.empty
+                and _on_pid_param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            )
+            self._worker_runner_requires_on_pid = _requires_on_pid
+            # Prefer explicit parameter declaration: legacy `runner(cli, *, on_pid=None, **kwargs)` without
+            # explicit `on_proc_meta` keeps receiving `on_pid`; default `run_worker_cli` declares both and
+            # gets single-write `on_proc_meta`.
+            self._worker_runner_accepts_proc_meta = (
+                "on_proc_meta" in _wr_params
+                or (_has_var_kw and not _has_explicit_on_pid)
             )
         except (TypeError, ValueError):
             self._worker_runner_accepts_adapter = False
+            self._worker_runner_accepts_proc_meta = False
+            self._worker_runner_requires_on_pid = False
         self._advisor_runner = advisor_runner or run_advisor_consult
         self._advisor_contract_verifier = advisor_contract_verifier
         self._advisor_timeout_sec = max(15, int(advisor_timeout_sec))
@@ -456,13 +793,23 @@ class DispatchScheduler:
 
     def start(self) -> None:
         orphan_jobs = self.store.list_orphaned_dispatches(current_incarnation_id=self.incarnation_id)
-        _, orphan_pids = self.store.recover_orphaned_dispatches(
+        unverified_dispatch_ids: set[str] = set()
+
+        def _drain_and_track(item: dict[str, Any]) -> tuple[bool, list[int]]:
+            drained, killed = drain_orphaned_dispatch_process(item)
+            if not drained:
+                unverified_dispatch_ids.add(str(item.get("dispatchId") or ""))
+            return drained, killed
+
+        self.store.recover_orphaned_dispatches(
             is_pid_alive=_is_pid_alive,
+            drain_orphan=_drain_and_track,
             current_incarnation_id=self.incarnation_id,
+            runtime=self.runtime,
         )
-        if orphan_pids:
-            terminate_pids(orphan_pids)
         for item in orphan_jobs:
+            if str(item.get("dispatchId") or "") in unverified_dispatch_ids:
+                continue
             try:
                 wt_raw = str(item.get("worktreePath") or "").strip()
                 if not wt_raw:
@@ -896,6 +1243,36 @@ class DispatchScheduler:
                         live_state["last_phase"] = cur_phase
                     self.store.update_live_progress(dispatch_id, enriched, notify=should_push)
 
+                def _record_proc_meta(meta: dict[str, Any]) -> None:
+                    m_state = str(meta.get("state") or "")
+                    clear_ids = m_state in ("launching", "drained")
+                    self.store.mark_dispatch_runtime(
+                        dispatch_id,
+                        pid=None if clear_ids else meta.get("pid"),
+                        pgid=None if clear_ids else meta.get("pgid"),
+                        proc_meta=meta,
+                        clear_pid=clear_ids,
+                    )
+
+                def _run_verify_tracked() -> Any:
+                    v_kwargs: dict[str, Any] = {
+                        "cancel_check": lambda: self._is_cancelled(dispatch_id, cancel_ev),
+                    }
+                    try:
+                        v_sig = inspect.signature(self.runtime.run_verification)
+                        if "on_proc_meta" in v_sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in v_sig.parameters.values()
+                        ):
+                            v_kwargs["on_proc_meta"] = _record_proc_meta
+                    except (TypeError, ValueError):
+                        pass
+                    return self.runtime.run_verification(
+                        handle,
+                        job["verifyCommands"],
+                        job["verifyPythonPath"],
+                        **v_kwargs,
+                    )
+
                 runner_kwargs: dict[str, Any] = {
                     "workspace": handle.worktree_dir,
                     "prompt": prompt,
@@ -903,10 +1280,16 @@ class DispatchScheduler:
                     "model": model,
                     "effort": effort,
                     "resume_session_id": session_id,
-                    "on_pid": lambda pid: self.store.mark_dispatch_runtime(dispatch_id, pid=pid),
                     "on_progress": _on_live_progress,
                     "cancel_check": lambda: self._is_cancelled(dispatch_id, cancel_ev),
                 }
+                if self._worker_runner_accepts_proc_meta:
+                    runner_kwargs["on_proc_meta"] = _record_proc_meta
+                    if self._worker_runner_requires_on_pid:
+                        # Satisfy required legacy on_pid kwarg without double-writing when on_proc_meta is active
+                        runner_kwargs["on_pid"] = lambda _pid: None
+                else:
+                    runner_kwargs["on_pid"] = lambda pid: self.store.mark_dispatch_runtime(dispatch_id, pid=pid)
                 if self._worker_runner_accepts_adapter and adapter_snap is not None:
                     runner_kwargs["adapter"] = adapter_snap
                 outcome = self._worker_runner(cli, **runner_kwargs)
@@ -953,12 +1336,7 @@ class DispatchScheduler:
                             },
                             notify=True,
                         )
-                        salvage_verify = self.runtime.run_verification(
-                            handle,
-                            job["verifyCommands"],
-                            job["verifyPythonPath"],
-                            cancel_check=lambda: self._is_cancelled(dispatch_id, cancel_ev),
-                        )
+                        salvage_verify = _run_verify_tracked()
                         last_verify = salvage_verify
                         if salvage_verify.ok:
                             salvaged = True
@@ -1049,12 +1427,7 @@ class DispatchScheduler:
                     },
                     notify=True,
                 )
-                verify_res = self.runtime.run_verification(
-                    handle,
-                    job["verifyCommands"],
-                    job["verifyPythonPath"],
-                    cancel_check=lambda: self._is_cancelled(dispatch_id, cancel_ev),
-                )
+                verify_res = _run_verify_tracked()
                 last_verify = verify_res
                 if verify_res.ok:
                     break
@@ -1332,6 +1705,17 @@ class DispatchScheduler:
             self._clear_handoff(*handoff_key)
             if not self._is_cancelled(dispatch_id, cancel_ev):
                 self._maybe_auto_accept_turbo(settled)
+        except JobDrainUnverified as exc:
+            # Process group drain could not be verified: freeze worktree mounts (do NOT detach while
+            # surviving children may still read/write) and hold card non-retryable until verified drained.
+            keep_worktree_mounts_detached = True
+            self.store.finish_dispatch(
+                dispatch_id,
+                passed=False,
+                reason_code="orphan_process_drain_unverified",
+                summary=f"子进程组排空未确认，已冻结现场并阻断续派：{redact_secrets_only(str(exc))[:300]}",
+                stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+            )
         except Exception as exc:
             self.store.finish_dispatch(
                 dispatch_id,
@@ -1344,6 +1728,11 @@ class DispatchScheduler:
             if handle is not None and not keep_worktree_mounts_detached:
                 try:
                     self.runtime.detach_mounts(handle)
+                except Exception:
+                    pass
+                try:
+                    if self.store.is_dispatch_cancelled(dispatch_id):
+                        self.store.prune_terminal_worktrees(self.runtime, job["taskRef"])
                 except Exception:
                     pass
             with self._lock:

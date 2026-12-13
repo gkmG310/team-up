@@ -1,5 +1,4 @@
-# Preserve the bytes pinned by the window FROZEN manifests in fresh checkouts.
-window/vendor/self-check-evidence.json text eol=crlf
+# Enforce consistent line endings across Windows, macOS, and Linux checkouts.
 window/kimi_vendor/* text eol=lf
-# cmd.exe parses the UTF-8 Windows launcher reliably with CRLF.
-window/run_window.cmd text eol=crlf
+scripts/*.sh text eol=lf
+scripts/*.ps1 text eol=crlf

@@ -70,7 +70,9 @@ class TestDaemonScriptsP03(unittest.TestCase):
 
     def test_start_parameters_and_user_startup_registration(self) -> None:
         source = START_SCRIPT.read_text(encoding="utf-8")
-        self.assertIn("[string]$DataDir = 'D:\\Teamup\\data'", source)
+        self.assertIn("[string]$DataDir = ''", source)
+        self.assertIn("TEAMUP_DATA_ROOT", source)
+        self.assertIn(".teamup\\data", source)
         self.assertIn("[int]$Port = 8766", source)
         for name in ("OpenBrowser", "InstallStartup", "RemoveStartup"):
             self.assertIn(f"[switch]${name}", source)

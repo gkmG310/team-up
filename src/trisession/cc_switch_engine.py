@@ -15,12 +15,10 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 import base64
 import ctypes
-from ctypes import wintypes
 from datetime import date, datetime, timezone
 import hashlib
 import json
 import math
-import msvcrt
 import os
 from pathlib import Path
 import re
@@ -28,6 +26,13 @@ import sqlite3
 import stat as _stat
 import tempfile
 import threading
+
+if os.name == "nt":
+    from ctypes import wintypes
+    import msvcrt
+else:
+    wintypes = None
+    msvcrt = None
 import time
 import tomllib
 from typing import Any
@@ -293,23 +298,24 @@ def _current_user_sid() -> str:
         kernel32.CloseHandle(token)
 
 
-class _FILE_ATTRIBUTE_TAG_INFO(ctypes.Structure):
-    _fields_ = [("FileAttributes", wintypes.DWORD), ("ReparseTag", wintypes.DWORD)]
+if os.name == "nt":
+    class _FILE_ATTRIBUTE_TAG_INFO(ctypes.Structure):
+        _fields_ = [("FileAttributes", wintypes.DWORD), ("ReparseTag", wintypes.DWORD)]
 
 
-class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
-    _fields_ = [
-        ("dwFileAttributes", wintypes.DWORD),
-        ("ftCreationTime", wintypes.FILETIME),
-        ("ftLastAccessTime", wintypes.FILETIME),
-        ("ftLastWriteTime", wintypes.FILETIME),
-        ("dwVolumeSerialNumber", wintypes.DWORD),
-        ("nFileSizeHigh", wintypes.DWORD),
-        ("nFileSizeLow", wintypes.DWORD),
-        ("nNumberOfLinks", wintypes.DWORD),
-        ("nFileIndexHigh", wintypes.DWORD),
-        ("nFileIndexLow", wintypes.DWORD),
-    ]
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
 
 
 def _win32_final_path(handle: int) -> str:

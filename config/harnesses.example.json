@@ -1,6 +1,0 @@
-{
-  "codex": { "transport": "self" },
-  "dsh": { "transport": "bridge", "note": "真实宿主桥接入前保持 blocked；--mode synthetic 时走合成适配器" },
-  "kimi": { "transport": "bridge", "note": "同上" },
-  "synthetic-extra": { "transport": "synthetic", "note": "第四端仅用于合成配置与快照贯通验证" }
-}

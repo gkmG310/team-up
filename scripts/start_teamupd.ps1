@@ -3,7 +3,7 @@
     Start Team Up v0.3.0 local-first daemon (teamupd) with optional per-user logon startup.
 #>
 param(
-    [string]$DataDir = 'D:\Teamup\data',
+    [string]$DataDir = '',
     [ValidateRange(1, 65535)]
     [int]$Port = 8766,
     [string]$PythonExe = '',
@@ -12,6 +12,15 @@ param(
     [switch]$RemoveStartup
 )
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($DataDir)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:TEAMUP_DATA_ROOT)) {
+        $DataDir = $env:TEAMUP_DATA_ROOT
+    } elseif (Test-Path -LiteralPath 'D:\Teamup\data') {
+        $DataDir = 'D:\Teamup\data'
+    } else {
+        $DataDir = Join-Path $env:USERPROFILE '.teamup\data'
+    }
+}
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runName = 'TeamUpV030Daemon'

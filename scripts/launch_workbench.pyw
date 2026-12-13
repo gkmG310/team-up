@@ -12,7 +12,17 @@ import sys
 import webbrowser
 
 DEFAULT_PORT = 8766
-DEFAULT_DATA_DIR = r"D:\Teamup\data"
+
+
+def _resolve_default_data_dir() -> str:
+    env_root = str(os.environ.get("TEAMUP_DATA_ROOT") or "").strip()
+    if env_root:
+        return str(Path(env_root).expanduser())
+    if os.name == "nt":
+        legacy = Path(r"D:\Teamup\data")
+        if legacy.exists():
+            return str(legacy)
+    return str(Path.home() / ".teamup" / "data")
 
 
 def _port_listening(port: int) -> bool:
@@ -35,7 +45,7 @@ def _show_error(title: str, message: str) -> None:
 
 def main() -> int:
     port = DEFAULT_PORT
-    data_dir = os.environ.get("TEAMUP_DATA_ROOT") or DEFAULT_DATA_DIR
+    data_dir = _resolve_default_data_dir()
     url = f"http://127.0.0.1:{port}/"
 
     # Resolve a console-capable absolute Python executable so start_teamupd.ps1
