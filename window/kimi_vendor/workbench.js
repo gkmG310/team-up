@@ -13,9 +13,123 @@
     zcode: ["Z-Code", "Z"],
   };
   const modeRoles = ["codex", "dsh", "opencode", "kimicode", "antigravity", "zcode"];
+  let hostsCatalog = null;
+  let hostsCatalogById = new Map();
+  let hostsCatalogRevision = 0;
+  let reloadingHostsCatalog = false;
   let hostModes = null;
   let hostModeRevision = 0;
   let changingHostMode = "";
+
+  function dynamicModeRoles() {
+    const out = [];
+    const seen = new Set();
+    const pushRole = (r) => {
+      const id = String(r || "").trim().toLowerCase();
+      if (!id || id === "kimiwork" || seen.has(id)) return;
+      seen.add(id);
+      out.push(id);
+    };
+    if (Array.isArray(hostsCatalog?.roles)) {
+      for (const r of hostsCatalog.roles) pushRole(r);
+      return out;
+    }
+    for (const r of modeRoles) pushRole(r);
+    if (hostModes && typeof hostModes === "object") {
+      for (const r of Object.keys(hostModes)) pushRole(r);
+    }
+    return out;
+  }
+
+  function dynamicLeadRoles() {
+    if (Array.isArray(hostsCatalog?.leadRoles)) {
+      return [...new Set(hostsCatalog.leadRoles.map((r) => String(r || "").trim().toLowerCase()).filter(Boolean))];
+    }
+    return ["codex", "antigravity"];
+  }
+
+  function syncLeadSelectors() {
+    const leads = dynamicLeadRoles();
+    for (const sel of [leadSelect, opsLeadTargetSelect]) {
+      if (!sel || typeof document.createElement !== "function") continue;
+      const prev = String(sel.value || "").trim().toLowerCase();
+      const existing = Array.from(sel.options || []).map((o) => [
+        String(o.value || "").trim().toLowerCase(),
+        String(o.textContent || ""),
+      ]);
+      const expected = leads.map((roleId) => [roleId, humanRoleName(roleId)]);
+      const same = existing.length === expected.length
+        && existing.every(([v, t], i) => v === expected[i][0] && t === expected[i][1]);
+      if (!same) {
+        const frag = [];
+        for (const [roleId, label] of expected) {
+          const opt = document.createElement("option");
+          opt.value = roleId;
+          opt.textContent = label;
+          frag.push(opt);
+        }
+        sel.replaceChildren(...frag);
+      }
+      if (prev && leads.includes(prev)) {
+        sel.value = prev;
+      } else if (sel === leadSelect && currentLeadRole && leads.includes(currentLeadRole)) {
+        sel.value = currentLeadRole;
+      } else if (leads.length) {
+        sel.value = leads[0];
+        if (sel === leadSelect) {
+          currentLeadRole = leads[0];
+        }
+      } else {
+        sel.value = "";
+        if (sel === leadSelect) {
+          currentLeadRole = "";
+          confirmedControlRole = "";
+        }
+      }
+    }
+  }
+
+  async function loadHostsCatalog({ reload = false } = {}) {
+    if (reloadingHostsCatalog) {
+      // Do not let concurrent SSE workbench_sync clobber an in-flight explicit reload
+      return null;
+    }
+    if (reload) reloadingHostsCatalog = true;
+    const revision = ++hostsCatalogRevision;
+    try {
+      const result = reload
+        ? await apiJson("/api/hosts/reload", { method: "POST", body: {} })
+        : await apiJson("/api/hosts");
+      if (revision !== hostsCatalogRevision) return null;
+      if (!result.ok || !Array.isArray(result.data?.hosts)) return null;
+      hostsCatalog = result.data;
+      const nextMap = new Map();
+      for (const h of result.data.hosts) {
+        if (!h || typeof h !== "object") continue;
+        const id = String(h.id || "").trim().toLowerCase();
+        if (id) nextMap.set(id, h);
+      }
+      hostsCatalogById = nextMap;
+      if (hostModes && typeof hostModes === "object" && Array.isArray(result.data.roles)) {
+        const allowedSet = new Set(result.data.roles.map((r) => String(r || "").trim().toLowerCase()));
+        const pruned = {};
+        for (const [k, v] of Object.entries(hostModes)) {
+          if (allowedSet.has(k)) pruned[k] = v;
+        }
+        hostModes = pruned;
+      }
+      syncLeadSelectors();
+      renderHostModeSettings();
+      updateComposerModelUi();
+      updateSessions();
+      if (latestOpsCard) renderOpsCard(latestOpsCard);
+      if (activeView === "quota") renderQuotaDashboard();
+      if (activeView === "task") renderActiveWorkspace();
+      return result.data;
+    } finally {
+      if (reload) reloadingHostsCatalog = false;
+    }
+  }
   const tierLabels = {
     auto: "常规自动 · 关键确认",
     strict: "每步都问我",
@@ -620,6 +734,11 @@
       wrap.append(img);
       return wrap;
     }
+    const meta = hostsCatalogById.get(String(roleId || "").trim().toLowerCase());
+    if (meta && roleId !== "lead" && roleId !== "coordinator") {
+      const badgeText = String(meta.badge || roleId.slice(0, 2)).slice(0, 2).toUpperCase();
+      return node("span", badgeText, `agent-avatar ${sizeClass} is-custom-badge`);
+    }
     const wrap = node("span", "", `agent-avatar ${sizeClass} is-agent-lead`);
     wrap.append(svgIcon("icon-teamup-logo"));
     return wrap;
@@ -638,6 +757,8 @@
   function humanRoleName(roleId, rawName) {
     if (roleId === "user") return "你";
     if (roleId === "lead" || roleId === "coordinator") return "主控";
+    const meta = hostsCatalogById.get(String(roleId || "").trim().toLowerCase());
+    if (meta?.label) return String(meta.label);
     return roles.find(([id]) => id === roleId)?.[1] || optInRoles[roleId]?.[0] || rawName || roleId;
   }
 
@@ -1604,6 +1725,7 @@
           stateSeq: evStateSeq,
           suggestedRoles: suggested,
           selectedRoles: [...suggested],
+          userCustomizedRoles: false,
           bakeoffSuggested: Boolean(meta.bakeoffSuggested) && !isLockedEvent && !isStaleEvent,
           readyToDispatch: Boolean(meta.readyToDispatch) && !isLockedEvent && !isStaleEvent,
           discussionState: meta.discussionState || syncedState || null,
@@ -3420,9 +3542,10 @@
   }
 
   function renderHostModeSettings() {
+    const activeRoles = dynamicModeRoles();
     for (const container of [sessionsHostModes, opsHostModes]) {
       if (!container) continue;
-      const rows = modeRoles.map((role) => {
+      const rows = activeRoles.map((role) => {
         const entry = hostModes?.[role];
         const current = hostModeFor(role);
         const row = node("div", "", "host-mode-row");
@@ -3436,7 +3559,11 @@
           const button = node("button", label, "button button-secondary");
           button.type = "button";
           button.dataset.mode = mode;
-          button.disabled = !entry || Boolean(changingHostMode) || mode === current;
+          const desktopUnavailable = mode === "desktop" && entry && entry.desktopReady !== true && current !== "desktop";
+          button.disabled = !entry || Boolean(changingHostMode) || mode === current || desktopUnavailable;
+          if (desktopUnavailable && entry.desktopReason) {
+            button.title = String(entry.desktopReason);
+          }
           button.setAttribute("aria-pressed", String(mode === current));
           button.addEventListener("click", () => void changeHostMode(role, mode));
           toggle.append(button);
@@ -3476,24 +3603,27 @@
   }
 
   async function changeHostMode(role, mode) {
-    if (changingHostMode || !modeRoles.includes(role) || !["cli", "desktop"].includes(mode)
+    if (changingHostMode || !dynamicModeRoles().includes(role) || !["cli", "desktop"].includes(mode)
         || !hostModes?.[role] || hostModeFor(role) === mode) return;
     changingHostMode = role;
     hostModeRevision += 1;
+    const catalogRevBefore = hostsCatalogRevision;
     renderHostModeSettings();
     let acknowledged = false;
     try {
       const result = await apiJson("/api/hosts/mode", { method: "POST", body: { role, mode } });
       if (result.ok && result.data?.roles?.[role]?.mode === mode) {
-        hostModes = result.data.roles;
-        acknowledged = true;
+        if (hostsCatalogRevision === catalogRevBefore) {
+          hostModes = result.data.roles;
+          acknowledged = true;
+        }
         showToast("已保存执行方式，适用于后续派工", "ok");
       } else {
         showToast(result.unavailable ? "保存结果待核对" : "执行方式未保存", "warn");
       }
     } finally {
       changingHostMode = "";
-      if (!acknowledged) void loadHostModes();
+      if (!acknowledged || hostsCatalogRevision !== catalogRevBefore) void loadHostModes();
       renderHostModeSettings();
       refreshHostOriginBadges();
       updateComposerModelUi();
@@ -4074,20 +4204,59 @@
   }
 
   function activeDisplayRoles(extraSources = []) {
-    const out = [...roles];
-    let hasZcode = Boolean(modelsCatalog?.zcode || liveQuotaPoolsData?.bindings?.zcode);
-    for (const src of extraSources) {
-      if (!src || typeof src !== "object") continue;
-      if (Array.isArray(src)) {
-        if (src.some((it) => it && (it.id === "zcode" || it.role === "zcode") && it.state !== "unbound")) {
+    const out = [];
+    const seen = new Set();
+    for (const [id, name, badge] of roles) {
+      const meta = hostsCatalogById.get(id);
+      if (meta && meta.enabled === false) continue;
+      out.push(meta ? [id, String(meta.label || name), String(meta.badge || badge)] : [id, name, badge]);
+      seen.add(id);
+    }
+    const zMeta = hostsCatalogById.get("zcode");
+    const zDisabled = Boolean(zMeta && zMeta.enabled === false);
+    let hasZcode = !zDisabled && Boolean(modelsCatalog?.zcode || liveQuotaPoolsData?.bindings?.zcode || hostsCatalog?.roles?.includes("zcode"));
+    if (!zDisabled) {
+      for (const src of extraSources) {
+        if (!src || typeof src !== "object") continue;
+        if (Array.isArray(src)) {
+          if (src.some((it) => it && (it.id === "zcode" || it.role === "zcode") && it.state !== "unbound")) {
+            hasZcode = true;
+          }
+        } else if (src.zcode != null) {
           hasZcode = true;
         }
-      } else if (src.zcode != null) {
-        hasZcode = true;
       }
     }
     if (hasZcode && optInRoles.zcode) {
-      out.push(["zcode", optInRoles.zcode[0], optInRoles.zcode[1]]);
+      out.push(["zcode", String(zMeta?.label || optInRoles.zcode[0]), String(zMeta?.badge || optInRoles.zcode[1])]);
+      seen.add("zcode");
+    }
+    if (Array.isArray(hostsCatalog?.roles)) {
+      for (const rId of hostsCatalog.roles) {
+        const id = String(rId || "").trim().toLowerCase();
+        if (!id || seen.has(id)) continue;
+        const meta = hostsCatalogById.get(id);
+        if (meta && meta.enabled === false) continue;
+        out.push([id, String(meta?.label || id), String(meta?.badge || id.slice(0, 2).toUpperCase())]);
+        seen.add(id);
+      }
+    }
+    for (const src of extraSources) {
+      if (!src || typeof src !== "object" || Array.isArray(src)) continue;
+      for (const [rawKey, rawVal] of Object.entries(src)) {
+        const id = String(rawKey || "").trim().toLowerCase();
+        if (!id || seen.has(id)) continue;
+        const meta = hostsCatalogById.get(id);
+        if (meta) {
+          if (meta.enabled === false) continue;
+          out.push([id, String(meta.label || id), String(meta.badge || id.slice(0, 2).toUpperCase())]);
+          seen.add(id);
+        } else if (rawVal && typeof rawVal === "object" && (typeof rawVal.label === "string" || typeof rawVal.status === "string")) {
+          // Graceful display if /api/ops/status beats /api/hosts on startup
+          out.push([id, String(rawVal.label || id), id.slice(0, 2).toUpperCase()]);
+          seen.add(id);
+        }
+      }
     }
     return out;
   }
@@ -4147,10 +4316,14 @@
       }
     }
     if (composerModelPopover && !composerModelPopover.hidden) {
-      const renderedRoles = [...(composerModelRolesEl?.children || [])].map((el) => el.dataset?.role).filter(Boolean);
+      const renderedMeta = [...(composerModelRolesEl?.children || [])].map((el) => [
+        el.dataset?.role || "",
+        el.querySelector?.("strong")?.textContent || "",
+      ]).filter(([rid]) => Boolean(rid));
+      const nextMeta = displayRoles.map(([rid, rName]) => [rid, rName]);
+      const sameRoleList = renderedMeta.length === nextMeta.length
+        && renderedMeta.every(([rid, lbl], idx) => rid === nextMeta[idx][0] && (!lbl || lbl === nextMeta[idx][1]));
       const nextRoleIds = displayRoles.map(([rid]) => rid);
-      const sameRoleList = renderedRoles.length === nextRoleIds.length
-        && renderedRoles.every((rid, idx) => rid === nextRoleIds[idx]);
       if (sameRoleList) {
         for (const el of composerModelRolesEl.children) {
           const rid = el.dataset?.role;
@@ -4158,7 +4331,8 @@
           if (rid && curSpan) curSpan.textContent = shortModelLabel(rid);
         }
         if (composerModelFlyoutEl && !composerModelFlyoutEl.contains?.(document.activeElement)) {
-          renderComposerModelFlyout(activeModelHoverRole || nextRoleIds[0] || "codex");
+          const hoverTarget = nextRoleIds.includes(activeModelHoverRole) ? activeModelHoverRole : (nextRoleIds[0] || "codex");
+          renderComposerModelFlyout(hoverTarget);
         }
       } else {
         renderComposerModelPopover();
@@ -5107,7 +5281,9 @@
   if (leadSelect) {
     leadSelect.value = currentLeadRole;
     leadSelect.addEventListener("change", async () => {
-      const nextLead = leadSelect.value === "codex" ? "codex" : "antigravity";
+      const allowedLeads = dynamicLeadRoles();
+      const rawLead = String(leadSelect.value || "").trim().toLowerCase();
+      const nextLead = allowedLeads.includes(rawLead) ? rawLead : (allowedLeads[0] || "codex");
       const baseLead = confirmedControlRole || currentLeadRole || "antigravity";
       if (nextLead === baseLead) {
         leadSelect.value = baseLead;
@@ -5495,7 +5671,26 @@
   }
 
   function ensureSessionRow(role, name) {
-    if (sessions.has(role)) return sessions.get(role);
+    const meta = hostsCatalogById.get(role);
+    const badgeKey = String(meta?.badge || "");
+    if (sessions.has(role)) {
+      const existing = sessions.get(role);
+      if (existing.nameEl && existing.nameEl.textContent !== name) {
+        existing.nameEl.textContent = name;
+      }
+      if (existing.badgeKey !== badgeKey && existing.avatarEl) {
+        const freshAv = agentAvatar(role, "is-sm");
+        if (typeof existing.avatarEl.replaceWith === "function") {
+          existing.avatarEl.replaceWith(freshAv);
+        } else if (existing.select?.children) {
+          const idx = existing.select.children.indexOf(existing.avatarEl);
+          if (idx >= 0) existing.select.children[idx] = freshAv;
+        }
+        existing.avatarEl = freshAv;
+        existing.badgeKey = badgeKey;
+      }
+      return existing;
+    }
     const row = node("li", "", "workbench-session");
     const select = node("button", "", "workbench-session-select");
     select.type = "button";
@@ -5503,7 +5698,9 @@
     const [originLabel, originIcon] = hostOrigin(role);
     const originChip = node("span", "", "workbench-origin-chip");
     originChip.append(svgIcon(originIcon), document.createTextNode(originLabel));
-    select.append(agentAvatar(role, "is-sm"), node("span", name, "workbench-session-name"), originChip);
+    const avatarEl = agentAvatar(role, "is-sm");
+    const nameEl = node("span", name, "workbench-session-name");
+    select.append(avatarEl, nameEl, originChip);
     const details = node("div", "", "workbench-session-details");
     select.addEventListener("click", () => {
       focusedRole = focusedRole === role ? "" : role;
@@ -5511,7 +5708,7 @@
     });
     row.append(select, details);
     sessionList.append(row);
-    const entry = { select, details, originChip };
+    const entry = { row, select, details, originChip, nameEl, avatarEl, badgeKey };
     sessions.set(role, entry);
     return entry;
   }
@@ -6046,7 +6243,7 @@
     const poolsById = new Map(poolsList.map((pool) => [pool.id, pool]));
     const bindings = poolsData.bindings && typeof poolsData.bindings === "object" ? poolsData.bindings : {};
     const localUsage = poolsData.localUsage && typeof poolsData.localUsage === "object" ? poolsData.localUsage : null;
-    const viewRoles = ["codex", "dsh", "opencode", "kimicode", "antigravity", "zcode", "kimiwork"]
+    const viewRoles = [...new Set([...dynamicModeRoles(), "kimiwork"])]
       .map((role) => [role, humanRoleName(role)]);
     const boundPools = new Set(viewRoles.map(([role]) => bindings[role]).filter((id) => poolsById.has(id)));
     const pricedUsage = localUsage ? viewRoles.map(([role]) => localUsage[role]) : poolsList;
@@ -6860,10 +7057,32 @@
         }
 
         const lead = ev.leadRole || ev.bakeoffDraft?.leadRole || "codex";
-        const selectableRoles = ["dsh", "kimicode", "opencode", "zcode", "antigravity", "codex"].filter(r => r !== lead);
-        const selected = (Array.isArray(ev.selectedRoles) ? ev.selectedRoles : [])
-          .filter((r) => selectableRoles.includes(r));
-        ev.selectedRoles = selected;
+        const rosterState = resolveDiscussCardRoster(ev);
+        const selectableRoles = rosterState.selectableRoles;
+        const activeMode = rosterState.activeMode;
+        const viewRoster = activeMode === "bakeoff" ? rosterState.bakeoff : rosterState.dispatch;
+        const selected = viewRoster.active;
+        const missingSelected = viewRoster.missing;
+        ev.selectedRoles = [...viewRoster.intended];
+
+        if (rosterState.rostersSplit) {
+          const modeSwitch = node("div", "", "host-mode-toggle");
+          modeSwitch.setAttribute("role", "group");
+          modeSwitch.setAttribute("aria-label", "查看拟派工或比稿成员");
+          for (const [mKey, mLabel] of [["dispatch", "派工成员"], ["bakeoff", "比稿成员"]]) {
+            const mBtn = node("button", mLabel, "button button-secondary");
+            mBtn.type = "button";
+            mBtn.dataset.rosterMode = mKey;
+            mBtn.setAttribute("aria-pressed", String(activeMode === mKey));
+            mBtn.addEventListener("click", () => {
+              ev.activeRosterMode = mKey;
+              renderTaskChatHistory(task);
+            });
+            modeSwitch.append(mBtn);
+          }
+          body.append(modeSwitch);
+        }
+
         const pillsWrap = node("div", "", "lead-role-pills");
         pillsWrap.setAttribute("role", "group");
         pillsWrap.setAttribute("aria-label", "选择参与成员");
@@ -6873,15 +7092,34 @@
           pill.type = "button";
           pill.setAttribute("aria-pressed", String(active));
           pill.addEventListener("click", () => {
-            const idxSel = selected.indexOf(rId);
-            if (idxSel >= 0) selected.splice(idxSel, 1);
-            else selected.push(rId);
-            ev.selectedRoles = selected;
+            const nextIntended = [...viewRoster.intended];
+            const idxSel = nextIntended.indexOf(rId);
+            if (idxSel >= 0) nextIntended.splice(idxSel, 1);
+            else nextIntended.push(rId);
+            setDiscussCardIntendedRoles(ev, activeMode, nextIntended);
             renderTaskChatHistory(task);
           });
           pillsWrap.append(pill);
         }
+        for (const mRole of missingSelected) {
+          const deadPill = node("button", `${humanRoleName(mRole)}（已禁用 ×）`, "lead-role-pill is-selected");
+          deadPill.type = "button";
+          deadPill.dataset.missingRole = mRole;
+          deadPill.addEventListener("click", () => {
+            const nextIntended = viewRoster.intended.filter((r) => r !== mRole);
+            setDiscussCardIntendedRoles(ev, activeMode, nextIntended);
+            renderTaskChatHistory(task);
+          });
+          pillsWrap.append(deadPill);
+        }
         body.append(pillsWrap);
+        if (missingSelected.length > 0) {
+          body.append(node(
+            "p",
+            `已选成员当前不可用（${missingSelected.map((r) => humanRoleName(r)).join("、")}），请移除不可用成员并确认名单后再发起。`,
+            "lead-discuss-warning",
+          ));
+        }
 
         const acts = node("div", "", "chat-msg-actions");
         const cardDiscId = ev.discussionId || ev.discussionState?.discussionId || task.discussionId || "_default";
@@ -6890,16 +7128,20 @@
         const latestStateSeq = Number(discStateById?.stateSeq || task.discussionState?.stateSeq || 0);
         const cardStateSeq = Number(ev.stateSeq || ev.discussionState?.stateSeq || 0);
         const isStaleCard = Boolean(cardStateSeq > 0 && latestStateSeq > cardStateSeq);
-        const isReady = ev.readyToDispatch !== false && !ev.discussionState?.dispatchLocked && !isLockedByLatest && !isStaleCard;
+        const enabledLeadsForCard = dynamicLeadRoles();
+        const leadDisabled = !enabledLeadsForCard.includes(lead);
+        const isReady = !leadDisabled && ev.readyToDispatch !== false && !ev.discussionState?.dispatchLocked && !isLockedByLatest && !isStaleCard;
         if (!isReady) {
-          const waitText = isStaleCard
-            ? "已有更新的讨论结论，请基于最新一条发起派工。"
-            : ev.source === "rules_fallback" && warns.length > 0
-              ? "主控 CLI 暂未响应，已降级为规则辅助。"
-              : "讨论尚未收敛，请补充约束或选择方向后再派工。";
+          const waitText = leadDisabled
+            ? `该讨论卡片的主控端（${humanRoleName(lead)}）已禁用，请重新发起讨论或切换启用主控端。`
+            : isStaleCard
+              ? "已有更新的讨论结论，请基于最新一条发起派工。"
+              : ev.source === "rules_fallback" && warns.length > 0
+                ? "主控 CLI 暂未响应，已降级为规则辅助。"
+                : "讨论尚未收敛，请补充约束或选择方向后再派工。";
           acts.append(node("span", waitText, "chat-msg-meta"));
         }
-        if (ev.source === "rules_fallback" && warns.length > 0 && !isStaleCard) {
+        if (ev.source === "rules_fallback" && warns.length > 0 && !isStaleCard && !leadDisabled) {
           const retryBtn = node("button", "重试主控", "chat-link-btn is-pill");
           retryBtn.type = "button";
           retryBtn.disabled = Boolean(suggesting || submitting);
@@ -6908,20 +7150,48 @@
           });
           acts.append(retryBtn);
         }
-        const bakeoffBtn = node("button", "发起比稿", "chat-link-btn is-pill");
+        const bakeoffNeedsPreview = rosterState.rostersDiverge && activeMode !== "bakeoff";
+        const bakeoffReadyToClick = bakeoffNeedsPreview
+          ? isReady
+          : (isReady && rosterState.bakeoff.missing.length === 0 && rosterState.bakeoff.active.length >= 2);
+        const bakeoffBtn = node("button", bakeoffNeedsPreview ? "预览比稿成员" : "发起比稿", "chat-link-btn is-pill");
         bakeoffBtn.type = "button";
-        bakeoffBtn.disabled = !isReady || selected.length < 2;
+        bakeoffBtn.disabled = !bakeoffReadyToClick;
         bakeoffBtn.addEventListener("click", () => {
+          const cur = resolveDiscussCardRoster(ev);
           if (!isReady) return;
-          const boDraft = buildBakeoffDraftForRoles(ev, selected);
+          if (cur.rostersDiverge && cur.activeMode !== "bakeoff") {
+            ev.activeRosterMode = "bakeoff";
+            renderTaskChatHistory(task);
+            return;
+          }
+          if (cur.bakeoff.missing.length > 0 || cur.bakeoff.active.length < 2) {
+            renderTaskChatHistory(task);
+            return;
+          }
+          const boDraft = buildBakeoffDraftForRoles(ev, cur.bakeoff.active);
           void launchDraftFromDiscussion(task, boDraft, false, ev);
         });
-        const dispatchBtn = node("button", "按此派工", "chat-link-btn");
+        const dispatchNeedsPreview = rosterState.rostersDiverge && activeMode !== "dispatch";
+        const dispatchReadyToClick = dispatchNeedsPreview
+          ? (isReady && Boolean(ev.dispatchDraft))
+          : (isReady && Boolean(ev.dispatchDraft) && rosterState.dispatch.missing.length === 0 && rosterState.dispatch.active.length >= 1);
+        const dispatchBtn = node("button", dispatchNeedsPreview ? "预览派工成员" : "按此派工", "chat-link-btn");
         dispatchBtn.type = "button";
-        dispatchBtn.disabled = !isReady || selected.length < 1 || !ev.dispatchDraft;
+        dispatchBtn.disabled = !dispatchReadyToClick;
         dispatchBtn.addEventListener("click", () => {
+          const cur = resolveDiscussCardRoster(ev);
           if (!isReady || !ev.dispatchDraft) return;
-          const dispDraft = buildDispatchDraftForRoles(ev, selected);
+          if (cur.rostersDiverge && cur.activeMode !== "dispatch") {
+            ev.activeRosterMode = "dispatch";
+            renderTaskChatHistory(task);
+            return;
+          }
+          if (cur.dispatch.missing.length > 0 || cur.dispatch.active.length < 1) {
+            renderTaskChatHistory(task);
+            return;
+          }
+          const dispDraft = buildDispatchDraftForRoles(ev, cur.dispatch.active);
           void launchDraftFromDiscussion(task, dispDraft, false, ev);
         });
         acts.append(bakeoffBtn, dispatchBtn);
@@ -8962,8 +9232,9 @@
     if (pendingControlRole?.expiresAt && Date.now() >= pendingControlRole.expiresAt) {
       pendingControlRole = null;
     }
+    const allowedLeadsNow = dynamicLeadRoles();
     const snapLeadRaw = String(snapshot?.pilot?.controlRole || snapshot?.controlRole || "").trim().toLowerCase();
-    const snapLead = snapLeadRaw === "antigravity" || snapLeadRaw === "codex" ? snapLeadRaw : "";
+    const snapLead = allowedLeadsNow.includes(snapLeadRaw) ? snapLeadRaw : "";
     let leadUiChanged = false;
     if (live && snapLead) {
       const prevConfirmedControlRole = confirmedControlRole;
@@ -8982,7 +9253,8 @@
         leadUiChanged = true;
       }
       if (opsLeadTargetSelect && prevConfirmedControlRole !== snapLead) {
-        opsLeadTargetSelect.value = snapLead === "codex" ? "antigravity" : "codex";
+        const altLead = allowedLeadsNow.find((r) => r !== snapLead) || allowedLeadsNow[0] || snapLead;
+        opsLeadTargetSelect.value = altLead;
       }
     }
 
@@ -9071,7 +9343,17 @@
     const quotaMap = liveQuotasOverride || stardust?.quota || {};
     let verifiedCount = 0;
     let addedSessionRow = false;
-    for (const [role, roleName] of activeDisplayRoles([saved, active, quotaMap])) {
+    const activeRolesNow = activeDisplayRoles([saved, active, quotaMap]);
+    const activeRoleSet = new Set(activeRolesNow.map(([r]) => r));
+    for (const [staleRole, staleEntry] of [...sessions.entries()]) {
+      if (!activeRoleSet.has(staleRole)) {
+        staleEntry.row?.remove?.();
+        sessions.delete(staleRole);
+        if (focusedRole === staleRole) focusedRole = "";
+        addedSessionRow = true;
+      }
+    }
+    for (const [role, roleName] of activeRolesNow) {
       const binding = saved.find((item) => item.id === role);
       const agent = active.find((item) => item.id === role);
       if (!sessions.has(role)) addedSessionRow = true;
@@ -9985,6 +10267,12 @@
     blocks.push(hostList);
     if (card.capabilities && typeof card.capabilities === "object") {
       const capLabels = [
+        ["cliAdapters", "CLI 插件注册表", (c) => {
+          const builtin = Number(c.builtinCount || 0);
+          const custom = Number(c.customCount || 0);
+          const cfg = c.configPath ? ` · ${c.configPath}` : "";
+          return `${c.wired ? `已接线（内置 ${builtin} · 自定义 ${custom}）` : "未接线"}${cfg}`;
+        }],
         ["readableDiff", "可读 Diff", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.source || "unknown"}`],
         ["approvalFocus", "High IL 审批窗聚焦", (c) => `${c.wired ? "受保护登记" : "仅手动切换"} · ${c.source || "unknown"}`],
         ["policyChange", "改档通道", (c) => c.wiredToCoordinator ? "协调器入队 · 桌面确认" : "当前未接入协调器"],
@@ -10008,6 +10296,47 @@
         if (!entry || typeof entry !== "object") continue;
         const item = node("div", "", "ops-lock-item");
         item.append(node("strong", title), node("span", fmt(entry), "ops-host-reason"));
+        if (key === "cliAdapters" && entry.wired) {
+          const cfgWarnings = Array.isArray(entry.configWarnings)
+            ? entry.configWarnings.filter((w) => typeof w === "string" && w.trim())
+            : (Array.isArray(hostsCatalog?.configWarnings)
+              ? hostsCatalog.configWarnings.filter((w) => typeof w === "string" && w.trim())
+              : []);
+          if (cfgWarnings.length) {
+            item.append(node("span", `配置告警：${cfgWarnings.join("；")}`, "host-mode-warning"));
+          }
+          const reloadBtn = node("button", "重载 CLI 注册表", "button button-secondary");
+          reloadBtn.type = "button";
+          reloadBtn.disabled = reloadingHostsCatalog;
+          reloadBtn.addEventListener("click", async () => {
+            reloadBtn.disabled = true;
+            reloadBtn.textContent = "重载中…";
+            let reloaded = null;
+            try {
+              reloaded = await loadHostsCatalog({ reload: true });
+              await Promise.all([loadHostModes(), loadModelsCatalog(), loadOpsStatus()]);
+              if (activeView === "quota") renderQuotaDashboard();
+              if (activeView === "task") renderActiveWorkspace();
+            } finally {
+              reloadBtn.disabled = false;
+              reloadBtn.textContent = "重载 CLI 注册表";
+            }
+            if (reloaded) {
+              const cnt = Array.isArray(reloaded.roles) ? reloaded.roles.length : (reloaded.hosts?.length || 0);
+              const warns = Array.isArray(reloaded.configWarnings)
+                ? reloaded.configWarnings.filter((w) => typeof w === "string" && w.trim())
+                : [];
+              if (warns.length) {
+                showToast(`CLI 注册表已重载（${cnt} 个活跃端），存在 ${warns.length} 条配置告警：${warns[0]}`, "warn");
+              } else {
+                showToast(`CLI 注册表已重载（${cnt} 个活跃端）`, "ok");
+              }
+            } else {
+              showToast("CLI 注册表重载失败", "warn");
+            }
+          });
+          item.append(reloadBtn);
+        }
         capList.append(item);
       }
       blocks.push(capList);
@@ -10657,6 +10986,80 @@
     return { title, scope, plan, taskKind: "bakeoff", exclusivePaths, leadRole: lead };
   }
 
+  function resolveDiscussCardRoster(ev) {
+    const lead = ev?.leadRole || ev?.bakeoffDraft?.leadRole || "codex";
+    const selectableRoles = dynamicModeRoles().filter((r) => r !== lead);
+    const normList = (arr) => [...new Set((Array.isArray(arr) ? arr : []).map((r) => String(r || "").trim().toLowerCase()).filter((r) => r && r !== lead))];
+
+    const planDefault = ev?.dispatchDraft?.plan && typeof ev.dispatchDraft.plan === "object"
+      ? normList(Object.keys(ev.dispatchDraft.plan))
+      : [];
+    const suggestedDefault = normList(ev?.suggestedRoles);
+    const bakeoffDefault = normList(ev?.bakeoffDraft?.participants);
+
+    let dispatchIntended = Array.isArray(ev?.dispatchIntendedRoles)
+      ? normList(ev.dispatchIntendedRoles)
+      : (ev?.userCustomizedRoles && Array.isArray(ev?.selectedRoles)
+        ? normList(ev.selectedRoles)
+        : (planDefault.length ? planDefault : (suggestedDefault.length ? suggestedDefault : normList(ev?.selectedRoles))));
+
+    let bakeoffIntended = Array.isArray(ev?.bakeoffIntendedRoles)
+      ? normList(ev.bakeoffIntendedRoles)
+      : (ev?.userCustomizedRoles && Array.isArray(ev?.selectedRoles)
+        ? normList(ev.selectedRoles)
+        : (bakeoffDefault.length ? bakeoffDefault : [...dispatchIntended]));
+
+    if (ev && typeof ev === "object") {
+      if (!Array.isArray(ev.dispatchIntendedRoles)) ev.dispatchIntendedRoles = [...dispatchIntended];
+      if (!Array.isArray(ev.bakeoffIntendedRoles)) ev.bakeoffIntendedRoles = [...bakeoffIntended];
+    }
+
+    const rostersDiverge = dispatchIntended.length !== bakeoffIntended.length
+      || dispatchIntended.some((r) => !bakeoffIntended.includes(r));
+    if (rostersDiverge && ev && typeof ev === "object") {
+      ev.rostersSplit = true;
+    }
+    const rostersSplit = Boolean(ev?.rostersSplit) || rostersDiverge;
+    let activeMode = ev?.activeRosterMode === "bakeoff" || ev?.activeRosterMode === "dispatch"
+      ? ev.activeRosterMode
+      : (ev?.mode === "bakeoff" && bakeoffIntended.length >= 2 ? "bakeoff" : "dispatch");
+    if (ev && typeof ev === "object" && !ev.activeRosterMode) {
+      ev.activeRosterMode = activeMode;
+    }
+
+    const split = (intended) => ({
+      intended,
+      active: intended.filter((r) => selectableRoles.includes(r)),
+      missing: intended.filter((r) => !selectableRoles.includes(r)),
+    });
+    return {
+      lead,
+      selectableRoles,
+      activeMode,
+      rostersDiverge,
+      rostersSplit,
+      dispatch: split(dispatchIntended),
+      bakeoff: split(bakeoffIntended),
+    };
+  }
+
+  function setDiscussCardIntendedRoles(ev, targetMode, nextRoles) {
+    if (!ev || typeof ev !== "object") return;
+    const lead = ev.leadRole || ev.bakeoffDraft?.leadRole || "codex";
+    const clean = [...new Set((Array.isArray(nextRoles) ? nextRoles : []).map((r) => String(r || "").trim().toLowerCase()).filter((r) => r && r !== lead))];
+    const cur = resolveDiscussCardRoster(ev);
+    ev.userCustomizedRoles = true;
+    if (!cur.rostersSplit) {
+      ev.dispatchIntendedRoles = [...clean];
+      ev.bakeoffIntendedRoles = [...clean];
+    } else if (targetMode === "bakeoff") {
+      ev.bakeoffIntendedRoles = [...clean];
+    } else {
+      ev.dispatchIntendedRoles = [...clean];
+    }
+    ev.selectedRoles = [...clean];
+  }
+
   function buildDispatchDraftForRoles(ev, selectedRoles) {
     const rolesList = [...new Set((selectedRoles || []).filter((r) => typeof r === "string" && r))];
     const baseTitle = cleanText(ev?.dispatchDraft?.title || ev?.title, "协作任务");
@@ -10700,6 +11103,33 @@
     const latestSeq = Number(discStateById?.stateSeq || sourceTask?.discussionState?.stateSeq || 0);
     const cardSeq = Number(sourceEv?.stateSeq || sourceEv?.discussionState?.stateSeq || 0);
     if (locked || (cardSeq > 0 && latestSeq > cardSeq)) return;
+    const enabledLeads = dynamicLeadRoles();
+    const draftLead = String(draftObj.leadRole || sourceEv?.leadRole || "").trim().toLowerCase();
+    if (!enabledLeads.length || (draftLead && !enabledLeads.includes(draftLead))) {
+      const msgText = `该讨论卡片的主控端（${humanRoleName(draftLead || "主控")}）已禁用，请重新发起讨论或切换启用主控端。`;
+      if (status) status.textContent = msgText;
+      showToast("该讨论卡片的主控端已禁用，请重新讨论", "warn");
+      return;
+    }
+    if (sourceEv && typeof sourceEv === "object") {
+      const rosterNow = resolveDiscussCardRoster(sourceEv);
+      const targetKey = draftObj.taskKind === "bakeoff" ? "bakeoff" : "dispatch";
+      const targetRoster = rosterNow[targetKey];
+      if (targetRoster.missing.length > 0) {
+        const msgText = `已选成员当前不可用（${targetRoster.missing.map((r) => humanRoleName(r)).join("、")}），请移除不可用成员后再发起。`;
+        if (status) status.textContent = msgText;
+        showToast("存在已禁用的成员，请重新确认名单", "warn");
+        return;
+      }
+      if (draftObj.taskKind === "bakeoff" && targetRoster.active.length < 2) {
+        if (status) status.textContent = "比稿至少需要 2 个可用成员。";
+        return;
+      }
+      if (draftObj.taskKind !== "bakeoff" && targetRoster.active.length < 1) {
+        if (status) status.textContent = "至少需要 1 个可用成员。";
+        return;
+      }
+    }
     const frozenDraft = cloneDraftSnapshot(draftObj);
     if (!frozenDraft) return;
     trackUiEvent("draft", "launch", {
@@ -10966,6 +11396,17 @@
 
   async function executeLeadDiscussTurn(sentTask, opts) {
     const { sentUserText, mode, isRetry = false, replaceEvent = null, replacesEventId = "" } = opts;
+    const enabledLeadsTop = dynamicLeadRoles();
+    const effectiveLead = currentLeadRole && enabledLeadsTop.includes(currentLeadRole)
+      ? currentLeadRole
+      : (enabledLeadsTop[0] || "");
+    if (!effectiveLead) {
+      const msgText = "当前无已启用的主控端（Codex / Antigravity 均已禁用），请先启用主控端后再发起讨论。";
+      if (sentTask) sentTask.statusNote = msgText;
+      status.textContent = msgText;
+      showToast("当前无已启用的主控端", "warn");
+      return;
+    }
     if (!sentTask.discussionId) {
       sentTask.discussionId = "disc-" + (crypto?.randomUUID ? crypto.randomUUID().slice(0, 12) : String(Date.now()) + "-" + String(sentTask.id || "t").replace(/[^A-Za-z0-9_-]/g, ""));
     }
@@ -11057,12 +11498,12 @@
       kind: "lead-discuss",
       streamId,
       streaming: true,
-      streamStatus: `正在连接 ${humanRoleName(currentLeadRole)} 主控…`,
+      streamStatus: `正在连接 ${humanRoleName(effectiveLead)} 主控…`,
       thinking: "",
       reply: "",
       source: "local_cli",
-      controllerUsed: currentLeadRole,
-      leadRole: currentLeadRole,
+      controllerUsed: effectiveLead,
+      leadRole: effectiveLead,
       mode,
       title: "",
       discussionId: sentTask.discussionId || "",
@@ -11107,7 +11548,7 @@
     const discussPayload = {
       messages: context,
       mode,
-      lead_role: currentLeadRole,
+      lead_role: effectiveLead,
       project_id: sentProjectId,
       task_ref: sentTaskRef || undefined,
       discussion_id: sentTask.discussionId,
@@ -11271,9 +11712,19 @@
       if (alreadyRendered) {
         if (placeholderIdx >= 0) sentTask.events.splice(placeholderIdx, 1);
       } else {
-        const suggested = Array.isArray(disc.suggestedRoles)
-          ? disc.suggestedRoles.filter((r) => typeof r === "string" && r && r !== disc.leadRole)
+        const planRoles = disc.dispatchDraft?.plan && typeof disc.dispatchDraft.plan === "object"
+          ? Object.keys(disc.dispatchDraft.plan).filter((r) => typeof r === "string" && r && r !== disc.leadRole)
           : [];
+        const suggested = planRoles.length
+          ? planRoles
+          : (Array.isArray(disc.suggestedRoles)
+            ? disc.suggestedRoles.filter((r) => typeof r === "string" && r && r !== disc.leadRole)
+            : []);
+        const bakeoffInit = Array.isArray(disc.bakeoffDraft?.participants)
+          ? disc.bakeoffDraft.participants.filter((r) => typeof r === "string" && r && r !== disc.leadRole)
+          : [];
+        const initMode = ((disc.mode || mode) === "bakeoff" && bakeoffInit.length >= 2) ? "bakeoff" : "dispatch";
+        const initVisible = initMode === "bakeoff" ? bakeoffInit : suggested;
         const finalEvObj = {
           kind: "lead-discuss",
           eventId: String(evtId || ""),
@@ -11289,7 +11740,11 @@
           discussionId: incomingDiscState.discussionId || appliedDiscState.discussionId || sentTask.discussionId || "",
           stateSeq: responseStateSeq,
           suggestedRoles: suggested,
-          selectedRoles: [...suggested],
+          selectedRoles: [...initVisible],
+          dispatchIntendedRoles: [...suggested],
+          bakeoffIntendedRoles: bakeoffInit.length ? [...bakeoffInit] : [...suggested],
+          activeRosterMode: initMode,
+          userCustomizedRoles: false,
           bakeoffSuggested: Boolean(disc.bakeoffSuggested) && !cardBlocked,
           readyToDispatch: Boolean(disc.readyToDispatch) && !cardBlocked,
           discussionState: { ...incomingDiscState, stateSeq: responseStateSeq },
@@ -11351,6 +11806,12 @@
       activeTask: activeTaskBeforeSend,
     });
     if (mode === "discuss" || mode === "bakeoff") {
+      if (!dynamicLeadRoles().length) {
+        const msgText = "当前无已启用的主控端（Codex / Antigravity 均已禁用），请先启用主控端后再发起讨论。";
+        status.textContent = msgText;
+        showToast("当前无已启用的主控端", "warn");
+        return;
+      }
       let discTask = findActiveTask();
       if (!discTask) {
         discTask = createTaskInProject(activeProjectId);
@@ -11418,12 +11879,32 @@
         return;
       }
       if (!stillViewing) return;
+      if (!dynamicLeadRoles().length) {
+        status.textContent = "当前无已启用的主控端（Codex / Antigravity 均已禁用），请先启用主控端后再试。";
+        showToast("当前无已启用的主控端", "warn");
+        return;
+      }
       // If /api/tasks/<ref>/messages is not wired yet, start an isolated draft task as before.
       createTaskInProject(sentProjectId);
       targetTask = findActiveTask();
     } else if (!targetTask) {
+      if (!dynamicLeadRoles().length) {
+        status.textContent = "当前无已启用的主控端（Codex / Antigravity 均已禁用），请先启用主控端后再试。";
+        showToast("当前无已启用的主控端", "warn");
+        return;
+      }
       createTaskInProject(activeProjectId);
       targetTask = findActiveTask();
+    }
+
+    const enabledLeadsForBp = dynamicLeadRoles();
+    const effectiveBpLead = currentLeadRole && enabledLeadsForBp.includes(currentLeadRole)
+      ? currentLeadRole
+      : (enabledLeadsForBp[0] || "");
+    if (!effectiveBpLead) {
+      status.textContent = "当前无已启用的主控端（Codex / Antigravity 均已禁用），请先启用主控端后再试。";
+      showToast("当前无已启用的主控端", "warn");
+      return;
     }
 
     const sentDraftTask = targetTask;
@@ -11452,7 +11933,7 @@
       body: {
         prompt: rawText,
         project_id: sentDraftProjectId,
-        lead_role: currentLeadRole,
+        lead_role: effectiveBpLead,
       },
       timeoutMs: 10000,
     });
@@ -11494,7 +11975,12 @@
     if (!composed && bpRes.status !== 404 && bpRes.status !== 501) {
       suggesting = false;
       draftControls();
-      sentDraftTask.statusNote = "蓝图未能登记，草案尚未提交。请检查连接后重试。";
+      const errDetail = typeof bpRes.data?.error === "string" && bpRes.data.error.trim()
+        ? bpRes.data.error.trim()
+        : (typeof bpRes.data?.code === "string" && bpRes.data.code.trim() ? bpRes.data.code.trim() : "");
+      sentDraftTask.statusNote = (bpRes.status >= 400 && bpRes.status < 500 && errDetail)
+        ? `蓝图生成受阻：${errDetail}`
+        : "蓝图未能登记，草案尚未提交。请检查连接后重试。";
       if (isCurrentlyViewing(sentDraftProjectId, sentDraftTaskId, "")) status.textContent = sentDraftTask.statusNote;
       return;
     }
@@ -11874,9 +12360,19 @@
       const ownerProj = projects.find((p) => p.id === (taskOwnerProjectId(task) || activeProjectId)) || projects[0];
       const sourceTask = ownerProj?.tasks?.find((t) => t.id === task.sourceDiscussionTaskId) || null;
       if (sourceTask && task.draft) {
+        const draftLead = String(task.draft.leadRole || "codex").trim().toLowerCase();
+        const planObj = task.draft.plan && typeof task.draft.plan === "object" ? task.draft.plan : {};
+        const rerunIntended = [...new Set(
+          Object.keys(planObj)
+            .map((r) => String(r || "").trim().toLowerCase())
+            .filter((r) => r && r !== draftLead)
+        )];
         void launchDraftFromDiscussion(sourceTask, task.draft, true, {
           discussionId: task.sourceDiscussionId,
           stateSeq: task.sourceDiscussionSeq,
+          leadRole: draftLead,
+          dispatchIntendedRoles: task.draft.taskKind === "bakeoff" ? [] : [...rerunIntended],
+          bakeoffIntendedRoles: task.draft.taskKind === "bakeoff" ? [...rerunIntended] : [],
         });
         return;
       }
@@ -11944,7 +12440,7 @@
         workbenchSyncPending = false;
         await loadProjects();
         const active = findActiveTask();
-        await Promise.all([active ? loadTaskMessages(active) : null, loadModelsCatalog(), loadHostModes()]);
+        await Promise.all([active ? loadTaskMessages(active) : null, loadHostsCatalog(), loadModelsCatalog(), loadHostModes()]);
         if (activeView === "quota") void refreshQuotasApi();
       }
     } finally {
@@ -12231,6 +12727,7 @@
     connectEventStream();
   });
   void refreshQuotasApi();
+  void loadHostsCatalog();
   void loadModelsCatalog();
   void loadHostModes();
   void loadPendingDrafts();

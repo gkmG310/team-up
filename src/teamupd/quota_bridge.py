@@ -1,24 +1,188 @@
-"""Thin R9-free bridge to Team Up's quota pool and model catalog modules."""
+"""Pluggable, optional quota and model catalog bridge for Team Up v0.4.0+.
+
+Works out-of-the-box with zero external dependencies (gracefully degrades to
+`NoopQuotaProvider` when `cc-switch` is absent or `TEAMUP_QUOTA_PROVIDER=none`),
+and automatically overlays all registered `CliAdapter` roles into `/api/models`.
+"""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import threading
 import time
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
-from . import SUPPORTED_ROLES
+from .adapters import AdapterRegistry, get_registry
+
+
+@runtime_checkable
+class QuotaProvider(Protocol):
+    name: str
+
+    def is_available(self) -> bool: ...
+
+    def read_quota_pools(self, *, force_refresh: bool = False) -> dict[str, Any]: ...
+
+    def probe_models(self) -> dict[str, Any]: ...
+
+
+class NoopQuotaProvider:
+    """Zero-dependency fallback provider when no external quota database (`cc-switch`) is present."""
+
+    name = "none"
+
+    def __init__(self, *, home_dir: Path | None = None, probe_native_models: bool = False) -> None:
+        self._explicit_home = home_dir is not None
+        self._home = Path(home_dir) if home_dir is not None else Path.home()
+        self._probe_native_models = bool(probe_native_models)
+
+    def is_available(self) -> bool:
+        return False
+
+    def read_quota_pools(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "provider": self.name,
+            "degraded": True,
+            "bindings": {},
+            "pools": {},
+            "localUsage": {},
+            "cache": {"stale": False, "provider": self.name},
+        }
+
+    def probe_models(self) -> dict[str, Any]:
+        if not self._probe_native_models:
+            return {"ok": True, "provider": self.name, "roles": {}}
+        from trisession.model_probe import probe_host_models
+
+        # Preserve ordinary-home semantics (keep Codex Cockpit cache discovery & Z-Code local_direct=True)
+        if self._explicit_home:
+            ck = self._home / ".cockpit_tools"
+            probed = probe_host_models(home_dir=self._home, cockpit_dir=ck if ck.is_dir() else None)
+        else:
+            probed = probe_host_models()
+        roles_map = probed.get("roles") if isinstance(probed, dict) else {}
+        return {
+            "ok": True,
+            "provider": self.name,
+            "roles": roles_map if isinstance(roles_map, dict) else {},
+        }
+
+
+class CcSwitchQuotaProvider:
+    """Optional provider backed by local `trisession.quota_pool` / `cc-switch` if available."""
+
+    name = "cc_switch"
+
+    def __init__(self, *, home_dir: Path | None = None) -> None:
+        self._explicit_home = home_dir is not None
+        self._home = Path(home_dir) if home_dir is not None else Path.home()
+
+    def _resolved_cc_switch_dir(self) -> Path | None:
+        dir_cands = (
+            self._home / ".cc-switch",
+            self._home / "AppData" / "Roaming" / "cc-switch",
+            self._home / ".config" / "cc-switch",
+        )
+        for d in dir_cands:
+            if (d / "cc-switch.db").is_file():
+                return d
+        return None
+
+    def is_available(self) -> bool:
+        return self._resolved_cc_switch_dir() is not None
+
+    def read_quota_pools(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        from trisession.quota_pool import read_quota_pools
+
+        cc_dir = self._resolved_cc_switch_dir()
+        default_cc = self._home / ".cc-switch"
+        kwargs: dict[str, Any] = {
+            "force_refresh": force_refresh,
+            "zcode_profile_dir": self._home,
+        }
+        if cc_dir is not None and cc_dir != default_cc:
+            kwargs["cc_switch_dir"] = cc_dir
+        data = read_quota_pools(**kwargs)
+        if isinstance(data, dict):
+            out = dict(data)
+            out.setdefault("ok", True)
+            out.setdefault("provider", self.name)
+            return out
+        return {"ok": True, "provider": self.name, "bindings": {}, "pools": {}, "localUsage": {}}
+
+    def probe_models(self) -> dict[str, Any]:
+        from trisession.model_probe import probe_host_models
+
+        cc_dir = self._resolved_cc_switch_dir()
+        default_cc = self._home / ".cc-switch"
+        kwargs: dict[str, Any] = {}
+        if self._explicit_home:
+            kwargs["home_dir"] = self._home
+            ck = self._home / ".cockpit_tools"
+            if ck.is_dir():
+                kwargs["cockpit_dir"] = ck
+        if cc_dir is not None and cc_dir != default_cc:
+            kwargs["cc_switch_dir"] = cc_dir
+        # Omit zcode_profile_dir so ordinary home uses local_direct=True and Cockpit cache remains enabled
+        probed = probe_host_models(**kwargs)
+        roles_map = probed.get("roles") if isinstance(probed, dict) else {}
+        return {
+            "ok": True,
+            "provider": self.name,
+            "roles": roles_map if isinstance(roles_map, dict) else {},
+        }
+
+
+def resolve_quota_provider(*, home_dir: Path | None = None) -> QuotaProvider:
+    mode = str(os.environ.get("TEAMUP_QUOTA_PROVIDER") or "auto").strip().lower()
+    if mode in ("none", "off", "disabled", "noop"):
+        return NoopQuotaProvider(home_dir=home_dir, probe_native_models=False)
+    cc = CcSwitchQuotaProvider(home_dir=home_dir)
+    if mode in ("cc_switch", "cc-switch", "ccswitch"):
+        return cc
+    # Auto mode: use CcSwitch when local cc-switch DB exists; otherwise degrade quota cleanly
+    # to NoopQuotaProvider while keeping native local CLI model probing intact.
+    if cc.is_available():
+        return cc
+    return NoopQuotaProvider(home_dir=home_dir, probe_native_models=True)
 
 
 class QuotaAndModelBridge:
-    """Caches quota pools and model catalogs cleanly without any R9 service/pipe coupling."""
+    """Caches quota pools and model catalogs cleanly via an optional `QuotaProvider`."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        provider: QuotaProvider | None = None,
+        registry: AdapterRegistry | None = None,
+    ) -> None:
         self._lock = threading.Lock()
+        self._provider: QuotaProvider = provider if provider is not None else resolve_quota_provider()
+        self._registry = registry
         self._quota_cache: dict[str, Any] | None = None
         self._quota_ts: float = 0.0
+        self._quota_ttl: float = 60.0
         self._quota_refreshing: bool = False
         self._models_cache: dict[str, Any] | None = None
         self._models_ts: float = 0.0
+        self._models_ttl: float = 120.0
+        self._cache_gen: int = 0
+
+    def _get_registry(self) -> AdapterRegistry:
+        return self._registry if self._registry is not None else get_registry()
+
+    def provider_status(self) -> dict[str, Any]:
+        avail = False
+        try:
+            avail = bool(self._provider.is_available())
+        except Exception:
+            avail = False
+        return {
+            "name": getattr(self._provider, "name", "none"),
+            "available": avail,
+            "degraded": not avail,
+        }
 
     def get_cached_quota_pools(self) -> dict[str, Any]:
         """Non-blocking cached quota snapshot for latency-sensitive endpoints; refreshes in background if stale."""
@@ -26,7 +190,7 @@ class QuotaAndModelBridge:
         need_bg = False
         with self._lock:
             cached = dict(self._quota_cache) if self._quota_cache else {}
-            stale = (not cached) or ((now - self._quota_ts) >= 60.0)
+            stale = (not cached) or ((now - self._quota_ts) >= self._quota_ttl)
             if stale and not self._quota_refreshing:
                 self._quota_refreshing = True
                 need_bg = True
@@ -46,77 +210,116 @@ class QuotaAndModelBridge:
     def get_quota_pools(self, *, force_refresh: bool = False, roles: list[str] | None = None) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
-            if not force_refresh and self._quota_cache and (now - self._quota_ts) < 60.0:
-                return dict(self._quota_cache)
-        try:
-            from trisession.quota_pool import read_quota_pools
-
-            data = read_quota_pools(
-                force_refresh=force_refresh, zcode_profile_dir=Path.home(),
-            )
-            if isinstance(data, dict):
+            if not force_refresh and self._quota_cache and (now - self._quota_ts) < self._quota_ttl:
+                cached = dict(self._quota_cache)
+            else:
+                cached = None
+            gen = self._cache_gen
+        if cached is None:
+            try:
+                data = self._provider.read_quota_pools(force_refresh=force_refresh)
+                if not isinstance(data, dict):
+                    data = NoopQuotaProvider().read_quota_pools()
                 data = dict(data)
                 data.setdefault("ok", True)
+                data.setdefault("provider", getattr(self._provider, "name", "none"))
                 with self._lock:
-                    self._quota_cache = dict(data)
-                    self._quota_ts = time.monotonic()
-                if roles:
-                    role_set = {str(r).lower() for r in roles}
-                    bindings = {k: v for k, v in (data.get("bindings") or {}).items() if k in role_set}
-                    pool_ids = set(bindings.values())
-                    pools = {k: v for k, v in (data.get("pools") or {}).items() if k in pool_ids}
-                    return {**data, "bindings": bindings, "pools": pools}
-                return data
-        except Exception as exc:
-            return {
-                "ok": True,
-                "bindings": {},
-                "pools": {},
-                "localUsage": {},
-                "cache": {"stale": True, "error": type(exc).__name__},
-            }
-        return {"ok": True, "bindings": {}, "pools": {}, "localUsage": {}}
+                    if self._cache_gen == gen:
+                        self._quota_cache = dict(data)
+                        self._quota_ts = time.monotonic()
+                        self._quota_ttl = 60.0
+                cached = data
+            except Exception as exc:
+                err_payload = {
+                    "ok": True,
+                    "provider": getattr(self._provider, "name", "none"),
+                    "degraded": True,
+                    "bindings": {},
+                    "pools": {},
+                    "localUsage": {},
+                    "cache": {"stale": True, "error": type(exc).__name__},
+                }
+                with self._lock:
+                    if self._cache_gen == gen:
+                        self._quota_cache = dict(err_payload)
+                        self._quota_ts = time.monotonic()
+                        self._quota_ttl = 10.0
+                cached = err_payload
+        if roles:
+            role_set = {str(r).lower() for r in roles}
+            bindings = {k: v for k, v in (cached.get("bindings") or {}).items() if k in role_set}
+            pool_ids = set(bindings.values())
+            pools = {k: v for k, v in (cached.get("pools") or {}).items() if k in pool_ids}
+            return {**cached, "bindings": bindings, "pools": pools}
+        return cached
+
+    def _adapter_default_model_row(self, adapter: Any) -> dict[str, Any]:
+        caps = adapter.capabilities
+        avail = [
+            {"id": m, "label": m, "supportedEfforts": list(adapter.supported_efforts)}
+            for m in adapter.supported_models
+        ]
+        return {
+            "defaultModel": adapter.default_model or None,
+            "selectedModel": adapter.default_model or None,
+            "defaultEffort": adapter.default_effort or None,
+            "selectedEffort": adapter.default_effort or None,
+            "supportsCliOverride": bool(caps.model_override),
+            "supportsEffortOverride": bool(caps.effort_override),
+            "stale": False,
+            "availableModels": avail,
+        }
 
     def get_models(self, *, force_refresh: bool = False, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
-            if not force_refresh and self._models_cache and (now - self._models_ts) < 120.0:
+            if not force_refresh and self._models_cache and (now - self._models_ts) < self._models_ttl:
                 base = dict(self._models_cache)
             else:
                 base = None
+            gen = self._cache_gen
         if base is None:
+            ttl = 120.0
             try:
-                from trisession.model_probe import probe_host_models
-
-                probed = probe_host_models()
+                probed = self._provider.probe_models()
                 roles_map = probed.get("roles") if isinstance(probed, dict) else {}
-                base = {"ok": True, "roles": roles_map if isinstance(roles_map, dict) else {}}
+                base = {"ok": True, "roles": dict(roles_map) if isinstance(roles_map, dict) else {}}
             except Exception:
-                base = {
-                    "ok": True,
-                    "roles": {
-                        r: {
-                            "defaultModel": None,
-                            "selectedModel": None,
-                            "defaultEffort": None,
-                            "selectedEffort": None,
-                            "supportsCliOverride": r != "zcode",
-                            "supportsEffortOverride": r != "zcode",
-                            "stale": False,
-                            "availableModels": [],
-                        }
-                        for r in SUPPORTED_ROLES
-                    },
-                }
+                base = {"ok": True, "roles": {}}
+                ttl = 10.0
             with self._lock:
-                self._models_cache = dict(base)
-                self._models_ts = time.monotonic()
+                if self._cache_gen == gen:
+                    self._models_cache = dict(base)
+                    self._models_ts = time.monotonic()
+                    self._models_ttl = ttl
 
-        # Overlay user-saved default overrides from teamupd settings
+        # Ensure EVERY enabled registered adapter (built-in or custom) appears cleanly in /api/models
+        reg = self._get_registry()
+        disabled_roles = {a.role for a in reg.all_adapters(include_disabled=True) if not a.enabled}
         saved = defaults or {}
+        probed_roles = base.get("roles") if isinstance(base.get("roles"), dict) else {}
         merged_roles: dict[str, Any] = {}
-        for role, info in (base.get("roles") or {}).items():
-            row = dict(info) if isinstance(info, dict) else {}
+        seen: set[str] = set()
+        for adapter in reg.all_adapters(include_disabled=False):
+            role = adapter.role
+            seen.add(role)
+            if isinstance(probed_roles.get(role), dict):
+                row = dict(probed_roles[role])
+                if not row.get("defaultModel") and adapter.default_model:
+                    row["defaultModel"] = adapter.default_model
+                if not row.get("selectedModel") and adapter.default_model:
+                    row["selectedModel"] = adapter.default_model
+                if not row.get("defaultEffort") and adapter.default_effort:
+                    row["defaultEffort"] = adapter.default_effort
+                if not row.get("selectedEffort") and adapter.default_effort:
+                    row["selectedEffort"] = adapter.default_effort
+                if not row.get("availableModels") and adapter.supported_models:
+                    row["availableModels"] = [
+                        {"id": m, "label": m, "supportedEfforts": list(adapter.supported_efforts)}
+                        for m in adapter.supported_models
+                    ]
+            else:
+                row = self._adapter_default_model_row(adapter)
             ov = saved.get(role) if isinstance(saved.get(role), dict) else {}
             if ov.get("model"):
                 row["workbenchOverride"] = ov["model"]
@@ -125,10 +328,35 @@ class QuotaAndModelBridge:
                 row["workbenchEffortOverride"] = ov["effort"]
                 row["selectedEffort"] = ov["effort"]
             merged_roles[role] = row
-        return {"ok": True, "roles": merged_roles}
+        # Preserve any extra probed roles (e.g. legacy desktop roles) unless explicitly disabled
+        for role, info in probed_roles.items():
+            if role in seen or role in disabled_roles or not isinstance(info, dict):
+                continue
+            row = dict(info)
+            ov = saved.get(role) if isinstance(saved.get(role), dict) else {}
+            if ov.get("model"):
+                row["workbenchOverride"] = ov["model"]
+                row["selectedModel"] = ov["model"]
+            if ov.get("effort"):
+                row["workbenchEffortOverride"] = ov["effort"]
+                row["selectedEffort"] = ov["effort"]
+            merged_roles[role] = row
+        return {
+            "ok": True,
+            "provider": getattr(self._provider, "name", "none"),
+            "roles": merged_roles,
+        }
+
+    def invalidate_cache(self) -> None:
+        with self._lock:
+            self._cache_gen += 1
+            self._quota_cache = None
+            self._quota_ts = 0.0
+            self._models_cache = None
+            self._models_ts = 0.0
 
     def role_quota_score(self, role: str) -> float:
-        """Higher score = healthier remaining quota (used for smart role rotation)."""
+        """Higher score = healthier remaining quota (neutral 50.0 when no quota provider/pool is bound)."""
         try:
             snap = self.get_quota_pools(force_refresh=False)
             pool_id = (snap.get("bindings") or {}).get(role)

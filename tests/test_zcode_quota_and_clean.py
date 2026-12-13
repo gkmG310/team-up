@@ -114,13 +114,23 @@ class TestZCodeLocalDirectQuota(unittest.TestCase):
         self.assertNotIn(_GO_KEY, json.dumps(snapshot))
 
     def test_teamupd_bridge_passes_real_home_and_refresh_flag(self) -> None:
+        from teamupd.quota_bridge import CcSwitchQuotaProvider, NoopQuotaProvider, resolve_quota_provider
+
         home = Path("fixture-home")
         payload = {"bindings": {}, "pools": {}, "localUsage": {}}
         with (patch.object(Path, "home", return_value=home),
               patch("trisession.quota_pool.read_quota_pools", return_value=payload) as read):
-            result = QuotaAndModelBridge().get_quota_pools(force_refresh=True)
-        read.assert_called_once_with(force_refresh=True, zcode_profile_dir=home)
-        self.assertTrue(result["ok"])
+            # Explicit configured cc-switch provider reads with real home and force_refresh
+            result = QuotaAndModelBridge(provider=CcSwitchQuotaProvider(home_dir=home)).get_quota_pools(force_refresh=True)
+            read.assert_called_once_with(force_refresh=True, zcode_profile_dir=home)
+            self.assertTrue(result["ok"])
+            # Auto mode without a local cc-switch DB degrades cleanly to NoopQuotaProvider (no extra read)
+            auto_prov = resolve_quota_provider(home_dir=home)
+            self.assertIsInstance(auto_prov, NoopQuotaProvider)
+            degraded = QuotaAndModelBridge(provider=auto_prov).get_quota_pools(force_refresh=True)
+            self.assertTrue(degraded["ok"])
+            self.assertTrue(degraded.get("degraded"))
+            read.assert_called_once()
 
 
 class TestCleanWorkerSummary(unittest.TestCase):

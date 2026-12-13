@@ -453,8 +453,19 @@ def _select_healthy_peer(
     projected: Mapping[str, Mapping[str, Any]],
     *,
     used_roles: set[str],
+    allowed_pool: Iterable[str] | None = None,
 ) -> str | None:
-    pool = _peer_pool_for(role)
+    allowed_set = {str(r).strip().lower() for r in allowed_pool if isinstance(r, str) and r.strip()} if allowed_pool is not None else None
+    base_pool = _peer_pool_for(role)
+    if allowed_set is not None:
+        pool_list = [p for p in base_pool if p in allowed_set]
+        for p in allowed_pool:
+            pn = str(p).strip().lower()
+            if pn and pn not in pool_list:
+                pool_list.append(pn)
+        pool: tuple[str, ...] = tuple(pool_list)
+    else:
+        pool = base_pool
     if not pool:
         return None
     candidates: list[tuple[int, int, int, str]] = []
@@ -561,7 +572,7 @@ def _build_handoff(
             }
         ],
     }
-    packet = orchestration_primitives.handoff(scaffold_snapshot, role)
+    packet = orchestration_primitives.handoff(scaffold_snapshot, role, extra_roles=(role,))
 
     section_overrides: dict[str, list[str]] = {
         "goal": [f"[{task_ref}] {role} 交付目标：{deliverable}"],
@@ -600,12 +611,27 @@ def _rule_plan(prompt: str, context: Mapping[str, Any]) -> dict[str, Any]:
 
     target_roles = context.get("target_roles") or set()
     mentioned = context.get("mentioned_roles") or set()
+    has_explicit_allowed = "allowed_roles" in context and context.get("allowed_roles") is not None
+    if has_explicit_allowed:
+        role_order = list(dict.fromkeys(
+            str(r).strip().lower()
+            for r in (context.get("allowed_roles") or ())
+            if isinstance(r, str) and r.strip()
+        ))
+    else:
+        role_order = list(ROLES)
+        for src in (target_roles, mentioned):
+            for r in src:
+                rn = str(r).strip().lower()
+                if rn and rn not in role_order:
+                    role_order.append(rn)
+    role_order_set = set(role_order)
 
     chosen_roles: list[str] = []
     if target_roles:
-        chosen_roles = [r for r in ROLES if r in target_roles]
+        chosen_roles = [r for r in role_order if r in target_roles]
     elif mentioned:
-        chosen_roles = [r for r in ROLES if r in mentioned]
+        chosen_roles = [r for r in role_order if r in mentioned]
     else:
         if scope in ("backend", "fullstack"):
             if any(tok in lower for tok in _COMPLEX_ARCH_HINTS):
@@ -622,14 +648,16 @@ def _rule_plan(prompt: str, context: Mapping[str, Any]) -> dict[str, Any]:
         if scope == "review":
             chosen_roles.extend(["codex", "antigravity"])
 
-    if not chosen_roles:
-        chosen_roles = ["dsh", "kimicode"]
-
-    # Deduplicate while preserving deterministic order
+    # Deduplicate while preserving deterministic order & authoritative allowed_roles constraint
     deduped: list[str] = []
     for r in chosen_roles:
-        if r in ROLES and r not in deduped:
+        if r in role_order_set and r not in deduped:
             deduped.append(r)
+    if not deduped:
+        if has_explicit_allowed:
+            deduped = list(role_order[:2])
+        else:
+            deduped = ["dsh", "kimicode"]
 
     subtasks = [
         {
@@ -705,18 +733,19 @@ def _call_with_timeout(
     return True, holder.get("result"), ""
 
 
-def _valid_planner_output(raw: object) -> bool:
+def _valid_planner_output(raw: object, *, valid_roles: Iterable[str] | None = None) -> bool:
     if not isinstance(raw, Mapping):
         return False
     subtasks = raw.get("subtasks")
     if not isinstance(subtasks, list) or not subtasks:
         return False
+    allowed_set = {str(r).strip().lower() for r in valid_roles} if valid_roles is not None else set(ROLES)
     for item in subtasks:
         if not isinstance(item, Mapping):
             return False
         role = item.get("role")
         deliverable = item.get("deliverable")
-        if not isinstance(role, str) or role.strip().lower() not in ROLES:
+        if not isinstance(role, str) or role.strip().lower() not in allowed_set:
             return False
         if not isinstance(deliverable, str) or not deliverable.strip():
             return False
@@ -730,12 +759,13 @@ def _run_controller_chain(
     local_planner: Any,
     timeout_sec: float,
     controller_order: tuple[str, ...],
+    valid_roles: Iterable[str] | None = None,
 ) -> tuple[dict[str, Any], str, list[str]]:
     warnings: list[str] = []
 
     if callable(local_planner):
         ok, raw, err = _call_with_timeout(local_planner, prompt, context, timeout_sec)
-        if ok and _valid_planner_output(raw):
+        if ok and _valid_planner_output(raw, valid_roles=valid_roles):
             used = str(raw.get("plannerUsed") or "local_planner")
             return dict(raw), used, warnings
         reason = err or "invalid planner output"
@@ -761,7 +791,7 @@ def _run_controller_chain(
         ok, raw, err = _call_with_timeout(fn, prompt, context, timeout_sec)
         if ok and raw is None:
             continue
-        if ok and _valid_planner_output(raw):
+        if ok and _valid_planner_output(raw, valid_roles=valid_roles):
             used = str(raw.get("plannerUsed") or name)
             return dict(raw), used, warnings
         reason = err or "invalid planner output"
@@ -782,6 +812,7 @@ def plan_task_dispatch(
     today: date | None = None,
     preferred_controller: str | None = None,
     lead_role: str | None = None,
+    allowed_roles: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Plan or incrementally update a multi-role dispatch using local controllers and quotas."""
     if not isinstance(prompt, str) or not prompt.strip():
@@ -794,16 +825,25 @@ def plan_task_dispatch(
 
     chosen_lead = _resolve_lead_role(lead_role, preferred_controller)
     projected = _project_quotas(quotas, today=today)
+    if allowed_roles is not None:
+        valid_role_order = list(dict.fromkeys(
+            str(r).strip().lower()
+            for r in allowed_roles
+            if isinstance(r, str) and r.strip()
+        ))
+    else:
+        valid_role_order = list(ROLES)
+    valid_role_set = set(valid_role_order)
     pinned = {
         r.strip().lower()
         for r in (pinned_roles or ())
-        if isinstance(r, str) and r.strip().lower() in ROLES
+        if isinstance(r, str) and r.strip().lower() in valid_role_set
     }
     explicit_targets = (
         {
             r.strip().lower()
             for r in target_roles
-            if isinstance(r, str) and r.strip().lower() in ROLES
+            if isinstance(r, str) and r.strip().lower() in valid_role_set
         }
         if target_roles is not None
         else None
@@ -822,11 +862,17 @@ def plan_task_dispatch(
         )
 
     prev_subtasks: list[dict[str, Any]] = []
+    dropped_prev_roles: list[str] = []
     if isinstance(previous_plan, Mapping) and isinstance(
         previous_plan.get("subtasks"), list
     ):
         for item in previous_plan["subtasks"]:
             if isinstance(item, Mapping) and isinstance(item.get("role"), str):
+                p_role = item["role"].strip().lower()
+                if allowed_roles is not None and p_role not in valid_role_set:
+                    if p_role not in dropped_prev_roles:
+                        dropped_prev_roles.append(p_role)
+                    continue
                 prev_subtasks.append(copy.deepcopy(dict(item)))
 
     incremental_targets: set[str] | None = None
@@ -850,6 +896,7 @@ def plan_task_dispatch(
         else None,
         "task_ref": task_ref,
         "lead_role": chosen_lead or controller_order[0],
+        **({"allowed_roles": list(allowed_roles)} if allowed_roles is not None else {}),
     }
 
     raw_plan, planner_used, warnings = _run_controller_chain(
@@ -858,7 +905,10 @@ def plan_task_dispatch(
         local_planner=local_planner,
         timeout_sec=timeout_val,
         controller_order=controller_order,
+        valid_roles=valid_role_set,
     )
+    for dr in dropped_prev_roles:
+        warnings.append(f"历史成员 {dr} 已不在当前启用列表，已从本轮计划移除")
 
     title = str(raw_plan.get("title") or _derive_title(prompt))
     scope = str(raw_plan.get("scope") or _infer_scope(prompt))
@@ -871,7 +921,7 @@ def plan_task_dispatch(
     planned_order: list[str] = []
     for row in raw_plan.get("subtasks") or ():
         r = str(row["role"]).strip().lower()
-        if r not in ROLES or r in planned_by_role:
+        if r not in valid_role_set or r in planned_by_role:
             continue
         planned_by_role[r] = dict(row)
         planned_order.append(r)
@@ -894,7 +944,7 @@ def plan_task_dispatch(
 
         existing_prev_roles = {str(p["role"]).strip().lower() for p in prev_subtasks}
         new_candidates = (
-            [r for r in ROLES if r in incremental_targets and r not in existing_prev_roles]
+            [r for r in valid_role_order if r in incremental_targets and r not in existing_prev_roles]
             if incremental_targets is not None
             else [r for r in planned_order if r not in existing_prev_roles]
         )
@@ -941,8 +991,13 @@ def plan_task_dispatch(
             quota_note = ""
             healthy, reason = _assess_role_quota(prev_role, projected)
             if not healthy:
-                peer = _select_healthy_peer(prev_role, projected, used_roles=used_roles)
-                if peer is not None:
+                peer = _select_healthy_peer(
+                    prev_role,
+                    projected,
+                    used_roles=used_roles,
+                    allowed_pool=allowed_roles,
+                )
+                if peer is not None and peer not in used_roles:
                     switched_from = prev_role
                     assigned_role = peer
                     quota_note = f"{reason}，已切换至健康替补端 {peer}"
@@ -987,8 +1042,13 @@ def plan_task_dispatch(
             quota_note = ""
             healthy, reason = _assess_role_quota(new_role, projected)
             if not healthy:
-                peer = _select_healthy_peer(new_role, projected, used_roles=used_roles)
-                if peer is not None:
+                peer = _select_healthy_peer(
+                    new_role,
+                    projected,
+                    used_roles=used_roles,
+                    allowed_pool=allowed_roles,
+                )
+                if peer is not None and peer not in used_roles:
                     switched_from = new_role
                     assigned_role = peer
                     quota_note = f"{reason}，已切换至健康替补端 {peer}"
@@ -1031,8 +1091,13 @@ def plan_task_dispatch(
                     quota_note = f"{reason}（角色已锁定，不自动切换）"
                     warnings.append(f"{role} {quota_note}")
                 else:
-                    peer = _select_healthy_peer(role, projected, used_roles=used_roles)
-                    if peer is not None:
+                    peer = _select_healthy_peer(
+                        role,
+                        projected,
+                        used_roles=used_roles,
+                        allowed_pool=allowed_roles,
+                    )
+                    if peer is not None and peer not in used_roles:
                         switched_from = role
                         assigned_role = peer
                         quota_note = f"{reason}，已切换至健康替补端 {peer}"
@@ -2552,6 +2617,7 @@ def build_bakeoff_draft(
     allow_quota_switch: bool = True,
     lead_role: str | None = None,
     preferred_controller: str | None = None,
+    allowed_roles: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Build a multi-worker bake-off dispatch draft with strictly disjoint proposal file paths."""
     if not isinstance(topic, str) or not topic.strip():
@@ -2559,7 +2625,21 @@ def build_bakeoff_draft(
     clean_topic = re.sub(r"[\r\n\t]+", " ", topic).strip()
 
     effective_lead = _resolve_lead_role(lead_role, preferred_controller) or "codex"
-    allowed_workers = _worker_roles_for_lead(effective_lead)
+    base_workers = _worker_roles_for_lead(effective_lead)
+    if allowed_roles is not None:
+        allowed_ordered = [
+            str(r).strip().lower()
+            for r in allowed_roles
+            if isinstance(r, str) and r.strip() and str(r).strip().lower() != effective_lead
+        ]
+        allowed_set = set(allowed_ordered)
+        ordered = [r for r in base_workers if r in allowed_set]
+        for r in allowed_ordered:
+            if r not in ordered:
+                ordered.append(r)
+        allowed_workers = tuple(ordered)
+    else:
+        allowed_workers = base_workers
 
     projected = _project_quotas(quotas, today=today)
     if participants is not None:
@@ -2569,11 +2649,19 @@ def build_bakeoff_draft(
     else:
         scope_guess = _infer_scope(clean_topic)
         if scope_guess == "backend":
-            chosen = ["dsh", "opencode"]
+            pref = ["dsh", "opencode"]
         elif scope_guess == "frontend":
-            chosen = ["kimicode", "kimiwork"]
+            pref = ["kimicode", "kimiwork"]
         else:
-            chosen = ["dsh", "kimicode"]
+            pref = ["dsh", "kimicode"]
+        chosen = [r for r in pref if r in allowed_workers]
+        for r in allowed_workers:
+            if len(chosen) >= 2:
+                break
+            if r not in chosen:
+                chosen.append(r)
+        if len(chosen) < 2:
+            raise ValueError("bakeoff_requires_at_least_two_participants")
 
     criteria_list = [
         re.sub(r"\s+", " ", c).strip()
@@ -2610,7 +2698,12 @@ def build_bakeoff_draft(
         healthy, reason = _assess_role_quota(role, projected)
         if not healthy:
             if allow_quota_switch:
-                peer = _select_healthy_peer(role, projected, used_roles=used_roles)
+                peer = _select_healthy_peer(
+                    role,
+                    projected,
+                    used_roles=used_roles,
+                    allowed_pool=allowed_workers if allowed_roles is not None else None,
+                )
                 if peer is not None and peer != effective_lead and peer not in used_roles and peer not in final_roles:
                     switched_from = role
                     assigned = peer
@@ -2811,8 +2904,17 @@ def discuss_with_lead(
     effective_lead = chosen_lead or "codex"
     base_workers = _worker_roles_for_lead(effective_lead)
     if allowed_roles is not None:
-        allowed_filter = {str(r).strip().lower() for r in allowed_roles if isinstance(r, str) and r.strip()}
-        allowed_workers = tuple(r for r in base_workers if r in allowed_filter) or base_workers
+        allowed_ordered = [
+            str(r).strip().lower()
+            for r in allowed_roles
+            if isinstance(r, str) and r.strip() and str(r).strip().lower() != effective_lead
+        ]
+        allowed_set = set(allowed_ordered)
+        ordered = [r for r in base_workers if r in allowed_set]
+        for r in allowed_ordered:
+            if r not in ordered:
+                ordered.append(r)
+        allowed_workers = tuple(ordered)
     else:
         allowed_workers = base_workers
     bakeoff_pool = tuple(r for r in allowed_workers if r != effective_lead)
@@ -2844,13 +2946,20 @@ def discuss_with_lead(
     )
     raw_rule_roles = [sub["role"] for sub in rule_baseline["subtasks"] if sub.get("role") and sub.get("role") != effective_lead]
     baseline_roles = explicit_pref or [r for r in raw_rule_roles if r in allowed_workers]
-    need_min_two = (mode == "bakeoff") or (not baseline_roles) or (not explicit_pref and len(raw_rule_roles) >= 2 and len(baseline_roles) < 2)
+    need_min_two = (
+        len(baseline_roles) < 2
+        and (
+            (mode == "bakeoff")
+            or (not baseline_roles)
+            or (not explicit_pref and len(raw_rule_roles) >= 2)
+        )
+    )
     if need_min_two:
         for candidate in bakeoff_pool:
+            if len(baseline_roles) >= 2:
+                break
             if candidate not in baseline_roles:
                 baseline_roles.append(candidate)
-                if len(baseline_roles) >= 2:
-                    break
 
     advanced_state = advance_discussion_state(discussion_state, cleaned_messages)
     prior_goal = advanced_state["pinnedGoal"]
@@ -3133,6 +3242,10 @@ def discuss_with_lead(
 
     bakeoff_draft = None
     dispatch_draft = None
+    if not allowed_workers or not suggested_roles:
+        ready_to_dispatch = False
+        if not allowed_workers:
+            warnings.append("当前无已启用的执行角色，暂无法生成可执行派工草案。")
     if ready_to_dispatch:
         if len(suggested_roles) >= 2:
             bakeoff_draft = build_bakeoff_draft(
@@ -3143,27 +3256,44 @@ def discuss_with_lead(
                 today=today,
                 allow_quota_switch=False,
                 lead_role=effective_lead,
+                allowed_roles=allowed_workers,
             )
         dispatch_plan = plan_task_dispatch(
             synthesized_brief,
             quotas=quotas,
             target_roles=suggested_roles,
-            local_planner=lambda p, c: _rule_plan(p, {**c, "target_roles": set(suggested_roles)}),
+            local_planner=lambda p, c: _rule_plan(
+                p,
+                {**c, "target_roles": set(suggested_roles), "allowed_roles": list(allowed_workers)},
+            ),
             today=today,
             lead_role=chosen_lead,
+            allowed_roles=allowed_workers,
         )
-        dispatch_draft = {
-            "title": sanitize_draft_text(clean_title or dispatch_plan["title"], max_chars=160),
-            "scope": sanitize_draft_text(
-                f"{dispatch_plan['scope']} | {synthesized_brief}",
-                max_chars=2400,
-            ),
-            "plan": {
-                sub["role"]: sanitize_draft_text(sub["deliverable"], max_chars=1200)
-                for sub in dispatch_plan["subtasks"]
-                if sub.get("role") and sub.get("deliverable")
-            },
+        for dp_warn in dispatch_plan.get("warnings") or ():
+            if isinstance(dp_warn, str) and dp_warn.strip() and dp_warn not in warnings:
+                warnings.append(dp_warn)
+        plan_map = {
+            sub["role"]: sanitize_draft_text(sub["deliverable"], max_chars=1200)
+            for sub in dispatch_plan["subtasks"]
+            if sub.get("role") and sub.get("deliverable")
         }
+        if plan_map:
+            # Align default suggestedRoles with resolved dispatch plan roles (e.g. after quota switch)
+            # while bakeoff_draft above remains independently built for the user's bakeoff selection.
+            resolved_roles = [r for r in plan_map if r != effective_lead]
+            if resolved_roles:
+                suggested_roles = resolved_roles
+            dispatch_draft = {
+                "title": sanitize_draft_text(clean_title or dispatch_plan["title"], max_chars=160),
+                "scope": sanitize_draft_text(
+                    f"{dispatch_plan['scope']} | {synthesized_brief}",
+                    max_chars=2400,
+                ),
+                "plan": plan_map,
+            }
+        else:
+            ready_to_dispatch = False
 
     return {
         "reply": reply_text,
@@ -3286,6 +3416,7 @@ def synthesize_bakeoff(
     today: date | None = None,
     lead_role: str | None = None,
     preferred_controller: str | None = None,
+    allowed_roles: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Read-only comparison & recommendation across returned worker bake-off proposals."""
     if not isinstance(snapshot, Mapping):
@@ -3304,7 +3435,21 @@ def synthesize_bakeoff(
 
     chosen_lead = _resolve_lead_role(lead_role, preferred_controller)
     effective_lead = chosen_lead or "codex"
-    allowed_workers = _worker_roles_for_lead(effective_lead)
+    base_workers = _worker_roles_for_lead(effective_lead)
+    if allowed_roles is not None:
+        allowed_ordered = [
+            str(r).strip().lower()
+            for r in allowed_roles
+            if isinstance(r, str) and r.strip() and str(r).strip().lower() != effective_lead
+        ]
+        allowed_set = set(allowed_ordered)
+        ordered = [r for r in base_workers if r in allowed_set]
+        for r in allowed_ordered:
+            if r not in ordered:
+                ordered.append(r)
+        allowed_workers = tuple(ordered)
+    else:
+        allowed_workers = base_workers
 
     proposals_clean: dict[str, dict[str, Any]] = {}
     for raw_role, raw_prop in proposals.items():
@@ -4359,11 +4504,16 @@ def _build_blueprint_strategies(
         ]
 
     other_ctrl = "antigravity" if lead_role == "codex" else "codex"
-    fallback_pool = (
+    fallback_pool = list(
         ("dsh", "opencode", "kimicode", other_ctrl)
         if lead_role == "antigravity"
         else ("dsh", "opencode", "kimicode", "antigravity")
     )
+    if allowed_roles is not None:
+        for extra_r in allowed_roles:
+            er = str(extra_r).strip().lower() if isinstance(extra_r, str) else ""
+            if er and er != lead_role and er not in fallback_pool:
+                fallback_pool.append(er)
     if not explicit_workers:
         for cand in fallback_pool:
             if (

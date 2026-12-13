@@ -2808,8 +2808,8 @@ class UiContractHttpTests(unittest.TestCase):
     def test_v031_version_deployment_and_locked_discuss_telemetry_no_false_alarm(self) -> None:
         from teamupd import DEPLOYMENT_ID, VERSION
 
-        self.assertEqual(VERSION, "0.3.4")
-        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V034-LOCAL")
+        self.assertEqual(VERSION, "0.4.0")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V040-LOCAL")
 
         st_ops, ops_body = self._request("GET", "/api/ops/status")
         self.assertEqual(st_ops, 200)

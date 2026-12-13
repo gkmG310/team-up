@@ -5,7 +5,9 @@ created/approved/retried or a worker finishes, so downstream DAG cards unlock in
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace as dc_replace
+import inspect
 import math
 import os
 import re
@@ -17,6 +19,7 @@ from typing import Any, Callable
 
 from trisession.readable_diff import redact_secrets_only
 
+from .adapters import get_registry
 from .advisor import (
     ADVISOR_PRIORITY_ORDER,
     AdvisorOutcome,
@@ -97,9 +100,25 @@ class DispatchScheduler:
         self.worktrees_root = self.data_root / "worktrees"
         self.worktrees_root.mkdir(parents=True, exist_ok=True)
         self.quota_bridge = quota_bridge or QuotaAndModelBridge()
-        self._clis = clis if clis is not None else discover_host_clis()
+        if clis is not None:
+            self._clis = dict(clis)
+            self._adapters = {a.role: a for a in get_registry().all_adapters(include_disabled=True)}
+            self._discovery_gen = get_registry().generation()
+        else:
+            self._clis, self._adapters, self._discovery_gen = get_registry().discover_snapshot_versioned()
+        self._publish_rev: int = 0
+        self._probe_seq: int = 0
+        self._published_probe_seq: int = 0
         self._custom_clis = clis is not None
         self._worker_runner = worker_runner or run_worker_cli
+        try:
+            _wr_sig = inspect.signature(self._worker_runner)
+            self._worker_runner_accepts_adapter = (
+                "adapter" in _wr_sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _wr_sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            self._worker_runner_accepts_adapter = False
         self._advisor_runner = advisor_runner or run_advisor_consult
         self._advisor_contract_verifier = advisor_contract_verifier
         self._advisor_timeout_sec = max(15, int(advisor_timeout_sec))
@@ -127,7 +146,7 @@ class DispatchScheduler:
         self._turbo_resume_threads: dict[str, threading.Thread] = {}
         self._loop_thread: threading.Thread | None = None
 
-    def clis(self) -> dict[str, HostCliInfo]:
+    def clis_and_adapters_versioned(self) -> tuple[dict[str, HostCliInfo], dict[str, Any], tuple[int, int]]:
         now = time.monotonic()
         with self._lock:
             out: dict[str, HostCliInfo] = {}
@@ -144,12 +163,34 @@ class DispatchScheduler:
                     if cd and cd[0] <= now:
                         self._role_cooldown_until.pop(role, None)
                     out[role] = info
-            return out
+            return out, dict(self._adapters), (self._discovery_gen, self._publish_rev)
+
+    def clis_and_adapters(self) -> tuple[dict[str, HostCliInfo], dict[str, Any]]:
+        out, adapters, _ = self.clis_and_adapters_versioned()
+        return out, adapters
+
+    def clis(self) -> dict[str, HostCliInfo]:
+        out, _, _ = self.clis_and_adapters_versioned()
+        return out
 
     def refresh_clis(self) -> dict[str, HostCliInfo]:
-        fresh = discover_host_clis()
         with self._lock:
-            self._clis = fresh
+            self._probe_seq += 1
+            my_probe = self._probe_seq
+        reg = get_registry()
+        fresh_clis, fresh_adapters, gen = reg.discover_snapshot_versioned()
+        with self._lock:
+            # Generation + probe-order fence: publish only if this matches current config gen
+            # AND is either a newer config gen or a newer probe than the last publication.
+            if gen == reg.generation() and (
+                gen > self._discovery_gen
+                or (gen == self._discovery_gen and my_probe > self._published_probe_seq)
+            ):
+                self._clis = fresh_clis
+                self._adapters = fresh_adapters
+                self._discovery_gen = gen
+                self._published_probe_seq = my_probe
+                self._publish_rev += 1
         return self.clis()
 
     @staticmethod
@@ -462,8 +503,9 @@ class DispatchScheduler:
         self._stop.clear()
         # Warm advisor CLI contract attestations off the HTTP request thread when using default verifier
         if self._advisor_contract_verifier is None:
+            clis_snap = self.clis()
             threading.Thread(
-                target=lambda: warm_advisor_contracts(dict(self._clis)),
+                target=lambda: warm_advisor_contracts(clis_snap),
                 name="teamupd-advisor-warm",
                 daemon=True,
             ).start()
@@ -505,8 +547,28 @@ class DispatchScheduler:
         self._cleanup_terminal_handoffs()
         self.wake()
 
+    @contextmanager
+    def _discovery_fence(self, expected_token: tuple[int, int]):
+        """Serialize SQLite claim/unclaimable writes against refresh_clis() publication."""
+        expected_gen, expected_pub = expected_token
+        with self._lock:
+            reg_gen = get_registry().generation()
+            valid = (
+                self._discovery_gen == expected_gen
+                and self._publish_rev == expected_pub
+                and (self._custom_clis or reg_gen == expected_gen)
+            )
+            yield valid
+
+    def _configured_roles_versioned(self) -> tuple[set[str], tuple[int, int]]:
+        with self._lock:
+            snap = dict(self._clis)
+            token = (self._discovery_gen, self._publish_rev)
+        return {role for role, info in snap.items() if info.configured and info.status == "ready"}, token
+
     def _configured_roles(self) -> set[str]:
-        return {role for role, info in self._clis.items() if info.configured and info.status == "ready"}
+        roles, _ = self._configured_roles_versioned()
+        return roles
 
     def _ready_roles(self) -> set[str]:
         return {role for role, info in self.clis().items() if info.configured and info.status == "ready"}
@@ -538,8 +600,9 @@ class DispatchScheduler:
             combined = round(quota_norm * 0.2 + rel_norm * 0.001, 6)
         else:
             combined = round(0.55 * quota_norm + 0.45 * rel_norm, 6)
-        preferred_order = {"antigravity": 0, "opencode": 1, "kimicode": 2, "codex": 3, "zcode": 4, "dsh": 5}
-        return (-combined, preferred_order.get(role, 9))
+        adapter = get_registry().get(role)
+        prio_rank = adapter.capabilities.priority_rank if adapter is not None else 90
+        return (-combined, prio_rank)
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -607,9 +670,15 @@ class DispatchScheduler:
     def _dispatch_available(self) -> None:
         # Spawn non-blocking background resume lanes for any deferred turbo gates once their review settles
         self._drain_deferred_turbo_accepts()
-        # Only fail cards permanently when NO configured CLI exists (temporary cooldown keeps cards queued)
-        self.store.fail_unclaimable_tasks(self._configured_roles())
-        ready = self._ready_roles()
+        # Only fail cards permanently when NO configured CLI exists (temporary cooldown keeps cards queued),
+        # fenced atomically against registry/refresh generation so a concurrent re-enable never fails a card.
+        cfg_roles, cfg_gen = self._configured_roles_versioned()
+        self.store.fail_unclaimable_tasks(
+            cfg_roles,
+            tx_fence=lambda: self._discovery_fence(cfg_gen),
+        )
+        clis_snap, adapters_snap, snap_gen = self.clis_and_adapters_versioned()
+        ready = {role for role, info in clis_snap.items() if info.configured and info.status == "ready"}
         if not ready:
             return
         # Pre-compute role priorities OUTSIDE the SQLite write lock so quota/reliability I/O never blocks DB tx
@@ -623,17 +692,42 @@ class DispatchScheduler:
                 self._active_threads = {k: t for k, t in self._active_threads.items() if t.is_alive()}
                 if len(self._active_threads) >= self.max_concurrency:
                     return
+            # Revalidate discovery generation right before claiming and fence the SQLite write tx atomically.
+            cur_clis, cur_adapters, cur_gen = self.clis_and_adapters_versioned()
+            if cur_gen != snap_gen:
+                clis_snap, adapters_snap, snap_gen = cur_clis, cur_adapters, cur_gen
+                ready = {role for role, info in clis_snap.items() if info.configured and info.status == "ready"}
+                if not ready:
+                    return
+                priorities = {role: self._role_priority(role) for role in ready}
+            fenced_stale = {"stale": False}
+
+            @contextmanager
+            def _claim_fence():
+                with self._discovery_fence(snap_gen) as ok:
+                    if not ok:
+                        fenced_stale["stale"] = True
+                    yield ok
+
             job = self.store.claim_next_dispatch(
                 available_roles=ready,
-                role_priority=lambda r: priorities.get(r, (0.0, 9)),
+                role_priority=lambda r: priorities.get(r, (0.0, 90)),
                 incarnation_id=self.incarnation_id,
+                tx_fence=_claim_fence,
             )
             if not job:
+                if fenced_stale["stale"]:
+                    # Snapshot advanced during claim; restart selection cleanly on the new generation
+                    if not self._custom_clis and get_registry().generation() != self._discovery_gen:
+                        self.refresh_clis()
+                    continue
                 return
             cancel_ev = threading.Event()
+            cli_for_job = clis_snap.get(job["role"])
+            adapter_for_job = adapters_snap.get(job["role"])
             t = threading.Thread(
                 target=self._execute_job,
-                args=(job, cancel_ev),
+                args=(job, cancel_ev, cli_for_job, adapter_for_job),
                 name=f"teamupd-worker-{job['role']}-{job['cardId']}",
                 daemon=True,
             )
@@ -650,10 +744,24 @@ class DispatchScheduler:
             return True
         return False
 
-    def _execute_job(self, job: dict[str, Any], cancel_ev: threading.Event) -> None:
+    def _execute_job(
+        self,
+        job: dict[str, Any],
+        cancel_ev: threading.Event,
+        cli_snap: HostCliInfo | None = None,
+        adapter_snap: Any | None = None,
+    ) -> None:
         dispatch_id = job["dispatchId"]
         role = job["role"]
-        cli = self._clis.get(role)
+        if cli_snap is None or adapter_snap is None:
+            cur_clis, cur_adapters = self.clis_and_adapters()
+            if cli_snap is None:
+                cli_snap = cur_clis.get(role)
+            if adapter_snap is None:
+                adapter_snap = cur_adapters.get(role)
+        cli = cli_snap
+        if cli is None:
+            cli = HostCliInfo(role=role, configured=False, exe="", status="missing", reason=f"角色 {role} 已被热重载移除或禁用")
         repo_path = Path(job["project"]["workspace_path"])
         worktree_dir = self.worktrees_root / job["taskRef"] / job["cardId"] / f"a{job['attempt']}-{dispatch_id[-6:]}"
         handle: WorktreeHandle | None = None
@@ -696,11 +804,13 @@ class DispatchScheduler:
                 )
                 return
 
-            # Pick model/effort from card override -> workbench defaults
+            # Pick model/effort from card override -> workbench defaults -> adapter declared defaults
             defaults = self.store.get_setting("model_defaults", {}) or {}
             role_def = defaults.get(role) if isinstance(defaults.get(role), dict) else {}
-            model = job.get("modelOverride") or role_def.get("model")
-            effort = job.get("effortOverride") or role_def.get("effort")
+            ad_default_model = getattr(adapter_snap, "default_model", "") if adapter_snap is not None else ""
+            ad_default_effort = getattr(adapter_snap, "default_effort", "") if adapter_snap is not None else ""
+            model = job.get("modelOverride") or role_def.get("model") or (ad_default_model or None)
+            effort = job.get("effortOverride") or role_def.get("effort") or (ad_default_effort or None)
 
             # Three-stage funnel inside one dispatch:
             # Turn 0: initial work -> verify
@@ -786,18 +896,20 @@ class DispatchScheduler:
                         live_state["last_phase"] = cur_phase
                     self.store.update_live_progress(dispatch_id, enriched, notify=should_push)
 
-                outcome = self._worker_runner(
-                    cli,
-                    workspace=handle.worktree_dir,
-                    prompt=prompt,
-                    timeout_seconds=job["timeoutSeconds"],
-                    model=model,
-                    effort=effort,
-                    resume_session_id=session_id,
-                    on_pid=lambda pid: self.store.mark_dispatch_runtime(dispatch_id, pid=pid),
-                    on_progress=_on_live_progress,
-                    cancel_check=lambda: self._is_cancelled(dispatch_id, cancel_ev),
-                )
+                runner_kwargs: dict[str, Any] = {
+                    "workspace": handle.worktree_dir,
+                    "prompt": prompt,
+                    "timeout_seconds": job["timeoutSeconds"],
+                    "model": model,
+                    "effort": effort,
+                    "resume_session_id": session_id,
+                    "on_pid": lambda pid: self.store.mark_dispatch_runtime(dispatch_id, pid=pid),
+                    "on_progress": _on_live_progress,
+                    "cancel_check": lambda: self._is_cancelled(dispatch_id, cancel_ev),
+                }
+                if self._worker_runner_accepts_adapter and adapter_snap is not None:
+                    runner_kwargs["adapter"] = adapter_snap
+                outcome = self._worker_runner(cli, **runner_kwargs)
                 last_outcome = outcome
                 any_early_stopped = any_early_stopped or bool(getattr(outcome, "early_stopped", False))
                 if outcome.session_id:

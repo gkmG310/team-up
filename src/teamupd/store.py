@@ -8,7 +8,7 @@ underlying pool terminal status to diverge.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -24,7 +24,16 @@ from trisession.dispatch_spec import normalize_exclusive_path, paths_overlap
 from trisession.readable_diff import redact_secrets_only
 
 from . import SUPPORTED_ROLES
+from .adapters import get_registry
 from .runtime import ALLOWED_VERIFY_EXECUTABLES, LocalWorktreeRuntime, validate_verify_commands
+
+
+def _active_roles() -> tuple[str, ...]:
+    return get_registry().valid_roles(include_disabled=False)
+
+
+def _known_roles() -> tuple[str, ...]:
+    return tuple(dict.fromkeys((*SUPPORTED_ROLES, *get_registry().valid_roles(include_disabled=True))))
 
 TERMINAL_TASK_STATES = frozenset(("passed", "failed_exhausted", "blocked_failed", "cancelled"))
 TERMINAL_RUN_STATES = frozenset(("accepted", "failed", "cancelled"))
@@ -492,7 +501,8 @@ class TeamUpStore:
             "verify_hook_config_invalid",
             "worktree_prepare_failed",
         ))
-        counts: dict[str, list[int]] = {r: [0, 0] for r in SUPPORTED_ROLES}  # [passed, failed]
+        known = _known_roles()
+        counts: dict[str, list[int]] = {r: [0, 0] for r in known}  # [passed, failed]
         with self._read() as conn:
             rows = conn.execute(
                 "SELECT role, status, reason_code, ended_at, started_at FROM dispatches "
@@ -502,8 +512,10 @@ class TeamUpStore:
             ).fetchall()
         for row in rows:
             role = str(row["role"] or "").strip().lower()
-            if role not in counts:
+            if not role:
                 continue
+            if role not in counts:
+                counts[role] = [0, 0]
             ts_raw = str(row["ended_at"] or row["started_at"] or "").strip()
             if not ts_raw:
                 continue
@@ -524,8 +536,8 @@ class TeamUpStore:
                 counts[role][1] += 1
 
         out: dict[str, dict[str, Any]] = {}
-        for role in SUPPORTED_ROLES:
-            passed, failed = counts[role]
+        for role, pair in counts.items():
+            passed, failed = pair
             total = passed + failed
             score = round(max(0.0, min(1.0, (passed + p_pass) / (total + p_tot))), 4)
             raw_rate = round(passed / total, 4) if total > 0 else None
@@ -1200,13 +1212,38 @@ class TeamUpStore:
             if not isinstance(raw_paths, list) or not raw_paths:
                 raise StoreError("invalid_cli_write_paths", f"卡片 {cid} 必须声明至少一个写域路径 (paths)")
             norm_paths = [_normalize_card_path(p) for p in raw_paths]
-            eligible = [
-                str(r).strip().lower()
-                for r in (raw.get("eligibleRoles") or list(SUPPORTED_ROLES))
-                if str(r).strip().lower() in SUPPORTED_ROLES
-            ]
-            if not eligible:
-                eligible = list(SUPPORTED_ROLES)
+            active_roles = _active_roles()
+            raw_eligible = raw.get("eligibleRoles")
+            if raw_eligible is None or raw_eligible == []:
+                if not active_roles:
+                    err_code = "invalid_bakeoff_participants" if is_bakeoff else "invalid_eligible_roles"
+                    raise StoreError(err_code, "当前没有已启用的执行角色", status=400)
+                eligible = list(active_roles)
+            else:
+                if not isinstance(raw_eligible, list):
+                    err_code = "invalid_bakeoff_participants" if is_bakeoff else "invalid_eligible_roles"
+                    raise StoreError(err_code, f"卡片 {cid} 的 eligibleRoles 必须为角色数组", status=400)
+                parsed_req: list[str] = []
+                for item in raw_eligible:
+                    if not isinstance(item, str) or not item.strip():
+                        err_code = "invalid_bakeoff_participants" if is_bakeoff else "invalid_eligible_roles"
+                        raise StoreError(
+                            err_code,
+                            f"卡片 {cid} 的 eligibleRoles 包含无效项",
+                            status=400,
+                            details={"cardId": cid},
+                        )
+                    parsed_req.append(item.strip().lower())
+                invalid_req = [r for r in parsed_req if r not in active_roles]
+                if invalid_req:
+                    err_code = "invalid_bakeoff_participants" if is_bakeoff else "invalid_eligible_roles"
+                    raise StoreError(
+                        err_code,
+                        f"卡片 {cid} 包含无效或已禁用的执行角色: {', '.join(dict.fromkeys(invalid_req))}",
+                        status=400,
+                        details={"cardId": cid, "invalidRoles": list(dict.fromkeys(invalid_req))},
+                    )
+                eligible = list(dict.fromkeys(parsed_req))
             deps = [str(d).strip() for d in (raw.get("dependsOn") or []) if str(d).strip()]
             v_cmds = raw["verifyCommands"] if "verifyCommands" in raw else []
             try:
@@ -1313,8 +1350,9 @@ class TeamUpStore:
             c_roles = c.get("eligibleRoles") or []
             if len(c_roles) != 1:
                 raise StoreError("invalid_bakeoff_participants", "比稿任务每张卡必须对应唯一且受支持的执行端", status=400)
+            active_roles = _active_roles()
             r0 = str(c_roles[0]).strip().lower()
-            if r0 not in SUPPORTED_ROLES or r0 == eff_lead or r0 in participants:
+            if r0 not in active_roles or r0 == eff_lead or r0 in participants:
                 raise StoreError("invalid_bakeoff_participants", f"无效或重复的比稿参与端: {r0}", status=400)
             participants.append(r0)
             proposal_paths[r0] = list(c["paths"])
@@ -1519,18 +1557,42 @@ class TeamUpStore:
         available_roles: set[str],
         role_priority: Callable[[str], tuple[Any, ...]] | None = None,
         incarnation_id: str = "",
+        tx_fence: Callable[[], Any] | None = None,
     ) -> dict[str, Any] | None:
         """Atomically pick one ready DAG task + best non-busy rotated role and start its dispatch."""
         now = utcnow()
         with self._tx() as (conn, pending):
-            busy_roles = {
-                r["role"]
-                for r in conn.execute("SELECT DISTINCT role FROM dispatches WHERE status IN ('running','verifying')").fetchall()
-            }
-            free_roles = set(available_roles) - busy_roles
-            if not free_roles:
-                return None
+            with (tx_fence() if tx_fence is not None else nullcontext(True)) as fence_ok:
+                if not fence_ok:
+                    return None
+                busy_roles = {
+                    r["role"]
+                    for r in conn.execute("SELECT DISTINCT role FROM dispatches WHERE status IN ('running','verifying')").fetchall()
+                }
+                free_roles = set(available_roles) - busy_roles
+                if not free_roles:
+                    return None
+                return self._claim_next_dispatch_locked(
+                    conn,
+                    pending,
+                    now=now,
+                    available_roles=available_roles,
+                    free_roles=free_roles,
+                    role_priority=role_priority,
+                    incarnation_id=incarnation_id,
+                )
 
+    def _claim_next_dispatch_locked(
+        self,
+        conn: sqlite3.Connection,
+        pending: list[dict[str, Any]],
+        *,
+        now: str,
+        available_roles: set[str],
+        free_roles: set[str],
+        role_priority: Callable[[str], tuple[Any, ...]] | None,
+        incarnation_id: str,
+    ) -> dict[str, Any] | None:
             running_runs = conn.execute(
                 "SELECT * FROM runs WHERE status = 'running' AND deleted = 0 ORDER BY created_at ASC"
             ).fetchall()
@@ -1567,7 +1629,7 @@ class TeamUpStore:
                     deps = _json_loads(task["depends_on_json"], [])
                     if any(status_by_id.get(d) != "passed" for d in deps):
                         continue
-                    eligible = _json_loads(task["eligible_roles_json"], list(SUPPORTED_ROLES))
+                    eligible = _json_loads(task["eligible_roles_json"], list(_active_roles()))
                     excluded = set(_json_loads(task["excluded_roles_json"], []))
                     candidates = [r for r in eligible if r in free_roles and r not in excluded]
                     if not candidates:
@@ -1902,44 +1964,52 @@ class TeamUpStore:
                 return True
             return row["d_status"] == "cancelled" or row["r_status"] == "cancelled"
 
-    def fail_unclaimable_tasks(self, available_roles: set[str]) -> int:
+    def fail_unclaimable_tasks(
+        self,
+        available_roles: set[str],
+        *,
+        tx_fence: Callable[[], Any] | None = None,
+    ) -> int:
         """Mark queued cards whose remaining eligible roles have zero ready CLIs so runs never stall forever."""
         now = utcnow()
         changed_count = 0
         with self._tx() as (conn, pending):
-            runs = conn.execute("SELECT * FROM runs WHERE status = 'running' AND deleted = 0").fetchall()
-            for run in runs:
-                run_id = run["run_id"]
-                tasks = conn.execute("SELECT * FROM tasks WHERE run_id = ? ORDER BY ordinal ASC", (run_id,)).fetchall()
-                status_by_id = {t["card_id"]: t["status"] for t in tasks}
-                run_touched = False
-                for t in tasks:
-                    if t["status"] != "queued":
-                        continue
-                    deps = _json_loads(t["depends_on_json"], [])
-                    if any(status_by_id.get(d) != "passed" for d in deps):
-                        continue
-                    eligible = set(_json_loads(t["eligible_roles_json"], list(SUPPORTED_ROLES)))
-                    excluded = set(_json_loads(t["excluded_roles_json"], []))
-                    remaining = eligible - excluded
-                    if not (remaining & available_roles):
-                        conn.execute(
-                            "UPDATE tasks SET status = 'blocked_failed', active_dispatch_id = NULL, "
-                            "reason_code = 'headless_launch_failed', reason_zh = '无可用就绪 CLI 角色可执行该卡片', "
-                            "ended_at = ?, updated_at = ? WHERE run_id = ? AND card_id = ?",
-                            (now, now, run_id, t["card_id"]),
-                        )
-                        self._append_event(
-                            conn, pending,
-                            kind="worker_blocked", project_id=run["project_id"], task_ref=run["task_ref"],
-                            text=f"卡片 {t['card_id']} 无可用 CLI 角色，已标记失败",
-                            meta={"cardId": t["card_id"], "reasonCode": "headless_launch_failed"},
-                        )
-                        run_touched = True
-                        changed_count += 1
-                if run_touched:
-                    self._cascade_upstream_failure(conn, run_id, now)
-                    self._recompute_run_status(conn, pending, run_id, now)
+            with (tx_fence() if tx_fence is not None else nullcontext(True)) as fence_ok:
+                if not fence_ok:
+                    return 0
+                runs = conn.execute("SELECT * FROM runs WHERE status = 'running' AND deleted = 0").fetchall()
+                for run in runs:
+                    run_id = run["run_id"]
+                    tasks = conn.execute("SELECT * FROM tasks WHERE run_id = ? ORDER BY ordinal ASC", (run_id,)).fetchall()
+                    status_by_id = {t["card_id"]: t["status"] for t in tasks}
+                    run_touched = False
+                    for t in tasks:
+                        if t["status"] != "queued":
+                            continue
+                        deps = _json_loads(t["depends_on_json"], [])
+                        if any(status_by_id.get(d) != "passed" for d in deps):
+                            continue
+                        eligible = set(_json_loads(t["eligible_roles_json"], list(_active_roles())))
+                        excluded = set(_json_loads(t["excluded_roles_json"], []))
+                        remaining = eligible - excluded
+                        if not (remaining & available_roles):
+                            conn.execute(
+                                "UPDATE tasks SET status = 'blocked_failed', active_dispatch_id = NULL, "
+                                "reason_code = 'headless_launch_failed', reason_zh = '无可用就绪 CLI 角色可执行该卡片', "
+                                "ended_at = ?, updated_at = ? WHERE run_id = ? AND card_id = ?",
+                                (now, now, run_id, t["card_id"]),
+                            )
+                            self._append_event(
+                                conn, pending,
+                                kind="worker_blocked", project_id=run["project_id"], task_ref=run["task_ref"],
+                                text=f"卡片 {t['card_id']} 无可用 CLI 角色，已标记失败",
+                                meta={"cardId": t["card_id"], "reasonCode": "headless_launch_failed"},
+                            )
+                            run_touched = True
+                            changed_count += 1
+                    if run_touched:
+                        self._cascade_upstream_failure(conn, run_id, now)
+                        self._recompute_run_status(conn, pending, run_id, now)
         return changed_count
 
     def list_orphaned_dispatches(self, *, current_incarnation_id: str = "") -> list[dict[str, Any]]:
@@ -2269,9 +2339,9 @@ class TeamUpStore:
                     excluded.add(exclude_role.strip().lower())
                 elif task["assigned_role"]:
                     excluded.add(str(task["assigned_role"]).lower())
-                eligible = _json_loads(task["eligible_roles_json"], list(SUPPORTED_ROLES))
-                if not (set(eligible) - excluded):
-                    excluded = set()  # reset exclusions if all roles exhausted
+                eligible = _json_loads(task["eligible_roles_json"], list(_active_roles()))
+                if not ((set(eligible) & set(_active_roles())) - excluded):
+                    excluded = set()  # reset exclusions if all active roles exhausted
                 new_max = max(int(task["max_attempts"]), int(task["attempt"]) + 1)
                 conn.execute(
                     "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, commit_sha = NULL, "
@@ -2516,8 +2586,8 @@ class TeamUpStore:
                     excluded = set(_json_loads(t["excluded_roles_json"], []))
                     if exclude_previous_role and t["assigned_role"]:
                         excluded.add(str(t["assigned_role"]).lower())
-                        eligible = _json_loads(t["eligible_roles_json"], list(SUPPORTED_ROLES))
-                        if not (set(eligible) - excluded):
+                        eligible = _json_loads(t["eligible_roles_json"], list(_active_roles()))
+                        if not ((set(eligible) & set(_active_roles())) - excluded):
                             excluded = set()
                     new_max = max(int(t["max_attempts"]), int(t["attempt"]) + 1)
                     conn.execute(
@@ -3250,7 +3320,7 @@ class TeamUpStore:
                     "summary": t["summary"],
                     "paths": _json_loads(t["paths_json"], []),
                     "dependsOn": [d for d in _json_loads(t["depends_on_json"], []) if any(f["card_id"] == d for f in failed_rows)],
-                    "eligibleRoles": _json_loads(t["eligible_roles_json"], list(SUPPORTED_ROLES)),
+                    "eligibleRoles": _json_loads(t["eligible_roles_json"], list(_active_roles())),
                     "verifyCommands": _json_loads(t["verify_commands_json"], []),
                     "verifyPythonPath": _json_loads(t["verify_python_path_json"], []),
                     "timeoutSeconds": int(t["timeout_seconds"]),
@@ -3494,8 +3564,9 @@ class TeamUpStore:
 
                 title = str(tr["display_title"] or tr["title"] or snap_task.get("title") or draft.get("title") or task_ref).strip()[:160]
                 scope = str(snap_task.get("goal") or draft.get("scope") or "").strip()
+                known_roles = _known_roles()
                 lead_role = str(snap_task.get("leadRole") or draft.get("leadRole") or "codex").strip().lower()
-                if lead_role not in SUPPORTED_ROLES:
+                if lead_role not in known_roles:
                     lead_role = "codex"
                 updated_at = str(tr["updated_at"] or snap_task.get("updatedAt") or now)
                 req_id = str(tr["request_id"] or "").strip() or None
@@ -3538,7 +3609,7 @@ class TeamUpStore:
                             (
                                 run_id, cid, idx, str(c.get("title") or cid)[:160], str(c.get("summary") or ""),
                                 _json_dumps(c.get("paths") or ["*"]), _json_dumps(c.get("dependsOn") or []),
-                                _json_dumps(c.get("eligibleRoles") or list(SUPPORTED_ROLES)),
+                                _json_dumps(c.get("eligibleRoles") or list(_active_roles())),
                                 c_status, c.get("assignedRole"), int(c.get("attempt") or 1),
                                 c.get("reasonCode"), c.get("reasonZh"), updated_at, updated_at,
                             ),
@@ -3581,7 +3652,7 @@ class TeamUpStore:
                 changed_models = False
                 for m in model_rows:
                     role = str(m["role"] or "").strip().lower()
-                    if role in SUPPORTED_ROLES and role not in defaults:
+                    if role in _known_roles() and role not in defaults:
                         defaults[role] = {"model": m["model_id"], "effort": m["effort"]}
                         counts["models"] += 1
                         changed_models = True

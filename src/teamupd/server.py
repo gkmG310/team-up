@@ -28,6 +28,7 @@ from urllib.parse import parse_qs, urlparse
 import uuid
 
 from . import ALL_ROLES, DEPLOYMENT_ID, SUPPORTED_ROLES, VERSION
+from .adapters import get_registry, reload_registry
 from .advisor import get_cached_advisor_readiness
 from .quota_bridge import QuotaAndModelBridge
 from .review_committee import (
@@ -280,32 +281,52 @@ class TeamUpApp:
         policy = self.store.get_setting("approval_policy", "auto") or "auto"
         ctrl = self.store.get_setting("control_role", "codex") or "codex"
 
+        reg = get_registry()
+        catalog = reg.hosts_catalog(clis=clis, reliability=reliability_7d)
+        visible_roles = catalog["roles"]
+        catalog_by_id = {h["id"]: h for h in catalog["hosts"]}
+        quota_prov_status = self.quota_bridge.provider_status() if hasattr(self.quota_bridge, "provider_status") else {"name": "local_quota_pool", "available": True, "degraded": False}
+
         hosts: dict[str, Any] = {}
         cli_roles: dict[str, Any] = {}
         cred_hosts: list[dict[str, Any]] = []
         configured_count = 0
         ready_count = 0
-        for role in SUPPORTED_ROLES:
+        for role in visible_roles:
             info = clis.get(role)
-            st = info.status if info else "missing"
-            if info and info.configured:
+            cat_row = catalog_by_id.get(role) or {}
+            adapter = reg.get(role)
+            st = str(cat_row.get("status") or (info.status if info else "missing"))
+            is_cfg = bool(cat_row.get("configured") if "configured" in cat_row else (info and info.configured))
+            reason_txt = str(cat_row.get("reason") if "reason" in cat_row else (info.reason if info else "未检测到 CLI"))
+            if is_cfg:
                 configured_count += 1
             if st == "ready":
                 ready_count += 1
             action_hint = "none" if st == "ready" else ("wait_cooldown" if st == "cooldown" else "install_cli")
             rel_info = reliability_7d.get(role) or {"passed": 0, "failed": 0, "total": 0, "rawRate": None, "score": 0.6667, "windowDays": 7}
+            has_override = bool(adapter and (adapter.exe_override or adapter.extra_override))
+            trust_mode = (
+                "hosts_json_override"
+                if (adapter and adapter.builtin and has_override)
+                else ("pinned_sha256" if (adapter and adapter.builtin) else "declarative_hosts_json")
+            )
             hosts[role] = {
                 "status": st,
-                "reason": info.reason if info else "未检测到 CLI",
+                "label": adapter.label if adapter else role,
+                "builtin": adapter.builtin if adapter else True,
+                "reason": reason_txt,
                 "suggestedAction": action_hint,
                 "reliability7d": rel_info,
             }
             cli_roles[role] = {
-                "configured": bool(info and info.configured),
-                "pinVerified": bool(info and info.configured),
+                "configured": is_cfg,
+                "pinVerified": bool(is_cfg and adapter and adapter.builtin and not has_override),
                 "status": st,
-                "reason": info.reason if info else "",
-                "trustMode": "pinned_sha256",
+                "label": adapter.label if adapter else role,
+                "builtin": adapter.builtin if adapter else True,
+                "reason": reason_txt,
+                "trustMode": trust_mode,
                 "availability": "cooldown" if st == "cooldown" else "on_demand",
                 "mode": "headless_cli_on_demand",
                 "cacheStrategy": "task_scoped_session_reuse",
@@ -315,12 +336,12 @@ class TeamUpApp:
             }
             cred_hosts.append({
                 "role": role,
-                "label": role,
-                "configured": bool(info and info.configured),
-                "verified": bool(info and info.configured and st in ("ready", "cooldown")),
+                "label": adapter.label if adapter else role,
+                "configured": is_cfg,
+                "verified": bool(is_cfg and st in ("ready", "cooldown")),
                 "desktopAvailable": st == "ready",
             })
-        hosts["kimiwork"] = {"status": "ready", "reason": "桌面协作端", "suggestedAction": "none"}
+        hosts["kimiwork"] = {"status": "ready", "label": "Kimi Work", "builtin": True, "reason": "桌面协作端", "suggestedAction": "none"}
 
         overall_status = "degraded" if (configured_count > 0 and ready_count == 0) else "healthy"
         lead_pins = self.lead_cli_pins() if self.enable_local_lead_cli else {}
@@ -372,7 +393,23 @@ class TeamUpApp:
                 },
                 "declarativeVerifyHooks": {"wired": True, "wiredToProduction": True, "isolatedFromCoordinator": True},
                 "usageTelemetry": {"wired": True, "storage": "local_sqlite"},
-                "quotaTelemetry": {"wired": True, "source": "local_quota_pool"},
+                "quotaTelemetry": {
+                    "wired": True,
+                    "source": "local_quota_pool",
+                    "provider": quota_prov_status.get("name", "none"),
+                    "available": bool(quota_prov_status.get("available")),
+                    "degraded": bool(quota_prov_status.get("degraded")),
+                },
+                "cliAdapters": {
+                    "wired": True,
+                    "source": "adapter_registry",
+                    "builtinCount": catalog["builtinCount"],
+                    "customCount": catalog["customCount"],
+                    "configPath": catalog["configPath"],
+                    "configLoaded": catalog["configLoaded"],
+                    "configWarnings": catalog["configWarnings"],
+                    "leadRoles": catalog["leadRoles"],
+                },
                 "providerSwitch": {"wired": False},
                 "notifySinks": {
                     "wired": True,
@@ -429,10 +466,12 @@ class TeamUpApp:
         return card
 
     def _build_binding_sessions(self) -> list[dict[str, Any]]:
-        """Report all 7 collaboration ends so the members drawer and rail badge show real state."""
+        """Report all visible collaboration ends so the members drawer and rail badge show real state."""
         clis = self.scheduler.clis()
+        visible_roles = get_registry().hosts_catalog(clis=clis)["roles"]
+        ordered_roles = tuple(dict.fromkeys((*visible_roles, "kimiwork")))
         sessions: list[dict[str, Any]] = []
-        for role in ALL_ROLES:
+        for role in ordered_roles:
             if role == "kimiwork":
                 sessions.append({
                     "id": role,
@@ -788,6 +827,26 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json({"ok": False, "code": "internal_error", "error": str(exc)[:300]}, status=500, close=True)
 
+    def _active_roles(self) -> tuple[str, ...]:
+        return get_registry().valid_roles(include_disabled=False)
+
+    def _allowed_leads(self) -> tuple[str, ...]:
+        return tuple(r for r in get_registry().lead_roles() if r in lead_router.CONTROLLERS)
+
+    def _build_host_modes_map(self) -> dict[str, dict[str, Any]]:
+        clis = self.app.scheduler.clis()
+        visible_roles = get_registry().hosts_catalog(clis=clis)["roles"]
+        return {
+            r: {
+                # v0.4.0 is CLI-only; project effective CLI mode even if legacy settings had "desktop"
+                "mode": "cli",
+                "cliReady": bool(clis.get(r) and clis[r].configured and clis[r].status == "ready"),
+                "desktopReady": False,
+                "desktopReason": f"v{VERSION} 统一使用 CLI 引擎",
+            }
+            for r in visible_roles
+        }
+
     def _dispatch_get(self, path: str, qs: dict[str, list[str]], *, is_cli: bool) -> None:
         q1 = lambda k, d="": (qs.get(k) or [d])[0]
 
@@ -829,7 +888,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/ops/rewire-status":
-            total = len(SUPPORTED_ROLES)
+            total = len(self._active_roles())
             self._send_json({
                 "ok": True,
                 "summary": {"synced": total, "total": total, "drifted": 0, "missing": 0},
@@ -1027,19 +1086,24 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "baselineAt": baseline_at or None}, close=is_cli)
             return
 
-        if path == "/api/hosts/mode":
-            modes = self.app.store.get_setting("host_modes", {}) or {}
+        if path == "/api/hosts":
             clis = self.app.scheduler.clis()
-            roles = {
-                r: {
-                    "mode": modes.get(r, "cli"),
-                    "cliReady": bool(clis.get(r) and clis[r].configured and clis[r].status == "ready"),
-                    "desktopReady": False,
-                    "desktopReason": f"v{VERSION} 统一使用 CLI 引擎",
-                }
-                for r in SUPPORTED_ROLES
-            }
-            self._send_json({"ok": True, "roles": roles}, close=is_cli)
+            try:
+                rel_7d = self.app.store.role_recent_reliability(window_days=7, use_cache=False)
+            except Exception:
+                rel_7d = {}
+            cat = get_registry().hosts_catalog(clis=clis, reliability=rel_7d)
+            q_prov = self.app.quota_bridge.provider_status() if hasattr(self.app.quota_bridge, "provider_status") else {"name": "none", "available": False, "degraded": True}
+            self._send_json({
+                "ok": True,
+                **cat,
+                "quotaProvider": q_prov,
+                "serverEpoch": self.app.server_epoch,
+            }, close=is_cli)
+            return
+
+        if path == "/api/hosts/mode":
+            self._send_json({"ok": True, "roles": self._build_host_modes_map()}, close=is_cli)
             return
 
         if path == "/api/approvals/history":
@@ -1192,6 +1256,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             title = str(spec.get("title") or body.get("title") or body.get("prompt") or "新任务").strip()[:160]
             scope = str(spec.get("scope") or body.get("scope") or "").strip()
             # Support legacy `spec.participants` and single-prompt fallback
+            active_roles = self._active_roles()
             if not cards and isinstance(spec.get("participants"), list):
                 converted = []
                 for idx, p in enumerate(spec["participants"]):
@@ -1200,13 +1265,15 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     if str(p.get("writeScope") or p.get("write_scope") or "").lower() in ("readonly", "scope:readonly"):
                         continue
                     role_name = str(p.get("role") or p.get("participant") or "").strip().lower()
+                    if role_name and role_name not in active_roles:
+                        raise StoreError("invalid_eligible_roles", f"无效或已禁用的参与角色: {role_name}", status=400)
                     p_paths = p.get("paths") or p.get("exclusivePaths") or p.get("exclusive_paths") or ["*"]
                     converted.append({
                         "cardId": str(p.get("cardId") or (f"card-{role_name}" if role_name else f"card-{idx + 1}")),
                         "title": str(p.get("title") or p.get("taskRole") or p.get("task_role") or role_name or f"card-{idx + 1}")[:120],
                         "summary": str(p.get("summary") or p.get("prompt") or p.get("taskRole") or scope or title),
                         "paths": p_paths if isinstance(p_paths, list) else [str(p_paths)],
-                        "eligibleRoles": [role_name] if role_name in SUPPORTED_ROLES else list(SUPPORTED_ROLES),
+                        "eligibleRoles": [role_name] if role_name else list(active_roles),
                         "verifyCommands": p.get("verifyCommands") or [],
                         "verifyPythonPath": p.get("verifyPythonPath") or [],
                     })
@@ -1217,9 +1284,19 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     "title": title,
                     "summary": str(body.get("prompt")).strip(),
                     "paths": ["*"],
-                    "eligibleRoles": list(SUPPORTED_ROLES),
+                    "eligibleRoles": list(active_roles),
                 }]
-            lead = str(body.get("leadRole") or spec.get("leadRole") or self.app.store.get_setting("control_role", "codex")).lower()
+            allowed_leads = self._allowed_leads()
+            explicit_lead = body.get("leadRole") or spec.get("leadRole")
+            if explicit_lead is not None and str(explicit_lead).strip():
+                lead = str(explicit_lead).strip().lower()
+                if lead not in allowed_leads:
+                    raise StoreError("invalid_controller", f"无效或已禁用的主控角色: {lead}", status=400)
+            else:
+                if not allowed_leads:
+                    raise StoreError("no_enabled_lead_controller", "当前无启用的主控角色", status=400)
+                stored_ctrl = str(self.app.store.get_setting("control_role", "codex") or "codex").strip().lower()
+                lead = stored_ctrl if stored_ctrl in allowed_leads else allowed_leads[0]
             approval_mode = str(body.get("approvalMode") or self.app.store.get_setting("approval_policy", "auto")).lower()
             base_commit = str(spec.get("baseCommit") or body.get("baseCommit") or "").strip()
             if not base_commit:
@@ -1404,7 +1481,8 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/models/default":
             role = str(body.get("role") or "").strip().lower()
-            if role not in SUPPORTED_ROLES:
+            valid_roles = get_registry().valid_roles(include_disabled=False)
+            if role not in valid_roles:
                 raise StoreError("invalid_role", f"不支持的角色: {role}")
             defaults = self.app.store.get_setting("model_defaults", {}) or {}
             model = body.get("model") if "model" in body else body.get("modelId")
@@ -1413,6 +1491,28 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self.app.store.set_setting("model_defaults", defaults)
             data = self.app.quota_bridge.get_models(force_refresh=False, defaults=defaults)
             self._send_json({"ok": True, "role": role, "modelId": model, "selectedEffort": effort, "roles": data["roles"]}, close=is_cli)
+            return
+
+        if path == "/api/hosts/reload":
+            reload_registry()
+            if not getattr(self.app.scheduler, "_custom_clis", False):
+                self.app.scheduler.refresh_clis()
+            if hasattr(self.app.quota_bridge, "invalidate_cache"):
+                self.app.quota_bridge.invalidate_cache()
+            self.app.scheduler.wake()
+            clis = self.app.scheduler.clis()
+            try:
+                rel_7d = self.app.store.role_recent_reliability(window_days=7, use_cache=False)
+            except Exception:
+                rel_7d = {}
+            cat = get_registry().hosts_catalog(clis=clis, reliability=rel_7d)
+            q_prov = self.app.quota_bridge.provider_status() if hasattr(self.app.quota_bridge, "provider_status") else {"name": "none", "available": False, "degraded": True}
+            self._send_json({
+                "ok": True,
+                **cat,
+                "quotaProvider": q_prov,
+                "serverEpoch": self.app.server_epoch,
+            }, close=is_cli)
             return
 
         if path == "/api/telemetry/baseline":
@@ -1431,12 +1531,19 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/hosts/mode":
             role = str(body.get("role") or "").strip().lower()
             mode = str(body.get("mode") or "cli").strip().lower()
-            if role not in SUPPORTED_ROLES or mode not in ("cli", "desktop"):
+            valid_roles = self._active_roles()
+            if role not in valid_roles or mode not in ("cli", "desktop"):
                 raise StoreError("invalid_host_mode", "无效的角色或模式")
+            if mode == "desktop":
+                raise StoreError(
+                    "desktop_mode_unsupported",
+                    f"v{VERSION} 统一使用 CLI 引擎，暂不支持切换为桌面端执行模式",
+                    status=400,
+                )
             modes = self.app.store.get_setting("host_modes", {}) or {}
             modes[role] = mode
             self.app.store.set_setting("host_modes", modes)
-            self._send_json({"ok": True, "role": role, "mode": mode}, close=is_cli)
+            self._send_json({"ok": True, "role": role, "mode": mode, "roles": self._build_host_modes_map()}, close=is_cli)
             return
 
         if path == "/api/policy/request":
@@ -1468,8 +1575,9 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/lead/controller/request":
             target = str(body.get("target_role") or "codex").strip().lower()
-            if target not in ("codex", "antigravity"):
-                raise StoreError("invalid_controller", f"无效的主控角色: {target}")
+            allowed_leads = self._allowed_leads()
+            if target not in allowed_leads:
+                raise StoreError("invalid_controller", f"无效或已禁用的主控角色: {target}")
             self.app.store.set_setting("control_role", target)
             req_id = f"adminreq-{uuid.uuid4().hex}"
             self.app.store.record_admin_approval(
@@ -1822,20 +1930,43 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     status=409,
                     details={"blueprintBaseCommit": stored_base, "currentHead": resolved_head},
                 )
+            active_roles = self._active_roles()
+            allowed_leads = self._allowed_leads()
             base_commit = stored_base
-            lead_role = str(stored_bp.get("leadRole") or "codex").strip().lower()
-            if lead_role not in SUPPORTED_ROLES:
-                lead_role = "codex"
+            lead_role = str(stored_bp.get("leadRole") or "").strip().lower()
+            if not lead_role or lead_role not in allowed_leads:
+                raise StoreError(
+                    "blueprint_role_unavailable",
+                    f"蓝图主控角色 {lead_role or '未知'} 已禁用或不可用，请重新生成蓝图后再提交",
+                    status=409,
+                    details={"unavailableRole": lead_role, "kind": "lead"},
+                )
             default_title = str(stored_bp.get("title") or "新任务")
             full_prompt = str(stored_bp.get("prompt") or "").strip()
             default_scope = full_prompt or str(stored_bp.get("scope") or "")
             stored_plan = stored_bp.get("plan") if isinstance(stored_bp.get("plan"), dict) else {}
             stored_ep = stored_bp.get("exclusivePaths") if isinstance(stored_bp.get("exclusivePaths"), dict) else {}
             comments = stored_bp.get("inlineComments") if isinstance(stored_bp.get("inlineComments"), list) else []
+            unavailable_workers: list[str] = []
+            for wr_raw, ep_raw in stored_ep.items():
+                wr = str(wr_raw or "").strip().lower()
+                if not wr or wr == lead_role:
+                    continue
+                if not _normalize_exclusive_paths(ep_raw):
+                    continue
+                if wr not in active_roles:
+                    unavailable_workers.append(wr)
+            if unavailable_workers:
+                raise StoreError(
+                    "blueprint_role_unavailable",
+                    f"蓝图执行角色已禁用或不可用（{', '.join(unavailable_workers)}），请重新生成或调整蓝图后再提交",
+                    status=409,
+                    details={"unavailableRoles": unavailable_workers, "kind": "worker"},
+                )
             cards = []
             for wr_raw, ep_raw in stored_ep.items():
                 wr = str(wr_raw or "").strip().lower()
-                if not wr or wr == lead_role or wr not in SUPPORTED_ROLES:
+                if not wr or wr == lead_role:
                     continue
                 ep_paths = _normalize_exclusive_paths(ep_raw)
                 if not ep_paths:
@@ -1885,10 +2016,19 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 "inlineComments": list(comments),
             }
         else:
+            active_roles = self._active_roles()
+            allowed_leads = self._allowed_leads()
             base_commit = str(body.get("baseCommit") or "").strip() or resolved_head
-            lead_role = str(body.get("leadRole") or self.app.store.get_setting("control_role", "codex") or "codex").strip().lower()
-            if lead_role not in SUPPORTED_ROLES:
-                lead_role = "codex"
+            raw_lead_prop = body.get("leadRole")
+            if raw_lead_prop is not None and str(raw_lead_prop).strip():
+                lead_role = str(raw_lead_prop).strip().lower()
+                if lead_role not in allowed_leads:
+                    raise StoreError("invalid_controller", f"无效或已禁用的主控角色: {lead_role}", status=400)
+            else:
+                if not allowed_leads:
+                    raise StoreError("no_enabled_lead_controller", "当前无启用的主控角色", status=400)
+                stored_ctrl = str(self.app.store.get_setting("control_role", "codex") or "codex").strip().lower()
+                lead_role = stored_ctrl if stored_ctrl in allowed_leads else allowed_leads[0]
             raw_cards = body.get("cards") or []
             cards = list(raw_cards) if isinstance(raw_cards, list) else []
             if not cards:
@@ -1923,13 +2063,16 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         explicit_paths = ex_map.get(r_norm) or list(ex_list)
                         is_implicit_wildcard = not explicit_paths
                         card_paths = explicit_paths if explicit_paths else ["*"]
+                        if r_norm not in active_roles:
+                            err_code = "invalid_bakeoff_participants" if task_kind == "bakeoff" else "invalid_eligible_roles"
+                            raise StoreError(err_code, f"无效或已禁用的执行角色: {r_norm}", status=400)
                         cid = f"card-{r_norm}"
                         card_obj: dict[str, Any] = {
                             "cardId": cid,
                             "title": desc_text[:120],
                             "summary": desc_text or str(body.get("scope") or body.get("title") or ""),
                             "paths": card_paths,
-                            "eligibleRoles": [r_norm] if r_norm in SUPPORTED_ROLES else list(SUPPORTED_ROLES),
+                            "eligibleRoles": [r_norm],
                         }
                         if is_implicit_wildcard and prev_card_ids:
                             card_obj["dependsOn"] = list(prev_card_ids)
@@ -1949,13 +2092,16 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         explicit_paths = _normalize_exclusive_paths(p.get("exclusive_paths")) or ex_map.get(part) or list(ex_list)
                         is_implicit_wildcard = not explicit_paths
                         p_paths = explicit_paths if explicit_paths else ["*"]
+                        if part and part not in active_roles:
+                            err_code = "invalid_bakeoff_participants" if task_kind == "bakeoff" else "invalid_eligible_roles"
+                            raise StoreError(err_code, f"无效或已禁用的执行角色: {part}", status=400)
                         cid = f"card-{i + 1}"
                         card_obj = {
                             "cardId": cid,
                             "title": str(p.get("task_role") or part or cid)[:120],
                             "summary": str(p.get("task_role") or body.get("scope") or body.get("title") or ""),
                             "paths": p_paths,
-                            "eligibleRoles": [part] if part in SUPPORTED_ROLES else list(SUPPORTED_ROLES),
+                            "eligibleRoles": [part] if part else list(active_roles),
                         }
                         if is_implicit_wildcard and prev_card_ids:
                             card_obj["dependsOn"] = list(prev_card_ids)
@@ -1971,7 +2117,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     "title": str(body.get("title") or "新任务")[:120],
                     "summary": str(body.get("scope") or body.get("title") or ""),
                     "paths": ["*"],
-                    "eligibleRoles": list(SUPPORTED_ROLES),
+                    "eligibleRoles": list(active_roles),
                 }]
 
             if task_kind == "bakeoff":
@@ -2083,14 +2229,17 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         if mode not in ("discuss", "bakeoff"):
             raise StoreError("invalid_discuss_mode", "mode 仅支持 discuss 或 bakeoff", status=400)
 
+        allowed_leads = self._allowed_leads()
         raw_lead = body.get("lead_role", body.get("leadRole"))
         if raw_lead is not None and str(raw_lead).strip() != "":
             selected_lead = str(raw_lead).strip().lower()
-            if selected_lead not in lead_router.CONTROLLERS:
-                raise StoreError("invalid_lead_role", f"不支持的主控角色: {selected_lead}", status=400)
+            if selected_lead not in allowed_leads:
+                raise StoreError("invalid_lead_role", f"不支持或已禁用的主控角色: {selected_lead}", status=400)
         else:
+            if not allowed_leads:
+                raise StoreError("no_enabled_lead_controller", "当前无启用的主控角色", status=400)
             stored_ctrl = str(self.app.store.get_setting("control_role", "codex") or "codex").strip().lower()
-            selected_lead = stored_ctrl if stored_ctrl in lead_router.CONTROLLERS else "codex"
+            selected_lead = stored_ctrl if stored_ctrl in allowed_leads else allowed_leads[0]
 
         raw_messages = body.get("messages")
         raw_prompt = body.get("prompt")
@@ -2133,13 +2282,14 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 raise StoreError("project_id_mismatch", "任务与所属项目不匹配", status=409)
             task_ref = detail["taskRef"]
 
-        worker_roles = tuple(r for r in lead_router._worker_roles_for_lead(selected_lead) if r in SUPPORTED_ROLES)
+        active_roles = self._active_roles()
+        worker_roles = tuple(r for r in active_roles if r != selected_lead)
         raw_pref = body.get("preferred_roles", body.get("preferredRoles"))
         preferred_roles: list[str] | None = None
         if raw_pref is not None:
             if (
                 not isinstance(raw_pref, list)
-                or len(raw_pref) > len(lead_router.ROLES) * 2
+                or len(raw_pref) > max(len(lead_router.ROLES), len(active_roles)) * 2
                 or any(not isinstance(r, str) or r.strip().lower() not in worker_roles for r in raw_pref)
             ):
                 raise StoreError("invalid_preferred_roles", "preferred_roles 包含无效角色", status=400)
@@ -2548,7 +2698,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                             discussion_state=effective_prior,
                             deadline=req_deadline,
                             timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, budget),
-                            allowed_roles=SUPPORTED_ROLES,
+                            allowed_roles=active_roles,
                             on_event=_on_stream_ev,
                             cancelled=lambda: worker_cancelled.is_set() or _socket_peer_closed(),
                         )
@@ -2741,7 +2891,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     discussion_state=effective_prior,
                     deadline=req_deadline,
                     timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, budget),
-                    allowed_roles=SUPPORTED_ROLES,
+                    allowed_roles=active_roles,
                 )
             except TimeoutError:
                 _record_timeout(send_http=True)
@@ -2846,14 +2996,17 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         if not proj:
             raise StoreError("project_not_found", f"项目不存在: {pid}", status=404)
 
+        allowed_leads = self._allowed_leads()
         has_lead, raw_lead = _pick_alias(body, "leadRole", "lead_role", code="invalid_lead_role")
         if has_lead and str(raw_lead).strip() != "":
             selected_lead = str(raw_lead).strip().lower()
-            if selected_lead not in lead_router.CONTROLLERS:
-                raise StoreError("invalid_lead_role", f"不支持的主控角色: {selected_lead}", status=400)
+            if selected_lead not in allowed_leads:
+                raise StoreError("invalid_lead_role", f"不支持或已禁用的主控角色: {selected_lead}", status=400)
         else:
+            if not allowed_leads:
+                raise StoreError("no_enabled_lead_controller", "当前无启用的主控角色", status=400)
             stored_ctrl = str(self.app.store.get_setting("control_role", "codex") or "codex").strip().lower()
-            selected_lead = stored_ctrl if stored_ctrl in lead_router.CONTROLLERS else "codex"
+            selected_lead = stored_ctrl if stored_ctrl in allowed_leads else allowed_leads[0]
 
         has_sid, raw_sid = _pick_alias(body, "strategyId", "strategy_id", code="invalid_strategy_id")
         strategy_id = str(raw_sid).strip().lower() if has_sid and str(raw_sid).strip() != "" else None
@@ -2887,7 +3040,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 quotas=self.app.live_lead_quotas(),
                 models=models_snap,
                 allow_zcode=True,
-                allowed_roles=SUPPORTED_ROLES,
+                allowed_roles=self._active_roles(),
                 repo_root=ws_path,
             )
         except ValueError as exc:
@@ -2949,6 +3102,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         proj_for_bp = self.app.store.get_project(str(pre_bp.get("projectId") or "")) if isinstance(pre_bp, dict) else None
         ws_path = Path(proj_for_bp["workspace_path"]) if proj_for_bp and proj_for_bp.get("workspace_path") else None
 
+        if raw_lead is not None and str(raw_lead).strip() != "":
+            if str(raw_lead).strip().lower() not in self._allowed_leads():
+                raise StoreError("invalid_lead_role", f"不支持或已禁用的主控角色: {raw_lead}", status=400)
+
         def _apply(cur_bp: dict[str, Any]) -> dict[str, Any]:
             try:
                 updated = lead_router.revise_blueprint(
@@ -2959,7 +3116,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     inline_comments=raw_comments,
                     mutations=raw_mutations,
                     models=models_snap,
-                    allowed_roles=SUPPORTED_ROLES,
+                    allowed_roles=self._active_roles(),
                     allow_zcode=True,
                     repo_root=ws_path,
                 )
@@ -3030,16 +3187,20 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         if not (isinstance(bakeoff_meta, dict) and bakeoff_meta.get("enabled") is True):
             raise StoreError("not_a_bakeoff_task", "该任务不是多端比稿任务", status=409)
 
+        allowed_leads = self._allowed_leads()
         raw_lead = body.get("lead_role", body.get("leadRole"))
         if raw_lead is not None and str(raw_lead).strip() != "":
             lead_role = str(raw_lead).strip().lower()
-            if lead_role not in lead_router.CONTROLLERS:
-                raise StoreError("invalid_lead_role", f"不支持的主控角色: {lead_role}", status=400)
+            if lead_role not in allowed_leads:
+                raise StoreError("invalid_lead_role", f"不支持或已禁用的主控角色: {lead_role}", status=400)
         else:
-            dl = str(detail.get("leadRole") or "codex").strip().lower()
-            lead_role = dl if dl in lead_router.CONTROLLERS else "codex"
+            if not allowed_leads:
+                raise StoreError("no_enabled_lead_controller", "当前无启用的主控角色", status=400)
+            dl = str(detail.get("leadRole") or allowed_leads[0]).strip().lower()
+            lead_role = dl if dl in allowed_leads else allowed_leads[0]
 
-        worker_roles = lead_router._worker_roles_for_lead(lead_role)
+        active_roles = self._active_roles()
+        worker_roles = tuple(r for r in active_roles if r != lead_role)
         raw_roles = body.get("roles")
         requested_roles: list[str] | None = None
         if raw_roles is not None:
@@ -3134,6 +3295,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 deadline=req_deadline,
                 timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, max(0.05, req_deadline - time.monotonic())),
                 lead_role=lead_role,
+                allowed_roles=active_roles,
             )
         except TimeoutError:
             try:

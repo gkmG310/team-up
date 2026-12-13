@@ -1,12 +1,25 @@
-"""Team Up v0.3.x — Lean local-first multi-agent orchestrator daemon."""
+"""Team Up v0.4.x — Lean local-first multi-agent orchestrator daemon with pluggable CLI adapters."""
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
-VERSION = "0.3.4"
+VERSION = "0.4.0"
 DEPLOYMENT_ID = f"TEAMUP-V{VERSION.replace('.', '')}-LOCAL"
 DEFAULT_PORT = 8766
-DEFAULT_DATA_ROOT = Path(os.environ.get("TEAMUP_DATA_ROOT") or r"D:\Teamup\data")
+
+
+def _resolve_default_data_root() -> Path:
+    env_root = str(os.environ.get("TEAMUP_DATA_ROOT") or "").strip()
+    if env_root:
+        return Path(env_root).expanduser()
+    legacy_win = Path(r"D:\Teamup\data")
+    if os.name == "nt" and legacy_win.exists():
+        return legacy_win
+    return Path.home() / ".teamup" / "data"
+
+
+DEFAULT_DATA_ROOT = _resolve_default_data_root()
+# Core built-in roles kept for backwards compatibility; dynamic role validation uses `adapters.get_registry()`.
 SUPPORTED_ROLES = ("codex", "antigravity", "opencode", "kimicode", "zcode", "dsh")
 ALL_ROLES = SUPPORTED_ROLES + ("kimiwork",)

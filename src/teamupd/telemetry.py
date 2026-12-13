@@ -13,6 +13,7 @@ import sqlite3
 from typing import Any, Iterable
 
 from . import SUPPORTED_ROLES
+from .adapters import get_registry
 from trisession.readable_diff import redact_secrets_only
 
 
@@ -604,7 +605,13 @@ def _build_from_conn(
         elif row["status"] in ("failed_exhausted", "blocked_failed", "cancelled"):
             failed_tasks[key] = row
 
-    hosts: dict[str, dict[str, Any]] = {role: _new_host(role) for role in SUPPORTED_ROLES}
+    reg = get_registry()
+    extra_roles = [
+        a.role for a in reg.all_adapters(include_disabled=False)
+        if not a.builtin
+    ]
+    reg_roles = tuple(dict.fromkeys((*SUPPORTED_ROLES, *extra_roles)))
+    hosts: dict[str, dict[str, Any]] = {role: _new_host(role) for role in reg_roles}
     infra_interrupted_count = 0
     for row in active_dispatches:
         role = _clean_token(row["role"] or "unknown", 32, lower=True) or "unknown"
@@ -1090,7 +1097,7 @@ def _build_from_conn(
     severity_rank = {"high": 0, "medium": 1, "low": 2}
     breakpoints.sort(key=lambda item: (severity_rank[item["severity"]], item["code"]))
 
-    core_order = {role: index for index, role in enumerate(SUPPORTED_ROLES)}
+    core_order = {role: index for index, role in enumerate(reg_roles)}
     host_reliability = []
     for role in sorted(hosts, key=lambda item: (core_order.get(item, len(core_order)), item)):
         host = hosts[role]

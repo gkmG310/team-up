@@ -565,6 +565,13 @@ main { padding: 16px 0 32px; }
 .agent-avatar.is-agent-lead {
   background: var(--surface); border: 1px solid var(--line-strong);
 }
+.agent-avatar.is-custom-badge {
+  background: var(--surface); border: 1px solid var(--line-strong);
+  color: var(--ink); font-family: var(--mono); font-weight: 600;
+  font-size: 11px; line-height: 1; letter-spacing: 0.02em; text-transform: uppercase;
+}
+.agent-avatar.is-sm.is-custom-badge { font-size: 9px; }
+.agent-avatar.is-xs.is-custom-badge { font-size: 8px; }
 .agent-avatar.is-lg.is-agent-lead .icon { width: 18px; height: 18px; }
 .agent-avatar.is-md.is-agent-lead .icon { width: 16px; height: 16px; }
 .agent-avatar.is-sm.is-agent-lead .icon { width: 12px; height: 12px; }

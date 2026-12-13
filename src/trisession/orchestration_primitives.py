@@ -55,12 +55,21 @@ def _items(value: object, limit: int) -> list:
     return value[:limit] if isinstance(value, list) else []
 
 
-def _context(snapshot: Mapping) -> tuple[str, dict[str, dict], str]:
+def _context(snapshot: Mapping, *, extra_roles: Iterable[str] | None = None) -> tuple[str, dict[str, dict], str]:
     try:
         from .snapshot import SHARED_ROLE_NAMES
         known_roles = set(SHARED_ROLE_NAMES) | _DEFAULT_ROLE_NAMES
     except ImportError:
-        known_roles = _DEFAULT_ROLE_NAMES
+        known_roles = set(_DEFAULT_ROLE_NAMES)
+    try:
+        from teamupd.adapters import get_registry
+        known_roles |= set(get_registry().valid_roles(include_disabled=True))
+    except Exception:
+        pass
+    if extra_roles:
+        for r in extra_roles:
+            if isinstance(r, str) and r.strip():
+                known_roles.add(r.strip().lower())
 
     task_ref = _ref(_TASK_REF, _map(snapshot.get("task")).get("id"))
     if not task_ref:
@@ -100,9 +109,9 @@ def _context(snapshot: Mapping) -> tuple[str, dict[str, dict], str]:
     return task_ref, branches, policy
 
 
-def handoff(snapshot: Mapping, role: str) -> dict:
+def handoff(snapshot: Mapping, role: str, *, extra_roles: Iterable[str] | None = None) -> dict:
     """Compose a role-specific five-part handoff using the current public attempt."""
-    task_ref, branches, policy = _context(snapshot)
+    task_ref, branches, policy = _context(snapshot, extra_roles=extra_roles)
     if not isinstance(role, str) or role not in branches:
         raise ValueError("handoff target must be a participating role")
     target = branches[role]
