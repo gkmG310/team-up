@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -64,6 +65,633 @@ class HostCliInfo:
     status: str = "missing"
     reason: str = ""
     extra: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class UsageRecord:
+    """Honest per-call (or session-summary) model usage record without storing prompt/secret bodies."""
+    call_id: str = "call-1"
+    turn: int = 1
+    role: str = ""
+    model: str = ""
+    purpose: str = "implement"
+    input_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    output_tokens: int | None = None
+    input_includes_cache: bool | None = None
+    is_cumulative: bool = False
+    granularity: str = "call"  # "call" | "session_summary" | "unknown"
+    source: str = "unknown"    # "cli_jsonl" | "api_receipt" | "calibrated" | "unknown"
+    precision: str = "unknown"  # "exact" | "estimated" | "unknown"
+    cost_amount: float | None = None
+    cost_currency: str = ""
+    forward_bytes: int | None = None
+    unknown_reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "callId": self.call_id,
+            "turn": int(self.turn),
+            "role": self.role,
+            "model": self.model,
+            "purpose": self.purpose,
+            "inputTokens": self.input_tokens,
+            "cacheReadTokens": self.cache_read_tokens,
+            "cacheWriteTokens": self.cache_write_tokens,
+            "outputTokens": self.output_tokens,
+            "inputIncludesCache": self.input_includes_cache,
+            "isCumulative": bool(self.is_cumulative),
+            "granularity": self.granularity,
+            "source": self.source,
+            "precision": self.precision,
+            "costAmount": self.cost_amount,
+            "costCurrency": self.cost_currency,
+            "forwardBytes": self.forward_bytes,
+            "unknownReason": self.unknown_reason,
+        }
+
+
+def _strict_nonneg_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int) and val >= 0:
+        return val
+    return None
+
+
+def _strict_nonneg_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        if math.isfinite(f) and f >= 0.0:
+            return f
+    return None
+
+
+def _sanitize_usage_meta(val: Any, max_len: int = 80) -> str:
+    txt = redact_secrets_only(str(val or "").strip()).replace("\r", " ").replace("\n", " ")
+    return txt[:max_len]
+
+
+def extract_usage_from_jsonl_events(
+    events: list[dict[str, Any]],
+    *,
+    role: str,
+    model: str = "",
+    purpose: str = "implement",
+    forward_bytes: int | None = None,
+) -> list[UsageRecord]:
+    """Extract deduplicated per-call usage from JSONL CLI events; never coerces missing/conflicting fields to 0."""
+    by_key: dict[tuple[str, int], UsageRecord] = {}
+    turn_seq = 0
+    has_per_call = False
+    _CALL_COMPLETE_TYPES = frozenset(("turn.completed", "turn_completed", "message_stop", "response.completed"))
+    open_anthropic_msg_has_usage = False
+    # Pass 1: parse & deduplicate by (call_id, turn_no) BEFORE computing cumulative deltas,
+    # so replayed events (e.g. a, b, b, c) never corrupt cumulative baselines.
+    raw_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    call_id_to_turn: dict[str, int] = {}
+
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        ev_type = str(ev.get("type") or "").strip().lower()
+        usage = ev.get("usage")
+        if not isinstance(usage, dict):
+            msg = ev.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+                usage = msg.get("usage")
+            else:
+                resp_obj = ev.get("response")
+                if isinstance(resp_obj, dict) and isinstance(resp_obj.get("usage"), dict):
+                    usage = resp_obj.get("usage")
+                else:
+                    result = ev.get("result")
+                    if isinstance(result, dict) and isinstance(result.get("usage"), dict):
+                        usage = result.get("usage")
+
+        raw_call_id = _sanitize_usage_meta(
+            ev.get("call_id")
+            or ev.get("callId")
+            or ev.get("turn_id")
+            or ev.get("response_id")
+            or (ev.get("response", {}).get("id") if isinstance(ev.get("response"), dict) else "")
+            or ev.get("message_id")
+            or (ev.get("message", {}).get("id") if isinstance(ev.get("message"), dict) else "")
+            or "",
+            64,
+        )
+
+        # Even if a call-completion event omits `usage`, record it as an explicit unknown call so coverage X/Y stays honest!
+        if not isinstance(usage, dict):
+            if ev_type == "message_stop" and open_anthropic_msg_has_usage:
+                open_anthropic_msg_has_usage = False
+                continue
+            if ev_type in _CALL_COMPLETE_TYPES:
+                if ev_type == "message_stop":
+                    open_anthropic_msg_has_usage = False
+                raw_turn_u = ev.get("turn")
+                if isinstance(raw_turn_u, int) and not isinstance(raw_turn_u, bool) and raw_turn_u > 0:
+                    t_no = raw_turn_u
+                elif raw_call_id and raw_call_id in call_id_to_turn:
+                    t_no = call_id_to_turn[raw_call_id]
+                else:
+                    turn_seq += 1
+                    t_no = turn_seq
+                c_id = raw_call_id or f"turn-{t_no}"
+                if raw_call_id:
+                    call_id_to_turn.setdefault(raw_call_id, t_no)
+                if (c_id, t_no) not in raw_by_key:
+                    raw_by_key[(c_id, t_no)] = {
+                        "call_id": c_id,
+                        "turn": t_no,
+                        "model": _sanitize_usage_meta(ev.get("model") or model or "", 80),
+                        "is_session_summary": False,
+                        "ev_is_cumulative": bool(ev.get("is_cumulative") is True or ev.get("cumulative") is True),
+                        "ev_type": ev_type,
+                        "total_input": None,
+                        "cache_read": None,
+                        "cache_write": None,
+                        "output_tokens": None,
+                        "input_includes_cache": None,
+                        "raw_cost": None,
+                        "currency": "",
+                        "unknown_reason": "usage_missing_on_call",
+                        "missing_usage_dict": True,
+                    }
+                    has_per_call = True
+            continue
+        if ev_type in ("message_start", "message_delta"):
+            open_anthropic_msg_has_usage = True
+        elif ev_type == "message_stop":
+            open_anthropic_msg_has_usage = False
+
+        is_delta = "delta" in ev_type
+        is_session_summary = bool(
+            ev.get("session_summary") is True
+            or ev.get("is_session_summary") is True
+            or ev_type in ("session.summary", "session_summary")
+            or (ev_type == "result" and (
+                has_per_call
+                or (isinstance(ev.get("num_turns"), int) and not isinstance(ev.get("num_turns"), bool))
+                or bool(ev.get("is_cumulative"))
+            ))
+        )
+        raw_turn = ev.get("turn")
+        if isinstance(raw_turn, int) and not isinstance(raw_turn, bool) and raw_turn > 0:
+            turn_no = raw_turn
+        else:
+            if is_session_summary:
+                turn_no = max(1, turn_seq)
+            elif raw_call_id:
+                if raw_call_id in call_id_to_turn:
+                    turn_no = call_id_to_turn[raw_call_id]
+                else:
+                    turn_no = max(1, turn_seq) if turn_seq > 0 else 1
+            elif is_delta:
+                turn_no = max(1, turn_seq) if turn_seq > 0 else 1
+            else:
+                turn_seq += 1
+                turn_no = turn_seq
+        call_id = raw_call_id or ("session-summary" if is_session_summary else f"turn-{turn_no}")
+        if raw_call_id and not is_session_summary:
+            call_id_to_turn[raw_call_id] = turn_no
+
+        ev_model = _sanitize_usage_meta(
+            ev.get("model")
+            or (ev.get("message", {}).get("model") if isinstance(ev.get("message"), dict) else "")
+            or model
+            or "",
+            80,
+        )
+
+        # Detect Anthropic-style vs OpenAI-style token accounting explicitly.
+        # Inspect BOTH input_tokens_details and prompt_tokens_details independently (never short-circuit with `or`).
+        has_anthropic_cache = (
+            "cache_read_input_tokens" in usage
+            or "cache_creation_input_tokens" in usage
+        )
+        in_details = usage.get("input_tokens_details")
+        pr_details = usage.get("prompt_tokens_details")
+        has_openai_cache = (
+            "cached_input_tokens" in usage
+            or "cached_tokens" in usage
+            or (isinstance(in_details, dict) and "cached_tokens" in in_details)
+            or (isinstance(pr_details, dict) and "cached_tokens" in pr_details)
+        )
+
+        raw_cost = _strict_nonneg_float(
+            ev.get("total_cost_usd")
+            if ev.get("total_cost_usd") is not None
+            else (usage.get("cost_amount") if usage.get("cost_amount") is not None else usage.get("cost_usd"))
+        )
+        currency = _sanitize_usage_meta(
+            ev.get("cost_currency")
+            or usage.get("cost_currency")
+            or ("USD" if (ev.get("total_cost_usd") is not None or usage.get("cost_usd") is not None) else ""),
+            12,
+        ).upper()
+        if raw_cost is None:
+            currency = ""
+
+        ev_is_cumulative = bool(ev.get("is_cumulative") is True or ev.get("cumulative") is True)
+
+        if has_anthropic_cache and has_openai_cache:
+            raw_by_key[(call_id, turn_no)] = {
+                "call_id": call_id,
+                "turn": turn_no,
+                "model": ev_model,
+                "is_session_summary": is_session_summary,
+                "ev_is_cumulative": ev_is_cumulative,
+                "ev_type": ev_type,
+                "total_input": None,
+                "cache_read": None,
+                "cache_write": None,
+                "output_tokens": None,
+                "input_includes_cache": None,
+                "raw_cost": raw_cost,
+                "currency": currency,
+                "unknown_reason": "contradictory_usage_schema",
+                "missing_usage_dict": False,
+            }
+            if not is_session_summary:
+                has_per_call = True
+            continue
+
+        total_input: int | None = None
+        cache_read: int | None = None
+        cache_write: int | None = None
+        output_tokens = _strict_nonneg_int(
+            usage.get("output_tokens") if "output_tokens" in usage else usage.get("completion_tokens")
+        )
+        input_includes_cache: bool | None = None
+        unknown_reason = ""
+
+        if has_anthropic_cache:
+            base_in = _strict_nonneg_int(usage.get("input_tokens"))
+            c_read = _strict_nonneg_int(usage.get("cache_read_input_tokens"))
+            # Explicit null or invalid cache_creation_input_tokens MUST NOT be coerced to 0!
+            has_c_write_key = "cache_creation_input_tokens" in usage
+            c_write = _strict_nonneg_int(usage.get("cache_creation_input_tokens"))
+            if base_in is None or c_read is None:
+                unknown_reason = "missing_anthropic_input_or_cache_read"
+            elif has_c_write_key and c_write is None:
+                unknown_reason = "invalid_or_null_anthropic_cache_creation"
+            else:
+                # Anthropic docs: total input = uncached input_tokens + cache_read + cache_creation
+                total_input = base_in + c_read + (c_write or 0)
+                cache_read = c_read
+                cache_write = c_write
+                input_includes_cache = False
+        else:
+            in_candidates: list[int | None] = []
+            if "input_tokens" in usage:
+                in_candidates.append(_strict_nonneg_int(usage.get("input_tokens")))
+            if "prompt_tokens" in usage:
+                in_candidates.append(_strict_nonneg_int(usage.get("prompt_tokens")))
+            raw_in: int | None = None
+            if in_candidates:
+                if any(v is None for v in in_candidates):
+                    unknown_reason = "missing_input_tokens"
+                elif len(set(in_candidates)) > 1:
+                    unknown_reason = "contradictory_input_token_fields"
+                else:
+                    raw_in = in_candidates[0]
+
+            # Check ALL present OpenAI cached-token aliases independently (never silently ignore conflicting details!)
+            cached_candidates: list[int | None] = []
+            if "cached_input_tokens" in usage:
+                cached_candidates.append(_strict_nonneg_int(usage.get("cached_input_tokens")))
+            if "cached_tokens" in usage:
+                cached_candidates.append(_strict_nonneg_int(usage.get("cached_tokens")))
+            if isinstance(in_details, dict) and "cached_tokens" in in_details:
+                cached_candidates.append(_strict_nonneg_int(in_details.get("cached_tokens")))
+            if isinstance(pr_details, dict) and "cached_tokens" in pr_details:
+                cached_candidates.append(_strict_nonneg_int(pr_details.get("cached_tokens")))
+
+            raw_cached: int | None = None
+            if not unknown_reason and cached_candidates:
+                if any(v is None for v in cached_candidates):
+                    unknown_reason = "invalid_cached_token_field"
+                elif len(set(cached_candidates)) > 1:
+                    unknown_reason = "contradictory_cached_token_fields"
+                else:
+                    raw_cached = cached_candidates[0]
+
+            if unknown_reason:
+                if raw_in is not None and unknown_reason in ("contradictory_cached_token_fields", "invalid_cached_token_field"):
+                    total_input = raw_in
+            elif raw_in is None:
+                unknown_reason = "missing_input_tokens"
+            elif raw_cached is None:
+                total_input = raw_in
+                cache_read = None
+                input_includes_cache = True
+                unknown_reason = "cache_read_not_reported"
+            elif raw_cached > raw_in:
+                unknown_reason = "invalid_usage_bounds"
+            else:
+                total_input = raw_in
+                cache_read = raw_cached
+                input_includes_cache = True
+
+        # Streaming final frame vs final receipt with same (call_id, turn): overwrite in-place before delta pass.
+        raw_by_key[(call_id, turn_no)] = {
+            "call_id": call_id,
+            "turn": turn_no,
+            "model": ev_model,
+            "is_session_summary": is_session_summary,
+            "ev_is_cumulative": ev_is_cumulative,
+            "ev_type": ev_type,
+            "total_input": total_input,
+            "cache_read": cache_read,
+            "cache_write": cache_write,
+            "output_tokens": output_tokens,
+            "input_includes_cache": input_includes_cache,
+            "raw_cost": raw_cost,
+            "currency": currency,
+            "unknown_reason": unknown_reason,
+            "missing_usage_dict": False,
+        }
+        if not is_session_summary:
+            has_per_call = True
+
+    # Pass 2: compute independent per-metric running totals & cumulative deltas on deduplicated call sequence.
+    # Uses Decimal for cost accumulation/deltas so micro-costs (e.g. $0.0000124) never accumulate rounding drift!
+    from decimal import Decimal, InvalidOperation
+
+    def _to_dec(val: float | None) -> Decimal | None:
+        if val is None:
+            return None
+        try:
+            return Decimal(str(val))
+        except (InvalidOperation, ValueError):
+            return None
+
+    seen_any_call = False
+    acc_in: int | None = None
+    in_broken = False
+    acc_cr: int | None = None
+    cr_broken = False
+    acc_cw: int | None = None
+    cw_broken = False
+    acc_out: int | None = None
+    out_broken = False
+    acc_cost: Decimal | None = None
+    acc_cur = ""
+    cost_broken = False
+
+    for key, item in raw_by_key.items():
+        is_session_summary = bool(item["is_session_summary"])
+        ev_is_cumulative = bool(item["ev_is_cumulative"])
+        total_input = item["total_input"]
+        cache_read = item["cache_read"]
+        cache_write = item["cache_write"]
+        output_tokens = item["output_tokens"]
+        raw_cost = item["raw_cost"]
+        currency = str(item["currency"] or "")
+        unknown_reason = str(item["unknown_reason"] or "")
+
+        if not is_session_summary:
+            if item.get("missing_usage_dict"):
+                if seen_any_call:
+                    in_broken = True
+                    cr_broken = True
+                    cw_broken = True
+                    out_broken = True
+                    cost_broken = True
+                else:
+                    seen_any_call = True
+                    in_broken = True
+                    cr_broken = True
+                    cw_broken = True
+                    out_broken = True
+                    cost_broken = True
+            elif not ev_is_cumulative:
+                # Incremental call: advance running totals for any future cumulative receipt in the same scope!
+                seen_any_call = True
+                if total_input is not None and not in_broken:
+                    acc_in = (acc_in or 0) + total_input
+                else:
+                    in_broken = True
+                if cache_read is not None and not cr_broken:
+                    acc_cr = (acc_cr or 0) + cache_read
+                else:
+                    cr_broken = True
+                if cache_write is not None and not cw_broken:
+                    acc_cw = (acc_cw or 0) + cache_write
+                elif acc_cw is not None:
+                    cw_broken = True
+                if output_tokens is not None and not out_broken:
+                    acc_out = (acc_out or 0) + output_tokens
+                elif acc_out is not None:
+                    out_broken = True
+                if raw_cost is not None and currency:
+                    dec_raw = _to_dec(raw_cost)
+                    if dec_raw is not None and not cost_broken:
+                        if acc_cost is None:
+                            acc_cost = dec_raw
+                            acc_cur = currency
+                        elif currency == acc_cur:
+                            acc_cost = acc_cost + dec_raw
+                        else:
+                            cost_broken = True
+                    elif dec_raw is None:
+                        cost_broken = True
+                else:
+                    cost_broken = True
+            else:
+                # Cumulative call: subtract running accounted totals (from all prior cumulative + incremental calls)
+                if not seen_any_call:
+                    seen_any_call = True
+                    if total_input is not None:
+                        acc_in = total_input
+                    else:
+                        in_broken = True
+                    if cache_read is not None:
+                        acc_cr = cache_read
+                    else:
+                        cr_broken = True
+                    if cache_write is not None:
+                        acc_cw = cache_write
+                    if output_tokens is not None:
+                        acc_out = output_tokens
+                    if raw_cost is not None and currency:
+                        dec_raw0 = _to_dec(raw_cost)
+                        if dec_raw0 is not None:
+                            acc_cost = dec_raw0
+                            acc_cur = currency
+                        else:
+                            cost_broken = True
+                    else:
+                        cost_broken = True
+                else:
+                    # Independent input delta
+                    if total_input is None:
+                        in_broken = True
+                    elif in_broken:
+                        acc_in = total_input
+                        in_broken = False
+                        total_input = None
+                        unknown_reason = unknown_reason or "cumulative_input_gap"
+                    elif acc_in is not None:
+                        d_in = total_input - acc_in
+                        if d_in >= 0:
+                            acc_in = total_input
+                            total_input = d_in
+                        else:
+                            total_input = None
+                            in_broken = True
+                            unknown_reason = unknown_reason or "ambiguous_cumulative_scope"
+
+                    # Independent cache_read delta (missing mid-stream breaks cache_read baseline without corrupting cost!)
+                    if cache_read is None:
+                        cr_broken = True
+                    elif cr_broken:
+                        acc_cr = cache_read
+                        cr_broken = False
+                        cache_read = None
+                        unknown_reason = unknown_reason or "cumulative_cache_read_gap"
+                    elif acc_cr is not None:
+                        d_cr = cache_read - acc_cr
+                        if d_cr >= 0 and (total_input is None or d_cr <= total_input):
+                            acc_cr = cache_read
+                            cache_read = d_cr
+                        else:
+                            cache_read = None
+                            cr_broken = True
+                            unknown_reason = unknown_reason or "ambiguous_cumulative_scope"
+
+                    # Independent cache_write delta
+                    if cache_write is None:
+                        if acc_cw is not None:
+                            cw_broken = True
+                    elif cw_broken:
+                        acc_cw = cache_write
+                        cw_broken = False
+                        cache_write = None
+                    elif acc_cw is not None:
+                        d_cw = cache_write - acc_cw
+                        if d_cw >= 0:
+                            acc_cw = cache_write
+                            cache_write = d_cw
+                        else:
+                            cache_write = None
+                            cw_broken = True
+                            unknown_reason = unknown_reason or "ambiguous_cumulative_scope"
+                    else:
+                        acc_cw = cache_write
+
+                    # Independent output delta
+                    if output_tokens is None:
+                        if acc_out is not None:
+                            out_broken = True
+                    elif out_broken:
+                        acc_out = output_tokens
+                        out_broken = False
+                        output_tokens = None
+                    elif acc_out is not None:
+                        d_out = output_tokens - acc_out
+                        if d_out >= 0:
+                            acc_out = output_tokens
+                            output_tokens = d_out
+                        else:
+                            output_tokens = None
+                            out_broken = True
+                            unknown_reason = unknown_reason or "ambiguous_cumulative_scope"
+                    else:
+                        acc_out = output_tokens
+
+                    # Independent cost delta using exact Decimal arithmetic (no intermediate 6-decimal drift!)
+                    dec_cum_cost = _to_dec(raw_cost) if (raw_cost is not None and currency) else None
+                    if dec_cum_cost is None:
+                        raw_cost = None
+                        currency = ""
+                        cost_broken = True
+                    elif cost_broken:
+                        acc_cost = dec_cum_cost
+                        acc_cur = currency
+                        cost_broken = False
+                        raw_cost = None
+                        currency = ""
+                    elif acc_cost is not None:
+                        if currency != acc_cur:
+                            raw_cost = None
+                            currency = ""
+                            cost_broken = True
+                            unknown_reason = unknown_reason or "ambiguous_cumulative_scope"
+                        else:
+                            d_cost_dec = dec_cum_cost - acc_cost
+                            if d_cost_dec < Decimal("-1e-12"):
+                                raw_cost = None
+                                currency = ""
+                                cost_broken = True
+                                unknown_reason = unknown_reason or "ambiguous_cumulative_scope"
+                            else:
+                                acc_cost = dec_cum_cost
+                                raw_cost = 0.0 if d_cost_dec < Decimal("0") else float(d_cost_dec)
+
+                    # If tokens went backwards/impossible overall (ambiguous_cumulative_scope), fail closed on cache/input too
+                    if unknown_reason == "ambiguous_cumulative_scope":
+                        total_input = None
+                        cache_read = None
+                        if cost_broken:
+                            raw_cost = None
+                            currency = ""
+
+        precision = "exact" if (total_input is not None and cache_read is not None and not unknown_reason) else "unknown"
+        keep_input = (
+            not unknown_reason
+            or unknown_reason in (
+                "cache_read_not_reported",
+                "cumulative_cache_read_gap",
+                "contradictory_cached_token_fields",
+                "invalid_cached_token_field",
+            )
+        )
+        by_key[key] = UsageRecord(
+            call_id=str(item["call_id"]),
+            turn=int(item["turn"]),
+            role=role,
+            model=str(item["model"]),
+            purpose=purpose,
+            input_tokens=total_input if keep_input else None,
+            cache_read_tokens=cache_read if not unknown_reason else None,
+            cache_write_tokens=cache_write if not unknown_reason else None,
+            output_tokens=output_tokens,
+            input_includes_cache=item["input_includes_cache"],
+            is_cumulative=bool(is_session_summary or item["ev_type"] == "result"),
+            granularity="session_summary" if is_session_summary else "call",
+            source="cli_jsonl",
+            precision=precision,
+            cost_amount=raw_cost,
+            cost_currency=currency,
+            unknown_reason=_sanitize_usage_meta(unknown_reason, 80),
+        )
+
+    if by_key:
+        records = list(by_key.values())
+        # Attach forward_bytes once AFTER deduplication so streaming overwrites never erase it.
+        if forward_bytes is not None:
+            target = next((r for r in records if r.granularity != "session_summary"), records[0])
+            target.forward_bytes = forward_bytes
+        return records
+    return [
+        UsageRecord(
+            call_id="call-1",
+            turn=1,
+            role=role,
+            model=_sanitize_usage_meta(model, 80),
+            purpose=purpose,
+            granularity="call",
+            source="unknown",
+            precision="unknown",
+            forward_bytes=forward_bytes,
+            unknown_reason="usage_not_reported_by_cli",
+        )
+    ]
 
 
 @dataclass(frozen=True)
@@ -475,6 +1103,24 @@ class CliAdapter:
     def parse_output(self, raw_stdout: bytes) -> tuple[bool, str, str, str]:
         """Return `(completed_event_seen, session_id, actual_model, summary)`."""
         return False, "", "", ""
+
+    def extract_usage_records(
+        self,
+        raw_stdout: bytes,
+        *,
+        model: str = "",
+        purpose: str = "implement",
+        forward_bytes: int | None = None,
+    ) -> list[UsageRecord]:
+        """Extract optional per-call usage records alongside `parse_output` (unknown when unreported)."""
+        events = parse_jsonl_events(raw_stdout)
+        return extract_usage_from_jsonl_events(
+            events,
+            role=self.role,
+            model=model,
+            purpose=purpose,
+            forward_bytes=forward_bytes,
+        )
 
     def extract_live_activity(
         self,

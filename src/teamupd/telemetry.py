@@ -491,7 +491,7 @@ def _build_from_conn(
     task_terminal_at_by_run: dict[tuple[str, str], datetime] = {}
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'").fetchone():
         for ev_row in conn.execute(
-            "SELECT task_ref, kind, ts, meta_json FROM events WHERE kind IN ('approval_decided', 'workbench_sync')"
+            "SELECT task_ref, kind, ts, meta_json FROM events WHERE kind IN ('approval_decided', 'workbench_sync', 'artifact_accepted')"
         ).fetchall():
             meta = _json_obj(ev_row["meta_json"])
             ev_status = str(meta.get("status") or "")
@@ -499,7 +499,7 @@ def _build_from_conn(
             t_ref = str(ev_row["task_ref"] or "")
             if ts_dt is None or not t_ref:
                 continue
-            if ev_row["kind"] == "approval_decided" and ev_status == "accepted":
+            if (ev_row["kind"] == "approval_decided" and ev_status == "accepted") or ev_row["kind"] == "artifact_accepted":
                 prev = accepted_at_by_ref.get(t_ref)
                 if prev is None or ts_dt < prev:
                     accepted_at_by_ref[t_ref] = ts_dt
@@ -1151,17 +1151,651 @@ def _build_from_conn(
         reverse=True,
     )[:8]
 
+    cache_ledger = _summarize_usage_ledger_conn(
+        conn,
+        since_dt=cutoff,
+        end_dt=end,
+        qualified_deliveries=completed_count,
+        session_reuse_rate=session_reuse_rate,
+        prefix_stability_rate=prefix_stability,
+        session_reuse_checks=session_reuse_checks,
+        session_reuse_hits=session_reuse_hits,
+        prefix_checks=prefix_checks,
+        prefix_matches=prefix_matches,
+    )
     summary = {
         "windowHours": hours,
         "generatedAt": end.isoformat(),
         "baselineAt": effective_baseline_iso,
         "baselineApplied": baseline_applied,
         "kpis": kpis,
+        "cacheLedger": cache_ledger,
         "funnel": funnel,
         "breakpoints": breakpoints,
         "hostReliability": host_reliability,
     }
     return summary, recent_failures
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone())
+
+
+def _summarize_usage_ledger_conn(
+    conn: sqlite3.Connection,
+    *,
+    since_dt: datetime | None,
+    end_dt: datetime | None = None,
+    task_ref: str = "",
+    qualified_deliveries: int = 0,
+    session_reuse_rate: float | None = None,
+    prefix_stability_rate: float | None = None,
+    session_reuse_checks: int = 0,
+    session_reuse_hits: int = 0,
+    prefix_checks: int = 0,
+    prefix_matches: int = 0,
+) -> dict[str, Any]:
+    """Compute honest 3-layer usage & true cache ledger from `usage_records`."""
+    from decimal import Decimal, InvalidOperation
+    import math as _math
+
+    def _to_dec(val: Any) -> Decimal | None:
+        if val is None:
+            return None
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            return None
+        if not _math.isfinite(f) or f < 0.0:
+            return None
+        try:
+            return Decimal(str(val))
+        except (InvalidOperation, ValueError):
+            return Decimal(str(f))
+
+    def _dec_to_float(d: Decimal) -> float:
+        return round(float(d), 9)
+
+    eff_end = end_dt or datetime.now(timezone.utc)
+    rows: list[sqlite3.Row] = []
+    if _table_exists(conn, "usage_records"):
+        if task_ref:
+            raw_rows = conn.execute(
+                "SELECT * FROM usage_records WHERE task_ref = ? ORDER BY created_at DESC, id DESC",
+                (task_ref,),
+            ).fetchall()
+        elif since_dt is not None:
+            cutoff_str = since_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            raw_rows = conn.execute(
+                "SELECT * FROM usage_records WHERE created_at >= ? ORDER BY created_at DESC, id DESC",
+                (cutoff_str,),
+            ).fetchall()
+        else:
+            raw_rows = conn.execute(
+                "SELECT * FROM usage_records ORDER BY created_at DESC, id DESC",
+            ).fetchall()
+        for r in raw_rows:
+            if since_dt is not None and not _in_window(r["created_at"], since_dt, eff_end):
+                continue
+            rows.append(r)
+
+    known_input_sum = 0
+    known_cache_read_sum = 0
+    known_cache_write_sum = 0
+    known_output_sum = 0
+    covered_calls = 0
+    unknown_calls = 0
+    zero_input_calls = 0
+    session_summary_calls = 0
+    total_forward_bytes = 0
+
+    cost_by_currency: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    cost_covered_calls = 0
+    cost_missing_calls = 0
+
+    def _new_bucket(key: str) -> dict[str, Any]:
+        return {
+            "key": key,
+            "calls": 0,
+            "coveredCalls": 0,
+            "unknownCalls": 0,
+            "sessionSummaryCalls": 0,
+            "knownInputTokens": 0,
+            "knownCacheReadTokens": 0,
+            "forwardBytes": 0,
+            "costByCurrency": defaultdict(lambda: Decimal("0")),
+        }
+
+    by_purpose: dict[str, dict[str, Any]] = {}
+    by_role: dict[str, dict[str, Any]] = {}
+    calls_out: list[dict[str, Any]] = []
+
+    # Per-execution-round dedupe: scope by (dispatch_id, attempt, turn, purpose).
+    # Track comparability PER FIELD (allInKnown, allCrKnown, callCostReportedCount, callCostMissingCount)
+    # so a missing cache_read never masks an input_tokens contradiction, and summary-only cost is preserved cleanly!
+    rounds_with_per_call: set[tuple[str, int, int, str]] = set()
+    round_call_stats: dict[tuple[str, int, int, str], dict[str, Any]] = {}
+    for r in rows:
+        disp_k = str(r["dispatch_id"] or "")
+        if not disp_k or str(r["granularity"] or "call").strip().lower() == "session_summary":
+            continue
+        rk = (
+            disp_k,
+            int(r["attempt"] or 0),
+            int(r["turn"] or 1),
+            _clean_token(r["purpose"] or "implement", 32, lower=True) or "implement",
+        )
+        rounds_with_per_call.add(rk)
+        st_r = round_call_stats.setdefault(rk, {
+            "costByCurrency": defaultdict(lambda: Decimal("0")),
+            "costReportedCount": 0,
+            "costMissingCount": 0,
+            "roles": set(),
+            "inSum": 0,
+            "allInKnown": True,
+            "crSum": 0,
+            "allCrKnown": True,
+        })
+        st_r["roles"].add(_clean_token(r["role"] or "unknown", 32, lower=True) or "unknown")
+        c_dec = _to_dec(r["cost_amount"])
+        c_cur = str(r["cost_currency"] or "").strip().upper()
+        if c_dec is not None and c_cur:
+            st_r["costByCurrency"][c_cur] += c_dec
+            st_r["costReportedCount"] += 1
+        else:
+            st_r["costMissingCount"] += 1
+        ri_tok = r["input_tokens"]
+        rcr_tok = r["cache_read_tokens"]
+        if isinstance(ri_tok, int) and ri_tok >= 0:
+            st_r["inSum"] += ri_tok
+        else:
+            st_r["allInKnown"] = False
+        if isinstance(rcr_tok, int) and rcr_tok >= 0 and str(r["precision"] or "").lower() != "unknown":
+            st_r["crSum"] += rcr_tok
+        else:
+            st_r["allCrKnown"] = False
+
+    standalone_session_summary_count = 0
+    summary_conflict_count = 0
+    round_summary_cost: dict[tuple[str, int, int, str], tuple[str, Decimal]] = {}
+    pending_round_summary_topups: dict[tuple[str, int, int, str], tuple[str, Decimal, str, str]] = {}
+    standalone_summary_meta: dict[tuple[str, int, int, str], dict[str, Any]] = {}
+    pending_standalone_summary_costs: dict[tuple[str, int, int, str], tuple[str, Decimal, str, str]] = {}
+    standalone_summary_fwd: dict[tuple[str, int, int, str], tuple[int, str, str]] = {}
+    conflicted_summary_rounds: set[tuple[str, int, int, str]] = set()
+
+    # Detect whole executed dispatches that produced ZERO usage_records (e.g. interrupted/crashed mid-session)
+    # so we never undercount unit cost or claim complete coverage when an entire dispatch went unreported!
+    unreported_dispatch_ids: list[str] = []
+    if _table_exists(conn, "dispatches"):
+        reported_dispatch_ids: set[str] = {
+            str(r["dispatch_id"] or "") for r in rows if str(r["dispatch_id"] or "")
+        }
+        if _table_exists(conn, "usage_records"):
+            for ur in conn.execute("SELECT DISTINCT dispatch_id FROM usage_records WHERE dispatch_id != ''").fetchall():
+                reported_dispatch_ids.add(str(ur[0] or ""))
+        if task_ref and _table_exists(conn, "runs"):
+            disp_rows = conn.execute(
+                "SELECT d.dispatch_id, d.status, d.session_id, d.reason_code, d.started_at, d.ended_at "
+                "FROM dispatches d JOIN runs r ON r.run_id = d.run_id WHERE r.task_ref = ? ORDER BY d.rowid ASC",
+                (task_ref,),
+            ).fetchall()
+        elif _table_exists(conn, "runs"):
+            disp_rows = conn.execute(
+                "SELECT d.dispatch_id, d.status, d.session_id, d.reason_code, d.started_at, d.ended_at "
+                "FROM dispatches d JOIN runs r ON r.run_id = d.run_id WHERE r.deleted = 0 ORDER BY d.rowid ASC"
+            ).fetchall()
+        else:
+            disp_rows = conn.execute(
+                "SELECT dispatch_id, status, session_id, reason_code, started_at, ended_at FROM dispatches ORDER BY rowid ASC"
+            ).fetchall()
+        for dr in disp_rows:
+            d_id = str(dr["dispatch_id"] or "")
+            if not d_id or d_id in reported_dispatch_ids:
+                continue
+            ts_check = dr["ended_at"] or dr["started_at"]
+            if since_dt is not None and not _in_window(ts_check, since_dt, eff_end):
+                continue
+            has_session = bool(str(dr["session_id"] or "").strip())
+            d_status = str(dr["status"] or "").strip().lower()
+            d_reason = str(dr["reason_code"] or "").strip()
+            prelaunch_reasons = ("headless_launch_failed", "prompt_budget_exceeded", "task_cancelled_before_start")
+            executed_possible_usage = has_session or (
+                d_status in ("passed", "failed", "cancelled") and d_reason not in prelaunch_reasons
+            )
+            if executed_possible_usage:
+                unreported_dispatch_ids.append(d_id)
+    unreported_dispatches = len(unreported_dispatch_ids)
+
+    for r in rows:
+        gran = str(r["granularity"] or "call").strip().lower()
+        prec = str(r["precision"] or "unknown").strip().lower()
+        role = _clean_token(r["role"] or "unknown", 32, lower=True) or "unknown"
+        purpose = _clean_token(r["purpose"] or "implement", 32, lower=True) or "implement"
+        disp_id_row = str(r["dispatch_id"] or "")
+        in_tok = r["input_tokens"]
+        cr_tok = r["cache_read_tokens"]
+        cw_tok = r["cache_write_tokens"]
+        out_tok = r["output_tokens"]
+        fwd = r["forward_bytes"]
+        cost_amt = r["cost_amount"]
+        cost_cur = str(r["cost_currency"] or "").strip().upper()
+        unk_reason = str(r["unknown_reason"] or "").strip()
+
+        p_bucket = by_purpose.setdefault(purpose, _new_bucket(purpose))
+        r_bucket = by_role.setdefault(role, _new_bucket(role))
+
+        if gran == "session_summary":
+            session_summary_calls += 1
+            p_bucket["sessionSummaryCalls"] += 1
+            r_bucket["sessionSummaryCalls"] += 1
+            round_key = (disp_id_row, int(r["attempt"] or 0), int(r["turn"] or 1), purpose)
+            same_round_has_calls = bool(disp_id_row and round_key in rounds_with_per_call)
+            summary_row_conflict = False
+            s_dec = _to_dec(cost_amt) if cost_cur else None
+            if same_round_has_calls:
+                r_stats = round_call_stats.get(round_key) or {}
+                call_costs = r_stats.get("costByCurrency") or {}
+                call_cost_rep = int(r_stats.get("costReportedCount") or 0)
+                call_cost_miss = int(r_stats.get("costMissingCount") or 0)
+                call_roles = r_stats.get("roles") or set()
+                if call_roles and (len(call_roles) != 1 or role not in call_roles):
+                    summary_row_conflict = True
+                if s_dec is not None and cost_cur:
+                    prev_sum_cost = round_summary_cost.get(round_key)
+                    if prev_sum_cost is not None:
+                        p_cur, p_dec = prev_sum_cost
+                        tol_p = max(Decimal("1e-9"), max(abs(p_dec), abs(s_dec)) * Decimal("1e-6"))
+                        if p_cur != cost_cur or abs(p_dec - s_dec) > tol_p:
+                            summary_row_conflict = True
+                    if call_cost_rep > 0:
+                        if cost_cur not in call_costs or len(call_costs) != 1:
+                            summary_row_conflict = True
+                        else:
+                            call_sum_dec = call_costs[cost_cur]
+                            tol = max(Decimal("1e-9"), max(abs(call_sum_dec), abs(s_dec)) * Decimal("1e-6"))
+                            if call_cost_miss == 0:
+                                if abs(call_sum_dec - s_dec) > tol:
+                                    summary_row_conflict = True
+                            else:
+                                # Partial per-call cost: summary total cannot be smaller than already-reported per-call sum!
+                                if s_dec + tol < call_sum_dec:
+                                    summary_row_conflict = True
+                # Per-field token comparison (missing cache_read NEVER suppresses an input_tokens conflict!)
+                if isinstance(in_tok, int) and in_tok >= 0:
+                    if r_stats.get("allInKnown"):
+                        if in_tok != int(r_stats.get("inSum") or 0):
+                            summary_row_conflict = True
+                    elif in_tok < int(r_stats.get("inSum") or 0):
+                        summary_row_conflict = True
+                if isinstance(cr_tok, int) and cr_tok >= 0:
+                    if r_stats.get("allCrKnown"):
+                        if cr_tok != int(r_stats.get("crSum") or 0):
+                            summary_row_conflict = True
+                    elif cr_tok < int(r_stats.get("crSum") or 0):
+                        summary_row_conflict = True
+                if summary_row_conflict:
+                    summary_conflict_count += 1
+                    conflicted_summary_rounds.add(round_key)
+                elif s_dec is not None and cost_cur:
+                    # Record non-conflicting same-round summary for post-loop top-up so any
+                    # conflicting sibling summary in the same round vetoes top-up regardless of row order.
+                    if round_key not in round_summary_cost:
+                        round_summary_cost[round_key] = (cost_cur, s_dec)
+                        pending_round_summary_topups[round_key] = (cost_cur, s_dec, role, purpose)
+            elif disp_id_row:
+                # Pure-summary round WITH explicit dispatch identity: cross-check & dedupe within
+                # (dispatch_id, attempt, turn, purpose) so duplicate summaries (e.g. session.summary + result)
+                # never double-count and conflicting sibling summaries exclude the untrusted round cost!
+                standalone_session_summary_count += 1
+                meta_s = standalone_summary_meta.get(round_key)
+                if meta_s is None:
+                    standalone_summary_meta[round_key] = {
+                        "role": role,
+                        "inTok": in_tok if (isinstance(in_tok, int) and in_tok >= 0) else None,
+                        "crTok": cr_tok if (isinstance(cr_tok, int) and cr_tok >= 0) else None,
+                    }
+                else:
+                    if meta_s["role"] != role:
+                        summary_row_conflict = True
+                    if isinstance(in_tok, int) and in_tok >= 0:
+                        if meta_s["inTok"] is None:
+                            meta_s["inTok"] = in_tok
+                        elif meta_s["inTok"] != in_tok:
+                            summary_row_conflict = True
+                    if isinstance(cr_tok, int) and cr_tok >= 0:
+                        if meta_s["crTok"] is None:
+                            meta_s["crTok"] = cr_tok
+                        elif meta_s["crTok"] != cr_tok:
+                            summary_row_conflict = True
+                if s_dec is not None and cost_cur:
+                    prev_sum_cost = round_summary_cost.get(round_key)
+                    if prev_sum_cost is not None:
+                        p_cur, p_dec = prev_sum_cost
+                        tol_p = max(Decimal("1e-9"), max(abs(p_dec), abs(s_dec)) * Decimal("1e-6"))
+                        if p_cur != cost_cur or abs(p_dec - s_dec) > tol_p:
+                            summary_row_conflict = True
+                if isinstance(fwd, int) and fwd >= 0:
+                    prev_fwd = standalone_summary_fwd.get(round_key)
+                    if prev_fwd is None or fwd > prev_fwd[0]:
+                        standalone_summary_fwd[round_key] = (fwd, role, purpose)
+                if summary_row_conflict:
+                    summary_conflict_count += 1
+                    conflicted_summary_rounds.add(round_key)
+                elif s_dec is not None and cost_cur:
+                    if round_key not in round_summary_cost:
+                        round_summary_cost[round_key] = (cost_cur, s_dec)
+                        pending_standalone_summary_costs[round_key] = (cost_cur, s_dec, role, purpose)
+            else:
+                # Standalone summary without dispatch identity: keep independent, never merge across unrelated records.
+                standalone_session_summary_count += 1
+                if isinstance(fwd, int) and fwd >= 0:
+                    total_forward_bytes += fwd
+                    p_bucket["forwardBytes"] += fwd
+                    r_bucket["forwardBytes"] += fwd
+                if s_dec is not None and cost_cur:
+                    cost_by_currency[cost_cur] += s_dec
+                    p_bucket["costByCurrency"][cost_cur] += s_dec
+                    r_bucket["costByCurrency"][cost_cur] += s_dec
+            if len(calls_out) < 50:
+                calls_out.append({
+                    "taskRef": str(r["task_ref"] or ""),
+                    "dispatchId": disp_id_row,
+                    "attempt": int(r["attempt"] or 0),
+                    "turn": int(r["turn"] or 1),
+                    "callId": str(r["call_id"] or ""),
+                    "role": role,
+                    "model": str(r["model"] or ""),
+                    "purpose": purpose,
+                    "inputTokens": in_tok,
+                    "cacheReadTokens": cr_tok,
+                    "cacheWriteTokens": cw_tok,
+                    "outputTokens": out_tok,
+                    "granularity": gran,
+                    "precision": prec,
+                    "status": "session_summary",
+                    "unknownReason": unk_reason or "session_summary_coverage_unknown",
+                    "forwardBytes": fwd,
+                    "costAmount": _dec_to_float(s_dec) if (s_dec is not None and cost_cur) else None,
+                    "costCurrency": cost_cur,
+                    "createdAt": str(r["created_at"] or ""),
+                })
+            continue
+
+        if isinstance(fwd, int) and fwd >= 0:
+            total_forward_bytes += fwd
+            p_bucket["forwardBytes"] += fwd
+            r_bucket["forwardBytes"] += fwd
+
+        c_call_dec = _to_dec(cost_amt) if cost_cur else None
+        if c_call_dec is not None and cost_cur:
+            cost_by_currency[cost_cur] += c_call_dec
+            p_bucket["costByCurrency"][cost_cur] += c_call_dec
+            r_bucket["costByCurrency"][cost_cur] += c_call_dec
+            cost_covered_calls += 1
+        else:
+            cost_missing_calls += 1
+
+        if isinstance(out_tok, int) and out_tok >= 0:
+            known_output_sum += out_tok
+        if isinstance(cw_tok, int) and cw_tok >= 0:
+            known_cache_write_sum += cw_tok
+
+        valid_cache_call = (
+            gran == "call"
+            and prec != "unknown"
+            and isinstance(in_tok, int)
+            and isinstance(cr_tok, int)
+            and in_tok > 0
+            and 0 <= cr_tok <= in_tok
+        )
+
+        if valid_cache_call:
+            covered_calls += 1
+            known_input_sum += in_tok
+            known_cache_read_sum += cr_tok
+            p_bucket["calls"] += 1
+            p_bucket["coveredCalls"] += 1
+            p_bucket["knownInputTokens"] += in_tok
+            p_bucket["knownCacheReadTokens"] += cr_tok
+            r_bucket["calls"] += 1
+            r_bucket["coveredCalls"] += 1
+            r_bucket["knownInputTokens"] += in_tok
+            r_bucket["knownCacheReadTokens"] += cr_tok
+            status_label = "known"
+        elif gran == "call" and isinstance(in_tok, int) and in_tok == 0 and (cr_tok is None or cr_tok == 0) and prec != "unknown":
+            zero_input_calls += 1
+            p_bucket["calls"] += 1
+            r_bucket["calls"] += 1
+            status_label = "zero_input"
+        else:
+            unknown_calls += 1
+            p_bucket["calls"] += 1
+            p_bucket["unknownCalls"] += 1
+            r_bucket["calls"] += 1
+            r_bucket["unknownCalls"] += 1
+            status_label = "unknown"
+
+        if len(calls_out) < 50:
+            calls_out.append({
+                "taskRef": str(r["task_ref"] or ""),
+                "dispatchId": str(r["dispatch_id"] or ""),
+                "attempt": int(r["attempt"] or 0),
+                "turn": int(r["turn"] or 1),
+                "callId": str(r["call_id"] or ""),
+                "role": role,
+                "model": str(r["model"] or ""),
+                "purpose": purpose,
+                "inputTokens": in_tok,
+                "cacheReadTokens": cr_tok,
+                "cacheWriteTokens": cw_tok,
+                "outputTokens": out_tok,
+                "granularity": gran,
+                "precision": prec,
+                "status": status_label,
+                "unknownReason": unk_reason,
+                "forwardBytes": fwd,
+                "costAmount": _dec_to_float(c_call_dec) if (c_call_dec is not None and cost_cur) else None,
+                "costCurrency": cost_cur,
+                "createdAt": str(r["created_at"] or ""),
+            })
+
+    # Apply same-round summary top-ups ONCE per non-conflicting round (order-independent across DESC/ASC rows).
+    for rk, (s_cur, s_dec, s_role, s_purpose) in pending_round_summary_topups.items():
+        if rk in conflicted_summary_rounds:
+            continue
+        r_stats = round_call_stats.get(rk) or {}
+        call_cost_rep = int(r_stats.get("costReportedCount") or 0)
+        call_cost_miss = int(r_stats.get("costMissingCount") or 0)
+        if call_cost_miss > 0:
+            call_sum_dec = (r_stats.get("costByCurrency") or {}).get(s_cur, Decimal("0"))
+            topup = s_dec - call_sum_dec
+            if call_cost_rep == 0 or topup > Decimal("0"):
+                cost_by_currency[s_cur] += topup
+                by_purpose[s_purpose]["costByCurrency"][s_cur] += topup
+                by_role[s_role]["costByCurrency"][s_cur] += topup
+
+    # Apply pure-summary round costs & forward bytes ONCE per non-conflicting identified round (order-independent).
+    for rk, (s_cur, s_dec, s_role, s_purpose) in pending_standalone_summary_costs.items():
+        if rk in conflicted_summary_rounds:
+            continue
+        cost_by_currency[s_cur] += s_dec
+        by_purpose[s_purpose]["costByCurrency"][s_cur] += s_dec
+        by_role[s_role]["costByCurrency"][s_cur] += s_dec
+    for rk, (fwd_val, f_role, f_purpose) in standalone_summary_fwd.items():
+        if fwd_val > 0:
+            total_forward_bytes += fwd_val
+            by_purpose[f_purpose]["forwardBytes"] += fwd_val
+            by_role[f_role]["forwardBytes"] += fwd_val
+
+    total_calls = covered_calls + unknown_calls + zero_input_calls
+    cache_hit_rate = round(known_cache_read_sum / known_input_sum, 4) if known_input_sum > 0 else None
+    if known_input_sum > 0:
+        display_text = f"可观测输入命中 {round(cache_hit_rate * 100)}% · 覆盖 {covered_calls}/{total_calls}"
+    elif zero_input_calls > 0 and unknown_calls == 0:
+        display_text = "无可计算输入"
+    elif total_calls > 0:
+        display_text = f"未知 · 覆盖 0/{total_calls}"
+    elif session_summary_calls > 0:
+        display_text = "会话汇总，调用覆盖未知"
+    else:
+        display_text = "暂无调用记录"
+    if unreported_dispatches > 0:
+        display_text = f"{display_text} · 漏报派发 {unreported_dispatches} 笔"
+    if summary_conflict_count > 0:
+        display_text = f"{display_text} · 汇总口径冲突 {summary_conflict_count} 处"
+
+    rounded_costs = {cur: _dec_to_float(val) for cur, val in sorted(cost_by_currency.items())}
+    cost_complete = (
+        cost_missing_calls == 0
+        and cost_covered_calls > 0
+        and len(rounded_costs) == 1
+        and standalone_session_summary_count == 0
+        and unreported_dispatches == 0
+        and summary_conflict_count == 0
+    )
+    cost_per_delivery: float | None = None
+    cost_per_delivery_currency = ""
+    cost_per_delivery_reason = ""
+    if qualified_deliveries <= 0:
+        cost_per_delivery_reason = "no_qualified_deliveries"
+    elif len(rounded_costs) > 1:
+        cost_per_delivery_reason = "mixed_currencies"
+    elif summary_conflict_count > 0:
+        cost_per_delivery_reason = "session_summary_mismatch"
+    elif unreported_dispatches > 0:
+        cost_per_delivery_reason = "unreported_dispatch_usage"
+    elif standalone_session_summary_count > 0:
+        cost_per_delivery_reason = "session_summary_coverage_unknown"
+    elif not cost_complete:
+        cost_per_delivery_reason = "incomplete_cost_coverage"
+    else:
+        cost_per_delivery_currency = next(iter(rounded_costs.keys()))
+        cost_per_delivery = _dec_to_float(cost_by_currency[cost_per_delivery_currency] / Decimal(qualified_deliveries))
+
+    def _finalize_buckets(src: dict[str, dict[str, Any]], key_name: str) -> list[dict[str, Any]]:
+        out = []
+        for k in sorted(src.keys()):
+            b = src[k]
+            rate = round(b["knownCacheReadTokens"] / b["knownInputTokens"], 4) if b["knownInputTokens"] > 0 else None
+            out.append({
+                key_name: k,
+                "calls": b["calls"],
+                "coveredCalls": b["coveredCalls"],
+                "unknownCalls": b["unknownCalls"],
+                "sessionSummaryCalls": b["sessionSummaryCalls"],
+                "knownInputTokens": b["knownInputTokens"],
+                "knownCacheReadTokens": b["knownCacheReadTokens"],
+                "cacheHitRate": rate,
+                "forwardBytes": b["forwardBytes"],
+                "costByCurrency": {cur: _dec_to_float(v) for cur, v in sorted(b["costByCurrency"].items())},
+            })
+        return out
+
+    return {
+        "scopeNote": "统计范围：仅包含 Worker 执行派发（不含主控讨论、只读顾问与独立复核调用）",
+        "modelCache": {
+            "cacheHitRate": cache_hit_rate,
+            "knownCacheReadTokens": known_cache_read_sum,
+            "knownInputTokens": known_input_sum,
+            "knownCacheWriteTokens": known_cache_write_sum,
+            "knownOutputTokens": known_output_sum,
+            "coveredCalls": covered_calls,
+            "unknownCalls": unknown_calls,
+            "zeroInputCalls": zero_input_calls,
+            "totalCalls": total_calls,
+            "sessionSummaryCalls": session_summary_calls,
+            "sessionSummaryNote": "会话汇总，调用覆盖未知" if session_summary_calls > 0 else "",
+            "unreportedDispatches": unreported_dispatches,
+            "unreportedDispatchIds": unreported_dispatch_ids[:20],
+            "summaryConflicts": summary_conflict_count,
+            "displayText": display_text,
+            "unknownExcludedFromDenominator": True,
+        },
+        "sessionContinuity": {
+            "sessionReuseRate": session_reuse_rate,
+            "prefixStabilityRate": prefix_stability_rate,
+            "sessionReuseChecks": session_reuse_checks,
+            "sessionReuseHits": session_reuse_hits,
+            "prefixChecks": prefix_checks,
+            "prefixMatches": prefix_matches,
+        },
+        "collaborationCost": {
+            "totalForwardBytes": total_forward_bytes,
+            "costByCurrency": rounded_costs,
+            "costCoveredCalls": cost_covered_calls,
+            "costMissingCalls": cost_missing_calls,
+            "unreportedDispatches": unreported_dispatches,
+            "summaryConflicts": summary_conflict_count,
+            "costComplete": cost_complete,
+            "qualifiedDeliveries": int(qualified_deliveries),
+            "costPerQualifiedDelivery": cost_per_delivery,
+            "costPerQualifiedDeliveryCurrency": cost_per_delivery_currency,
+            "costPerQualifiedDeliveryReason": cost_per_delivery_reason,
+            "byPurpose": _finalize_buckets(by_purpose, "purpose"),
+            "byRole": _finalize_buckets(by_role, "role"),
+        },
+        "calls": calls_out,
+    }
+
+
+def build_usage_ledger(
+    db_path: Path | str,
+    *,
+    window_hours: int = 168,
+    task_ref: str = "",
+    since_ts: str | None = None,
+) -> dict[str, Any]:
+    """Standalone per-call cache & collaboration cost ledger query."""
+    hours = max(1, min(2160, int(window_hours or 168)))
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(hours=hours)
+    since_dt = _parse_ts(since_ts) if since_ts else None
+    effective_start = min(end, max(start, since_dt)) if since_dt is not None else start
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(str(path), timeout=5.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
+        accepted_at_by_ref: dict[str, datetime] = {}
+        if _table_exists(conn, "events"):
+            for ev_row in conn.execute(
+                "SELECT task_ref, kind, ts, meta_json FROM events WHERE kind IN ('approval_decided', 'artifact_accepted')"
+            ).fetchall():
+                ts_dt = _parse_ts(ev_row["ts"])
+                t_ref = str(ev_row["task_ref"] or "")
+                if ts_dt is None or not t_ref:
+                    continue
+                if ev_row["kind"] == "artifact_accepted" or str(_json_obj(ev_row["meta_json"]).get("status") or "") == "accepted":
+                    prev = accepted_at_by_ref.get(t_ref)
+                    if prev is None or ts_dt < prev:
+                        accepted_at_by_ref[t_ref] = ts_dt
+        qualified = 0
+        if _table_exists(conn, "runs"):
+            for r in conn.execute("SELECT status, created_at, task_ref FROM runs WHERE deleted = 0").fetchall():
+                t_ref = str(r["task_ref"] or "")
+                if task_ref and t_ref != task_ref:
+                    continue
+                if r["status"] == "accepted":
+                    if task_ref:
+                        qualified += 1
+                    else:
+                        acc_ts = accepted_at_by_ref.get(t_ref) or _parse_ts(r["created_at"])
+                        if acc_ts is not None and _in_window(acc_ts.isoformat(), effective_start, end):
+                            qualified += 1
+        ledger = _summarize_usage_ledger_conn(
+            conn,
+            since_dt=None if task_ref else effective_start,
+            end_dt=end,
+            task_ref=task_ref,
+            qualified_deliveries=qualified,
+        )
+        return {
+            "windowHours": hours,
+            "taskRef": task_ref,
+            "generatedAt": end.isoformat(),
+            **ledger,
+        }
 
 
 def build_telemetry_summary(

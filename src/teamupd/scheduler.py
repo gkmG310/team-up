@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace as dc_replace
 import inspect
+import json
 import math
 import os
 import re
@@ -34,7 +35,20 @@ from .review_committee import run_review_committee, select_review_roles, should_
 from .runtime import RuntimeAdapter, WorktreeHandle, _run_git, _strip_dot_slash
 from .store import StoreError, TeamUpStore
 from .telemetry import record_telemetry_event
-from .workers import HostCliInfo, build_worker_prompt, clean_worker_summary, discover_host_clis, run_worker_cli
+from .workers import (
+    HostCliInfo,
+    PromptBudgetExceededError,
+    _MAX_PROMPT_CHARS,
+    _fit_sections_to_budget,
+    build_non_code_prompt_sections,
+    build_worker_prompt,
+    build_worker_prompt_sections,
+    clean_worker_summary,
+    discover_host_clis,
+    filter_transmitted_mention_ids,
+    pack_targeted_mentions,
+    run_worker_cli,
+)
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -437,6 +451,7 @@ class DispatchScheduler:
             _wr_params = _wr_sig.parameters
             _has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _wr_params.values())
             self._worker_runner_accepts_adapter = "adapter" in _wr_params or _has_var_kw
+            self._worker_runner_accepts_prompt_sections = "prompt_sections" in _wr_params or _has_var_kw
             _on_pid_param = _wr_params.get("on_pid")
             _has_explicit_on_pid = _on_pid_param is not None
             _requires_on_pid = (
@@ -454,6 +469,7 @@ class DispatchScheduler:
             )
         except (TypeError, ValueError):
             self._worker_runner_accepts_adapter = False
+            self._worker_runner_accepts_prompt_sections = False
             self._worker_runner_accepts_proc_meta = False
             self._worker_runner_requires_on_pid = False
         self._advisor_runner = advisor_runner or run_advisor_consult
@@ -1116,8 +1132,237 @@ class DispatchScheduler:
         last_outcome = None
         any_early_stopped = False
         advisor_info: dict[str, Any] | None = None
+        artifact_type = str(job.get("artifactType") or "code").strip().lower()
 
         try:
+            if artifact_type != "code":
+                # Non-code artifact path (consult / research / file / controlled_op): no Git worktree required.
+                if self._is_cancelled(dispatch_id, cancel_ev):
+                    self.store.finish_dispatch(dispatch_id, passed=False, reason_code="task_cancelled")
+                    return
+                self.store.mark_dispatch_runtime(dispatch_id, worktree_path="", status="running")
+                defaults = self.store.get_setting("model_defaults", {}) or {}
+                role_def = defaults.get(role) if isinstance(defaults.get(role), dict) else {}
+                ad_default_model = getattr(adapter_snap, "default_model", "") if adapter_snap is not None else ""
+                ad_default_effort = getattr(adapter_snap, "default_effort", "") if adapter_snap is not None else ""
+                model = job.get("modelOverride") or role_def.get("model") or (ad_default_model or None)
+                effort = job.get("effortOverride") or role_def.get("effort") or (ad_default_effort or None)
+
+                if not (cli.configured and cli.exe):
+                    self.store.finish_dispatch(
+                        dispatch_id,
+                        passed=False,
+                        reason_code="readback_required_before_retry" if artifact_type == "controlled_op" else "headless_launch_failed",
+                        summary=cli.reason or f"执行端 {role} 不可用",
+                    )
+                    return
+
+                peeked_mentions = self.store.peek_queued_messages_for_role(job["taskRef"], role)
+                packed_mention_lines, included_mention_ids = pack_targeted_mentions(peeked_mentions)
+                mention_pairs_nc = list(zip(included_mention_ids, packed_mention_lines))
+                conf_decs = job.get("confirmedDecisions") or []
+                art_spec = job.get("artifactSpec") if isinstance(job.get("artifactSpec"), dict) else {}
+                non_code_sections = build_non_code_prompt_sections(
+                    task_ref=job["taskRef"],
+                    card_id=job["cardId"],
+                    card_title=job["cardTitle"],
+                    card_summary=job["cardSummary"],
+                    workspace=repo_path,
+                    artifact_type=artifact_type,
+                    artifact_spec=art_spec,
+                    confirmed_decisions=conf_decs,
+                    targeted_mention_entries=mention_pairs_nc,
+                )
+                try:
+                    non_code_prompt, _ = _fit_sections_to_budget(
+                        non_code_sections, lambda txt: len(txt) <= _MAX_PROMPT_CHARS
+                    )
+                except PromptBudgetExceededError as exc:
+                    self.store.finish_dispatch(
+                        dispatch_id,
+                        passed=False,
+                        reason_code="prompt_budget_exceeded",
+                        summary=str(exc),
+                    )
+                    return
+                mentions_confirmed = {"done": False}
+
+                def _confirm_mentions_once_nc(
+                    transmitted: str | None = None,
+                    tx_ids: list[int] | None = None,
+                ) -> None:
+                    if not mentions_confirmed["done"] and mention_pairs_nc:
+                        mentions_confirmed["done"] = True
+                        if tx_ids is not None:
+                            eff_ids = [mid for mid in tx_ids if isinstance(mid, int) and mid > 0]
+                        elif isinstance(transmitted, str):
+                            eff_ids = filter_transmitted_mention_ids(transmitted, mention_pairs_nc)
+                        else:
+                            eff_ids = filter_transmitted_mention_ids(non_code_prompt, mention_pairs_nc)
+                        if eff_ids:
+                            self.store.confirm_messages_delivered(eff_ids, role=role)
+
+                def _record_proc_meta_nc(meta: dict[str, Any]) -> None:
+                    m_state = str(meta.get("state") or "")
+                    tx_prompt = meta.get("transmittedPrompt") if isinstance(meta.get("transmittedPrompt"), str) else None
+                    tx_mids = meta.get("transmittedMentionIds") if isinstance(meta.get("transmittedMentionIds"), list) else None
+                    clean_meta = {
+                        k: v for k, v in meta.items()
+                        if k not in ("transmittedPrompt", "transmittedMentionIds")
+                    }
+                    clear_ids = m_state in ("launching", "drained")
+                    self.store.mark_dispatch_runtime(
+                        dispatch_id,
+                        pid=None if clear_ids else clean_meta.get("pid"),
+                        pgid=None if clear_ids else clean_meta.get("pgid"),
+                        proc_meta={**clean_meta, "workerEntered": True},
+                        clear_pid=clear_ids,
+                    )
+                    if m_state == "running":
+                        _confirm_mentions_once_nc(tx_prompt, tx_mids)
+
+                def _on_live_progress_nc(p: dict[str, Any]) -> None:
+                    enriched = {
+                        **p,
+                        "turn": 1,
+                        "phase": str(p.get("phase") or "thinking"),
+                        "currentAction": str(p.get("currentAction") or p.get("lastTool") or ""),
+                        "toolCallCount": int(p.get("toolCallCount") or 0),
+                    }
+                    self.store.update_live_progress(dispatch_id, enriched, notify=True)
+
+                if self._is_cancelled(dispatch_id, cancel_ev):
+                    self.store.finish_dispatch(dispatch_id, passed=False, reason_code="task_cancelled")
+                    return
+
+                # Stamp workerEntered BEFORE calling _worker_runner so any crash/lost-reply/restart knows external op may have started!
+                self.store.mark_dispatch_runtime(
+                    dispatch_id,
+                    proc_meta={"state": "launching", "workerEntered": True, "phase": "worker"},
+                )
+
+                runner_kwargs_nc: dict[str, Any] = {
+                    "workspace": repo_path,
+                    "prompt": non_code_prompt,
+                    "timeout_seconds": job["timeoutSeconds"],
+                    "model": model,
+                    "effort": effort,
+                    "resume_session_id": "",
+                    "on_progress": _on_live_progress_nc,
+                    "cancel_check": lambda: self._is_cancelled(dispatch_id, cancel_ev),
+                }
+                if self._worker_runner_accepts_proc_meta:
+                    runner_kwargs_nc["on_proc_meta"] = _record_proc_meta_nc
+                    if self._worker_runner_requires_on_pid:
+                        runner_kwargs_nc["on_pid"] = lambda _pid: None
+                else:
+                    runner_kwargs_nc["on_pid"] = lambda pid: self.store.mark_dispatch_runtime(dispatch_id, pid=pid)
+                if self._worker_runner_accepts_adapter and adapter_snap is not None:
+                    runner_kwargs_nc["adapter"] = adapter_snap
+                if self._worker_runner_accepts_prompt_sections:
+                    runner_kwargs_nc["prompt_sections"] = non_code_sections
+                outcome = self._worker_runner(cli, **runner_kwargs_nc)
+                last_outcome = outcome
+                # Confirm mention delivery ONLY if worker actually launched AND ONLY for mentions surviving intact!
+                if outcome.reason_code not in ("headless_launch_failed", "prompt_budget_exceeded") and not self._is_cancelled(dispatch_id, cancel_ev):
+                    out_tx = getattr(outcome, "transmitted_prompt", None)
+                    out_tx_ids = getattr(outcome, "transmitted_mention_ids", None)
+                    _confirm_mentions_once_nc(
+                        out_tx if isinstance(out_tx, str) and out_tx != "" else None,
+                        out_tx_ids if isinstance(out_tx_ids, list) else None,
+                    )
+                try:
+                    actual_fwd_nc = getattr(outcome, "forward_bytes", None)
+                    if outcome.reason_code == "headless_launch_failed":
+                        actual_fwd_nc = 0
+                    elif actual_fwd_nc is None:
+                        actual_fwd_nc = len(non_code_prompt.encode("utf-8"))
+                    u_recs = list(getattr(outcome, "usage_records", None) or [])
+                    if not u_recs:
+                        self.store.record_usage_call(
+                            project_id=job["projectId"],
+                            task_ref=job["taskRef"],
+                            dispatch_id=dispatch_id,
+                            attempt=int(job.get("attempt") or 1),
+                            turn=1,
+                            call_id="t1:call-1",
+                            role=role,
+                            model=outcome.actual_model or str(model or ""),
+                            purpose="discuss" if artifact_type in ("consult", "research") else "implement",
+                            granularity="call",
+                            source="unknown",
+                            precision="unknown",
+                            forward_bytes=actual_fwd_nc,
+                            unknown_reason="usage_not_reported_by_runner",
+                        )
+                    else:
+                        for ur in u_recs:
+                            ur_fwd = 0 if outcome.reason_code == "headless_launch_failed" else getattr(ur, "forward_bytes", None)
+                            raw_cid_nc = str(getattr(ur, "call_id", "call-1") or "call-1")
+                            inner_turn_nc = max(1, int(getattr(ur, "turn", 1) or 1))
+                            self.store.record_usage_call(
+                                project_id=job["projectId"],
+                                task_ref=job["taskRef"],
+                                dispatch_id=dispatch_id,
+                                attempt=int(job.get("attempt") or 1),
+                                turn=1,
+                                call_id=f"r1:t{inner_turn_nc}:{raw_cid_nc}",
+                                role=role,
+                                model=str(getattr(ur, "model", "") or outcome.actual_model or str(model or "")),
+                                purpose="discuss" if artifact_type in ("consult", "research") else str(getattr(ur, "purpose", "implement") or "implement"),
+                                input_tokens=getattr(ur, "input_tokens", None),
+                                cache_read_tokens=getattr(ur, "cache_read_tokens", None),
+                                cache_write_tokens=getattr(ur, "cache_write_tokens", None),
+                                output_tokens=getattr(ur, "output_tokens", None),
+                                input_includes_cache=getattr(ur, "input_includes_cache", None),
+                                is_cumulative=bool(getattr(ur, "is_cumulative", False)),
+                                granularity=str(getattr(ur, "granularity", "call") or "call"),
+                                source=str(getattr(ur, "source", "unknown") or "unknown"),
+                                precision=str(getattr(ur, "precision", "unknown") or "unknown"),
+                                cost_amount=getattr(ur, "cost_amount", None),
+                                cost_currency=str(getattr(ur, "cost_currency", "") or ""),
+                                forward_bytes=ur_fwd,
+                                unknown_reason=str(getattr(ur, "unknown_reason", "") or ""),
+                            )
+                except Exception:
+                    pass
+                if self._is_cancelled(dispatch_id, cancel_ev):
+                    self.store.finish_dispatch(
+                        dispatch_id,
+                        passed=False,
+                        reason_code="task_cancelled",
+                        stats=self._build_stats(outcome, early_stopped=bool(getattr(outcome, "early_stopped", False))),
+                    )
+                    return
+                fail_rc = outcome.reason_code or "headless_cli_failed"
+                if not outcome.completed and artifact_type == "controlled_op" and fail_rc != "task_cancelled":
+                    # Never auto-retry an external side effect whose outcome is unknown!
+                    fail_rc = "readback_required_before_retry"
+                final_nc_summary = outcome.summary or ("已完成非代码任务交回" if outcome.completed else "非代码任务执行失败")
+                nc_delivery = (
+                    {
+                        "deliverySummary": final_nc_summary,
+                        "artifactType": artifact_type,
+                        "actualModel": outcome.actual_model or str(model or ""),
+                        "changedFiles": [],
+                        "diffStats": {"files": 0, "added": 0, "deleted": 0},
+                    }
+                    if outcome.completed
+                    else None
+                )
+                self.store.finish_dispatch(
+                    dispatch_id,
+                    passed=bool(outcome.completed),
+                    reason_code="completed" if outcome.completed else fail_rc,
+                    exit_code=outcome.exit_code,
+                    session_id=outcome.session_id,
+                    actual_model=outcome.actual_model,
+                    summary=final_nc_summary,
+                    delivery=nc_delivery,
+                    stats=self._build_stats(outcome, early_stopped=bool(getattr(outcome, "early_stopped", False))),
+                )
+                return
+
             try:
                 base_commit = job["baseCommit"] or self.runtime.resolve_head_commit(repo_path)
                 shared_dirs = job["project"].get("readonlyMounts") or []
@@ -1192,7 +1437,15 @@ class DispatchScheduler:
                     )
                     return
 
-                prompt = build_worker_prompt(
+                peeked_mentions = (
+                    self.store.peek_queued_messages_for_role(job["taskRef"], role)
+                    if (cli.configured and cli.exe) else []
+                )
+                mention_texts, included_mention_ids = pack_targeted_mentions(peeked_mentions)
+                mention_pairs_code = list(zip(included_mention_ids, mention_texts))
+                mentions_confirmed = {"done": False}
+
+                code_sections = build_worker_prompt_sections(
                     task_ref=job["taskRef"],
                     card_id=job["cardId"],
                     card_title=job["cardTitle"],
@@ -1201,8 +1454,38 @@ class DispatchScheduler:
                     exclusive_paths=job["paths"],
                     verify_commands=job["verifyCommands"],
                     rework_feedback=rework_feedback,
+                    targeted_mention_entries=mention_pairs_code,
+                    confirmed_decisions=job.get("confirmedDecisions") or [],
                     repo_map_file=repo_map_file,
                 )
+                try:
+                    prompt, _ = _fit_sections_to_budget(
+                        code_sections, lambda txt: len(txt) <= _MAX_PROMPT_CHARS
+                    )
+                except PromptBudgetExceededError as exc:
+                    self._clear_handoff(*handoff_key)
+                    self.store.finish_dispatch(
+                        dispatch_id,
+                        passed=False,
+                        reason_code="prompt_budget_exceeded",
+                        summary=str(exc),
+                    )
+                    return
+
+                def _confirm_mentions_once_code(
+                    transmitted: str | None = None,
+                    tx_ids: list[int] | None = None,
+                ) -> None:
+                    if not mentions_confirmed["done"] and mention_pairs_code:
+                        mentions_confirmed["done"] = True
+                        if tx_ids is not None:
+                            eff_ids = [mid for mid in tx_ids if isinstance(mid, int) and mid > 0]
+                        elif isinstance(transmitted, str):
+                            eff_ids = filter_transmitted_mention_ids(transmitted, mention_pairs_code)
+                        else:
+                            eff_ids = filter_transmitted_mention_ids(prompt, mention_pairs_code)
+                        if eff_ids:
+                            self.store.confirm_messages_delivered(eff_ids, role=role)
                 live_state: dict[str, Any] = {
                     "last_diff_at": 0.0,
                     "last_push_at": 0.0,
@@ -1245,14 +1528,22 @@ class DispatchScheduler:
 
                 def _record_proc_meta(meta: dict[str, Any]) -> None:
                     m_state = str(meta.get("state") or "")
+                    tx_prompt = meta.get("transmittedPrompt") if isinstance(meta.get("transmittedPrompt"), str) else None
+                    tx_mids = meta.get("transmittedMentionIds") if isinstance(meta.get("transmittedMentionIds"), list) else None
+                    clean_meta = {
+                        k: v for k, v in meta.items()
+                        if k not in ("transmittedPrompt", "transmittedMentionIds")
+                    }
                     clear_ids = m_state in ("launching", "drained")
                     self.store.mark_dispatch_runtime(
                         dispatch_id,
-                        pid=None if clear_ids else meta.get("pid"),
-                        pgid=None if clear_ids else meta.get("pgid"),
-                        proc_meta=meta,
+                        pid=None if clear_ids else clean_meta.get("pid"),
+                        pgid=None if clear_ids else clean_meta.get("pgid"),
+                        proc_meta=clean_meta,
                         clear_pid=clear_ids,
                     )
+                    if m_state == "running":
+                        _confirm_mentions_once_code(tx_prompt, tx_mids)
 
                 def _run_verify_tracked() -> Any:
                     v_kwargs: dict[str, Any] = {
@@ -1292,11 +1583,78 @@ class DispatchScheduler:
                     runner_kwargs["on_pid"] = lambda pid: self.store.mark_dispatch_runtime(dispatch_id, pid=pid)
                 if self._worker_runner_accepts_adapter and adapter_snap is not None:
                     runner_kwargs["adapter"] = adapter_snap
+                if self._worker_runner_accepts_prompt_sections:
+                    runner_kwargs["prompt_sections"] = code_sections
                 outcome = self._worker_runner(cli, **runner_kwargs)
                 last_outcome = outcome
+                if outcome.reason_code not in ("headless_launch_failed", "prompt_budget_exceeded") and not self._is_cancelled(dispatch_id, cancel_ev):
+                    out_tx_c = getattr(outcome, "transmitted_prompt", None)
+                    out_tx_ids_c = getattr(outcome, "transmitted_mention_ids", None)
+                    _confirm_mentions_once_code(
+                        out_tx_c if isinstance(out_tx_c, str) and out_tx_c != "" else None,
+                        out_tx_ids_c if isinstance(out_tx_ids_c, list) else None,
+                    )
                 any_early_stopped = any_early_stopped or bool(getattr(outcome, "early_stopped", False))
                 if outcome.session_id:
                     session_id = outcome.session_id
+
+                # Persist honest per-call usage records (1-based turn & namespaced call_id prevent Turn 0/1 collisions!)
+                try:
+                    turn_no = turn + 1
+                    actual_fwd_c = getattr(outcome, "forward_bytes", None)
+                    if outcome.reason_code == "headless_launch_failed":
+                        actual_fwd_c = 0
+                    elif actual_fwd_c is None:
+                        actual_fwd_c = len(prompt.encode("utf-8"))
+                    u_recs = list(getattr(outcome, "usage_records", None) or [])
+                    if not u_recs:
+                        self.store.record_usage_call(
+                            project_id=job["projectId"],
+                            task_ref=job["taskRef"],
+                            dispatch_id=dispatch_id,
+                            attempt=int(job.get("attempt") or 1),
+                            turn=turn_no,
+                            call_id=f"t{turn_no}:call-1",
+                            role=role,
+                            model=outcome.actual_model or str(model or ""),
+                            purpose="rework" if turn > 0 else "implement",
+                            granularity="call",
+                            source="unknown",
+                            precision="unknown",
+                            forward_bytes=actual_fwd_c,
+                            unknown_reason="usage_not_reported_by_runner",
+                        )
+                    else:
+                        for ur in u_recs:
+                            raw_cid = str(getattr(ur, "call_id", "call-1") or "call-1")
+                            inner_turn = max(1, int(getattr(ur, "turn", 1) or 1))
+                            ur_fwd = 0 if outcome.reason_code == "headless_launch_failed" else getattr(ur, "forward_bytes", None)
+                            self.store.record_usage_call(
+                                project_id=job["projectId"],
+                                task_ref=job["taskRef"],
+                                dispatch_id=dispatch_id,
+                                attempt=int(job.get("attempt") or 1),
+                                turn=turn_no,
+                                call_id=f"r{turn_no}:t{inner_turn}:{raw_cid}",
+                                role=role,
+                                model=str(getattr(ur, "model", "") or outcome.actual_model or str(model or "")),
+                                purpose="rework" if turn > 0 else str(getattr(ur, "purpose", "implement") or "implement"),
+                                input_tokens=getattr(ur, "input_tokens", None),
+                                cache_read_tokens=getattr(ur, "cache_read_tokens", None),
+                                cache_write_tokens=getattr(ur, "cache_write_tokens", None),
+                                output_tokens=getattr(ur, "output_tokens", None),
+                                input_includes_cache=getattr(ur, "input_includes_cache", None),
+                                is_cumulative=bool(getattr(ur, "is_cumulative", False)),
+                                granularity=str(getattr(ur, "granularity", "call") or "call"),
+                                source=str(getattr(ur, "source", "unknown") or "unknown"),
+                                precision=str(getattr(ur, "precision", "unknown") or "unknown"),
+                                cost_amount=getattr(ur, "cost_amount", None),
+                                cost_currency=str(getattr(ur, "cost_currency", "") or ""),
+                                forward_bytes=ur_fwd,
+                                unknown_reason=str(getattr(ur, "unknown_reason", "") or ""),
+                            )
+                except Exception:
+                    pass
 
                 is_fast_crash = self._record_role_outcome(
                     role,
@@ -1846,6 +2204,8 @@ class DispatchScheduler:
 
     def _maybe_auto_accept_turbo(self, detail: dict[str, Any]) -> None:
         """In `turbo` mode, run Option-A read-only committee gate on multi-card or large diffs before auto-merging."""
+        if detail.get("artifactType", "code") != "code":
+            return
         if (
             detail.get("approvalMode") != "turbo"
             or detail.get("status") != "ready_to_accept"

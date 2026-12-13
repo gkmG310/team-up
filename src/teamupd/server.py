@@ -30,6 +30,7 @@ import uuid
 from . import ALL_ROLES, DEPLOYMENT_ID, SUPPORTED_ROLES, VERSION
 from .adapters import get_registry, reload_registry
 from .advisor import get_cached_advisor_readiness
+from .artifacts import normalize_artifact_type, requires_git_workspace
 from .quota_bridge import QuotaAndModelBridge
 from .review_committee import (
     AUTO_REVIEW_MIN_CARDS,
@@ -39,7 +40,7 @@ from .review_committee import (
 from .runtime import RuntimeAdapter, _path_within_allowed
 from .scheduler import DispatchScheduler, drain_orphaned_dispatch_process
 from .store import StoreError, TeamUpStore, utcnow
-from .telemetry import build_telemetry_summary, record_telemetry_event, render_telemetry_report
+from .telemetry import build_telemetry_summary, build_usage_ledger, record_telemetry_event, render_telemetry_report
 from trisession import lead_router
 from trisession.readable_diff import redact_secrets_only
 
@@ -1133,6 +1134,20 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             }, close=is_cli)
             return
 
+        if path == "/api/telemetry/usage":
+            window_hours = self._parse_int_param(q1("window_hours", "168"), 168, min_val=1, max_val=2160)
+            ignore_baseline = q1("ignore_baseline", "0") in ("1", "true", "yes")
+            baseline_at = "" if ignore_baseline else str(self.app.store.get_setting("telemetry_baseline_at", "") or "")
+            task_ref_q = q1("task_ref", "") or q1("taskRef", "")
+            ledger = build_usage_ledger(
+                self.app.store.db_path,
+                window_hours=window_hours,
+                task_ref=task_ref_q,
+                since_ts=baseline_at or None,
+            )
+            self._send_json({"ok": True, "usage": ledger, "serverEpoch": self.app.server_epoch}, close=is_cli)
+            return
+
         if path == "/api/telemetry/report":
             window_hours = self._parse_int_param(q1("window_hours", "168"), 168, min_val=1, max_val=2160)
             ignore_baseline = q1("ignore_baseline", "0") in ("1", "true", "yes")
@@ -1169,15 +1184,17 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/tasks/([^/]+)/(messages|conclusions)", path)
         if m:
             ref, sub = m.group(1), m.group(2)
+            pid_q = q1("project_id", "")
             if sub == "messages":
                 since_id = self._parse_int_param(q1("since_id", "0"), 0, min_val=0)
                 limit = self._parse_int_param(q1("limit", "100"), 100, min_val=1, max_val=500)
-                msgs = self.app.store.list_messages(ref, since_id=since_id, limit=limit)
+                msgs = self.app.store.list_messages(ref, since_id=since_id, limit=limit, project_id=pid_q)
                 cursor = msgs[-1]["id"] if msgs else since_id
                 self._send_json({"ok": True, "messages": msgs, "cursor": cursor, "serverEpoch": self.app.server_epoch}, close=is_cli)
                 return
             if sub == "conclusions":
-                self._send_json({"ok": True, "conclusions": [], "gateStates": {}, "serverEpoch": self.app.server_epoch}, close=is_cli)
+                proj_data = self.app.store.get_task_conclusions(ref, project_id=pid_q)
+                self._send_json({"ok": True, **proj_data, "serverEpoch": self.app.server_epoch}, close=is_cli)
                 return
 
         self._send_json({"ok": False, "code": "not_found"}, status=404, close=is_cli)
@@ -1252,11 +1269,25 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if cli_disc_ids:
                 self.app.store.assert_discussion_unlocked(pid, cli_disc_ids, expected_state_seq=cli_disc_seq)
             spec = body.get("spec") if isinstance(body.get("spec"), dict) else {}
+            cli_artifact_type = normalize_artifact_type(
+                body.get("artifactType")
+                or body.get("artifact_type")
+                or spec.get("artifactType")
+                or spec.get("artifact_type")
+                or "code"
+            )
+            cli_artifact_spec = (
+                body.get("artifactSpec") if isinstance(body.get("artifactSpec"), dict)
+                else (body.get("artifact_spec") if isinstance(body.get("artifact_spec"), dict)
+                else (spec.get("artifactSpec") if isinstance(spec.get("artifactSpec"), dict)
+                else (spec.get("artifact_spec") if isinstance(spec.get("artifact_spec"), dict) else {})))
+            )
             cards = spec.get("cards") or body.get("cards") or []
             title = str(spec.get("title") or body.get("title") or body.get("prompt") or "新任务").strip()[:160]
             scope = str(spec.get("scope") or body.get("scope") or "").strip()
             # Support legacy `spec.participants` and single-prompt fallback
             active_roles = self._active_roles()
+            default_card_paths = ["*"] if requires_git_workspace(cli_artifact_type) else []
             if not cards and isinstance(spec.get("participants"), list):
                 converted = []
                 for idx, p in enumerate(spec["participants"]):
@@ -1267,7 +1298,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     role_name = str(p.get("role") or p.get("participant") or "").strip().lower()
                     if role_name and role_name not in active_roles:
                         raise StoreError("invalid_eligible_roles", f"无效或已禁用的参与角色: {role_name}", status=400)
-                    p_paths = p.get("paths") or p.get("exclusivePaths") or p.get("exclusive_paths") or ["*"]
+                    p_paths = p.get("paths") or p.get("exclusivePaths") or p.get("exclusive_paths") or default_card_paths
                     converted.append({
                         "cardId": str(p.get("cardId") or (f"card-{role_name}" if role_name else f"card-{idx + 1}")),
                         "title": str(p.get("title") or p.get("taskRole") or p.get("task_role") or role_name or f"card-{idx + 1}")[:120],
@@ -1283,7 +1314,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     "cardId": "card-1",
                     "title": title,
                     "summary": str(body.get("prompt")).strip(),
-                    "paths": ["*"],
+                    "paths": list(default_card_paths),
                     "eligibleRoles": list(active_roles),
                 }]
             allowed_leads = self._allowed_leads()
@@ -1299,8 +1330,11 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 lead = stored_ctrl if stored_ctrl in allowed_leads else allowed_leads[0]
             approval_mode = str(body.get("approvalMode") or self.app.store.get_setting("approval_policy", "auto")).lower()
             base_commit = str(spec.get("baseCommit") or body.get("baseCommit") or "").strip()
-            if not base_commit:
-                base_commit = self.app.runtime.resolve_head_commit(Path(proj["workspace_path"]))
+            if not base_commit and requires_git_workspace(cli_artifact_type):
+                try:
+                    base_commit = self.app.runtime.resolve_head_commit(Path(proj["workspace_path"]))
+                except RuntimeError as exc:
+                    raise StoreError("invalid_workspace_repo", f"项目目录不是有效的 Git 仓库: {proj['workspace_path']}", status=400) from exc
             allow_partial = bool(
                 spec["allowPartialAcceptance"]
                 if "allowPartialAcceptance" in spec
@@ -1321,6 +1355,23 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 raise StoreError("conflicting_task_kind", "taskKind 与 spec.bakeoff.enabled 存在冲突", status=400)
             is_cli_bakeoff = (eff_kind == "bakeoff") or spec_bo_enabled
             effective_spec = dict(spec)
+            effective_spec["artifactType"] = cli_artifact_type
+            if cli_artifact_spec:
+                effective_spec["artifactSpec"] = cli_artifact_spec
+            has_top_dec = "decisions" in body and body.get("decisions") is not None
+            has_spec_dec = "decisions" in spec and spec.get("decisions") is not None
+            if has_top_dec and not isinstance(body.get("decisions"), list):
+                raise StoreError("invalid_decisions", "decisions 必须为数组", status=400)
+            if has_spec_dec and not isinstance(spec.get("decisions"), list):
+                raise StoreError("invalid_decisions", "spec.decisions 必须为数组", status=400)
+            if has_top_dec and has_spec_dec:
+                if body.get("decisions") != spec.get("decisions"):
+                    raise StoreError("conflicting_decisions", "顶层 decisions 与 spec.decisions 声明不一致，请仅在一处声明或保持一致", status=400)
+                effective_spec["decisions"] = list(body.get("decisions") or [])
+            elif has_top_dec:
+                effective_spec["decisions"] = list(body.get("decisions") or [])
+            elif has_spec_dec:
+                effective_spec["decisions"] = list(spec.get("decisions") or [])
             if is_cli_bakeoff:
                 effective_spec["taskKind"] = "bakeoff"
             elif eff_kind:
@@ -1328,13 +1379,21 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
             if body.get("dryRun"):
                 norm = self.app.store._validate_dag_and_paths(
-                    cards, is_bakeoff=is_cli_bakeoff, bakeoff_lead_role=lead,
+                    cards,
+                    is_bakeoff=is_cli_bakeoff,
+                    bakeoff_lead_role=lead,
+                    allow_empty_paths=(not requires_git_workspace(cli_artifact_type) and not is_cli_bakeoff),
+                )
+                self.app.store._normalize_spec_decisions(
+                    effective_spec.get("decisions"),
+                    valid_card_ids={str(c["cardId"]) for c in norm},
                 )
                 self._send_json({
                     "ok": True,
                     "dryRun": True,
                     "projectId": pid,
                     "baseCommit": base_commit,
+                    "artifactType": cli_artifact_type,
                     "title": title,
                     "cardCount": len(norm),
                     "cards": norm,
@@ -1349,6 +1408,8 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 base_commit=base_commit,
                 cards=cards,
                 request_id=str(body.get("requestId") or ""),
+                artifact_type=cli_artifact_type,
+                artifact_spec=cli_artifact_spec,
                 approval_mode=approval_mode,
                 allow_partial=allow_partial,
                 spec=effective_spec,
@@ -1846,14 +1907,183 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         m_msg = re.fullmatch(r"/api/tasks/([^/]+)/messages", path)
         if m_msg:
             ref = m_msg.group(1)
+            msg_body = str(body.get("body") or "")
+            raw_recip = str(body.get("recipientRole") or body.get("recipient_role") or "").strip().lower()
+            recipient_role = ""
+            all_adapters = get_registry().all_adapters(include_disabled=True)
+            alias_pairs: list[tuple[str, str]] = []
+            alias_to_role: dict[str, str] = {}
+            for ad in all_adapters:
+                r_low = ad.role.lower()
+                alias_to_role[r_low] = r_low
+                alias_pairs.append((r_low, r_low))
+                if ad.label:
+                    lbl_low = ad.label.strip().lower()
+                    lbl_norm = lbl_low.replace(" ", "").replace("-", "")
+                    alias_to_role[lbl_low] = r_low
+                    alias_to_role[lbl_norm] = r_low
+                    alias_pairs.append((lbl_low, r_low))
+                    alias_pairs.append((lbl_norm, r_low))
+            # Longest-prefix alias match so multi-word `@Kimi Code` / `@Claude Code` and CJK `@codex请检查` both match!
+            alias_pairs.sort(key=lambda kv: len(kv[0]), reverse=True)
+            if raw_recip:
+                recipient_role = alias_to_role.get(raw_recip) or alias_to_role.get(raw_recip.replace(" ", "").replace("-", "")) or raw_recip
+            else:
+                stripped = msg_body.lstrip()
+                if stripped.startswith("@"):
+                    after_at = stripped[1:]
+                    after_low = after_at.lower()
+                    for alias, r_id in alias_pairs:
+                        if after_low.startswith(alias):
+                            tail = after_at[len(alias):]
+                            if not tail or not re.match(r"^[A-Za-z0-9_-]", tail):
+                                recipient_role = r_id
+                                break
+                    if not recipient_role:
+                        m_at = re.match(r"^([A-Za-z0-9_-]{2,32})(?![A-Za-z0-9_-])", after_at)
+                        if m_at:
+                            tok = m_at.group(1).lower()
+                            recipient_role = alias_to_role.get(tok) or alias_to_role.get(tok.replace("-", "")) or tok
+
+            delivery_state = "local_note"
+            delivery_reason = "local_workbench_note"
+            if recipient_role:
+                ad_map = {a.role.lower(): a for a in all_adapters}
+                target_ad = ad_map.get(recipient_role)
+                clis_now = self.app.scheduler.clis()
+                run_detail = self.app.store.get_run_detail(ref)
+                if target_ad is None:
+                    delivery_state = "undelivered"
+                    delivery_reason = f"unknown_role:{recipient_role}"
+                elif not target_ad.enabled:
+                    delivery_state = "undelivered"
+                    delivery_reason = "host_disabled"
+                elif (clis_now.get(recipient_role) is None) or (not clis_now[recipient_role].configured) or (clis_now[recipient_role].status != "ready"):
+                    st = clis_now[recipient_role].status if recipient_role in clis_now else "missing"
+                    delivery_state = "undelivered"
+                    delivery_reason = f"host_unavailable:{st}"
+                elif not run_detail or run_detail.get("status") not in ("pending_approval", "running"):
+                    delivery_state = "undelivered"
+                    delivery_reason = "task_inactive"
+                else:
+                    cards_now = run_detail.get("cards") or []
+                    is_busy = any(
+                        c.get("assignedRole") == recipient_role and c.get("status") in ("executing", "verifying")
+                        for c in cards_now
+                    )
+                    can_receive = is_busy or any(
+                        c.get("status") == "queued" and recipient_role in (c.get("eligibleRoles") or [])
+                        for c in cards_now
+                    )
+                    if not can_receive:
+                        delivery_state = "undelivered"
+                        delivery_reason = "role_not_active_on_task"
+                    else:
+                        delivery_state = "queued"
+                        delivery_reason = "queued_for_next_safe_boundary" if is_busy else "queued_for_targeted_delivery"
+
+            raw_reply = body.get("replyToId") if "replyToId" in body else body.get("reply_to_id")
+            # Prevent sender/kind spoofing on browser requests (only trusted CLI may set custom sender_role/msg_kind)
+            eff_sender = str(body.get("sender_role") or body.get("senderRole") or "user") if is_cli else "user"
+            eff_kind = str(body.get("msg_kind") or body.get("msgKind") or "user_followup") if is_cli else "user_followup"
+            eff_source = str(body.get("sourceKind") or body.get("source_kind") or "user") if is_cli else "user"
             msg = self.app.store.add_message(
                 ref,
-                project_id=str(body.get("project_id") or ""),
-                sender_role=str(body.get("sender_role") or "user"),
-                msg_kind=str(body.get("msg_kind") or "user_followup"),
-                body=str(body.get("body") or ""),
+                project_id=str(body.get("project_id") or body.get("projectId") or ""),
+                sender_role=eff_sender,
+                msg_kind=eff_kind,
+                body=msg_body,
+                recipient_role=recipient_role,
+                reply_to_id=raw_reply,
+                delivery_state=delivery_state,
+                delivery_reason=delivery_reason,
+                source_kind=eff_source,
             )
             self._send_json({"ok": True, "message": msg}, status=201, close=is_cli)
+            return
+
+        m_dec = re.fullmatch(r"/api/tasks/([^/]+)/decisions/confirm", path)
+        if m_dec:
+            ref = m_dec.group(1)
+            exp_ver = body.get("expectedIssueVersion") if "expectedIssueVersion" in body else body.get("expected_issue_version")
+            res = self.app.store.confirm_task_decision(
+                ref,
+                project_id=str(body.get("projectId") or body.get("project_id") or ""),
+                decision_id=str(body.get("decisionId") or body.get("decision_id") or ""),
+                selected_option=str(body.get("selectedOption") or body.get("selected_option") or ""),
+                expected_issue_version=exp_ver,
+                note=str(body.get("note") or ""),
+            )
+            self.app.scheduler.wake()
+            self._send_json({"ok": True, "decision": res, "serverEpoch": self.app.server_epoch}, close=is_cli)
+            return
+
+        m_rb = re.fullmatch(r"/api/tasks/([^/]+)/readback", path)
+        if m_rb:
+            ref = m_rb.group(1)
+            exp_rb_rev = (
+                body.get("expectedReadbackRev")
+                if "expectedReadbackRev" in body
+                else body.get("expected_readback_rev")
+            )
+            res = self.app.store.record_controlled_op_readback(
+                ref,
+                project_id=str(body.get("projectId") or body.get("project_id") or ""),
+                card_id=str(body.get("cardId") or body.get("card_id") or ""),
+                attempt=body.get("attempt"),
+                dispatch_id=str(body.get("dispatchId") or body.get("dispatch_id") or ""),
+                readback_verified=body.get("readbackVerified") is True or body.get("readback_verified") is True,
+                readback_state=str(body.get("readbackState") or body.get("readback_state") or ""),
+                readback_summary=str(body.get("readbackSummary") or body.get("summary") or ""),
+                expected_readback_rev=exp_rb_rev,
+                outcome=str(body.get("outcome") or ""),
+            )
+            self._send_json({"ok": True, **res, "serverEpoch": self.app.server_epoch}, close=is_cli)
+            return
+
+        m_art = re.fullmatch(r"/api/tasks/([^/]+)/artifact-accept", path)
+        if m_art:
+            ref = m_art.group(1)
+            # Derive declared capabilities from the actual enabled executing role(s) on this run (never trust spoofed role!)
+            run_for_caps = self.app.store.get_run_detail(ref)
+            exec_roles = {
+                str(c.get("assignedRole") or "").strip().lower()
+                for c in (run_for_caps.get("cards") or [])
+                if c.get("assignedRole")
+            } if run_for_caps else set()
+            declared_caps: dict[str, bool] = {}
+            reg = get_registry()
+            for r_name in exec_roles:
+                ad = reg.get(r_name)
+                if ad is not None and ad.enabled:
+                    for ck, cv in ad.capabilities.to_dict().items():
+                        if cv is True:
+                            declared_caps[ck] = True
+            res = self.app.store.record_artifact_acceptance(
+                ref,
+                project_id=str(body.get("projectId") or body.get("project_id") or ""),
+                evidence=body.get("evidence") if isinstance(body.get("evidence"), dict) else body,
+                declared_capabilities=declared_caps,
+            )
+            if res.get("readbackRecorded") is True and res.get("accepted") is False:
+                self._send_json({"ok": True, **res, "serverEpoch": self.app.server_epoch}, close=is_cli)
+                return
+            verdict = res["verdict"]
+            if not verdict["passed"]:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "code": verdict["code"],
+                        "error": verdict["reasonZh"],
+                        "verdict": verdict,
+                        "run": res["run"],
+                        "serverEpoch": self.app.server_epoch,
+                    },
+                    status=409,
+                    close=is_cli,
+                )
+                return
+            self._send_json({"ok": True, "accepted": True, **res, "serverEpoch": self.app.server_epoch}, close=is_cli)
             return
 
         self._send_json({"ok": False, "code": "not_found"}, status=404, close=is_cli)
@@ -1876,11 +2106,17 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         bp_model_overrides: dict[str, str] | None = None
         bp_effort_overrides: dict[str, str] | None = None
         run_spec: dict[str, Any] | None = None
+        artifact_type = normalize_artifact_type(body.get("artifactType") or body.get("artifact_type") or "code")
+        artifact_spec = body.get("artifactSpec") if isinstance(body.get("artifactSpec"), dict) else (
+            body.get("artifact_spec") if isinstance(body.get("artifact_spec"), dict) else {}
+        )
 
-        try:
-            resolved_head = self.app.runtime.resolve_head_commit(Path(proj["workspace_path"]))
-        except RuntimeError as exc:
-            raise StoreError("invalid_workspace_repo", f"项目目录不是有效的 Git 仓库: {proj['workspace_path']}", status=400) from exc
+        resolved_head = ""
+        if requires_git_workspace(artifact_type) or has_blueprint:
+            try:
+                resolved_head = self.app.runtime.resolve_head_commit(Path(proj["workspace_path"]))
+            except RuntimeError as exc:
+                raise StoreError("invalid_workspace_repo", f"项目目录不是有效的 Git 仓库: {proj['workspace_path']}", status=400) from exc
 
         default_title = "新任务"
         default_scope = ""
@@ -2099,8 +2335,8 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         if is_coord_placeholder:
                             continue
                         explicit_paths = ex_map.get(r_norm) or list(ex_list)
-                        is_implicit_wildcard = not explicit_paths
-                        card_paths = explicit_paths if explicit_paths else ["*"]
+                        is_implicit_wildcard = not explicit_paths and requires_git_workspace(artifact_type)
+                        card_paths = explicit_paths if explicit_paths else (["*"] if requires_git_workspace(artifact_type) else [])
                         if r_norm not in active_roles:
                             err_code = "invalid_bakeoff_participants" if task_kind == "bakeoff" else "invalid_eligible_roles"
                             raise StoreError(err_code, f"无效或已禁用的执行角色: {r_norm}", status=400)
@@ -2128,8 +2364,8 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                             continue
                         part = str(p.get("participant") or "").strip().lower()
                         explicit_paths = _normalize_exclusive_paths(p.get("exclusive_paths")) or ex_map.get(part) or list(ex_list)
-                        is_implicit_wildcard = not explicit_paths
-                        p_paths = explicit_paths if explicit_paths else ["*"]
+                        is_implicit_wildcard = not explicit_paths and requires_git_workspace(artifact_type)
+                        p_paths = explicit_paths if explicit_paths else (["*"] if requires_git_workspace(artifact_type) else [])
                         if part and part not in active_roles:
                             err_code = "invalid_bakeoff_participants" if task_kind == "bakeoff" else "invalid_eligible_roles"
                             raise StoreError(err_code, f"无效或已禁用的执行角色: {part}", status=400)
@@ -2154,7 +2390,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     "cardId": "card-1",
                     "title": str(body.get("title") or "新任务")[:120],
                     "summary": str(body.get("scope") or body.get("title") or ""),
-                    "paths": ["*"],
+                    "paths": ["*"] if requires_git_workspace(artifact_type) else [],
                     "eligibleRoles": list(active_roles),
                 }]
 
@@ -2165,6 +2401,22 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 bo_meta = self.app.store._validate_bakeoff_cards(norm_bo, lead_role=lead_role)
                 run_spec = {"taskKind": "bakeoff", "bakeoff": bo_meta}
 
+        nested_spec_in = body.get("spec") if isinstance(body.get("spec"), dict) else None
+        has_top_dec_w = "decisions" in body and body.get("decisions") is not None
+        has_spec_dec_w = bool(nested_spec_in is not None and "decisions" in nested_spec_in and nested_spec_in.get("decisions") is not None)
+        if has_top_dec_w and not isinstance(body.get("decisions"), list):
+            raise StoreError("invalid_decisions", "decisions 必须为数组", status=400)
+        if has_spec_dec_w and not isinstance(nested_spec_in.get("decisions"), list):  # type: ignore[union-attr]
+            raise StoreError("invalid_decisions", "spec.decisions 必须为数组", status=400)
+        if has_top_dec_w and has_spec_dec_w:
+            if body.get("decisions") != nested_spec_in.get("decisions"):  # type: ignore[union-attr]
+                raise StoreError("conflicting_decisions", "顶层 decisions 与 spec.decisions 声明不一致，请仅在一处声明或保持一致", status=400)
+            run_spec = {**(run_spec or {}), "decisions": list(body.get("decisions") or [])}
+        elif has_top_dec_w:
+            run_spec = {**(run_spec or {}), "decisions": list(body.get("decisions") or [])}
+        elif has_spec_dec_w:
+            run_spec = {**(run_spec or {}), "decisions": list(nested_spec_in.get("decisions") or [])}  # type: ignore[union-attr]
+
         detail = self.app.store.create_run(
             project_id=pid,
             title=str(body.get("title") or default_title),
@@ -2173,6 +2425,8 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             base_commit=base_commit,
             cards=cards,
             request_id=req_id_str,
+            artifact_type=artifact_type,
+            artifact_spec=artifact_spec,
             approval_mode=self.app.store.get_setting("approval_policy", "auto") or "auto",
             spec=run_spec,
             model_overrides=bp_model_overrides,

@@ -187,6 +187,13 @@
     "review_committee",
     "review_blocked",
     "user_followup",
+    "mention_delivered",
+    "mention_undelivered",
+    "decision_confirmed",
+    "artifact_accepted",
+    "artifact_acceptance_blocked",
+    "readback_recorded",
+    "controlled_op_readback",
     "lead_summary",
     "workbench_sync",
     "approval_decided",
@@ -288,7 +295,14 @@
   const taskView = document.getElementById("teamup-task-view");
   const chatTaskTitle = document.getElementById("chat-task-title");
   const chatRenameBtn = document.getElementById("chat-rename-btn");
+  const chatBriefBtn = document.getElementById("chat-brief-btn");
+  const chatBriefPanel = document.getElementById("chat-brief-panel");
+  const chatDecisionStrip = document.getElementById("chat-decision-strip");
   const chatReacceptBtn = document.getElementById("chat-reaccept-btn");
+  const briefOpenByTask = new Map();
+  const decisionPreviewByKey = new Map();
+  const confirmingDecisionKeys = new Set();
+  const sysFoldOpenByKey = new Map();
   const chatCancelBtn = document.getElementById("chat-cancel-btn");
   const chatArchivedBadge = document.getElementById("chat-archived-badge");
   const taskRenameDialog = document.getElementById("task-rename-dialog");
@@ -303,6 +317,7 @@
   const chatBakeoffBtn = document.getElementById("chat-bakeoff-btn");
   const chatDiffBtn = document.getElementById("chat-diff-btn");
   const composerModeSelect = document.getElementById("composer-mode");
+  const composerArtifactTypeSelect = document.getElementById("composer-artifact-type");
   const leadSelect = document.getElementById("lead-select");
   const composerModelWrap = document.getElementById("composer-model-wrap");
   const composerModelBtn = document.getElementById("composer-model-btn");
@@ -378,6 +393,7 @@
   const approvalModalBadge = document.getElementById("approval-modal-badge");
   const approvalModalSummary = document.getElementById("approval-modal-summary");
   const approvalModalPlan = document.getElementById("approval-modal-plan");
+  const approvalModalArtifactForm = document.getElementById("approval-modal-artifact-form");
   const approvalModalBoundary = document.getElementById("approval-modal-boundary");
   const approvalModalFeedback = document.getElementById("approval-modal-feedback");
   const approvalModalClose = document.getElementById("approval-modal-close");
@@ -489,6 +505,9 @@
   let modalMode = "high-il-pending";
   let modalStartRequestId = "";
   let modalFinalTaskRef = "";
+  let modalArtifactType = "code";
+  let modalArtifactProjectId = "";
+  let modalReadbackOnly = false;
   let modalOpenedAt = 0;
   let modalGeneration = 0;
   let lastAutoModalFingerprint = "";
@@ -1360,6 +1379,8 @@
         }, { moveToEnd: addedNewRun });
       } else if (card.status === "passed" || card.status === "rescued_passed") {
         const delivery = card.delivery && typeof card.delivery === "object" ? card.delivery : {};
+        const taskArtifactType = String(snapshot.task?.artifactType || delivery.artifactType || liveTask?.artifactType || "code").trim().toLowerCase();
+        const isNonCode = Boolean(taskArtifactType && taskArtifactType !== "code");
         const files = Array.isArray(delivery.changedFiles)
           ? delivery.changedFiles.slice(0, 6).map((p) => {
             const pathStr = String(p || "");
@@ -1373,26 +1394,33 @@
         const advisorTag = advisorInfo?.rescued && advisorInfo.role
           ? ` · 顾问会诊(${humanRoleName(advisorInfo.role)})`
           : "";
-        const checkText = (verifyPassed > 0 ? `验证通过 (${verifyPassed} 项)` : "封存核验通过") + advisorTag;
+        const checkText = isNonCode
+          ? "产物已交回 · 待按类型验收"
+          : (verifyPassed > 0 ? `验证通过 (${verifyPassed} 项)` : "封存核验通过") + advisorTag;
         const citations = typeof card.commitSha === "string" && card.commitSha.length >= 7
           ? [card.commitSha.slice(0, 8)]
           : [];
         const deliverySummary = typeof delivery.deliverySummary === "string" ? delivery.deliverySummary.trim() : "";
         const prevCard = byKey.get(cardKey);
+        const prevSummary = (prevCard && prevCard.kind === "conclusion" && typeof prevCard.summaryText === "string"
+          && prevCard.summaryText !== "已完成改动并通过封存核验" && prevCard.summaryText !== "已完成产物交回")
+          ? prevCard.summaryText
+          : "";
         const upgraded = Boolean(addedNewRun || (prevCard && prevCard.kind !== "conclusion"));
-        const canOpenRoleDiff = roleId !== leadRole && (passedCountByRole.get(roleId) || 0) <= 1;
+        const canOpenRoleDiff = !isNonCode && roleId !== leadRole && (passedCountByRole.get(roleId) || 0) <= 1;
         upsertPoolEvent(cardKey, {
           kind: "conclusion",
+          cardId,
           roleId,
           roleName: humanRoleName(roleId),
           badgeText: `${card.status === "rescued_passed" ? "兜底交付" : "已交付"} · ${cardId}`,
           cardTitle: `完成「${cardTitle}」`,
-          summaryText: deliverySummary || "已完成改动并通过封存核验",
+          summaryText: deliverySummary || prevSummary || (isNonCode ? "已完成产物交回" : "已完成改动并通过封存核验"),
           files,
           diffStatsText,
           checkText,
           checkPassed: true,
-          modelLabel: typeof delivery.actualModel === "string" ? delivery.actualModel : "",
+          modelLabel: typeof delivery.actualModel === "string" ? delivery.actualModel : (prevCard?.modelLabel || ""),
           citations,
           timeText: formatShortTime(card.endedAt || snapshot.snapshotAt),
           canDiff: canOpenRoleDiff,
@@ -1484,6 +1512,23 @@
     return owner?.id || (typeof task.projectId === "string" ? task.projectId : "");
   }
 
+  function authoritativeTaskProjectId(task, snapshot = null) {
+    const ref = resolveTaskRef(task);
+    const snapTask = snapshot?.task || null;
+    if (snapTask && (!ref || snapTask.id === ref)) {
+      const snapPid = typeof snapTask.projectId === "string" ? snapTask.projectId.trim() : "";
+      if (snapPid) return snapPid;
+    }
+    const srvPid = typeof task?._serverProjectId === "string" ? task._serverProjectId.trim() : "";
+    if (srvPid) return srvPid;
+    if (ref) {
+      const st = serverTaskStates.get(ref) || serverTaskStates.get("live:" + ref);
+      const stPid = typeof st?.project_id === "string" ? st.project_id.trim() : "";
+      if (stPid) return stPid;
+    }
+    return taskOwnerProjectId(task) || activeProjectId || "";
+  }
+
   function isCurrentlyViewing(projId, taskId, taskRef = "") {
     if (activeProjectId !== projId) return false;
     const cur = findActiveTask();
@@ -1543,8 +1588,9 @@
   function markPostEventSeen(ev) {
     if (!ev || typeof ev !== "object") return;
     if (typeof ev.id === "string" && ev.id) seenPostEventIds.add(ev.id);
-    if (ev.meta && ev.meta.msgId !== undefined && ev.meta.msgId !== null) {
-      seenPostEventIds.add("msg:" + String(ev.meta.msgId));
+    const metaMsgId = ev.meta?.messageId ?? ev.meta?.msgId;
+    if (metaMsgId !== undefined && metaMsgId !== null) {
+      seenPostEventIds.add("msg:" + String(metaMsgId));
     }
   }
 
@@ -1622,13 +1668,51 @@
     }
     const recId = rec.id || (rec.seq !== undefined ? `seq-${rec.seq}` : "");
     if (typeof rec.id === "string" && seenPostEventIds.has(rec.id)) return false;
-    if (rec.meta && rec.meta.msgId !== undefined && rec.meta.msgId !== null &&
-        seenPostEventIds.has("msg:" + String(rec.meta.msgId))) {
-      return false;
-    }
-    if ((rec.kind === "user_followup" || rec.msg_kind === "user_followup") &&
-        rec.id !== undefined && rec.id !== null && seenPostEventIds.has("msg:" + String(rec.id))) {
-      return false;
+    const rawMeta = rec.meta && typeof rec.meta === "object" ? rec.meta : {};
+    const metaMsgId = rawMeta.messageId ?? rawMeta.msgId;
+    const recKindHint = rec.kind || rec.msg_kind || "";
+    const isFollowupRec = recKindHint === "user_followup" || recKindHint === "user";
+    const rowMsgId = rec.messageId ?? (Number.isInteger(rec.id) ? rec.id : null);
+    const matchedMsgId = (metaMsgId !== undefined && metaMsgId !== null) ? metaMsgId : rowMsgId;
+    if (isFollowupRec && matchedMsgId !== null && seenPostEventIds.has("msg:" + String(matchedMsgId))) {
+      // Authoritative GET /messages row carries untruncated body (fixes 400-char SSE preview truncation)
+      // AND authoritative deliveryState transitions (queued -> delivered / undelivered / requeued).
+      const incomingText = String(rec.text ?? rec.body ?? "").trim();
+      const incomingState = String(rec.deliveryState || rec.delivery_state || rawMeta.deliveryState || "").trim().toLowerCase();
+      const incomingReason = String(rec.deliveryReason || rec.delivery_reason || rawMeta.deliveryReason || "").trim();
+      const incomingDeliveredAt = rec.deliveredAt || rec.delivered_at || "";
+      const incomingRecipient = String(rec.recipientRole || rec.recipient_role || rawMeta.recipientRole || "").trim().toLowerCase();
+      const isValidState = ["delivered", "undelivered", "queued", "local_note"].includes(incomingState);
+      let updated = false;
+      const keyStr = String(matchedMsgId);
+      for (const ev of task.events) {
+        if (!ev || ev.kind !== "user" || String(ev.messageId ?? "") !== keyStr) continue;
+        if (incomingText && incomingText.length > String(ev.text || "").length) {
+          ev.text = incomingText;
+          updated = true;
+        }
+        if (incomingRecipient && !ev.recipientRole) {
+          ev.recipientRole = incomingRecipient;
+          updated = true;
+        }
+        if (isValidState && ev.deliveryState !== incomingState) {
+          // Do not regress a confirmed SSE-delivered/undelivered receipt back to stale queued unless authoritative GET /messages explicitly carries requeued reason.
+          const isStaleQueuedReplay = incomingState === "queued"
+            && (ev.deliveryState === "delivered" || ev.deliveryState === "undelivered")
+            && incomingReason !== "requeued_after_launch_failure";
+          if (!isStaleQueuedReplay) {
+            ev.deliveryState = incomingState;
+            ev.localNote = incomingState === "local_note";
+            if (incomingReason) ev.deliveryReason = incomingReason;
+            if (incomingDeliveredAt) ev.deliveredAt = incomingDeliveredAt;
+            updated = true;
+          }
+        } else if (incomingReason && incomingReason !== ev.deliveryReason && ev.deliveryState === incomingState) {
+          ev.deliveryReason = incomingReason;
+          updated = true;
+        }
+      }
+      return updated;
     }
     const taskScope = resolveTaskRef(task) || task.id;
     const dedupeKey = recId ? `${task.id}::${taskScope}::${recId}` : "";
@@ -1639,16 +1723,138 @@
     const sender = rec.senderRole || rec.sender_role || "lead";
     const text = String(rec.text ?? rec.body ?? "").trim();
     const title = String(rec.title || "").trim();
-    const meta = rec.meta && typeof rec.meta === "object" ? rec.meta : {};
-    if (meta.msgId !== undefined && meta.msgId !== null) {
-      seenPostEventIds.add("msg:" + String(meta.msgId));
+    const meta = rawMeta;
+    if (isFollowupRec) {
+      if (metaMsgId !== undefined && metaMsgId !== null) seenPostEventIds.add("msg:" + String(metaMsgId));
+      if (rowMsgId !== null) seenPostEventIds.add("msg:" + String(rowMsgId));
     }
     const timeText = formatShortTime(rec.ts || rec.created_at || rec.createdAt);
 
+    if (kind === "mention_delivered") {
+      const targetMsgId = meta.messageId ?? meta.msgId;
+      const deliveredAt = meta.deliveredAt || rec.ts || "";
+      if (targetMsgId !== undefined && targetMsgId !== null) {
+        const keyStr = String(targetMsgId);
+        task._deliveredMentions = task._deliveredMentions || {};
+        task._deliveredMentions[keyStr] = { deliveredAt };
+        task._settledMentions = task._settledMentions || {};
+        task._settledMentions[keyStr] = { state: "delivered", reason: "delivered_at_safe_boundary", deliveredAt };
+        for (const ev of task.events) {
+          if (ev && ev.kind === "user" && String(ev.messageId ?? "") === keyStr) {
+            ev.deliveryState = "delivered";
+            ev.deliveryReason = "delivered_at_safe_boundary";
+            ev.deliveredAt = deliveredAt;
+          }
+        }
+      }
+      task.events.push({
+        kind: "system-event",
+        collapsibleSystem: true,
+        foldId: `mention:${targetMsgId || recId}`,
+        text: text || `@${meta.recipientRole || sender} 已接收定向消息`,
+        timeText,
+      });
+      return true;
+    }
+
+    if (kind === "mention_undelivered") {
+      const targetMsgId = meta.messageId ?? meta.msgId;
+      const reason = String(meta.deliveryReason || "no_remaining_turn_for_role").trim();
+      if (targetMsgId !== undefined && targetMsgId !== null) {
+        const keyStr = String(targetMsgId);
+        task._settledMentions = task._settledMentions || {};
+        task._settledMentions[keyStr] = { state: "undelivered", reason, deliveredAt: "" };
+        for (const ev of task.events) {
+          if (ev && ev.kind === "user" && String(ev.messageId ?? "") === keyStr) {
+            ev.deliveryState = "undelivered";
+            ev.deliveryReason = reason;
+          }
+        }
+      }
+      task.events.push({
+        kind: "system-event",
+        collapsibleSystem: true,
+        foldId: `mention-undeliv:${targetMsgId || recId}`,
+        text: text || `@${meta.recipientRole || sender} 定向消息未送达（${reason}）`,
+        timeText,
+      });
+      return true;
+    }
+
+    if (kind === "decision_confirmed") {
+      const decId = String(meta.decisionId || "").trim();
+      const decVer = Number.isInteger(meta.issueVersion) ? meta.issueVersion : 0;
+      const decDedupeKey = decId && decVer ? `${task.id}::${taskScope}::dec_conf::${decId}::${decVer}` : "";
+      if (decDedupeKey && seenChatEventIds.has(decDedupeKey)) return false;
+      if (decDedupeKey) seenChatEventIds.add(decDedupeKey);
+
+      if (decVer > (task.issueVersion || 1)) {
+        task.issueVersion = decVer;
+        const prefix = `${task.id}::`;
+        for (const [k, v] of [...decisionPreviewByKey.entries()]) {
+          if (k.startsWith(prefix) && (!v || typeof v !== "object" || v.issueVersion !== decVer)) {
+            decisionPreviewByKey.delete(k);
+          }
+        }
+      }
+      if (decId && Array.isArray(task.decisions)) {
+        for (const d of task.decisions) {
+          if (d && String(d.decisionId || "") === decId) {
+            d.status = "confirmed";
+            d.selectedOption = String(meta.selectedOption || d.selectedOption || "");
+          } else if (d && d.status === "pending" && decVer > (d.issueVersion || 0)) {
+            d.issueVersion = decVer;
+          }
+        }
+        decisionPreviewByKey.delete(`${task.id}::${decId}`);
+      }
+      task.brief = null;
+      task.events.push({
+        kind: "lead-summary",
+        actionKind: "approval-receipt",
+        approved: true,
+        statusLabel: `已拍板 · v${decVer || task.issueVersion || 1}`,
+        text: text || `已确认决定 ${decId}：${meta.selectedOption || ""}`,
+      });
+      return true;
+    }
+
     if (kind === "user_followup" || kind === "user") {
       if (!text) return false;
-      const localNote = meta.deliveryMode === "local_workbench_note" || meta.deliveredToHosts === false || kind === "user_followup";
-      task.events.push({ kind: "user", text, timeText, localNote, cliAgent: meta.source === "cli_agent" });
+      const recipientRole = String(rec.recipientRole || rec.recipient_role || meta.recipientRole || "").trim().toLowerCase();
+      const rawDeliveryState = String(rec.deliveryState || rec.delivery_state || meta.deliveryState || "").trim().toLowerCase();
+      const messageId = rec.messageId ?? meta.messageId ?? meta.msgId ?? (Number.isInteger(rec.id) ? rec.id : null);
+      const earlySettled = (messageId !== null && task._settledMentions)
+        ? task._settledMentions[String(messageId)]
+        : ((messageId !== null && task._deliveredMentions && task._deliveredMentions[String(messageId)])
+          ? { state: "delivered", reason: "delivered_at_safe_boundary", deliveredAt: task._deliveredMentions[String(messageId)].deliveredAt || "" }
+          : null);
+      let deliveryState = ["delivered", "queued", "undelivered", "local_note"].includes(rawDeliveryState)
+        ? rawDeliveryState
+        : ((meta.deliveryMode === "local_workbench_note" || meta.deliveredToHosts === false || kind === "user_followup") ? "local_note" : "");
+      let deliveryReason = String(rec.deliveryReason || rec.delivery_reason || meta.deliveryReason || "").trim();
+      let deliveredAt = rec.deliveredAt || rec.delivered_at || "";
+      if (earlySettled && deliveryState !== earlySettled.state) {
+        deliveryState = earlySettled.state;
+        deliveryReason = earlySettled.reason || deliveryReason;
+        deliveredAt = earlySettled.deliveredAt || deliveredAt;
+      }
+      const localNote = deliveryState === "local_note";
+      const replyToId = rec.replyToId ?? rec.reply_to_id ?? meta.replyToId ?? null;
+      task.events.push({
+        kind: "user",
+        text,
+        timeText,
+        localNote,
+        cliAgent: meta.source === "cli_agent",
+        messageId,
+        recipientRole,
+        replyToId,
+        deliveryState,
+        deliveryReason,
+        deliveredAt,
+        sourceKind: String(rec.sourceKind || rec.source_kind || meta.sourceKind || "user"),
+      });
       return true;
     }
 
@@ -2060,15 +2266,37 @@
         badgeText,
       });
     }
+    const isCollapsibleProgress = kind === "worker_claimed" || kind === "worker_progress";
+    const cardKey = String(meta.cardId || rec.cardId || "").trim();
+    const progressKey = isCollapsibleProgress ? `${cardKey || roleId}:${roleId}` : "";
+    const reportSummary = kind === "worker_blocked" ? (blockReasonText(reasonCode) || badgeText) : text || title || badgeText;
+    if (kind === "worker_blocked") task.brief = null;
+    if (kind === "worker_progress" && progressKey) {
+      // Stop scan at the first non-collapsible event so retries never mutate stale folds across intervening messages!
+      for (let i = task.events.length - 1; i >= 0; i -= 1) {
+        const prevEv = task.events[i];
+        if (!prevEv?.collapsibleSystem) break;
+        if (prevEv.kind === "worker-report" && prevEv.progressKey === progressKey) {
+          prevEv.tone = tone;
+          prevEv.badgeText = badgeText;
+          prevEv.summaryText = reportSummary;
+          prevEv.timeText = timeText || prevEv.timeText;
+          return true;
+        }
+      }
+    }
     task.events.push({
       kind: "worker-report",
       roleId,
       roleName,
       tone,
       badgeText,
-      summaryText: kind === "worker_blocked" ? (blockReasonText(reasonCode) || badgeText) : text || title || badgeText,
+      summaryText: reportSummary,
       timeText,
       canDiff: roleId !== snapLead && Boolean(shownTask || task.liveTaskId),
+      collapsibleSystem: isCollapsibleProgress,
+      progressKey,
+      foldId: String(recId || progressKey || `${kind}:${task.events.length}`),
     });
     return true;
   }
@@ -2182,6 +2410,7 @@
       canDiff,
     };
     if (receiptId) task.conclusionsByReceiptId.set(receiptId, evObj);
+    task.brief = null;
     task.events.push(evObj);
     return true;
   }
@@ -2221,30 +2450,108 @@
     const taskRef = resolveTaskRef(task);
     if (!task || !taskRef || (task.kind !== "live" && !(task.archived && taskRef.startsWith("TASK-")))) return;
     const seq = ++conclusionsLoadSeq;
-    const projId = taskOwnerProjectId(task) || activeProjectId;
+    const ownerProjId = authoritativeTaskProjectId(task, getEffectiveSnapshot(task).snapshot);
     const sentTaskId = task.id;
-    const projParam = projId ? `?project_id=${encodeURIComponent(projId)}` : "";
+    const projParam = ownerProjId ? `?project_id=${encodeURIComponent(ownerProjId)}` : "";
     const path = `/api/tasks/${encodeURIComponent(taskRef)}/conclusions${projParam}`;
+    const stillViewingTask = () => {
+      const cur = findActiveTask();
+      return Boolean(cur && cur.id === sentTaskId && resolveTaskRef(cur) === taskRef);
+    };
     let res = await apiJson(path);
-    if (res.status === 503 && seq === conclusionsLoadSeq && isCurrentlyViewing(projId, sentTaskId, taskRef)) {
+    if (res.status === 503 && seq === conclusionsLoadSeq && stillViewingTask()) {
       await new Promise((resolve) => window.setTimeout(resolve, 500));
-      if (seq !== conclusionsLoadSeq || !isCurrentlyViewing(projId, sentTaskId, taskRef)) return;
+      if (seq !== conclusionsLoadSeq || !stillViewingTask()) return;
       res = await apiJson(path);
     }
     if (res.ok && res.data?.serverEpoch) syncServerEpoch(res.data.serverEpoch);
     if (seq !== conclusionsLoadSeq || !res.ok || !res.data || !Array.isArray(res.data.conclusions)) return;
     if (resolveTaskRef(task) !== taskRef) return;
     let changed = false;
+    const incomingVer = Number.isInteger(res.data.issueVersion) && res.data.issueVersion >= 1 ? res.data.issueVersion : null;
+    const curVer = Number.isInteger(task.issueVersion) && task.issueVersion >= 1 ? task.issueVersion : 1;
+    const isStaleVersion = incomingVer !== null && incomingVer < curVer;
     if (res.data.gateStates && typeof res.data.gateStates === "object" && Object.keys(res.data.gateStates).length) {
       task.gateStates = { ...(task.gateStates || {}), ...res.data.gateStates };
       changed = true;
     }
-    if (!task._isDynamicPool) {
-      for (const item of res.data.conclusions) {
-        if (ingestConclusionRecord(task, item)) changed = true;
+    if (!isStaleVersion && incomingVer !== null) {
+      if (incomingVer > curVer) {
+        const prefix = `${task.id}::`;
+        for (const [k, v] of [...decisionPreviewByKey.entries()]) {
+          if (k.startsWith(prefix) && (!v || typeof v !== "object" || v.issueVersion !== incomingVer)) {
+            decisionPreviewByKey.delete(k);
+          }
+        }
       }
+      task.issueVersion = incomingVer;
+      changed = true;
     }
-    if (changed && activeView === "task" && isCurrentlyViewing(projId, sentTaskId, taskRef)) {
+    if (typeof res.data.artifactType === "string" && res.data.artifactType) {
+      task.artifactType = res.data.artifactType;
+      changed = true;
+    }
+    if (res.data.artifactSpec && typeof res.data.artifactSpec === "object") {
+      task.artifactSpec = res.data.artifactSpec;
+      changed = true;
+    }
+    if (res.data.artifactAcceptance && typeof res.data.artifactAcceptance === "object") {
+      task.artifactAcceptance = res.data.artifactAcceptance;
+      const srvGrants = res.data.artifactAcceptance.readbackGrants;
+      if (srvGrants && typeof srvGrants === "object") {
+        // Monotonically prune any stale local _readbackGrants superseded by server grants!
+        if (task._readbackGrants && typeof task._readbackGrants === "object") {
+          for (const [gk, sg] of Object.entries(srvGrants)) {
+            const lg = task._readbackGrants[gk];
+            if (lg && sg && (Number(sg.readbackRev || 0) >= Number(lg.readbackRev || 0) || String(sg.dispatchId || "") !== String(lg.dispatchId || ""))) {
+              delete task._readbackGrants[gk];
+            }
+          }
+        }
+        const hSnapC = historicalSnapshots.get(taskRef);
+        if (hSnapC?.task) hSnapC.task.readbackGrants = mergeReadbackGrantsByRev([], hSnapC.task.readbackGrants, srvGrants);
+        const lSnapC = liveSnapshots.get(taskRef);
+        if (lSnapC?.task) lSnapC.task.readbackGrants = mergeReadbackGrantsByRev([], lSnapC.task.readbackGrants, srvGrants);
+        if (window.SANYUAN_SAMPLE?.task?.id === taskRef) {
+          window.SANYUAN_SAMPLE.task.readbackGrants = mergeReadbackGrantsByRev([], window.SANYUAN_SAMPLE.task.readbackGrants, srvGrants);
+        }
+      }
+      changed = true;
+    }
+    if (!isStaleVersion && Array.isArray(res.data.decisions)) {
+      task.decisions = res.data.decisions;
+      changed = true;
+    }
+    if (!isStaleVersion && res.data.brief && typeof res.data.brief === "object") {
+      task.brief = res.data.brief;
+      changed = true;
+    }
+    for (const item of res.data.conclusions) {
+      if (!item || typeof item !== "object") continue;
+      if (task._isDynamicPool) {
+        const cid = String(item.cardId || "").trim();
+        const existingPoolEv = cid
+          ? task.events.find((ev) => ev && ev.kind === "conclusion" && (ev.cardId === cid || ev._poolKey === `pool-card:${cid}`))
+          : null;
+        if (existingPoolEv) {
+          const realSum = String(item.summary || item.conclusion || "").trim();
+          const isPlaceholder = !existingPoolEv.summaryText
+            || existingPoolEv.summaryText === "已完成改动并通过封存核验"
+            || existingPoolEv.summaryText === "已完成产物交回";
+          if (realSum && (isPlaceholder || realSum.length > existingPoolEv.summaryText.length)) {
+            existingPoolEv.summaryText = realSum;
+            changed = true;
+          }
+          if (item.modelLabel && !existingPoolEv.modelLabel) {
+            existingPoolEv.modelLabel = String(item.modelLabel);
+            changed = true;
+          }
+          continue;
+        }
+      }
+      if (ingestConclusionRecord(task, item)) changed = true;
+    }
+    if (changed && activeView === "task" && stillViewingTask()) {
       renderActiveWorkspace();
       if (activeDrawer === "blueprint") renderBlueprintDrawer();
     }
@@ -2254,13 +2561,14 @@
     const taskRef = resolveTaskRef(task);
     if (!task || !taskRef) return;
     const seq = ++messageLoadSeq;
-    const projId = taskOwnerProjectId(task) || activeProjectId;
+    const ownerProjId = authoritativeTaskProjectId(task, getEffectiveSnapshot(task).snapshot);
     const sentTaskId = task.id;
     if (task.kind === "live" || (task.archived && taskRef.startsWith("TASK-"))) void loadTaskConclusions(task);
     let added = false;
     let cursor = task.messageCursor || 0;
     for (let page = 0; page < 20; page += 1) {
-      const query = `project_id=${encodeURIComponent(projId)}&since_id=${cursor}&limit=500`;
+      const projPrefix = ownerProjId ? `project_id=${encodeURIComponent(ownerProjId)}&` : "";
+      const query = `${projPrefix}since_id=${cursor}&limit=500`;
       const res = await apiJson(`/api/tasks/${encodeURIComponent(taskRef)}/messages?${query}`);
       if (res.ok && res.data?.serverEpoch) syncServerEpoch(res.data.serverEpoch);
       if (seq !== messageLoadSeq || !res.ok || !res.data || resolveTaskRef(task) !== taskRef) break;
@@ -2280,7 +2588,8 @@
       if (list.length < 500) break;
     }
     if (added) renderSidebarTree();
-    if (added && activeView === "task" && isCurrentlyViewing(projId, sentTaskId, taskRef)) {
+    const curViewed = findActiveTask();
+    if (added && activeView === "task" && curViewed && curViewed.id === sentTaskId && resolveTaskRef(curViewed) === taskRef) {
       renderActiveWorkspace();
     }
   }
@@ -2386,7 +2695,8 @@
         archivedLiveTasks.delete(liveKey);
         liveTask = archived;
         liveTask.projectId = destProj.id;
-        liveTask.title = cleanedTitle;
+        if (rawLiveProjId) liveTask._serverProjectId = rawLiveProjId;
+      liveTask.title = cleanedTitle;
         liveTask.status = liveTask.confirmedTerminal || nextLiveStatus;
         if (!liveTask.confirmedTerminal || isTerminalLabel) {
           liveTask.acceptanceState = taskAcceptance?.historicalAccepted ? taskAcceptance.kind : "";
@@ -2397,6 +2707,7 @@
         liveTask = {
           id: liveKey,
           projectId: destProj.id,
+          _serverProjectId: rawLiveProjId || "",
           kind: "live",
           taskRef: liveId,
           liveTaskId: liveId,
@@ -2430,6 +2741,7 @@
         renderReviewResults();
       }
     } else {
+      if (rawLiveProjId) liveTask._serverProjectId = rawLiveProjId;
       liveTask.title = cleanedTitle;
       liveTask.status = liveTask.confirmedTerminal || nextLiveStatus;
       if (!liveTask.confirmedTerminal || isTerminalLabel) {
@@ -2441,7 +2753,10 @@
         if (findActiveTask() === liveTask) renderReviewResults();
       }
       notifyTaskLifecycleTransition(liveId, cleanedTitle, snapshot?.task, liveTask.statusNote);
-      if (savedState?.project_id && liveOwnerProj && savedState.project_id !== liveOwnerProj.id && destProj !== liveOwnerProj) {
+      const targetRealProjId = (savedState?.project_id && projects.some((p) => p.id === savedState.project_id))
+        ? savedState.project_id
+        : (rawLiveProjId && projects.some((p) => p.id === rawLiveProjId) ? rawLiveProjId : "");
+      if (targetRealProjId && liveOwnerProj && targetRealProjId !== liveOwnerProj.id && destProj !== liveOwnerProj) {
         liveOwnerProj.tasks = liveOwnerProj.tasks.filter((t) => t !== liveTask);
         liveTask.projectId = destProj.id;
         destProj.tasks.unshift(liveTask);
@@ -2451,6 +2766,18 @@
 
     if (isTerminalLabel && !isSnapshotStale()) {
       liveTask.status = liveTask.confirmedTerminal = terminalStatus;
+    }
+    if (typeof snapshot.task?.artifactType === "string" && snapshot.task.artifactType) {
+      liveTask.artifactType = snapshot.task.artifactType;
+    }
+    if (snapshot.task?.artifactSpec && typeof snapshot.task.artifactSpec === "object") {
+      liveTask.artifactSpec = snapshot.task.artifactSpec;
+    }
+    if (snapshot.task?.artifactAcceptance && typeof snapshot.task.artifactAcceptance === "object") {
+      liveTask.artifactAcceptance = snapshot.task.artifactAcceptance;
+    }
+    if (Number.isInteger(snapshot.task?.issueVersion) && snapshot.task.issueVersion > (liveTask.issueVersion || 0)) {
+      liveTask.issueVersion = snapshot.task.issueVersion;
     }
     const viewedDraft = findActiveTask();
     const submitted = viewedDraft?.kind === "draft" ? requests.get(viewedDraft.requestId) : null;
@@ -3765,6 +4092,14 @@
     if (!taskId) return;
     taskDraftInputs.delete(taskId);
     taskScrollTops.delete(taskId);
+    briefOpenByTask.delete(taskId);
+    const prefix = `${taskId}::`;
+    for (const k of Array.from(decisionPreviewByKey.keys())) {
+      if (k.startsWith(prefix)) decisionPreviewByKey.delete(k);
+    }
+    for (const k of Array.from(sysFoldOpenByKey.keys())) {
+      if (k.startsWith(prefix)) sysFoldOpenByKey.delete(k);
+    }
     if (pendingScrollRestoreTaskId === taskId) pendingScrollRestoreTaskId = "";
     if (activeTaskId === taskId && message) {
       message.value = "";
@@ -7350,6 +7685,296 @@
     appendText(raw.slice(cursor));
   }
 
+  function formatDeliveryReceipt(ev) {
+    if (!ev) return null;
+    const state = String(ev.deliveryState || "").toLowerCase();
+    const recip = ev.recipientRole ? `@${humanRoleName(ev.recipientRole)}` : "";
+    if (ev.cliAgent) return { text: "CLI Agent · 工作台记录", cls: "" };
+    if (state === "delivered") {
+      return { text: recip ? `已送达 ${recip}` : "已送达", cls: "is-delivered" };
+    }
+    if (state === "queued") {
+      const suffix = ev.deliveryReason === "queued_for_next_safe_boundary" ? "下一安全边界投递" : "等待定向投递";
+      return { text: `排队中 · ${suffix}${recip ? ` ${recip}` : ""}`, cls: "is-queued" };
+    }
+    if (state === "undelivered") {
+      const r = String(ev.deliveryReason || "");
+      const why = r === "host_disabled"
+        ? "成员已禁用"
+        : r === "task_inactive"
+          ? "任务未运行"
+          : r.startsWith("host_unavailable:")
+            ? `端不可用（${r.split(":")[1] || "offline"}）`
+            : r.startsWith("unknown_role:")
+              ? "未识别角色"
+              : "未送达";
+      return { text: `未送达${recip ? ` ${recip}` : ""} · ${why}`, cls: "is-undelivered" };
+    }
+    if (ev.localNote || state === "local_note") {
+      return { text: "本地备注 · 未派发宿主", cls: "" };
+    }
+    return null;
+  }
+
+  function buildDeterministicBrief(task) {
+    if (!task) return null;
+    if (task.brief && typeof task.brief === "object") return task.brief;
+    const changed = [];
+    const blocked = [];
+    const pendingDecisions = [];
+    for (const ev of (task.events || [])) {
+      if (ev.kind === "conclusion") changed.push(`${ev.roleName || humanRoleName(ev.roleId)}：${ev.summaryText || "已交回成果"}`);
+      else if (ev.kind === "worker-report" && ev.tone === "blocked") blocked.push(`${ev.roleName || humanRoleName(ev.roleId)}：${ev.summaryText || "受阻"}`);
+    }
+    for (const d of (task.decisions || [])) {
+      if (d && d.status === "pending") pendingDecisions.push(d);
+    }
+    const nextSteps = pendingDecisions.length
+      ? [`有 ${pendingDecisions.length} 项待拍板决定需确认`]
+      : [task.status === "done" ? "任务已完成验收" : "推进中，可随时查看看板或发送 @追问"];
+    return {
+      changed: changed.slice(-6),
+      pendingDecisions,
+      blocked: blocked.slice(-4),
+      nextSteps,
+      issueVersion: task.issueVersion || 1,
+      modelCalls: 0,
+    };
+  }
+
+  function renderTaskBriefPanel(task) {
+    if (!chatBriefPanel || !chatBriefBtn) return;
+    const isOpen = Boolean(task && briefOpenByTask.get(task.id));
+    chatBriefBtn.setAttribute("aria-expanded", String(isOpen));
+    chatBriefBtn.hidden = !task;
+    if (!task || !isOpen) {
+      chatBriefPanel.hidden = true;
+      chatBriefPanel.replaceChildren();
+      return;
+    }
+    const brief = buildDeterministicBrief(task);
+    chatBriefPanel.hidden = false;
+    chatBriefPanel.replaceChildren();
+
+    const head = node("div", "", "chat-brief-head");
+    const verLabel = `v${brief?.issueVersion || task.issueVersion || 1} · 零模型调用`;
+    head.append(
+      node("strong", "进展简报"),
+      node("span", verLabel, "chat-msg-meta"),
+    );
+    const closeBtn = node("button", "收起", "button button-ghost");
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", () => {
+      briefOpenByTask.delete(task.id);
+      renderTaskBriefPanel(task);
+    });
+    head.append(closeBtn);
+    chatBriefPanel.append(head);
+
+    const grid = node("div", "", "chat-brief-grid");
+    const addRow = (label, items, emptyText) => {
+      const row = node("div", "", "chat-brief-row");
+      row.append(node("span", label, "chat-brief-label"));
+      const ul = node("ul", "", "chat-brief-items");
+      const list = Array.isArray(items) && items.length ? items : [emptyText];
+      for (const it of list) {
+        const txt = typeof it === "string" ? it : `${it.title || it.decisionId || ""}${it.impact ? `（${it.impact}）` : ""}`;
+        ul.append(node("li", txt));
+      }
+      row.append(ul);
+      grid.append(row);
+    };
+    addRow("变化", brief?.changed, "暂无新增里程碑变化");
+    addRow("待拍板", [...(brief?.pendingDecisions || []), ...(brief?.blocked || [])], "当前无待拍板或受阻事项");
+    addRow("下一步", brief?.nextSteps, "按当前计划继续推进");
+    chatBriefPanel.append(grid);
+  }
+
+  chatBriefBtn?.addEventListener("click", () => {
+    const task = findActiveTask();
+    if (!task) return;
+    const wasNearBottom = Boolean(
+      stream && isChatStreamVisible()
+      && (stream.scrollHeight - stream.scrollTop - stream.clientHeight) < 80
+    );
+    const nextOpen = !briefOpenByTask.get(task.id);
+    if (nextOpen) _setBoundedMap(briefOpenByTask, task.id, true);
+    else briefOpenByTask.delete(task.id);
+    renderTaskBriefPanel(task);
+    if (nextOpen && wasNearBottom && stream && isChatStreamVisible()) {
+      window.requestAnimationFrame(() => {
+        if (activeTaskId === task.id && isChatStreamVisible()) {
+          stream.scrollTop = stream.scrollHeight;
+        }
+      });
+    }
+  });
+
+  function renderTaskDecisionStrip(task) {
+    if (!chatDecisionStrip) return;
+    const pending = Array.isArray(task?.decisions)
+      ? task.decisions.filter((d) => d && d.status === "pending" && !String(d.decisionId || "").startsWith("approval:"))
+      : [];
+    if (!task || !pending.length || task.archived) {
+      chatDecisionStrip.hidden = true;
+      chatDecisionStrip.replaceChildren();
+      return;
+    }
+    chatDecisionStrip.hidden = false;
+    chatDecisionStrip.replaceChildren();
+
+    const taskRef = resolveTaskRef(task);
+    const projId = authoritativeTaskProjectId(task, getEffectiveSnapshot(task).snapshot);
+    for (const dec of pending) {
+      const decKey = `${task.id}::${dec.decisionId}`;
+      const decVer = Number.isInteger(dec.issueVersion) && dec.issueVersion >= 1
+        ? dec.issueVersion
+        : (Number.isInteger(task.issueVersion) && task.issueVersion >= 1 ? task.issueVersion : 1);
+      const rawOpts = Array.isArray(dec.options) ? dec.options : [];
+      const normOpts = rawOpts.map((rawOpt) => ({
+        id: typeof rawOpt === "string" ? rawOpt : String(rawOpt.id || rawOpt.label || ""),
+        label: typeof rawOpt === "string" ? rawOpt : String(rawOpt.label || rawOpt.id || ""),
+        impact: typeof rawOpt === "object" && rawOpt ? String(rawOpt.impact || "").trim() : "",
+        reason: typeof rawOpt === "object" && rawOpt ? String(rawOpt.reason || "").trim() : "",
+        evidenceRefs: typeof rawOpt === "object" && rawOpt && Array.isArray(rawOpt.evidenceRefs)
+          ? rawOpt.evidenceRefs.map((e) => String(e || "").trim()).filter(Boolean)
+          : [],
+      })).filter((o) => o.id);
+      const rawPreview = decisionPreviewByKey.get(decKey);
+      let previewOpt = "";
+      if (rawPreview && typeof rawPreview === "object") {
+        if (rawPreview.issueVersion === decVer && normOpts.some((o) => o.id === rawPreview.optionId)) {
+          previewOpt = rawPreview.optionId;
+        } else {
+          decisionPreviewByKey.delete(decKey);
+        }
+      } else if (typeof rawPreview === "string" && rawPreview) {
+        decisionPreviewByKey.delete(decKey);
+      }
+      const previewObj = normOpts.find((o) => o.id === previewOpt) || null;
+      const isConfirming = confirmingDecisionKeys.has(decKey);
+
+      const card = node("div", "", "decision-card");
+      card.dataset.decisionId = String(dec.decisionId || "");
+      const head = node("div", "", "decision-card-head");
+      head.append(
+        node("strong", dec.title || "待拍板事项"),
+        node("span", `待确认 · v${decVer}`, "chat-msg-meta"),
+      );
+      card.append(head);
+      if (dec.impact && !previewObj?.impact) card.append(node("p", dec.impact, "decision-impact"));
+
+      if (normOpts.length) {
+        const optRow = node("div", "", "decision-options");
+        for (const opt of normOpts) {
+          const btn = node("button", opt.label, "decision-option-btn" + (previewOpt === opt.id ? " is-previewing" : ""));
+          btn.type = "button";
+          btn.disabled = isConfirming;
+          btn.setAttribute("aria-pressed", String(previewOpt === opt.id));
+          btn.dataset.decisionOption = opt.id;
+          btn.addEventListener("click", () => {
+            if (confirmingDecisionKeys.has(decKey)) return;
+            // Switching preview NEVER confirms or mutates the committed decision; bound strictly to decVer!
+            _setBoundedMap(decisionPreviewByKey, decKey, { optionId: opt.id, issueVersion: decVer });
+            renderTaskDecisionStrip(task);
+          });
+          optRow.append(btn);
+        }
+        card.append(optRow);
+      }
+
+      if (previewObj && (previewObj.impact || previewObj.reason || previewObj.evidenceRefs.length)) {
+        const detailBox = node("div", "", "decision-preview-detail");
+        if (previewObj.impact) detailBox.append(node("div", `影响：${previewObj.impact}`, "decision-preview-impact"));
+        if (previewObj.reason) detailBox.append(node("div", `依据：${previewObj.reason}`, "decision-preview-reason"));
+        if (previewObj.evidenceRefs.length) {
+          const evUl = node("ul", "", "decision-evidence-list");
+          for (const evRef of previewObj.evidenceRefs) evUl.append(node("li", evRef));
+          detailBox.append(evUl);
+        }
+        card.append(detailBox);
+      }
+
+      const actions = node("div", "", "decision-actions");
+      const previewNote = node(
+        "span",
+        !normOpts.length
+          ? "暂无可选方案，请等待主控补充选项"
+          : previewObj
+            ? `预览方案：${previewObj.label}（尚未拍板）`
+            : "先点选方案预览影响，再点击确认拍板",
+        "decision-preview-note",
+      );
+      const statusMsg = node("span", "", "decision-status-msg");
+      const confirmBtn = node("button", isConfirming ? "提交中…" : "确认拍板", "button button-primary");
+      confirmBtn.type = "button";
+      confirmBtn.disabled = isConfirming || !previewObj || !taskRef;
+      confirmBtn.addEventListener("click", async () => {
+        if (!previewObj || !taskRef || confirmingDecisionKeys.has(decKey)) return;
+        confirmingDecisionKeys.add(decKey);
+        confirmBtn.disabled = true;
+        statusMsg.textContent = "";
+        const expectedVer = decVer;
+        let res;
+        try {
+          res = await apiJson(`/api/tasks/${encodeURIComponent(taskRef)}/decisions/confirm`, {
+            method: "POST",
+            body: {
+              projectId: projId,
+              decisionId: dec.decisionId,
+              selectedOption: previewObj.id,
+              expectedIssueVersion: expectedVer,
+            },
+          });
+        } finally {
+          confirmingDecisionKeys.delete(decKey);
+        }
+        const curActiveTask = findActiveTask();
+        const stillViewing = Boolean(curActiveTask && curActiveTask.id === task.id && resolveTaskRef(curActiveTask) === taskRef);
+        if (res.ok) {
+          dec.status = "confirmed";
+          dec.selectedOption = previewObj.id;
+          const nextVer = Number.isInteger(res.data?.decision?.issueVersion)
+            ? res.data.decision.issueVersion
+            : (expectedVer + 1);
+          task.issueVersion = nextVer;
+          for (const other of (task.decisions || [])) {
+            if (other && other.status === "pending") other.issueVersion = nextVer;
+          }
+          task.brief = null;
+          const prefix = `${task.id}::`;
+          for (const [k, v] of [...decisionPreviewByKey.entries()]) {
+            if (k.startsWith(prefix) && (!v || typeof v !== "object" || v.issueVersion !== nextVer)) {
+              decisionPreviewByKey.delete(k);
+            }
+          }
+          decisionPreviewByKey.delete(decKey);
+          if (stillViewing) {
+            renderTaskDecisionStrip(task);
+            renderTaskBriefPanel(task);
+            void loadTaskConclusions(task);
+          }
+          return;
+        }
+        if (res.status === 409 || res.data?.code === "stale_issue_version") {
+          decisionPreviewByKey.delete(decKey);
+          if (stillViewing) {
+            showToast("议题版本已变化，旧选择已失效，正在同步最新状态", "warn");
+            renderTaskDecisionStrip(task);
+            void loadTaskConclusions(task);
+          }
+        } else if (stillViewing) {
+          renderTaskDecisionStrip(task);
+          showToast(res.data?.error || "拍板提交失败，请重试", "warn");
+        }
+      });
+      actions.append(previewNote, confirmBtn);
+      card.append(actions);
+      if (statusMsg) card.append(statusMsg);
+      chatDecisionStrip.append(card);
+    }
+  }
+
   function renderTaskChatHistory(task) {
     const taskId = task?.id || "";
     const switchingTask = taskId !== lastRenderedChatTaskId;
@@ -7373,11 +7998,45 @@
 
     for (let idx = 0; idx < task.events.length; idx += 1) {
       const ev = task.events[idx];
-      if (ev.kind === "user") {
+      if (ev.collapsibleSystem) {
+        const group = [ev];
+        while (idx + 1 < task.events.length && task.events[idx + 1]?.collapsibleSystem) {
+          idx += 1;
+          group.push(task.events[idx]);
+        }
+        const foldLi = node("li", "", "chat-msg is-system-fold");
+        const det = document.createElement("details");
+        det.className = "chat-sys-fold";
+        const foldKey = `${task.id}::${group[0]?.foldId || idx}`;
+        det.open = Boolean(sysFoldOpenByKey.get(foldKey));
+        det.addEventListener("toggle", () => {
+          if (det.open) _setBoundedMap(sysFoldOpenByKey, foldKey, true);
+          else sysFoldOpenByKey.delete(foldKey);
+        });
+        const latestItem = group[group.length - 1];
+        const latestSummary = latestItem.summaryText || latestItem.text || latestItem.badgeText || "进展更新";
+        const sumEl = document.createElement("summary");
+        sumEl.textContent = `${group.length} 条系统/进度记录 · 最新：${String(latestSummary).slice(0, 64)}`;
+        const ul = node("ul", "", "chat-sys-fold-list");
+        for (const item of group) {
+          const row = node("li", "", "chat-sys-fold-item");
+          const who = item.roleName ? `${item.roleName} · ` : "";
+          row.append(
+            node("span", `${who}${item.summaryText || item.text || item.badgeText || ""}`),
+            node("span", item.timeText || "", "chat-msg-meta"),
+          );
+          ul.append(row);
+        }
+        det.append(sumEl, ul);
+        foldLi.append(det);
+        history.append(foldLi);
+      } else if (ev.kind === "user") {
         const li = node("li", "", "chat-msg is-user");
         li.append(node("p", ev.text, "chat-user-bubble"));
-        if (ev.localNote) {
-          li.append(node("span", ev.cliAgent ? "CLI Agent · 工作台记录" : "本地备注 · 未派发宿主", "chat-msg-meta"));
+        const receipt = formatDeliveryReceipt(ev);
+        if (receipt) {
+          const pill = node("span", receipt.text, "chat-receipt-pill" + (receipt.cls ? ` ${receipt.cls}` : ""));
+          li.append(pill);
         }
         history.append(li);
       } else if (ev.kind === "lead-thinking") {
@@ -9330,6 +9989,8 @@
     }
     if (chatDiffBtn) chatDiffBtn.hidden = !(canLoadTaskDiff(task) && diffRole?.options.length);
     renderNoticeAudit(task);
+    renderTaskBriefPanel(task);
+    renderTaskDecisionStrip(task);
     renderTaskChatHistory(task);
     renderKanban();
     updatePreview();
@@ -9350,9 +10011,16 @@
       : pending;
     const globalPendingSignal = globalPendingCount > 0 || (live && window.SANYUAN_SAMPLE?.stardust?.notification === "pending_approval");
     const taskOwnPending = taskHasPendingApproval(task, snapshot);
+    const taskArtifactType = String(task?.artifactType || snapshot?.task?.artifactType || "code").trim().toLowerCase();
+    const controlledOpFailedReadback = Boolean(
+      task && !task.archived && task.kind === "live"
+      && taskArtifactType === "controlled_op"
+      && (!snapshot?.task?.id || resolveTaskRef(task) === snapshot.task.id)
+      && (snapshot?.task?.status === "failed" || task.status === "failed")
+    );
     const liveAccepted = task?.kind === "live" && snapshot?.task?.id === resolveTaskRef(task)
       && classifyTaskAcceptance(snapshot).historicalAccepted;
-    const waitingLive = !task?.archived && (taskOwnPending || globalPendingSignal);
+    const waitingLive = !task?.archived && (taskOwnPending || controlledOpFailedReadback || globalPendingSignal);
     const waitingDemoApproval = !task?.archived && task?.status === "approval" && Boolean(task.draft);
     approvalAlertBtn.hidden = !(waitingLive || waitingDemoApproval);
     if (approvalAlertLabel) {
@@ -9360,9 +10028,11 @@
         ? "待确认开始"
         : taskOwnPending
           ? "待你确认"
-          : (liveAccepted && globalPendingSignal
-            ? "待确认新事项"
-            : (globalPendingCount > 0 ? `待确认 (${globalPendingCount})` : "待你确认"));
+          : controlledOpFailedReadback
+            ? "登记回读核验"
+            : (liveAccepted && globalPendingSignal
+              ? "待确认新事项"
+              : (globalPendingCount > 0 ? `待确认 (${globalPendingCount})` : "待你确认"));
     }
   }
 
@@ -9372,13 +10042,236 @@
     modalGeneration += 1;
     modalStartRequestId = "";
     modalFinalTaskRef = "";
+    modalArtifactType = "code";
+    modalArtifactProjectId = "";
+    modalReadbackOnly = false;
     modalOpenedAt = 0;
+    if (approvalModalArtifactForm) {
+      approvalModalArtifactForm.replaceChildren();
+      approvalModalArtifactForm.hidden = true;
+    }
     approvalModalFeedback.hidden = true;
     approvalModalFeedback.textContent = "";
     approvalModalFeedback.className = "approval-modal-feedback";
     const finish = () => { if (!approvalModal.classList.contains("is-open")) approvalModal.hidden = true; };
     if (reducedMotion.matches) finish();
     else window.setTimeout(finish, 180);
+  }
+
+  function mergeReadbackGrantsByRev(cardList, ...sources) {
+    const expectedDispByKey = new Map();
+    for (const c of (Array.isArray(cardList) ? cardList : [])) {
+      const cid = String(c?.cardId || "").trim();
+      if (!cid) continue;
+      const att = Number(c?.attempt || 0);
+      const latestRun = Array.isArray(c?.runs) && c.runs.length ? c.runs[c.runs.length - 1] : null;
+      const dispId = String(c?.latestDispatchId || latestRun?.dispatchId || "").trim();
+      if (dispId) expectedDispByKey.set(`${cid}:${att}`, dispId);
+    }
+    const merged = {};
+    for (const src of sources) {
+      if (!src || typeof src !== "object") continue;
+      for (const [gk, cand] of Object.entries(src)) {
+        if (!cand || typeof cand !== "object") continue;
+        const prev = merged[gk];
+        if (!prev) {
+          merged[gk] = cand;
+          continue;
+        }
+        const expDisp = expectedDispByKey.get(gk) || "";
+        const prevDispOk = !expDisp || !prev.dispatchId || String(prev.dispatchId) === expDisp;
+        const candDispOk = !expDisp || !cand.dispatchId || String(cand.dispatchId) === expDisp;
+        if (candDispOk && !prevDispOk) {
+          merged[gk] = cand;
+          continue;
+        }
+        if (prevDispOk && !candDispOk) continue;
+        const prevRev = Number(prev.readbackRev || 0);
+        const candRev = Number(cand.readbackRev || 0);
+        if (candRev > prevRev) {
+          merged[gk] = cand;
+        } else if (candRev === prevRev) {
+          const prevTs = String(prev.recordedAt || "");
+          const candTs = String(cand.recordedAt || "");
+          if (candTs > prevTs) merged[gk] = cand;
+        }
+      }
+    }
+    return merged;
+  }
+
+  async function refreshTaskSnapshotAndGrants(ref, taskObj) {
+    if (!ref) return null;
+    if (taskObj && taskObj._readbackGrants) {
+      taskObj._readbackGrants = {};
+    }
+    let freshSnap = null;
+    try {
+      const snapRes = await apiJson(`/api/snapshot?task_ref=${encodeURIComponent(ref)}`);
+      if (snapRes.ok && snapRes.data?.task?.id === ref) {
+        freshSnap = snapRes.data;
+        if (historicalSnapshots.has(ref) || (taskObj && isTerminalTaskStatus(taskObj))) {
+          historicalSnapshots.set(ref, freshSnap);
+        }
+        if (liveSnapshots.has(ref) || activeLiveTaskRefs.has(ref)) {
+          liveSnapshots.set(ref, freshSnap);
+        }
+        if (window.SANYUAN_SAMPLE?.task?.id === ref) {
+          window.SANYUAN_SAMPLE = freshSnap;
+        }
+      }
+    } catch (_) {}
+    if (taskObj) {
+      await loadTaskConclusions(taskObj);
+    }
+    return freshSnap;
+  }
+
+  function renderModalArtifactForm(artifactType, targetTask, snapshot, { readbackOnly = false } = {}) {
+    if (!approvalModalArtifactForm) return;
+    approvalModalArtifactForm.replaceChildren();
+    if (!artifactType || artifactType === "code") {
+      approvalModalArtifactForm.hidden = true;
+      return;
+    }
+    approvalModalArtifactForm.hidden = false;
+    const defaultSummary = (() => {
+      const cards = snapshot?.task?.dispatchPool?.cards || snapshot?.task?.cards || [];
+      const summaries = cards
+        .map((c) => String(c?.delivery?.deliverySummary || "").trim())
+        .filter(Boolean);
+      if (summaries.length) return summaries.join("\n");
+      const concEvs = (targetTask?.events || []).filter((e) => e?.kind === "conclusion" && e.summaryText);
+      return concEvs.map((e) => e.summaryText).join("\n");
+    })();
+    if (artifactType === "research" || artifactType === "consult") {
+      const fConc = node("label", "", "approval-modal-artifact-field");
+      fConc.append(node("span", artifactType === "research" ? "调研结论（必填）" : "咨询结论（必填）"));
+      const taConc = document.createElement("textarea");
+      taConc.id = "artifact-accept-conclusion";
+      taConc.rows = 3;
+      taConc.value = defaultSummary;
+      taConc.placeholder = "填写经过核对的结论摘要…";
+      fConc.append(taConc);
+      approvalModalArtifactForm.append(fConc);
+      if (artifactType === "research") {
+        const fCit = node("label", "", "approval-modal-artifact-field");
+        fCit.append(node("span", "引用来源（每行一条 URL 或证据锚点，至少 1 条）"));
+        const taCit = document.createElement("textarea");
+        taCit.id = "artifact-accept-citations";
+        taCit.rows = 2;
+        taCit.placeholder = "https://example.com/report\n或内部文档/数据出处";
+        fCit.append(taCit);
+        approvalModalArtifactForm.append(fCit);
+      }
+    } else if (artifactType === "file") {
+      const fDel = node("label", "", "approval-modal-artifact-field");
+      fDel.append(node("span", "交付文件路径（相对工作区，每行一个）"));
+      const taDel = document.createElement("textarea");
+      taDel.id = "artifact-accept-deliverables";
+      taDel.rows = 3;
+      const specDelivs = Array.isArray(targetTask?.artifactSpec?.deliverables) ? targetTask.artifactSpec.deliverables : [];
+      taDel.value = specDelivs
+        .map((d) => (typeof d === "string" ? d : String(d?.path || "")).trim())
+        .filter(Boolean)
+        .join("\n");
+      taDel.placeholder = "out/report.md";
+      fDel.append(taDel);
+      approvalModalArtifactForm.append(fDel);
+    } else if (artifactType === "controlled_op") {
+      const allCards = Array.isArray(snapshot?.task?.dispatchPool?.cards)
+        ? snapshot.task.dispatchPool.cards
+        : (Array.isArray(snapshot?.task?.cards) ? snapshot.task.cards : []);
+      const executedCards = allCards.filter((c) => Number(c?.attempt || 0) >= 1 || (Array.isArray(c?.runs) && c.runs.length > 0));
+      const cardList = executedCards.length ? executedCards : allCards;
+      const grants = mergeReadbackGrantsByRev(
+        cardList,
+        snapshot?.task?.artifactAcceptance?.readbackGrants,
+        snapshot?.task?.readbackGrants,
+        targetTask?.artifactAcceptance?.readbackGrants,
+        targetTask?._readbackGrants,
+      );
+      if (cardList.length) {
+        const fCard = node("label", "", "approval-modal-artifact-field");
+        fCard.append(node("span", "核验目标卡片（逐卡绑定尝试与派发编号）"));
+        const cardSel = document.createElement("select");
+        cardSel.id = "artifact-accept-card-id";
+        let firstUnconfirmedVal = "";
+        for (const c of cardList) {
+          const cid = String(c?.cardId || "").trim();
+          if (!cid) continue;
+          const att = Number(c?.attempt || 0);
+          const latestRun = Array.isArray(c?.runs) && c.runs.length ? c.runs[c.runs.length - 1] : null;
+          const dispId = String(c?.latestDispatchId || latestRun?.dispatchId || "").trim();
+          const grantKey = `${cid}:${att}`;
+          const g = grants[grantKey];
+          const rbRev = Number(g?.readbackRev || 0);
+          const isConfirmedOk = Boolean(g && g.readbackVerified === true && g.readbackState === "confirmed" && !g.used);
+          const grantBadge = isConfirmedOk
+            ? " · ✓ 已确认生效"
+            : (g && g.readbackVerified === true && g.readbackState === "confirmed_not_applied" && !g.used)
+              ? " · ✓ 已登记未生效"
+              : (g && g.readbackState === "confirmed_not_applied" && g.readbackVerified !== true)
+                ? " · 已记未生效（未核验）"
+                : (g && g.readbackState === "unknown")
+                  ? " · 已记未知"
+                  : "";
+          if (!isConfirmedOk && !firstUnconfirmedVal) firstUnconfirmedVal = cid;
+          const opt = document.createElement("option");
+          opt.value = cid;
+          opt.dataset.attempt = String(att);
+          opt.dataset.dispatchId = dispId;
+          opt.dataset.readbackRev = String(rbRev);
+          opt.textContent = `${cid} · 第 ${att} 次${dispId ? ` (${dispId})` : ""}${grantBadge}`;
+          cardSel.append(opt);
+        }
+        if (firstUnconfirmedVal) cardSel.value = firstUnconfirmedVal;
+        fCard.append(cardSel);
+        approvalModalArtifactForm.append(fCard);
+      }
+      const chkLabel = node("label", "", "approval-modal-artifact-check");
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.id = "artifact-accept-readback-verified";
+      chkLabel.append(chk, document.createTextNode("已完成外部状态回读核验"));
+      const fState = node("label", "", "approval-modal-artifact-field");
+      fState.append(node("span", "回读结果"));
+      const sel = document.createElement("select");
+      sel.id = "artifact-accept-readback-state";
+      const opts = readbackOnly
+        ? [
+            ["confirmed_not_applied", "已确认未生效（登记回读以解锁单次人工重试）"],
+            ["unknown", "结果未知（仅记录回读，不解锁重试）"],
+          ]
+        : [
+            ["confirmed", "已确认生效（完成验收）"],
+            ["confirmed_not_applied", "已确认未生效（登记回读以解锁单次人工重试）"],
+            ["unknown", "结果未知（仅记录回读，不解锁重试）"],
+          ];
+      for (const [val, txt] of opts) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = txt;
+        sel.append(opt);
+      }
+      const syncBtnText = () => {
+        if (!approvalModalConfirm) return;
+        if (sel.value === "confirmed" && !readbackOnly) approvalModalConfirm.textContent = "确认验收产物";
+        else if (sel.value === "confirmed_not_applied") approvalModalConfirm.textContent = "登记未生效回读";
+        else approvalModalConfirm.textContent = "登记未知回读";
+      };
+      sel.addEventListener("change", syncBtnText);
+      fState.append(sel);
+      const fSum = node("label", "", "approval-modal-artifact-field");
+      fSum.append(node("span", "回读核验说明"));
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.id = "artifact-accept-readback-summary";
+      inp.value = defaultSummary.slice(0, 200);
+      inp.placeholder = "例如：查询目标接口返回 200 且版本号已更新";
+      fSum.append(inp);
+      approvalModalArtifactForm.append(chkLabel, fState, fSum);
+    }
   }
 
   function renderModalPlanRows(planMap, modes = undefined) {
@@ -9404,7 +10297,14 @@
     modalGeneration += 1;
     modalStartRequestId = "";
     modalFinalTaskRef = "";
+    modalArtifactType = "code";
+    modalArtifactProjectId = "";
+    modalReadbackOnly = false;
     modalOpenedAt = Date.now();
+    if (approvalModalArtifactForm) {
+      approvalModalArtifactForm.replaceChildren();
+      approvalModalArtifactForm.hidden = true;
+    }
     approvalModalConfirm.disabled = false;
     approvalModalConfirm.removeAttribute("title");
     approvalModalFeedback.hidden = true;
@@ -9479,28 +10379,51 @@
             ? snapshot.task.historyVerification?.collectReady === true
             : allReturned)
         );
-        if (readyToReview) modalFinalTaskRef = snapshot.task?.id || resolveTaskRef(effectiveTarget) || "";
+        const detectedArtifactType = String(effectiveTarget?.artifactType || snapshot.task?.artifactType || "code").trim().toLowerCase() || "code";
+        const controlledOpFailedReadback = !isPendingDraft && !readyToReview && targetIsLiveSnapshot
+          && detectedArtifactType === "controlled_op"
+          && (snapshot.task?.status === "failed" || effectiveTarget?.status === "failed");
+        if (readyToReview || controlledOpFailedReadback) {
+          modalFinalTaskRef = snapshot.task?.id || resolveTaskRef(effectiveTarget) || "";
+          modalArtifactType = detectedArtifactType;
+          modalArtifactProjectId = authoritativeTaskProjectId(effectiveTarget, snapshot);
+          modalReadbackOnly = controlledOpFailedReadback;
+        }
+        const isNonCodeAccept = (readyToReview && modalArtifactType !== "code") || controlledOpFailedReadback;
+        const artifactLabels = { research: "资料调研", consult: "只读咨询", file: "文件交付", controlled_op: "受控操作" };
+        if (controlledOpFailedReadback) {
+          approvalModalTitle.textContent = "登记受控操作回读核验";
+        } else if (isNonCodeAccept) {
+          approvalModalTitle.textContent = `验收产物（${artifactLabels[modalArtifactType] || modalArtifactType}）`;
+        }
         approvalModalSummary.textContent = isPendingDraft
           ? directApproval
             ? "该任务已提交，确认后将直接在本机工作台批准并开始执行："
             : "该草案已提交，请切换到桌面 Team up 确认窗批准后加入队列或开始执行："
-          : readyToReview
-            ? directApproval
-              ? `「${taskLabel}」已完成阶段工作，请核对下方各成员产出后直接在本机工作台验收并合入代码：`
-              : `「${taskLabel}」已完成阶段工作，请核对下方各成员产出后再确认放行：`
-            : `「${taskLabel}」当前有待确认事项，请核对任务状态后决定是否批准：`;
+          : controlledOpFailedReadback
+            ? `「${taskLabel}」为受控操作任务且已失败。请逐卡核实外部状态后登记回读；仅「已确认未生效」并勾选已核验会解锁对应卡片的单次人工重试：`
+            : readyToReview
+              ? isNonCodeAccept
+                ? `「${taskLabel}」已完成阶段交付，请按「${artifactLabels[modalArtifactType] || modalArtifactType}」标准核对证据并确认产物验收：`
+                : directApproval
+                  ? `「${taskLabel}」已完成阶段工作，请核对下方各成员产出后直接在本机工作台验收并合入代码：`
+                  : `「${taskLabel}」已完成阶段工作，请核对下方各成员产出后再确认放行：`
+              : `「${taskLabel}」当前有待确认事项，请核对任务状态后决定是否批准：`;
         const planSummary = effectiveTarget?.draft?.plan
           ? { ...effectiveTarget.draft.plan }
           : Object.fromEntries(active.map((a) => [a.id, humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1], taskAcceptance, snapshot)]));
         const actualModes = targetIsLiveSnapshot ? Object.fromEntries(active.map((agent) => [agent.id, agent.executionMode])) : null;
         renderModalPlanRows(planSummary, actualModes || effectiveTarget?.blueprint?.executionModes);
+        renderModalArtifactForm(isNonCodeAccept ? modalArtifactType : "code", effectiveTarget, snapshot, { readbackOnly: controlledOpFailedReadback });
         if (approvalModalBoundary) approvalModalBoundary.hidden = directApproval;
-        approvalModalDiff.hidden = !diffRole?.options.length;
+        approvalModalDiff.hidden = isNonCodeAccept || !diffRole?.options.length;
         approvalModalConfirm.textContent = directApproval && isPendingDraft
           ? "批准并开始执行"
-          : directApproval && readyToReview
-            ? "验收并合入代码"
-            : "去系统确认窗批准";
+          : directApproval && controlledOpFailedReadback
+            ? "登记未生效回读"
+            : directApproval && readyToReview
+              ? (isNonCodeAccept ? "确认验收产物" : "验收并合入代码")
+              : "去系统确认窗批准";
         if (directApproval && !modalStartRequestId && !modalFinalTaskRef) {
           approvalModalConfirm.disabled = true;
           approvalModalConfirm.title = "当前事项缺少可直接处理的任务标识";
@@ -9560,24 +10483,148 @@
       }
       const manageGeneration = modalGeneration;
       approvalModalConfirm.disabled = true;
-      const res = await apiJson(`/api/tasks/${encodeURIComponent(ref)}/manage`, {
-        method: "POST",
-        body: { action },
-      });
+      let res;
+      let isReadbackRegistration = false;
+      let submittedReadbackState = "";
+      if (action === "accept" && modalArtifactType && modalArtifactType !== "code") {
+        if (modalArtifactType === "controlled_op") {
+          const rbVerified = Boolean(document.getElementById("artifact-accept-readback-verified")?.checked);
+          const rbState = String(
+            document.getElementById("artifact-accept-readback-state")?.value
+              || (modalReadbackOnly ? "confirmed_not_applied" : "confirmed"),
+          ).trim();
+          const rbSummary = String(document.getElementById("artifact-accept-readback-summary")?.value || "").trim();
+          const cardSel = document.getElementById("artifact-accept-card-id");
+          const selectedCardOpt = cardSel && cardSel.selectedIndex >= 0 ? cardSel.options[cardSel.selectedIndex] : null;
+          const cardId = String(cardSel?.value || "").trim();
+          const attemptNum = Number(selectedCardOpt?.dataset?.attempt || 0);
+          const dispatchId = String(selectedCardOpt?.dataset?.dispatchId || "").trim();
+          const expectedReadbackRev = Number(selectedCardOpt?.dataset?.readbackRev || 0);
+          submittedReadbackState = rbState;
+          if (!modalReadbackOnly && rbState === "confirmed") {
+            const evidence = {
+              readbackVerified: rbVerified,
+              readbackState: "confirmed",
+              outcome: "applied",
+              readbackSummary: rbSummary,
+              expectedReadbackRev,
+              ...(cardId ? { cardId } : {}),
+              ...(attemptNum > 0 ? { attempt: attemptNum } : {}),
+              ...(dispatchId ? { dispatchId } : {}),
+            };
+            res = await apiJson(`/api/tasks/${encodeURIComponent(ref)}/artifact-accept`, {
+              method: "POST",
+              body: { projectId: modalArtifactProjectId, evidence },
+            });
+          } else {
+            isReadbackRegistration = true;
+            res = await apiJson(`/api/tasks/${encodeURIComponent(ref)}/readback`, {
+              method: "POST",
+              body: {
+                projectId: modalArtifactProjectId,
+                cardId,
+                ...(attemptNum > 0 ? { attempt: attemptNum } : {}),
+                ...(dispatchId ? { dispatchId } : {}),
+                expectedReadbackRev,
+                readbackVerified: rbVerified,
+                readbackState: rbState,
+                readbackSummary: rbSummary,
+              },
+            });
+          }
+        } else {
+          const evidence = {};
+          if (modalArtifactType === "research" || modalArtifactType === "consult") {
+            evidence.conclusion = String(document.getElementById("artifact-accept-conclusion")?.value || "").trim();
+            if (modalArtifactType === "research") {
+              const rawCits = String(document.getElementById("artifact-accept-citations")?.value || "");
+              evidence.citations = rawCits.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+            }
+          } else if (modalArtifactType === "file") {
+            const rawDelivs = String(document.getElementById("artifact-accept-deliverables")?.value || "");
+            evidence.deliverables = rawDelivs.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+          }
+          res = await apiJson(`/api/tasks/${encodeURIComponent(ref)}/artifact-accept`, {
+            method: "POST",
+            body: { projectId: modalArtifactProjectId, evidence },
+          });
+        }
+      } else {
+        res = await apiJson(`/api/tasks/${encodeURIComponent(ref)}/manage`, {
+          method: "POST",
+          body: { action },
+        });
+      }
       if (manageGeneration !== modalGeneration) return;
       approvalModalConfirm.disabled = false;
       if (res.ok) {
         if (action === "approve") {
           report(ref, { state: "committed", taskId: res.data?.taskRef || "", taskRef: res.data?.taskRef || "" });
           showToast("已批准，任务开始执行", "ok");
+        } else if (isReadbackRegistration || res.data?.accepted === false) {
+          const rbObj = res.data?.readback && typeof res.data.readback === "object" ? res.data.readback : null;
+          const rbTask = findTaskByRef(ref);
+          if (rbObj && rbObj.cardId) {
+            const gk = `${rbObj.cardId}:${Number(rbObj.attempt || 0)}`;
+            const singleMap = { [gk]: rbObj };
+            if (rbTask) {
+              rbTask._readbackGrants = mergeReadbackGrantsByRev([], rbTask._readbackGrants, singleMap);
+              if (rbTask.artifactAcceptance && typeof rbTask.artifactAcceptance === "object") {
+                rbTask.artifactAcceptance.readbackGrants = mergeReadbackGrantsByRev([], rbTask.artifactAcceptance.readbackGrants, singleMap);
+              }
+            }
+            const hSnap = historicalSnapshots.get(ref);
+            if (hSnap?.task) {
+              hSnap.task.readbackGrants = mergeReadbackGrantsByRev([], hSnap.task.readbackGrants, singleMap);
+            }
+            const lSnap = liveSnapshots.get(ref);
+            if (lSnap?.task) {
+              lSnap.task.readbackGrants = mergeReadbackGrantsByRev([], lSnap.task.readbackGrants, singleMap);
+            }
+            if (window.SANYUAN_SAMPLE?.task?.id === ref) {
+              window.SANYUAN_SAMPLE.task.readbackGrants = mergeReadbackGrantsByRev([], window.SANYUAN_SAMPLE.task.readbackGrants, singleMap);
+            }
+          }
+          const partialNote = res.data?.verdict?.reasonZh;
+          const grantUnlocked = Boolean(
+            rbObj
+            && rbObj.readbackVerified === true
+            && rbObj.readbackState === "confirmed_not_applied"
+            && rbObj.used !== true
+          );
+          showToast(
+            partialNote
+              || (grantUnlocked
+                ? "已登记未生效回读（对应卡片的单次人工重试授权已就绪）"
+                : submittedReadbackState === "confirmed_not_applied"
+                  ? "已记录未生效回读（未勾选外部核验，未解锁重试授权）"
+                  : submittedReadbackState === "confirmed"
+                    ? "已登记当前卡片确认生效，仍有其他卡片待核验"
+                    : "已登记回读状态（结果未知，未授权重试）"),
+            "ok",
+          );
         } else {
           applyLiveTerminal(findTaskByRef(ref), "accepted");
-          showToast("已验收并合入代码", "ok");
+          showToast(modalArtifactType !== "code" ? "已完成产物验收" : "已验收并合入代码", "ok");
         }
         closeApprovalModal();
         await loadProjects();
+        if (isReadbackRegistration || res.data?.accepted === false) {
+          const rbTask2 = findTaskByRef(ref);
+          if (rbTask2) void loadTaskConclusions(rbTask2);
+          void syncWorkbench();
+        }
         if (action === "approve") await loadPendingDrafts();
         return;
+      }
+      if (res.data?.code === "readback_stale_version") {
+        const rbTaskStale = findTaskByRef(ref);
+        const freshSnapStale = await refreshTaskSnapshotAndGrants(ref, rbTaskStale);
+        void syncWorkbench();
+        if (manageGeneration === modalGeneration && modalArtifactType === "controlled_op" && rbTaskStale) {
+          const effSnapAfter = freshSnapStale || getEffectiveSnapshot(rbTaskStale).snapshot || window.SANYUAN_SAMPLE || {};
+          renderModalArtifactForm("controlled_op", rbTaskStale, effSnapAfter, { readbackOnly: modalReadbackOnly });
+        }
       }
       if (res.data?.code === "review_blocker_requires_override") {
         const msg = res.data?.error || "只读对抗评审存在阻断项，请在右侧评审面板按意见转返工或人工复核放行。";
@@ -11050,10 +12097,20 @@
     const blocks = [];
 
     const kpiGrid = node("div", "", "analytics-kpi-grid");
+    const hasCacheLedger = Boolean(summary.cacheLedger && typeof summary.cacheLedger === "object");
+    const cl = hasCacheLedger ? summary.cacheLedger : {};
+    const mc = cl.modelCache || {};
+    const cacheMainText = hasCacheLedger ? (mc.displayText || "暂无调用记录") : "旧版数据暂缺";
+    const cacheSubText = !hasCacheLedger
+      ? "当前摘要未包含逐调用缓存账本字段"
+      : mc.knownInputTokens > 0
+        ? `已知缓存读 ${Number(mc.knownCacheReadTokens || 0).toLocaleString()} / 输入 ${Number(mc.knownInputTokens || 0).toLocaleString()} · 未知 ${Number(mc.unknownCalls || 0)} 次`
+        : (mc.sessionSummaryNote || `缺报按未知不计零 · 未知 ${Number(mc.unknownCalls || 0)} 次`);
     const kpiCards = [
+      ["真实缓存命中（逐调用）", cacheMainText, cacheSubText],
+      ["会话连续性（前缀 / 续接）", `${fmtPct(k.prefixStabilityRate)} / ${fmtPct(k.sessionReuseRate)}`, `整单 ${k.completedTaskCount || 0} · 分支 ${k.handbackBranchCount ?? k.handbackReturnedCount ?? 0}`],
       ["讨论 → 派工", fmtPct(k.dispatchConversionRate), `${k.convertedDiscussCount ?? k.draftProposeCount ?? 0} / ${k.discussCount || 0} 会话`],
       ["验证门禁通过率", fmtPct(k.verifyPassRate), k.verifyTotalCount ? `共 ${k.verifyTotalCount} 次 · 拦截 ${k.verifyFailedCount || 0} 次` : "暂无验证样本"],
-      ["前缀稳定 / 复用", `${fmtPct(k.prefixStabilityRate)} / ${fmtPct(k.sessionReuseRate)}`, `整单 ${k.completedTaskCount || 0} · 分支 ${k.handbackBranchCount ?? k.handbackReturnedCount ?? 0}`],
       ["主控耗时 P50 / P95", `${Math.round(Number(k.leadLatencyP50Ms || 0))} / ${Math.round(Number(k.leadLatencyP95Ms || 0))}ms`, `超时 ${k.leadTimeoutCount || 0} 次`],
     ];
     for (const [label, val, sub] of kpiCards) {
@@ -11066,6 +12123,102 @@
       kpiGrid.append(card);
     }
     blocks.push(kpiGrid);
+
+    const ledgerSec = node("div", "", "analytics-section analytics-cache-ledger");
+    ledgerSec.append(node("div", "真实缓存与协作开销账本", "analytics-section-title"));
+    const cc = cl.collaborationCost || {};
+    const ledgerBox = node("div", "", "analytics-cache-summary");
+    if (!hasCacheLedger) {
+      ledgerBox.append(node("div", "当前数据源未返回逐调用缓存账本（旧版服务或历史快照）。", "analytics-kpi-label"));
+    } else {
+      ledgerBox.append(
+        node("div", `模型缓存口径：${cacheMainText}（未知调用绝不计入分母，亦不折算为 0）`),
+        node("div", `编排转发字节：${Number(cc.totalForwardBytes || 0).toLocaleString()} B（仅传输字节，非 Token 亦非计费费用）`, "analytics-kpi-label"),
+      );
+      if (mc.sessionSummaryCalls > 0) {
+        ledgerBox.append(node("div", `另有 ${mc.sessionSummaryCalls} 条「会话汇总，调用覆盖未知」记录，不拆分为虚假逐次调用。`, "analytics-kpi-label"));
+      }
+      if (Number(mc.unreportedDispatches || 0) > 0) {
+        ledgerBox.append(node("div", `另有 ${Number(mc.unreportedDispatches)} 笔已执行派发缺少用量回执（整笔漏报），在补齐前不报单件合格交付成本。`, "analytics-kpi-label"));
+      }
+      const costCurrencies = cc.costByCurrency && typeof cc.costByCurrency === "object" ? Object.entries(cc.costByCurrency) : [];
+      const costLine = costCurrencies.length
+        ? `已知费用小计：${costCurrencies.map(([cur, amt]) => `${cur} ${amt}`).join(" · ")}（覆盖 ${Number(cc.costCoveredCalls || 0)} 次，缺报 ${Number(cc.costMissingCalls || 0)} 次）`
+        : `已知费用小计：暂无（缺报 ${Number(cc.costMissingCalls || 0)} 次，不外推估算）`;
+      ledgerBox.append(node("div", costLine, "analytics-kpi-label"));
+      if (cl.scopeNote) {
+        ledgerBox.append(node("div", String(cl.scopeNote), "analytics-kpi-label analytics-scope-note"));
+      }
+      if (cc.costPerQualifiedDelivery !== null && cc.costPerQualifiedDelivery !== undefined) {
+        ledgerBox.append(node("div", `单件合格交付成本：${cc.costPerQualifiedDeliveryCurrency} ${cc.costPerQualifiedDelivery}（${Number(cc.qualifiedDeliveries || 0)} 件合格交付）`, "analytics-kpi-label"));
+      }
+    }
+    ledgerSec.append(ledgerBox);
+
+    const byPurpose = Array.isArray(cc.byPurpose) ? cc.byPurpose : [];
+    if (byPurpose.length) {
+      ledgerSec.append(node("div", "按用途核对", "analytics-cache-subhead"));
+      const tbl = node("div", "", "analytics-cache-table");
+      for (const row of byPurpose) {
+        const hitStr = row.cacheHitRate === null || row.cacheHitRate === undefined ? "未知" : `${Math.round(Number(row.cacheHitRate) * 100)}%`;
+        const elRow = node("div", "", "analytics-cache-row");
+        elRow.append(
+          node("strong", String(row.purpose || "")),
+          node("span", `调用 ${Number(row.calls || 0)}（覆 ${Number(row.coveredCalls || 0)}/未知 ${Number(row.unknownCalls || 0)}）· 分子/分母 ${Number(row.knownCacheReadTokens || 0).toLocaleString()}/${Number(row.knownInputTokens || 0).toLocaleString()} · 命中 ${hitStr} · 转发 ${Number(row.forwardBytes || 0).toLocaleString()} B`, "analytics-kpi-label"),
+        );
+        tbl.append(elRow);
+      }
+      ledgerSec.append(tbl);
+    }
+    const byRole = Array.isArray(cc.byRole) ? cc.byRole : [];
+    if (byRole.length) {
+      ledgerSec.append(node("div", "按执行端核对", "analytics-cache-subhead"));
+      const roleTbl = node("div", "", "analytics-cache-table analytics-cache-by-role");
+      for (const row of byRole) {
+        const hitStr = row.cacheHitRate === null || row.cacheHitRate === undefined ? "未知" : `${Math.round(Number(row.cacheHitRate) * 100)}%`;
+        const elRow = node("div", "", "analytics-cache-row");
+        elRow.append(
+          node("strong", humanRoleName(String(row.role || ""))),
+          node("span", `覆 ${Number(row.coveredCalls || 0)}/未知 ${Number(row.unknownCalls || 0)} · 读/入 ${Number(row.knownCacheReadTokens || 0).toLocaleString()}/${Number(row.knownInputTokens || 0).toLocaleString()} · 命中 ${hitStr} · 转发 ${Number(row.forwardBytes || 0).toLocaleString()} B`, "analytics-kpi-label"),
+        );
+        roleTbl.append(elRow);
+      }
+      ledgerSec.append(roleTbl);
+    }
+    const recentCalls = Array.isArray(cl.calls) ? cl.calls : [];
+    if (recentCalls.length) {
+      const det = document.createElement("details");
+      det.className = "analytics-calls-details";
+      const shownCount = Math.min(20, recentCalls.length);
+      const summaryLabel = recentCalls.length > 20
+        ? `最近调用明细（展示前 ${shownCount} / 共 ${recentCalls.length} 条 · 可核对单次分子/分母）`
+        : `最近调用明细（共 ${recentCalls.length} 条 · 可核对单次分子/分母）`;
+      det.append(node("summary", summaryLabel));
+      const list = node("div", "", "analytics-calls-list");
+      for (const c of recentCalls.slice(0, 20)) {
+        const cRow = node("div", "", "analytics-cache-row");
+        const reasonSuffix = c.unknownReason ? `（${c.unknownReason}）` : "";
+        let tokStr;
+        if (c.inputTokens === null || c.inputTokens === undefined) {
+          tokStr = `未知（${c.unknownReason || "未上报"}）`;
+        } else if (c.cacheReadTokens === null || c.cacheReadTokens === undefined) {
+          tokStr = `读 未知 / 入 ${Number(c.inputTokens).toLocaleString()}${reasonSuffix}`;
+        } else {
+          tokStr = `读 ${Number(c.cacheReadTokens).toLocaleString()} / 入 ${Number(c.inputTokens).toLocaleString()}${reasonSuffix}`;
+        }
+        const costStr = c.costAmount !== null && c.costAmount !== undefined && c.costCurrency
+          ? ` · ${c.costCurrency} ${c.costAmount}`
+          : "";
+        cRow.append(
+          node("strong", `${humanRoleName(String(c.role || ""))} · ${String(c.purpose || "")} (${String(c.status || "")})`),
+          node("span", `${tokStr} · 转发 ${Number(c.forwardBytes || 0).toLocaleString()} B${costStr}`, "analytics-kpi-label"),
+        );
+        list.append(cRow);
+      }
+      det.append(list);
+      ledgerSec.append(det);
+    }
+    blocks.push(ledgerSec);
 
     const funnelSec = node("div", "", "analytics-section");
     funnelSec.append(node("div", "协作漏斗", "analytics-section-title"));
@@ -11301,6 +12454,15 @@
         }
       }
       if (Object.keys(excl).length) snap.exclusivePaths = excl;
+    }
+    if (typeof draftObj.artifactType === "string" && draftObj.artifactType.trim()) {
+      snap.artifactType = draftObj.artifactType.trim().toLowerCase();
+    }
+    if (draftObj.artifactSpec && typeof draftObj.artifactSpec === "object" && !Array.isArray(draftObj.artifactSpec)) {
+      snap.artifactSpec = JSON.parse(JSON.stringify(draftObj.artifactSpec));
+    }
+    if (Array.isArray(draftObj.decisions) && draftObj.decisions.length) {
+      snap.decisions = JSON.parse(JSON.stringify(draftObj.decisions));
     }
     if (typeof draftObj.leadRole === "string" && draftObj.leadRole.trim()) {
       snap.leadRole = draftObj.leadRole.trim().toLowerCase();
@@ -12331,6 +13493,7 @@
       const sentTaskRef = liveTaskRef;
       const sentProjectId = taskOwnerProjectId(sentTask) || activeProjectId;
       const sentText = rawText;
+      // Let the server perform authoritative longest-prefix @mention resolution (handles multi-word "@Kimi Code" & CJK "@codex请检查").
       const followupRes = await apiJson(`/api/tasks/${encodeURIComponent(sentTaskRef)}/messages`, {
         method: "POST",
         body: {
@@ -12352,15 +13515,29 @@
         const evtId = followupRes.data?.event?.id;
         const alreadyRendered = Boolean(evtId && seenChatEventIds.has(`${sentTask.id}::${sentTaskRef}::${evtId}`));
         if (!alreadyRendered) {
-          if (!saved || !ingestChatRecord(sentTask, saved)) {
-            sentTask.events.push({ kind: "user", text: sentText, localNote: true });
+          if (saved) {
+            ingestChatRecord(sentTask, saved);
+          } else {
+            sentTask.events.push({
+              kind: "user",
+              text: sentText,
+              localNote: true,
+              deliveryState: "local_note",
+              deliveryReason: "local_workbench_note",
+            });
           }
         }
-        if (saved && saved.id !== undefined && saved.id !== null) {
-          seenPostEventIds.add("msg:" + String(saved.id));
+        if (saved && (saved.messageId ?? saved.id) !== undefined && (saved.messageId ?? saved.id) !== null) {
+          seenPostEventIds.add("msg:" + String(saved.messageId ?? saved.id));
         }
         markPostEventSeen(followupRes.data?.event);
-        sentTask.statusNote = "已保存为本地备注（未派发至宿主）";
+        const receiptInfo = formatDeliveryReceipt({
+          recipientRole: saved?.recipientRole || "",
+          deliveryState: saved?.deliveryState || "local_note",
+          deliveryReason: saved?.deliveryReason || "",
+          localNote: (saved?.deliveryState || "local_note") === "local_note",
+        });
+        sentTask.statusNote = receiptInfo ? receiptInfo.text : "已保存为本地备注（未派发宿主）";
         if (stillViewing) {
           status.textContent = sentTask.statusNote;
           renderActiveWorkspace();
@@ -12421,65 +13598,99 @@
     draftControls();
     status.textContent = "主控正在思考拆单…";
 
+    const selectedArtifactType = String(composerArtifactTypeSelect?.value || "code").trim().toLowerCase() || "code";
     let composed = null;
     let thinkingSteps = null;
     let plannerHeadline = "";
 
-    const bpRes = await apiJson("/api/lead/blueprint", {
-      method: "POST",
-      body: {
-        prompt: rawText,
-        project_id: sentDraftProjectId,
-        lead_role: effectiveBpLead,
-      },
-      timeoutMs: 10000,
-    });
-    const bp = bpRes.ok && bpRes.data ? (bpRes.data.blueprint || bpRes.data) : null;
-    if (bp && bp.blueprintId && bp.plan && typeof bp.plan === "object") {
-      for (const ev of (sentDraftTask.events || [])) {
-        if (ev?.kind === "action-plan") ev.superseded = true;
+    if (selectedArtifactType !== "code") {
+      const artifactTitleMap = { research: "资料调研", consult: "只读咨询", file: "文件交付", controlled_op: "受控操作" };
+      const allRoles = dynamicModeRoles();
+      const isRoleReady = (r) => {
+        const hostSt = latestOpsCard?.hosts?.[r]?.status || latestOpsCard?.cliRoles?.[r]?.status || "";
+        if (hostSt) return hostSt === "ready";
+        const catEntry = hostsCatalogById.get(r);
+        if (catEntry && typeof catEntry.status === "string" && catEntry.status) return catEntry.status === "ready";
+        return true;
+      };
+      const readyNonLead = allRoles.filter((r) => r !== effectiveBpLead && isRoleReady(r));
+      const readyAny = allRoles.filter((r) => isRoleReady(r));
+      const fallbackNonLead = allRoles.filter((r) => r !== effectiveBpLead);
+      const chosenWorker = readyNonLead[0] || readyAny[0] || fallbackNonLead[0] || effectiveBpLead;
+      const nonCodePlan = { [chosenWorker]: rawText };
+      if (chosenWorker !== effectiveBpLead) {
+        nonCodePlan[effectiveBpLead] = "统筹复核与最终产物验收";
       }
-      sentDraftTask.blueprint = bp;
       composed = {
-        title: cleanText(bp.title, rawText.split(/[\n。！？!?]/)[0].trim().slice(0, 40)),
-        scope: String(bp.prompt || rawText || bp.scope).trim(),
-        plan: { ...bp.plan },
-        exclusivePaths: { ...(bp.exclusivePaths || {}) },
-        pathsResolved: Boolean(bp.pathsResolved),
-        leadRole: bp.leadRole || currentLeadRole,
-        projectId: bp.projectId,
-        baseCommit: bp.baseCommit,
-        blueprintId: bp.blueprintId,
-        revision: bp.revision,
-        expectedRevision: bp.revision,
-        blueprintDigest: bp.blueprintDigest,
-        modelOverrides: { ...(bp.modelOverrides || {}) },
-        effortOverrides: { ...(bp.effortOverrides || {}) },
-        workflow: {
-          complexityTier: bp.complexityTier || "L1",
-          strategyId: bp.strategyId || "multi",
-          gates: { ...(bp.gates || {}) },
-          maxReviewRounds: bp.maxReviewRounds || 2,
-        },
+        title: rawText.split(/[\n。！？!?]/)[0].trim().slice(0, 40) || `新建${artifactTitleMap[selectedArtifactType] || "非代码"}任务`,
+        scope: rawText,
+        plan: nonCodePlan,
+        artifactType: selectedArtifactType,
+        leadRole: effectiveBpLead,
+        projectId: sentDraftProjectId,
       };
       thinkingSteps = [
-        `主控（${humanRoleName(bp.leadRole || currentLeadRole)}）已完成勘察，复杂度 ${bp.complexityTier || "L1"}`,
-        `已制定 ${Object.keys(bp.plan).length} 方协同分工与四闸门确认节奏`,
+        `交付类型：${artifactTitleMap[selectedArtifactType] || selectedArtifactType}（无需绑定 Git 仓库）`,
+        `主控（${humanRoleName(effectiveBpLead)}）已分配执行角色并按该类型验收标准建单`,
       ];
-      plannerHeadline = `${humanRoleName(bp.leadRole || currentLeadRole)} 已生成行动方案`;
-    }
+      plannerHeadline = `已规划「${artifactTitleMap[selectedArtifactType] || selectedArtifactType}」任务`;
+    } else {
+      const bpRes = await apiJson("/api/lead/blueprint", {
+        method: "POST",
+        body: {
+          prompt: rawText,
+          project_id: sentDraftProjectId,
+          lead_role: effectiveBpLead,
+        },
+        timeoutMs: 10000,
+      });
+      const bp = bpRes.ok && bpRes.data ? (bpRes.data.blueprint || bpRes.data) : null;
+      if (bp && bp.blueprintId && bp.plan && typeof bp.plan === "object") {
+        for (const ev of (sentDraftTask.events || [])) {
+          if (ev?.kind === "action-plan") ev.superseded = true;
+        }
+        sentDraftTask.blueprint = bp;
+        composed = {
+          title: cleanText(bp.title, rawText.split(/[\n。！？!?]/)[0].trim().slice(0, 40)),
+          scope: String(bp.prompt || rawText || bp.scope).trim(),
+          plan: { ...bp.plan },
+          exclusivePaths: { ...(bp.exclusivePaths || {}) },
+          pathsResolved: Boolean(bp.pathsResolved),
+          leadRole: bp.leadRole || currentLeadRole,
+          projectId: bp.projectId,
+          baseCommit: bp.baseCommit,
+          blueprintId: bp.blueprintId,
+          revision: bp.revision,
+          expectedRevision: bp.revision,
+          blueprintDigest: bp.blueprintDigest,
+          modelOverrides: { ...(bp.modelOverrides || {}) },
+          effortOverrides: { ...(bp.effortOverrides || {}) },
+          workflow: {
+            complexityTier: bp.complexityTier || "L1",
+            strategyId: bp.strategyId || "multi",
+            gates: { ...(bp.gates || {}) },
+            maxReviewRounds: bp.maxReviewRounds || 2,
+          },
+        };
+        thinkingSteps = [
+          `主控（${humanRoleName(bp.leadRole || currentLeadRole)}）已完成勘察，复杂度 ${bp.complexityTier || "L1"}`,
+          `已制定 ${Object.keys(bp.plan).length} 方协同分工与四闸门确认节奏`,
+        ];
+        plannerHeadline = `${humanRoleName(bp.leadRole || currentLeadRole)} 已生成行动方案`;
+      }
 
-    if (!composed && bpRes.status !== 404 && bpRes.status !== 501) {
-      suggesting = false;
-      draftControls();
-      const errDetail = typeof bpRes.data?.error === "string" && bpRes.data.error.trim()
-        ? bpRes.data.error.trim()
-        : (typeof bpRes.data?.code === "string" && bpRes.data.code.trim() ? bpRes.data.code.trim() : "");
-      sentDraftTask.statusNote = (bpRes.status >= 400 && bpRes.status < 500 && errDetail)
-        ? `蓝图生成受阻：${errDetail}`
-        : "蓝图未能登记，草案尚未提交。请检查连接后重试。";
-      if (isCurrentlyViewing(sentDraftProjectId, sentDraftTaskId, "")) status.textContent = sentDraftTask.statusNote;
-      return;
+      if (!composed && bpRes.status !== 404 && bpRes.status !== 501) {
+        suggesting = false;
+        draftControls();
+        const errDetail = typeof bpRes.data?.error === "string" && bpRes.data.error.trim()
+          ? bpRes.data.error.trim()
+          : (typeof bpRes.data?.code === "string" && bpRes.data.code.trim() ? bpRes.data.code.trim() : "");
+        sentDraftTask.statusNote = (bpRes.status >= 400 && bpRes.status < 500 && errDetail)
+          ? `蓝图生成受阻：${errDetail}`
+          : "蓝图未能登记，草案尚未提交。请检查连接后重试。";
+        if (isCurrentlyViewing(sentDraftProjectId, sentDraftTaskId, "")) status.textContent = sentDraftTask.statusNote;
+        return;
+      }
     }
     if (!composed) {
       const leadRes = await apiJson("/api/lead/plan", {
@@ -12689,7 +13900,9 @@
     const sentTaskId = task?.id || "";
     const viewingAtReturn = () => !task || isCurrentlyViewing(sentProjectId, sentTaskId, resolveTaskRef(task));
     const activeLeadKey = frozenDraft?.leadRole || "codex";
-    if (!frozenDraft?.title || !frozenDraft?.scope || !frozenDraft?.plan?.[activeLeadKey] || Object.keys(frozenDraft.plan).length < 2) {
+    const isNonCodeDraft = Boolean(frozenDraft?.artifactType && frozenDraft.artifactType !== "code");
+    const planCount = Object.keys(frozenDraft?.plan || {}).length;
+    if (!frozenDraft?.title || !frozenDraft?.scope || (!isNonCodeDraft && (!frozenDraft?.plan?.[activeLeadKey] || planCount < 2)) || (isNonCodeDraft && planCount < 1)) {
       if (viewingAtReturn()) status.textContent = "请简单说明想要做什么。";
       return;
     }
@@ -12757,6 +13970,15 @@
         wireDraft.projectId = frozenDraft.projectId || sentProjectId;
       }
       if (frozenDraft.taskKind) wireDraft.taskKind = frozenDraft.taskKind;
+      if (frozenDraft.artifactType && frozenDraft.artifactType !== "code") {
+        wireDraft.artifactType = frozenDraft.artifactType;
+      }
+      if (frozenDraft.artifactSpec && typeof frozenDraft.artifactSpec === "object") {
+        wireDraft.artifactSpec = frozenDraft.artifactSpec;
+      }
+      if (Array.isArray(frozenDraft.decisions) && frozenDraft.decisions.length) {
+        wireDraft.decisions = frozenDraft.decisions;
+      }
       if (frozenDraft.exclusivePaths) {
         const ep = { ...frozenDraft.exclusivePaths };
         if (!frozenDraft.blueprintId && !frozenDraft.leadRole && wireDraft.taskKind !== "bakeoff") delete ep.codex;
@@ -13060,6 +14282,48 @@
     }
     if (ingestChatRecord(targetTask, ev) && activeView === "task" && findActiveTask() === targetTask) {
       renderActiveWorkspace();
+    }
+    const evKindCheck = ev.kind || ev.msg_kind || "";
+    const evMetaCheck = ev.meta && typeof ev.meta === "object" ? ev.meta : {};
+    const evTextLen = String(ev.text ?? ev.body ?? "").length;
+    const evMsgId = evMetaCheck.messageId ?? evMetaCheck.msgId ?? null;
+    if (evKindCheck === "controlled_op_readback" || evKindCheck === "readback_recorded") {
+      const rbCid = String(evMetaCheck.cardId || "").trim();
+      const rbAtt = Number(evMetaCheck.attempt || 0);
+      const rbRevEv = Number(evMetaCheck.readbackRev || 0);
+      if (rbCid && rbAtt > 0 && rbRevEv > 0) {
+        const gk = `${rbCid}:${rbAtt}`;
+        const synthGrant = {
+          cardId: rbCid,
+          attempt: rbAtt,
+          dispatchId: String(evMetaCheck.dispatchId || ""),
+          readbackState: String(evMetaCheck.readbackState || ""),
+          readbackVerified: evMetaCheck.readbackVerified === true,
+          readbackRev: rbRevEv,
+          used: false,
+          recordedAt: String(ev.ts || ""),
+        };
+        const sm = { [gk]: synthGrant };
+        targetTask._readbackGrants = mergeReadbackGrantsByRev([], targetTask._readbackGrants, sm);
+        if (evTaskId) {
+          const hS = historicalSnapshots.get(evTaskId);
+          if (hS?.task) hS.task.readbackGrants = mergeReadbackGrantsByRev([], hS.task.readbackGrants, sm);
+          const lS = liveSnapshots.get(evTaskId);
+          if (lS?.task) lS.task.readbackGrants = mergeReadbackGrantsByRev([], lS.task.readbackGrants, sm);
+          if (window.SANYUAN_SAMPLE?.task?.id === evTaskId) {
+            window.SANYUAN_SAMPLE.task.readbackGrants = mergeReadbackGrantsByRev([], window.SANYUAN_SAMPLE.task.readbackGrants, sm);
+          }
+        }
+      }
+      void loadTaskConclusions(targetTask);
+    }
+    if ((evKindCheck === "user_followup" || evKindCheck === "user") && !ev._replayed
+        && (evMetaCheck.truncated === true || evTextLen >= 400)) {
+      const rewindTo = Number.isInteger(evMsgId) && evMsgId > 0
+        ? Math.min(targetTask.messageCursor || 0, evMsgId - 1)
+        : 0;
+      targetTask.messageCursor = Math.max(0, rewindTo);
+      void loadTaskMessages(targetTask);
     }
   }
 

@@ -220,6 +220,7 @@
                   <span>看板</span>
                 </button>
                 <span class="sse-status-pill" id="sse-status-pill" role="status" hidden></span>
+                <button class="button button-ghost" id="chat-brief-btn" type="button" aria-expanded="false" aria-controls="chat-brief-panel" title="查看零模型调用进展简报">看简报</button>
                 <button class="button button-primary" id="chat-reaccept-btn" type="button" hidden>重新发起终验</button>
               <button class="button button-ghost" id="chat-cancel-btn" type="button" hidden>终止任务</button>
                 <button class="button button-ghost" id="chat-compare-btn" type="button" aria-controls="workbench-blueprint-drawer" aria-expanded="false" hidden>
@@ -237,6 +238,8 @@
 
             <div class="v4-pause-banner" id="v4-pause-banner" role="alert" hidden></div>
             <div class="v4-conn-banner" id="v4-conn-banner" role="status" hidden></div>
+            <section class="chat-brief-panel" id="chat-brief-panel" aria-label="任务进展简报" hidden></section>
+            <section class="chat-decision-strip" id="chat-decision-strip" aria-label="待拍板事项" hidden></section>
 
             <div class="workbench-stream" id="workbench-stream">
               <div class="task-empty-halo" id="task-empty-halo" hidden>
@@ -312,6 +315,16 @@
                         <option value="codex">Codex</option>
                       </select>
                     </label>
+                    <div class="approval-tier-control">
+                      <label class="sr-only" for="composer-artifact-type">交付物类型</label>
+                      <select id="composer-artifact-type" class="approval-tier-select" title="交付物类型" aria-label="交付物类型">
+                        <option value="code" selected>代码改动</option>
+                        <option value="research">资料调研</option>
+                        <option value="consult">只读咨询</option>
+                        <option value="file">文件交付</option>
+                        <option value="controlled_op">受控操作</option>
+                      </select>
+                    </div>
                     <div class="approval-tier-control">
                       <svg class="icon" aria-hidden="true"><use href="#icon-shield-alert"></use></svg>
                       <label class="sr-only" for="approval-tier">确认方式</label>
@@ -682,6 +695,7 @@
               <div class="approval-modal-body">
                 <p class="approval-modal-summary" id="approval-modal-summary"></p>
                 <div class="approval-modal-plan" id="approval-modal-plan"></div>
+                <div class="approval-modal-artifact-form" id="approval-modal-artifact-form" hidden></div>
                 <p class="approval-modal-boundary" id="approval-modal-boundary">
                   <svg class="icon" aria-hidden="true"><use href="#icon-lock-keyhole"></use></svg>
                   <span>出于安全保护，最终放行需在桌面的 Team up 确认窗中点击「批准」。</span>

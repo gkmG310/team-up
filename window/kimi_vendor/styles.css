@@ -2275,3 +2275,297 @@ button.composer-model-effort-tick:hover { background: var(--surface); color: var
   .gantt-summary-shell { padding: 8px 10px; }
   .gantt-footer { padding: 6px 10px; }
 }
+
+/* ── U1 Slice 2: Zero-Model Brief, Decision Focus Strip, Delivery Receipts, System Fold & Cache Ledger ── */
+.chat-brief-panel,
+.chat-decision-strip {
+  flex: none;
+  margin: 8px 14px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  display: grid;
+  gap: 8px;
+  font-size: 12px;
+  max-height: min(32vh, 240px);
+  overflow-y: auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.chat-brief-panel[hidden],
+.chat-decision-strip[hidden] { display: none; }
+.chat-brief-head,
+.decision-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.chat-brief-grid {
+  display: grid;
+  gap: 6px;
+}
+.chat-brief-row {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+}
+.chat-brief-label {
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+.chat-brief-items {
+  margin: 0;
+  padding-left: 16px;
+  display: grid;
+  gap: 2px;
+  color: var(--ink);
+}
+
+.decision-card {
+  display: grid;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+}
+.decision-impact {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+.decision-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.decision-option-btn {
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  cursor: pointer;
+}
+.decision-option-btn.is-previewing {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-weight: 600;
+}
+.decision-option-btn.is-confirmed {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.decision-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.decision-preview-note {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+.decision-status-msg {
+  font-size: 11.5px;
+  color: var(--danger);
+}
+
+.chat-receipt-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.4;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--ink-secondary);
+}
+.chat-receipt-pill.is-delivered {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+.chat-receipt-pill.is-queued {
+  border-color: var(--accent);
+  color: var(--ink);
+  background: var(--accent-soft);
+}
+.chat-receipt-pill.is-undelivered {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.chat-sys-fold {
+  margin: 4px 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+.chat-sys-fold > summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+.chat-sys-fold-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+.chat-sys-fold-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.analytics-cache-ledger {
+  display: grid;
+  gap: 8px;
+}
+.analytics-cache-summary {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+.analytics-cache-table {
+  display: grid;
+  gap: 4px;
+}
+.analytics-cache-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.analytics-cache-subhead {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  margin-top: 4px;
+}
+.analytics-calls-details {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: var(--canvas);
+  font-size: 11.5px;
+}
+.analytics-calls-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+.analytics-calls-list {
+  display: grid;
+  gap: 4px;
+  margin-top: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.decision-preview-detail {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  display: grid;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+.decision-evidence-list {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+.approval-modal-artifact-form {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+}
+.approval-modal-artifact-field {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+.approval-modal-artifact-field textarea,
+.approval-modal-artifact-field input[type="text"],
+.approval-modal-artifact-field select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+}
+.approval-modal-artifact-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink);
+}
+
+@media (max-width: 720px) {
+  .chat-brief-panel,
+  .chat-decision-strip {
+    margin: 6px 8px 0;
+    padding: 8px 10px;
+    max-height: min(28vh, 200px);
+  }
+}
+
+@media (forced-colors: active) {
+  .decision-option-btn:focus-visible,
+  .chat-sys-fold > summary:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+  .decision-option-btn.is-previewing {
+    border: 2px solid Highlight;
+    outline: 1px solid Highlight;
+  }
+  .decision-option-btn.is-confirmed {
+    background: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+}

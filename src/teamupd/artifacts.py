@@ -1,0 +1,502 @@
+"""Multi-artifact acceptance validators and host capability checks for Team Up U1 Slice 2.
+
+Extends the single task ledger beyond Git code changes to support:
+- `code`          (default: full existing Git worktree + verifyCommands + merge path)
+- `consult`       (read-only consultation: conclusion + optional evidence/open questions, no Git required)
+- `research`      (read-only research: conclusion + verifiable citations, no Git required)
+- `file`          (file deliverable: disk existence, corruption/empty check, SHA-256 version pin, safe preview)
+- `controlled_op` (controlled external action: explicit readback verification before acceptance/retry)
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+from trisession.readable_diff import redact_secrets_only
+
+
+ARTIFACT_TYPES = ("code", "consult", "research", "file", "controlled_op")
+
+_PREVIEWABLE_EXTS = frozenset({
+    ".txt", ".md", ".markdown", ".json", ".csv", ".tsv", ".yaml", ".yml", ".toml", ".html", ".xml", ".log",
+})
+_WIN_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_MAX_DELIVERABLES = 50
+_MAX_FILE_BYTES = 64 * 1024 * 1024  # 64 MiB streaming hash cap
+_MAX_JSON_PARSE_BYTES = 2 * 1024 * 1024  # 2 MiB JSON parse cap (larger JSON fails closed as unverified)
+_OK_CONTROLLED_OUTCOMES = frozenset({"ok", "success", "succeeded", "completed", "applied"})
+
+
+def _utcnow() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def normalize_artifact_type(raw: Any) -> str:
+    val = str(raw or "code").strip().lower()
+    if val in ARTIFACT_TYPES:
+        return val
+    return "code"
+
+
+def requires_git_workspace(artifact_type: str) -> bool:
+    return normalize_artifact_type(artifact_type) == "code"
+
+
+def check_host_capabilities(
+    required_capabilities: list[str] | tuple[str, ...] | None,
+    declared_capabilities: dict[str, Any] | set[str] | list[str] | None,
+) -> list[str]:
+    """Return missing capability keys explicitly (never silently assume a host has a tool)."""
+    req = [str(c).strip() for c in (required_capabilities or []) if str(c).strip()]
+    if not req:
+        return []
+    available: set[str] = set()
+    if isinstance(declared_capabilities, dict):
+        for k, v in declared_capabilities.items():
+            if v is True:
+                available.add(str(k).strip())
+    elif isinstance(declared_capabilities, (set, list, tuple)):
+        for k in declared_capabilities:
+            if str(k).strip():
+                available.add(str(k).strip())
+    return [c for c in req if c not in available]
+
+
+def _has_unsafe_path_component(p: Path) -> bool:
+    raw = str(p)
+    if raw.startswith("\\\\") or raw.startswith("//"):
+        return True
+    for part in p.parts:
+        stem = part.split(".")[0].upper()
+        if stem in _WIN_RESERVED_NAMES:
+            return True
+    return False
+
+
+def _resolve_safe_deliverable_path(raw_path: str, workspace: Path | None) -> Path | None:
+    text = str(raw_path or "").strip()
+    if not text or "\x00" in text or text.startswith("\\\\") or text.startswith("//"):
+        return None
+    p = Path(text)
+    if _has_unsafe_path_component(p):
+        return None
+    if workspace is None:
+        return None
+    root = Path(workspace).resolve()
+    candidate = p if p.is_absolute() else (root / p)
+    try:
+        # Reject symlinks along the path inside workspace as well as final target
+        if candidate.is_symlink():
+            return None
+        resolved = candidate.resolve(strict=False)
+        resolved.relative_to(root)
+        # Walk parent chain up to root to ensure no symlink hop
+        cur = candidate
+        while True:
+            if cur.is_symlink():
+                return None
+            if cur == root or cur.parent == cur:
+                break
+            cur = cur.parent
+    except Exception:
+        return None
+    if _has_unsafe_path_component(resolved):
+        return None
+    return resolved
+
+
+def _inspect_file_deliverable(item: dict[str, Any], workspace: Path | None) -> dict[str, Any]:
+    raw_path = str(item.get("path") or "").strip()
+    expected_sha = str(item.get("expectedSha256") or item.get("expected_sha256") or "").strip().lower()
+    expected_version = str(item.get("version") or "").strip()
+    resolved = _resolve_safe_deliverable_path(raw_path, workspace)
+    if resolved is None:
+        return {
+            "path": raw_path,
+            "ok": False,
+            "code": "artifact_path_unsafe",
+            "reasonZh": f"交付文件路径超出工作目录范围、含符号链接或非法: {raw_path}",
+        }
+    if not resolved.exists() or not resolved.is_file() or resolved.is_symlink():
+        return {
+            "path": raw_path,
+            "ok": False,
+            "code": "artifact_missing",
+            "reasonZh": f"交付文件不存在: {raw_path}",
+        }
+    try:
+        st = resolved.stat()
+    except OSError as exc:
+        return {
+            "path": raw_path,
+            "ok": False,
+            "code": "artifact_corrupted",
+            "reasonZh": f"交付文件无法读取（可能损坏）: {exc}",
+        }
+    if st.st_size == 0:
+        return {
+            "path": raw_path,
+            "ok": False,
+            "code": "artifact_corrupted",
+            "reasonZh": f"交付文件为空（0 字节，疑似损坏）: {raw_path}",
+        }
+    if st.st_size > _MAX_FILE_BYTES:
+        return {
+            "path": raw_path,
+            "ok": False,
+            "code": "artifact_too_large",
+            "reasonZh": f"交付文件超出 64 MiB 校验上限: {raw_path}",
+        }
+
+    # Stream SHA-256 in 64 KiB chunks while capturing bounded prefix for preview/JSON check
+    hasher = hashlib.sha256()
+    head_buf = bytearray()
+    total_size = 0
+    try:
+        with resolved.open("rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                if total_size > _MAX_FILE_BYTES:
+                    return {
+                        "path": raw_path,
+                        "ok": False,
+                        "code": "artifact_too_large",
+                        "reasonZh": f"交付文件超出 64 MiB 校验上限: {raw_path}",
+                    }
+                hasher.update(chunk)
+                if len(head_buf) < _MAX_JSON_PARSE_BYTES:
+                    need = _MAX_JSON_PARSE_BYTES - len(head_buf)
+                    head_buf.extend(chunk[:need])
+    except OSError as exc:
+        return {
+            "path": raw_path,
+            "ok": False,
+            "code": "artifact_corrupted",
+            "reasonZh": f"交付文件无法读取（可能损坏）: {exc}",
+        }
+
+    if total_size == 0:
+        return {
+            "path": raw_path,
+            "ok": False,
+            "code": "artifact_corrupted",
+            "reasonZh": f"交付文件为空（0 字节，疑似损坏）: {raw_path}",
+        }
+
+    if resolved.suffix.lower() == ".json":
+        if total_size > _MAX_JSON_PARSE_BYTES:
+            return {
+                "path": raw_path,
+                "ok": False,
+                "code": "artifact_unverified_too_large",
+                "reasonZh": f"JSON 交付文件超过 2 MiB 解析上限，未能验证格式完整性: {raw_path}",
+            }
+        try:
+            json.loads(bytes(head_buf).decode("utf-8"))
+        except Exception:
+            return {
+                "path": raw_path,
+                "ok": False,
+                "code": "artifact_corrupted",
+                "reasonZh": f"JSON 交付文件格式损坏: {raw_path}",
+            }
+
+    actual_sha = hasher.hexdigest()
+    if expected_sha and actual_sha != expected_sha:
+        return {
+            "path": raw_path,
+            "ok": False,
+            "code": "artifact_version_mismatch",
+            "reasonZh": f"交付文件哈希不匹配（版本已被替换或篡改）: {raw_path}",
+            "expectedSha256": expected_sha,
+            "actualSha256": actual_sha,
+        }
+    preview_text = ""
+    if resolved.suffix.lower() in _PREVIEWABLE_EXTS:
+        try:
+            raw_txt = bytes(head_buf[:4096]).decode("utf-8", errors="replace")
+            preview_text = redact_secrets_only(raw_txt)[:1200]
+        except Exception:
+            preview_text = ""
+    return {
+        "path": raw_path,
+        "ok": True,
+        "code": "verified",
+        "sizeBytes": total_size,
+        "sha256": actual_sha,
+        "version": expected_version or actual_sha[:12],
+        "mimeType": str(item.get("mimeType") or item.get("mime_type") or "")[:80],
+        "previewText": preview_text,
+    }
+
+
+def _merge_authoritative_deliverables(spec_list: Any, ev_list: Any) -> tuple[list[dict[str, Any]], bool]:
+    """Spec deliverables are authoritative: evidence cannot drop pinned spec files or weaken expectedSha256.
+    Returns `(merged_items, limit_exceeded)` and NEVER silently drops items past `_MAX_DELIVERABLES`."""
+    s_items = [x if isinstance(x, dict) else {"path": str(x)} for x in (spec_list if isinstance(spec_list, list) else [])]
+    e_items = [x if isinstance(x, dict) else {"path": str(x)} for x in (ev_list if isinstance(ev_list, list) else [])]
+    if not s_items:
+        return e_items, len(e_items) > _MAX_DELIVERABLES
+    e_by_path = {str(x.get("path") or "").strip(): x for x in e_items if str(x.get("path") or "").strip()}
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for sp_item in s_items:
+        p = str(sp_item.get("path") or "").strip()
+        seen.add(p)
+        ev_item = e_by_path.get(p) or {}
+        # Spec expectedSha256 & version ALWAYS win over caller evidence!
+        combined = {**ev_item, **sp_item}
+        if sp_item.get("expectedSha256") or sp_item.get("expected_sha256"):
+            combined["expectedSha256"] = sp_item.get("expectedSha256") or sp_item.get("expected_sha256")
+        merged.append(combined)
+    for ev_item in e_items:
+        p = str(ev_item.get("path") or "").strip()
+        if p and p not in seen:
+            seen.add(p)
+            merged.append(ev_item)
+    return merged, len(merged) > _MAX_DELIVERABLES
+
+
+def evaluate_artifact_acceptance(
+    artifact_type: str,
+    *,
+    spec: dict[str, Any] | None = None,
+    evidence: dict[str, Any] | None = None,
+    workspace: Path | None = None,
+    declared_capabilities: dict[str, Any] | set[str] | list[str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate acceptance strictly by artifact type and fail closed on missing/corrupted evidence."""
+    atype = normalize_artifact_type(artifact_type)
+    sp = spec if isinstance(spec, dict) else {}
+    ev = evidence if isinstance(evidence, dict) else {}
+    now = _utcnow()
+
+    if atype == "code":
+        return {
+            "passed": False,
+            "code": "code_acceptance_via_verify_and_merge",
+            "reasonZh": "代码任务必须走独立工作树验证与合入验收路径，禁止通过非代码产物接口跳过合入校验",
+            "artifactType": "code",
+            "verifiedAt": now,
+            "missingCapabilities": [],
+            "checks": [],
+            "preview": None,
+        }
+
+    # Authoritative spec requiredCapabilities cannot be dropped by evidence
+    req_caps: list[str] = []
+    for src_caps in (sp.get("requiredCapabilities"), ev.get("requiredCapabilities")):
+        if isinstance(src_caps, list):
+            for c in src_caps:
+                cs = str(c).strip()
+                if cs and cs not in req_caps:
+                    req_caps.append(cs)
+    missing_caps = check_host_capabilities(req_caps, declared_capabilities) if req_caps else []
+    if missing_caps:
+        return {
+            "passed": False,
+            "code": "capability_missing",
+            "reasonZh": f"当前宿主缺少必要能力（待接入）: {', '.join(missing_caps)}",
+            "artifactType": atype,
+            "verifiedAt": now,
+            "missingCapabilities": missing_caps,
+            "checks": [],
+            "preview": None,
+        }
+
+    if atype == "consult":
+        conclusion = str(ev.get("conclusion") or ev.get("summary") or "").strip()
+        if not conclusion:
+            return {
+                "passed": False,
+                "code": "missing_conclusion",
+                "reasonZh": "只读咨询验收缺少可追问结论（conclusion/summary）",
+                "artifactType": atype,
+                "verifiedAt": now,
+                "missingCapabilities": [],
+                "checks": [],
+                "preview": None,
+            }
+        return {
+            "passed": True,
+            "code": "accepted",
+            "reasonZh": "只读咨询结论与依据已核验通过",
+            "artifactType": atype,
+            "verifiedAt": now,
+            "missingCapabilities": [],
+            "checks": [{"kind": "conclusion_present", "ok": True}],
+            "preview": {
+                "conclusion": redact_secrets_only(conclusion)[:2000],
+                "openQuestions": [
+                    redact_secrets_only(str(x).strip())[:300]
+                    for x in (ev.get("openQuestions") or [])
+                    if str(x).strip()
+                ][:10],
+            },
+        }
+
+    if atype == "research":
+        conclusion = str(ev.get("conclusion") or ev.get("summary") or "").strip()
+        raw_cites = ev.get("citations") or []
+        citations: list[dict[str, str]] = []
+        if isinstance(raw_cites, list):
+            for c in raw_cites:
+                if isinstance(c, str) and c.strip():
+                    citations.append({"source": redact_secrets_only(c.strip())[:300], "excerpt": ""})
+                elif isinstance(c, dict):
+                    src = str(c.get("source") or c.get("url") or c.get("ref") or c.get("label") or "").strip()
+                    if src:
+                        citations.append({
+                            "source": redact_secrets_only(src)[:300],
+                            "excerpt": redact_secrets_only(str(c.get("excerpt") or c.get("note") or "").strip())[:300],
+                        })
+        if not conclusion:
+            return {
+                "passed": False,
+                "code": "missing_conclusion",
+                "reasonZh": "资料调研验收缺少结论",
+                "artifactType": atype,
+                "verifiedAt": now,
+                "missingCapabilities": [],
+                "checks": [],
+                "preview": None,
+            }
+        if not citations:
+            return {
+                "passed": False,
+                "code": "missing_citations",
+                "reasonZh": "资料调研必须提供至少 1 条可回查引用来源（citations）",
+                "artifactType": atype,
+                "verifiedAt": now,
+                "missingCapabilities": [],
+                "checks": [{"kind": "citations_present", "ok": False}],
+                "preview": None,
+            }
+        return {
+            "passed": True,
+            "code": "accepted",
+            "reasonZh": f"无 Git 资料调研已通过验收（含 {len(citations)} 条可回查引用）",
+            "artifactType": atype,
+            "verifiedAt": now,
+            "missingCapabilities": [],
+            "checks": [
+                {"kind": "conclusion_present", "ok": True},
+                {"kind": "citations_present", "ok": True, "count": len(citations)},
+            ],
+            "preview": {
+                "conclusion": redact_secrets_only(conclusion)[:2000],
+                "citations": citations[:20],
+                "caveats": redact_secrets_only(str(ev.get("caveats") or "").strip())[:500],
+            },
+        }
+
+    if atype == "file":
+        deliverables, limit_exceeded = _merge_authoritative_deliverables(sp.get("deliverables"), ev.get("deliverables"))
+        if limit_exceeded:
+            return {
+                "passed": False,
+                "code": "deliverables_limit_exceeded",
+                "reasonZh": f"交付文件清单共 {len(deliverables)} 项，超过单次校验上限 ({_MAX_DELIVERABLES})，已拒绝静默跳过",
+                "artifactType": atype,
+                "verifiedAt": now,
+                "missingCapabilities": [],
+                "checks": [],
+                "preview": None,
+            }
+        if not deliverables:
+            return {
+                "passed": False,
+                "code": "missing_deliverables",
+                "reasonZh": "文件交付验收缺少交付文件清单（deliverables）",
+                "artifactType": atype,
+                "verifiedAt": now,
+                "missingCapabilities": [],
+                "checks": [],
+                "preview": None,
+            }
+        checks = [_inspect_file_deliverable(item, workspace) for item in deliverables]
+        failed = [c for c in checks if not c.get("ok")]
+        if failed:
+            first = failed[0]
+            return {
+                "passed": False,
+                "code": str(first.get("code") or "artifact_corrupted"),
+                "reasonZh": str(first.get("reasonZh") or "文件交付校验失败"),
+                "artifactType": atype,
+                "verifiedAt": now,
+                "missingCapabilities": [],
+                "checks": checks,
+                "preview": None,
+            }
+        return {
+            "passed": True,
+            "code": "accepted",
+            "reasonZh": f"文件交付校验通过（{len(checks)} 个文件完整且版本匹配）",
+            "artifactType": atype,
+            "verifiedAt": now,
+            "missingCapabilities": [],
+            "checks": checks,
+            "preview": {
+                "files": [
+                    {
+                        "path": c["path"],
+                        "sizeBytes": c["sizeBytes"],
+                        "sha256": c["sha256"],
+                        "version": c["version"],
+                        "previewText": c.get("previewText", ""),
+                    }
+                    for c in checks
+                ],
+            },
+        }
+
+    # controlled_op
+    outcome = str(ev.get("outcome") or "").strip().lower()
+    raw_rb_state = str(ev.get("readbackState") or ev.get("readback_state") or "").strip().lower()
+    readback_state = "confirmed" if raw_rb_state == "confirmed_applied" else raw_rb_state
+    readback_verified = ev.get("readbackVerified") is True or ev.get("readback_verified") is True
+    if outcome in ("", "unknown") or readback_state in ("", "unknown", "pending") or not readback_verified:
+        return {
+            "passed": False,
+            "code": "readback_required_before_retry",
+            "reasonZh": "外部受控操作结果未知或尚未回读确认，已阻断验收与盲目重发，请先回读实际状态",
+            "artifactType": atype,
+            "verifiedAt": now,
+            "missingCapabilities": [],
+            "checks": [{"kind": "readback_confirmed", "ok": False, "readbackState": readback_state or "unknown"}],
+            "preview": None,
+        }
+    if outcome not in _OK_CONTROLLED_OUTCOMES or readback_state != "confirmed":
+        return {
+            "passed": False,
+            "code": "controlled_op_not_confirmed",
+            "reasonZh": f"受控操作结果或回读未确认成功（outcome={outcome}, readback={readback_state}）",
+            "artifactType": atype,
+            "verifiedAt": now,
+            "missingCapabilities": [],
+            "checks": [{"kind": "readback_confirmed", "ok": False, "outcome": outcome, "readbackState": readback_state}],
+            "preview": None,
+        }
+    return {
+        "passed": True,
+        "code": "accepted",
+        "reasonZh": "受控操作已回读确认并通过验收",
+        "artifactType": atype,
+        "verifiedAt": now,
+        "missingCapabilities": [],
+        "checks": [{"kind": "readback_confirmed", "ok": True, "outcome": outcome, "readbackState": "confirmed"}],
+        "preview": {
+            "action": redact_secrets_only(str(ev.get("action") or sp.get("action") or "").strip())[:200],
+            "readbackSummary": redact_secrets_only(str(ev.get("readbackSummary") or ev.get("summary") or ""))[:1000],
+        },
+    }

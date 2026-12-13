@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import codecs
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -19,12 +19,14 @@ from trisession.repo_map import build_repo_map_summary
 
 from .adapters import (
     HostCliInfo,
+    UsageRecord,
     build_base_child_env,
     classify_tool_activity,
     codex_package_sort_key,
     compact_activity_text,
     discover_codex_exe,
     extract_safe_cmd_program,
+    extract_usage_from_jsonl_events,
     get_registry,
     parse_jsonl_events,
 )
@@ -62,11 +64,275 @@ class WorkerRunOutcome:
     stdout_tail: str = ""
     stderr_tail: str = ""
     early_stopped: bool = False
+    forward_bytes: int = 0
+    attempted_forward_bytes: int = 0
+    transmitted_prompt: str = ""
+    transmitted_mention_ids: list[int] | None = None
+    usage_records: list[UsageRecord] = field(default_factory=list)
+
+
+class PromptBudgetExceededError(ValueError):
+    """Raised when mandatory prompt inputs (confirmed decisions / hard constraints / artifactSpec) cannot fit without truncation."""
+
+
+@dataclass(frozen=True)
+class PromptSections:
+    """Structured prompt representation so neither `_MAX_PROMPT_CHARS` nor Win32 30k cmdline trimming
+    ever reverse-parses blank lines, drops mandatory constraints/decisions/specs, or half-slices a mention."""
+    header: str
+    summary_prefix: str
+    summary_body: str
+    mandatory_blocks: tuple[str, ...] = ()
+    optional_blocks: tuple[str, ...] = ()
+    mention_header: str = ""
+    mention_items: tuple[tuple[int, str], ...] = ()
+
+    def render(
+        self,
+        *,
+        summary_body: str | None = None,
+        optional_blocks: tuple[str, ...] | list[str] | None = None,
+        mention_items: tuple[tuple[int, str], ...] | list[tuple[int, str]] | None = None,
+    ) -> str:
+        eff_summary = self.summary_body if summary_body is None else summary_body
+        eff_opt = self.optional_blocks if optional_blocks is None else optional_blocks
+        eff_mentions = self.mention_items if mention_items is None else mention_items
+        parts: list[str] = []
+        if self.header:
+            parts.append(self.header)
+        if self.summary_prefix or eff_summary:
+            parts.append(f"{self.summary_prefix}{eff_summary}")
+        for blk in self.mandatory_blocks:
+            if blk:
+                parts.append(blk)
+        if eff_mentions:
+            m_lines = "\n".join(f"- {str(entry).strip()}" for _, entry in eff_mentions if str(entry).strip())
+            if m_lines:
+                hdr = self.mention_header or "定向 @追问（已在安全边界送达，仍须遵守全部硬性约束）:"
+                parts.append(f"{hdr}\n{m_lines}")
+        for blk in eff_opt:
+            if blk:
+                parts.append(blk)
+        return "\n\n".join(parts)
+
+
+def filter_transmitted_mention_ids(
+    transmitted_prompt: str,
+    mention_entries: list[tuple[int, str]],
+) -> list[int]:
+    """Return ONLY the mention IDs whose full packed entry text survived intact in `transmitted_prompt`."""
+    if not transmitted_prompt or not mention_entries:
+        return []
+    return [mid for mid, entry in mention_entries if entry and entry in transmitted_prompt]
+
+
+def pack_targeted_mentions(
+    messages: list[dict[str, Any]],
+    *,
+    max_items: int = 10,
+    max_total_chars: int = 3000,
+) -> tuple[list[str], list[int]]:
+    """Pack queued `@mention` messages ONLY when each message fits in FULL; skip oversized items without starving later short messages."""
+    lines: list[str] = []
+    included_ids: list[int] = []
+    used_chars = 0
+    for m in messages:
+        if len(included_ids) >= max_items:
+            break
+        mid = m.get("messageId") or m.get("id")
+        body = str(m.get("body") or "").strip()
+        if not body or not isinstance(mid, int) or mid <= 0:
+            continue
+        entry = f"[#{mid}] {body}"
+        sep_len = 3 if lines else 2  # "- " + optional "\n"
+        if used_chars + len(entry) + sep_len > max_total_chars:
+            # P2-2: Skip oversized single message instead of starving subsequent shorter messages (never slice mid-message!)
+            continue
+        lines.append(entry)
+        included_ids.append(mid)
+        used_chars += len(entry) + sep_len
+    return lines, included_ids
 
 
 def discover_host_clis() -> dict[str, HostCliInfo]:
     """Discover all built-in and user-configured CLI adapters via the active `AdapterRegistry`."""
     return get_registry().discover_all()
+
+
+def build_worker_prompt_sections(
+    *,
+    task_ref: str,
+    card_id: str,
+    card_title: str,
+    card_summary: str,
+    workspace: Path,
+    exclusive_paths: list[str],
+    verify_commands: list[Any],
+    rework_feedback: str = "",
+    targeted_mentions: list[str] | None = None,
+    targeted_mention_entries: list[tuple[int, str]] | None = None,
+    confirmed_decisions: list[dict[str, Any]] | None = None,
+    repo_map_file: Path | None = None,
+) -> PromptSections:
+    has_repo_map_file = bool(repo_map_file and Path(repo_map_file).is_file())
+    repo_map = ""
+    if not has_repo_map_file:
+        try:
+            repo_map = build_repo_map_summary(workspace, exclusive_paths)
+        except Exception:
+            repo_map = ""
+
+    header = (
+        f"任务: {task_ref} / 卡片: {card_id} — {card_title}\n"
+        f"工作目录: {workspace}"
+    )
+    mandatory: list[str] = [
+        "批准修改路径（严格禁止修改此范围之外的任何文件）:\n- " + "\n- ".join(exclusive_paths),
+        "硬性约束:\n"
+        "1. 直接落盘代码改动，非交互执行，不要提问澄清。\n"
+        "2. 禁止执行 git commit / git push，也禁止修改批准路径之外的文件。\n"
+        "3. 当前为 Team Up 无头单卡 Worker 批处理模式：严格禁止派生子 Agent，也禁止在单卡内发起多 Agent 对抗性审查（整批合入后由主控端统一执行全局对抗性审查）。\n"
+        "4. 落盘后运行本卡验收门禁命令确认通过，随即输出简洁改动摘要并立即结束，不要做额外发散审查。",
+    ]
+    if confirmed_decisions:
+        dec_lines = "\n".join(
+            f"- [{d.get('decisionId')}] {d.get('title')}: 选择 {d.get('selectedLabel') or d.get('selectedOption')} (id={d.get('selectedOption')}, v{d.get('issueVersion')})"
+            + (f" — {d.get('note')}" if d.get("note") else "")
+            for d in confirmed_decisions
+        )
+        if dec_lines:
+            mandatory.append(f"已拍板决定（必须严格遵守）:\n{dec_lines}")
+    if verify_commands:
+        cmds_txt = "\n".join(f"- {c}" for c in verify_commands)
+        mandatory.append(f"验收门禁命令（落盘后系统将自动运行）:\n{cmds_txt}")
+
+    mention_items: list[tuple[int, str]] = []
+    if targeted_mention_entries:
+        mention_items = [(int(mid), str(txt).strip()) for mid, txt in targeted_mention_entries if str(txt).strip()]
+    elif targeted_mentions:
+        mention_items = [(-1 - idx, str(m).strip()) for idx, m in enumerate(targeted_mentions) if str(m).strip()]
+
+    # Order optional blocks from MOST valuable to LEAST valuable so we drop least-valuable (repo_map) first!
+    optional: list[str] = []
+    if rework_feedback:
+        optional.append(f"上轮失败反馈与修复建议:\n{rework_feedback[:6000]}")
+    if has_repo_map_file:
+        optional.append("仓库结构速览: 已生成只读文件 `.teamup/repo-map.md`（优先读取该文件了解目录骨架、入口与目标符号，严禁修改）。")
+    elif repo_map:
+        optional.append(f"仓库结构速览:\n{repo_map}")
+
+    return PromptSections(
+        header=header,
+        summary_prefix="执行要求:\n",
+        summary_body=str(card_summary or ""),
+        mandatory_blocks=tuple(mandatory),
+        optional_blocks=tuple(optional),
+        mention_header="定向 @追问（已在安全边界送达，仍须遵守全部硬性约束与批准写域）:",
+        mention_items=tuple(mention_items),
+    )
+
+
+def build_non_code_prompt_sections(
+    *,
+    task_ref: str,
+    card_id: str,
+    card_title: str,
+    card_summary: str,
+    workspace: Path,
+    artifact_type: str,
+    artifact_spec: dict[str, Any] | None = None,
+    confirmed_decisions: list[dict[str, Any]] | None = None,
+    targeted_mention_entries: list[tuple[int, str]] | None = None,
+) -> PromptSections:
+    header = (
+        f"任务: {task_ref} / 卡片: {card_id} — {card_title}\n"
+        f"产物类型: {artifact_type}（非代码写仓模式，不要执行 git 操作）\n"
+        f"工作目录: {workspace}"
+    )
+    mandatory: list[str] = [
+        "硬性约束:\n"
+        "1. 首句给出明确结论，补充可验证依据或引用来源。\n"
+        "2. 若缺少所需工具、材料或权限，请明确说明缺失项，禁止虚报成功。",
+    ]
+    if confirmed_decisions:
+        dec_lines = "\n".join(
+            f"- [{d.get('decisionId')}] {d.get('title')}: 选择 {d.get('selectedLabel') or d.get('selectedOption')} (id={d.get('selectedOption')}, v{d.get('issueVersion')})"
+            + (f" — {d.get('note')}" if d.get("note") else "")
+            for d in confirmed_decisions
+        )
+        if dec_lines:
+            mandatory.append(f"[已拍板决定（必须严格遵守）]\n{dec_lines}")
+    if isinstance(artifact_spec, dict) and artifact_spec:
+        mandatory.append(f"[产物验收规格]\n{json.dumps(artifact_spec, ensure_ascii=False)}")
+    mention_items = [
+        (int(mid), str(txt).strip())
+        for mid, txt in (targeted_mention_entries or [])
+        if str(txt).strip()
+    ]
+    return PromptSections(
+        header=header,
+        summary_prefix="执行要求:\n",
+        summary_body=str(card_summary or ""),
+        mandatory_blocks=tuple(mandatory),
+        optional_blocks=(),
+        mention_header="[定向 @追问（已在安全边界送达，仍须遵守全部硬性约束）]",
+        mention_items=tuple(mention_items),
+    )
+
+
+def _fit_sections_to_budget(
+    sections: PromptSections,
+    fits_fn: Callable[[str], bool],
+) -> tuple[str, list[int]]:
+    """Deterministically fit structured `PromptSections` into `fits_fn`:
+    1. Keep ALL mandatory blocks intact (fail closed with `PromptBudgetExceededError` if mandatory alone fails).
+    2. Drop optional blocks from tail first (repo_map -> rework_feedback).
+    3. Keep mentions atomic (whole-message or skip — NEVER slice inside a mention!).
+    4. Trim `summary_body` via binary search ONLY when needed.
+    """
+    # Fast path: everything fits untouched!
+    full_text = sections.render()
+    if fits_fn(full_text):
+        return full_text, [mid for mid, _ in sections.mention_items if mid > 0]
+
+    # Step 1: Drop optional blocks one by one from tail (least valuable first)
+    opt_list = list(sections.optional_blocks)
+    while opt_list:
+        opt_list.pop()
+        cand = sections.render(optional_blocks=opt_list)
+        if fits_fn(cand):
+            return cand, [mid for mid, _ in sections.mention_items if mid > 0]
+
+    # Mandatory baseline check (header + mandatory_blocks + empty summary, 0 optional, 0 mentions)
+    mandatory_only = sections.render(summary_body="", optional_blocks=(), mention_items=())
+    if not fits_fn(mandatory_only):
+        raise PromptBudgetExceededError("必传硬性约束、已拍板决定或产物规格超出提示词/命令行上限，拒绝静默截断")
+
+    # Step 2: Pack mentions atomically (whole message or skip, NEVER half-truncate a mention!)
+    # Reserve at least min(len(summary_body), 64) chars for summary when summary is non-empty, if possible.
+    min_sum = sections.summary_body[:64] if sections.summary_body else ""
+    if min_sum and not fits_fn(sections.render(summary_body=min_sum, optional_blocks=(), mention_items=())):
+        min_sum = ""
+
+    packed_mentions: list[tuple[int, str]] = []
+    for item in sections.mention_items:
+        trial_mentions = [*packed_mentions, item]
+        if fits_fn(sections.render(summary_body=min_sum, optional_blocks=(), mention_items=trial_mentions)):
+            packed_mentions.append(item)
+
+    # Step 3: Binary-search largest prefix of `summary_body` that fits alongside ALL mandatory blocks + packed atomic mentions!
+    raw_sum = sections.summary_body
+    lo, hi = 0, len(raw_sum)
+    best_text = sections.render(summary_body="", optional_blocks=(), mention_items=packed_mentions)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = sections.render(summary_body=raw_sum[:mid], optional_blocks=(), mention_items=packed_mentions)
+        if fits_fn(cand):
+            best_text = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best_text, [mid for mid, _ in packed_mentions if mid > 0]
 
 
 def build_worker_prompt(
@@ -79,43 +345,24 @@ def build_worker_prompt(
     exclusive_paths: list[str],
     verify_commands: list[Any],
     rework_feedback: str = "",
+    targeted_mentions: list[str] | None = None,
+    confirmed_decisions: list[dict[str, Any]] | None = None,
     repo_map_file: Path | None = None,
 ) -> str:
-    has_repo_map_file = bool(repo_map_file and Path(repo_map_file).is_file())
-    repo_map = ""
-    if not has_repo_map_file:
-        try:
-            repo_map = build_repo_map_summary(workspace, exclusive_paths)
-        except Exception:
-            repo_map = ""
-
-    parts = [
-        f"任务: {task_ref} / 卡片: {card_id} — {card_title}",
-        f"工作目录: {workspace}",
-        "批准修改路径（严格禁止修改此范围之外的任何文件）:\n- " + "\n- ".join(exclusive_paths),
-        f"执行要求:\n{card_summary}",
-        "硬性约束:\n"
-        "1. 直接落盘代码改动，非交互执行，不要提问澄清。\n"
-        "2. 禁止执行 git commit / git push，也禁止修改批准路径之外的文件。\n"
-        "3. 当前为 Team Up 无头单卡 Worker 批处理模式：严格禁止派生子 Agent，也禁止在单卡内发起多 Agent 对抗性审查（整批合入后由主控端统一执行全局对抗性审查）。\n"
-        "4. 落盘后运行本卡验收门禁命令确认通过，随即输出简洁改动摘要并立即结束，不要做额外发散审查。",
-    ]
-    if verify_commands:
-        cmds_txt = "\n".join(f"- {c}" for c in verify_commands[:6])
-        parts.append(f"验收门禁命令（落盘后系统将自动运行）:\n{cmds_txt}")
-    if rework_feedback:
-        parts.append(f"上轮失败反馈与修复建议:\n{rework_feedback[:6000]}")
-    if has_repo_map_file:
-        parts.append("仓库结构速览: 已生成只读文件 `.teamup/repo-map.md`（优先读取该文件了解目录骨架、入口与目标符号，严禁修改）。")
-    elif repo_map:
-        parts.append(f"仓库结构速览:\n{repo_map}")
-
-    prompt = "\n\n".join(parts)
-    if len(prompt) > _MAX_PROMPT_CHARS:
-        parts_no_map = [p for p in parts if not p.startswith("仓库结构速览:")]
-        prompt = "\n\n".join(parts_no_map)
-        if len(prompt) > _MAX_PROMPT_CHARS:
-            prompt = prompt[:_MAX_PROMPT_CHARS]
+    sections = build_worker_prompt_sections(
+        task_ref=task_ref,
+        card_id=card_id,
+        card_title=card_title,
+        card_summary=card_summary,
+        workspace=workspace,
+        exclusive_paths=exclusive_paths,
+        verify_commands=verify_commands,
+        rework_feedback=rework_feedback,
+        targeted_mentions=targeted_mentions,
+        confirmed_decisions=confirmed_decisions,
+        repo_map_file=repo_map_file,
+    )
+    prompt, _ = _fit_sections_to_budget(sections, lambda txt: len(txt) <= _MAX_PROMPT_CHARS)
     return prompt
 
 
@@ -176,7 +423,7 @@ def extract_live_activity(role: str, event: dict[str, Any], workspace: Path | No
     return adapter.extract_live_activity(event, workspace)
 
 
-def _fit_win32_cmdline(
+def _fit_win32_cmdline_full(
     cli: HostCliInfo,
     *,
     workspace: Path,
@@ -186,7 +433,39 @@ def _fit_win32_cmdline(
     resume_session_id: str,
     timeout_seconds: int = 1200,
     adapter: Any | None = None,
-) -> list[str]:
+    mandatory_blocks: list[str] | None = None,
+    prompt_sections: PromptSections | None = None,
+) -> tuple[list[str], str, int]:
+    """Fit prompt into Win32 30k cmdline budget while NEVER silently truncating mandatory blocks or mid-slicing mentions."""
+    argv, tx_prompt, nbytes, _ = _fit_win32_cmdline_structured(
+        cli,
+        workspace=workspace,
+        prompt=prompt,
+        model=model,
+        effort=effort,
+        resume_session_id=resume_session_id,
+        timeout_seconds=timeout_seconds,
+        adapter=adapter,
+        mandatory_blocks=mandatory_blocks,
+        prompt_sections=prompt_sections,
+    )
+    return argv, tx_prompt, nbytes
+
+
+def _fit_win32_cmdline_structured(
+    cli: HostCliInfo,
+    *,
+    workspace: Path,
+    prompt: str,
+    model: str | None,
+    effort: str | None,
+    resume_session_id: str,
+    timeout_seconds: int = 1200,
+    adapter: Any | None = None,
+    mandatory_blocks: list[str] | None = None,
+    prompt_sections: PromptSections | None = None,
+) -> tuple[list[str], str, int, list[int] | None]:
+    """Return `(argv, transmitted_prompt, actual_bytes, transmitted_mention_ids)` enforcing full mandatory blocks & atomic mentions."""
     def _mk(p_text: str) -> list[str]:
         if adapter is not None:
             return adapter.build_argv(
@@ -199,20 +478,109 @@ def _fit_win32_cmdline(
             model=model, effort=effort, resume_session_id=resume_session_id,
             timeout_seconds=timeout_seconds,
         )
+
+    def _cmdline_fits(p_text: str) -> bool:
+        if os.name != "nt":
+            return True
+        return len(subprocess.list2cmdline(_mk(p_text))) <= 30_000
+
+    # Preferred structured path (P1-4): NEVER reverse-parse `\n\n`, NEVER lose hard constraints/decisions/specs, NEVER slice mentions!
+    if prompt_sections is not None:
+        best_prompt, tx_mids = _fit_sections_to_budget(prompt_sections, _cmdline_fits)
+        best_argv = _mk(best_prompt)
+        return best_argv, best_prompt, len(best_prompt.encode("utf-8")), tx_mids
+
     argv = _mk(prompt)
     if os.name != "nt" or len(subprocess.list2cmdline(argv)) <= 30_000:
-        return argv
-    lo, hi = 1000, len(prompt)
-    best = argv
+        return argv, prompt, len(prompt.encode("utf-8")), None
+
+    # Fallback unstructured path (legacy direct callers): still preserve mandatory blocks without dropping hard constraints!
+    detected_mandatory: list[str] = list(mandatory_blocks or [])
+    if not detected_mandatory:
+        for sec in prompt.split("\n\n"):
+            if (
+                sec.startswith("[已拍板决定")
+                or sec.startswith("已拍板决定（必须严格遵守）:")
+                or sec.startswith("[产物验收规格]")
+                or sec.startswith("批准修改路径")
+                or sec.startswith("硬性约束:")
+                or sec.startswith("验收门禁命令")
+            ):
+                detected_mandatory.append(sec)
+    mandatory_suffix = ("\n\n" + "\n\n".join(detected_mandatory)) if detected_mandatory else ""
+    if mandatory_suffix:
+        if len(subprocess.list2cmdline(_mk(mandatory_suffix.lstrip("\n")))) > 30_000:
+            raise PromptBudgetExceededError("必传硬性约束、已拍板决定或产物规格超出 Windows 命令行上限，已拒绝静默截断")
+        base_prompt = prompt
+        for m_sec in detected_mandatory:
+            base_prompt = base_prompt.replace("\n\n" + m_sec, "").replace(m_sec, "")
+    else:
+        base_prompt = prompt
+
+    lo, hi = 0, len(base_prompt)
+    best: list[str] | None = None
+    best_prompt = ""
     while lo <= hi:
         mid = (lo + hi) // 2
-        cand = _mk(prompt[:mid])
+        cand_prompt = (base_prompt[:mid].rstrip() + mandatory_suffix).lstrip("\n")
+        cand = _mk(cand_prompt)
         if len(subprocess.list2cmdline(cand)) <= 30_000:
             best = cand
+            best_prompt = cand_prompt
             lo = mid + 1
         else:
             hi = mid - 1
-    return best
+    if best is None:
+        raise PromptBudgetExceededError("提示词超出 Windows 命令行上限")
+    return best, best_prompt, len(best_prompt.encode("utf-8")), None
+
+
+def _fit_win32_cmdline_with_bytes(
+    cli: HostCliInfo,
+    *,
+    workspace: Path,
+    prompt: str,
+    model: str | None,
+    effort: str | None,
+    resume_session_id: str,
+    timeout_seconds: int = 1200,
+    adapter: Any | None = None,
+) -> tuple[list[str], int]:
+    argv, _, nbytes = _fit_win32_cmdline_full(
+        cli,
+        workspace=workspace,
+        prompt=prompt,
+        model=model,
+        effort=effort,
+        resume_session_id=resume_session_id,
+        timeout_seconds=timeout_seconds,
+        adapter=adapter,
+    )
+    return argv, nbytes
+
+
+def _fit_win32_cmdline(
+    cli: HostCliInfo,
+    *,
+    workspace: Path,
+    prompt: str,
+    model: str | None,
+    effort: str | None,
+    resume_session_id: str,
+    timeout_seconds: int = 1200,
+    adapter: Any | None = None,
+) -> list[str]:
+    argv, _ = _fit_win32_cmdline_with_bytes(
+        cli,
+        workspace=workspace,
+        prompt=prompt,
+        model=model,
+        effort=effort,
+        resume_session_id=resume_session_id,
+        timeout_seconds=timeout_seconds,
+        adapter=adapter,
+    )
+    return argv
 
 
 def clean_worker_summary(raw: str, max_chars: int = 500) -> str:
@@ -297,6 +665,7 @@ def run_worker_cli(
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     adapter: Any | None = None,
+    prompt_sections: PromptSections | None = None,
 ) -> WorkerRunOutcome:
     if cli is None or not cli.configured or not cli.exe:
         return WorkerRunOutcome(completed=False, reason_code="headless_launch_failed")
@@ -306,16 +675,28 @@ def run_worker_cli(
     adapter = pinned_adapter
 
     caps = adapter.capabilities
-    argv = _fit_win32_cmdline(
-        cli,
-        workspace=workspace,
-        prompt=prompt,
-        model=model,
-        effort=effort,
-        resume_session_id=resume_session_id,
-        timeout_seconds=timeout_seconds,
-        adapter=adapter,
-    )
+    try:
+        argv, transmitted_prompt, actual_prompt_bytes, transmitted_mention_ids = _fit_win32_cmdline_structured(
+            cli,
+            workspace=workspace,
+            prompt=prompt,
+            model=model,
+            effort=effort,
+            resume_session_id=resume_session_id,
+            timeout_seconds=timeout_seconds,
+            adapter=adapter,
+            prompt_sections=prompt_sections,
+        )
+    except PromptBudgetExceededError as exc:
+        return WorkerRunOutcome(
+            completed=False,
+            reason_code="prompt_budget_exceeded",
+            summary=str(exc),
+            forward_bytes=0,
+            attempted_forward_bytes=len(prompt.encode("utf-8")),
+            transmitted_prompt="",
+            transmitted_mention_ids=[],
+        )
     env = adapter.build_env(build_base_child_env(), effort=effort, cli_info=cli)
     out_limit = int(caps.output_limit_bytes)
     started = time.monotonic()
@@ -477,6 +858,8 @@ def run_worker_cli(
                 "runToken": str(info.get("runToken") or run_token),
                 "workspace": str(workspace),
                 "phase": "worker",
+                "transmittedPrompt": transmitted_prompt,
+                **({"transmittedMentionIds": list(transmitted_mention_ids)} if transmitted_mention_ids is not None else {}),
             }
             if info.get("startTicks") is not None:
                 meta_payload["startTicks"] = int(info["startTicks"])
@@ -567,6 +950,31 @@ def run_worker_cli(
     if not actual_model and model and caps.model_override:
         actual_model = str(model).strip()
     summary = clean_worker_summary(redact_secrets_only(raw_summary)) if raw_summary else ""
+    attempted_fwd = actual_prompt_bytes
+    launched_ok = status in ("exited", "timeout", "timed_out", "stalled", "output_limit", "cancelled")
+    fwd_bytes = attempted_fwd if launched_ok else 0
+    try:
+        usage_records = adapter.extract_usage_records(
+            stdout_bytes,
+            model=actual_model,
+            purpose="implement",
+            forward_bytes=fwd_bytes,
+        )
+    except Exception:
+        usage_records = [
+            UsageRecord(
+                call_id="call-1",
+                turn=1,
+                role=cli.role,
+                model=actual_model,
+                purpose="implement",
+                granularity="call",
+                source="unknown",
+                precision="unknown",
+                forward_bytes=fwd_bytes,
+                unknown_reason="usage_extractor_error",
+            )
+        ]
 
     if status == "cancelled":
         return WorkerRunOutcome(
@@ -574,6 +982,7 @@ def run_worker_cli(
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
+            forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt, usage_records=usage_records,
         )
     if status in ("timeout", "timed_out"):
         return WorkerRunOutcome(
@@ -581,6 +990,7 @@ def run_worker_cli(
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
+            forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt, usage_records=usage_records,
         )
     if status == "stalled":
         return WorkerRunOutcome(
@@ -588,6 +998,7 @@ def run_worker_cli(
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
+            forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt, usage_records=usage_records,
         )
     if status == "output_limit":
         return WorkerRunOutcome(
@@ -595,6 +1006,7 @@ def run_worker_cli(
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
+            forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt, usage_records=usage_records,
         )
     if status != "exited":
         return WorkerRunOutcome(
@@ -602,6 +1014,7 @@ def run_worker_cli(
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
+            forward_bytes=0, attempted_forward_bytes=attempted_fwd, transmitted_prompt="", usage_records=usage_records,
         )
 
     combined_low = (stdout_tail + "\n" + stderr_tail).lower()
@@ -617,6 +1030,9 @@ def run_worker_cli(
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
+            forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt,
+            transmitted_mention_ids=list(transmitted_mention_ids) if transmitted_mention_ids is not None else None,
+            usage_records=usage_records,
         )
 
     raw_events = parse_jsonl_events(stdout_bytes)
@@ -629,6 +1045,9 @@ def run_worker_cli(
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
             early_stopped=early_stopped,
+            forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt,
+            transmitted_mention_ids=list(transmitted_mention_ids) if transmitted_mention_ids is not None else None,
+            usage_records=usage_records,
         )
 
     return WorkerRunOutcome(
@@ -637,4 +1056,7 @@ def run_worker_cli(
         elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
         fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
         early_stopped=early_stopped,
+        forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt,
+        transmitted_mention_ids=list(transmitted_mention_ids) if transmitted_mention_ids is not None else None,
+        usage_records=usage_records,
     )
