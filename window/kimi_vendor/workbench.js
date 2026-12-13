@@ -350,6 +350,20 @@
   const boardViewButtons = [...document.querySelectorAll("#board-view-switch .board-view-pill")];
   const todosColumns = document.getElementById("todos-columns");
   const todosGantt = document.getElementById("todos-gantt");
+  const todosResultView = document.getElementById("todos-result-view");
+  const todosDiffView = document.getElementById("todos-diff-view");
+  const boardSubtools = document.getElementById("board-subtools");
+  const boardProgressSummary = document.getElementById("board-progress-summary");
+  const chatStatusDot = document.getElementById("chat-status-dot");
+  const chatStatusText = document.getElementById("chat-status-text");
+  const chatRosterBtn = document.getElementById("chat-roster-btn");
+  const chatRosterAvatars = document.getElementById("chat-roster-avatars");
+  const composerMentionBtn = document.getElementById("composer-mention-btn");
+  const stageStepper = document.getElementById("stage-stepper");
+  const stageCacheMeter = document.getElementById("stage-cache-meter");
+  const stageCacheRing = document.getElementById("stage-cache-ring");
+  const stageCacheRate = document.getElementById("stage-cache-rate");
+  const stageCacheCover = document.getElementById("stage-cache-cover");
   const ganttTooltip = document.getElementById("gantt-tooltip");
   const originButtons = [...document.querySelectorAll(".origin-filter .filter-pill")];
 
@@ -597,6 +611,7 @@
   let latestOpsCard = null;
   let latestAnalyticsSummary = null;
   let analyticsRequestSeq = 0;
+  let cacheMeterSeq = 0;
   let reviewRequestSeq = 0;
   let toastTimer = null;
   let blueprintFocusRole = "";
@@ -619,7 +634,7 @@
   let lastServerEpoch = "";
   let eventsMode = "init"; // init | sse | polling | disabled
   let messageLoadSeq = 0;
-  let conclusionsLoadSeq = 0;
+  const conclusionsLoadSeqByTask = new Map();
   let snapshotFetchFailed = false;
 
   function isSnapshotStale() {
@@ -1394,23 +1409,36 @@
         const advisorTag = advisorInfo?.rescued && advisorInfo.role
           ? ` · 顾问会诊(${humanRoleName(advisorInfo.role)})`
           : "";
+        const isAcceptedTask = Boolean(
+          taskAcceptance?.historicalAccepted
+          || snapshot?.task?.status === "accepted"
+          || liveTask?.confirmedTerminal === "done"
+          || liveTask?.status === "done"
+        );
         const checkText = isNonCode
-          ? "产物已交回 · 待按类型验收"
+          ? (isAcceptedTask ? "产物已验收" : "产物已交回 · 待按类型验收")
           : (verifyPassed > 0 ? `验证通过 (${verifyPassed} 项)` : "封存核验通过") + advisorTag;
         const citations = typeof card.commitSha === "string" && card.commitSha.length >= 7
           ? [card.commitSha.slice(0, 8)]
           : [];
         const deliverySummary = typeof delivery.deliverySummary === "string" ? delivery.deliverySummary.trim() : "";
+        const curAttempt = Number(card.attempt || 0);
         const prevCard = byKey.get(cardKey);
-        const prevSummary = (prevCard && prevCard.kind === "conclusion" && typeof prevCard.summaryText === "string"
-          && prevCard.summaryText !== "已完成改动并通过封存核验" && prevCard.summaryText !== "已完成产物交回")
+        const prevMatchesAttempt = Boolean(
+          prevCard && prevCard.kind === "conclusion"
+          && (!curAttempt || !prevCard.attempt || Number(prevCard.attempt) === curAttempt)
+          && (!roleId || !prevCard.roleId || prevCard.roleId === roleId)
+        );
+        const prevSummary = (prevMatchesAttempt && typeof prevCard.summaryText === "string"
+          && !isGenericConclusionSummary(prevCard.summaryText))
           ? prevCard.summaryText
           : "";
-        const upgraded = Boolean(addedNewRun || (prevCard && prevCard.kind !== "conclusion"));
+        const upgraded = Boolean(addedNewRun || (prevCard && prevCard.kind !== "conclusion") || (prevCard && !prevMatchesAttempt));
         const canOpenRoleDiff = !isNonCode && roleId !== leadRole && (passedCountByRole.get(roleId) || 0) <= 1;
         upsertPoolEvent(cardKey, {
           kind: "conclusion",
           cardId,
+          attempt: curAttempt,
           roleId,
           roleName: humanRoleName(roleId),
           badgeText: `${card.status === "rescued_passed" ? "兜底交付" : "已交付"} · ${cardId}`,
@@ -1420,7 +1448,7 @@
           diffStatsText,
           checkText,
           checkPassed: true,
-          modelLabel: typeof delivery.actualModel === "string" ? delivery.actualModel : (prevCard?.modelLabel || ""),
+          modelLabel: typeof delivery.actualModel === "string" ? delivery.actualModel : (prevMatchesAttempt ? (prevCard?.modelLabel || "") : ""),
           citations,
           timeText: formatShortTime(card.endedAt || snapshot.snapshotAt),
           canDiff: canOpenRoleDiff,
@@ -2255,6 +2283,9 @@
     if (kind === "worker_handback") {
       return ingestConclusionRecord(task, {
         receiptId,
+        cardId: String(meta.cardId || "").trim(),
+        attempt: Number(meta.attempt || 0) || 0,
+        title: String(meta.cardTitle || title || "").trim(),
         role: roleId,
         summary: text || title || badgeText,
         files: meta.files || meta.changedFiles || [],
@@ -2321,11 +2352,46 @@
     return out;
   }
 
+  function parseReceiptAttempt(receiptId) {
+    const m = /:att:(\d+)$/i.exec(String(receiptId || "").trim());
+    return m ? Number(m[1]) || 0 : 0;
+  }
+
+  function isGenericConclusionSummary(s) {
+    const t = String(s || "").trim();
+    return !t
+      || t === "已完成交回"
+      || t === "已完成改动并通过封存核验"
+      || t === "已完成产物交回"
+      || t === "已完成改动并交回结果"
+      || /^[a-z0-9_-]+\s+完成\s+[A-Za-z0-9_.-]+$/i.test(t);
+  }
+
+  function isTaskAcceptedNow(task, snapshot = null) {
+    if (!task && !snapshot) return false;
+    if (task && ["accepted_verified", "accepted_historical", "accepted_drift", "accepted_unchecked"].includes(task.acceptanceState)) {
+      return true;
+    }
+    if (task && (task.status === "done" || task.status === "accepted" || task.confirmedTerminal === "done")) {
+      return true;
+    }
+    const snap = snapshot || (task ? getEffectiveSnapshot(task).snapshot : null);
+    const ref = resolveTaskRef(task);
+    if (snap?.task && (!ref || snap.task.id === ref)) {
+      const acc = classifyTaskAcceptance(snap);
+      if (acc.historicalAccepted || snap.task.status === "accepted") return true;
+    }
+    return false;
+  }
+
   function ingestConclusionRecord(task, raw) {
     if (!task || !raw || typeof raw !== "object") return false;
     const roleId = String(raw.role || raw.roleId || raw.senderRole || "dsh").trim() || "dsh";
     const roleName = humanRoleName(roleId);
     const receiptId = String(raw.receiptId || raw.receipt_id || raw.publicRef || raw.id || "").trim();
+    const cardId = String(raw.cardId || raw.card_id || "").trim();
+    const attempt = Number(raw.attempt || parseReceiptAttempt(receiptId) || 0) || 0;
+    const recTitle = String(raw.cardTitle || raw.title || "").trim();
     const files = normalizeConclusionFiles(raw.files || raw.changedFiles);
     const rawChecks = raw.checks;
     let checkText = "";
@@ -2373,7 +2439,8 @@
     task.conclusionsByReceiptId = task.conclusionsByReceiptId || new Map();
     if (receiptId && task.conclusionsByReceiptId.has(receiptId)) {
       const existing = task.conclusionsByReceiptId.get(receiptId);
-      if (summaryText && (!existing.summaryText || existing.summaryText === "已完成改动并交回结果" || summaryText.length > existing.summaryText.length)) {
+      if (summaryText && !isGenericConclusionSummary(summaryText)
+          && (isGenericConclusionSummary(existing.summaryText) || summaryText.length > existing.summaryText.length)) {
         existing.summaryText = summaryText;
       }
       if (files.length && (!existing.files || !existing.files.length)) existing.files = files;
@@ -2395,6 +2462,9 @@
     const evObj = {
       kind: "conclusion",
       receiptId,
+      cardId,
+      attempt,
+      title: recTitle,
       roleId,
       roleName,
       tone: "returned",
@@ -2449,7 +2519,8 @@
   async function loadTaskConclusions(task) {
     const taskRef = resolveTaskRef(task);
     if (!task || !taskRef || (task.kind !== "live" && !(task.archived && taskRef.startsWith("TASK-")))) return;
-    const seq = ++conclusionsLoadSeq;
+    const seq = (conclusionsLoadSeqByTask.get(taskRef) || 0) + 1;
+    conclusionsLoadSeqByTask.set(taskRef, seq);
     const ownerProjId = authoritativeTaskProjectId(task, getEffectiveSnapshot(task).snapshot);
     const sentTaskId = task.id;
     const projParam = ownerProjId ? `?project_id=${encodeURIComponent(ownerProjId)}` : "";
@@ -2459,13 +2530,13 @@
       return Boolean(cur && cur.id === sentTaskId && resolveTaskRef(cur) === taskRef);
     };
     let res = await apiJson(path);
-    if (res.status === 503 && seq === conclusionsLoadSeq && stillViewingTask()) {
+    if (res.status === 503 && seq === conclusionsLoadSeqByTask.get(taskRef) && stillViewingTask()) {
       await new Promise((resolve) => window.setTimeout(resolve, 500));
-      if (seq !== conclusionsLoadSeq || !stillViewingTask()) return;
+      if (seq !== conclusionsLoadSeqByTask.get(taskRef) || !stillViewingTask()) return;
       res = await apiJson(path);
     }
     if (res.ok && res.data?.serverEpoch) syncServerEpoch(res.data.serverEpoch);
-    if (seq !== conclusionsLoadSeq || !res.ok || !res.data || !Array.isArray(res.data.conclusions)) return;
+    if (seq !== conclusionsLoadSeqByTask.get(taskRef) || !res.ok || !res.data || !Array.isArray(res.data.conclusions)) return;
     if (resolveTaskRef(task) !== taskRef) return;
     let changed = false;
     const incomingVer = Number.isInteger(res.data.issueVersion) && res.data.issueVersion >= 1 ? res.data.issueVersion : null;
@@ -2526,25 +2597,68 @@
       task.brief = res.data.brief;
       changed = true;
     }
+    const snapForConc = getEffectiveSnapshot(task).snapshot;
+    const snapMatchesTask = Boolean(snapForConc?.task?.id && snapForConc.task.id === taskRef);
+    const poolCardsForConc = snapMatchesTask && Array.isArray(snapForConc?.task?.dispatchPool?.cards)
+      ? snapForConc.task.dispatchPool.cards
+      : [];
+    const poolCardMapForConc = new Map(
+      poolCardsForConc.map((c) => [String(c?.cardId || "").trim(), c]).filter(([k]) => Boolean(k))
+    );
     for (const item of res.data.conclusions) {
       if (!item || typeof item !== "object") continue;
+      const cid = String(item.cardId || "").trim();
+      const recId = String(item.receiptId || item.receipt_id || item.publicRef || item.id || "").trim();
+      const itemAttempt = Number(item.attempt || parseReceiptAttempt(recId) || 0) || 0;
+      const itemRole = String(item.roleId || item.role || "").trim();
+      if (cid && poolCardMapForConc.has(cid)) {
+        const curCard = poolCardMapForConc.get(cid);
+        const curAtt = Number(curCard?.attempt || 0);
+        if (itemAttempt > 0 && curAtt > 0 && itemAttempt < curAtt) {
+          continue; // Stale conclusion from superseded attempt
+        }
+      }
       if (task._isDynamicPool) {
-        const cid = String(item.cardId || "").trim();
         const existingPoolEv = cid
           ? task.events.find((ev) => ev && ev.kind === "conclusion" && (ev.cardId === cid || ev._poolKey === `pool-card:${cid}`))
           : null;
         if (existingPoolEv) {
+          const evAtt = Number(existingPoolEv.attempt || 0);
+          const sameAttempt = !itemAttempt || !evAtt || itemAttempt === evAtt;
+          const sameRole = !itemRole || !existingPoolEv.roleId || itemRole === existingPoolEv.roleId;
+          if (!sameAttempt || !sameRole) {
+            continue;
+          }
           const realSum = String(item.summary || item.conclusion || "").trim();
-          const isPlaceholder = !existingPoolEv.summaryText
-            || existingPoolEv.summaryText === "已完成改动并通过封存核验"
-            || existingPoolEv.summaryText === "已完成产物交回";
-          if (realSum && (isPlaceholder || realSum.length > existingPoolEv.summaryText.length)) {
+          const isPlaceholder = isGenericConclusionSummary(existingPoolEv.summaryText);
+          if (realSum && !isGenericConclusionSummary(realSum) && (isPlaceholder || realSum.length > existingPoolEv.summaryText.length)) {
             existingPoolEv.summaryText = realSum;
             changed = true;
           }
           if (item.modelLabel && !existingPoolEv.modelLabel) {
             existingPoolEv.modelLabel = String(item.modelLabel);
             changed = true;
+          }
+          const incomingCites = Array.isArray(item.citations)
+            ? item.citations.map((c) => (typeof c === "string" ? c : c?.text || c?.label || "")).filter(Boolean)
+            : [];
+          if (incomingCites.length) {
+            const merged = [...new Set([...(Array.isArray(existingPoolEv.citations) ? existingPoolEv.citations : []), ...incomingCites])];
+            if (merged.length !== (existingPoolEv.citations || []).length) {
+              existingPoolEv.citations = merged;
+              changed = true;
+            }
+          }
+          const incomingFiles = normalizeConclusionFiles(item.files || item.changedFiles);
+          if (incomingFiles.length && (!Array.isArray(existingPoolEv.files) || !existingPoolEv.files.length)) {
+            existingPoolEv.files = incomingFiles;
+            changed = true;
+          }
+          if (recId) {
+            if (!existingPoolEv.receiptId) existingPoolEv.receiptId = recId;
+            if (!existingPoolEv.attempt && itemAttempt) existingPoolEv.attempt = itemAttempt;
+            task.conclusionsByReceiptId = task.conclusionsByReceiptId || new Map();
+            task.conclusionsByReceiptId.set(recId, existingPoolEv);
           }
           continue;
         }
@@ -3016,6 +3130,24 @@
     if (!Object.hasOwn(statuses, terminal)) return false;
     task.status = task.confirmedTerminal = statuses[terminal];
     task.statusNote = note || { accepted: "已验收", cancelled: "任务已取消", failed: "工单已结束 · 未验收" }[terminal];
+    const ref = resolveTaskRef(task);
+    if (terminal === "accepted") {
+      if (!["accepted_verified", "accepted_historical", "accepted_drift", "accepted_unchecked"].includes(task.acceptanceState)) {
+        task.acceptanceState = "accepted_verified";
+      }
+      if (Array.isArray(task.events)) {
+        if (ref) {
+          task.events = task.events.filter((ev) => ev?._poolKey !== `pool-lead:${ref}`);
+        }
+        for (const ev of task.events) {
+          if (ev?.kind === "conclusion" && typeof ev.checkText === "string" && ev.checkText.includes("待按类型验收")) {
+            ev.checkText = "产物已验收";
+          }
+        }
+      }
+    } else if (ref && Array.isArray(task.events)) {
+      task.events = task.events.filter((ev) => ev?._poolKey !== `pool-lead:${ref}`);
+    }
     return true;
   }
 
@@ -3058,9 +3190,9 @@
     return true;
   }
 
-  async function loadHistoricalSnapshot(task) {
+  async function loadHistoricalSnapshot(task, { allowPrimary = false } = {}) {
     const ref = resolveTaskRef(task);
-    if (!task || !/^TASK-[A-F0-9]{8}$/.test(ref) || isPrimaryLiveSnapshotTask(task)) return null;
+    if (!task || !/^TASK-[A-F0-9]{8}$/.test(ref) || (!allowPrimary && isPrimaryLiveSnapshotTask(task))) return null;
     const seq = (historicalLoadSeq.get(ref) || 0) + 1;
     historicalLoadSeq.set(ref, seq);
     const result = await apiJson(`/api/snapshot?task_ref=${encodeURIComponent(ref)}`);
@@ -3069,6 +3201,9 @@
     if (!result.ok || result.data?.online !== true || result.data?.stale === true
         || snapshot?.task?.id !== ref || findTaskByRef(ref) !== task) return null;
     cacheHistoricalSnapshot(ref, snapshot);
+    if (window.SANYUAN_SAMPLE?.task?.id === ref) {
+      window.SANYUAN_SAMPLE = snapshot;
+    }
     if (result.data?.historical === true && typeof result.data?.originDeployment === "string" && result.data.originDeployment) {
       task.originDeployment = result.data.originDeployment;
     }
@@ -3077,13 +3212,25 @@
     const terminal = acceptance.historicalAccepted || ["已验收", "已验收 · 当前待核"].includes(phase) || snapshot.task?.status === "accepted"
       ? "accepted" : (phase === "已取消" || snapshot.task?.status === "cancelled") ? "cancelled"
       : (["已失败", "工单已结束 · 未验收", "工单已结束", "失败"].includes(phase) || snapshot.task?.status === "failed") ? "failed" : "";
-    if (activeLiveTaskRefs.has(ref)) {
+    if (terminal) {
+      activeLiveTaskRefs.delete(ref);
+      liveSnapshots.delete(ref);
+      globalPendingApprovals = Array.isArray(globalPendingApprovals)
+        ? globalPendingApprovals.filter((item) => item?.taskRef !== ref)
+        : [];
+    } else if (activeLiveTaskRefs.has(ref)) {
       liveSnapshots.set(ref, snapshot);
       ensureLiveTaskSession(snapshot, taskHasPendingApproval(task, snapshot), acceptance, { isPrimary: false });
     }
     notifyTaskLifecycleTransition(ref, task.title || snapshot.task?.title || ref, snapshot.task, acceptance.statusNote || phase);
     if (terminal) {
+      if (acceptance?.kind && acceptance.kind !== "none") {
+        task.acceptanceState = acceptance.kind;
+      }
       applyLiveTerminal(task, terminal, acceptance.statusNote || phase);
+      if (snapshot?.task?.dispatchPool?.mode === "dynamic_pool") {
+        syncDynamicPoolChatEvents(task, snapshot, snapshot.task.dispatchPool, acceptance);
+      }
       if (modalFinalTaskRef && modalFinalTaskRef === ref) {
         closeApprovalModal();
       }
@@ -4839,6 +4986,8 @@
     }
     chatCompareBtn?.setAttribute("aria-expanded", String(activeDrawer === "blueprint" && blueprintDrawerMode === "compare"));
     chatCompareBtn?.classList.toggle("is-active", activeDrawer === "blueprint" && blueprintDrawerMode === "compare");
+    chatRosterBtn?.setAttribute("aria-expanded", String(activeDrawer === "sessions"));
+    stageCacheMeter?.setAttribute("aria-expanded", String(activeDrawer === "analytics"));
     if (activeDrawer && activeDrawer !== prev && ["review", "sessions", "ops", "analytics"].includes(activeDrawer)) {
       trackUiEvent("ui", "drawer_open", { meta: { drawer: activeDrawer } });
     }
@@ -5977,6 +6126,17 @@
   draftsRefreshBtn?.addEventListener("click", () => void loadPendingDrafts());
   chatCompareBtn?.addEventListener("click", () => openBlueprintDrawer("compare"));
   chatDiffBtn?.addEventListener("click", () => {
+    const active = findActiveTask();
+    const { snapshot, isViewingLive } = getEffectiveSnapshot(active);
+    const hasSnap = isViewingLive || Boolean(resolveTaskRef(active) && historicalSnapshots.has(resolveTaskRef(active)));
+    const pool = hasSnap ? snapshot?.task?.dispatchPool : null;
+    if (pool?.mode === "dynamic_pool" && Array.isArray(pool.cards)) {
+      const returned = pool.cards.filter((c) => c?.assignedRole && (c.status === "passed" || c.status === "rescued_passed" || c.commitSha));
+      if (returned.length > 0) {
+        openDiffForRole(returned[0].assignedRole, returned[0].cardId || "");
+        return;
+      }
+    }
     const first = [...(diffRole?.options || [])].map((o) => o.value).find(Boolean) || "dsh";
     openDiffForRole(first);
   });
@@ -6436,7 +6596,8 @@
   });
 
   function setBoardViewMode(mode) {
-    const next = mode === "gantt" ? "gantt" : "kanban";
+    const allowed = new Set(["result", "kanban", "gantt", "diff"]);
+    const next = allowed.has(mode) ? mode : "kanban";
     boardViewMode = next;
     hideGanttTooltip();
     for (const b of boardViewButtons) {
@@ -6444,8 +6605,11 @@
       b.classList.toggle("is-active", active);
       b.setAttribute("aria-pressed", String(active));
     }
+    if (boardSubtools) boardSubtools.hidden = next !== "kanban" && next !== "gantt";
     if (todosColumns) todosColumns.hidden = next !== "kanban";
     if (todosGantt) todosGantt.hidden = next !== "gantt";
+    if (todosResultView) todosResultView.hidden = next !== "result";
+    if (todosDiffView) todosDiffView.hidden = next !== "diff";
     if (activeView === "task") renderKanban();
   }
 
@@ -6453,6 +6617,637 @@
     btn.addEventListener("click", () => {
       setBoardViewMode(btn.dataset.boardView || "kanban");
     });
+  }
+
+  chatRosterBtn?.addEventListener("click", () => {
+    railSessions?.click();
+  });
+  stageStepper?.addEventListener("click", () => {
+    if (window.innerWidth <= U1_MOBILE_BREAKPOINT && splitPane?.classList.contains("is-mobile-board")) {
+      mobileBackChatBtn?.click();
+    }
+    chatBriefBtn?.click();
+  });
+  stageCacheMeter?.addEventListener("click", () => {
+    navAnalyticsBtn?.click();
+  });
+  composerMentionBtn?.addEventListener("click", () => {
+    if (!message || message.readOnly || message.disabled || isReadOnlyTask()) return;
+    const cur = message.value || "";
+    const prefix = cur && !/\s$/.test(cur) ? " @" : "@";
+    message.value = cur + prefix;
+    message.focus();
+    message.dispatchEvent(new Event("input"));
+  });
+
+  function updateStageCacheMeter(cacheLedger) {
+    if (!stageCacheMeter) return;
+    if (!cacheLedger || typeof cacheLedger !== "object") {
+      if (stageCacheRing) {
+        stageCacheRing.style.setProperty("--cache-pct", "0%");
+        stageCacheRing.className = "u1-cache-ring is-empty";
+      }
+      stageCacheMeter.classList.remove("is-warn");
+      if (stageCacheRate) stageCacheRate.textContent = "暂无";
+      if (stageCacheCover) stageCacheCover.textContent = "覆盖 0/0";
+      stageCacheMeter.title = "查看真实逐调用缓存账本";
+      return;
+    }
+    const mc = cacheLedger.modelCache || {};
+    const cc = cacheLedger.collaborationCost || {};
+    const rate = typeof mc.cacheHitRate === "number" && Number.isFinite(mc.cacheHitRate) ? mc.cacheHitRate : null;
+    const covered = Number(mc.coveredCalls || 0);
+    const total = Number(mc.totalCalls || 0);
+    const sumCalls = Number(mc.sessionSummaryCalls || 0);
+    const zeroInputCalls = Number(mc.zeroInputCalls || 0);
+    const unknownCalls = Number(mc.unknownCalls || 0);
+    const unreported = Number(mc.unreportedDispatches ?? cc.unreportedDispatches ?? 0);
+    const conflicts = Number(mc.summaryConflicts ?? cc.summaryConflicts ?? 0);
+    const warnParts = [];
+    if (conflicts > 0) warnParts.push(`冲突 ${conflicts}`);
+    if (unreported > 0) warnParts.push(`漏报 ${unreported}`);
+    const hasWarn = warnParts.length > 0;
+    const sumSuffix = sumCalls > 0 ? ` + 汇总 ${sumCalls}` : "";
+    const warnSuffix = warnParts.length ? ` · ${warnParts.join(" · ")}` : "";
+
+    stageCacheMeter.classList.toggle("is-warn", hasWarn);
+    if (conflicts > 0) {
+      if (stageCacheRing) {
+        stageCacheRing.style.setProperty("--cache-pct", "100%");
+        stageCacheRing.className = "u1-cache-ring is-warn";
+      }
+      if (stageCacheRate) stageCacheRate.textContent = "冲突";
+      if (stageCacheCover) stageCacheCover.textContent = `冲突 ${conflicts} 处${unreported > 0 ? ` · 漏报 ${unreported}` : ""}`;
+    } else if (rate !== null && Number(mc.knownInputTokens || 0) > 0) {
+      const pct = Math.max(0, Math.min(100, Math.round(rate * 1000) / 10));
+      if (stageCacheRing) {
+        stageCacheRing.style.setProperty("--cache-pct", `${pct}%`);
+        stageCacheRing.className = hasWarn ? "u1-cache-ring is-warn" : "u1-cache-ring";
+      }
+      if (stageCacheRate) stageCacheRate.textContent = `${pct}%`;
+      if (stageCacheCover) stageCacheCover.textContent = `覆盖 ${covered}/${total}${sumSuffix}${warnSuffix}`;
+    } else if (zeroInputCalls > 0 && unknownCalls === 0 && Number(mc.knownInputTokens || 0) === 0) {
+      if (stageCacheRing) {
+        stageCacheRing.style.setProperty("--cache-pct", "0%");
+        stageCacheRing.className = hasWarn ? "u1-cache-ring is-warn" : "u1-cache-ring is-empty";
+      }
+      if (stageCacheRate) stageCacheRate.textContent = "无可计算";
+      if (stageCacheCover) stageCacheCover.textContent = `覆盖 0/${total}${sumSuffix}${warnSuffix}`;
+    } else if (total > 0) {
+      if (stageCacheRing) {
+        stageCacheRing.style.setProperty("--cache-pct", "0%");
+        stageCacheRing.className = hasWarn ? "u1-cache-ring is-warn" : "u1-cache-ring is-unknown";
+      }
+      if (stageCacheRate) stageCacheRate.textContent = "未知";
+      if (stageCacheCover) stageCacheCover.textContent = `覆盖 0/${total}${sumSuffix}${warnSuffix}`;
+    } else if (sumCalls > 0) {
+      if (stageCacheRing) {
+        stageCacheRing.style.setProperty("--cache-pct", "0%");
+        stageCacheRing.className = hasWarn ? "u1-cache-ring is-warn" : "u1-cache-ring is-unknown";
+      }
+      if (stageCacheRate) stageCacheRate.textContent = "汇总";
+      if (stageCacheCover) stageCacheCover.textContent = `覆盖未知${warnSuffix}`;
+    } else if (unreported > 0) {
+      if (stageCacheRing) {
+        stageCacheRing.style.setProperty("--cache-pct", "100%");
+        stageCacheRing.className = "u1-cache-ring is-warn";
+      }
+      if (stageCacheRate) stageCacheRate.textContent = "漏报";
+      if (stageCacheCover) stageCacheCover.textContent = `漏报 ${unreported} 笔`;
+    } else {
+      if (stageCacheRing) {
+        stageCacheRing.style.setProperty("--cache-pct", "0%");
+        stageCacheRing.className = "u1-cache-ring is-empty";
+      }
+      if (stageCacheRate) stageCacheRate.textContent = "暂无";
+      if (stageCacheCover) stageCacheCover.textContent = "覆盖 0/0";
+    }
+    stageCacheMeter.title = mc.displayText ? `缓存账本：${mc.displayText}` : "查看真实逐调用缓存账本";
+  }
+
+  async function refreshStageCacheMeter() {
+    if (!stageCacheMeter) return;
+    const meterSeq = ++cacheMeterSeq;
+    const rawHours = Number(analyticsWindowSelect?.value || 168);
+    const windowHours = Math.max(1, Math.min(2160, Number.isFinite(rawHours) ? rawHours : 168));
+    try {
+      const res = await apiJson(`/api/telemetry/summary?window_hours=${windowHours}`);
+      if (meterSeq !== cacheMeterSeq) return;
+      if (res.ok && res.data?.summary) {
+        updateStageCacheMeter(res.data.summary.cacheLedger || null);
+      }
+    } catch (_) {
+      // Non-blocking UI hint only
+    }
+  }
+
+  function renderBoardResultView(task, snapshot, hasSnapshotView) {
+    if (!todosResultView) return;
+    const artifactLabels = { code: "代码改动", research: "资料调研", consult: "只读咨询", file: "文件交付", controlled_op: "受控操作" };
+    const artType = String(task?.artifactType || (hasSnapshotView ? snapshot?.task?.artifactType : "") || "code").trim().toLowerCase() || "code";
+    const artLabel = artifactLabels[artType] || artType;
+    const isNonCode = Boolean(artType && artType !== "code");
+    const taskIsAccepted = isTaskAcceptedNow(task, hasSnapshotView ? snapshot : null);
+
+    const isGenericSummary = isGenericConclusionSummary;
+    const pickRicherSummary = (cur, next) => {
+      const a = String(cur || "").trim();
+      const b = String(next || "").trim();
+      if (!b) return a;
+      if (!a || (isGenericSummary(a) && !isGenericSummary(b))) return b;
+      return b.length > a.length && isGenericSummary(a) ? b : a;
+    };
+    const normalizeList = (arr) => {
+      if (!Array.isArray(arr)) return [];
+      return arr
+        .map((x) => (typeof x === "string" ? x.trim() : String(x?.text || x?.label || x?.path || "").trim()))
+        .filter(Boolean);
+    };
+    const normalizeFilePaths = (arr) => {
+      if (!Array.isArray(arr)) return [];
+      const seen = new Set();
+      const out = [];
+      for (const x of arr) {
+        const raw = typeof x === "string" ? x : String(x?.path || x?.label || "");
+        const norm = raw.trim().replace(/\\/g, "/");
+        if (!norm || seen.has(norm)) continue;
+        seen.add(norm);
+        out.push(norm);
+      }
+      return out;
+    };
+
+    const entries = [];
+    const byKey = new Map();
+    const upsertEntry = (key, data) => {
+      if (!key) return;
+      const existing = byKey.get(key);
+      if (!existing) {
+        const created = {
+          key,
+          cardId: data.cardId || "",
+          attempt: Number(data.attempt || 0) || 0,
+          receiptId: data.receiptId || "",
+          roleId: data.roleId || "",
+          roleName: data.roleName || (data.roleId ? humanRoleName(data.roleId) : ""),
+          title: data.title || "",
+          summary: String(data.summary || "").trim(),
+          citations: [...new Set(normalizeList(data.citations))],
+          files: normalizeFilePaths(data.files),
+          checkText: String(data.checkText || "").trim(),
+          diffStatsText: String(data.diffStatsText || "").trim(),
+          modelLabel: String(data.modelLabel || "").trim(),
+          statusLabel: String(data.statusLabel || "").trim(),
+        };
+        byKey.set(key, created);
+        entries.push(created);
+        return;
+      }
+      if (!existing.cardId && data.cardId) existing.cardId = data.cardId;
+      if (!existing.receiptId && data.receiptId) existing.receiptId = data.receiptId;
+      if (!existing.roleId && data.roleId) existing.roleId = data.roleId;
+      if (!existing.roleName && (data.roleName || data.roleId)) {
+        existing.roleName = data.roleName || humanRoleName(data.roleId);
+      }
+      if (data.title && (!existing.title || existing.title === "结论" || existing.title === "交付成果")) {
+        existing.title = data.title;
+      }
+      existing.summary = pickRicherSummary(existing.summary, data.summary);
+      for (const c of normalizeList(data.citations)) {
+        if (!existing.citations.includes(c)) existing.citations.push(c);
+      }
+      for (const f of normalizeFilePaths(data.files)) {
+        if (!existing.files.includes(f)) existing.files.push(f);
+      }
+      if (!existing.checkText && data.checkText) existing.checkText = String(data.checkText).trim();
+      if (!existing.diffStatsText && data.diffStatsText) existing.diffStatsText = String(data.diffStatsText).trim();
+      if (!existing.modelLabel && data.modelLabel) existing.modelLabel = String(data.modelLabel).trim();
+      if (!existing.statusLabel && data.statusLabel) existing.statusLabel = String(data.statusLabel).trim();
+    };
+
+    const rawConclusionSources = [];
+    if (task?.conclusionsByReceiptId instanceof Map) {
+      for (const item of task.conclusionsByReceiptId.values()) rawConclusionSources.push(item);
+    } else if (task?.conclusionsByReceiptId && typeof task.conclusionsByReceiptId === "object") {
+      for (const item of Object.values(task.conclusionsByReceiptId)) rawConclusionSources.push(item);
+    }
+    for (const ev of (task?.events || [])) {
+      if (ev?.kind === "conclusion") rawConclusionSources.push(ev);
+    }
+
+    const pool = hasSnapshotView ? snapshot?.task?.dispatchPool : null;
+    const isDynamicPool = Boolean(pool?.mode === "dynamic_pool" && Array.isArray(pool.cards));
+    const cards = isDynamicPool ? pool.cards : [];
+    const poolCardById = new Map();
+    for (const c of cards) {
+      const cid = String(c?.cardId || "").trim();
+      if (cid) poolCardById.set(cid, c);
+    }
+
+    // 1. Seed authoritative current-round deliverables from dynamic pool snapshot cards FIRST.
+    // Cards currently reworked/queued/executing/blocked are NOT shown as current deliverables.
+    for (let idx = 0; idx < cards.length; idx += 1) {
+      const c = cards[idx];
+      if (!c || typeof c !== "object") continue;
+      const isCurrentPassed = c.status === "passed" || c.status === "rescued_passed";
+      if (!isCurrentPassed) continue;
+      const cid = String(c.cardId || "").trim();
+      const key = cid ? `card:${cid}` : `pool-idx:${idx}`;
+      const roleId = String(c.assignedRole || "").trim();
+      const attempt = Number(c.attempt || 0) || 0;
+      const commitCite = typeof c.commitSha === "string" && c.commitSha.length >= 7 ? [c.commitSha.slice(0, 8)] : [];
+      const verifyPassed = Number(c.delivery?.verifyPassedCount || 0);
+      const checkText = isNonCode
+        ? (taskIsAccepted ? "产物已验收" : "产物已交回 · 待按类型验收")
+        : (verifyPassed > 0 ? `验证通过 (${verifyPassed} 项)` : "封存核验通过");
+      upsertEntry(key, {
+        cardId: cid,
+        attempt,
+        roleId,
+        roleName: roleId ? humanRoleName(roleId) : "待认领",
+        title: cid && c.title ? `${cid} · ${c.title}` : (c.title || cid || "交付卡片"),
+        summary: String(c.delivery?.deliverySummary || "").trim(),
+        citations: commitCite,
+        files: c.delivery?.changedFiles || [],
+        checkText,
+        diffStatsText: formatDeliveryDiffStats(c.delivery),
+        modelLabel: typeof c.delivery?.actualModel === "string" ? c.delivery.actualModel : "",
+        statusLabel: taskIsAccepted ? "已验收" : poolStatusLabel(c.status, c.attempt, c.maxAttempts),
+      });
+    }
+
+    // 2. Enrich current-round pool cards ONLY from same-attempt + same-role conclusions,
+    //    and append non-card conclusions (e.g. review findings / legacy receipts).
+    let anonIdx = 0;
+    for (const item of rawConclusionSources) {
+      if (!item || typeof item !== "object") continue;
+      const cardId = String(item.cardId || "").trim();
+      const receiptId = String(item.receiptId || item.receipt_id || item.publicRef || item.id || "").trim();
+      const itemAttempt = Number(item.attempt || parseReceiptAttempt(receiptId) || 0) || 0;
+      const roleId = String(item.roleId || item.role || item.senderRole || "").trim();
+      const roleName = String(item.roleName || (roleId ? humanRoleName(roleId) : "")).trim();
+      const rawTitle = String(item.cardTitle || item.title || item.badgeText || "").trim();
+      const title = rawTitle || (cardId ? `卡片 ${cardId}` : "交付结论");
+      const summary = String(item.summaryText || item.summary || item.conclusion || item.text || "").trim();
+      const citations = [
+        ...normalizeList(item.citations),
+        ...normalizeList(item.evidence),
+      ];
+      const files = normalizeFilePaths(item.files || item.changedFiles);
+
+      if (isDynamicPool && cardId && poolCardById.has(cardId)) {
+        const snapCard = poolCardById.get(cardId);
+        if (snapCard.status !== "passed" && snapCard.status !== "rescued_passed") {
+          continue; // Superseded by rework / retry / non-passed current state
+        }
+        const cardAttempt = Number(snapCard.attempt || 0) || 0;
+        const cardRole = String(snapCard.assignedRole || "").trim();
+        if (itemAttempt > 0 && cardAttempt > 0 && itemAttempt !== cardAttempt) {
+          continue; // Different attempt -> do not mix rounds
+        }
+        if (roleId && cardRole && roleId !== cardRole) {
+          continue; // Reassigned to a different role -> do not mix authors/commits
+        }
+        if (itemAttempt === 0 && cardAttempt > 1) {
+          const cardCommitShort = typeof snapCard.commitSha === "string" && snapCard.commitSha.length >= 7
+            ? snapCard.commitSha.slice(0, 8) : "";
+          const matchesCommit = cardCommitShort && citations.some((c) => c.includes(cardCommitShort));
+          const cardDelSum = String(snapCard.delivery?.deliverySummary || "").trim();
+          const matchesSummary = cardDelSum && summary === cardDelSum;
+          if (!matchesCommit && !matchesSummary) {
+            continue; // Untagged older handback cannot bleed into attempt >= 2
+          }
+        }
+        upsertEntry(`card:${cardId}`, {
+          cardId,
+          attempt: cardAttempt,
+          receiptId,
+          roleId: cardRole || roleId,
+          roleName: cardRole ? humanRoleName(cardRole) : roleName,
+          title,
+          summary,
+          citations,
+          files,
+          checkText: item.checkText || "",
+          diffStatsText: item.diffStatsText || "",
+          modelLabel: item.modelLabel || "",
+        });
+        continue;
+      }
+
+      const key = cardId
+        ? `card:${cardId}`
+        : (receiptId ? `receipt:${receiptId}` : `conc:${roleId}:${anonIdx++}`);
+      upsertEntry(key, {
+        cardId,
+        attempt: itemAttempt,
+        receiptId,
+        roleId,
+        roleName,
+        title,
+        summary,
+        citations,
+        files,
+        checkText: item.checkText || "",
+        diffStatsText: item.diffStatsText || "",
+        modelLabel: item.modelLabel || "",
+      });
+    }
+
+    const nodes = [];
+    const hero = node("div", "", "u1-result-hero");
+    hero.append(node("h3", task ? displayTaskTitle(task) : "成果工作区"));
+    const heroBadges = node("div", "", "u1-result-hero-badges");
+    heroBadges.append(node("span", artLabel, "conc-pill"));
+    if (entries.length) {
+      heroBadges.append(node("span", `共 ${entries.length} 项`, "conc-pill"));
+    }
+    hero.append(heroBadges);
+    nodes.push(hero);
+
+    if (entries.length) {
+      for (const item of entries) {
+        const card = node("div", "", "u1-result-card");
+        if (item.cardId) card.dataset.cardId = item.cardId;
+        const author = item.roleName || (item.roleId ? humanRoleName(item.roleId) : "成员");
+        const headingText = item.title && item.title.includes(author)
+          ? item.title
+          : `${author} · ${item.title || "交付结论"}`;
+        card.append(
+          node("strong", headingText),
+          node("div", item.summary || "已完成交回"),
+        );
+        if (item.citations.length) {
+          card.append(node("small", `依据：${item.citations.join(" · ")}`));
+        }
+        if (item.files.length) {
+          card.append(node("small", `文件：${item.files.slice(0, 6).join(" · ")}${item.files.length > 6 ? ` 等 ${item.files.length} 个` : ""}`));
+        }
+        const resolvedCheckText = (taskIsAccepted && item.checkText && item.checkText.includes("待按类型验收"))
+          ? "产物已验收"
+          : (taskIsAccepted && isNonCode && !item.checkText ? "产物已验收" : item.checkText);
+        const resolvedStatus = taskIsAccepted && item.statusLabel && item.statusLabel.includes("绿灯")
+          ? "已验收"
+          : item.statusLabel;
+        const metaParts = [
+          resolvedStatus ? `状态：${resolvedStatus}` : "",
+          resolvedCheckText || "",
+          item.diffStatsText || "",
+          item.modelLabel ? `模型：${item.modelLabel}` : "",
+        ].filter(Boolean);
+        if (metaParts.length) {
+          card.append(node("small", metaParts.join(" · ")));
+        }
+        nodes.push(card);
+      }
+    } else {
+      const empty = node("div", "", "u1-result-card");
+      empty.append(
+        node("strong", task ? "当前暂无阶段成果" : "等待开始新协作"),
+        node("small", task
+          ? "成员完成交回、记录短结论或产物验收后，将在此集中展示真实成果与依据。"
+          : "在左侧输入任务目标后，可在此直接查看交付成果、切换到看板追踪多卡进度，或在改动页核对 Diff。"),
+      );
+      nodes.push(empty);
+    }
+    todosResultView.replaceChildren(...nodes);
+  }
+
+  function renderBoardDiffView(task, snapshot, hasSnapshotView) {
+    if (!todosDiffView) return;
+    const artifactLabels = { code: "代码改动", research: "资料调研", consult: "只读咨询", file: "文件交付", controlled_op: "受控操作" };
+    const artType = String(task?.artifactType || (hasSnapshotView ? snapshot?.task?.artifactType : "") || "code").trim().toLowerCase() || "code";
+    const isCodeTask = artType === "code";
+
+    const nodes = [];
+    const hero = node("div", "", "u1-result-hero");
+    hero.append(node("h3", isCodeTask ? "代码改动与独立审查" : "交付核对与独立审查"));
+    const openBtn = node("button", isCodeTask ? "打开完整对比与审查" : "查看审查记录", "button workbench-primary");
+    openBtn.type = "button";
+    openBtn.addEventListener("click", () => {
+      if (isCodeTask && hasSnapshotView && chatDiffBtn && !chatDiffBtn.hidden) chatDiffBtn.click();
+      else railReview?.click();
+    });
+    hero.append(openBtn);
+    nodes.push(hero);
+
+    if (!isCodeTask) {
+      const nonCodeCard = node("div", "", "u1-result-card");
+      nonCodeCard.append(
+        node("strong", `当前任务为「${artifactLabels[artType] || artType}」，不涉及代码 Diff`),
+        node("small", "非代码类任务不会产生 Git worktree 代码改动；请切换到「成果」核对交回正文与依据，或点击右上角查看独立审查记录。"),
+      );
+      nodes.push(nonCodeCard);
+      todosDiffView.replaceChildren(...nodes);
+      return;
+    }
+
+    const pool = hasSnapshotView ? snapshot?.task?.dispatchPool : null;
+    const isDynamic = pool?.mode === "dynamic_pool" && Array.isArray(pool.cards);
+    const snapLead = hasSnapshotView ? getSnapshotLeadRole(snapshot) : "";
+    const summaryCard = node("div", "", "u1-result-card");
+
+    if (hasSnapshotView && isDynamic) {
+      const returnedCards = pool.cards.filter((c) => {
+        if (!c || !c.assignedRole) return false;
+        const st = String(c.status || "");
+        const hasDiffEvidence = Boolean(
+          c.commitSha
+          || (Array.isArray(c.delivery?.changedFiles) && c.delivery.changedFiles.length > 0)
+          || Number(c.delivery?.diffStats?.filesChanged || 0) > 0
+        );
+        return st === "passed" || st === "rescued_passed" || hasDiffEvidence;
+      });
+      if (returnedCards.length > 0) {
+        const uniqueRoles = [...new Set(returnedCards.map((c) => c.assignedRole))];
+        summaryCard.append(
+          node("strong", `当前共有 ${returnedCards.length} 张代码卡已交回改动（涉及 ${uniqueRoles.length} 个成员）`),
+          node("div", `涉及成员：${uniqueRoles.map((r) => humanRoleName(r)).join(" · ")}`),
+          node("small", "可点击下方单卡直接打开并排/统一 Diff，或点击右上角发起多视角只读评审会。"),
+        );
+        nodes.push(summaryCard);
+        for (const c of returnedCards) {
+          const item = node("div", "", "u1-result-card");
+          const stats = formatDeliveryDiffStats(c.delivery);
+          item.append(
+            node("strong", `${c.cardId || ""} · ${c.title || "代码卡"}`),
+            node("small", `${humanRoleName(c.assignedRole)}${stats ? ` · ${stats}` : ""}${c.commitSha ? ` · ${String(c.commitSha).slice(0, 8)}` : ""}`),
+          );
+          const btn = node("button", "查看该卡改动", "kanban-card-action");
+          btn.type = "button";
+          btn.addEventListener("click", () => openDiffForRole(c.assignedRole, c.cardId));
+          item.append(btn);
+          nodes.push(item);
+        }
+      } else {
+        summaryCard.append(
+          node("strong", "尚未有代码卡片交回改动"),
+          node("small", "代码卡片在独立 Git worktree 完成改动并交回后，将在此列出可对比的卡片与成员。"),
+        );
+        nodes.push(summaryCard);
+      }
+    } else if (hasSnapshotView) {
+      const agents = Array.isArray(snapshot?.agents) ? snapshot.agents : [];
+      const returnedAgents = agents.filter((a) => {
+        if (!a?.id || a.id === snapLead) return false;
+        const st = String(a.status || "").toLowerCase();
+        return ["returned", "accepted", "done", "completed"].includes(st)
+          || (Array.isArray(a.receipts) && a.receipts.length > 0)
+          || Boolean(a.commitSha || a.headSha);
+      });
+      if (returnedAgents.length > 0) {
+        summaryCard.append(
+          node("strong", `当前共有 ${returnedAgents.length} 份成员改动可对比`),
+          node("div", `涉及成员：${returnedAgents.map((a) => humanRoleName(a.id, a.name)).join(" · ")}`),
+          node("small", "点击右上角「打开完整对比与审查」可查看并排/统一 Diff、发起多视角只读评审会或一键转返工。"),
+        );
+      } else {
+        summaryCard.append(
+          node("strong", "尚未有成员交回代码改动"),
+          node("small", "成员在独立 Git worktree 产生改动并交回后，将在此列出并开放并排/统一对比。"),
+        );
+      }
+      nodes.push(summaryCard);
+    } else {
+      summaryCard.append(
+        node("strong", "当前尚无可对比代码改动"),
+        node("small", "代码卡片在独立 Git worktree 产生改动并交回后，将在此列出涉及成员并开放并排/统一对比。"),
+      );
+      nodes.push(summaryCard);
+    }
+    todosDiffView.replaceChildren(...nodes);
+  }
+
+  function updateU1TopicAndStage(task, effSnap, hasSnapshotView = false) {
+    const snapTask = hasSnapshotView ? (effSnap?.task || null) : null;
+    const statusRaw = String(snapTask?.status || task?.status || "").toLowerCase();
+    const acceptance = hasSnapshotView ? classifyTaskAcceptance(effSnap) : null;
+    const pendingDecs = Array.isArray(task?.decisions)
+      ? task.decisions.filter((d) => d && d.status !== "confirmed" && d.blocking !== false)
+      : [];
+    const pool = snapTask?.dispatchPool;
+    const hasRunning = Boolean(
+      (pool?.counts && (
+        Number(pool.counts.running || 0) > 0
+        || Number(pool.counts.rework || 0) > 0
+        || Number(pool.counts.unclaimed || 0) > 0
+      ))
+      || (Array.isArray(pool?.cards) && pool.cards.some((c) => (
+        ["executing", "running", "verifying", "retrying", "rescuing", "queued"].includes(String(c?.status || ""))
+      )))
+    );
+    const curTaskRef = resolveTaskRef(task);
+    const reviewActive = Boolean(
+      (reviewInFlightTaskRef && curTaskRef && reviewInFlightTaskRef === curTaskRef)
+      || snapTask?.review?.status === "running"
+    );
+    const isAccepted = Boolean(
+      statusRaw === "accepted"
+      || task?.confirmedTerminal === "done"
+      || task?.status === "done"
+      || acceptance?.historicalAccepted === true
+    );
+    const isCancelled = Boolean(statusRaw === "cancelled" || task?.confirmedTerminal === "cancelled");
+    const isFailed = Boolean(
+      statusRaw === "failed"
+      || statusRaw === "blocked_failed"
+      || task?.confirmedTerminal === "failed"
+    );
+
+    let label = "准备就绪";
+    let dotCls = "chat-status-dot";
+    let activeStep = 0; // 0: decide, 1: execute, 2: review, 3: accept, 4: all done
+    let allDone = false;
+
+    if (isAccepted) {
+      label = task?.archived ? "已归档 · 已验收" : "已验收";
+      dotCls = "chat-status-dot";
+      activeStep = 4;
+      allDone = true;
+    } else if (isCancelled) {
+      label = task?.archived ? "已归档 · 已取消" : "已取消";
+      dotCls = "chat-status-dot";
+      activeStep = 0;
+    } else if (isFailed) {
+      label = task?.archived ? "已归档 · 未验收" : "受阻 · 待核验";
+      dotCls = "chat-status-dot is-err";
+      activeStep = 1;
+    } else if (task?.archived) {
+      label = "已归档";
+      dotCls = "chat-status-dot";
+      activeStep = 0;
+    } else if (reviewActive) {
+      label = "独立复核中";
+      dotCls = "chat-status-dot is-run";
+      activeStep = 2;
+    } else if (statusRaw === "ready_to_accept" || snapTask?.collectReady === true) {
+      label = "待验收";
+      dotCls = "chat-status-dot is-warn";
+      activeStep = 3;
+    } else if (
+      pendingDecs.length > 0
+      || statusRaw === "pending_approval"
+      || statusRaw === "approval"
+      || task?.pendingStrict === true
+      || task?.cliStartState === "pending"
+      || taskHasPendingApproval(task, hasSnapshotView ? effSnap : null)
+    ) {
+      label = pendingDecs.length > 0 ? `待拍板 (${pendingDecs.length})` : "待你确认";
+      dotCls = "chat-status-dot is-warn";
+      activeStep = 0;
+    } else if (statusRaw === "running" || statusRaw === "queued" || statusRaw === "executing" || hasRunning) {
+      label = "执行中";
+      dotCls = "chat-status-dot is-run";
+      activeStep = 1;
+    }
+    if (chatStatusText) chatStatusText.textContent = label;
+    if (chatStatusDot) chatStatusDot.className = dotCls;
+
+    if (stageStepper) {
+      const steps = [...stageStepper.querySelectorAll(".u1-step")];
+      steps.forEach((el, idx) => {
+        const isDone = allDone || idx < activeStep;
+        const isNow = !allDone && idx === activeStep;
+        el.classList.toggle("is-done", isDone);
+        el.classList.toggle("is-now", isNow);
+        if (isNow) el.setAttribute("aria-current", "step");
+        else el.removeAttribute("aria-current");
+      });
+    }
+
+    if (chatRosterAvatars) {
+      const roleSet = [];
+      const addRole = (r) => {
+        const norm = typeof r === "string" ? r.trim() : "";
+        if (norm && !roleSet.includes(norm)) roleSet.push(norm);
+      };
+      if (hasSnapshotView) {
+        addRole(getSnapshotLeadRole(effSnap));
+        const pool = effSnap?.task?.dispatchPool;
+        if (pool?.mode === "dynamic_pool" && Array.isArray(pool.cards)) {
+          for (const c of pool.cards) {
+            if (c?.assignedRole) addRole(c.assignedRole);
+          }
+        } else {
+          const agents = Array.isArray(effSnap?.agents) ? effSnap.agents : [];
+          for (const a of agents) addRole(a?.id);
+        }
+      } else if (task?.draft?.plan || task?.cliPlan?.plan) {
+        const planView = task.draft || task.cliPlan;
+        addRole(planView?.leadRole);
+        for (const r of Object.keys(planView?.plan || {})) addRole(r);
+      }
+      const dots = roleSet.slice(0, 4).map((r) => {
+        const lbl = String(humanRoleName(r) || r || "");
+        const dot = node("span", "", "chat-roster-dot");
+        dot.title = lbl;
+        dot.dataset.role = r;
+        dot.append(agentAvatar(r, "is-xs"));
+        return dot;
+      });
+      chatRosterAvatars.replaceChildren(...dots);
+      chatRosterAvatars.hidden = dots.length === 0;
+    }
   }
 
   for (const btn of originButtons) {
@@ -7746,6 +8541,7 @@
     if (!chatBriefPanel || !chatBriefBtn) return;
     const isOpen = Boolean(task && briefOpenByTask.get(task.id));
     chatBriefBtn.setAttribute("aria-expanded", String(isOpen));
+    stageStepper?.setAttribute("aria-expanded", String(isOpen));
     chatBriefBtn.hidden = !task;
     if (!task || !isOpen) {
       chatBriefPanel.hidden = true;
@@ -7952,6 +8748,9 @@
           if (stillViewing) {
             renderTaskDecisionStrip(task);
             renderTaskBriefPanel(task);
+            const effCtx = getEffectiveSnapshot(task);
+            const hasSnapCtx = effCtx.isViewingLive || Boolean(resolveTaskRef(task) && historicalSnapshots.has(resolveTaskRef(task)));
+            updateU1TopicAndStage(task, effCtx.snapshot, hasSnapCtx);
             void loadTaskConclusions(task);
           }
           return;
@@ -8380,7 +9179,8 @@
         li.append(body);
         history.append(li);
       } else if (ev.kind === "lead-summary") {
-        const taskAccepted = Boolean(task && ["accepted_verified", "accepted_historical", "accepted_drift", "accepted_unchecked"].includes(task.acceptanceState));
+        const taskAccepted = isTaskAcceptedNow(task);
+        const taskClosed = taskAccepted || isTerminalTaskStatus(task);
         const li = node("li", "", "chat-msg is-lead");
         li.append(agentAvatar("lead", "is-md"));
         const body = node("div", "", "chat-msg-body");
@@ -8400,10 +9200,12 @@
         } else if (ev.actionKind === "approval-receipt") {
           statusText = ev.statusLabel || "审批回执";
           statusCls = ev.approved ? "chat-msg-status-dot is-ok" : "chat-msg-status-dot is-muted";
-        } else if (ev.actionKind === "confirm" && taskAccepted) {
+        } else if (ev.actionKind === "confirm" && taskClosed) {
           statusText = "历史说明";
           statusCls = "chat-msg-status-dot is-muted";
-          summaryBody = "（历史阶段记录）本任务已完成终验，原等待确认提示已转为历史说明，无需再确认放行。";
+          summaryBody = taskAccepted
+            ? "（历史阶段记录）本任务已完成终验，原等待确认提示已转为历史说明，无需再确认放行。"
+            : "（历史阶段记录）本任务已结束，原确认入口已失效。";
         }
         head.append(node("strong", "主控"), node("span", statusText, statusCls));
         body.append(head, node("p", summaryBody, "chat-text"));
@@ -8425,7 +9227,7 @@
           revBtn.type = "button";
           revBtn.addEventListener("click", () => setDrawer("review"));
           acts.append(revBtn);
-        } else if (ev.actionKind === "confirm" && !taskAccepted) {
+        } else if (ev.actionKind === "confirm" && !taskClosed && taskHasPendingApproval(task, getEffectiveSnapshot(task).snapshot)) {
           const confirmBtn = node("button", "去确认", "chat-link-btn is-warn-pill");
           confirmBtn.type = "button";
           confirmBtn.addEventListener("click", () => openApprovalModal("high-il-pending", null, task));
@@ -8667,11 +9469,12 @@
     container.append(empty);
   }
 
-  function buildKanbanCard({ cardId, title: cardTitle, roleId, statusKey, chips, meta, reasonCode, actionLabel, onAction }) {
+  function buildKanbanCard({ cardId, title: cardTitle, roleId, statusKey, chips, meta, reasonCode, actionLabel, onAction, synthetic = false }) {
     const card = node("article", "", "kanban-card");
     card.dataset.cardId = cardId;
     card.dataset.role = roleId;
     card.dataset.state = statusKey;
+    if (synthetic) card.dataset.synthetic = "true";
 
     const diagnosis = blockReasonText(reasonCode);
     card.append(node("h4", diagnosis || cardTitle, diagnosis ? "chat-text" : "kanban-card-title"));
@@ -9110,6 +9913,16 @@
       if (ganttGroupFilter && classifyPoolGroup(c.status) !== ganttGroupFilter) return false;
       return true;
     });
+    if (boardProgressSummary) {
+      const gPassed = filteredCards.filter((c) => classifyPoolGroup(c.status) === "green").length;
+      const gRunning = filteredCards.filter((c) => classifyPoolGroup(c.status) === "active").length;
+      const gBlocked = filteredCards.filter((c) => classifyPoolGroup(c.status) === "red").length;
+      boardProgressSummary.textContent = filteredCards.length > 0
+        ? `已交回 ${gPassed}/${filteredCards.length}`
+          + (gRunning > 0 ? ` · 进行中 ${gRunning}` : "")
+          + (gBlocked > 0 ? ` · 受阻 ${gBlocked}` : "")
+        : "当前筛选无卡片";
+    }
 
     const viewport = node("div", "", "gantt-viewport");
     viewport.addEventListener("scroll", hideGanttTooltip, { passive: true });
@@ -9439,6 +10252,22 @@
     if (!renderedGroups) {
       const noMatch = node("div", "", "gantt-empty");
       noMatch.append(node("p", "当前筛选条件下暂无匹配子任务卡"));
+      if (originFilter !== "all" || ganttRoleFilter || ganttGroupFilter) {
+        const resetBtn = node("button", "重置筛选并显示全部", "button button-secondary");
+        resetBtn.type = "button";
+        resetBtn.addEventListener("click", () => {
+          originFilter = "all";
+          ganttRoleFilter = "";
+          ganttGroupFilter = "";
+          for (const b of originButtons) {
+            const active = (b.dataset.origin || "all") === "all";
+            b.classList.toggle("is-active", active);
+            b.setAttribute("aria-pressed", String(active));
+          }
+          renderKanban();
+        });
+        noMatch.append(resetBtn);
+      }
       canvas.append(noMatch);
     }
 
@@ -9484,9 +10313,23 @@
     const hasSnapshotView = isViewingLive || Boolean(resolveTaskRef(activeTask) && historicalSnapshots.has(resolveTaskRef(activeTask)));
     const taskAcceptance = hasSnapshotView ? classifyTaskAcceptance(snapshot) : { kind: "none", historicalAccepted: false };
 
+    if (boardSubtools) boardSubtools.hidden = boardViewMode !== "kanban" && boardViewMode !== "gantt";
     if (todosColumns) todosColumns.hidden = boardViewMode !== "kanban";
     if (todosGantt) todosGantt.hidden = boardViewMode !== "gantt";
+    if (todosResultView) todosResultView.hidden = boardViewMode !== "result";
+    if (todosDiffView) todosDiffView.hidden = boardViewMode !== "diff";
+    if (boardViewMode === "result") {
+      renderBoardResultView(activeTask, snapshot, hasSnapshotView);
+      return;
+    }
+    if (boardViewMode === "diff") {
+      renderBoardDiffView(activeTask, snapshot, hasSnapshotView);
+      return;
+    }
     if (boardViewMode === "gantt") {
+      if (boardProgressSummary && (!hasSnapshotView || !normalizeGanttPool(snapshot, activeTask)?.cards?.length)) {
+        boardProgressSummary.textContent = "暂无派工";
+      }
       renderGantt(hasSnapshotView ? snapshot : null, activeTask, isViewingLive);
       return;
     }
@@ -9565,6 +10408,7 @@
           meta: "主协调提醒",
           actionLabel: "查看详情",
           onAction: () => openApprovalModal("high-il-pending", null, activeTask),
+          synthetic: true,
         }));
       }
     } else if (hasSnapshotView) {
@@ -9624,6 +10468,7 @@
           meta: "主协调提醒",
           actionLabel: "查看详情",
           onAction: () => openApprovalModal("high-il-pending", null, activeTask),
+          synthetic: true,
         }));
       }
     } else if (activeTask?.draft || activeTask?.cliPlan) {
@@ -9687,6 +10532,7 @@
         meta: blockerAdvisory ? "规则建议（非独立审查）" : "独立审查",
         actionLabel: "看详情",
         onAction: () => setDrawer("review"),
+        synthetic: true,
       }));
     }
 
@@ -9744,6 +10590,20 @@
     countBacklog.textContent = String(backlogCards.length);
     countExecuting.textContent = String(executingCards.length);
     countReview.textContent = String(reviewCards.length);
+    if (boardProgressSummary) {
+      const isRealCard = (el) => el?.dataset?.synthetic !== "true"
+        && el?.dataset?.cardId !== "live-approval-gate"
+        && el?.dataset?.cardId !== "review-blocker-card";
+      const realReviewCards = reviewCards.filter(isRealCard);
+      const passedCount = realReviewCards.filter((el) => ["returned", "accepted"].includes(String(el?.dataset?.state || ""))).length;
+      const blockedCount = realReviewCards.filter((el) => String(el?.dataset?.state || "") === "blocked").length;
+      const realTotal = backlogCards.length + executingCards.length + realReviewCards.length;
+      boardProgressSummary.textContent = realTotal > 0
+        ? `已交回 ${passedCount}/${realTotal}`
+          + (executingCards.length > 0 ? ` · 进行中 ${executingCards.length}` : "")
+          + (blockedCount > 0 ? ` · 受阻 ${blockedCount}` : "")
+        : "暂无派工";
+    }
     animateCardFlight(prevRects);
   }
 
@@ -9964,7 +10824,8 @@
     if (chatArchivedBadge) chatArchivedBadge.hidden = !task?.archived;
     syncReviewRunButtonState();
     if (draftModeHelp) draftModeHelp.hidden = !task?.hostModeError || Boolean(task.archived);
-    const { snapshot: effSnap } = getEffectiveSnapshot(task);
+    const { snapshot: effSnap, isViewingLive: effIsViewingLive } = getEffectiveSnapshot(task);
+    const effHasSnapshot = effIsViewingLive || Boolean(resolveTaskRef(task) && historicalSnapshots.has(resolveTaskRef(task)));
     const activePool = isActiveLiveSnapshotTask(task) ? effSnap?.task?.dispatchPool : null;
     const poolIsLiveRunning = Boolean(activePool?.mode === "dynamic_pool" && activePool.counts && !activePool.terminal && !isTerminalTaskStatus(task));
     const poolStatusLine = poolIsLiveRunning
@@ -9989,6 +10850,7 @@
     }
     if (chatDiffBtn) chatDiffBtn.hidden = !(canLoadTaskDiff(task) && diffRole?.options.length);
     renderNoticeAudit(task);
+    updateU1TopicAndStage(task, effSnap, effHasSnapshot);
     renderTaskBriefPanel(task);
     renderTaskDecisionStrip(task);
     renderTaskChatHistory(task);
@@ -10293,6 +11155,16 @@
   function openApprovalModal(mode, draftObj, targetTask) {
     hideGanttTooltip();
     if (!approvalModal) return;
+    if (mode === "high-il-pending" && targetTask) {
+      const tgtSnap = getEffectiveSnapshot(targetTask).snapshot;
+      const tgtArtType = String(targetTask?.artifactType || tgtSnap?.task?.artifactType || "code").trim().toLowerCase() || "code";
+      const isControlledOpReadback = tgtArtType === "controlled_op"
+        && (tgtSnap?.task?.status === "failed" || targetTask?.status === "failed");
+      if (!isControlledOpReadback && (isTaskAcceptedNow(targetTask, tgtSnap) || isTerminalTaskStatus(targetTask) || !taskHasPendingApproval(targetTask, tgtSnap))) {
+        showToast("该任务当前无待确认事项", "info");
+        return;
+      }
+    }
     modalMode = mode;
     modalGeneration += 1;
     modalStartRequestId = "";
@@ -10820,14 +11692,20 @@
     if (primaryLiveTaskRef) {
       liveSnapshots.set(primaryLiveTaskRef, snapshot);
     }
+    const seededDepartedRefs = new Set();
     for (const cachedRef of [...liveSnapshots.keys()]) {
       if (cachedRef !== primaryLiveTaskRef && !activeLiveTaskRefs.has(cachedRef)) {
+        const prevLiveSnap = liveSnapshots.get(cachedRef);
+        if (prevLiveSnap && !historicalSnapshots.has(cachedRef)) {
+          cacheHistoricalSnapshot(cachedRef, prevLiveSnap);
+          seededDepartedRefs.add(cachedRef);
+        }
         liveSnapshots.delete(cachedRef);
       }
     }
     for (const departedRef of departedRefs) {
       const departedTask = findTaskByRef(departedRef);
-      if (departedTask && !isTerminalTaskStatus(departedTask)) {
+      if (departedTask && (!isTerminalTaskStatus(departedTask) || !historicalSnapshots.has(departedRef) || seededDepartedRefs.has(departedRef))) {
         void loadHistoricalSnapshot(departedTask);
       }
     }
@@ -11540,6 +12418,10 @@
     const reqSeq = ++reviewRequestSeq;
     reviewInFlightTaskRef = sentTaskRef;
     syncReviewRunButtonState();
+    if (isCurrentlyViewing(sentProjectId, sentTaskId, sentTaskRef)) {
+      const effStart = getEffectiveSnapshot(sentTask);
+      updateU1TopicAndStage(sentTask, effStart.snapshot, Boolean(effStart.isViewingLive || historicalSnapshots.has(sentTaskRef)));
+    }
     if (reviewStatus) {
       reviewStatus.textContent = mode === "advisor" ? "正在运行单端只读对抗审查…" : "正在并行运行多端只读对抗审查…";
     }
@@ -11553,6 +12435,10 @@
       syncReviewRunButtonState();
     }
     const stillViewing = isCurrentlyViewing(sentProjectId, sentTaskId, sentTaskRef);
+    if (stillViewing) {
+      const effEnd = getEffectiveSnapshot(sentTask);
+      updateU1TopicAndStage(sentTask, effEnd.snapshot, Boolean(effEnd.isViewingLive || historicalSnapshots.has(sentTaskRef)));
+    }
 
     if (res.ok && res.data && (res.data.verdict || res.data.review?.verdict)) {
       const payload = res.data.review || res.data;
@@ -12282,13 +13168,18 @@
 
   async function loadAnalyticsSummary() {
     const seq = ++analyticsRequestSeq;
+    const meterSeq = ++cacheMeterSeq;
     const rawHours = Number(analyticsWindowSelect?.value || 168);
     const windowHours = Math.max(1, Math.min(2160, Number.isFinite(rawHours) ? rawHours : 168));
     if (analyticsStatusMsg) analyticsStatusMsg.textContent = "正在汇总本地行为日志与断点指标…";
     if (analyticsRefreshBtn) analyticsRefreshBtn.disabled = true;
-    const res = await apiJson(`/api/telemetry/summary?window_hours=${windowHours}`);
+    let res;
+    try {
+      res = await apiJson(`/api/telemetry/summary?window_hours=${windowHours}`);
+    } finally {
+      if (seq === analyticsRequestSeq && analyticsRefreshBtn) analyticsRefreshBtn.disabled = false;
+    }
     if (seq !== analyticsRequestSeq) return;
-    if (analyticsRefreshBtn) analyticsRefreshBtn.disabled = false;
 
     const summary = res.data?.summary;
     if (res.ok && summary && typeof summary === "object") {
@@ -12305,6 +13196,9 @@
         }
       }
       renderAnalyticsSummary(latestAnalyticsSummary);
+      if (meterSeq === cacheMeterSeq) {
+        updateStageCacheMeter(latestAnalyticsSummary?.cacheLedger || null);
+      }
       return;
     }
     if (res.unavailable) {
@@ -13837,6 +14731,7 @@
     message.readOnly = readonly;
     action.disabled = readonly || submitting || suggesting;
     newCopy.disabled = readonly || submitting || suggesting;
+    if (composerMentionBtn) composerMentionBtn.disabled = readonly || submitting || suggesting;
     if (composerModeSelect) composerModeSelect.disabled = readonly || submitting || suggesting;
     if (chatBakeoffBtn) chatBakeoffBtn.disabled = submitting || suggesting;
   }
@@ -14270,7 +15165,19 @@
       }
       return;
     }
-    let targetTask = evTaskId ? (findTaskByRef(evTaskId, evProjectId) || findTaskByRef(evTaskId)) : null;
+    let targetTask = null;
+    if (evTaskId) {
+      if (evProjectId) {
+        targetTask = findTaskByRef(evTaskId, evProjectId);
+        if (!targetTask) {
+          const candidate = findTaskByRef(evTaskId);
+          const candOwner = candidate ? authoritativeTaskProjectId(candidate, getEffectiveSnapshot(candidate).snapshot) : "";
+          if (candidate && (!candOwner || candOwner === evProjectId)) targetTask = candidate;
+        }
+      } else {
+        targetTask = findTaskByRef(evTaskId);
+      }
+    }
     if (!targetTask && !evTaskId) {
       const proj = evProjectId ? projects.find((p) => p.id === evProjectId) : findActiveProject();
       targetTask = proj?.tasks.find((t) => t.kind === "live") || null;
@@ -14280,11 +15187,63 @@
       const ownerId = taskOwnerProjectId(targetTask);
       if (ownerId && ownerId !== evProjectId) return;
     }
+    const evKindCheck = ev.kind || ev.msg_kind || "";
+    const evMetaCheck = ev.meta && typeof ev.meta === "object" ? ev.meta : {};
+    if (evKindCheck === "artifact_accepted") {
+      if (!evTaskId || resolveTaskRef(targetTask) !== evTaskId) return;
+      const markAcceptedLocal = (snap) => {
+        if (!snap?.task) return;
+        snap.task.status = "accepted";
+        snap.task.collectReady = false;
+        snap.task.stage = { ...(snap.task.stage || {}), label: "已验收", phase: "accepted" };
+        snap.task.finalApproval = { ...(snap.task.finalApproval || {}), state: "approved" };
+        snap.task.historyVerification = {
+          ...(snap.task.historyVerification || {}),
+          historicalAccepted: true,
+          current: snap.task.historyVerification?.current === "needs_verification" ? "needs_verification" : "accepted",
+        };
+      };
+      if (!applyLiveTerminal(targetTask, "accepted", "已验收")) {
+        targetTask.status = "done";
+        targetTask.confirmedTerminal = "done";
+        targetTask.acceptanceState = "accepted_verified";
+        targetTask.statusNote = "已验收";
+      }
+      const hS = historicalSnapshots.get(evTaskId);
+      const lS = liveSnapshots.get(evTaskId);
+      const pS = window.SANYUAN_SAMPLE?.task?.id === evTaskId ? window.SANYUAN_SAMPLE : null;
+      markAcceptedLocal(hS);
+      markAcceptedLocal(lS);
+      markAcceptedLocal(pS);
+      const seedSnap = hS || lS || pS;
+      if (seedSnap) {
+        if (!historicalSnapshots.has(evTaskId)) {
+          cacheHistoricalSnapshot(evTaskId, seedSnap);
+        }
+        if (seedSnap?.task?.dispatchPool?.mode === "dynamic_pool") {
+          syncDynamicPoolChatEvents(targetTask, seedSnap, seedSnap.task.dispatchPool, classifyTaskAcceptance(seedSnap));
+        }
+      }
+      activeLiveTaskRefs.delete(evTaskId);
+      liveSnapshots.delete(evTaskId);
+      globalPendingApprovals = Array.isArray(globalPendingApprovals)
+        ? globalPendingApprovals.filter((item) => item?.taskRef !== evTaskId)
+        : [];
+      if (modalFinalTaskRef && modalFinalTaskRef === evTaskId) {
+        closeApprovalModal();
+      }
+      renderSidebarTree();
+      if (activeView === "task" && findActiveTask() === targetTask) {
+        renderActiveWorkspace();
+      }
+      void loadHistoricalSnapshot(targetTask, { allowPrimary: true });
+      void loadTaskConclusions(targetTask);
+      void refreshStageCacheMeter();
+      return;
+    }
     if (ingestChatRecord(targetTask, ev) && activeView === "task" && findActiveTask() === targetTask) {
       renderActiveWorkspace();
     }
-    const evKindCheck = ev.kind || ev.msg_kind || "";
-    const evMetaCheck = ev.meta && typeof ev.meta === "object" ? ev.meta : {};
     const evTextLen = String(ev.text ?? ev.body ?? "").length;
     const evMsgId = evMetaCheck.messageId ?? evMetaCheck.msgId ?? null;
     if (evKindCheck === "controlled_op_readback" || evKindCheck === "readback_recorded") {
@@ -14493,5 +15452,6 @@
   void loadHostModes();
   void loadPendingDrafts();
   void loadOpsStatus();
+  void refreshStageCacheMeter();
   window.setTimeout(poll, 8000);
 })();

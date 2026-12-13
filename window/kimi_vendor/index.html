@@ -115,7 +115,7 @@
           <div class="sidebar-head">
             <div class="sidebar-brand">
               <span class="brand-mark todos-logo" aria-hidden="true"><svg class="icon"><use href="#icon-teamup-logo"></use></svg></span>
-              <strong>Team up</strong>
+              <strong>Team Up</strong>
             </div>
             <button class="button button-ghost sidebar-icon-btn" id="sidebar-collapse-btn" type="button" title="收起侧栏" aria-label="收起侧栏">
               <svg class="icon" aria-hidden="true"><use href="#icon-panel-left"></use></svg>
@@ -139,32 +139,6 @@
             </div>
           </div>
 
-          <div class="sidebar-nav-row">
-            <button class="sidebar-nav-btn" id="nav-quota-btn" type="button" aria-pressed="false">
-              <svg class="icon" aria-hidden="true"><use href="#icon-bar-chart"></use></svg>
-              <span>额度统计</span>
-              <span class="sidebar-quota-pill" id="sidebar-quota-pill" hidden></span>
-            </button>
-            <button class="sidebar-nav-btn" id="nav-ops-btn" type="button" aria-controls="workbench-ops-drawer" aria-expanded="false">
-              <svg class="icon" aria-hidden="true"><use href="#icon-activity"></use></svg>
-              <span>运行状态</span>
-              <span class="sidebar-ops-pill" id="sidebar-ops-pill" hidden></span>
-            </button>
-            <button class="sidebar-nav-btn" id="nav-analytics-btn" type="button" aria-controls="workbench-analytics-drawer" aria-expanded="false">
-              <svg class="icon" aria-hidden="true"><use href="#icon-bar-chart"></use></svg>
-              <span>数据洞察</span>
-            </button>
-            <button class="sidebar-nav-btn" id="nav-archived-btn" type="button" aria-controls="workbench-archive-drawer" aria-expanded="false">
-              <svg class="icon" aria-hidden="true"><use href="#icon-inbox"></use></svg>
-              <span>已归档任务</span>
-              <span class="sidebar-pill" id="sidebar-archive-count">0</span>
-            </button>
-            <button class="sidebar-nav-btn" id="nav-approvals-btn" type="button" aria-controls="workbench-approvals-drawer" aria-expanded="false">
-              <svg class="icon" aria-hidden="true"><use href="#icon-shield-check"></use></svg>
-              <span>审批记录</span>
-            </button>
-          </div>
-
           <div class="sidebar-body">
             <div class="sidebar-pending-wrap" id="sidebar-pending-wrap" hidden>
               <button class="task-nav-item" id="nav-pending-drafts-btn" type="button" aria-controls="workbench-drafts-drawer" aria-expanded="false">
@@ -180,21 +154,54 @@
               </button>
             </div>
             <div class="project-tree" id="project-tree" role="tree" aria-label="项目与任务列表"></div>
+            <button class="sidebar-nav-btn sidebar-archive-row" id="nav-archived-btn" type="button" aria-controls="workbench-archive-drawer" aria-expanded="false">
+              <svg class="icon" aria-hidden="true"><use href="#icon-clock"></use></svg>
+              <span>历史与归档</span>
+              <span class="sidebar-pill" id="sidebar-archive-count">0</span>
+            </button>
           </div>
 
-          <div class="sidebar-foot">
-            <button class="sidebar-foot-btn" id="rail-sessions" type="button" title="成员与连接" aria-controls="workbench-sessions-drawer" aria-expanded="false">
+          <nav class="sidebar-nav-row" aria-label="工作台常用入口">
+            <div class="sidebar-section-label">工作台</div>
+            <button class="sidebar-nav-btn" id="rail-sessions" type="button" title="成员与连接" aria-controls="workbench-sessions-drawer" aria-expanded="false">
               <svg class="icon" aria-hidden="true"><use href="#icon-users-round"></use></svg>
-              <span>成员</span>
+              <span>成员与模型</span>
               <span class="rail-badge" id="rail-sessions-badge" hidden></span>
             </button>
-            <button class="sidebar-foot-btn" id="rail-review" type="button" title="代码改动" aria-controls="workbench-review" aria-expanded="false">
-              <svg class="icon" aria-hidden="true"><use href="#icon-git-compare"></use></svg>
-              <span>改动</span>
+            <button class="sidebar-nav-btn" id="nav-analytics-btn" type="button" aria-controls="workbench-analytics-drawer" aria-expanded="false">
+              <svg class="icon" aria-hidden="true"><use href="#icon-bar-chart"></use></svg>
+              <span>用量与缓存</span>
             </button>
-            <button class="sidebar-foot-btn is-icon-only" id="rail-theme" type="button" title="切换深浅色" aria-label="切换深浅色" aria-pressed="false">
-              <svg class="icon" aria-hidden="true"><use href="#icon-moon" id="rail-theme-icon"></use></svg>
+            <button class="sidebar-nav-btn" id="nav-quota-btn" type="button" aria-pressed="false">
+              <svg class="icon" aria-hidden="true"><use href="#icon-sliders"></use></svg>
+              <span>额度统计</span>
+              <span class="sidebar-quota-pill" id="sidebar-quota-pill" hidden></span>
             </button>
+            <button class="sidebar-nav-btn" id="nav-ops-btn" type="button" aria-controls="workbench-ops-drawer" aria-expanded="false">
+              <svg class="icon" aria-hidden="true"><use href="#icon-activity"></use></svg>
+              <span>运行状态</span>
+              <span class="sidebar-ops-pill" id="sidebar-ops-pill" hidden></span>
+            </button>
+            <button class="sidebar-nav-btn" id="nav-approvals-btn" type="button" aria-controls="workbench-approvals-drawer" aria-expanded="false">
+              <svg class="icon" aria-hidden="true"><use href="#icon-shield-check"></use></svg>
+              <span>审批记录</span>
+            </button>
+          </nav>
+
+          <div class="sidebar-foot">
+            <div class="u1-user-chip">
+              <span class="u1-user-avatar" aria-hidden="true">我</span>
+              <strong class="u1-user-name">我的空间</strong>
+            </div>
+            <div class="sidebar-foot-actions">
+              <button class="sidebar-foot-btn is-icon-only" id="rail-review" type="button" title="代码改动与审查" aria-label="代码改动与审查" aria-controls="workbench-review" aria-expanded="false">
+                <svg class="icon" aria-hidden="true"><use href="#icon-git-compare"></use></svg>
+              </button>
+              <button class="sidebar-foot-btn is-icon-only" id="rail-theme" type="button" title="切换深浅色" aria-label="切换深浅色" aria-pressed="false">
+                <svg class="icon" aria-hidden="true"><use href="#icon-moon" id="rail-theme-icon"></use></svg>
+                <span class="sr-only" id="rail-theme-label">深色</span>
+              </button>
+            </div>
           </div>
         </aside>
 
@@ -204,15 +211,12 @@
 
         <div class="todos-split" id="todos-split">
           <section class="todos-chat-pane" id="todos-chat-pane" aria-label="任务对话">
-            <div class="pane-header">
+            <div class="pane-header u1-chat-bar">
               <div class="pane-title-group">
                 <button class="button button-ghost sidebar-icon-btn" id="sidebar-expand-btn" type="button" title="展开侧栏" aria-label="展开侧栏" hidden>
                   <svg class="icon" aria-hidden="true"><use href="#icon-panel-left"></use></svg>
                 </button>
                 <span class="pane-project-tag" id="chat-project-tag"></span>
-                <h2 id="chat-task-title">新任务</h2>
-                <button class="button button-ghost" id="chat-rename-btn" type="button" aria-label="重命名任务" hidden>重命名</button>
-                <span class="conc-pill chat-archived-badge" id="chat-archived-badge" hidden>已归档</span>
               </div>
               <div class="pane-header-actions">
                 <button class="button button-secondary mobile-pane-toggle" id="mobile-pane-toggle" type="button" aria-pressed="false">
@@ -220,69 +224,77 @@
                   <span>看板</span>
                 </button>
                 <span class="sse-status-pill" id="sse-status-pill" role="status" hidden></span>
-                <button class="button button-ghost" id="chat-brief-btn" type="button" aria-expanded="false" aria-controls="chat-brief-panel" title="查看零模型调用进展简报">看简报</button>
                 <button class="button button-primary" id="chat-reaccept-btn" type="button" hidden>重新发起终验</button>
-              <button class="button button-ghost" id="chat-cancel-btn" type="button" hidden>终止任务</button>
+                <button class="button button-ghost" id="chat-cancel-btn" type="button" hidden>终止任务</button>
                 <button class="button button-ghost" id="chat-compare-btn" type="button" aria-controls="workbench-blueprint-drawer" aria-expanded="false" hidden>
                   <span>方案对比</span>
                 </button>
                 <button class="button button-ghost" id="chat-bakeoff-btn" type="button" hidden>
                   <span>比稿汇总</span>
                 </button>
-                <button class="button button-ghost" id="chat-diff-btn" type="button" hidden>
+                <button class="button button-ghost" id="chat-diff-btn" type="button" title="查看改动" aria-label="查看改动" hidden>
                   <svg class="icon" aria-hidden="true"><use href="#icon-git-compare"></use></svg>
                   <span>查看改动</span>
                 </button>
               </div>
             </div>
 
+            <div class="chat-topic-header" id="chat-topic-header">
+              <div class="chat-topic-main">
+                <div class="chat-topic-title-row">
+                  <h2 id="chat-task-title">新任务</h2>
+                  <button class="button button-ghost chat-rename-inline" id="chat-rename-btn" type="button" aria-label="重命名任务" hidden>重命名</button>
+                  <span class="conc-pill chat-archived-badge" id="chat-archived-badge" hidden>已归档</span>
+                </div>
+                <div class="chat-topic-sub">
+                  <span class="chat-status-dot" id="chat-status-dot" aria-hidden="true"></span>
+                  <span class="chat-status-text" id="chat-status-text">准备就绪</span>
+                  <span class="chat-topic-sep" aria-hidden="true">·</span>
+                  <button class="chat-brief-link" id="chat-brief-btn" type="button" aria-expanded="false" aria-controls="chat-brief-panel" title="查看零模型调用进展简报">
+                    <span>看简报</span>
+                    <svg class="icon" aria-hidden="true"><use href="#icon-chevron-right"></use></svg>
+                  </button>
+                </div>
+              </div>
+              <button class="chat-roster-btn" id="chat-roster-btn" type="button" title="查看成员分工与连接" aria-controls="workbench-sessions-drawer" aria-expanded="false">
+                <span class="chat-roster-avatars" id="chat-roster-avatars" aria-hidden="true"></span>
+                <span class="chat-roster-label">分工</span>
+                <svg class="icon" aria-hidden="true"><use href="#icon-chevron-down"></use></svg>
+              </button>
+            </div>
+
             <div class="v4-pause-banner" id="v4-pause-banner" role="alert" hidden></div>
             <div class="v4-conn-banner" id="v4-conn-banner" role="status" hidden></div>
             <section class="chat-brief-panel" id="chat-brief-panel" aria-label="任务进展简报" hidden></section>
-            <section class="chat-decision-strip" id="chat-decision-strip" aria-label="待拍板事项" hidden></section>
 
             <div class="workbench-stream" id="workbench-stream">
-              <div class="task-empty-halo" id="task-empty-halo" hidden>
-                <svg class="orbital-svg" viewBox="0 0 500 330" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-                  <defs>
-                    <linearGradient id="teamup-orb-g1" x1="80" y1="40" x2="420" y2="280" gradientUnits="userSpaceOnUse">
-                      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.34"/>
-                      <stop offset="50%" stop-color="#8b5cf6" stop-opacity="0.16"/>
-                      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.30"/>
-                    </linearGradient>
-                    <linearGradient id="teamup-orb-g2" x1="420" y1="60" x2="80" y2="260" gradientUnits="userSpaceOnUse">
-                      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
-                      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.12"/>
-                      <stop offset="100%" stop-color="#a855f7" stop-opacity="0.28"/>
-                    </linearGradient>
-                    <radialGradient id="teamup-orb-core" cx="50%" cy="50%" r="50%">
-                      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.22"/>
-                      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
-                    </radialGradient>
-                  </defs>
-
-                  <circle cx="250" cy="158" r="138" fill="url(#teamup-orb-core)"/>
-                  <!-- Outer & middle orbital rings -->
-                  <g class="orbit-ring-slow">
-                    <circle cx="250" cy="158" r="132" stroke="url(#teamup-orb-g1)" stroke-width="1" stroke-dasharray="4 7"/>
-                    <circle cx="382" cy="158" r="4.5" fill="#6366f1" fill-opacity="0.72" class="node-pulse"/>
-                    <circle cx="184" cy="44" r="3.8" fill="#8b5cf6" fill-opacity="0.72" class="node-pulse d2"/>
-                    <circle cx="184" cy="272" r="3.8" fill="#38bdf8" fill-opacity="0.75" class="node-pulse d3"/>
-                  </g>
-                  <g class="orbit-ring-rev">
-                    <circle cx="250" cy="158" r="92" stroke="url(#teamup-orb-g2)" stroke-width="1.15"/>
-                    <circle cx="158" cy="158" r="4" fill="#38bdf8" fill-opacity="0.78" class="node-pulse d2"/>
-                    <circle cx="296" cy="78" r="3.5" fill="#a855f7" fill-opacity="0.74" class="node-pulse"/>
-                    <circle cx="296" cy="238" r="3.5" fill="#4f46e5" fill-opacity="0.74" class="node-pulse d3"/>
-                  </g>
-                  <!-- Subtle tilted orbital arc -->
-                  <ellipse cx="250" cy="158" rx="176" ry="62" transform="rotate(-14 250 158)" stroke="url(#teamup-orb-g1)" stroke-width="1"/>
-                  <ellipse cx="250" cy="158" rx="176" ry="62" transform="rotate(14 250 158)" stroke="url(#teamup-orb-g2)" stroke-width="0.9" stroke-opacity="0.7"/>
-                </svg>
-
+              <div class="task-empty-halo u1-empty-canvas" id="task-empty-halo" hidden>
+                <div class="u1-empty-ribbon" aria-hidden="true">
+                  <svg viewBox="0 0 640 160" fill="none" xmlns="http://www.w3.org/2000/svg">
+                    <defs>
+                      <linearGradient id="u1-ribbon-a" x1="0" y1="80" x2="640" y2="80" gradientUnits="userSpaceOnUse">
+                        <stop offset="0%" stop-color="#38bdf8" stop-opacity="0"/>
+                        <stop offset="30%" stop-color="#38bdf8" stop-opacity="0.45"/>
+                        <stop offset="52%" stop-color="#5145d9" stop-opacity="0.65"/>
+                        <stop offset="75%" stop-color="#a855f7" stop-opacity="0.45"/>
+                        <stop offset="100%" stop-color="#e879f9" stop-opacity="0"/>
+                      </linearGradient>
+                      <linearGradient id="u1-ribbon-b" x1="0" y1="80" x2="640" y2="80" gradientUnits="userSpaceOnUse">
+                        <stop offset="0%" stop-color="#22d3ee" stop-opacity="0"/>
+                        <stop offset="28%" stop-color="#6366f1" stop-opacity="0.40"/>
+                        <stop offset="56%" stop-color="#c084fc" stop-opacity="0.52"/>
+                        <stop offset="100%" stop-color="#c084fc" stop-opacity="0"/>
+                      </linearGradient>
+                    </defs>
+                    <path d="M0 84 C140 28 240 132 340 76 C430 26 520 124 640 78" stroke="url(#u1-ribbon-a)" stroke-width="2"/>
+                    <path d="M0 92 C150 40 250 120 345 80 C435 42 525 112 640 84" stroke="url(#u1-ribbon-a)" stroke-width="1.4" stroke-opacity="0.72"/>
+                    <path d="M0 74 C135 128 238 36 336 86 C428 134 522 40 640 82" stroke="url(#u1-ribbon-b)" stroke-width="1.8"/>
+                    <path d="M0 66 C155 116 250 46 348 84 C440 118 530 52 640 76" stroke="url(#u1-ribbon-b)" stroke-width="1.1" stroke-opacity="0.65"/>
+                  </svg>
+                </div>
                 <div class="orbital-center">
-                  <div class="orbital-emblem"><svg class="icon" aria-hidden="true"><use href="#icon-teamup-logo"></use></svg></div>
-                  <div class="orbital-title">Team up</div>
+                  <div class="orbital-title">今天，想和团队做点什么？</div>
+                  <p class="u1-empty-sub">输入目标或 <code>@成员</code>，主控会按复杂度自动路由或先只读讨论</p>
                 </div>
               </div>
 
@@ -290,11 +302,13 @@
                   aria-live="polite" aria-relevant="additions" hidden></ol>
             </div>
 
+            <section class="chat-decision-strip" id="chat-decision-strip" aria-label="待拍板事项" hidden></section>
+
             <section class="workbench-composer todos-composer" aria-label="发布需求或补充要求">
               <form id="teamup-draft" novalidate>
                 <div class="draft-chat">
-                  <label class="sr-only" for="draft-message">说下想做什么，主控会按复杂度自动规划分工（说「先讨论」可先只读探讨）</label>
-                  <textarea id="draft-message" maxlength="2400" rows="2" placeholder="说下想做什么，主控会按复杂度自动规划分工（说「先讨论」可先只读探讨）…"></textarea>
+                  <label class="sr-only" for="draft-message">补充想法，或 @ 一位成员</label>
+                  <textarea id="draft-message" maxlength="2400" rows="2" placeholder="补充想法，或 @ 一位成员…"></textarea>
                   <p id="draft-status" role="status" aria-live="polite"></p>
                   <button id="draft-mode-help" class="button button-secondary" type="button" hidden>检查成员执行方式</button>
                 </div>
@@ -308,14 +322,15 @@
                         <option value="bakeoff">多端比稿</option>
                       </select>
                     </div>
-                    <label class="lead-pill-ctrl" title="由谁统筹全局">
-                      <span>总负责</span>
+                    <button class="u1-composer-icon-btn" id="composer-mention-btn" type="button" title="提及成员 (@)" aria-label="提及成员">@</button>
+                    <label class="lead-pill-ctrl u1-subtle-pill" title="由谁统筹全局">
+                      <span class="sr-only">总负责</span>
                       <select id="lead-select" aria-label="总负责端">
                         <option value="antigravity" selected>Antigravity</option>
                         <option value="codex">Codex</option>
                       </select>
                     </label>
-                    <div class="approval-tier-control">
+                    <div class="approval-tier-control u1-subtle-pill">
                       <label class="sr-only" for="composer-artifact-type">交付物类型</label>
                       <select id="composer-artifact-type" class="approval-tier-select" title="交付物类型" aria-label="交付物类型">
                         <option value="code" selected>代码改动</option>
@@ -325,11 +340,10 @@
                         <option value="controlled_op">受控操作</option>
                       </select>
                     </div>
-                    <div class="approval-tier-control">
-                      <svg class="icon" aria-hidden="true"><use href="#icon-shield-alert"></use></svg>
+                    <div class="approval-tier-control u1-subtle-pill">
                       <label class="sr-only" for="approval-tier">确认方式</label>
                       <select id="approval-tier" class="approval-tier-select" title="确认方式">
-                        <option value="auto">常规自动 · 关键确认</option>
+                        <option value="auto">关键确认</option>
                         <option value="strict">每步都问我</option>
                         <option value="turbo">尽量自动</option>
                       </select>
@@ -363,9 +377,9 @@
                   </div>
                   <div class="draft-submit">
                     <button class="button button-ghost" id="draft-new-copy" type="button" hidden>再跑一次</button>
-                    <button class="button workbench-primary" id="composer-send" type="submit" aria-label="发送">
+                    <button class="button workbench-primary u1-send-circle" id="composer-send" type="submit" aria-label="发送" title="发送">
                       <svg class="icon" aria-hidden="true"><use href="#icon-send"></use></svg>
-                      <span>发送</span>
+                      <span class="sr-only">发送</span>
                     </button>
                   </div>
                 </div>
@@ -376,7 +390,7 @@
           <div class="todos-splitter" id="todos-splitter" role="separator" aria-orientation="vertical" aria-label="调整对话与看板宽度（双击恢复默认）" aria-valuemin="26" aria-valuemax="62" aria-valuenow="42" tabindex="0"></div>
 
           <section class="todos-board-pane" id="todos-board-pane" aria-label="任务进度">
-            <div class="pane-header board-toolbar">
+            <div class="pane-header board-toolbar u1-right-tabs">
               <div class="board-toolbar-left">
                 <button class="button button-ghost mobile-pane-toggle" id="mobile-back-chat-btn" type="button">
                   <svg class="icon" aria-hidden="true"><use href="#icon-message-square-text"></use></svg>
@@ -386,69 +400,103 @@
                   <svg class="icon" aria-hidden="true"><use href="#icon-panel-left"></use></svg>
                   <span>返回对话</span>
                 </button>
-                <span class="board-heading">
+                <span class="board-heading sr-only">
                   <svg class="icon" aria-hidden="true"><use href="#icon-kanban"></use></svg>
                   <strong>任务进度</strong>
                 </span>
-                <div class="board-view-switch" id="board-view-switch" role="group" aria-label="任务进度视图">
+                <div class="board-view-switch u1-tab-bar" id="board-view-switch" role="group" aria-label="任务工作区视图">
+                  <button class="board-view-pill" type="button" data-board-view="result" aria-pressed="false">
+                    <span>成果</span>
+                  </button>
                   <button class="board-view-pill is-active" type="button" data-board-view="kanban" aria-pressed="true">
-                    <svg class="icon" aria-hidden="true"><use href="#icon-kanban"></use></svg>
                     <span>看板</span>
                   </button>
                   <button class="board-view-pill" type="button" data-board-view="gantt" aria-pressed="false">
-                    <svg class="icon" aria-hidden="true"><use href="#icon-gantt"></use></svg>
                     <span>甘特图</span>
                   </button>
-                </div>
-                <div class="origin-filter" role="group" aria-label="运行环境筛选">
-                  <button class="filter-pill is-active" type="button" data-origin="all" aria-pressed="true">全部</button>
-                  <button class="filter-pill" type="button" data-origin="desktop" aria-pressed="false">桌面</button>
-                  <button class="filter-pill" type="button" data-origin="cli" aria-pressed="false">CLI</button>
+                  <button class="board-view-pill" type="button" data-board-view="diff" aria-pressed="false">
+                    <span>改动</span>
+                  </button>
                 </div>
               </div>
               <div class="board-toolbar-right">
-                <button class="button button-ghost board-theme-btn" id="board-theme-btn" type="button" title="切换深浅色主题" aria-pressed="false">
+                <button class="button button-ghost board-theme-btn" id="board-theme-btn" type="button" title="切换深浅色主题" aria-label="切换深浅色主题" aria-pressed="false">
                   <svg class="icon" aria-hidden="true"><use href="#icon-moon" id="board-theme-icon"></use></svg>
                   <span id="board-theme-label">深色</span>
                 </button>
-                <button class="button button-ghost" id="board-fullscreen-btn" type="button" aria-pressed="false">
+                <button class="button button-ghost" id="board-fullscreen-btn" type="button" aria-pressed="false" title="全屏查看" aria-label="全屏查看">
                   <svg class="icon" aria-hidden="true"><use href="#icon-maximize-2"></use></svg>
                   <span>全屏</span>
                 </button>
               </div>
             </div>
 
-            <div class="workbench-filter-bar" id="workbench-filter-bar" hidden></div>
+            <div class="board-stage-frame" id="board-stage-frame">
+              <div class="board-subtools" id="board-subtools">
+                <span class="board-progress-summary" id="board-progress-summary">暂无派工</span>
+                <div class="board-subtools-right">
+                  <div class="origin-filter" role="group" aria-label="运行环境筛选">
+                    <button class="filter-pill is-active" type="button" data-origin="all" aria-pressed="true">全部</button>
+                    <button class="filter-pill" type="button" data-origin="desktop" aria-pressed="false">桌面</button>
+                    <button class="filter-pill" type="button" data-origin="cli" aria-pressed="false">CLI</button>
+                  </div>
+                </div>
+              </div>
 
-            <div class="todos-columns" id="todos-columns">
-              <div class="kanban-col" data-col="backlog">
-                <div class="kanban-col-head">
-                  <span class="col-dot is-backlog" aria-hidden="true"></span>
-                  <h3>待开始</h3>
-                  <span class="col-count" id="kanban-count-backlog">0</span>
+              <div class="workbench-filter-bar" id="workbench-filter-bar" hidden></div>
+
+              <div class="u1-result-view" id="todos-result-view" role="region" aria-label="任务成果与结论" hidden></div>
+
+              <div class="todos-columns" id="todos-columns">
+                <div class="kanban-col" data-col="backlog">
+                  <div class="kanban-col-head">
+                    <span class="col-dot is-backlog" aria-hidden="true"></span>
+                    <h3>待开始</h3>
+                    <span class="col-count" id="kanban-count-backlog">0</span>
+                  </div>
+                  <div class="kanban-col-body" id="kanban-col-backlog"></div>
                 </div>
-                <div class="kanban-col-body" id="kanban-col-backlog"></div>
-              </div>
-              <div class="kanban-col" data-col="executing">
-                <div class="kanban-col-head">
-                  <span class="col-dot is-executing" aria-hidden="true"></span>
-                  <h3>进行中</h3>
-                  <span class="col-count" id="kanban-count-executing">0</span>
+                <div class="kanban-col" data-col="executing">
+                  <div class="kanban-col-head">
+                    <span class="col-dot is-executing" aria-hidden="true"></span>
+                    <h3>进行中</h3>
+                    <span class="col-count" id="kanban-count-executing">0</span>
+                  </div>
+                  <div class="kanban-col-body" id="kanban-col-executing"></div>
                 </div>
-                <div class="kanban-col-body" id="kanban-col-executing"></div>
-              </div>
-              <div class="kanban-col" data-col="review">
-                <div class="kanban-col-head">
-                  <span class="col-dot is-review" id="kanban-dot-review" aria-hidden="true"></span>
-                  <h3 id="kanban-title-review">待确认</h3>
-                  <span class="col-count" id="kanban-count-review">0</span>
+                <div class="kanban-col" data-col="review">
+                  <div class="kanban-col-head">
+                    <span class="col-dot is-review" id="kanban-dot-review" aria-hidden="true"></span>
+                    <h3 id="kanban-title-review">待确认</h3>
+                    <span class="col-count" id="kanban-count-review">0</span>
+                  </div>
+                  <div class="kanban-col-body" id="kanban-col-review"></div>
                 </div>
-                <div class="kanban-col-body" id="kanban-col-review"></div>
               </div>
+
+              <div class="gantt-view" id="todos-gantt" role="region" aria-label="项目甘特图" hidden></div>
+              <div class="u1-diff-view" id="todos-diff-view" role="region" aria-label="本轮改动概览" hidden></div>
+              <div class="gantt-tooltip" id="gantt-tooltip" role="tooltip" hidden></div>
             </div>
 
-            <div class="gantt-view" id="todos-gantt" role="region" aria-label="项目甘特图" hidden></div>
-            <div class="gantt-tooltip" id="gantt-tooltip" role="tooltip" hidden></div>
+            <div class="board-stage-foot" id="board-stage-foot">
+              <button class="u1-stage-stepper" id="stage-stepper" type="button" title="查看任务进展简报" aria-controls="chat-brief-panel" aria-expanded="false">
+                <span class="u1-step is-now" data-step="decide" aria-current="step"><i class="u1-step-dot" aria-hidden="true"></i>拍板</span>
+                <i class="u1-step-line" aria-hidden="true"></i>
+                <span class="u1-step" data-step="execute"><i class="u1-step-dot" aria-hidden="true"></i>执行</span>
+                <i class="u1-step-line" aria-hidden="true"></i>
+                <span class="u1-step" data-step="review"><i class="u1-step-dot" aria-hidden="true"></i>复核</span>
+                <i class="u1-step-line" aria-hidden="true"></i>
+                <span class="u1-step" data-step="accept"><i class="u1-step-dot" aria-hidden="true"></i>验收</span>
+              </button>
+              <button class="u1-cache-meter-btn" id="stage-cache-meter" type="button" title="查看真实逐调用缓存账本" aria-controls="workbench-analytics-drawer" aria-expanded="false">
+                <span class="u1-cache-ring is-empty" id="stage-cache-ring" aria-hidden="true"></span>
+                <span class="u1-cache-label">缓存</span>
+                <strong class="u1-cache-rate" id="stage-cache-rate">暂无</strong>
+                <small class="u1-cache-cover" id="stage-cache-cover">覆盖 0/0</small>
+                <svg class="icon" aria-hidden="true"><use href="#icon-chevron-right"></use></svg>
+              </button>
+            </div>
           </section>
 
           <aside class="workbench-panel workbench-drawer workbench-sessions-drawer" id="workbench-sessions-drawer" aria-labelledby="teamup-sessions-title" hidden>
