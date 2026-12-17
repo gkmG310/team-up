@@ -54,19 +54,32 @@
 - [x] **`v0.6.4`**（`refs/tags/v0.6.4` / `main` `5055dff`，Codex R3 APPROVED `fd0576f`）
   - **守护进程级原生系统提示音（Plan A）**：新增零依赖异步非阻塞 `src/teamupd/sound_notify.py` 挂接 `TeamUpApp._on_store_event`，在工作台未打开或最小化时也能原生播报——进入待合并验收（`ready_to_accept`）播放 `SystemAsterisk`（`ready`），整单失败 / `strict` 待批准 / 评审阻断（`review_blocked`）/ Turbo 自动合入冲突（`autoAcceptError`）播放 `SystemExclamation`（`attention`），其余事件静默。
   - **防抖、节流与优先级保护**：单后台守护线程单槽播放，支持 `3.0s` 同任务同类冷却、`0.8s` 全局最小间隔、已消费 `ready` 后短窗内 `attention` 自动延迟至剩余间隔补播（无需第三条事件）、待播 `attention` 防 `ready` 覆盖、`close()` 即时唤醒丢弃及 `TEAMUP_SOUND_NOTIFY=0` 开关；`TeamUpApp` 默认 `sound_notifier=None` 保持单测完全静默。
-- [x] **`v0.6.5`**（`refs/tags/v0.6.5` / `main`）
-  - **OpenCode Desktop `v2.6.1+` Windows CLI 探测热修**：`OpenCodeAdapter.discover_exe` 新增优先探测 `%LOCALAPPDATA%\Programs\ai.opencode.desktop\opencode-cli.exe`（新版安装位置），保留 `.opencode/bin/opencode.exe` 最高优先级及旧版 `resources/opencode-cli.exe` 回退，修复 OpenCode Desktop 自动升级后掉线问题。
+- [x] **`v0.6.5`**（`refs/tags/v0.6.5` / `main`，Codex R2 APPROVED `7d464df`）
+  - **OpenCode Desktop `v2.6.1+` Windows CLI 探测热修**：`OpenCodeAdapter.discover_exe` 新增优先探测 `%LOCALAPPDATA%\Programs\ai.opencode.desktop\opencode-cli.exe`（新版安装位置，仅接受绝对 `LOCALAPPDATA` 路径），保留 `.opencode/bin/opencode.exe` 最高优先级及旧版 `resources/opencode-cli.exe` 回退，修复 OpenCode Desktop 自动升级后掉线问题。
   - **双语开源主页刷新**：新增 `README.md` / `README.en.md` 与 `2x` HiDPI 脱敏工作台截图（默认欢迎页、多端并行看板、独立对抗审查），同步 `test_open_source_docs_refreshed` 版本锚点。
 
 ---
 
-## 二、后续跟踪项（非阻塞技术债）
+## 二、下一阶段工程演进路线（`v0.7.x` 待办）
+
+- [ ] **E1. 守护进程无中断优雅换版与失败自回滚（`drain-then-reload`）**
+  - 收到升级/重载信号后停止认领新卡片，等当前在跑卡片全部自然落盘再原地换版重启（沿用原端口与会话平滑重连）；新版启动连续失败自动退回上一稳定版；开机自启时同步用户登录环境 `PATH`，根治自启后找不到 CLI 问题。
+- [ ] **E2. 仓库防腐烂门禁、垂线架构地图与巨型单文件拆分**
+  - 建立仓库内置轻量静态门禁（自动拦截文档死链、中英文 `README` 脱节、无主过程文档与 AI 波次编号噪音注释）与 `deslop` 审查准入清单；补齐 `docs/architecture.md` 垂线索引表（Agent 查图直达源码），并按职责逐步拆分 `store.py`、`workers.py`、`workbench.js` 等巨型单文件。
+- [ ] **E3. SSE 零丢帧水位接缝与取消双事实围栏**
+  - 前端与观察者切为「先订阅缓冲增量 → 再拉历史取水位 `H` → 仅放行 `seq > H`」消除断线/刷新丢帧；强化取消/重试的 `dispatchId` 双事实围栏与输入指纹幂等，防止高频并发下旧回合迟到事件串台。
+- [ ] **E4. 跨端交接与评审「首行结论 + 按需展开」上下文预算协议**
+  - 在热交接（`handoff`）、`reviewCommittee` 复审上下文与 `task inspect` 回包中统一「首行写结论 + 超长按预算截断 + 按需取全文」契约，降低多轮返工与跨端协作的 Token 消耗与上下文膨胀。
+
+---
+
+## 三、后续跟踪项（非阻塞技术债）
 
 - 暂无未结技术债（`prepare_worktree` 返回前取消路径补记已随 `v0.6.3` 清零）。
 
 ---
 
-## 三、已裁剪项说明（奥卡姆剃刀）
+## 四、已裁剪项说明（奥卡姆剃刀）
 
 - ~~`providerSwitch`（工作台在线切换外部 CLI 上游 Provider）~~：已从路线图移除，上游 Provider 与密钥统一由用户现有 `cc-switch` 管理，Team Up 专注多端熔断与健康路由。
 - ~~`MicroVM / 容器级强隔离运行时`~~：已从路线图移除，Team Up 锚定 Orca 同款本机 A 级定位（Git worktree + 写域门禁 + 原生 CLI 只读沙箱），避免破坏本机 CLI 登录与依赖联结。
@@ -74,7 +87,7 @@
 
 ---
 
-## 四、已收口升级归档（`U1` → `v0.6.0`）
+## 五、已收口升级归档（`U1` → `v0.6.0`）
 
 - [x] **U1. 工作台交互与布局升级（已合并发版至 `v0.6.0`）**
   - **验收与基线**：Slice 1（`89947aa`，Codex R3 APPROVED）与 Slice 2（`47de739`，Codex R7 APPROVED，113/113 自动化与隔离 Chromium 实测通过）均已合入 `release/v0.6.0` 并发布上线。
