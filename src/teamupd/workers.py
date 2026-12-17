@@ -1112,6 +1112,7 @@ class _OversizedJsonTracker:
 
     def __init__(self) -> None:
         self._stack: list[dict[str, Any]] = []
+        self._ignored_depth = 0
         self._fields: dict[tuple[str, ...], dict[str, Any]] = {}
         self.top_type: str | None = None
         self.quota_semantic = False
@@ -1169,7 +1170,7 @@ class _OversizedJsonTracker:
         self._escape_pending = False
         self._unicode_hex = None
         self._reset_string_capture()
-        if not self._stack:
+        if self._ignored_depth or not self._stack:
             return
         frame = self._stack[-1]
         if frame["kind"] == "{":
@@ -1294,7 +1295,7 @@ class _OversizedJsonTracker:
         token = "" if overflow else "".join(self._scalar_chars)
         self._scalar_chars = []
         self._scalar_overflow = False
-        if overflow:
+        if overflow or self._ignored_depth:
             return
         if not self._stack:
             return
@@ -1343,6 +1344,9 @@ class _OversizedJsonTracker:
 
     def _handle_struct(self, ch: str) -> None:
         if ch in "{[":
+            if self._ignored_depth:
+                self._ignored_depth += 1
+                return
             if not self._stack:
                 child_path: tuple[str, ...] | None = ()
             else:
@@ -1365,6 +1369,9 @@ class _OversizedJsonTracker:
                         frame["state"] = "comma"
                     else:
                         child_path = None
+            if len(self._stack) >= 4:
+                self._ignored_depth += 1
+                return
             self._stack.append({
                 "kind": ch,
                 "path": child_path,
@@ -1373,8 +1380,12 @@ class _OversizedJsonTracker:
             })
             return
         if ch in "}]":
-            if self._stack:
+            if self._ignored_depth:
+                self._ignored_depth -= 1
+            elif self._stack:
                 self._stack.pop()
+            return
+        if self._ignored_depth:
             return
         if ch == ":":
             if self._stack:
@@ -1719,6 +1730,7 @@ def _extract_provider_error_info(events: list[Any]) -> dict[str, Any]:
     """
     best: dict[str, Any] | None = None
     best_strength = 0
+    quota_fallback: dict[str, Any] | None = None
     for item in reversed(events):
         if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], dict):
             ev, pem_before = item
@@ -1781,6 +1793,16 @@ def _extract_provider_error_info(events: list[Any]) -> dict[str, Any]:
             or res_status in ("failed", "error")
             or (ev_type == "final" and bool(reason_kind) and reason_kind != "completed")
         )
+        is_quota_retry, quota_retry_ms = _extract_retry_quota_signal(ev)
+        if quota_fallback is None and is_quota_retry:
+            quota_fallback = {
+                "found": True,
+                "status_code": 429,
+                "retry_after_ms": quota_retry_ms,
+                "message": "",
+                "semantic_text": "model_rate_limited",
+                "fallback_name": "model_rate_limited",
+            }
         if not is_err_event:
             continue
 
@@ -1819,6 +1841,17 @@ def _extract_provider_error_info(events: list[Any]) -> dict[str, Any]:
             "fallback_name": fallback_name,
         }
         cand_strength = _provider_error_strength(cand)
+        if is_quota_retry and cand_strength < 2:
+            cand["status_code"] = 429
+            if cand["retry_after_ms"] is None:
+                cand["retry_after_ms"] = quota_retry_ms
+            cand["semantic_text"] = (
+                f"{cand['semantic_text']}\nmodel_rate_limited"
+                if cand["semantic_text"] else "model_rate_limited"
+            )
+            if not cand["fallback_name"]:
+                cand["fallback_name"] = "model_rate_limited"
+            cand_strength = _provider_error_strength(cand)
         if best is None or cand_strength > best_strength:
             chosen_ev = _redact_json_value(ev, pem_state={"in_pem": bool(pem_before)})
             cand["message"] = _provider_error_message(chosen_ev)
@@ -1834,6 +1867,8 @@ def _extract_provider_error_info(events: list[Any]) -> dict[str, Any]:
                 return best
     if best is not None:
         return best
+    if quota_fallback is not None:
+        return quota_fallback
     return {
         "found": False,
         "status_code": None,
@@ -1844,67 +1879,82 @@ def _extract_provider_error_info(events: list[Any]) -> dict[str, Any]:
     }
 
 
-def _quota_long_retry_ms(event: dict[str, Any]) -> int | None:
-    """Return retry delay (ms) for an explicit long-backoff 429 retry event, else None.
+def _extract_retry_quota_signal(obj: dict[str, Any]) -> tuple[bool, int | None]:
+    obj_type = str(obj.get("type") or obj.get("event") or "").strip().lower()
+    if obj_type in _TOOL_EVENT_TYPES:
+        return False, None
+    payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+    part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+    if (
+        str(payload.get("type") or "").strip().lower() in _TOOL_EVENT_TYPES
+        or str(part.get("type") or "").strip().lower() in _TOOL_EVENT_TYPES
+    ):
+        return False, None
 
-    Strictly ignores tool events so tool output quoting a 429 + retry payload never triggers early stop.
-    """
-    def _is_tool(obj: Any) -> bool:
-        if not isinstance(obj, dict):
-            return False
-        for key in ("type", "event"):
-            val = obj.get(key)
-            if isinstance(val, str) and val.strip().lower() in _TOOL_EVENT_TYPES:
-                return True
-        for nested_key in ("payload", "part"):
-            nested = obj.get(nested_key)
-            if isinstance(nested, dict):
-                val = nested.get("type")
-                if isinstance(val, str) and val.strip().lower() in _TOOL_EVENT_TYPES:
-                    return True
-        return False
+    projection = obj.get("projection") if isinstance(obj.get("projection"), dict) else {}
+    reason = obj.get("reason") if isinstance(obj.get("reason"), dict) else {}
+    if (
+        obj_type == "result"
+        and not obj.get("is_error")
+        and str(projection.get("status") or "").strip().lower() != "failed"
+    ) or (
+        obj_type in ("step_finish", "turn.completed", "final")
+        and str(reason.get("kind") or "").strip().lower() == "completed"
+    ):
+        return False, None
 
-    if _is_tool(event):
+    def _retry_ms(scope: dict[str, Any]) -> int | None:
+        for key in ("retryAfterMs", "retryDelayMs"):
+            retry_ms = _coerce_retry_ms(scope.get(key))
+            if retry_ms is not None:
+                return retry_ms
         return None
 
-    has_quota_marker = False
-    retry_values: list[int] = []
+    def _api_retry_signal(scope: dict[str, Any]) -> tuple[bool, int | None]:
+        meta = scope.get("_meta") if isinstance(scope.get("_meta"), dict) else {}
+        zcode = meta.get("zcode") if isinstance(meta.get("zcode"), dict) else {}
+        api_retry = zcode.get("apiRetry") if isinstance(zcode.get("apiRetry"), dict) else {}
+        if not api_retry:
+            return False, None
+        error = api_retry.get("error")
+        quota_hit = (
+            _coerce_http_status(api_retry.get("errorStatus")) == 429
+            or _coerce_http_status(api_retry.get("statusCode")) == 429
+            or (isinstance(error, str) and bool(_QUOTA_ERROR.search(error)))
+        )
+        retry_ms = _retry_ms(api_retry)
+        return quota_hit, retry_ms if quota_hit else None
 
-    def _walk(node: Any, path: tuple[str, ...]) -> None:
-        nonlocal has_quota_marker
-        if isinstance(node, dict):
-            if _is_tool(node):
-                return
-            for key, val in node.items():
-                key_s = str(key)
-                if key_s == "statusCode" and _coerce_http_status(val) == 429:
-                    has_quota_marker = True
-                elif (
-                    key_s == "errorCode"
-                    and isinstance(val, str)
-                    and val.strip().lower() == "model_rate_limited"
-                ):
-                    has_quota_marker = True
-                elif (
-                    key_s == "errorStatus"
-                    and path[-3:] == ("_meta", "zcode", "apiRetry")
-                    and _coerce_http_status(val) == 429
-                ):
-                    has_quota_marker = True
-                elif key_s in ("retryAfterMs", "retryDelayMs"):
-                    rm = _coerce_retry_ms(val)
-                    if rm is not None and rm >= _QUOTA_EARLY_STOP_MIN_RETRY_MS:
-                        retry_values.append(rm)
-                if isinstance(val, (dict, list)):
-                    _walk(val, path + (key_s,))
-        elif isinstance(node, list):
-            for item in node:
-                _walk(item, path)
+    is_quota_retry = False
+    retry_ms: int | None = None
+    retry_scope = payload if payload else (obj if obj_type == "model_retry_scheduled" else {})
+    if obj_type in ("session.updated", "model_retry_scheduled") and retry_scope:
+        scope_retry_ms = _retry_ms(retry_scope)
+        scope_err_text = " ".join(
+            str(retry_scope.get(k) or "") for k in ("error", "message")
+            if isinstance(retry_scope.get(k), str)
+        )
+        payload_quota_hit = (
+            str(retry_scope.get("errorCode") or "").strip().lower() == "model_rate_limited"
+            or _coerce_http_status(retry_scope.get("statusCode")) == 429
+            or _coerce_http_status(retry_scope.get("errorStatus")) == 429
+            or (
+                (obj_type == "model_retry_scheduled" or str(retry_scope.get("type") or "").strip().lower() == "model_retry_scheduled")
+                and bool(scope_err_text)
+                and bool(_QUOTA_ERROR.search(scope_err_text))
+            )
+        )
+        if payload_quota_hit:
+            is_quota_retry = True
+            retry_ms = scope_retry_ms
 
-    _walk(event, ())
-    if not has_quota_marker or not retry_values:
-        return None
-    return max(retry_values)
+    for scope in (obj, payload):
+        api_quota_hit, api_retry_ms = _api_retry_signal(scope)
+        if api_quota_hit:
+            is_quota_retry = True
+            if api_retry_ms is not None and (retry_ms is None or api_retry_ms > retry_ms):
+                retry_ms = api_retry_ms
+    return is_quota_retry, retry_ms
 
 
 def _is_complete_json_dict_line(line: str) -> bool:
@@ -2107,6 +2157,9 @@ def run_worker_cli(
     if pinned_adapter is None:
         return WorkerRunOutcome(completed=False, reason_code="headless_launch_failed")
     adapter = pinned_adapter
+    timeout_limit = max(60, int(timeout_seconds))
+    active_grace_limit = min(900, max(0, 2700 - timeout_limit))
+    effective_hard_timeout = min(3600, timeout_limit + active_grace_limit)
 
     caps = adapter.capabilities
     needs_clean_cwd = False
@@ -2154,7 +2207,7 @@ def run_worker_cli(
             model=model,
             effort=effort,
             resume_session_id=resume_session_id,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=effective_hard_timeout,
             adapter=adapter,
             mandatory_blocks=extra_mandatory,
             prompt_sections=eff_sections,
@@ -2207,8 +2260,12 @@ def run_worker_cli(
         if not isinstance(event, dict):
             return False, False
         if not quota_early_stop["triggered"]:
-            retry_ms = _quota_long_retry_ms(event)
-            if retry_ms is not None:
+            is_quota_retry, retry_ms = _extract_retry_quota_signal(event)
+            if (
+                is_quota_retry
+                and retry_ms is not None
+                and retry_ms >= _QUOTA_EARLY_STOP_MIN_RETRY_MS
+            ):
                 quota_early_stop["triggered"] = True
                 quota_early_stop["retry_ms"] = retry_ms
         if not provisional:
@@ -2406,8 +2463,6 @@ def run_worker_cli(
                         payload["lastTool"] = "活跃顺延中"
                 on_progress(payload)
 
-        timeout_limit = max(60, int(timeout_seconds))
-        active_grace_limit = min(900, max(0, 2700 - timeout_limit))
         try:
             res = run_headless_process(
                 argv,

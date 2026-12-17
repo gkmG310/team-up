@@ -284,10 +284,98 @@ class TestCrossAttemptWarmHandoff(unittest.TestCase):
             self.assertEqual(detail["cards"][0]["status"], "passed")
             self.assertEqual(detail["cards"][0]["assignedRole"], "kimicode")
             self.assertTrue(detail["cards"][0]["delivery"]["salvaged"])
+            self.assertEqual(detail["cards"][0]["delivery"]["salvageReasonCode"], "headless_cli_exit_1")
+            self.assertEqual(detail["cards"][0]["delivery"]["salvageExitCode"], 1)
             insp = store.get_run_inspect(run["taskRef"], card_id="c-salvage-exit")
             self.assertEqual(len(insp["cards"]), 1)
-            self.assertTrue(insp["cards"][0]["dispatches"][0]["salvaged"])
+            dispatch_view = insp["cards"][0]["dispatches"][0]
+            self.assertTrue(dispatch_view["salvaged"])
+            self.assertEqual(dispatch_view["exitCode"], 1)
+            self.assertTrue(dispatch_view["summary"].startswith("[非零退出兜底验收通过]"))
+            self.assertIn("fetch failed", dispatch_view["summary"])
+            self.assertNotIn("[超时/静默兜底验收通过]", dispatch_view["summary"])
             self.assertNotIn((job["runId"], job["cardId"]), scheduler._handoff_context)
+
+    def test_nonzero_exit_salvage_detach_repo_map_failure_blocks_verify_and_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            base = self._init_git_repo(repo)
+            data_root = root / "data"
+            store = TeamUpStore(data_root / "teamup.sqlite3")
+            project = store.create_project(name="SalvageDetach", workspace_path=str(repo))
+            run = store.create_run(
+                project_id=project["project_id"],
+                title="Salvage detach failure",
+                base_commit=base,
+                cards=[{
+                    "cardId": "c-salvage-detach",
+                    "title": "Detach fails twice",
+                    "paths": ["app.py"],
+                    "eligibleRoles": ["kimicode"],
+                    "maxAttempts": 1,
+                    "verifyCommands": ["python -m pytest -q test_app.py"],
+                }],
+            )
+            runtime = LocalWorktreeRuntime()
+            verify_calls: list[list[str]] = []
+
+            def fake_verification(_handle, commands, _python_paths, **_kwargs):
+                verify_calls.append(list(commands))
+                return VerifyResult(ok=True, passed_count=1, total_count=1)
+
+            runtime.run_verification = fake_verification  # type: ignore[method-assign]
+            detach_calls: list[int] = []
+
+            def failing_detach(_handle):
+                detach_calls.append(1)
+                return False
+
+            runtime.detach_repo_map = failing_detach  # type: ignore[method-assign]
+            clis = {
+                "kimicode": HostCliInfo(role="kimicode", configured=True, exe="kimi.exe", status="ready"),
+            }
+            scheduler = DispatchScheduler(store, runtime, data_root, clis=clis)
+
+            def salvaged_worker(_cli, *, workspace, **_kwargs):
+                (workspace / "app.py").write_text(
+                    "def add(a, b):\n    return a + b\n\n"
+                    "def unverified_change():\n    return 1\n",
+                    encoding="utf-8",
+                )
+                return WorkerRunOutcome(
+                    completed=False,
+                    exit_code=1,
+                    reason_code="headless_cli_exit_1",
+                    elapsed_sec=30.0,
+                    fs_changes=2,
+                )
+
+            scheduler._worker_runner = salvaged_worker
+            job = store.claim_next_dispatch(
+                available_roles={"kimicode"}, role_priority=lambda _role: (0,),
+            )
+            self.assertIsNotNone(job)
+            scheduler._execute_job(job, threading.Event())
+
+            self.assertGreaterEqual(len(detach_calls), 2)
+            self.assertEqual(verify_calls, [])
+            insp = store.get_run_inspect(run["taskRef"], card_id="c-salvage-detach")
+            card_view = insp["cards"][0]
+            self.assertEqual(card_view["status"], "failed_exhausted")
+            self.assertEqual(card_view["reasonCode"], "worktree_prepare_failed")
+            dispatch_view = card_view["dispatches"][0]
+            self.assertEqual(dispatch_view["status"], "failed")
+            self.assertEqual(dispatch_view["reasonCode"], "worktree_prepare_failed")
+            self.assertFalse(dispatch_view["salvaged"])
+            self.assertIsNone(dispatch_view["commitSha"])
+            self.assertIsNone(card_view["commitSha"])
+            self.assertIsNone(card_view["delivery"])
+            detail = store.get_run_detail(run["taskRef"])
+            self.assertEqual(detail["cards"][0]["status"], "failed_exhausted")
+            self.assertEqual(detail["cards"][0]["reasonCode"], "worktree_prepare_failed")
+            head_after = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+            self.assertEqual(head_after, base)
 
     def test_nonzero_exit_failed_verify_hands_off_to_next_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

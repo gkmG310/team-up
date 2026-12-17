@@ -1533,6 +1533,8 @@ class DispatchScheduler:
             rework_feedback = "\n\n".join(rework_parts)
             last_verify = None
             salvaged = False
+            salvage_origin_rc = ""
+            salvage_origin_exit: int | None = None
             advisor_used = False
 
             for turn in range(3):
@@ -1806,9 +1808,22 @@ class DispatchScheduler:
                     )
                     if can_salvage:
                         if hasattr(self.runtime, "detach_repo_map"):
-                            if not self.runtime.detach_repo_map(handle):
+                            detached_ok = self.runtime.detach_repo_map(handle)
+                            if not detached_ok:
                                 time.sleep(0.05)
-                                self.runtime.detach_repo_map(handle)
+                                detached_ok = self.runtime.detach_repo_map(handle)
+                            if not detached_ok:
+                                self.store.finish_dispatch(
+                                    dispatch_id,
+                                    passed=False,
+                                    reason_code="worktree_prepare_failed",
+                                    exit_code=outcome.exit_code,
+                                    session_id=session_id,
+                                    actual_model=outcome.actual_model,
+                                    summary="无法在验收前清理临时 .teamup/repo-map.md",
+                                    stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                                )
+                                return
                         self.store.mark_dispatch_runtime(dispatch_id, status="verifying")
                         self.store.update_live_progress(
                             dispatch_id,
@@ -1828,6 +1843,8 @@ class DispatchScheduler:
                         last_verify = salvage_verify
                         if salvage_verify.ok:
                             salvaged = True
+                            salvage_origin_rc = out_rc
+                            salvage_origin_exit = outcome.exit_code
                             break
                         # Preserve task_cancelled (or daemon shutdown interruption) and non-retryable verify_hook_config_invalid!
                         fail_code = (
@@ -2183,13 +2200,23 @@ class DispatchScheduler:
                 advisor_info["rescued"] = True
             final_summary = self._best_summary(last_outcome)
             if salvaged:
-                if final_summary.startswith("已运行 ") and ("超时上限" in final_summary or "静默无活动" in final_summary):
-                    final_summary = "已完成改动并通过兜底验收"
-                final_summary = f"[超时/静默兜底验收通过] {final_summary}".strip()[:600]
+                if salvage_origin_rc in ("headless_timed_out", "headless_stalled"):
+                    if final_summary.startswith("已运行 ") and ("超时上限" in final_summary or "静默无活动" in final_summary):
+                        final_summary = "已完成改动并通过兜底验收"
+                    final_summary = f"[超时/静默兜底验收通过] {final_summary}".strip()[:600]
+                else:
+                    final_summary = f"[非零退出兜底验收通过] {final_summary}".strip()[:600]
+            delivery_exit_code = 0
+            if salvaged and salvage_origin_exit is not None:
+                delivery_exit_code = salvage_origin_exit
+            final_stats = self._build_stats(last_outcome, salvaged=salvaged, early_stopped=any_early_stopped, advisor_consult=advisor_info)
+            if salvaged:
+                final_stats["salvageReasonCode"] = salvage_origin_rc
+                final_stats["salvageExitCode"] = salvage_origin_exit
             settled = self.store.finish_dispatch(
                 dispatch_id,
                 passed=True,
-                exit_code=0,
+                exit_code=delivery_exit_code,
                 commit_sha=diff_res.commit_sha,
                 session_id=session_id,
                 actual_model=last_outcome.actual_model if last_outcome else "",
@@ -2204,9 +2231,16 @@ class DispatchScheduler:
                     "verifyPassedCount": last_verify.passed_count if last_verify else 0,
                     "deliverySummary": final_summary,
                     "salvaged": salvaged,
+                    **(
+                        {
+                            "salvageReasonCode": salvage_origin_rc,
+                            "salvageExitCode": salvage_origin_exit,
+                        }
+                        if salvaged else {}
+                    ),
                     **({"advisorConsult": advisor_info} if advisor_info else {}),
                 },
-                stats=self._build_stats(last_outcome, salvaged=salvaged, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                stats=final_stats,
             )
             self._clear_handoff(*handoff_key)
             if not self._is_cancelled(dispatch_id, cancel_ev):

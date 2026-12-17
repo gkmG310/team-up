@@ -14,7 +14,13 @@ if str(REPO / "src") not in sys.path:
 from teamupd.runtime import LocalWorktreeRuntime, WorktreeHandle
 from teamupd.scheduler import DispatchScheduler
 from teamupd.store import StoreError, TeamUpStore
-from teamupd.workers import HostCliInfo, WorkerRunOutcome, _iter_stream_frames, run_worker_cli
+from teamupd.workers import (
+    HostCliInfo,
+    WorkerRunOutcome,
+    _OversizedJsonTracker,
+    _iter_stream_frames,
+    run_worker_cli,
+)
 from trisession.headless_job import HeadlessProcessResult
 from trisession.readable_diff import redact_secrets_only
 
@@ -432,6 +438,21 @@ class WorkerErrorTests(unittest.TestCase):
         self.assertIn("timeoutSeconds", out.summary)
         self.assertIn("活跃顺延", out.summary)
 
+    def test_codex_r9_agy_inner_and_outer_hard_timeout_budgets_match(self):
+        agy = HostCliInfo(role="antigravity", configured=True, exe="agy", status="ready")
+        for timeout, effective_timeout in ((600, 1500), (1200, 2100), (2400, 2700), (3000, 3000)):
+            with self.subTest(timeout=timeout):
+                result = HeadlessProcessResult("exited", 0, b"", b"")
+                with patch("teamupd.workers.run_headless_process", return_value=result) as run, \
+                        patch("teamupd.workers.time.monotonic", return_value=100.0):
+                    run_worker_cli(agy, workspace=Path.cwd(), prompt="test", timeout_seconds=timeout)
+                argv = run.call_args.args[0]
+                kwargs = run.call_args.kwargs
+                self.assertEqual(argv[argv.index("--print-timeout") + 1], f"{effective_timeout + 30}s")
+                self.assertEqual(kwargs["timeout"] + kwargs["active_grace_seconds"], effective_timeout)
+                self.assertEqual(kwargs["timeout"], timeout)
+                self.assertEqual(kwargs["grace_idle_timeout"], 90.0)
+
     def test_zcode_long_429_retry_early_stops_as_quota_and_ignores_tool_result(self):
         zcli = HostCliInfo(role="zcode", configured=True, exe="zcode", status="ready", extra={"cjs": "zcode.cjs"})
         retry_event = {
@@ -486,6 +507,113 @@ class WorkerErrorTests(unittest.TestCase):
         self.assertTrue(out_tool.completed)
         self.assertEqual(out_tool.reason_code, "completed")
         self.assertNotEqual(out_tool.reason_code, "headless_quota_exceeded")
+
+    def test_codex_r9_retry_signal_authority_threshold_and_cancel_precedence(self):
+        zcli = HostCliInfo(role="zcode", configured=True, exe="zcode", status="ready", extra={"cjs": "zcode.cjs"})
+
+        def run_event(event, *, cancel_check=None):
+            raw = json.dumps(event).encode() + b"\n"
+            cancelled = []
+
+            def fake_run(_argv, _workspace, **kwargs):
+                kwargs["on_output"]("stdout", raw)
+                cancelled.append(bool(kwargs["cancelled"]()))
+                status = "cancelled" if cancelled[-1] else "exited"
+                return HeadlessProcessResult(status, 1 if cancelled[-1] else 0, raw, b"")
+
+            with patch("teamupd.workers.run_headless_process", side_effect=fake_run), \
+                    patch("teamupd.workers.time.monotonic", return_value=100.0):
+                outcome = run_worker_cli(
+                    zcli,
+                    workspace=Path.cwd(),
+                    prompt="test",
+                    timeout_seconds=600,
+                    cancel_check=cancel_check,
+                )
+            return outcome, cancelled[-1]
+
+        cross_object = {
+            "type": "session.updated",
+            "request": {"statusCode": 429},
+            "settings": {"retryDelayMs": 90000},
+        }
+        out, stopped = run_event(cross_object)
+        self.assertFalse(stopped)
+        self.assertNotEqual(out.reason_code, "headless_quota_exceeded")
+
+        success = {
+            "type": "result",
+            "sessionId": "z-success",
+            "response": "ok",
+            "projection": {"status": "idle"},
+            "context": {"statusCode": 429, "retryAfterMs": 60000},
+        }
+        out, stopped = run_event(success)
+        self.assertFalse(stopped)
+        self.assertTrue(out.completed)
+        self.assertEqual(out.reason_code, "completed")
+
+        for retry_ms, expected_stop in ((59999, False), (60000, True)):
+            with self.subTest(retry_ms=retry_ms):
+                event = {
+                    "type": "session.updated",
+                    "_meta": {"zcode": {"apiRetry": {
+                        "errorStatus": 429,
+                        "retryDelayMs": retry_ms,
+                    }}},
+                }
+                out, stopped = run_event(event)
+                self.assertEqual(stopped, expected_stop)
+                if expected_stop:
+                    self.assertEqual(out.reason_code, "headless_quota_exceeded")
+
+        non_quota_retry = {
+            "type": "session.updated",
+            "payload": {
+                "type": "model_retry_scheduled",
+                "errorCode": "server_overloaded",
+                "statusCode": 503,
+                "retryAfterMs": 90000,
+            },
+        }
+        out, stopped = run_event(non_quota_retry)
+        self.assertFalse(stopped)
+        self.assertNotEqual(out.reason_code, "headless_quota_exceeded")
+
+        retry_event = {
+            "type": "session.updated",
+            "payload": {
+                "type": "model_retry_scheduled",
+                "statusCode": 429,
+                "retryDelayMs": 60000,
+            },
+        }
+        out, stopped = run_event(retry_event, cancel_check=lambda: True)
+        self.assertTrue(stopped)
+        self.assertEqual(out.reason_code, "task_cancelled")
+
+    def test_codex_r9_oversized_json_tracker_stack_is_depth_bounded(self):
+        for depth in (8, 32, 128):
+            with self.subTest(depth=depth):
+                opening = '{"type":"error","status":429,"retryAfterMs":60000,"nested":' + "[" * depth
+                mid = _OversizedJsonTracker()
+                mid.feed_line(opening)
+                self.assertEqual(len(mid._stack), 4)
+                self.assertEqual(mid._ignored_depth, depth - 3)
+
+                raw = (
+                    opening
+                    + '{"type":"tool_result","message":"HTTP 401"}'
+                    + "]" * depth
+                    + ',"message":"busy"}'
+                )
+                tracker = _OversizedJsonTracker()
+                tracker.feed_line(raw)
+                self.assertLessEqual(len(tracker._stack), 4)
+                self.assertEqual(tracker._ignored_depth, 0)
+                self.assertEqual(tracker.top_type, "error")
+                self.assertEqual(tracker.status_code(), 429)
+                self.assertEqual(tracker.retry_after_ms(), 60000)
 
 
 class DispatchErrorTests(unittest.TestCase):

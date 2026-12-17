@@ -14,7 +14,12 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from trisession.headless_job import JobLaunchUnstarted, run_headless_process
+from trisession.headless_job import (
+    JobLaunchUnstarted,
+    _effective_stall_timeout,
+    _evaluate_active_grace,
+    run_headless_process,
+)
 
 
 @unittest.skipUnless(os.name == "nt", "requires Windows Job Objects")
@@ -227,6 +232,49 @@ class HeadlessJobTests(unittest.TestCase):
             self.assertFalse(within2)
             self.assertEqual(len(captured[0]) + len(captured[1]), 96 * 1024)
             self.assertEqual(bytes(captured[1]), b"E")
+
+
+class HeadlessWindowsTimingTests(unittest.TestCase):
+    def test_effective_stall_timeout_never_shortens_long_stall_for_active_cpu(self):
+        for cpu_grace_active in (False, True):
+            effective = _effective_stall_timeout(
+                480.0, waiting_bg=False, cpu_grace_active=cpu_grace_active)
+            for elapsed in (449.0, 450.0, 479.0):
+                self.assertFalse(elapsed >= effective, (cpu_grace_active, elapsed, effective))
+            self.assertTrue(480.0 >= effective, (cpu_grace_active, effective))
+
+    def test_effective_stall_timeout_grace_and_waiting_bg(self):
+        self.assertEqual(_effective_stall_timeout(300.0, waiting_bg=False, cpu_grace_active=True), 450.0)
+        self.assertEqual(_effective_stall_timeout(300.0, waiting_bg=False, cpu_grace_active=False), 300.0)
+        for stall_timeout, expected in ((300.0, 300.0), (480.0, 300.0), (120.0, 120.0)):
+            for cpu_grace_active in (False, True):
+                self.assertEqual(
+                    _effective_stall_timeout(
+                        stall_timeout, waiting_bg=True, cpu_grace_active=cpu_grace_active),
+                    expected,
+                )
+
+    def test_grace_active_unifies_cpu_and_io_idle_window(self):
+        kwargs = dict(
+            soft_deadline=600.0,
+            hard_deadline=1500.0,
+            active_grace_seconds=900.0,
+            grace_idle_timeout=90.0,
+            grace_active=True,
+            fs_changes=1,
+            activity_output_size=0,
+            last_io_activity=500.0,
+            windows_cpu=True,
+            last_cpu_activity=700.0,
+            last_cpu_seconds=5.0,
+        )
+        for now in (729.0, 731.0, 789.0):
+            timed_out, grace_active, entered = _evaluate_active_grace(now=now, **kwargs)
+            self.assertFalse(timed_out, now)
+            self.assertTrue(grace_active)
+            self.assertFalse(entered)
+        timed_out, grace_active, entered = _evaluate_active_grace(now=790.1, **kwargs)
+        self.assertTrue(timed_out)
 
 
 class HeadlessActiveGraceTests(unittest.TestCase):

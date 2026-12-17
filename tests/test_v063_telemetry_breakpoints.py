@@ -440,6 +440,57 @@ class TelemetryBreakpointTests(unittest.TestCase):
         self.assertNotIn("early_crash_or_nonzero_exit", bps)
         self.assertIn("静默假死 2", bps["timeout_or_stall"]["metric"])
 
+    def test_codex_r9_zcode_retry_events_reclassify_historical_stalls(self):
+        payload_event = {
+            "type": "session.updated",
+            "payload": {
+                "type": "model_retry_scheduled",
+                "statusCode": 429,
+                "errorCode": "model_rate_limited",
+                "retryAfterMs": 9917000,
+            },
+        }
+        api_retry_event = {
+            "type": "session.updated",
+            "payload": {
+                "_meta": {"zcode": {"apiRetry": {
+                    "errorStatus": 429,
+                    "error": "HTTP 429 Too Many Requests",
+                    "retryDelayMs": 5000,
+                }}},
+            },
+        }
+        for index, event in enumerate((payload_event, api_retry_event)):
+            line = json.dumps(event)
+            self.assertTrue(is_quota_signal_in_tails(line, ""))
+            self._dispatch(
+                f"r9-zcode-retry-{index}",
+                "zcode",
+                "headless_stalled",
+                stats={"stdoutTail": line, "elapsedSec": 305},
+            )
+
+        summary = self._summary()
+        zcode = self._hosts(summary)["zcode"]
+        self.assertEqual(zcode["quotaCount"], 2)
+        self.assertEqual(zcode["stallCount"], 0)
+        self.assertEqual(zcode["timeoutCount"], 0)
+        self.assertEqual(zcode["topReason"], "headless_quota_exceeded")
+        self.assertNotIn("host_unstable_zcode", self._breakpoints(summary))
+
+        # Earlier 429 retry followed by a later fatal 500 error must stay non-quota,
+        # and a 503 model_retry_scheduled event must not be misclassified as 429 quota.
+        mixed_tail = "\n".join([
+            json.dumps(payload_event),
+            json.dumps({"type": "error", "status": 500, "message": "Internal Server Error"}),
+        ])
+        self.assertFalse(is_quota_signal_in_tails(mixed_tail, ""))
+        retry_503 = json.dumps({
+            "type": "session.updated",
+            "payload": {"type": "model_retry_scheduled", "statusCode": 503, "retryAfterMs": 90000},
+        })
+        self.assertFalse(is_quota_signal_in_tails(retry_503, ""))
+
     def test_codex_r6_multiline_history_and_warning_filter_parity(self):
         pretty_429 = json.dumps({"type": "error", "status": 429, "message": "busy"}, indent=2)
         pretty_tool = json.dumps({

@@ -108,6 +108,15 @@ def _compute_grace_deadlines(loop_started: float, timeout: float, active_grace_s
     return soft_deadline, hard_deadline
 
 
+def _effective_stall_timeout(stall_timeout: float, *, waiting_bg: bool, cpu_grace_active: bool) -> float:
+    stall = float(stall_timeout)
+    if waiting_bg:
+        return min(stall, 300.0)
+    if cpu_grace_active:
+        return max(stall, min(stall * 1.5, 450.0))
+    return stall
+
+
 def _evaluate_active_grace(
     *,
     now: float,
@@ -137,13 +146,21 @@ def _evaluate_active_grace(
             waiting_bg = False
     has_progress = (fs_changes > 0) or (activity_output_size > 0)
     idle = float(grace_idle_timeout)
-    io_window = idle if grace_active else min(60.0, idle)
-    has_recent_io = (now - last_io_activity) <= io_window
-    if windows_cpu:
-        has_recent_cpu = (now - last_cpu_activity) <= min(30.0, idle) and last_cpu_seconds >= 0.25
+    if windows_cpu and last_cpu_seconds >= 0.25:
+        last_activity = max(last_io_activity, last_cpu_activity)
     else:
-        has_recent_cpu = False
-    if not waiting_bg and has_progress and (has_recent_io or has_recent_cpu):
+        last_activity = last_io_activity
+    if grace_active:
+        has_recent_activity = (now - last_activity) <= idle
+    else:
+        has_recent_io = (now - last_io_activity) <= min(60.0, idle)
+        has_recent_cpu = (
+            windows_cpu
+            and last_cpu_seconds >= 0.25
+            and (now - last_cpu_activity) <= min(30.0, idle)
+        )
+        has_recent_activity = has_recent_io or has_recent_cpu
+    if not waiting_bg and has_progress and has_recent_activity:
         return False, True, not grace_active
     return True, grace_active, False
 
@@ -1297,15 +1314,18 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                     # If the root agent explicitly reported waiting on background tasks
                     # while worktree FS is frozen, do not let repeated idle heartbeats or a
                     # spinning child process extend the stall window past min(stall_timeout, 300s).
+                    # Silent CPU bursts extend the stall window by at most 1.5x, capped at 450s,
+                    # and never shorten an already longer stall timeout.
+                    cpu_grace_active = (now - last_cpu_activity) <= 10.0 and last_cpu_seconds >= 0.25
                     if waiting_bg and waiting_bg_since is not None:
-                        effective_stall = min(float(stall_timeout), 300.0)
+                        effective_stall = _effective_stall_timeout(
+                            stall_timeout, waiting_bg=True, cpu_grace_active=cpu_grace_active)
                         if (now - waiting_bg_since) >= effective_stall:
                             status = "stalled"
                             break
                     else:
-                        # Silent CPU bursts extend the stall window by at most 1.5x, capped at 450s.
-                        cpu_grace_active = (now - last_cpu_activity) <= 10.0 and last_cpu_seconds >= 0.25
-                        effective_stall = min(stall_timeout * 1.5, 450.0) if cpu_grace_active else stall_timeout
+                        effective_stall = _effective_stall_timeout(
+                            stall_timeout, waiting_bg=False, cpu_grace_active=cpu_grace_active)
                         if silent_for >= effective_stall:
                             status = "stalled"
                             break
