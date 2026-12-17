@@ -1408,7 +1408,8 @@
         const isRetryOrHandoffFailure = run.status === "rework_failed"
           || ((run.status === "failed" || run.status === "blocked_non_retryable" || run.status === "failed_exhausted") && Boolean(nextRun));
         if (isRetryOrHandoffFailure) {
-          const runKey = `pool-run:${cardId}:${run.attempt || i + 1}:${run.kind || "worker"}`;
+          const runIdentity = run.dispatchId ? String(run.dispatchId) : `${run.attempt || i + 1}:${run.kind || "worker"}:${i}`;
+          const runKey = `pool-run:${cardId}:${runIdentity}`;
           if (!byKey.has(runKey)) addedNewRun = true;
           const runCtx = { timeoutSeconds: run.timeoutSeconds ?? card.timeoutSeconds, errorDetail: run.errorDetail };
           const reason = blockedReasonDisplay(run.reasonCode, run.reasonZh, runCtx) || "执行未通过";

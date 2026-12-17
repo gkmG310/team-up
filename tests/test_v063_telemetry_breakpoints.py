@@ -268,6 +268,31 @@ class TelemetryBreakpointTests(unittest.TestCase):
         bps = self._breakpoints(summary)
         self.assertIn("主因：改动超出批准写域 (headless_write_scope_mismatch)", bps["host_unstable_dsh"]["metric"])
 
+    def test_codex_r1_p2_3_historical_http_429_and_tool_result_exclusion_and_p2_4_lead_timeout_majority(self) -> None:
+        # P2-3a: Historical stderrTail "HTTP 429 Too Many Requests" counts as quota, NOT early crash or host_unstable
+        self._dispatch("h429-1", "opencode", "headless_cli_exit_1", stats={"stderrTail": "HTTP 429 Too Many Requests", "elapsedSec": 2})
+        self._dispatch("h429-2", "opencode", "headless_cli_exit_1", stats={"stderrTail": "HTTP 429 Too Many Requests", "elapsedSec": 2})
+        # P2-3b: tool_result quoting rate_limit_exceeded must NOT be misclassified as quota
+        tool_line = json.dumps({"type": "tool_result", "status": "failed", "result": "rate_limit_exceeded"})
+        self._dispatch("tool-1", "zcode", "headless_cli_exit_1", stats={"stdoutTail": tool_line, "elapsedSec": 2})
+        self._dispatch("tool-2", "zcode", "headless_cli_exit_1", stats={"stdoutTail": tool_line, "elapsedSec": 2})
+        # P2-4: 4 lead_timeout vs 1 headless_stalled -> recommendation must target lead timeout!
+        self._dispatch("st-1", "dsh", "headless_stalled")
+        for _ in range(4):
+            record_telemetry_event(self.db_path, {
+                "category": "lead", "event_name": "discuss", "outcome": "timeout", "meta": {"reasonCode": "lead_timeout"},
+            })
+
+        summary = self._summary()
+        hosts = self._hosts(summary)
+        bps = self._breakpoints(summary)
+        self.assertEqual(hosts["opencode"]["quotaCount"], 2)
+        self.assertEqual(hosts["opencode"]["blockedCount"], 0)
+        self.assertNotIn("host_unstable_opencode", bps)
+        self.assertEqual(hosts["zcode"]["quotaCount"], 0)
+        self.assertEqual(hosts["zcode"]["blockedCount"], 2)
+        self.assertIn("主控超时为主", bps["timeout_or_stall"]["recommendation"])
+
 
 if __name__ == "__main__":
     unittest.main()

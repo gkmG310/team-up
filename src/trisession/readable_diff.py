@@ -61,12 +61,12 @@ _YAML_KV_RE = re.compile(
     rf'^([ \t]*(?:-\s+)?)(["\']?(?:\\.|[^"\':\r\n])*?["\']?)(\s*:\s*)(.*)$'
 )
 _ASSIGN_KV_RE = re.compile(
-    rf'(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
-    rf'(\s*(?::?=|:)\s*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;#"\\\'`&]+)',
+    rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
+    rf'(\s*(?::?=|:)\s*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;#"\\\'`]+)',
     re.IGNORECASE,
 )
 _UNCLOSED_KV_RE = re.compile(
-    rf'(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
+    rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
     rf'(\s*(?::?=|:)\s*)(?:{_STRING_PREFIX_RE_PART}?["\'][^\r\n]*)',
     re.IGNORECASE,
 )
@@ -79,11 +79,15 @@ _URL_USERINFO_RE = re.compile(
     r'([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s:/@"\'<>]+):([^\s/@"\'<>]+)@'
 )
 _URL_QUERY_SECRET_RE = re.compile(
-    r'([?&](?:key|api[_-]?key|apikey|token|access[_-]?token|auth[_-]?token|secret)=)([^&\s"\'<>#]+)',
+    rf'([?&](?:key|[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*)=)([^&\s"\'<>#]+)',
+    re.IGNORECASE,
+)
+_AUTH_HEADER_SCHEME_RE = re.compile(
+    r'(\b(?:Proxy-)?Authorization\s*:\s*)[A-Za-z0-9._-]+\s+[^\s,;#"\\\'`]+',
     re.IGNORECASE,
 )
 _AUTH_SCHEME_RE = re.compile(
-    r'(\bAuthorization\s*:\s*[A-Za-z0-9._-]+\s+|\b(?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]{6,})',
+    r'(\b(?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=:-]{6,})',
     re.IGNORECASE,
 )
 _TOKEN_PATTERNS = (
@@ -109,7 +113,7 @@ def _is_numeric_token_metric(key: str | None, value: str) -> bool:
 
 def _redact_assignment_kv(match: re.Match[str]) -> str:
     key, sep, value = match.groups()
-    if _is_numeric_token_metric(key, value):
+    if value == _REDACTED or _is_numeric_token_metric(key, value):
         return match.group(0)
     return f"{key}{sep}{_REDACTED}"
 
@@ -330,10 +334,11 @@ def _redact_line_checked_ex(text: str) -> tuple[str, bool, int]:
     out = _PEM_BEGIN_RE.sub(_REDACTED, text)
     out = _PEM_END_RE.sub(_REDACTED, out)
     out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", out)
-    out, json_ambig, unclosed_depth = _redact_json_kv_line_ex(out)
-    out = _ASSIGN_KV_RE.sub(_redact_assignment_kv, out)
     out = _URL_QUERY_SECRET_RE.sub(rf"\1{_REDACTED}", out)
+    out, json_ambig, unclosed_depth = _redact_json_kv_line_ex(out)
+    out = _AUTH_HEADER_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
+    out = _ASSIGN_KV_RE.sub(_redact_assignment_kv, out)
     for pat in _TOKEN_PATTERNS:
         out = pat.sub(_REDACTED, out)
     out = _PEM_BASE64_LINE_RE.sub(_REDACTED, out)
@@ -356,6 +361,7 @@ def _redact_secrets_in_segment(seg: str) -> str:
     out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", seg)
     out = _URL_QUERY_SECRET_RE.sub(rf"\1{_REDACTED}", out)
     out, _, _ = _redact_json_kv_line_ex(out)
+    out = _AUTH_HEADER_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _ASSIGN_KV_RE.sub(_redact_assignment_kv, out)
     out = _UNCLOSED_KV_RE.sub(rf"\1\2{_REDACTED}", out)

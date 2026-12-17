@@ -782,16 +782,17 @@ def clean_worker_summary(raw: str, max_chars: int = 500) -> str:
 
 _QUOTA_ERROR = re.compile(
     r"\b(?:http(?:\s+status)?|status(?:[ _-]?code)?|error(?:[ _-]?code)?|code)\s*[:=#(]?\s*429\b|"
-    r"provider\.go-limit|gousagelimiterror|usage limit reached|rate[ _-]?limit(?:_exceeded|\s+exceeded|\s+reached)?|"
-    r"insufficient_quota|quota\s+exceeded|too many requests",
+    r"(?<![A-Za-z0-9_./\\-])(?:provider\.go-limit|gousagelimiterror|usage\s+limit\s+reached|"
+    r"rate[ _-]?limit(?:_exceeded|\s+(?:exceeded|reached))|"
+    r"insufficient_quota|quota\s+exceeded|too\s+many\s+requests)(?![A-Za-z0-9_./\\-])",
     re.I,
 )
 _AUTH_ERROR = re.compile(
     r"\b(?:http(?:\s+status)?|status(?:[ _-]?code)?|error(?:[ _-]?code)?|code)\s*[:=#(]?\s*(?:401|403)\b|"
     r"\b403\s+forbidden\b|\b401\s+unauthorized\b|"
-    r"invalid_api_key|authentication_error|unauthorized|token\s+expired|"
+    r"(?<![A-Za-z0-9_./\\-])(?:invalid_api_key|authentication_error|unauthorized|token\s+expired|"
     r"(?:invalid|missing|incorrect|expired|bad)\s+api[ _-]?key|"
-    r"api[ _-]?key\s+(?:is\s+)?(?:invalid|missing|incorrect|expired|required|not set)",
+    r"api[ _-]?key\s+(?:is\s+)?(?:invalid|missing|incorrect|expired|required|not\s+set))(?![A-Za-z0-9_./\\-])",
     re.I,
 )
 _RESET_HINT = re.compile(
@@ -803,11 +804,35 @@ _TOOL_EVENT_TYPES = frozenset((
 ))
 
 
-def _extract_provider_error_event(events: list[dict[str, Any]]) -> tuple[dict[str, Any], str]:
-    """Find the most recent top-level provider/turn error event across all built-in adapter envelopes.
+def _coerce_http_status(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int) and val in (401, 403, 429):
+        return val
+    if isinstance(val, str) and val.strip().isdigit():
+        num = int(val.strip())
+        if num in (401, 403, 429):
+            return num
+    return None
 
-    Explicitly skips tool-call / tool-result events so HTTP 401/403/429 strings inside pytest/curl
-    tool output never masquerade as provider auth/quota failures.
+
+def _coerce_retry_ms(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int) and 0 < val <= 10**15:
+        return val
+    if isinstance(val, str) and val.strip().isdigit():
+        num = int(val.strip())
+        if 0 < num <= 10**15:
+            return num
+    return None
+
+
+def _extract_provider_error_info(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Extract authoritative structured error info from the latest top-level provider/turn error event.
+
+    Explicitly skips tool-call/tool-result events and NEVER inspects response headers (`headers`),
+    so `x-ratelimit-remaining` headers or tool output quoting HTTP 401/403/429 never misclassify.
     """
     for ev in reversed(events):
         if not isinstance(ev, dict):
@@ -816,19 +841,52 @@ def _extract_provider_error_event(events: list[dict[str, Any]]) -> tuple[dict[st
         if ev_type in _TOOL_EVENT_TYPES:
             continue
         err_val = ev.get("error")
+        err_dict = err_val if isinstance(err_val, dict) else {}
+        data_dict = err_dict.get("data") if isinstance(err_dict.get("data"), dict) else {}
         proj = ev.get("projection") if isinstance(ev.get("projection"), dict) else {}
         res_obj = ev.get("result") if isinstance(ev.get("result"), dict) else {}
+        res_err = res_obj.get("error")
+        res_err_dict = res_err if isinstance(res_err, dict) else {}
         reason_obj = ev.get("reason") if isinstance(ev.get("reason"), dict) else {}
+
+        # Optional parsed JSON body inside provider error response (e.g. OpenCode `error.response.body`),
+        # strictly ignoring `headers`!
+        resp_obj = err_dict.get("response") if isinstance(err_dict.get("response"), dict) else {}
+        body_err: dict[str, Any] = {}
+        raw_body = resp_obj.get("body")
+        if isinstance(raw_body, str) and raw_body.lstrip().startswith("{"):
+            try:
+                parsed_body = json.loads(raw_body)
+                if isinstance(parsed_body, dict):
+                    inner = parsed_body.get("error")
+                    body_err = inner if isinstance(inner, dict) else parsed_body
+            except ValueError:
+                body_err = {}
+        elif isinstance(raw_body, dict):
+            inner = raw_body.get("error")
+            body_err = inner if isinstance(inner, dict) else raw_body
+
         top_status = str(ev.get("status") or "").strip().lower()
         proj_status = str(proj.get("status") or "").strip().lower()
         res_status = str(res_obj.get("status") or "").strip().lower()
         reason_kind = str(reason_obj.get("kind") or "").strip().lower()
 
+        status_code: int | None = None
+        for scope in (err_dict, data_dict, body_err, res_err_dict, res_obj, ev):
+            for key in ("status", "statusCode", "status_code", "httpStatus", "code"):
+                sc = _coerce_http_status(scope.get(key))
+                if sc is not None:
+                    status_code = sc
+                    break
+            if status_code is not None:
+                break
+
         is_err_event = (
             bool(err_val)
             or ev_type in ("error", "turn.failed")
             or bool(ev.get("is_error"))
-            or top_status in ("failed", "error", "401", "403", "429")
+            or status_code is not None
+            or top_status in ("failed", "error")
             or proj_status in ("failed", "error")
             or res_status in ("failed", "error")
             or (ev_type == "final" and bool(reason_kind) and reason_kind != "completed")
@@ -836,72 +894,162 @@ def _extract_provider_error_event(events: list[dict[str, Any]]) -> tuple[dict[st
         if not is_err_event:
             continue
 
-        fields = err_val if isinstance(err_val, dict) else ev
-        data = fields.get("data") if isinstance(fields.get("data"), dict) else {}
-        res_err = res_obj.get("error")
+        retry_after_ms: int | None = None
+        for scope in (err_dict, data_dict, body_err, ev):
+            for key in ("retryAfterMs", "retry_after_ms"):
+                rm = _coerce_retry_ms(scope.get(key))
+                if rm is not None:
+                    retry_after_ms = rm
+                    break
+            if retry_after_ms is not None:
+                break
+
         candidates = (
-            fields.get("message"),
-            data.get("message"),
+            err_dict.get("message"),
+            data_dict.get("message"),
+            body_err.get("message"),
             err_val if isinstance(err_val, str) else None,
             reason_obj.get("message"),
-            res_err.get("message") if isinstance(res_err, dict) else (res_err if isinstance(res_err, str) else None),
+            res_err_dict.get("message"),
+            res_err if isinstance(res_err, str) else None,
             ev.get("message"),
             ev.get("result") if isinstance(ev.get("result"), str) else None,
             ev.get("response") if isinstance(ev.get("response"), str) else None,
             ev.get("text") if isinstance(ev.get("text"), str) else None,
         )
         msg = next((str(c).strip() for c in candidates if isinstance(c, str) and c.strip()), "")
-        return ev, msg
-    return {}, ""
+
+        # Authoritative semantic fields ONLY (never headers/request bodies/tool payloads)
+        semantic_parts: list[str] = []
+        for scope in (err_dict, data_dict, body_err, res_err_dict, reason_obj):
+            for key in ("type", "name", "code", "message"):
+                val = scope.get(key)
+                if isinstance(val, str) and val.strip():
+                    semantic_parts.append(val.strip())
+        if msg and msg not in semantic_parts:
+            semantic_parts.append(msg)
+        fallback_name = str(err_dict.get("name") or err_dict.get("code") or data_dict.get("code") or "").strip()
+        return {
+            "found": True,
+            "status_code": status_code,
+            "retry_after_ms": retry_after_ms,
+            "message": msg,
+            "semantic_text": "\n".join(semantic_parts),
+            "fallback_name": fallback_name,
+        }
+    return {
+        "found": False,
+        "status_code": None,
+        "retry_after_ms": None,
+        "message": "",
+        "semantic_text": "",
+        "fallback_name": "",
+    }
+
+
+def _diagnostic_lines_from_tail(tail: str) -> list[str]:
+    if not tail:
+        return []
+    if len(tail) == 3072 and "\n" in tail:
+        tail = tail.split("\n", 1)[1]
+    return [
+        line.strip()
+        for line in tail.splitlines()
+        if line.strip() and not line.lstrip().startswith(("at ", "Traceback (", 'File "'))
+    ]
+
+
+def is_quota_signal_in_tails(stdout_tail: str, stderr_tail: str) -> bool:
+    """Pure quota/429 classifier shared with historical telemetry (excludes tool events & bare numbers)."""
+    parsed_events: list[dict[str, Any]] = []
+    non_json_stdout: list[str] = []
+    for line in _diagnostic_lines_from_tail(stdout_tail):
+        if line.startswith("{"):
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    parsed_events.append(obj)
+            except ValueError:
+                pass
+        else:
+            non_json_stdout.append(line)
+    if parsed_events:
+        info = _extract_provider_error_info(parsed_events)
+        if info["found"]:
+            if info["status_code"] == 429:
+                return True
+            if info["status_code"] in (401, 403):
+                return False
+            if _QUOTA_ERROR.search(info["semantic_text"]):
+                return True
+    stderr_text = "\n".join(_diagnostic_lines_from_tail(stderr_tail))
+    if stderr_text and _QUOTA_ERROR.search(stderr_text):
+        return True
+    if not parsed_events and non_json_stdout:
+        stdout_text = "\n".join(non_json_stdout)
+        if _QUOTA_ERROR.search(stdout_text):
+            return True
+    return False
 
 
 def _cli_failure(
     events: list[dict[str, Any]], stderr_tail: str, stdout_tail: str, fallback: str, summary: str,
 ) -> tuple[str, str]:
-    event, message = _extract_provider_error_event(events)
-    error = event.get("error")
-    fields = error if isinstance(error, dict) else event
+    info = _extract_provider_error_info(events)
+    message = info["message"]
 
-    def diagnostic_lines(tail: str) -> list[str]:
-        # The first line of a full tail can start midway through a token or tool event.
-        if len(tail) == 3072 and "\n" in tail:
-            tail = tail.split("\n", 1)[1]
-        return [line.strip() for line in tail.splitlines()
-                if line.strip() and not line.lstrip().startswith(("at ", "Traceback (", 'File "'))]
-
-    stderr = diagnostic_lines(stderr_tail)
+    stderr = _diagnostic_lines_from_tail(stderr_tail)
     # When stdout already parsed as structured JSONL, never scan raw stdout_tail fragments as freeform text.
-    stdout = [] if events else [line for line in diagnostic_lines(stdout_tail) if not line.startswith("{")]
+    stdout = [] if events else [line for line in _diagnostic_lines_from_tail(stdout_tail) if not line.startswith("{")]
     detail = message.strip() if isinstance(message, str) else ""
     if not detail or detail == "非代码任务执行失败":
         detail = next((line for line in stderr + stdout
                        if not re.match(r"^(?:\{|(?:warn(?:ing)?|info|debug)\b)", line, re.I)), "")
     if not detail:
-        detail = str(fields.get("name") or fields.get("code") or summary or "")
+        detail = str(info["fallback_name"] or summary or "")
 
     # Never overwrite already-classified specific reasons (e.g. headless_tool_permission_denied / headless_sandbox_failed).
     can_reclassify = fallback == "headless_cli_failed" or fallback.startswith("headless_cli_exit_")
-    evidence = json.dumps(event, ensure_ascii=False) if event else ""
-    sources = (evidence, "\n".join(stderr), "\n".join(stdout))
     if can_reclassify:
-        for source in sources:
-            if not source:
-                continue
-            if _QUOTA_ERROR.search(source):
-                fallback = "headless_quota_exceeded"
-                diagnostics = "\n".join(sources)
-                hint = _RESET_HINT.search(diagnostics)
-                retry = re.search(r"""retryAfterMs["']?\s*[:=]\s*["']?(\d{1,15})\b""", diagnostics, re.I)
-                if hint:
-                    detail = hint.group().strip()
-                elif retry:
-                    detail = f"建议 {(int(retry[1]) + 999) // 1000}s 后重试，{detail}".rstrip("，")
-                detail = "订阅额度或速率受限 (429)：" + (detail or "请稍后重试")
-                break
-            if _AUTH_ERROR.search(source):
-                fallback = "headless_auth_failed"
-                detail = "认证或凭据失效：" + (detail or "请检查登录状态或 API Key")
-                break
+        classified: str | None = None
+        if info["found"]:
+            if info["status_code"] == 429:
+                classified = "headless_quota_exceeded"
+            elif info["status_code"] in (401, 403):
+                classified = "headless_auth_failed"
+            elif _QUOTA_ERROR.search(info["semantic_text"]):
+                classified = "headless_quota_exceeded"
+            elif _AUTH_ERROR.search(info["semantic_text"]):
+                classified = "headless_auth_failed"
+        if classified is None:
+            for source in ("\n".join(stderr), "\n".join(stdout)):
+                if not source:
+                    continue
+                if _QUOTA_ERROR.search(source):
+                    classified = "headless_quota_exceeded"
+                    break
+                if _AUTH_ERROR.search(source):
+                    classified = "headless_auth_failed"
+                    break
+
+        if classified == "headless_quota_exceeded":
+            fallback = "headless_quota_exceeded"
+            diagnostics = "\n".join(p for p in (info["semantic_text"], "\n".join(stderr), "\n".join(stdout)) if p)
+            hint = _RESET_HINT.search(diagnostics)
+            retry_ms = info["retry_after_ms"]
+            if retry_ms is None:
+                m_retry = re.search(r"""retryAfterMs["']?\s*[:=]\s*["']?(\d{1,15})\b""", diagnostics, re.I)
+                if m_retry:
+                    retry_ms = int(m_retry[1])
+            if hint:
+                detail = hint.group().strip()
+            elif retry_ms is not None:
+                detail = f"建议 {(retry_ms + 999) // 1000}s 后重试，{detail}".rstrip("，")
+            detail = "订阅额度或速率受限 (429)：" + (detail or "请稍后重试")
+        elif classified == "headless_auth_failed":
+            fallback = "headless_auth_failed"
+            detail = "认证或凭据失效：" + (detail or "请检查登录状态或 API Key")
+
     if not detail.strip() or detail.strip() == "非代码任务执行失败":
         detail = (f"CLI 非零退出 ({fallback.rsplit('_', 1)[-1]})" if fallback.startswith("headless_cli_exit_")
                   else "CLI 未返回有效的完成结果")
@@ -1351,7 +1499,11 @@ def run_worker_cli(
 
     raw_events = parse_jsonl_events(stdout_bytes)
     if exit_code != 0 or ((raw_events or early_stopped) and not parsed_ok):
-        combined_low = (stdout_tail + "\n" + stderr_tail).lower()
+        # Scan ONLY stderr + top-level non-tool error message (and raw stdout ONLY when non-JSONL),
+        # so tool_result output containing "Permission denied" never overrides an authoritative provider error.
+        err_info = _extract_provider_error_info(raw_events) if raw_events else {"semantic_text": ""}
+        diag_text = (err_info["semantic_text"] + "\n" + stderr_tail) if raw_events else (stdout_tail + "\n" + stderr_tail)
+        combined_low = diag_text.lower()
         if exit_code != 0 and ("permission denied" in combined_low or "tool call denied" in combined_low):
             rc = "headless_tool_permission_denied"
         elif exit_code != 0 and ("windows-acl workspace grant failed" in combined_low or ("mxc" in combined_low and "0xc0000142" in combined_low)):

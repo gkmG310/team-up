@@ -14,6 +14,7 @@ from typing import Any, Iterable
 
 from . import SUPPORTED_ROLES
 from .adapters import get_registry
+from .workers import is_quota_signal_in_tails
 from trisession.readable_diff import redact_secrets_only
 
 
@@ -29,13 +30,6 @@ _GUARD_OR_BUDGET_REASONS = frozenset({
 })
 _EXEC_TIMEOUT_REASONS = frozenset({"headless_timed_out", "verify_hook_timeout"})
 _STALL_REASONS = frozenset({"headless_stalled", "headless_zero_progress_stalled"})
-_QUOTA_429_SIGNALS = (
-    "provider.go-limit",
-    "gousagelimiterror",
-    "usage limit reached",
-    "insufficient_quota",
-    "rate_limit_exceeded",
-)
 _REASON_ZH = {
     "headless_quota_exceeded": "额度/限流受限",
     "headless_auth_failed": "认证或凭据失效",
@@ -448,10 +442,10 @@ def _is_quota_dispatch(reason: str, stats: dict[str, Any]) -> bool:
     if reason != "headless_cli_failed" and not reason.startswith("headless_cli_exit_"):
         return False
     stats_obj = _json_obj(stats)
-    tails = " ".join(
-        str(stats_obj.get(key) or "").lower() for key in ("stdoutTail", "stderrTail")
+    return is_quota_signal_in_tails(
+        str(stats_obj.get("stdoutTail") or ""),
+        str(stats_obj.get("stderrTail") or ""),
     )
-    return any(signal in tails for signal in _QUOTA_429_SIGNALS)
 
 
 def _reason_zh(reason: str) -> str:
@@ -1169,12 +1163,23 @@ def _build_from_conn(
         ))
     total_timeouts = worker_timeouts + lead_timeouts
     if total_timeouts:
-        if exec_timeouts >= stall_count and exec_timeouts:
-            timeout_recommendation = "执行超时为主：拆分卡片缩小执行范围，或调大 timeoutSeconds 后重试。"
-        elif stall_count:
-            timeout_recommendation = "静默假死为主：检查宿主进程与看门狗，排查长时间零进展原因。"
-        elif lead_timeouts:
+        top_timeout = max(exec_timeouts, stall_count, lead_timeouts)
+        leaders = [
+            kind for kind, cnt in (
+                ("exec", exec_timeouts),
+                ("stall", stall_count),
+                ("lead", lead_timeouts),
+            )
+            if cnt == top_timeout and cnt > 0
+        ]
+        if len(leaders) > 1:
+            timeout_recommendation = "多种超时并存：优先拆分卡片或调大 timeoutSeconds，同时排查宿主静默与主控响应链路。"
+        elif leaders == ["lead"]:
             timeout_recommendation = "主控超时为主：检查主控宿主负载与响应链路，必要时缩短单次讨论范围。"
+        elif leaders == ["exec"]:
+            timeout_recommendation = "执行超时为主：拆分卡片缩小执行范围，或调大 timeoutSeconds 后重试。"
+        elif leaders == ["stall"]:
+            timeout_recommendation = "静默假死为主：检查宿主进程与看门狗，排查长时间零进展原因。"
         else:
             timeout_recommendation = "检查宿主负载与执行链路，按具体 reasonCode 分流处理超时。"
         breakpoints.append(_breakpoint(

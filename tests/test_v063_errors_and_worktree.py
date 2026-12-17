@@ -110,6 +110,61 @@ class WorkerErrorTests(unittest.TestCase):
         dsh_ev = json.dumps({"type": "final", "reason": {"kind": "error", "message": "HTTP 429 too many requests"}}).encode()
         self.assertEqual(self.run_cli(dsh_ev, exit_code=1).reason_code, "headless_quota_exceeded")
 
+    def test_codex_r1_p0_and_p1_redaction_structured_status_and_header_isolation(self):
+        # P0-1: x-api-key starting with or containing '&', and Authorization: Token with ':' (incl. short) must be fully redacted
+        out_amp = self.run_cli(
+            stderr=b"HTTP 401 x-api-key: &FIXTURE_123456 x-secret: abc&FAKE12345 Authorization: Token user:colon_secret_99 Authorization: Token a:b https://api.test/v1?api-key=qsec123&page=2",
+        )
+        self.assertEqual(out_amp.reason_code, "headless_auth_failed")
+        for leaked in ("FIXTURE_123456", "FAKE12345", "colon_secret_99", "a:b", "qsec123"):
+            self.assertNotIn(leaked, out_amp.summary)
+            self.assertNotIn(leaked, out_amp.stderr_tail)
+            self.assertNotIn(leaked, out_amp.stdout_tail)
+        self.assertIn("page=2", out_amp.stderr_tail)
+        self.assertNotIn("[SECRET_REDACTED] [SECRET_REDACTED]", out_amp.stderr_tail)
+
+        # Normal prose "token expired" stays readable
+        out_prose = self.run_cli(stderr=b"HTTP 401 token expired")
+        self.assertEqual(out_prose.reason_code, "headless_auth_failed")
+        self.assertIn("token expired", out_prose.stderr_tail)
+
+        # P1-2: Structured statusCode/code/status fields (429/401/403) + retryAfterMs
+        ev_429 = json.dumps({"type": "error", "error": {"name": "APIError", "data": {"statusCode": 429, "retryAfterMs": 61000, "message": "busy"}}}).encode()
+        out_429 = self.run_cli(ev_429, exit_code=1)
+        self.assertEqual(out_429.reason_code, "headless_quota_exceeded")
+        self.assertIn("61s", out_429.summary)
+
+        ev_401 = json.dumps({"type": "turn.failed", "error": {"code": 401, "message": "access refused"}}).encode()
+        self.assertEqual(self.run_cli(ev_401, exit_code=1).reason_code, "headless_auth_failed")
+
+        ev_403 = json.dumps({"type": "error", "status": 403, "message": "access refused"}).encode()
+        self.assertEqual(self.run_cli(ev_403, exit_code=1).reason_code, "headless_auth_failed")
+
+        # P1-3: Response headers (x-ratelimit-remaining), file path (src/rate_limit.py), and tool_result Permission denied must NOT override authoritative errors
+        ev_hdr_401 = json.dumps({
+            "type": "error",
+            "error": {"status": 401, "message": "unauthorized", "data": {"headers": {"x-ratelimit-remaining": "15"}}},
+        }).encode()
+        self.assertEqual(self.run_cli(ev_hdr_401, exit_code=1).reason_code, "headless_auth_failed")
+
+        ev_hdr_net = json.dumps({
+            "type": "error",
+            "error": {"message": "network error", "data": {"headers": {"x-ratelimit-remaining": "15"}}},
+        }).encode()
+        self.assertEqual(self.run_cli(ev_hdr_net, exit_code=1).reason_code, "headless_cli_exit_1")
+
+        out_path = self.run_cli(stderr=b"failed to open src/rate_limit.py")
+        self.assertEqual(out_path.reason_code, "headless_cli_exit_1")
+
+        two_lines = (
+            json.dumps({"type": "tool_result", "status": "failed", "result": "Permission denied"}) + "\n"
+            + json.dumps({"type": "error", "error": {"message": "HTTP 429 Too Many Requests"}})
+        ).encode()
+        self.assertEqual(self.run_cli(two_lines, exit_code=1).reason_code, "headless_quota_exceeded")
+
+        # Genuine permission denied on stderr stays headless_tool_permission_denied
+        self.assertEqual(self.run_cli(stderr=b"Permission denied by host sandbox").reason_code, "headless_tool_permission_denied")
+
 
 class DispatchErrorTests(unittest.TestCase):
     def setUp(self):
@@ -278,3 +333,160 @@ class DispatchErrorTests(unittest.TestCase):
                 patch("teamupd.runtime._run_git"):
             self.scheduler._execute_job(job2, threading.Event())
         self.assertFalse(created2[0].exists())
+
+    def test_codex_r1_p1_1_shutdown_vs_cancel_dag_and_p2_1_real_git_worktree_add_failure(self):
+        # P1-1a: Daemon shutdown (scheduler.stop()) inside prepare_worktree on A->B DAG must mark A recoverable
+        # (queued / headless_runner_interrupted), NOT cancelled, so restart immediately claims A!
+        run_info = self.store.create_run(
+            project_id="p", title="dag-stop", scope="test", lead_role="codex", base_commit="abc123",
+            artifact_type="code", approval_mode="auto",
+            cards=[
+                {"cardId": "A", "title": "A", "summary": "A", "paths": ["a.py"], "eligibleRoles": ["opencode"], "maxAttempts": 2},
+                {"cardId": "B", "title": "B", "summary": "B", "paths": ["b.py"], "dependsOn": ["A"], "eligibleRoles": ["opencode"], "maxAttempts": 2},
+            ],
+        )
+        job_a = self.store.claim_next_dispatch(available_roles=["opencode"])
+        self.assertIsNotNone(job_a)
+        created_stop = []
+        cancel_ev_stop = threading.Event()
+        self.scheduler._cancel_events[job_a["dispatchId"]] = cancel_ev_stop
+
+        def prepare_then_stop(*, worktree_dir, repo_path, branch_name, base_commit, **kwargs):
+            worktree_dir.mkdir(parents=True)
+            created_stop.append(worktree_dir)
+            self.scheduler.stop()
+            return WorktreeHandle(repo_path=repo_path, worktree_dir=worktree_dir, branch_name=branch_name, base_commit=base_commit)
+
+        with patch.object(self.runtime, "prepare_worktree", side_effect=prepare_then_stop), \
+                patch("teamupd.runtime._run_git"):
+            self.scheduler._execute_job(job_a, cancel_ev_stop)
+        self.assertFalse(created_stop[0].exists())
+        det = self.store.get_run_detail(run_info["taskRef"])
+        cards_by_id = {c["cardId"]: c for c in det["cards"]}
+        self.assertEqual(cards_by_id["A"]["status"], "queued")
+        self.assertEqual(cards_by_id["A"]["attempt"], 0)
+        self.assertEqual(cards_by_id["B"]["status"], "queued")
+        reclaimed = self.store.claim_next_dispatch(available_roles=["opencode"])
+        self.assertIsNotNone(reclaimed)
+        self.assertEqual(reclaimed["cardId"], "A")
+        self.store.cancel_run(run_info["taskRef"])
+
+        # P1-1b: Explicit cancel_ev (without DB cancel yet) on A->B->C DAG must cancel A, cascade B & C to blocked_failed, and settle parent run!
+        self.scheduler._stop.clear()
+        run_c = self.store.create_run(
+            project_id="p", title="dag-cancel", scope="test", lead_role="codex", base_commit="abc123",
+            artifact_type="code", approval_mode="auto",
+            cards=[
+                {"cardId": "A", "title": "A", "summary": "A", "paths": ["c_a.py"], "eligibleRoles": ["opencode"], "maxAttempts": 2},
+                {"cardId": "B", "title": "B", "summary": "B", "paths": ["c_b.py"], "dependsOn": ["A"], "eligibleRoles": ["opencode"], "maxAttempts": 2},
+                {"cardId": "C", "title": "C", "summary": "C", "paths": ["c_c.py"], "dependsOn": ["B"], "eligibleRoles": ["opencode"], "maxAttempts": 2},
+            ],
+        )
+        job_ca = self.store.claim_next_dispatch(available_roles=["opencode"])
+        ev_ca = threading.Event()
+
+        def prepare_then_cancel(*, worktree_dir, repo_path, branch_name, base_commit, **kwargs):
+            worktree_dir.mkdir(parents=True)
+            ev_ca.set()
+            return WorktreeHandle(repo_path=repo_path, worktree_dir=worktree_dir, branch_name=branch_name, base_commit=base_commit)
+
+        with patch.object(self.runtime, "prepare_worktree", side_effect=prepare_then_cancel), \
+                patch("teamupd.runtime._run_git"):
+            self.scheduler._execute_job(job_ca, ev_ca)
+        det_c = self.store.get_run_detail(run_c["taskRef"])
+        self.assertNotEqual(det_c["status"], "running")
+        c_map = {c["cardId"]: c for c in det_c["cards"]}
+        self.assertEqual(c_map["A"]["status"], "blocked_non_retryable")
+        self.assertEqual(c_map["A"]["reasonCode"], "task_cancelled")
+        self.assertEqual(c_map["B"]["reasonCode"], "upstream_dependency_failed")
+        self.assertEqual(c_map["C"]["reasonCode"], "upstream_dependency_failed")
+        with self.store._read() as conn:
+            db_a = conn.execute("SELECT status FROM tasks WHERE run_id=? AND card_id='A'", (run_c["runId"],)).fetchone()
+        self.assertEqual(db_a["status"], "cancelled")
+
+        # P1-1c: retry_card starts attempt 2 on A->B DAG while attempt 1 is still inside prepare_worktree;
+        # late task_cancelled settlement of attempt 1 must NOT overwrite attempt 2 or cascade B, while removing attempt 1's worktree!
+        run_r = self.store.create_run(
+            project_id="p", title="dag-retry-race", scope="test", lead_role="codex", base_commit="abc123",
+            artifact_type="code", approval_mode="auto",
+            cards=[
+                {"cardId": "A", "title": "A", "summary": "A", "paths": ["r_a.py"], "eligibleRoles": ["opencode"], "maxAttempts": 2},
+                {"cardId": "B", "title": "B", "summary": "B", "paths": ["r_b.py"], "dependsOn": ["A"], "eligibleRoles": ["opencode"], "maxAttempts": 2},
+            ],
+        )
+        job_r1 = self.store.claim_next_dispatch(available_roles=["opencode"])
+        self.assertIsNotNone(job_r1)
+        created_r1 = []
+        job_r2_holder = []
+
+        def prepare_then_retry_and_claim(*, worktree_dir, repo_path, branch_name, base_commit, **kwargs):
+            worktree_dir.mkdir(parents=True)
+            created_r1.append(worktree_dir)
+            self.store.retry_card(run_r["taskRef"], card_id="A")
+            job_r2_holder.append(self.store.claim_next_dispatch(available_roles=["opencode"]))
+            return WorktreeHandle(repo_path=repo_path, worktree_dir=worktree_dir, branch_name=branch_name, base_commit=base_commit)
+
+        with patch.object(self.runtime, "prepare_worktree", side_effect=prepare_then_retry_and_claim), \
+                patch("teamupd.runtime._run_git"):
+            self.scheduler._execute_job(job_r1, threading.Event())
+        self.assertFalse(created_r1[0].exists(), "cancelled attempt 1 worktree must be cleaned up")
+        self.assertIsNotNone(job_r2_holder[0])
+        self.assertNotEqual(job_r2_holder[0]["dispatchId"], job_r1["dispatchId"])
+        det_r = self.store.get_run_detail(run_r["taskRef"])
+        self.assertEqual(det_r["status"], "running")
+        r_map = {c["cardId"]: c for c in det_r["cards"]}
+        self.assertEqual(r_map["A"]["status"], "executing")
+        self.assertEqual(r_map["B"]["status"], "queued")
+        self.store.cancel_run(run_r["taskRef"])
+
+        # P2-1: Real git repo with failing post-checkout hook -> prepare_worktree cleans up dir & git worktree registration while keeping sibling worktrees
+        import subprocess
+        git_repo = self.root / "real_git_repo"
+        git_repo.mkdir()
+        subprocess.run(["git", "-C", str(git_repo), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(git_repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(git_repo), "config", "user.name", "T"], check=True, capture_output=True)
+        (git_repo / "a.txt").write_text("hello\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(git_repo), "add", "a.txt"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(git_repo), "commit", "-m", "init"], check=True, capture_output=True)
+        base_sha = subprocess.run(["git", "-C", str(git_repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+        # Create a healthy sibling worktree first
+        sib_dir = self.root / "wt-sibling"
+        sib_handle = self.runtime.prepare_worktree(git_repo, base_sha, sib_dir, "sib-branch")
+        self.assertTrue(sib_handle.worktree_dir.is_dir())
+
+        # Install failing post-checkout hook
+        hook = git_repo / ".git" / "hooks" / "post-checkout"
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        try:
+            hook.chmod(0o755)
+        except OSError:
+            pass
+
+        bad_dir = self.root / "wt-bad-hook"
+        with self.assertRaises(RuntimeError):
+            self.runtime.prepare_worktree(git_repo, base_sha, bad_dir, "bad-branch")
+        self.assertFalse(bad_dir.exists(), "failed git worktree add must clean up target dir")
+        wt_list = subprocess.run(["git", "-C", str(git_repo), "worktree", "list", "--porcelain"], check=True, capture_output=True, text=True).stdout
+        self.assertNotIn("wt-bad-hook", wt_list)
+        self.assertIn("wt-sibling", wt_list)
+        self.assertTrue(sib_dir.is_dir(), "sibling worktree must stay untouched")
+
+        # P0-1 end-to-end: worker_blocked.meta.errorDetail, cards[0].errorDetail, and runs[0].errorDetail must redact '&' / ':' header secrets
+        job_red = self.claim("consult", attempts=1)
+        self.store.finish_dispatch(
+            job_red["dispatchId"],
+            passed=False,
+            reason_code="headless_auth_failed",
+            summary="HTTP 401 x-api-key: &FIXTURE_123456 x-secret: abc&FAKE12345 Authorization: Token user:colon_secret_99 https://api.test/v1?api-key=qsec123&page=2",
+        )
+        det_red = self.store.get_run_detail(job_red["taskRef"])
+        card_red = det_red["cards"][0]
+        ev_detail = self.blocked_meta(job_red).get("errorDetail", "")
+        run_detail = card_red["runs"][0].get("errorDetail", "")
+        card_detail = card_red.get("errorDetail", "")
+        for blob in (ev_detail, run_detail, card_detail):
+            self.assertIn("page=2", blob)
+            for leaked in ("FIXTURE_123456", "FAKE12345", "colon_secret_99", "qsec123"):
+                self.assertNotIn(leaked, blob)

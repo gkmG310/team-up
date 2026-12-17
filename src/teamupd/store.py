@@ -2208,6 +2208,7 @@ class TeamUpStore:
                         "WHERE run_id = ? AND card_id = ?",
                         (now, now, run_id, card_id),
                     )
+                    self._cascade_upstream_failure(conn, run_id, now)
                 elif passed:
                     conn.execute(
                         "UPDATE tasks SET status = 'passed', active_dispatch_id = NULL, commit_sha = ?, "

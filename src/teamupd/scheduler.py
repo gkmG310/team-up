@@ -1152,6 +1152,16 @@ class DispatchScheduler:
             return True
         return False
 
+    def _cancel_or_interrupt_reason(self, dispatch_id: str, cancel_ev: threading.Event) -> str:
+        """Distinguish explicit cancellation (`task_cancelled`) from daemon shutdown (`headless_runner_interrupted`)."""
+        if self.store.is_dispatch_cancelled(dispatch_id):
+            return "task_cancelled"
+        if self._stop.is_set():
+            return "headless_runner_interrupted"
+        if cancel_ev.is_set():
+            return "task_cancelled"
+        return ""
+
     def _execute_job(
         self,
         job: dict[str, Any],
@@ -1182,8 +1192,9 @@ class DispatchScheduler:
         try:
             if artifact_type != "code":
                 # Non-code artifact path (consult / research / file / controlled_op): no Git worktree required.
-                if self._is_cancelled(dispatch_id, cancel_ev):
-                    self.store.finish_dispatch(dispatch_id, passed=False, reason_code="task_cancelled")
+                stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev)
+                if stop_reason:
+                    self.store.finish_dispatch(dispatch_id, passed=False, reason_code=stop_reason)
                     return
                 self.store.mark_dispatch_runtime(dispatch_id, worktree_path="", status="running")
                 defaults = self.store.get_setting("model_defaults", {}) or {}
@@ -1290,8 +1301,9 @@ class DispatchScheduler:
                     }
                     self.store.update_live_progress(dispatch_id, enriched, notify=True)
 
-                if self._is_cancelled(dispatch_id, cancel_ev):
-                    self.store.finish_dispatch(dispatch_id, passed=False, reason_code="task_cancelled")
+                stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev)
+                if stop_reason:
+                    self.store.finish_dispatch(dispatch_id, passed=False, reason_code=stop_reason)
                     return
 
                 # Stamp workerEntered BEFORE calling _worker_runner so any crash/lost-reply/restart knows external op may have started!
@@ -1387,11 +1399,12 @@ class DispatchScheduler:
                             )
                 except Exception:
                     pass
-                if self._is_cancelled(dispatch_id, cancel_ev):
+                stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev)
+                if stop_reason:
                     self.store.finish_dispatch(
                         dispatch_id,
                         passed=False,
-                        reason_code="task_cancelled",
+                        reason_code=stop_reason,
                         stats=self._build_stats(outcome, early_stopped=bool(getattr(outcome, "early_stopped", False))),
                     )
                     return
@@ -1437,13 +1450,20 @@ class DispatchScheduler:
                     upstream_commits=job.get("upstreamCommits") or [],
                 )
                 self.store.mark_dispatch_runtime(dispatch_id, worktree_path=str(handle.worktree_dir), status="running")
-                if self._is_cancelled(dispatch_id, cancel_ev):
-                    self._clear_handoff(job["runId"], job["cardId"])
+                stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev)
+                if stop_reason:
+                    if stop_reason == "task_cancelled":
+                        self._clear_handoff(job["runId"], job["cardId"])
                     self.store.finish_dispatch(
                         dispatch_id,
                         passed=False,
-                        reason_code="task_cancelled",
+                        reason_code=stop_reason,
                     )
+                    if stop_reason == "headless_runner_interrupted" and handle.worktree_dir.exists():
+                        try:
+                            self.runtime.cleanup_worktree(handle)
+                        except Exception:
+                            pass
                     return
                 repo_map_file: Path | None = None
                 repo_map_text = ""
@@ -1497,12 +1517,14 @@ class DispatchScheduler:
             advisor_used = False
 
             for turn in range(3):
-                if self._is_cancelled(dispatch_id, cancel_ev):
-                    self._clear_handoff(*handoff_key)
+                stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev)
+                if stop_reason:
+                    if stop_reason == "task_cancelled":
+                        self._clear_handoff(*handoff_key)
                     self.store.finish_dispatch(
                         dispatch_id,
                         passed=False,
-                        reason_code="task_cancelled",
+                        reason_code=stop_reason,
                         stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
                     )
                     return
@@ -1771,12 +1793,14 @@ class DispatchScheduler:
                         if salvage_verify.ok:
                             salvaged = True
                             break
-                        # Preserve task_cancelled and non-retryable verify_hook_config_invalid!
+                        # Preserve task_cancelled (or daemon shutdown interruption) and non-retryable verify_hook_config_invalid!
                         fail_code = (
                             salvage_verify.reason_code
                             if salvage_verify.reason_code in ("task_cancelled", "verify_hook_config_invalid")
                             else (outcome.reason_code or "headless_timed_out")
                         )
+                        if fail_code == "task_cancelled":
+                            fail_code = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
                         if fail_code == "task_cancelled":
                             self._clear_handoff(*handoff_key)
                         else:
@@ -1796,23 +1820,26 @@ class DispatchScheduler:
                         )
                         return
 
-                    should_handoff = outcome.reason_code in ("headless_timed_out", "headless_stalled") or (
+                    out_rc = outcome.reason_code or "headless_cli_failed"
+                    if out_rc == "task_cancelled":
+                        out_rc = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                    should_handoff = out_rc in ("headless_timed_out", "headless_stalled", "headless_runner_interrupted") or (
                         turn > 0 and last_verify and not last_verify.ok
                     )
                     if should_handoff:
-                        if self._is_cancelled(dispatch_id, cancel_ev):
+                        if self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) == "task_cancelled":
                             self._clear_handoff(*handoff_key)
                         else:
                             self._capture_handoff(
                                 job,
                                 handle,
-                                reason_code=outcome.reason_code or "headless_cli_failed",
+                                reason_code=out_rc,
                                 verify_failure=(last_verify.failure if turn > 0 and last_verify else None),
                             )
                     self.store.finish_dispatch(
                         dispatch_id,
                         passed=False,
-                        reason_code=outcome.reason_code or "headless_cli_failed",
+                        reason_code=out_rc,
                         exit_code=outcome.exit_code,
                         session_id=session_id,
                         actual_model=outcome.actual_model,
@@ -1947,13 +1974,16 @@ class DispatchScheduler:
                                 reason_code="advisor_error",
                                 raw_summary=redact_secrets_only(str(adv_exc))[:200],
                             )
-                        # Check cancellation BEFORE emitting telemetry/events so cancelled runs never pollute failure metrics
-                        if self._is_cancelled(dispatch_id, cancel_ev) or adv_out.reason_code == "task_cancelled":
-                            self._clear_handoff(*handoff_key)
+                        # Check cancellation/shutdown BEFORE emitting telemetry/events so cancelled runs never pollute failure metrics
+                        stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev)
+                        if stop_reason or adv_out.reason_code == "task_cancelled":
+                            final_stop_rc = stop_reason or "task_cancelled"
+                            if final_stop_rc == "task_cancelled":
+                                self._clear_handoff(*handoff_key)
                             self.store.finish_dispatch(
                                 dispatch_id,
                                 passed=False,
-                                reason_code="task_cancelled",
+                                reason_code=final_stop_rc,
                                 stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
                             )
                             return
@@ -2041,19 +2071,22 @@ class DispatchScheduler:
                             )
                             continue
 
-                if verify_res.reason_code == "task_cancelled":
+                verify_rc = verify_res.reason_code or "verify_hook_failed"
+                if verify_rc == "task_cancelled":
+                    verify_rc = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                if verify_rc == "task_cancelled":
                     self._clear_handoff(*handoff_key)
-                elif verify_res.reason_code != "verify_hook_config_invalid":
+                elif verify_rc != "verify_hook_config_invalid":
                     self._capture_handoff(
                         job,
                         handle,
-                        reason_code=verify_res.reason_code or "verify_hook_failed",
+                        reason_code=verify_rc,
                         verify_failure=verify_res.failure,
                     )
                 self.store.finish_dispatch(
                     dispatch_id,
                     passed=False,
-                    reason_code=verify_res.reason_code or "verify_hook_failed",
+                    reason_code=verify_rc,
                     exit_code=outcome.exit_code,
                     session_id=session_id,
                     actual_model=outcome.actual_model,
@@ -2063,12 +2096,14 @@ class DispatchScheduler:
                 )
                 return
 
-            if self._is_cancelled(dispatch_id, cancel_ev):
-                self._clear_handoff(*handoff_key)
+            stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev)
+            if stop_reason:
+                if stop_reason == "task_cancelled":
+                    self._clear_handoff(*handoff_key)
                 self.store.finish_dispatch(
                     dispatch_id,
                     passed=False,
-                    reason_code="task_cancelled",
+                    reason_code=stop_reason,
                     stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
                 )
                 return
@@ -2095,12 +2130,14 @@ class DispatchScheduler:
                 )
                 return
 
-            if self._is_cancelled(dispatch_id, cancel_ev):
-                self._clear_handoff(*handoff_key)
+            stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev)
+            if stop_reason:
+                if stop_reason == "task_cancelled":
+                    self._clear_handoff(*handoff_key)
                 self.store.finish_dispatch(
                     dispatch_id,
                     passed=False,
-                    reason_code="task_cancelled",
+                    reason_code=stop_reason,
                     stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
                 )
                 return
@@ -2163,7 +2200,7 @@ class DispatchScheduler:
                 except Exception:
                     pass
                 try:
-                    if self._is_cancelled(dispatch_id, cancel_ev):
+                    if self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) == "task_cancelled":
                         self.store.prune_terminal_worktrees(self.runtime, job["taskRef"])
                         # Also remove this specific cancelled dispatch's worktree even while the run
                         # stays active (e.g. retry_card cancelled attempt 1 during prepare_worktree).

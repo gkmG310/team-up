@@ -327,10 +327,37 @@ function collectByClass(root, className) {
     { mode: "dynamic_pool", cards: [retryCard], counts: { total: 1, running: 1 } },
     { historicalAccepted: false },
   );
-  const runEvent = retryTask.events.find((item) => item._poolKey === "pool-run:C-RETRY:1:worker");
+  const runEvent = retryTask.events.find((item) => item._poolKey === "pool-run:C-RETRY:1:worker:0");
   assert.ok(runEvent, "pool-run chat event rendered");
   assert.ok(runEvent.summaryText.includes(quotaDetail));
   assert.ok(!runEvent.summaryText.includes("hidden retry stack"));
+
+  // Codex R1 P2-2: two refunded infra failures sharing attempt=1 with distinct dispatchIds must BOTH stay visible
+  const refundTask = { id: "TASK-REFUND", events: [] };
+  const refundPool = {
+    mode: "dynamic_pool",
+    cards: [{
+      cardId: "C-REF",
+      title: "双退款切池",
+      status: "executing",
+      assignedRole: "kimicode",
+      timeoutSeconds: 600,
+      runs: [
+        { dispatchId: "dsp-a", role: "opencode", kind: "worker", attempt: 1, status: "failed", reasonCode: "headless_auth_failed", errorDetail: "auth failed on opencode" },
+        { dispatchId: "dsp-b", role: "dsh", kind: "worker", attempt: 1, status: "failed", reasonCode: "headless_quota_exceeded", errorDetail: "429 quota on dsh" },
+        { dispatchId: "dsp-c", role: "kimicode", kind: "worker", attempt: 1, status: "executing" },
+      ],
+    }],
+    counts: { total: 1, running: 1 },
+  };
+  api.syncDynamicPoolChatEvents(refundTask, { task: { id: "TASK-REFUND" }, snapshotAt: 1 }, refundPool, { historicalAccepted: false });
+  api.syncDynamicPoolChatEvents(refundTask, { task: { id: "TASK-REFUND" }, snapshotAt: 2 }, refundPool, { historicalAccepted: false });
+  const refA = refundTask.events.filter((item) => item._poolKey === "pool-run:C-REF:dsp-a");
+  const refB = refundTask.events.filter((item) => item._poolKey === "pool-run:C-REF:dsp-b");
+  assert.strictEqual(refA.length, 1);
+  assert.strictEqual(refB.length, 1);
+  assert.ok(refA[0].summaryText.includes("auth failed on opencode"));
+  assert.ok(refB[0].summaryText.includes("429 quota on dsh"));
 
   const workerTask = { id: "TASK-WORKER", events: [], cards: {} };
   api.ingestChatRecord(workerTask, {
@@ -449,7 +476,7 @@ function collectByClass(root, className) {
     },
     { historicalAccepted: false },
   );
-  const run1Ev = multiRunTask.events.find((item) => item._poolKey === "pool-run:C-LEAK:1:worker");
+  const run1Ev = multiRunTask.events.find((item) => item._poolKey === "pool-run:C-LEAK:1:worker:0");
   assert.ok(run1Ev, "real backend run.status === 'failed' must render retry bubble");
   assert.ok(!run1Ev.summaryText.includes("Attempt 2 quota error only"), "attempt 1 must NEVER inherit card.errorDetail");
 

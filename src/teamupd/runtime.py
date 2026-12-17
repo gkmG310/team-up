@@ -571,10 +571,12 @@ class LocalWorktreeRuntime:
             self._remove_dir(worktree_dir)
         worktree_dir.parent.mkdir(parents=True, exist_ok=True)
         _run_git(repo_path, "worktree", "prune", check=False)
-        _run_git(repo_path, "worktree", "add", "-f", "-B", branch_name, str(worktree_dir), base_commit)
 
         linked: list[str] = []
+        add_attempted = False
         try:
+            add_attempted = True
+            _run_git(repo_path, "worktree", "add", "-f", "-B", branch_name, str(worktree_dir), base_commit)
             effective_base = base_commit
             # Inherit upstream DAG dependency commits cleanly so downstream cards see upstream changes
             if upstream_commits:
@@ -616,18 +618,26 @@ class LocalWorktreeRuntime:
                 if self._link_directory(src_path.resolve(), dst_path):
                     linked.append(target_rel)
         except Exception:
-            partial_handle = WorktreeHandle(
-                repo_path=repo_path,
-                worktree_dir=worktree_dir,
-                branch_name=branch_name,
-                base_commit=base_commit,
-                effective_base=base_commit,
-                linked_mounts=linked,
-            )
-            try:
-                self.cleanup_worktree(partial_handle)
-            except Exception:
-                pass
+            if add_attempted:
+                try:
+                    resolved_repo = repo_path.resolve()
+                    resolved_wt = worktree_dir.resolve()
+                    safe_to_clean = resolved_wt != resolved_repo and resolved_wt not in resolved_repo.parents
+                except OSError:
+                    safe_to_clean = False
+                if safe_to_clean:
+                    partial_handle = WorktreeHandle(
+                        repo_path=repo_path,
+                        worktree_dir=worktree_dir,
+                        branch_name=branch_name,
+                        base_commit=base_commit,
+                        effective_base=base_commit,
+                        linked_mounts=linked,
+                    )
+                    try:
+                        self.cleanup_worktree(partial_handle)
+                    except Exception:
+                        pass
             raise
 
         return WorktreeHandle(

@@ -1247,6 +1247,9 @@ class TestV034HttpAndTurboE2E(unittest.TestCase):
         finally:
             repl_release.set()
             sched_nb.stop()
+        # Clean up r_b (daemon stop now keeps interrupted tasks recoverable/queued rather than cancelling them)
+        if self.store.get_run_detail(r_b["taskRef"])["status"] == "running":
+            self.store.cancel_run(r_b["taskRef"])
 
         # Codex R4 P2 (backend): _read() pins a single consistent SQLite MVCC snapshot so a concurrent
         # worker handback + review blocker commit between reading runs/tasks and MAX(events.seq) can
