@@ -80,8 +80,17 @@ class OpenCodeAdapter(CliAdapter):
         if os.name == "nt":
             cands = [
                 home / ".opencode" / "bin" / "opencode.exe",
-                home / "AppData" / "Local" / "Programs" / "ai.opencode.desktop" / "resources" / "opencode-cli.exe",
             ]
+            local_app_data = str(os.environ.get("LOCALAPPDATA") or "").strip()
+            desktop_roots: list[Path] = []
+            if local_app_data:
+                desktop_roots.append(Path(local_app_data) / "Programs" / "ai.opencode.desktop")
+            default_desktop = home / "AppData" / "Local" / "Programs" / "ai.opencode.desktop"
+            if default_desktop not in desktop_roots:
+                desktop_roots.append(default_desktop)
+            for desktop_root in desktop_roots:
+                cands.append(desktop_root / "opencode-cli.exe")
+                cands.append(desktop_root / "resources" / "opencode-cli.exe")
         else:
             cands = [
                 home / ".opencode" / "bin" / "opencode",

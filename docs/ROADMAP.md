@@ -2,8 +2,8 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项、**合回 `main` 分支（确保 `main` 始终指向最新已发布稳定版）**、在 `main` 上打 tag 并推送；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.6.4`（tag `refs/tags/v0.6.4`，`main` / `release/v0.6.4`，Codex R3 APPROVED `fd0576f`，最后同步日期：2026-12-18）
-> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）与稳定性/并发/超时/提醒治理（`v0.6.2`–`v0.6.4`）均已收口发版**
+> **现网基线**：`v0.6.5`（tag `refs/tags/v0.6.5`，`main` / `release/v0.6.5`，最后同步日期：2026-12-18）
+> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）与稳定性/并发/超时/提醒/适配热修（`v0.6.2`–`v0.6.5`）均已收口发版**
 
 ---
 
@@ -51,9 +51,12 @@
   - **单端 4 并发 / 全局 12 并发**：同端可跨独立 worktree 并行承接最多 4 张卡片，闲端优先均衡调度，保留 `runningRoles` 多槽聚合向后兼容、`drainHeld` 全局+单端槽位记账与 `_publish_rev` 栅栏。
   - **活动感知软超时 + 活跃顺延（Option A）与 480s 静默看门狗**：覆盖写代码与只读对抗性审查（`consult`/`research`）全链路；软超时后若仍在吐字/调工具/有 CPU 活动则自动顺延（最多 `+15 分钟`、总硬顶 `<=45 分钟`，顺延期内 `90s` 静默即切，统一 AGY 内外层硬截止预算与 Windows 定时门禁），默认静默看门狗由 `300s` 提升至 `480s`。
   - **现网断点根因闭环与技术债清零**：Z-Code / 通用 429 长退避（`>=60s`）权威单对象早停（成功终帧撤销、双流终态错误与纯文本 HTTP 5xx 优先于短退避兜底、Z-Code 失败 `result` 5 秒收尾计时）；非零退出带改动时走客观 `verifyCommands` 兜底验收或热交接（保留 `detach_repo_map` 清理门禁与真实退出码/来源留痕）；彻底关闭 `prepare_worktree` 返回前取消路径补记与建树失败清理技术债。
-- [x] **`v0.6.4`**（`refs/tags/v0.6.4` / `main`，Codex R3 APPROVED `fd0576f`）
+- [x] **`v0.6.4`**（`refs/tags/v0.6.4` / `main` `5055dff`，Codex R3 APPROVED `fd0576f`）
   - **守护进程级原生系统提示音（Plan A）**：新增零依赖异步非阻塞 `src/teamupd/sound_notify.py` 挂接 `TeamUpApp._on_store_event`，在工作台未打开或最小化时也能原生播报——进入待合并验收（`ready_to_accept`）播放 `SystemAsterisk`（`ready`），整单失败 / `strict` 待批准 / 评审阻断（`review_blocked`）/ Turbo 自动合入冲突（`autoAcceptError`）播放 `SystemExclamation`（`attention`），其余事件静默。
   - **防抖、节流与优先级保护**：单后台守护线程单槽播放，支持 `3.0s` 同任务同类冷却、`0.8s` 全局最小间隔、已消费 `ready` 后短窗内 `attention` 自动延迟至剩余间隔补播（无需第三条事件）、待播 `attention` 防 `ready` 覆盖、`close()` 即时唤醒丢弃及 `TEAMUP_SOUND_NOTIFY=0` 开关；`TeamUpApp` 默认 `sound_notifier=None` 保持单测完全静默。
+- [x] **`v0.6.5`**（`refs/tags/v0.6.5` / `main`）
+  - **OpenCode Desktop `v2.6.1+` Windows CLI 探测热修**：`OpenCodeAdapter.discover_exe` 新增优先探测 `%LOCALAPPDATA%\Programs\ai.opencode.desktop\opencode-cli.exe`（新版安装位置），保留 `.opencode/bin/opencode.exe` 最高优先级及旧版 `resources/opencode-cli.exe` 回退，修复 OpenCode Desktop 自动升级后掉线问题。
+  - **双语开源主页刷新**：新增 `README.md` / `README.en.md` 与 `2x` HiDPI 脱敏工作台截图（默认欢迎页、多端并行看板、独立对抗审查），同步 `test_open_source_docs_refreshed` 版本锚点。
 
 ---
 

@@ -4,7 +4,7 @@
 
 **把你本机所有的 AI CLI 与桌面端协作成员，编排成一支并行、可控、可观测的本地工程团队**
 
-[![Version](https://img.shields.io/badge/version-v0.6.4-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.6.5-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
 [![License](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
@@ -93,7 +93,7 @@ flowchart LR
     R -->|"通过 / 确认放行"| M["原子合入主仓库 + 系统提示音"]
 ```
 
-### 工程级能力清单（`v0.6.4`）
+### 工程级能力清单（`v0.6.5`）
 
 | 能力维度 | 核心特性 |
 | :--- | :--- |
@@ -119,7 +119,7 @@ teamup status
 # 注册一个 Git 仓库为协作项目
 teamup projects create --name my-app --workspace /path/to/your-git-repo
 
-# 预检或直接派发多卡并行任务（自动路由最健康的执行端）
+# 使用上一步返回的 project.project_id 预检或直接派发多卡并行任务（自动路由最健康的执行端）
 teamup dispatch --project "$PROJECT_ID" --spec-file ./cards.json --approval-mode auto
 
 # 阻塞等待全部卡片绿灯就绪，随后查看脱敏 Diff 并合入主工作树
@@ -212,7 +212,7 @@ chmod +x ./scripts/start_teamupd.sh ./scripts/stop_teamupd.sh
 | [docs/START-STOP.md](docs/START-STOP.md) | Windows / macOS / Linux 启停脚本、自启配置与运维排障指南 |
 | [docs/DESIGN.md](docs/DESIGN.md) | 单进程引擎、SQLite 状态机、DAG 并行、对抗评审会与跨平台进程树监督设计 |
 | [docs/SECURITY.md](docs/SECURITY.md) | 本地安全边界、脱敏机制与威胁模型 |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | 版本演进记录与路线图单一真相页（当前基线 `v0.6.4`） |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 版本演进记录与路线图单一真相页（当前基线 `v0.6.5`） |
 
 ---
 

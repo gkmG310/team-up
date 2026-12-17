@@ -240,6 +240,35 @@ class TestV040AdaptersAndRegistry(unittest.TestCase):
         with self.assertRaises(ValueError):
             DeclarativeCliAdapter("kimiwork", exe=sys.executable, args=["-V"])
 
+    def test_opencode_windows_discovery_prefers_v261_root_and_falls_back_to_resources(self) -> None:
+        fake_home = self.tmp / "home"
+        fake_local = self.tmp / "localappdata"
+        legacy_exe = fake_local / "Programs" / "ai.opencode.desktop" / "resources" / "opencode-cli.exe"
+        v261_exe = fake_local / "Programs" / "ai.opencode.desktop" / "opencode-cli.exe"
+        standalone_exe = fake_home / ".opencode" / "bin" / "opencode.exe"
+        legacy_exe.parent.mkdir(parents=True, exist_ok=True)
+        legacy_exe.write_bytes(b"legacy")
+
+        adapter = OpenCodeAdapter()
+        with mock.patch("teamupd.adapters.opencode.os.name", "nt"), \
+                mock.patch("teamupd.adapters.opencode.Path.home", return_value=fake_home), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(fake_local)}, clear=False), \
+                mock.patch("teamupd.adapters.opencode.shutil.which", return_value=None):
+            # 1) Legacy resources/opencode-cli.exe still works when root exe is absent
+            exe1, _, _ = adapter.discover_exe()
+            self.assertEqual(Path(exe1), legacy_exe)
+
+            # 2) OpenCode Desktop v2.6.1+ root opencode-cli.exe takes priority over legacy resources/
+            v261_exe.write_bytes(b"v261")
+            exe2, _, _ = adapter.discover_exe()
+            self.assertEqual(Path(exe2), v261_exe)
+
+            # 3) Standalone ~/.opencode/bin/opencode.exe retains highest priority
+            standalone_exe.parent.mkdir(parents=True, exist_ok=True)
+            standalone_exe.write_bytes(b"standalone")
+            exe3, _, _ = adapter.discover_exe()
+            self.assertEqual(Path(exe3), standalone_exe)
+
     def test_dsh_atomic_patch_and_zcode_waiting_bg(self) -> None:
         dsh = DshAdapter()
         cli = HostCliInfo(role="dsh", exe="dsh.exe", configured=True, status="ready", extra={"cli_js": "cli.js"})
@@ -1599,8 +1628,8 @@ Promise.resolve(win.__ROSTER_PROBE__()).then(() => {
         self.assertIn("V040_ROSTER_VM_OK", proc.stdout)
 
     def test_v040_version_anchor(self) -> None:
-        self.assertEqual(VERSION, "0.6.4")
-        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V064-LOCAL")
+        self.assertEqual(VERSION, "0.6.5")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V065-LOCAL")
 
 
 if __name__ == "__main__":
