@@ -2,8 +2,8 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项并更新版本锚点；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.6.1`（tag `refs/tags/v0.6.1`，`feat/u1-visual-v061` `599b2e2`，最后同步日期：2026-12-14）
-> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）与工作台升级 `U1`（`v0.6.0` + `v0.6.1` 视觉对齐）均已收口发版**
+> **现网基线**：`v0.6.2`（tag `refs/tags/v0.6.2`，`release/v0.6.2` `6051443`，最后同步日期：2026-12-17）
+> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）与热修 `v0.6.2` 均已收口发版**
 
 ---
 
@@ -43,6 +43,9 @@
 - [x] **`v0.6.1`**（`refs/tags/v0.6.1` / `feat/u1-visual-v061` `599b2e2`，Codex R5 APPROVED）
   - **U1 视觉外壳全面对齐 `TeamUp-U1.html`（`U1-Light` / `U1-Kanban`）**：左侧栏顺序对齐（`项目` 与 `历史与归档` 上移、`工作台` 下沉 + `我的空间` 页脚）、中栏轻量面包屑与醒目任务标题/实时真实成员头像/丝带空态/紧致单卡输入区、右栏四标签工作区（`成果` / `看板` / `甘特图` / `改动`）与 20px 圆角舞台框架、底部 4 阶段条（`拍板 — 执行 — 复核 — 验收`）与真实逐调用缓存命中率环。
   - **边界加固**：跨端 `artifact_accepted` 严格项目+任务归属同步与防误弹守卫、同卡换人返工/同人重试/返工排队成果按轮次隔离、真实 `worker_handback` 占位统一识别与完整路径文件去重、窄中栏（`@container chat-pane <= 400px`）与短屏（`<= 780px`）双开简报+拍板纵向预算自适应、甘特图来源筛选与统计同步。
+- [x] **`v0.6.2`**（`refs/tags/v0.6.2` / `release/v0.6.2` `6051443`，Codex R3 APPROVED）
+  - **适配器驱动的只读启动目录隔离（根治 DSH 撞目标仓库 `.env` 秒崩与业务 Key 串味）**：`CliAdapter` 新增 `needs_clean_launch_cwd(workspace, *, read_only=False)` 通用钩子与 `build_argv(..., read_only=False)`（9 端 LSP 对齐 + 旧插件签名兼容）；`DshAdapter` 在只读任务（`consult` / `research`）无条件使用空临时目录作启动 `cwd` + 原生 `--permission-mode read-only` + `--add-dir <resolved_workspace>`，消灭 `.env` TOCTOU 窗口且写卡（`code`/`file`/`controlled_op`）行为不变。
+  - **安全与边界加固**：`workers.py` 注入与抬头一致的 `[隔离启动目录锚点]`（自动附带仓库内非逃逸 `AGENTS.md` 路径，对 ASCII 控制符/DEL 及 Unicode 分行符 `U+0085`/`U+2028`/`U+2029` 采用可逆 ASCII JSON 转义）；Win32 30k 命令行预算改按 UTF-16 码元计量（防非 BMP 字符触发 `WinError 206`）；临时目录采用 `safe_remove_tree_no_follow` 无跟随清理，`JobDrainUnverified` 冻结保留，重启恢复与在线 `retry_card`/`cancel`/`rework` 共用 `drain_orphaned_dispatch_process` 物理排空后回收。
 
 ---
 
