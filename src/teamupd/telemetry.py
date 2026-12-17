@@ -439,7 +439,11 @@ def _duration_ms(meta: dict[str, Any]) -> int:
 def _is_quota_dispatch(reason: str, stats: dict[str, Any]) -> bool:
     if reason in _QUOTA_REASONS:
         return True
-    if reason != "headless_cli_failed" and not reason.startswith("headless_cli_exit_"):
+    if (
+        reason != "headless_stalled"
+        and reason != "headless_cli_failed"
+        and not reason.startswith("headless_cli_exit_")
+    ):
         return False
     stats_obj = _json_obj(stats)
     return is_quota_signal_in_tails(

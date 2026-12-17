@@ -1779,13 +1779,30 @@ class DispatchScheduler:
                 )
 
                 if not outcome.completed:
-                    # P0-2 Salvage Verify: if CLI timed out or stalled AFTER writing real code,
-                    # verify it against verifyCommands (or parsed completion when no verifyCommands).
+                    out_rc = outcome.reason_code or "headless_cli_failed"
+                    if out_rc == "task_cancelled":
+                        out_rc = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                    is_recoverable_exit = (
+                        out_rc in ("headless_timed_out", "headless_stalled", "headless_cli_failed")
+                        or out_rc.startswith("headless_cli_exit_")
+                    )
+                    is_timeout_or_stall = out_rc in ("headless_timed_out", "headless_stalled")
+                    has_changes = (
+                        self.runtime.has_worktree_changes(handle)
+                        if (is_recoverable_exit or out_rc == "headless_runner_interrupted")
+                        else False
+                    )
+                    # P0-2 Salvage Verify: if CLI exited non-zero, timed out, or stalled AFTER writing real code,
+                    # verify it against objective verifyCommands. Timeout/stall keep the parsed_completed fallback;
+                    # non-zero CLI exits MUST have verifyCommands so unchecked code is never marked green.
                     can_salvage = (
-                        outcome.reason_code in ("headless_timed_out", "headless_stalled")
+                        is_recoverable_exit
                         and not self._is_cancelled(dispatch_id, cancel_ev)
-                        and self.runtime.has_worktree_changes(handle)
-                        and (bool(job["verifyCommands"]) or bool(getattr(outcome, "parsed_completed", False)))
+                        and has_changes
+                        and (
+                            bool(job["verifyCommands"])
+                            or (is_timeout_or_stall and bool(getattr(outcome, "parsed_completed", False)))
+                        )
                     )
                     if can_salvage:
                         if hasattr(self.runtime, "detach_repo_map"):
@@ -1816,7 +1833,7 @@ class DispatchScheduler:
                         fail_code = (
                             salvage_verify.reason_code
                             if salvage_verify.reason_code in ("task_cancelled", "verify_hook_config_invalid")
-                            else (outcome.reason_code or "headless_timed_out")
+                            else (out_rc or "headless_timed_out")
                         )
                         if fail_code == "task_cancelled":
                             fail_code = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
@@ -1839,11 +1856,12 @@ class DispatchScheduler:
                         )
                         return
 
-                    out_rc = outcome.reason_code or "headless_cli_failed"
-                    if out_rc == "task_cancelled":
-                        out_rc = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
-                    should_handoff = out_rc in ("headless_timed_out", "headless_stalled", "headless_runner_interrupted") or (
-                        turn > 0 and last_verify and not last_verify.ok
+                    should_handoff = (
+                        (
+                            (is_recoverable_exit or out_rc == "headless_runner_interrupted")
+                            and has_changes
+                        )
+                        or (turn > 0 and last_verify and not last_verify.ok)
                     )
                     if should_handoff:
                         if self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) == "task_cancelled":

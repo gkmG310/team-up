@@ -399,6 +399,94 @@ class WorkerErrorTests(unittest.TestCase):
         self.assertEqual(out_failed.reason_code, "headless_cli_exit_1")
         self.assertNotIn("HTTP 429", out_failed.summary)
 
+    def test_active_grace_option_a_budget_progress_and_extended_timeout_summary(self):
+        for timeout, expected_grace in ((900, 900), (2400, 300), (2700, 0), (3000, 0)):
+            with self.subTest(timeout=timeout):
+                result = HeadlessProcessResult("exited", 0, b"", b"")
+                progress_payloads = []
+                with patch("teamupd.workers.run_headless_process", return_value=result) as run, \
+                        patch("teamupd.workers.time.monotonic", return_value=100.0):
+                    outcome = run_worker_cli(
+                        CLI, workspace=Path.cwd(), prompt="test", timeout_seconds=timeout,
+                        on_progress=progress_payloads.append,
+                    )
+                    kwargs = run.call_args.kwargs
+                    self.assertEqual(kwargs["active_grace_seconds"], expected_grace)
+                    self.assertEqual(kwargs["grace_idle_timeout"], 90.0)
+                    kwargs["on_progress"]({
+                        "timeoutGraceActive": True,
+                        "graceRemainingSec": 42.5,
+                        "cpuSeconds": 1.0,
+                        "outputBytes": 10,
+                        "fsChanges": 1,
+                    })
+                self.assertTrue(outcome.completed)
+                self.assertEqual(progress_payloads[-1]["timeoutGraceActive"], True)
+                self.assertEqual(progress_payloads[-1]["graceRemainingSec"], 42.5)
+                self.assertEqual(progress_payloads[-1]["currentAction"], "活跃顺延中")
+
+        out = self.run_cli(b"data", status="timeout", elapsed=950)
+        self.assertEqual(out.reason_code, "headless_timed_out")
+        self.assertIn("950s", out.summary)
+        self.assertIn("10 分钟 (600s)", out.summary)
+        self.assertIn("timeoutSeconds", out.summary)
+        self.assertIn("活跃顺延", out.summary)
+
+    def test_zcode_long_429_retry_early_stops_as_quota_and_ignores_tool_result(self):
+        zcli = HostCliInfo(role="zcode", configured=True, exe="zcode", status="ready", extra={"cjs": "zcode.cjs"})
+        retry_event = {
+            "type": "session.updated",
+            "payload": {
+                "type": "model_retry_scheduled",
+                "statusCode": 429,
+                "errorCode": "model_rate_limited",
+                "retryAfterMs": 9917000,
+            },
+        }
+        raw = json.dumps(retry_event).encode() + b"\n"
+
+        def fake_retry(_argv, _workspace, **kwargs):
+            kwargs["on_output"]("stdout", raw)
+            self.assertTrue(kwargs["cancelled"]())
+            return HeadlessProcessResult("cancelled", 1, raw, b"")
+
+        with patch("teamupd.workers.run_headless_process", side_effect=fake_retry), \
+                patch("teamupd.workers.time.monotonic", return_value=100.0):
+            out = run_worker_cli(zcli, workspace=Path.cwd(), prompt="test", timeout_seconds=600)
+        self.assertFalse(out.completed)
+        self.assertEqual(out.reason_code, "headless_quota_exceeded")
+        self.assertNotEqual(out.reason_code, "task_cancelled")
+        self.assertNotEqual(out.reason_code, "headless_stalled")
+        self.assertIn("9917s", out.summary)
+
+        tool_event = {
+            "type": "tool_result",
+            "payload": {
+                "type": "model_retry_scheduled",
+                "statusCode": 429,
+                "errorCode": "model_rate_limited",
+                "retryAfterMs": 9917000,
+            },
+        }
+        tool_raw = json.dumps(tool_event).encode() + b"\n"
+        final_raw = json.dumps({
+            "type": "result", "sessionId": "z-tool", "response": "ok",
+            "projection": {"status": "idle"},
+        }).encode() + b"\n"
+
+        def fake_tool_result(_argv, _workspace, **kwargs):
+            kwargs["on_output"]("stdout", tool_raw)
+            self.assertFalse(kwargs["cancelled"]())
+            kwargs["on_output"]("stdout", final_raw)
+            return HeadlessProcessResult("exited", 0, tool_raw + final_raw, b"")
+
+        with patch("teamupd.workers.run_headless_process", side_effect=fake_tool_result), \
+                patch("teamupd.workers.time.monotonic", return_value=100.0):
+            out_tool = run_worker_cli(zcli, workspace=Path.cwd(), prompt="test", timeout_seconds=600)
+        self.assertTrue(out_tool.completed)
+        self.assertEqual(out_tool.reason_code, "completed")
+        self.assertNotEqual(out_tool.reason_code, "headless_quota_exceeded")
+
 
 class DispatchErrorTests(unittest.TestCase):
     def setUp(self):

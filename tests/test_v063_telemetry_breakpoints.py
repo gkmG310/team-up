@@ -384,6 +384,62 @@ class TelemetryBreakpointTests(unittest.TestCase):
         self.assertEqual(host["quotaCount"], 1)
         self.assertEqual(host["blockedCount"], 1)
 
+    def test_historical_headless_stalled_429_attributed_to_quota_not_stall(self):
+        self._dispatch(
+            "stalled-429-go",
+            "zcode",
+            "headless_stalled",
+            stats={"stderrTail": "ERROR: GoUsageLimitError: usage limit reached", "elapsedSec": 305},
+        )
+        self._dispatch(
+            "stalled-429-json",
+            "zcode",
+            "headless_stalled",
+            stats={
+                "stdoutTail": json.dumps({
+                    "type": "error", "error": {"data": {"statusCode": 429, "message": "model_rate_limited"}},
+                }),
+                "elapsedSec": 305,
+            },
+        )
+        summary = self._summary()
+        hosts = self._hosts(summary)
+        bps = self._breakpoints(summary)
+        zcode = hosts["zcode"]
+        self.assertEqual(zcode["quotaCount"], 2)
+        self.assertEqual(zcode["stallCount"], 0)
+        self.assertEqual(zcode["blockedCount"], 0)
+        self.assertEqual(zcode["timeoutCount"], 0)
+        self.assertEqual(zcode["topReason"], "headless_quota_exceeded")
+        self.assertNotIn("host_unstable_zcode", bps)
+        self.assertIn("quota_rate_limited", bps)
+        self.assertIn("额度/限流受限 2 次（zcode 2）", bps["quota_rate_limited"]["metric"])
+        self.assertNotIn("timeout_or_stall", bps)
+
+        tool_line = json.dumps({"type": "tool_result", "status": "failed", "result": "rate_limit_exceeded"})
+        self._dispatch(
+            "stalled-plain",
+            "zcode",
+            "headless_stalled",
+            stats={"stdoutTail": "ordinary timeout with no output", "elapsedSec": 305},
+        )
+        self._dispatch(
+            "stalled-tool",
+            "zcode",
+            "headless_stalled",
+            stats={"stdoutTail": tool_line, "elapsedSec": 305},
+        )
+        summary = self._summary()
+        hosts = self._hosts(summary)
+        bps = self._breakpoints(summary)
+        zcode = hosts["zcode"]
+        self.assertEqual(zcode["quotaCount"], 2)
+        self.assertEqual(zcode["stallCount"], 2)
+        self.assertEqual(zcode["timeoutCount"], 2)
+        self.assertEqual(zcode["blockedCount"], 0)
+        self.assertNotIn("early_crash_or_nonzero_exit", bps)
+        self.assertIn("静默假死 2", bps["timeout_or_stall"]["metric"])
+
     def test_codex_r6_multiline_history_and_warning_filter_parity(self):
         pretty_429 = json.dumps({"type": "error", "status": 429, "message": "busy"}, indent=2)
         pretty_tool = json.dumps({

@@ -808,6 +808,8 @@ _TOOL_EVENT_TYPES = frozenset((
     "tool_use", "tool_result", "tool_call", "tool.updated", "tool.start",
     "item.started", "item.completed", "part.started", "part.delta", "part.upserted",
 ))
+_EXPLICIT_TOOL_PHASES = frozenset(("editing", "reading", "running_cmd", "testing"))
+_QUOTA_EARLY_STOP_MIN_RETRY_MS = 60000
 _DIAGNOSTIC_TAIL_LIMIT = 3072
 _REDACT_INPUT_LIMIT = 16384
 _STREAM_TAIL_WINDOW_CHARS = 16384
@@ -1842,6 +1844,69 @@ def _extract_provider_error_info(events: list[Any]) -> dict[str, Any]:
     }
 
 
+def _quota_long_retry_ms(event: dict[str, Any]) -> int | None:
+    """Return retry delay (ms) for an explicit long-backoff 429 retry event, else None.
+
+    Strictly ignores tool events so tool output quoting a 429 + retry payload never triggers early stop.
+    """
+    def _is_tool(obj: Any) -> bool:
+        if not isinstance(obj, dict):
+            return False
+        for key in ("type", "event"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip().lower() in _TOOL_EVENT_TYPES:
+                return True
+        for nested_key in ("payload", "part"):
+            nested = obj.get(nested_key)
+            if isinstance(nested, dict):
+                val = nested.get("type")
+                if isinstance(val, str) and val.strip().lower() in _TOOL_EVENT_TYPES:
+                    return True
+        return False
+
+    if _is_tool(event):
+        return None
+
+    has_quota_marker = False
+    retry_values: list[int] = []
+
+    def _walk(node: Any, path: tuple[str, ...]) -> None:
+        nonlocal has_quota_marker
+        if isinstance(node, dict):
+            if _is_tool(node):
+                return
+            for key, val in node.items():
+                key_s = str(key)
+                if key_s == "statusCode" and _coerce_http_status(val) == 429:
+                    has_quota_marker = True
+                elif (
+                    key_s == "errorCode"
+                    and isinstance(val, str)
+                    and val.strip().lower() == "model_rate_limited"
+                ):
+                    has_quota_marker = True
+                elif (
+                    key_s == "errorStatus"
+                    and path[-3:] == ("_meta", "zcode", "apiRetry")
+                    and _coerce_http_status(val) == 429
+                ):
+                    has_quota_marker = True
+                elif key_s in ("retryAfterMs", "retryDelayMs"):
+                    rm = _coerce_retry_ms(val)
+                    if rm is not None and rm >= _QUOTA_EARLY_STOP_MIN_RETRY_MS:
+                        retry_values.append(rm)
+                if isinstance(val, (dict, list)):
+                    _walk(val, path + (key_s,))
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item, path)
+
+    _walk(event, ())
+    if not has_quota_marker or not retry_values:
+        return None
+    return max(retry_values)
+
+
 def _is_complete_json_dict_line(line: str) -> bool:
     s = line.strip()
     if not s.startswith("{"):
@@ -2120,6 +2185,7 @@ def run_worker_cli(
     early_done_at: list[float | None] = [None]
     early_done_provisional = [False]
     early_stop_requested = {"done": False}
+    quota_early_stop: dict[str, Any] = {"triggered": False, "retry_ms": None}
     waiting_bg = [False]
     stream_state = adapter.new_stream_state()
     stateful_stream = bool(caps.stateful_stream)
@@ -2140,6 +2206,11 @@ def run_worker_cli(
             return False, False
         if not isinstance(event, dict):
             return False, False
+        if not quota_early_stop["triggered"]:
+            retry_ms = _quota_long_retry_ms(event)
+            if retry_ms is not None:
+                quota_early_stop["triggered"] = True
+                quota_early_stop["retry_ms"] = retry_ms
         if not provisional:
             try:
                 act = adapter.extract_live_activity(event, workspace)
@@ -2217,6 +2288,8 @@ def run_worker_cli(
 
     def _cancelled() -> bool:
         if cancel_check and cancel_check():
+            return True
+        if quota_early_stop["triggered"]:
             return True
         done_at = early_done_at[0]
         if done_at is not None and time.monotonic() - done_at >= 5.0:
@@ -2310,7 +2383,7 @@ def run_worker_cli(
             if on_progress:
                 with activity_lock:
                     act_snap = dict(live_activity)
-                on_progress({
+                payload: dict[str, Any] = {
                     "elapsedSec": round(time.monotonic() - started, 1),
                     "cpuSeconds": last_stats["cpu"],
                     "outputBytes": last_stats["bytes"],
@@ -2321,9 +2394,20 @@ def run_worker_cli(
                     "currentAction": act_snap.get("currentAction") or "",
                     "toolCallCount": int(act_snap.get("toolCallCount") or 0),
                     "lastEventAt": act_snap.get("lastEventAt"),
-                })
+                }
+                if info.get("timeoutGraceActive") is True:
+                    payload["timeoutGraceActive"] = True
+                    payload["graceRemainingSec"] = info.get("graceRemainingSec")
+                    if (
+                        payload["phase"] not in _EXPLICIT_TOOL_PHASES
+                        or not payload["currentAction"]
+                    ):
+                        payload["currentAction"] = "活跃顺延中"
+                        payload["lastTool"] = "活跃顺延中"
+                on_progress(payload)
 
         timeout_limit = max(60, int(timeout_seconds))
+        active_grace_limit = min(900, max(0, 2700 - timeout_limit))
         try:
             res = run_headless_process(
                 argv,
@@ -2339,6 +2423,8 @@ def run_worker_cli(
                 on_output=_output_cb,
                 on_progress=_progress_cb,
                 cancelled=_cancelled,
+                active_grace_seconds=active_grace_limit,
+                grace_idle_timeout=90.0,
             )
         except JobLaunchUnstarted:
             if on_proc_meta is not None:
@@ -2373,9 +2459,19 @@ def run_worker_cli(
             except Exception:
                 pass
 
-    early_stopped = res.status == "cancelled" and early_stop_requested["done"]
-    status = "exited" if early_stopped else res.status
-    exit_code = 0 if early_stopped else res.exit_code
+    external_cancelled = bool(cancel_check and cancel_check())
+    quota_early_stopped = (
+        res.status == "cancelled"
+        and bool(quota_early_stop["triggered"])
+        and not external_cancelled
+    )
+    early_stopped = res.status == "cancelled" and early_stop_requested["done"] and not quota_early_stopped
+    if quota_early_stopped:
+        status = "exited"
+        exit_code = 1
+    else:
+        status = "exited" if early_stopped else res.status
+        exit_code = 0 if early_stopped else res.exit_code
     elapsed = round(time.monotonic() - started, 1)
     stdout_bytes = res.stdout or b""
     stderr_bytes = res.stderr or b""
@@ -2427,8 +2523,12 @@ def run_worker_cli(
         if timeout_limit % 60 == 0:
             limit = f"{timeout_limit // 60} 分钟 ({limit})"
         size = f"{out_bytes / (1024 ** 2):.1f} MB" if out_bytes >= 1024 ** 2 else f"{out_bytes} 字节"
-        summary = (f"已运行 {elapsed:g}s，达到本卡 {limit} 超时上限（累计输出 {size}），"
-                   "建议拆分卡片或调大 timeoutSeconds")
+        if elapsed > timeout_limit + 5:
+            summary = (f"已运行 {elapsed:g}s，达到本卡软超时上限 {limit} 后经活跃顺延仍未完成"
+                       f"（已触达静默或顺延硬顶，累计输出 {size}），建议拆分卡片或调大 timeoutSeconds")
+        else:
+            summary = (f"已运行 {elapsed:g}s，达到本卡 {limit} 超时上限（累计输出 {size}），"
+                       "建议拆分卡片或调大 timeoutSeconds")
         return WorkerRunOutcome(
             completed=False, exit_code=exit_code, reason_code="headless_timed_out",
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
@@ -2465,6 +2565,17 @@ def run_worker_cli(
     stdout_events, stdout_plain, stdout_oversized_error = _split_stream_frames(
         stdout_bytes.decode("utf-8", errors="replace"), complete=True,
     )
+    if quota_early_stopped:
+        retry_ms = quota_early_stop.get("retry_ms")
+        stdout_events.append((
+            {
+                "type": "error",
+                "status": 429,
+                "message": "model_rate_limited",
+                **({"retryAfterMs": retry_ms} if retry_ms is not None else {}),
+            },
+            False,
+        ))
     stderr_events, stderr_plain, stderr_oversized_error = _split_stream_frames(
         stderr_bytes.decode("utf-8", errors="replace"), complete=True,
     )
