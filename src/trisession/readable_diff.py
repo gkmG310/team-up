@@ -62,7 +62,7 @@ _YAML_KV_RE = re.compile(
 )
 _ASSIGN_KV_RE = re.compile(
     rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
-    rf'(\s*(?::?=|:)\s*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;#"\\\'`]+)',
+    rf'(\s*(?::?=|:)\s*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;"\\\'`]+)',
     re.IGNORECASE,
 )
 _UNCLOSED_KV_RE = re.compile(
@@ -79,11 +79,13 @@ _URL_USERINFO_RE = re.compile(
     r'([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s:/@"\'<>]+):([^\s/@"\'<>]+)@'
 )
 _URL_QUERY_SECRET_RE = re.compile(
-    rf'([?&](?:key|[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*)=)([^&\s"\'<>#]+)',
+    rf'([?&](?:key|[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Za-z0-9_-]+[_-]key)=)'
+    r'(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|["\'][^&\s<>#]+|[^&\s"\'<>#]+)',
     re.IGNORECASE,
 )
 _AUTH_HEADER_SCHEME_RE = re.compile(
-    r'(\b(?:Proxy-)?Authorization\s*:\s*)[A-Za-z0-9._-]+\s+[^\s,;#"\\\'`]+',
+    r'(\b(?:Proxy-)?Authorization\s*:\s*)(?:[A-Za-z0-9._-]+\s+)?'
+    r'(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|`(?:\\.|[^`\\\r\n])*`|[^\s<>]+)',
     re.IGNORECASE,
 )
 _AUTH_SCHEME_RE = re.compile(

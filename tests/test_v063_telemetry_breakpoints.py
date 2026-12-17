@@ -293,6 +293,28 @@ class TelemetryBreakpointTests(unittest.TestCase):
         self.assertEqual(hosts["zcode"]["blockedCount"], 2)
         self.assertIn("主控超时为主", bps["timeout_or_stall"]["recommendation"])
 
+    def test_codex_r2_sentence_period_stderr_tool_and_superscript_digit_resilience(self) -> None:
+        # P1-2: Historical "Usage limit reached." in stdoutTail and stderrTail both count as quota
+        self._dispatch("per-out", "opencode", "headless_cli_exit_1", stats={"stdoutTail": "Usage limit reached.", "elapsedSec": 2})
+        self._dispatch("per-err", "opencode", "headless_cli_exit_1", stats={"stderrTail": "Usage limit reached.", "elapsedSec": 2})
+        # P1-3: tool_result quoting rate_limit_exceeded in stderrTail must NOT count as quota
+        tool_line = json.dumps({"type": "tool_result", "status": "failed", "result": "rate_limit_exceeded"})
+        self._dispatch("stderr-tool-1", "zcode", "headless_cli_exit_1", stats={"stderrTail": tool_line, "elapsedSec": 2})
+        self._dispatch("stderr-tool-2", "zcode", "headless_cli_exit_1", stats={"stderrTail": tool_line, "elapsedSec": 2})
+        # P2-1: Superscript digit "²" in statusCode must NOT raise ValueError and crash telemetry summary
+        sup_line = json.dumps({"type": "error", "error": {"data": {"statusCode": "\u00b2"}}})
+        self._dispatch("sup-1", "dsh", "headless_cli_exit_1", stats={"stdoutTail": sup_line, "elapsedSec": 2})
+
+        summary = self._summary()
+        hosts = self._hosts(summary)
+        bps = self._breakpoints(summary)
+        self.assertEqual(hosts["opencode"]["quotaCount"], 2)
+        self.assertEqual(hosts["opencode"]["blockedCount"], 0)
+        self.assertNotIn("host_unstable_opencode", bps)
+        self.assertEqual(hosts["zcode"]["quotaCount"], 0)
+        self.assertEqual(hosts["zcode"]["blockedCount"], 2)
+        self.assertEqual(hosts["dsh"]["quotaCount"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

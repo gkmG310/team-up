@@ -165,6 +165,67 @@ class WorkerErrorTests(unittest.TestCase):
         # Genuine permission denied on stderr stays headless_tool_permission_denied
         self.assertEqual(self.run_cli(stderr=b"Permission denied by host sandbox").reason_code, "headless_tool_permission_denied")
 
+    def test_codex_r2_p0_p1_p2_counterexamples(self):
+        # P0-1: SERVICE_KEY query, quoted token query, '#' header value, Authorization: Token "..."
+        p0_cases = [
+            (b"HTTP 401 https://example.invalid/?SERVICE_KEY=FIXTURE_123&page=2", True),
+            (b'HTTP 401 https://example.invalid/?token="FIXTURE_123"&page=2', True),
+            (b"HTTP 401 x-api-key: #FIXTURE_123", False),
+            (b'HTTP 401 Authorization: Token "FIXTURE_123"', False),
+        ]
+        for raw_err, expect_page in p0_cases:
+            out = self.run_cli(stderr=raw_err)
+            self.assertEqual(out.reason_code, "headless_auth_failed")
+            self.assertNotIn("FIXTURE_123", out.stderr_tail)
+            self.assertNotIn("FIXTURE_123", out.summary)
+            if expect_page:
+                self.assertIn("page=2", out.stderr_tail)
+
+        # P1-1: Top-level string code & error.response.status
+        self.assertEqual(
+            self.run_cli(json.dumps({"type": "error", "code": "rate_limit_exceeded", "message": "busy"}).encode(), exit_code=1).reason_code,
+            "headless_quota_exceeded",
+        )
+        self.assertEqual(
+            self.run_cli(json.dumps({"type": "error", "code": "invalid_api_key", "message": "access refused"}).encode(), exit_code=1).reason_code,
+            "headless_auth_failed",
+        )
+        self.assertEqual(
+            self.run_cli(json.dumps({"type": "error", "error": {"response": {"status": 429, "body": "{}"}, "message": "busy"}}).encode(), exit_code=1).reason_code,
+            "headless_quota_exceeded",
+        )
+
+        # P1-2: Sentence-ending periods must NOT be mistaken for file extensions, while .py stays excluded
+        self.assertEqual(
+            self.run_cli(json.dumps({"type": "error", "message": "Usage limit reached."}).encode(), exit_code=1).reason_code,
+            "headless_quota_exceeded",
+        )
+        self.assertEqual(
+            self.run_cli(json.dumps({"type": "error", "message": "Token expired."}).encode(), exit_code=1).reason_code,
+            "headless_auth_failed",
+        )
+        self.assertEqual(self.run_cli(stderr=b"failed to open src/rate_limit_exceeded.py").reason_code, "headless_cli_exit_1")
+
+        # P1-3: stderr tool_result must NOT override stdout 429 or trigger false 429; HTTP 403 Permission denied stays auth_failed
+        stderr_tool_perm = json.dumps({"type": "tool_result", "status": "failed", "result": "Permission denied"}).encode()
+        stdout_429 = json.dumps({"type": "error", "status": 429, "message": "busy"}).encode()
+        self.assertEqual(self.run_cli(stdout_429, stderr=stderr_tool_perm, exit_code=1).reason_code, "headless_quota_exceeded")
+
+        stderr_tool_rl = json.dumps({"type": "tool_result", "status": "failed", "result": "rate_limit_exceeded"}).encode()
+        self.assertEqual(self.run_cli(stderr=stderr_tool_rl, exit_code=1).reason_code, "headless_cli_exit_1")
+
+        stdout_403_perm = json.dumps({"type": "error", "error": {"status": 403, "message": "Permission denied"}}).encode()
+        self.assertEqual(self.run_cli(stdout_403_perm, exit_code=1).reason_code, "headless_auth_failed")
+
+        # Real tool call denied still takes priority
+        self.assertEqual(self.run_cli(stderr=b"Error: tool call denied by policy", exit_code=1).reason_code, "headless_tool_permission_denied")
+
+        # P2-1: Non-ASCII superscript digits ("²") must NOT raise ValueError and must preserve valid 429
+        ev_sup_sc = json.dumps({"type": "error", "error": {"data": {"statusCode": "\u00b2"}}}).encode()
+        self.assertEqual(self.run_cli(ev_sup_sc, exit_code=1).reason_code, "headless_cli_exit_1")
+        ev_sup_retry = json.dumps({"type": "error", "status": 429, "retryAfterMs": "\u00b2", "message": "busy"}).encode()
+        self.assertEqual(self.run_cli(ev_sup_retry, exit_code=1).reason_code, "headless_quota_exceeded")
+
 
 class DispatchErrorTests(unittest.TestCase):
     def setUp(self):
@@ -490,3 +551,45 @@ class DispatchErrorTests(unittest.TestCase):
             self.assertIn("page=2", blob)
             for leaked in ("FIXTURE_123456", "FAKE12345", "colon_secret_99", "qsec123"):
                 self.assertNotIn(leaked, blob)
+
+        # Codex R2 P0-1 end-to-end across all 4 secret leak vectors -> stderr_tail, worker_blocked.meta, cards[0], runs[0]
+        for idx, (raw_line, expect_page) in enumerate([
+            ("HTTP 401 https://example.invalid/?SERVICE_KEY=FIXTURE_123&page=2", True),
+            ('HTTP 401 https://example.invalid/?token="FIXTURE_123"&page=2', True),
+            ("HTTP 401 x-api-key: #FIXTURE_123", False),
+            ('HTTP 401 Authorization: Token "FIXTURE_123"', False),
+        ]):
+            job_r2 = self.claim("consult", attempts=1)
+            self.store.finish_dispatch(
+                job_r2["dispatchId"],
+                passed=False,
+                reason_code="headless_auth_failed",
+                summary=raw_line,
+            )
+            det_r2 = self.store.get_run_detail(job_r2["taskRef"])
+            c_r2 = det_r2["cards"][0]
+            for blob in (
+                self.blocked_meta(job_r2).get("errorDetail", ""),
+                c_r2.get("errorDetail", ""),
+                c_r2["runs"][0].get("errorDetail", ""),
+            ):
+                self.assertNotIn("FIXTURE_123", blob, f"case {idx} leaked FIXTURE_123")
+                if expect_page:
+                    self.assertIn("page=2", blob, f"case {idx} lost page=2")
+
+        # Codex R2 P1-3 end-to-end: dual-candidate non-code card with stdout 429 + stderr tool_result Permission denied
+        # must remain queued / attempt=0 (refunded & switched), NOT failed_exhausted / attempt=1!
+        def _run_with_stderr_tool(*args, **kwargs):
+            proc_out = WorkerErrorTests().run_cli(
+                json.dumps({"type": "error", "status": 429, "message": "busy"}).encode(),
+                stderr=json.dumps({"type": "tool_result", "status": "failed", "result": "Permission denied"}).encode(),
+                exit_code=1,
+            )
+            return proc_out
+
+        self.runner.side_effect = _run_with_stderr_tool
+        job_dual = self.claim("consult", attempts=1)
+        self.scheduler._execute_job(job_dual, threading.Event())
+        card_dual = self.store.get_run_detail(job_dual["taskRef"])["cards"][0]
+        self.assertEqual((card_dual["status"], card_dual["attempt"]), ("queued", 0))
+        self.assertEqual(card_dual["reasonCode"], "headless_quota_exceeded")

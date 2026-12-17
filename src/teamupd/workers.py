@@ -784,7 +784,7 @@ _QUOTA_ERROR = re.compile(
     r"\b(?:http(?:\s+status)?|status(?:[ _-]?code)?|error(?:[ _-]?code)?|code)\s*[:=#(]?\s*429\b|"
     r"(?<![A-Za-z0-9_./\\-])(?:provider\.go-limit|gousagelimiterror|usage\s+limit\s+reached|"
     r"rate[ _-]?limit(?:_exceeded|\s+(?:exceeded|reached))|"
-    r"insufficient_quota|quota\s+exceeded|too\s+many\s+requests)(?![A-Za-z0-9_./\\-])",
+    r"insufficient_quota|quota\s+exceeded|too\s+many\s+requests)(?![A-Za-z0-9_/\\-]|\.[A-Za-z0-9_])",
     re.I,
 )
 _AUTH_ERROR = re.compile(
@@ -792,7 +792,7 @@ _AUTH_ERROR = re.compile(
     r"\b403\s+forbidden\b|\b401\s+unauthorized\b|"
     r"(?<![A-Za-z0-9_./\\-])(?:invalid_api_key|authentication_error|unauthorized|token\s+expired|"
     r"(?:invalid|missing|incorrect|expired|bad)\s+api[ _-]?key|"
-    r"api[ _-]?key\s+(?:is\s+)?(?:invalid|missing|incorrect|expired|required|not\s+set))(?![A-Za-z0-9_./\\-])",
+    r"api[ _-]?key\s+(?:is\s+)?(?:invalid|missing|incorrect|expired|required|not\s+set))(?![A-Za-z0-9_/\\-]|\.[A-Za-z0-9_])",
     re.I,
 )
 _RESET_HINT = re.compile(
@@ -809,10 +809,12 @@ def _coerce_http_status(val: Any) -> int | None:
         return None
     if isinstance(val, int) and val in (401, 403, 429):
         return val
-    if isinstance(val, str) and val.strip().isdigit():
-        num = int(val.strip())
-        if num in (401, 403, 429):
-            return num
+    if isinstance(val, str):
+        s = val.strip()
+        if len(s) == 3 and s.isascii() and s.isdigit():
+            num = int(s)
+            if num in (401, 403, 429):
+                return num
     return None
 
 
@@ -821,10 +823,12 @@ def _coerce_retry_ms(val: Any) -> int | None:
         return None
     if isinstance(val, int) and 0 < val <= 10**15:
         return val
-    if isinstance(val, str) and val.strip().isdigit():
-        num = int(val.strip())
-        if 0 < num <= 10**15:
-            return num
+    if isinstance(val, str):
+        s = val.strip()
+        if 1 <= len(s) <= 15 and s.isascii() and s.isdigit():
+            num = int(s)
+            if 0 < num <= 10**15:
+                return num
     return None
 
 
@@ -852,8 +856,9 @@ def _extract_provider_error_info(events: list[dict[str, Any]]) -> dict[str, Any]
         # Optional parsed JSON body inside provider error response (e.g. OpenCode `error.response.body`),
         # strictly ignoring `headers`!
         resp_obj = err_dict.get("response") if isinstance(err_dict.get("response"), dict) else {}
+        top_resp_obj = ev.get("response") if isinstance(ev.get("response"), dict) else {}
         body_err: dict[str, Any] = {}
-        raw_body = resp_obj.get("body")
+        raw_body = resp_obj.get("body") if resp_obj.get("body") is not None else top_resp_obj.get("body")
         if isinstance(raw_body, str) and raw_body.lstrip().startswith("{"):
             try:
                 parsed_body = json.loads(raw_body)
@@ -872,8 +877,8 @@ def _extract_provider_error_info(events: list[dict[str, Any]]) -> dict[str, Any]
         reason_kind = str(reason_obj.get("kind") or "").strip().lower()
 
         status_code: int | None = None
-        for scope in (err_dict, data_dict, body_err, res_err_dict, res_obj, ev):
-            for key in ("status", "statusCode", "status_code", "httpStatus", "code"):
+        for scope in (err_dict, data_dict, resp_obj, top_resp_obj, body_err, res_err_dict, res_obj, ev):
+            for key in ("status", "statusCode", "status_code", "httpStatus", "http_status", "code"):
                 sc = _coerce_http_status(scope.get(key))
                 if sc is not None:
                     status_code = sc
@@ -895,7 +900,7 @@ def _extract_provider_error_info(events: list[dict[str, Any]]) -> dict[str, Any]
             continue
 
         retry_after_ms: int | None = None
-        for scope in (err_dict, data_dict, body_err, ev):
+        for scope in (err_dict, data_dict, resp_obj, top_resp_obj, body_err, ev):
             for key in ("retryAfterMs", "retry_after_ms"):
                 rm = _coerce_retry_ms(scope.get(key))
                 if rm is not None:
@@ -921,6 +926,10 @@ def _extract_provider_error_info(events: list[dict[str, Any]]) -> dict[str, Any]
 
         # Authoritative semantic fields ONLY (never headers/request bodies/tool payloads)
         semantic_parts: list[str] = []
+        for top_key in ("code", "name"):
+            top_val = ev.get(top_key)
+            if isinstance(top_val, str) and top_val.strip():
+                semantic_parts.append(top_val.strip())
         for scope in (err_dict, data_dict, body_err, res_err_dict, reason_obj):
             for key in ("type", "name", "code", "message"):
                 val = scope.get(key)
@@ -928,7 +937,7 @@ def _extract_provider_error_info(events: list[dict[str, Any]]) -> dict[str, Any]
                     semantic_parts.append(val.strip())
         if msg and msg not in semantic_parts:
             semantic_parts.append(msg)
-        fallback_name = str(err_dict.get("name") or err_dict.get("code") or data_dict.get("code") or "").strip()
+        fallback_name = str(err_dict.get("name") or err_dict.get("code") or data_dict.get("code") or ev.get("code") or "").strip()
         return {
             "found": True,
             "status_code": status_code,
@@ -959,11 +968,11 @@ def _diagnostic_lines_from_tail(tail: str) -> list[str]:
     ]
 
 
-def is_quota_signal_in_tails(stdout_tail: str, stderr_tail: str) -> bool:
-    """Pure quota/429 classifier shared with historical telemetry (excludes tool events & bare numbers)."""
+def _split_stream_lines(tail: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """Separate structured JSONL object lines from plain diagnostic text on stdout/stderr."""
     parsed_events: list[dict[str, Any]] = []
-    non_json_stdout: list[str] = []
-    for line in _diagnostic_lines_from_tail(stdout_tail):
+    plain_lines: list[str] = []
+    for line in _diagnostic_lines_from_tail(tail):
         if line.startswith("{"):
             try:
                 obj = json.loads(line)
@@ -972,9 +981,17 @@ def is_quota_signal_in_tails(stdout_tail: str, stderr_tail: str) -> bool:
             except ValueError:
                 pass
         else:
-            non_json_stdout.append(line)
-    if parsed_events:
-        info = _extract_provider_error_info(parsed_events)
+            plain_lines.append(line)
+    return parsed_events, plain_lines
+
+
+def is_quota_signal_in_tails(stdout_tail: str, stderr_tail: str) -> bool:
+    """Pure quota/429 classifier shared with historical telemetry (excludes tool events & bare numbers)."""
+    stdout_events, stdout_plain = _split_stream_lines(stdout_tail)
+    stderr_events, stderr_plain = _split_stream_lines(stderr_tail)
+    all_events = stdout_events + stderr_events
+    if all_events:
+        info = _extract_provider_error_info(all_events)
         if info["found"]:
             if info["status_code"] == 429:
                 return True
@@ -982,11 +999,11 @@ def is_quota_signal_in_tails(stdout_tail: str, stderr_tail: str) -> bool:
                 return False
             if _QUOTA_ERROR.search(info["semantic_text"]):
                 return True
-    stderr_text = "\n".join(_diagnostic_lines_from_tail(stderr_tail))
+    stderr_text = "\n".join(stderr_plain)
     if stderr_text and _QUOTA_ERROR.search(stderr_text):
         return True
-    if not parsed_events and non_json_stdout:
-        stdout_text = "\n".join(non_json_stdout)
+    if not stdout_events and stdout_plain:
+        stdout_text = "\n".join(stdout_plain)
         if _QUOTA_ERROR.search(stdout_text):
             return True
     return False
@@ -995,12 +1012,14 @@ def is_quota_signal_in_tails(stdout_tail: str, stderr_tail: str) -> bool:
 def _cli_failure(
     events: list[dict[str, Any]], stderr_tail: str, stdout_tail: str, fallback: str, summary: str,
 ) -> tuple[str, str]:
-    info = _extract_provider_error_info(events)
+    stderr_events, stderr = _split_stream_lines(stderr_tail)
+    all_events = list(events) + stderr_events
+    info = _extract_provider_error_info(all_events)
     message = info["message"]
 
-    stderr = _diagnostic_lines_from_tail(stderr_tail)
     # When stdout already parsed as structured JSONL, never scan raw stdout_tail fragments as freeform text.
-    stdout = [] if events else [line for line in _diagnostic_lines_from_tail(stdout_tail) if not line.startswith("{")]
+    _, stdout_plain = ([], []) if events else _split_stream_lines(stdout_tail)
+    stdout = stdout_plain
     detail = message.strip() if isinstance(message, str) else ""
     if not detail or detail == "非代码任务执行失败":
         detail = next((line for line in stderr + stdout
@@ -1038,7 +1057,7 @@ def _cli_failure(
             hint = _RESET_HINT.search(diagnostics)
             retry_ms = info["retry_after_ms"]
             if retry_ms is None:
-                m_retry = re.search(r"""retryAfterMs["']?\s*[:=]\s*["']?(\d{1,15})\b""", diagnostics, re.I)
+                m_retry = re.search(r"""retryAfterMs["']?\s*[:=]\s*["']?([0-9]{1,15})\b""", diagnostics, re.I)
                 if m_retry:
                     retry_ms = int(m_retry[1])
             if hint:
@@ -1499,15 +1518,22 @@ def run_worker_cli(
 
     raw_events = parse_jsonl_events(stdout_bytes)
     if exit_code != 0 or ((raw_events or early_stopped) and not parsed_ok):
-        # Scan ONLY stderr + top-level non-tool error message (and raw stdout ONLY when non-JSONL),
-        # so tool_result output containing "Permission denied" never overrides an authoritative provider error.
-        err_info = _extract_provider_error_info(raw_events) if raw_events else {"semantic_text": ""}
-        diag_text = (err_info["semantic_text"] + "\n" + stderr_tail) if raw_events else (stdout_tail + "\n" + stderr_tail)
-        combined_low = diag_text.lower()
-        if exit_code != 0 and ("permission denied" in combined_low or "tool call denied" in combined_low):
-            rc = "headless_tool_permission_denied"
-        elif exit_code != 0 and ("windows-acl workspace grant failed" in combined_low or ("mxc" in combined_low and "0xc0000142" in combined_low)):
+        # Parse structured JSONL on BOTH stdout and stderr to exclude tool_result payloads,
+        # and respect authoritative provider HTTP 401/403/429 over generic "permission denied" prose.
+        stderr_events, stderr_plain = _split_stream_lines(stderr_tail)
+        all_events = list(raw_events) + stderr_events
+        err_info = _extract_provider_error_info(all_events) if all_events else {"semantic_text": "", "status_code": None}
+        diag_parts = [err_info["semantic_text"], "\n".join(stderr_plain)]
+        if not raw_events:
+            diag_parts.append(stdout_tail)
+        combined_low = "\n".join(p for p in diag_parts if p).lower()
+        if exit_code != 0 and ("windows-acl workspace grant failed" in combined_low or ("mxc" in combined_low and "0xc0000142" in combined_low)):
             rc = "headless_sandbox_failed"
+        elif exit_code != 0 and (
+            "tool call denied" in combined_low
+            or ("permission denied" in combined_low and err_info["status_code"] not in (401, 403, 429))
+        ):
+            rc = "headless_tool_permission_denied"
         else:
             rc = f"headless_cli_exit_{exit_code}" if (exit_code or 0) > 0 else "headless_cli_failed"
         rc, summary = _cli_failure(raw_events, stderr_tail, stdout_tail, rc, summary)
