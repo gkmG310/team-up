@@ -11,6 +11,7 @@ import hashlib
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
 import mimetypes
 import os
@@ -31,6 +32,7 @@ from . import ALL_ROLES, DEPLOYMENT_ID, SUPPORTED_ROLES, VERSION
 from .adapters import get_registry, reload_registry
 from .advisor import get_cached_advisor_readiness
 from .artifacts import normalize_artifact_type, requires_git_workspace
+from .kimi_auth import KimiRenewalManager
 from .quota_bridge import QuotaAndModelBridge
 from .review_committee import (
     AUTO_REVIEW_MIN_CARDS,
@@ -160,11 +162,21 @@ class TeamUpApp:
         lead_synthesizer: Any = None,
         lead_request_budget_sec: float = 110.0,
         sound_notifier: SystemSoundNotifier | None = None,
+        kimi_renewal_manager: KimiRenewalManager | None = None,
     ) -> None:
         self.store = store
         self.runtime = runtime
         self.scheduler = scheduler
         self.quota_bridge = quota_bridge
+        if kimi_renewal_manager is None:
+            def _refresh_kimi_quota() -> Any:
+                invalidate = getattr(quota_bridge, "invalidate_cache", None)
+                if callable(invalidate):
+                    invalidate()
+                return quota_bridge.get_quota_pools(force_refresh=True)
+
+            kimi_renewal_manager = KimiRenewalManager(refresh_quota_fn=_refresh_kimi_quota)
+        self.kimi_renewal = kimi_renewal_manager
         self.static_dir = Path(static_dir)
         self.port = int(port)
         self.cli_token = cli_token or secrets.token_hex(32)
@@ -428,6 +440,7 @@ class TeamUpApp:
                     "leadRoles": catalog["leadRoles"],
                 },
                 "providerSwitch": {"wired": False},
+                "kimiRenewal": self.kimi_renewal.capability_status(),
                 "notifySinks": {
                     "wired": True,
                     "wiredToProduction": True,
@@ -876,6 +889,19 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
     def _dispatch_get(self, path: str, qs: dict[str, list[str]], *, is_cli: bool) -> None:
         q1 = lambda k, d="": (qs.get(k) or [d])[0]
 
+        if path == "/api/ops/credential-dialog":
+            receipts = qs.get("receipt")
+            if set(qs) != {"receipt"} or not isinstance(receipts, list) or len(receipts) != 1:
+                self._send_json(
+                    {"ok": False, "code": "bad_credential_dialog_request"},
+                    status=400,
+                    close=True,
+                )
+                return
+            status, payload = self.app.kimi_renewal.handle_get(receipts[0])
+            self._send_json(payload, status=status, close=is_cli or status in (400, 413))
+            return
+
         if path == "/snapshot.js":
             snap = self.app.build_snapshot(q1("task_ref"))
             meta = {
@@ -1089,6 +1115,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/quota-pools":
             data = self.app.quota_bridge.get_quota_pools(force_refresh=False)
             data["serverEpoch"] = self.app.server_epoch
+            peek = getattr(self.app.kimi_renewal, "peek_status", None)
+            renewal = peek() if callable(peek) else None
+            if renewal:
+                data["kimiRenewal"] = renewal
             self._send_json(data, close=is_cli)
             return
 
@@ -1558,9 +1588,52 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                                 self.app._inflight_propose.pop(req_id_str, None)
             return
 
+        if path == "/api/ops/credential-dialog":
+            pool = None
+            if (
+                isinstance(body, dict)
+                and str(body.get("role") or "").strip().lower() == "kimicode"
+                and body.get("mode", "renew") == "renew"
+                and isinstance(body.get("poolId"), str)
+            ):
+                try:
+                    cached_fn = getattr(self.app.quota_bridge, "get_cached_quota_pools", None)
+                    snap = (
+                        cached_fn()
+                        if callable(cached_fn)
+                        else self.app.quota_bridge.get_quota_pools(force_refresh=False)
+                    )
+                    pools = snap.get("pools") if isinstance(snap, dict) else None
+                    candidate = pools.get(body.get("poolId")) if isinstance(pools, dict) else None
+                    if isinstance(candidate, dict):
+                        pool = candidate
+                except Exception:
+                    pool = None
+            manager = self.app.kimi_renewal
+            accepts_pool = True
+            try:
+                sig = inspect.signature(manager.handle_post)
+                params = sig.parameters.values()
+                accepts_pool = "current_pool" in sig.parameters or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params
+                )
+            except (TypeError, ValueError):
+                accepts_pool = True
+            if accepts_pool:
+                status, payload = manager.handle_post(body, current_pool=pool)
+            else:
+                status, payload = manager.handle_post(body)
+            self._send_json(payload, status=status, close=is_cli or status in (400, 413))
+            return
+
         if path == "/api/quota-pools/refresh":
             roles = body.get("roles") if isinstance(body.get("roles"), list) else None
             data = self.app.quota_bridge.get_quota_pools(force_refresh=True, roles=roles)
+            if not roles or "kimicode" in roles:
+                maybe_auto = getattr(self.app.kimi_renewal, "maybe_auto_renew", None)
+                renewal = maybe_auto(data) if callable(maybe_auto) else None
+                if renewal:
+                    data["kimiRenewal"] = renewal
             data["serverEpoch"] = self.app.server_epoch
             self._send_json(data, close=is_cli)
             return

@@ -239,6 +239,7 @@ def run_daemon(
     scheduler: DispatchScheduler | None = None
     httpd: TeamUpHTTPServer | None = None
     sound_notifier: SystemSoundNotifier | None = None
+    app: TeamUpApp | None = None
     try:
         incarnation_id = uuid.uuid4().hex
         cli_token = secrets.token_hex(32)
@@ -293,6 +294,8 @@ def run_daemon(
         signal.signal(signal.SIGTERM, _shutdown)
         httpd.serve_forever(poll_interval=0.5)
     finally:
+        if app is not None:
+            app.kimi_renewal.stop()
         if scheduler is not None:
             scheduler.stop()
         if httpd is not None:
