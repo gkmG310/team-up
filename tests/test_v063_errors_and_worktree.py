@@ -1707,6 +1707,67 @@ class DispatchErrorTests(unittest.TestCase):
                         self.assertEqual(card["status"], "blocked_non_retryable")
                         self.assertEqual(card["reasonCode"], "readback_required_before_retry")
 
+    def test_codex_r13_zcode_failed_result_wraps_up_without_success_delivery(self):
+        zcli = HostCliInfo(
+            role="zcode", configured=True, exe="zcode", status="ready",
+            extra={"cjs": "zcode.cjs"},
+        )
+        terminal = {
+            "type": "result", "is_error": True, "status": "failed", "response": "failed",
+            "error": {"status": 401, "message": "Unauthorized"},
+        }
+        raw = json.dumps(terminal).encode() + b"\n"
+        now = [100.0]
+        cancelled = []
+        outcomes = []
+
+        def fake_run(_argv, _workspace, **kwargs):
+            kwargs["on_output"]("stdout", raw)
+            now[0] = 104.999
+            self.assertFalse(kwargs["cancelled"]())
+            now[0] = 105.0
+            cancelled.append(bool(kwargs["cancelled"]()))
+            self.assertTrue(cancelled[-1])
+            return HeadlessProcessResult("cancelled", 1, raw, b"")
+
+        def run_zcode(cli, **kwargs):
+            outcome = run_worker_cli(
+                cli, workspace=kwargs["workspace"], prompt=kwargs["prompt"],
+                timeout_seconds=kwargs["timeout_seconds"], cancel_check=kwargs["cancel_check"],
+            )
+            outcomes.append(outcome)
+            return outcome
+
+        scheduler = DispatchScheduler(
+            self.store, self.runtime, self.root, clis={"zcode": zcli},
+            worker_runner=run_zcode, fast_crash_threshold=1,
+        )
+        self.store.create_run(
+            project_id="p", title="zcode-failed-result", scope="test", lead_role="codex",
+            base_commit="abc123", artifact_type="research",
+            artifact_spec={"deliverable": "调研结论"}, approval_mode="auto",
+            cards=[{
+                "cardId": "c", "title": "test", "summary": "test", "paths": [],
+                "eligibleRoles": ["zcode"], "maxAttempts": 1, "timeoutSeconds": 600,
+            }],
+        )
+        job = self.store.claim_next_dispatch(available_roles=["zcode"])
+        self.assertIsNotNone(job)
+        with patch("teamupd.workers.run_headless_process", side_effect=fake_run), \
+                patch("teamupd.workers.time.monotonic", side_effect=lambda: now[0]):
+            scheduler._execute_job(job, threading.Event())
+
+        self.assertEqual(cancelled, [True])
+        outcome = outcomes[0]
+        self.assertTrue(outcome.early_stopped)
+        self.assertFalse(outcome.completed)
+        self.assertFalse(outcome.parsed_completed)
+        self.assertEqual(outcome.reason_code, "headless_auth_failed")
+        card = self.store.get_run_detail(job["taskRef"])["cards"][0]
+        self.assertEqual(card["status"], "failed_exhausted")
+        self.assertEqual(card["reasonCode"], "headless_auth_failed")
+        self.assertFalse(card.get("delivery"))
+
     def test_controlled_op_never_replays_on_quota(self):
         job = self.claim("controlled_op", attempts=3)
         self.scheduler._execute_job(job, threading.Event())

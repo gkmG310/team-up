@@ -86,14 +86,7 @@ class ZCodeAdapter(CliAdapter):
         return argv
 
     def is_terminal_event(self, event: dict[str, Any]) -> bool:
-        if event.get("type") != "result" or event.get("is_error") or event.get("error"):
-            return False
-        proj = event.get("projection") if isinstance(event.get("projection"), dict) else {}
-        failed_statuses = ("failed", "cancelled", "error")
-        return (
-            str(event.get("status") or "").strip().lower() not in failed_statuses
-            and str(proj.get("status") or "").strip().lower() not in failed_statuses
-        )
+        return event.get("type") == "result"
 
     def new_stream_state(self) -> dict[str, Any]:
         return {"waiting_bg": False}

@@ -544,6 +544,7 @@ def _stream_has_confirmed_terminal_success(adapter: Any, raw_stdout: bytes) -> b
             event.get("type") in ("error", "turn.failed")
             or event.get("is_error")
             or event.get("error")
+            or (is_term and not _is_success_terminal_event(event))
         ):
             confirmed = False
     return confirmed
