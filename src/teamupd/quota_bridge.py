@@ -111,6 +111,11 @@ class CcSwitchQuotaProvider:
             return out
         return {"ok": True, "provider": self.name, "bindings": {}, "pools": {}, "localUsage": {}}
 
+    def invalidate_cache(self) -> None:
+        from trisession.quota_pool import clear_quota_pool_cache
+
+        clear_quota_pool_cache()
+
     def probe_models(self) -> dict[str, Any]:
         from trisession.model_probe import probe_host_models
 
@@ -184,6 +189,17 @@ class QuotaAndModelBridge:
             "degraded": not avail,
         }
 
+    def peek_cached_quota_pools(self) -> dict[str, Any]:
+        """Pure side-effect-free peek of cached quota pools (never spawns a background refresh)."""
+        now = time.monotonic()
+        with self._lock:
+            cached = dict(self._quota_cache) if self._quota_cache else {}
+            stale = (not cached) or ((now - self._quota_ts) >= self._quota_ttl)
+        if cached and stale:
+            prev_cache = cached.get("cache") if isinstance(cached.get("cache"), dict) else {}
+            cached["cache"] = {**prev_cache, "stale": True}
+        return cached
+
     def get_cached_quota_pools(self) -> dict[str, Any]:
         """Non-blocking cached quota snapshot for latency-sensitive endpoints; refreshes in background if stale."""
         now = time.monotonic()
@@ -246,7 +262,7 @@ class QuotaAndModelBridge:
                         self._quota_ttl = 10.0
                 cached = err_payload
         if roles:
-            role_set = {str(r).lower() for r in roles}
+            role_set = {str(r).strip().lower() for r in roles if str(r).strip()}
             bindings = {k: v for k, v in (cached.get("bindings") or {}).items() if k in role_set}
             pool_ids = set(bindings.values())
             pools = {k: v for k, v in (cached.get("pools") or {}).items() if k in pool_ids}
@@ -354,6 +370,12 @@ class QuotaAndModelBridge:
             self._quota_ts = 0.0
             self._models_cache = None
             self._models_ts = 0.0
+        prov_inv = getattr(self._provider, "invalidate_cache", None)
+        if callable(prov_inv):
+            try:
+                prov_inv()
+            except Exception:
+                pass
 
     def role_quota_score(self, role: str) -> float:
         """Higher score = healthier remaining quota (neutral 50.0 when no quota provider/pool is bound)."""

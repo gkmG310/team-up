@@ -7544,7 +7544,7 @@
   }
 
   function maybeAutoRenewKimiPool(data) {
-    if (latestOpsCard && !canUseKimiRenewal() && latestOpsCard?.capabilities?.providerSwitch?.wired === false) return false;
+    if (typeof latestOpsCard !== "undefined" && latestOpsCard && !canUseKimiRenewal() && latestOpsCard?.capabilities?.providerSwitch?.wired !== true) return false;
     if (quotaManualRefreshActive || quotaAutoRefreshInFlight) return false;
     const now = Date.now();
     if (lastQuotaForceRefreshAt > 0 && (now - lastQuotaForceRefreshAt) < 5000) return false;
@@ -7657,7 +7657,9 @@
         else showToast(liveQuotaPoolsData ? "额度刷新未确认，显示上次数据" : "暂时无法刷新额度", "warn");
       }
     } else if (!forcePoolRefresh && !afterLogin && hasPools) {
-      maybeAutoRenewKimiPool(qpRes.data);
+      const renewalObserved = loginRevision === kimiLoginRevision ? observeKimiRenewal(qpRes.data, hasPools) : false;
+      if (renewalObserved) lastKimiAutoRenewAt = Date.now();
+      if (!renewalObserved) maybeAutoRenewKimiPool(qpRes.data);
     }
     if (changed) {
       updateComposerModelUi();
@@ -7750,11 +7752,13 @@
     if (pool.reauthRole === "kimicode") showToast(label, tone);
   }
 
-  function trustedKimiVerificationUrl(value, userCode) {
+  function trustedKimiVerificationUrl(value, userCode, region = "") {
     if (typeof value !== "string" || /\s/.test(value)
         || !/^https:\/\/(?:www\.)?kimi\.(?:com|ai)\/(?:code(?:\/(?:device|authorize_device))?|(?:oauth\/)?device)$/.test(value)
         || typeof userCode !== "string" || !/^[A-Z0-9-]{4,24}$/.test(userCode)) return "";
     const url = new URL(value);
+    if (region === "global" && url.hostname !== "kimi.ai" && url.hostname !== "www.kimi.ai") return "";
+    if (region === "mainland-cn" && url.hostname !== "kimi.com" && url.hostname !== "www.kimi.com") return "";
     if (url.pathname === "/code/authorize_device") url.searchParams.set("user_code", userCode);
     return url.href;
   }
@@ -7792,13 +7796,18 @@
       .find((item) => item.id === renewal.poolId && item.provider === "kimi_official" && item.reauthRole === "kimicode");
     if (!pool) return false;
     const current = poolLoginActivity.get(pool.id);
-    if (current?.busy || current?.confirmation || (renewal.loginReceipt && current?.receipt === renewal.loginReceipt)) return true;
+    if (current?.busy || current?.confirmation) return true;
     if (renewal.state === "active" && /^login-[a-f0-9]{24}$/.test(renewal.loginReceipt || "")) {
+      if (current?.receipt === renewal.loginReceipt) return true;
       void watchPoolLogin(pool, pool.reauthRegion, "renew", renewal.loginReceipt, renewal.pollExpiresAt);
       return true;
     }
     if (renewal.state === "failed") {
-      showPoolLoginFailure(pool, pool.reauthRegion, renewal, "Kimi 续期未能启动，请稍后重试。");
+      const code = renewal.errorCode || renewal.code;
+      const mappedCode = Object.hasOwn(loginErrors, code) ? code : "";
+      if (renewal.loginReceipt && current?.receipt === renewal.loginReceipt) return false;
+      if (!renewal.loginReceipt && current?.error && current.errorCode === mappedCode) return false;
+      showPoolLoginFailure(pool, pool.reauthRegion, renewal, "Kimi 续期未能启动，请稍后重试。", renewal.loginReceipt);
       return true;
     }
     return false;
@@ -7878,7 +7887,7 @@
       }
       const reply = observed.data;
       if (reply.state === "active") {
-        const url = pool.reauthRole === "kimicode" ? trustedKimiVerificationUrl(reply.verificationUrl, reply.userCode) : "";
+        const url = pool.reauthRole === "kimicode" ? trustedKimiVerificationUrl(reply.verificationUrl, reply.userCode, region) : "";
         if (url) {
           state("设备码已就绪，请打开 Kimi 授权页。", { busy: true, userCode: reply.userCode, url });
         }
@@ -12929,12 +12938,14 @@
       };
       if (opsStatusMsg) opsStatusMsg.textContent = "已更新只读运行状态（敏感字段已脱敏）";
       renderOpsCard(latestOpsCard);
+      if (activeView === "quota") renderQuotaDashboard();
       return;
     }
 
     if (latestOpsCard?.cliHealth) {
       latestOpsCard = { ...latestOpsCard, cliHealth: null };
       renderOpsCard(latestOpsCard);
+      if (activeView === "quota") renderQuotaDashboard();
     }
     if (res.unavailable) {
       if (opsStatusMsg) opsStatusMsg.textContent = "当前模式未连接运维自检接口（仅在线联调/生产环境可用）。";

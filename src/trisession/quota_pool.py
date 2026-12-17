@@ -1643,8 +1643,8 @@ def read_quota_pools(
                 return cached
 
         existing = _INFLIGHT.get(cache_key)
-        if existing is not None and existing.credential_revision == revision:
-            if not force_refresh and entry is not None:
+        if not force_refresh and existing is not None and existing.credential_revision == revision:
+            if entry is not None:
                 age = eff_now - float(entry["ts"])
                 if 0.0 <= age < STALE_TTL_SECONDS:
                     stale_copy = copy.deepcopy(entry["data"])

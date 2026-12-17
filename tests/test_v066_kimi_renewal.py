@@ -114,7 +114,28 @@ class LoginCaptureTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 challenge = LoginCapture()
                 challenge._parse(("Opening browser for Kimi device login: " + bad).encode())
+                challenge._parse(b"If the browser did not open, paste the URL above and enter code: AB12-CD34")
+                self.assertEqual(challenge.snapshot()[0], "AB12-CD34")
                 self.assertIsNone(challenge.snapshot()[1])
+
+        # Code arriving before the URL must still match and validate consistently.
+        reversed_ok = LoginCapture()
+        reversed_ok._parse(b"enter code: AB12-CD34")
+        reversed_ok._parse(
+            b"Opening browser for Kimi device login: "
+            b"https://www.kimi.com/code/authorize_device?user_code=AB12-CD34"
+        )
+        self.assertEqual(
+            reversed_ok.snapshot()[:2],
+            ("AB12-CD34", "https://www.kimi.com/code/authorize_device"),
+        )
+        reversed_mismatch = LoginCapture()
+        reversed_mismatch._parse(b"enter code: AB12-CD34")
+        reversed_mismatch._parse(
+            b"Opening browser for Kimi device login: "
+            b"https://www.kimi.com/code/authorize_device?user_code=ZZZZ"
+        )
+        self.assertEqual(reversed_mismatch.snapshot()[:2], ("AB12-CD34", None))
 
     def test_secrets_not_retained_and_config_error_detected(self) -> None:
         capture = LoginCapture()
@@ -190,13 +211,15 @@ class KimiRenewalManagerTests(unittest.TestCase):
         disabled = self._manager(platform_supported=False)
         self.assertFalse(disabled.capability_status()["supported"])
 
+        fake_exe = self.home / "kimi.exe"
+        fake_exe.write_bytes(b"")
         fake_adapter = Mock()
-        fake_adapter.discover_exe.return_value = ("C:/tools/kimi.exe", {}, "")
+        fake_adapter.discover_exe.return_value = (str(fake_exe), {}, "")
         fake_registry = Mock()
         fake_registry.get.return_value = fake_adapter
         with patch("teamupd.kimi_auth.get_registry", return_value=fake_registry):
             resolved = self._manager(cli_resolver=None)
-            self.assertEqual(resolved._resolve_cli_exe(), "C:/tools/kimi.exe")
+            self.assertEqual(resolved._resolve_cli_exe(), str(fake_exe))
         fake_registry.get.assert_called_once_with("kimicode")
         fake_adapter.discover_exe.assert_called_once_with()
 
@@ -609,6 +632,7 @@ class KimiRenewalManagerTests(unittest.TestCase):
             "poolId": self.pool_id,
             "state": "failed",
             "errorCode": "kimi_renewal_timeout",
+            "loginReceipt": receipt,
         })
         manager._login["ended"] = time.monotonic() - 61
         self.assertIsNone(manager.peek_status())
@@ -1042,6 +1066,342 @@ class KimiRenewalTransactionalTests(unittest.TestCase):
         self.assertFalse(self.profile.credential.exists())
         self.assertTrue(self.run_login("switch", launch_with(self.updated)))
         self.assertEqual(self.profile.credential.read_bytes(), self.updated)
+
+
+class KimiRenewalAdversarialRegressionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name) / "home"
+        self.home.mkdir()
+        _write_credential(self.home)
+        self.pool_id = kimi_renewal.POOL_ID
+
+    def test_v066_version_anchors(self) -> None:
+        from teamupd import DEPLOYMENT_ID, VERSION
+
+        self.assertEqual(VERSION, "0.6.6")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V066-LOCAL")
+
+    def test_safe_url_rejects_control_prefix(self) -> None:
+        self.assertIsNone(LoginCapture._safe_url("\x00https://kimi.com/device"))
+        self.assertIsNone(LoginCapture._safe_url(" https://kimi.com/device"))
+
+    def test_stop_joins_active_worker_and_rejects_post_stop_launches(self) -> None:
+        entered = threading.Event()
+        cleaned = threading.Event()
+
+        def blocking_run(*_args, cancelled=None, **_kwargs):
+            entered.set()
+            try:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if callable(cancelled) and cancelled():
+                        raise kimi_renewal.KimiAuthError("kimi_renewal_timeout")
+                    time.sleep(0.01)
+                return False
+            finally:
+                cleaned.set()
+
+        mgr = KimiRenewalManager(
+            home_dir=self.home,
+            cli_resolver=lambda: str(self.home / "kimi.exe"),
+            run_login_fn=blocking_run,
+            platform_supported=True,
+        )
+        with patch(
+            "teamupd.kimi_auth.run_headless_process",
+            return_value=HeadlessProcessResult("exited", 0, b"", b""),
+        ):
+            status, body = mgr.handle_post({"role": "kimicode", "poolId": self.pool_id, "mode": "renew"})
+            self.assertEqual(status, 202)
+            self.assertTrue(entered.wait(2.0))
+            mgr.stop(timeout=3.0)
+            self.assertTrue(cleaned.is_set())
+            self.assertIsNone(mgr._worker_thread)
+
+            status2, body2 = mgr.handle_post({"role": "kimicode", "poolId": self.pool_id, "mode": "renew"})
+            self.assertEqual(status2, 409)
+            self.assertEqual(body2["code"], "credential_dialog_unavailable")
+
+    def test_doctor_timeout_job_launch_unstarted_and_unsafe_cli_paths(self) -> None:
+        from trisession.headless_job import JobLaunchUnstarted
+
+        # Relative and UNC paths must be rejected cleanly.
+        for bad_exe in ("kimi.exe", r".\kimi.exe", r"\\evil\share\kimi.exe", "//evil/share/kimi"):
+            mgr = KimiRenewalManager(
+                home_dir=self.home,
+                cli_resolver=lambda p=bad_exe: p,
+                platform_supported=True,
+            )
+            with self.assertRaisesRegex(kimi_renewal.KimiAuthError, "^credential_dialog_unavailable$"):
+                mgr._resolve_cli_exe()
+
+        # JobLaunchUnstarted on doctor maps to credential_dialog_unavailable (not login_process_failed).
+        mgr_missing = KimiRenewalManager(
+            home_dir=self.home,
+            cli_resolver=lambda: str(self.home / "missing-kimi.exe"),
+            platform_supported=True,
+        )
+        with patch(
+            "teamupd.kimi_auth.run_headless_process",
+            side_effect=JobLaunchUnstarted(FileNotFoundError("no such file")),
+        ):
+            status, body = mgr_missing.handle_post({"role": "kimicode", "poolId": self.pool_id, "mode": "renew"})
+            self.assertEqual(status, 202)
+            receipt = body["loginReceipt"]
+            self.assertTrue(_wait_for(lambda: mgr_missing.handle_get(receipt)[1].get("state") == "failed"))
+            _, polled = mgr_missing.handle_get(receipt)
+            self.assertEqual(polled["errorCode"], "credential_dialog_unavailable")
+            peeked = mgr_missing.peek_status()
+            self.assertIsNotNone(peeked)
+            self.assertEqual(peeked.get("loginReceipt"), receipt)
+
+        # Doctor timeout maps to kimi_renewal_timeout (not kimi_config_invalid).
+        mgr_timeout = KimiRenewalManager(
+            home_dir=self.home,
+            cli_resolver=lambda: str(self.home / "kimi.exe"),
+            platform_supported=True,
+        )
+        with patch(
+            "teamupd.kimi_auth.run_headless_process",
+            return_value=HeadlessProcessResult("timeout", -1, b"", b""),
+        ):
+            status, body = mgr_timeout.handle_post({"role": "kimicode", "poolId": self.pool_id, "mode": "renew"})
+            self.assertEqual(status, 202)
+            receipt = body["loginReceipt"]
+            self.assertTrue(_wait_for(lambda: mgr_timeout.handle_get(receipt)[1].get("state") == "failed"))
+            _, polled = mgr_timeout.handle_get(receipt)
+            self.assertEqual(polled["errorCode"], "kimi_renewal_timeout")
+
+    def test_auto_renew_suppresses_busy_without_burning_cooldown(self) -> None:
+        mgr = KimiRenewalManager(
+            home_dir=self.home,
+            cli_resolver=lambda: str(self.home / "kimi.exe"),
+            platform_supported=True,
+        )
+        snap = {
+            "pools": {
+                self.pool_id: {
+                    "id": self.pool_id,
+                    "provider": "kimi_official",
+                    "reauthRole": "kimicode",
+                    "reauthRegion": "mainland-cn",
+                    "status": "refresh_pending",
+                }
+            }
+        }
+        with patch.object(
+            mgr,
+            "_start_managed_kimi_login",
+            return_value={"state": "failed", "errorCode": "credential_dialog_busy"},
+        ):
+            self.assertIsNone(mgr.maybe_auto_renew(snap))
+            self.assertEqual(mgr._auto_last_attempt, -float("inf"))
+
+    def test_quota_bridge_peek_and_invalidate_cache_propagation(self) -> None:
+        from trisession import quota_pool
+
+        calls = {"read": 0, "invalidate": 0}
+
+        class _Prov:
+            name = "fake_cc"
+
+            def is_available(self) -> bool:
+                return True
+
+            def read_quota_pools(self, *, force_refresh: bool = False) -> dict:
+                calls["read"] += 1
+                return {
+                    "ok": True,
+                    "bindings": {"kimicode": self.pool_id, "codex": "pool-codex"},
+                    "pools": {
+                        self.pool_id: {
+                            "id": self.pool_id,
+                            "provider": "kimi_official",
+                            "reauthRole": "kimicode",
+                            "reauthRegion": "mainland-cn",
+                            "status": "refresh_pending",
+                        },
+                        "pool-codex": {"id": "pool-codex", "provider": "codex", "status": "ok"},
+                    },
+                }
+
+            def probe_models(self) -> dict:
+                return {"ok": True, "roles": {}}
+
+            def invalidate_cache(self) -> None:
+                calls["invalidate"] += 1
+                quota_pool.clear_quota_pool_cache()
+
+        prov = _Prov()
+        prov.pool_id = self.pool_id
+        bridge = QuotaAndModelBridge(provider=prov)
+        # Cold peek must NOT spawn background refresh or invoke provider.
+        self.assertEqual(bridge.peek_cached_quota_pools(), {})
+        self.assertEqual(calls["read"], 0)
+        # Populate then expire TTL and verify peek marks stale without reading.
+        bridge.get_quota_pools(force_refresh=False)
+        self.assertEqual(calls["read"], 1)
+        bridge._quota_ts = time.monotonic() - 120.0
+        stale_peek = bridge.peek_cached_quota_pools()
+        self.assertTrue((stale_peek.get("cache") or {}).get("stale"))
+        self.assertEqual(calls["read"], 1)
+        # invalidate_cache propagates into provider.
+        bridge.invalidate_cache()
+        self.assertEqual(calls["invalidate"], 1)
+
+    def test_http_refresh_preserves_full_pools_and_enforces_csrf_origin(self) -> None:
+        store = TeamUpStore(self.home.parent / "teamup.db")
+        runtime = Mock()
+        runtime.name = "local_worktree"
+        scheduler = DispatchScheduler(store=store, runtime=runtime, data_root=self.home.parent / "data")
+        self.addCleanup(scheduler.stop)
+
+        class _RealPoolProv:
+            name = "fake_real"
+
+            def is_available(self) -> bool:
+                return True
+
+            def read_quota_pools(self, *, force_refresh: bool = False) -> dict:
+                return {
+                    "ok": True,
+                    "bindings": {"kimicode": self.pool_id, "codex": "pool-codex"},
+                    "pools": {
+                        self.pool_id: {
+                            "id": self.pool_id,
+                            "provider": "kimi_official",
+                            "reauthRole": "kimicode",
+                            "reauthRegion": "mainland-cn",
+                            "status": "refresh_pending",
+                        },
+                        "pool-codex": {"id": "pool-codex", "provider": "codex", "status": "ok"},
+                    },
+                    "cache": {"stale": False},
+                }
+
+            def probe_models(self) -> dict:
+                return {"ok": True, "roles": {}}
+
+        prov = _RealPoolProv()
+        prov.pool_id = self.pool_id
+        bridge = QuotaAndModelBridge(provider=prov)
+        auto_calls: list[str] = []
+
+        def fake_login(*_args, **_kwargs):
+            auto_calls.append("run")
+            return True
+
+        mgr = KimiRenewalManager(
+            home_dir=self.home,
+            cli_resolver=lambda: str(self.home / "kimi.exe"),
+            run_login_fn=fake_login,
+            platform_supported=True,
+        )
+        self.addCleanup(mgr.stop)
+        app = TeamUpApp(
+            store=store,
+            runtime=runtime,
+            scheduler=scheduler,
+            quota_bridge=bridge,
+            static_dir=ROOT / "window" / "kimi_vendor",
+            port=0,
+            enable_local_lead_cli=False,
+            kimi_renewal_manager=mgr,
+        )
+        server = TeamUpHTTPServer(("127.0.0.1", 0), app)
+        port = server.server_address[1]
+        app.port = port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(timeout=2)))
+
+        def send(method: str, path: str, body=None, headers=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                hdrs = {"Host": f"127.0.0.1:{port}"}
+                if headers:
+                    hdrs.update(headers)
+                payload = None
+                if body is not None:
+                    payload = json.dumps(body).encode("utf-8")
+                    hdrs["Content-Type"] = "application/json"
+                    hdrs["Content-Length"] = str(len(payload))
+                conn.request(method, path, body=payload, headers=hdrs)
+                resp = conn.getresponse()
+                raw = resp.read()
+                return resp.status, json.loads(raw.decode("utf-8"))
+            finally:
+                conn.close()
+
+        # Cross-site POST must be rejected with 403.
+        st_csrf, _ = send(
+            "POST",
+            "/api/ops/credential-dialog",
+            {"role": "kimicode", "poolId": self.pool_id, "mode": "renew"},
+            headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"},
+        )
+        self.assertEqual(st_csrf, 403)
+
+        # Missing Origin without CLI token must be rejected with 403.
+        st_no_origin, _ = send(
+            "POST",
+            "/api/ops/credential-dialog",
+            {"role": "kimicode", "poolId": self.pool_id, "mode": "renew"},
+            headers={},
+        )
+        self.assertEqual(st_no_origin, 403)
+
+        # CLI token with cross-site Origin header must be rejected with 403.
+        st_cli_origin, _ = send(
+            "POST",
+            "/api/ops/credential-dialog",
+            {"role": "kimicode", "poolId": self.pool_id, "mode": "renew"},
+            headers={"X-TeamUp-CLI-Token": app.cli_token, "Origin": "https://evil.example"},
+        )
+        self.assertEqual(st_cli_origin, 403)
+
+        # Refresh with non-Kimi roles MUST keep full pools (including Kimi Official!) and skip auto-renew.
+        same_origin = {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"}
+        with patch(
+            "teamupd.kimi_auth.run_headless_process",
+            return_value=HeadlessProcessResult("exited", 0, b"", b""),
+        ):
+            st_non_kimi, data_non_kimi = send(
+                "POST",
+                "/api/quota-pools/refresh",
+                {"roles": ["codex"]},
+                headers=same_origin,
+            )
+            self.assertEqual(st_non_kimi, 200)
+            self.assertIn(self.pool_id, data_non_kimi["pools"])
+            self.assertIn("pool-codex", data_non_kimi["pools"])
+            self.assertNotIn("kimiRenewal", data_non_kimi)
+            self.assertEqual(auto_calls, [])
+
+            # Explicit empty roles=[] also preserves full pools without triggering Kimi auto-renew.
+            st_empty, data_empty = send(
+                "POST",
+                "/api/quota-pools/refresh",
+                {"roles": []},
+                headers=same_origin,
+            )
+            self.assertEqual(st_empty, 200)
+            self.assertIn(self.pool_id, data_empty["pools"])
+            self.assertNotIn("kimiRenewal", data_empty)
+            self.assertEqual(auto_calls, [])
+
+            # Whitespace/case-insensitive KimiCode triggers auto-renew cleanly.
+            st_kimi, data_kimi = send(
+                "POST",
+                "/api/quota-pools/refresh",
+                {"roles": [" KimiCode "]},
+                headers=same_origin,
+            )
+            self.assertEqual(st_kimi, 200)
+            self.assertEqual(data_kimi.get("kimiRenewal", {}).get("state"), "active")
+            self.assertTrue(_wait_for(lambda: len(auto_calls) == 1))
 
 
 if __name__ == "__main__":

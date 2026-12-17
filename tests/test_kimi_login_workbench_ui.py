@@ -55,6 +55,7 @@ const win = {
 const ctx = vm.createContext({
   window: win,
   assert,
+  workbench,
   getClockNow: () => clockNow,
   URL,
   Date: FakeDate,
@@ -319,8 +320,14 @@ function renderPoolCards() {
   assert.strictEqual(trustedKimiVerificationUrl("https://kimi.com@evil.test/code/device", "ABCD-1234"), "");
   assert.strictEqual(trustedKimiVerificationUrl("https://evil.test/code/device", "ABCD-1234"), "");
   assert.strictEqual(
-    trustedKimiVerificationUrl("https://www.kimi.com/code/authorize_device", "ABCD-1234"),
+    trustedKimiVerificationUrl("https://www.kimi.com/code/authorize_device", "ABCD-1234", "mainland-cn"),
     "https://www.kimi.com/code/authorize_device?user_code=ABCD-1234",
+  );
+  assert.strictEqual(trustedKimiVerificationUrl("https://www.kimi.ai/code/authorize_device", "ABCD-1234", "mainland-cn"), "");
+  assert.strictEqual(trustedKimiVerificationUrl("https://www.kimi.com/code/authorize_device", "ABCD-1234", "global"), "");
+  assert.strictEqual(
+    trustedKimiVerificationUrl("https://www.kimi.ai/device", "ABCD-1234", "global"),
+    "https://www.kimi.ai/device",
   );
 
   resetState();
@@ -448,6 +455,31 @@ function renderPoolCards() {
   poolLoginActivity.clear();
   cards = renderPoolCards();
   assert.deepStrictEqual(buttonTexts(cards.kimi), []);
+
+  // Failed kimiRenewal deduplicates by loginReceipt so manual refresh keeps showing success toast.
+  resetState();
+  const failedReceipt = "login-111111111111111111111111";
+  const failedPayload = {
+    pools: [kimiPool],
+    kimiRenewal: {
+      mode: "renew",
+      poolId: kimiPool.id,
+      state: "failed",
+      errorCode: "kimi_renewal_required",
+      loginReceipt: failedReceipt,
+    },
+  };
+  assert.strictEqual(observeKimiRenewal(failedPayload, true), true);
+  assert.strictEqual(activity().error, true);
+  assert.strictEqual(activity().errorCode, "kimi_renewal_required");
+  assert.strictEqual(activity().receipt, failedReceipt);
+  const toastCountAfterFirstFailure = toasts.length;
+  assert.strictEqual(observeKimiRenewal(failedPayload, true), false);
+  assert.strictEqual(toasts.length, toastCountAfterFirstFailure);
+
+  // Verify loadOpsStatus re-renders quota view and GET /api/quota-pools observes kimiRenewal.
+  assert.ok(workbench.includes('if (activeView === "quota") renderQuotaDashboard();'));
+  assert.ok(workbench.includes("const renewalObserved = loginRevision === kimiLoginRevision ? observeKimiRenewal(qpRes.data, hasPools) : false;"));
 
   latestOpsCard = capabilities(false, true);
   cards = renderPoolCards();

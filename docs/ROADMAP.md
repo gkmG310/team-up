@@ -2,8 +2,8 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项、**合回 `main` 分支（确保 `main` 始终指向最新已发布稳定版）**、在 `main` 上打 tag 并推送；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.6.5`（tag `refs/tags/v0.6.5`，`main` / `release/v0.6.5`，最后同步日期：2026-12-18）
-> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）与稳定性/并发/超时/提醒/适配热修（`v0.6.2`–`v0.6.5`）均已收口发版**
+> **现网基线**：`v0.6.6`（tag `refs/tags/v0.6.6`，`main` / `release/v0.6.6`，最后同步日期：2026-12-18）
+> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）与稳定性/并发/超时/提醒/适配热修（`v0.6.2`–`v0.6.6`）均已收口发版**
 
 ---
 
@@ -57,6 +57,8 @@
 - [x] **`v0.6.5`**（`refs/tags/v0.6.5` / `main`，Codex R2 APPROVED `7d464df`）
   - **OpenCode Desktop `v2.6.1+` Windows CLI 探测热修**：`OpenCodeAdapter.discover_exe` 新增优先探测 `%LOCALAPPDATA%\Programs\ai.opencode.desktop\opencode-cli.exe`（新版安装位置，仅接受绝对 `LOCALAPPDATA` 路径），保留 `.opencode/bin/opencode.exe` 最高优先级及旧版 `resources/opencode-cli.exe` 回退，修复 OpenCode Desktop 自动升级后掉线问题。
   - **双语开源主页刷新**：新增 `README.md` / `README.en.md` 与 `2x` HiDPI 脱敏工作台截图（默认欢迎页、多端并行看板、独立对抗审查），同步 `test_open_source_docs_refreshed` 版本锚点。
+- [x] **`v0.6.6`**（`refs/tags/v0.6.6` / `release/v0.6.6`）
+  - **Kimi Official 凭据续期独立解耦并恢复工作台按钮**：新增 `src/teamupd/kimi_auth.py`（`KimiRenewalManager` + 防钓鱼 `LoginCapture`）与独立能力位 `capabilities.kimiRenewal`（保持 `providerSwitch.wired = false` 不复活历史弹窗），基于 `AdapterRegistry` 解析本机 Kimi CLI、最小安全环境变量白名单与 `kimi_renewal.py` NTFS 事务 CAS 原子提交，接入 `GET/POST /api/ops/credential-dialog`、纯只读 `GET /api/quota-pools` 状态透出与 `POST /api/quota-pools/refresh` 自动续期（支持 `credential_rejected_401` 强制刷新与 90s 冷却），恢复工作台 Kimi Official 卡片「立即续期」与「换号 / 重新登录」两步设备码授权闭环。
 
 ---
 

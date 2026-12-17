@@ -109,6 +109,7 @@ class LoginCapture:
                 or parts.username is not None
                 or parts.password is not None
                 or parts.port is not None
+                or value != parts.geturl()
             ):
                 return None
             return value
@@ -233,6 +234,7 @@ class KimiRenewalManager:
         platform_supported: Any = None,
     ) -> None:
         self.home_dir = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+        self._explicit_cc_switch_dir = cc_switch_dir is not None
         self.cc_switch_dir = (
             Path(cc_switch_dir).expanduser() if cc_switch_dir is not None else self.home_dir / ".cc-switch"
         )
@@ -253,6 +255,7 @@ class KimiRenewalManager:
         self._confirmation: dict[str, Any] = {}
         self._auto_last_attempt = -float("inf")
         self._stop_event = threading.Event()
+        self._worker_thread: threading.Thread | None = None
 
     @staticmethod
     def _default_cli_resolver() -> str:
@@ -290,21 +293,32 @@ class KimiRenewalManager:
 
     def _managed_available(self) -> bool:
         """Check cc-switch's dismissed list without requiring the directory to exist."""
-        path = self.cc_switch_dir / "kimi_accounts.json"
-        try:
-            if not path.is_file():
-                return True
-            raw = path.read_bytes()
-            if len(raw) > 1024 * 1024:
-                return True
-            data = json.loads(raw.decode("utf-8-sig"))
-        except (OSError, ValueError, UnicodeError):
-            return True
-        if not isinstance(data, Mapping):
-            return True
-        dismissed = data.get("dismissed")
-        if isinstance(dismissed, (Mapping, list)):
-            return kimi_renewal.MANAGED_ACCOUNT not in dismissed
+        dirs = (
+            (self.cc_switch_dir,)
+            if self._explicit_cc_switch_dir
+            else (
+                self.home_dir / ".cc-switch",
+                self.home_dir / "AppData" / "Roaming" / "cc-switch",
+                self.home_dir / ".config" / "cc-switch",
+            )
+        )
+        for base in dirs:
+            path = base / "kimi_accounts.json"
+            try:
+                st = path.stat(follow_symlinks=False)
+                if not path.is_file() or st.st_size > 1024 * 1024:
+                    continue
+                raw = path.read_bytes()
+                if len(raw) > 1024 * 1024:
+                    continue
+                data = json.loads(raw.decode("utf-8-sig"))
+            except (OSError, ValueError, UnicodeError):
+                continue
+            if not isinstance(data, Mapping):
+                continue
+            dismissed = data.get("dismissed")
+            if isinstance(dismissed, (Mapping, list)) and kimi_renewal.MANAGED_ACCOUNT in dismissed:
+                return False
         return True
 
     def _resolve_cli_exe(self) -> str:
@@ -318,7 +332,15 @@ class KimiRenewalManager:
             found = str(found)
         if not isinstance(found, str) or not found.strip():
             raise KimiAuthError("credential_dialog_unavailable")
-        return found.strip()
+        resolved = found.strip()
+        if resolved.startswith(("\\\\", "//")):
+            raise KimiAuthError("credential_dialog_unavailable")
+        exe_path = Path(resolved)
+        if not exe_path.is_absolute():
+            raise KimiAuthError("credential_dialog_unavailable")
+        if self.cli_resolver == self._default_cli_resolver and not exe_path.is_file():
+            raise KimiAuthError("credential_dialog_unavailable")
+        return resolved
 
     def _run_managed_kimi_login(
         self,
@@ -333,14 +355,19 @@ class KimiRenewalManager:
         kimi_exe = self._resolve_cli_exe()
         env = self._safe_env()
         cwd = self.home_dir
-        doctor = run_headless_process(
-            [kimi_exe, "doctor", "config"],
-            cwd,
-            env=env,
-            timeout=15,
-            output_limit=64 * 1024,
-            cancelled=cancelled,
-        )
+        try:
+            doctor = run_headless_process(
+                [kimi_exe, "doctor", "config"],
+                cwd,
+                env=env,
+                timeout=15,
+                output_limit=64 * 1024,
+                cancelled=cancelled,
+            )
+        except (FileNotFoundError, headless_job.JobLaunchUnstarted) as exc:
+            raise KimiAuthError("credential_dialog_unavailable") from exc
+        if cancelled() or doctor.status in ("timeout", "cancelled"):
+            raise KimiAuthError("kimi_renewal_timeout")
         if doctor.status != "exited" or doctor.exit_code != 0:
             raise KimiAuthError("kimi_config_invalid")
 
@@ -353,8 +380,13 @@ class KimiRenewalManager:
                 code, url = kimi_device_challenge(capture, region)
                 if code and url:
                     opened = True
+                    open_url = (
+                        url + "?" + urlencode({"user_code": code})
+                        if urlsplit(url).path == "/code/authorize_device"
+                        else url
+                    )
                     try:
-                        self.open_browser(url + "?" + urlencode({"user_code": code}))
+                        self.open_browser(open_url)
                     except Exception:
                         pass  # The verified URL remains available through polling.
 
@@ -362,15 +394,18 @@ class KimiRenewalManager:
             login_env = {k: v for k, v in env.items() if k.upper() != "PATH"}
             login_env["PATH"] = ""
             login_env["KIMI_CODE_HOME"] = str(stage)
-            return run_headless_process(
-                [kimi_exe, "login", "--region", region],
-                cwd,
-                env=login_env,
-                timeout=timeout,
-                output_limit=64 * 1024,
-                on_output=observe,
-                cancelled=lambda: cancelled() or (mode == "renew" and capture.saw_challenge()),
-            )
+            try:
+                return run_headless_process(
+                    [kimi_exe, "login", "--region", region],
+                    cwd,
+                    env=login_env,
+                    timeout=timeout,
+                    output_limit=64 * 1024,
+                    on_output=observe,
+                    cancelled=lambda: cancelled() or (mode == "renew" and capture.saw_challenge()),
+                )
+            except (FileNotFoundError, headless_job.JobLaunchUnstarted) as exc:
+                raise KimiAuthError("credential_dialog_unavailable") from exc
 
         return self.run_login_fn(
             self.home_dir,
@@ -401,6 +436,8 @@ class KimiRenewalManager:
         expected_digest: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            if self._stop_event.is_set():
+                return {"state": "failed", "errorCode": "credential_dialog_unavailable"}
             if auto and time.monotonic() < self._confirmation.get("expires", 0.0):
                 return {"state": "failed", "errorCode": "credential_confirmation_required"}
             if self._login.get("state") in ("active", "refreshing"):
@@ -419,6 +456,8 @@ class KimiRenewalManager:
             if not self._managed_available():
                 return {"state": "failed", "errorCode": "credential_dialog_unavailable"}
 
+            if not auto:
+                self._confirmation.clear()
             receipt = "login-" + secrets.token_hex(12)
             capture = LoginCapture()
             initial = {
@@ -478,8 +517,12 @@ class KimiRenewalManager:
                     if self._login.get("loginReceipt") == receipt:
                         self._login.update(result, ended=time.monotonic())
                         self._login.pop("capture", None)
+                    if self._worker_thread is threading.current_thread():
+                        self._worker_thread = None
 
-            threading.Thread(target=run, name="teamup-kimi-login", daemon=True).start()
+            worker = threading.Thread(target=run, name="teamup-kimi-login", daemon=True)
+            self._worker_thread = worker
+            worker.start()
             return dict(initial)
 
     def handle_post(
@@ -568,7 +611,8 @@ class KimiRenewalManager:
             return 400, {"ok": False, "code": "bad_credential_dialog_request"}
         with self._lock:
             login = self._login
-            if login.get("loginReceipt") != receipt:
+            stored_receipt = login.get("loginReceipt")
+            if not isinstance(stored_receipt, str) or not secrets.compare_digest(stored_receipt, receipt):
                 return 404, {"ok": False, "code": "login_receipt_not_found"}
             result = {
                 key: value
@@ -594,12 +638,15 @@ class KimiRenewalManager:
             if state in ("active", "refreshing"):
                 return self._active_description(login)
             if state == "failed" and time.monotonic() < float(login.get("ended", -float("inf"))) + 60:
-                return {
+                failed_payload: dict[str, Any] = {
                     "mode": "renew",
                     "poolId": kimi_renewal.POOL_ID,
                     "state": "failed",
                     "errorCode": login.get("errorCode"),
                 }
+                if isinstance(login.get("loginReceipt"), str):
+                    failed_payload["loginReceipt"] = login["loginReceipt"]
+                return failed_payload
             return None
 
     def maybe_auto_renew(self, snap: Any) -> dict[str, Any] | None:
@@ -623,13 +670,20 @@ class KimiRenewalManager:
                 if active or time.monotonic() - self._auto_last_attempt < 90:
                     if not active:
                         with self._lock:
-                            if self._login.get("state") == "failed" and self._login.get("mode") == "renew":
-                                return {
+                            if (
+                                self._login.get("state") == "failed"
+                                and self._login.get("mode") == "renew"
+                                and time.monotonic() < float(self._login.get("ended", -float("inf"))) + 60
+                            ):
+                                failed_payload: dict[str, Any] = {
                                     "mode": "renew",
                                     "poolId": kimi_renewal.POOL_ID,
                                     "state": "failed",
                                     "errorCode": self._login.get("errorCode"),
                                 }
+                                if isinstance(self._login.get("loginReceipt"), str):
+                                    failed_payload["loginReceipt"] = self._login["loginReceipt"]
+                                return failed_payload
                     return None
                 with self._lock:
                     if time.monotonic() < self._confirmation.get("expires", 0.0):
@@ -649,7 +703,7 @@ class KimiRenewalManager:
                     force["force_on_401"] = True
                     force["expected_digest"] = kimi_renewal.credential_digest(profile)
                 renewal = self._start_managed_kimi_login(profile.region, "renew", auto=True, **force)
-                if renewal.get("errorCode") == "credential_confirmation_required":
+                if renewal.get("errorCode") in ("credential_confirmation_required", "credential_dialog_busy"):
                     return None
                 self._auto_last_attempt = time.monotonic()
                 return {"mode": "renew", "poolId": kimi_renewal.POOL_ID, **renewal}
@@ -661,5 +715,9 @@ class KimiRenewalManager:
                 "errorCode": "credential_dialog_unavailable",
             }
 
-    def stop(self) -> None:
+    def stop(self, timeout: float = 5.0) -> None:
         self._stop_event.set()
+        with self._lock:
+            worker = self._worker_thread
+        if worker is not None and worker is not threading.current_thread() and worker.is_alive():
+            worker.join(timeout=max(0.0, float(timeout)))

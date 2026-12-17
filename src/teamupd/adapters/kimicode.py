@@ -102,7 +102,7 @@ class KimiCodeAdapter(CliAdapter):
             return exe, {}, f"配置的 kimicode 路径不可用: {safe_exe_basename(self.exe_override)}"
         home = Path.home()
         cand = (home / ".kimi-code" / "bin" / "kimi.exe") if os.name == "nt" else (home / ".kimi-code" / "bin" / "kimi")
-        exe = str(cand) if cand.is_file() else (shutil.which("kimi.exe") or shutil.which("kimi") or "")
+        exe = str(cand) if cand.is_file() else resolve_executable("", fallback_names=("kimi.exe", "kimi"))
         return exe, {}, "未检测到 kimi CLI"
 
     def build_env(

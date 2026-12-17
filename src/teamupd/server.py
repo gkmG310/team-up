@@ -11,7 +11,6 @@ import hashlib
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import inspect
 import json
 import mimetypes
 import os
@@ -1597,39 +1596,29 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 and isinstance(body.get("poolId"), str)
             ):
                 try:
-                    cached_fn = getattr(self.app.quota_bridge, "get_cached_quota_pools", None)
-                    snap = (
-                        cached_fn()
-                        if callable(cached_fn)
-                        else self.app.quota_bridge.get_quota_pools(force_refresh=False)
-                    )
-                    pools = snap.get("pools") if isinstance(snap, dict) else None
-                    candidate = pools.get(body.get("poolId")) if isinstance(pools, dict) else None
-                    if isinstance(candidate, dict):
-                        pool = candidate
+                    peek_fn = getattr(self.app.quota_bridge, "peek_cached_quota_pools", None)
+                    if callable(peek_fn):
+                        snap = peek_fn()
+                    else:
+                        snap = self.app.quota_bridge.get_quota_pools(force_refresh=False)
+                    cache_meta = snap.get("cache") if isinstance(snap, dict) and isinstance(snap.get("cache"), dict) else {}
+                    if not cache_meta.get("stale"):
+                        pools = snap.get("pools") if isinstance(snap, dict) else None
+                        candidate = pools.get(body.get("poolId")) if isinstance(pools, dict) else None
+                        if isinstance(candidate, dict):
+                            pool = candidate
                 except Exception:
                     pool = None
-            manager = self.app.kimi_renewal
-            accepts_pool = True
-            try:
-                sig = inspect.signature(manager.handle_post)
-                params = sig.parameters.values()
-                accepts_pool = "current_pool" in sig.parameters or any(
-                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params
-                )
-            except (TypeError, ValueError):
-                accepts_pool = True
-            if accepts_pool:
-                status, payload = manager.handle_post(body, current_pool=pool)
-            else:
-                status, payload = manager.handle_post(body)
+            status, payload = self.app.kimi_renewal.handle_post(body, current_pool=pool)
             self._send_json(payload, status=status, close=is_cli or status in (400, 413))
             return
 
         if path == "/api/quota-pools/refresh":
             roles = body.get("roles") if isinstance(body.get("roles"), list) else None
-            data = self.app.quota_bridge.get_quota_pools(force_refresh=True, roles=roles)
-            if not roles or "kimicode" in roles:
+            # Keep full pool map in response so excluding kimicode from auto-renew never removes the Kimi card from UI.
+            data = self.app.quota_bridge.get_quota_pools(force_refresh=True)
+            include_kimi = (roles is None) or ("kimicode" in {str(r).strip().lower() for r in roles})
+            if include_kimi:
                 maybe_auto = getattr(self.app.kimi_renewal, "maybe_auto_renew", None)
                 renewal = maybe_auto(data) if callable(maybe_auto) else None
                 if renewal:
