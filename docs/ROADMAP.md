@@ -57,7 +57,7 @@
 - [x] **`v0.6.5`**（`refs/tags/v0.6.5` / `main`，Codex R2 APPROVED `7d464df`）
   - **OpenCode Desktop `v2.6.1+` Windows CLI 探测热修**：`OpenCodeAdapter.discover_exe` 新增优先探测 `%LOCALAPPDATA%\Programs\ai.opencode.desktop\opencode-cli.exe`（新版安装位置，仅接受绝对 `LOCALAPPDATA` 路径），保留 `.opencode/bin/opencode.exe` 最高优先级及旧版 `resources/opencode-cli.exe` 回退，修复 OpenCode Desktop 自动升级后掉线问题。
   - **双语开源主页刷新**：新增 `README.md` / `README.en.md` 与 `2x` HiDPI 脱敏工作台截图（默认欢迎页、多端并行看板、独立对抗审查），同步 `test_open_source_docs_refreshed` 版本锚点。
-- [x] **`v0.6.6`**（`refs/tags/v0.6.6` / `release/v0.6.6`）
+- [x] **`v0.6.6`**（`refs/tags/v0.6.6` / `main`，Codex R4 APPROVED `c841dc1`）
   - **Kimi Official 凭据续期独立解耦并恢复工作台按钮**：新增 `src/teamupd/kimi_auth.py`（`KimiRenewalManager` + 防钓鱼 `LoginCapture`）与独立能力位 `capabilities.kimiRenewal`（保持 `providerSwitch.wired = false` 不复活历史弹窗），基于 `AdapterRegistry` 解析本机 Kimi CLI、最小安全环境变量白名单与 `kimi_renewal.py` NTFS 事务 CAS 原子提交，接入 `GET/POST /api/ops/credential-dialog`、纯只读 `GET /api/quota-pools` 状态透出与 `POST /api/quota-pools/refresh` 自动续期（支持 `credential_rejected_401` 强制刷新与 90s 冷却），恢复工作台 Kimi Official 卡片「立即续期」与「换号 / 重新登录」两步设备码授权闭环。
 
 ---
