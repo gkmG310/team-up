@@ -1138,6 +1138,7 @@ class DispatchScheduler:
                 incarnation_id=self.incarnation_id,
                 tx_fence=_claim_fence,
                 per_role_concurrency=self.per_role_concurrency,
+                max_concurrency=self.max_concurrency,
                 extra_active_dispatches=extra_active_dispatches,
             )
             if not job:

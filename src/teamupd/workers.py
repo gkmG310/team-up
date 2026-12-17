@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import codecs
+from collections import deque
 from dataclasses import dataclass, field
 import inspect
 import json
@@ -809,8 +810,15 @@ _TOOL_EVENT_TYPES = frozenset((
 ))
 _DIAGNOSTIC_TAIL_LIMIT = 3072
 _REDACT_INPUT_LIMIT = 16384
+_STREAM_TAIL_WINDOW_CHARS = 16384
+_MULTILINE_JSON_MAX_CHARS = 65536
+_MULTILINE_JSON_MAX_LINES = 512
+_UNPARSEABLE_JSON_MARKER = "[unparseable JSON diagnostic omitted]"
 _TRUNCATION_MARKER = "...[truncated]..."
 _SENSITIVE_JSON_KEY_SUFFIX_RE = re.compile(r"(?:^|[_-])key$", re.I)
+_JSON_STRING_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+_JSON_OUT_SPECIAL_RE = re.compile(r'["{}\[\]]')
+_JSON_IN_SPECIAL_RE = re.compile(r'["\\]')
 _HTTP_STATUS_TEXT_RE = re.compile(
     r"\b(?:http(?:\s+status)?|status(?:[ _-]?code)?)\s*[:=#(]?\s*(?:401|403|429)\b|"
     r"\b403\s+forbidden\b|\b401\s+unauthorized\b|\b429\s+too\s+many\s+requests\b",
@@ -829,7 +837,39 @@ def _head_tail_truncate(text: str, limit: int) -> str:
     return text[:head_len] + _TRUNCATION_MARKER + tail
 
 
-def _redact_json_value(value: Any, key: str = "", *, _depth: int = 0) -> Any:
+def _redact_text_with_pem_state(text: str, pem_state: dict[str, bool]) -> tuple[str, bool]:
+    """Redact text line-by-line carrying cross-frame multi-line PEM state.
+
+    Returns `(redacted_text, unmatched_end)` where `unmatched_end` reports an orphan END marker
+    encountered outside an active PEM block.
+    """
+    unmatched_end = False
+    out_lines: list[str] = []
+    for line in text.split("\n"):
+        if pem_state.get("in_pem"):
+            out_lines.append("[SECRET_REDACTED]")
+            if _PEM_END_RE.search(line):
+                pem_state["in_pem"] = False
+            continue
+        begin_match = _PEM_BEGIN_RE.search(line)
+        if begin_match is not None:
+            out_lines.append("[SECRET_REDACTED]")
+            if _PEM_END_RE.search(line, begin_match.end()) is None:
+                pem_state["in_pem"] = True
+            continue
+        if _PEM_END_RE.search(line):
+            unmatched_end = True
+            out_lines.append("[SECRET_REDACTED]")
+            continue
+        out_lines.append(redact_secrets_only(_head_tail_truncate(line, _REDACT_INPUT_LIMIT)))
+    return "\n".join(out_lines), unmatched_end
+
+
+def _redact_json_value(
+    value: Any, key: str = "", *, _depth: int = 0, pem_state: dict[str, bool] | None = None,
+) -> Any:
+    if pem_state is None:
+        pem_state = {"in_pem": False}
     normalized_key = key.casefold()
     numeric_metric = normalized_key in _NUMERIC_TOKEN_METRIC_KEYS and (
         (isinstance(value, int) and not isinstance(value, bool))
@@ -844,9 +884,15 @@ def _redact_json_value(value: Any, key: str = "", *, _depth: int = 0) -> Any:
     ):
         return "[SECRET_REDACTED]"
     if isinstance(value, dict):
-        return {k: _redact_json_value(v, str(k), _depth=_depth + 1) for k, v in value.items()}
+        return {
+            k: _redact_json_value(v, str(k), _depth=_depth + 1, pem_state=pem_state)
+            for k, v in value.items()
+        }
     if isinstance(value, list):
-        return [_redact_json_value(item, _depth=_depth + 1) for item in value]
+        return [
+            _redact_json_value(item, _depth=_depth + 1, pem_state=pem_state)
+            for item in value
+        ]
     if not isinstance(value, str):
         return value
     stripped = value.strip()
@@ -859,8 +905,14 @@ def _redact_json_value(value: Any, key: str = "", *, _depth: int = 0) -> Any:
         except ValueError:
             nested = None
         if isinstance(nested, (dict, list)):
-            return json.dumps(_redact_json_value(nested, _depth=_depth + 1), ensure_ascii=False)
-    return redact_secrets_only(_head_tail_truncate(value, _REDACT_INPUT_LIMIT))
+            return json.dumps(
+                _redact_json_value(nested, _depth=_depth + 1, pem_state=pem_state),
+                ensure_ascii=False,
+            )
+    redacted, unmatched_end = _redact_text_with_pem_state(value, pem_state)
+    if unmatched_end:
+        pem_state["unmatched_end"] = True
+    return redacted
 
 
 def _cap_json_strings(value: Any, limit: int) -> Any:
@@ -873,7 +925,7 @@ def _cap_json_strings(value: Any, limit: int) -> Any:
     return value
 
 
-def _fit_json_diagnostic_line(value: dict[str, Any]) -> str:
+def _fit_json_diagnostic_line(value: Any) -> str:
     serialized = json.dumps(value, ensure_ascii=False)
     if len(serialized) <= _DIAGNOSTIC_TAIL_LIMIT:
         return serialized
@@ -889,50 +941,250 @@ def _fit_json_diagnostic_line(value: dict[str, Any]) -> str:
             high = middle - 1
     if best:
         return best
-    event_type = str(value.get("type") or "diagnostic")[:64]
-    return json.dumps({"type": event_type, "truncated": True}, ensure_ascii=False)
+    if isinstance(value, dict):
+        event_type = str(value.get("type") or "diagnostic")[:64]
+        return json.dumps({"type": event_type, "truncated": True}, ensure_ascii=False)
+    return json.dumps([], ensure_ascii=False)
+
+
+def _scan_json_struct(
+    line: str, depth: int = 0, in_string: bool = False, escape: bool = False,
+) -> tuple[int, bool, bool]:
+    """Track `{}`/`[]` depth across a physical line with JSON string/escape awareness."""
+    if not in_string and not escape:
+        stripped = _JSON_STRING_TOKEN_RE.sub("", line)
+        if '"' not in stripped and "\\" not in stripped:
+            return (
+                depth
+                + stripped.count("{") + stripped.count("[")
+                - stripped.count("}") - stripped.count("]"),
+                False,
+                False,
+            )
+    idx = 0
+    length = len(line)
+    if escape:
+        idx = 1
+        escape = False
+    while idx < length:
+        if in_string:
+            match = _JSON_IN_SPECIAL_RE.search(line, idx)
+            if match is None:
+                return depth, True, False
+            if match.group() == "\\":
+                if match.end() >= length:
+                    return depth, True, True
+                idx = match.end() + 1
+            else:
+                in_string = False
+                idx = match.end()
+            continue
+        match = _JSON_OUT_SPECIAL_RE.search(line, idx)
+        if match is None:
+            return depth, False, False
+        char = match.group()
+        if char == '"':
+            in_string = True
+        elif char == "{" or char == "[":
+            depth += 1
+        else:
+            depth -= 1
+        idx = match.end()
+    return depth, in_string, False
+
+
+def _advance_pem_state_light(line: str, in_pem: bool) -> bool:
+    if in_pem:
+        return _PEM_END_RE.search(line) is None
+    begin_match = _PEM_BEGIN_RE.search(line)
+    if begin_match is not None:
+        return _PEM_END_RE.search(line, begin_match.end()) is None
+    return False
+
+
+def _is_independent_json_event(line: str, indent: int, block_indent: int) -> bool:
+    return (
+        line.startswith("{")
+        and indent <= block_indent
+        and _is_complete_json_dict_line(line)
+    )
 
 
 def _redacted_stream_tail(raw_bytes: bytes) -> str:
     if not raw_bytes:
         return ""
-    entries: list[list[Any]] = []
-    in_pem = False
-    for raw_line in raw_bytes.decode("utf-8", errors="replace").split("\n"):
+    text = raw_bytes.decode("utf-8", errors="replace")
+
+    # Lightweight forward scan: only track cross-line PEM state and multi-line `{`/`[` block
+    # boundaries, keeping a bounded raw-frame window covering the tail.
+    units: deque[tuple[list[tuple[str, int]], bool, int]] = deque()
+    window_chars = 0
+    pem_light = False
+    open_lines: list[tuple[str, int]] | None = None
+    open_pem_before = False
+    open_indent = 0
+    scan_depth = 0
+    scan_in_string = False
+    scan_escape = False
+
+    def _push_unit(unit_lines: list[tuple[str, int]], pem_before: bool) -> None:
+        nonlocal window_chars
+        cost = sum(len(line) + 1 for line, _ in unit_lines)
+        units.append((unit_lines, pem_before, cost))
+        window_chars += cost
+        while len(units) > 1 and window_chars - units[0][2] >= _STREAM_TAIL_WINDOW_CHARS:
+            window_chars -= units.popleft()[2]
+
+    for raw_line in text.split("\n"):
         line = raw_line.strip()
         if not line:
             continue
-        if in_pem:
-            entries.append(["[SECRET_REDACTED]", False])
-            if _PEM_END_RE.search(line):
-                in_pem = False
-            continue
-        if line.startswith("{"):
+        indent = (len(raw_line) - len(raw_line.lstrip(" \t"))) if line.startswith(("{", "[")) else 0
+        line_pem_before = pem_light
+        if open_lines is not None:
+            if _is_independent_json_event(line, indent, open_indent):
+                _push_unit(open_lines, open_pem_before)
+                open_lines = None
+                scan_depth = 0
+                scan_in_string = False
+                scan_escape = False
+            else:
+                open_lines.append((line, indent))
+                scan_depth, scan_in_string, scan_escape = _scan_json_struct(
+                    line, scan_depth, scan_in_string, scan_escape,
+                )
+                pem_light = _advance_pem_state_light(line, pem_light)
+                if scan_depth <= 0:
+                    _push_unit(open_lines, open_pem_before)
+                    open_lines = None
+                    scan_depth = 0
+                    scan_in_string = False
+                    scan_escape = False
+                continue
+        if not pem_light and (line.startswith("{") or line.startswith("[")):
+            depth, in_string, escape = _scan_json_struct(line, 0, False, False)
+            if depth > 0:
+                open_lines = [(line, indent)]
+                open_pem_before = line_pem_before
+                open_indent = indent
+                scan_depth, scan_in_string, scan_escape = depth, in_string, escape
+            else:
+                _push_unit([(line, indent)], line_pem_before)
+        else:
+            _push_unit([(line, indent)], line_pem_before)
+        pem_light = _advance_pem_state_light(line, pem_light)
+
+    if open_lines is not None:
+        _push_unit(open_lines, open_pem_before)
+
+    if not units:
+        return ""
+
+    lines: list[tuple[str, int]] = []
+    for unit_lines, _, _ in units:
+        lines.extend(unit_lines)
+    pem_state: dict[str, bool] = {"in_pem": bool(units[0][1])}
+    entries: list[list[Any]] = []
+
+    def _mask_previous_non_json() -> None:
+        for entry in reversed(entries):
+            if entry[1]:
+                break
+            entry[0] = "[SECRET_REDACTED]"
+
+    def _mask_previous_text_frames() -> None:
+        for entry in reversed(entries):
+            if not entry[1]:
+                entry[0] = "[SECRET_REDACTED]"
+                continue
+            if isinstance(entry[0], dict) and str(entry[0].get("type") or "").strip().lower() == "text":
+                entry[0] = _redact_json_value(entry[0], key="secret")
+                continue
+            break
+
+    total = len(lines)
+    idx = 0
+    while idx < total:
+        line, indent = lines[idx]
+        idx += 1
+        if line.startswith("{") or line.startswith("["):
             try:
                 candidate = json.loads(line)
             except ValueError:
                 candidate = None
-            if isinstance(candidate, dict):
-                entries.append([_redact_json_value(candidate), True])
+            if isinstance(candidate, (dict, list)):
+                pem_state["unmatched_end"] = False
+                redacted_obj = _redact_json_value(candidate, pem_state=pem_state)
+                if pem_state.pop("unmatched_end", False):
+                    _mask_previous_text_frames()
+                entries.append([redacted_obj, True])
                 continue
-            entries.append(["[unparseable JSON diagnostic omitted]", False])
-            continue
-        begin_match = _PEM_BEGIN_RE.search(line)
-        if begin_match is not None:
-            entries.append(["[SECRET_REDACTED]", False])
-            in_pem = _PEM_END_RE.search(line, begin_match.end()) is None
-            continue
-        if _PEM_END_RE.search(line):
-            for entry in reversed(entries):
-                if entry[1]:
-                    break
-                entry[0] = "[SECRET_REDACTED]"
-            entries.append(["[SECRET_REDACTED]", False])
-            continue
-        entries.append([
-            redact_secrets_only(line[-_REDACT_INPUT_LIMIT:])[-_DIAGNOSTIC_TAIL_LIMIT:],
-            False,
-        ])
+            if not pem_state.get("in_pem"):
+                depth, in_string, escape = _scan_json_struct(line, 0, False, False)
+                # Plain log lines starting with `[` (e.g. `[ERROR] HTTP 401`) have depth <= 0;
+                # treat them as plain diagnostic text rather than unparseable JSON arrays.
+                if line.startswith("[") and depth <= 0:
+                    pass
+                else:
+                    collected = [line]
+                    collected_chars = len(line)
+                    collected_line_count = 1
+                    oversized = (
+                        collected_chars > _MULTILINE_JSON_MAX_CHARS
+                        or collected_line_count > _MULTILINE_JSON_MAX_LINES
+                    )
+                    completed = depth <= 0
+                    while not completed and idx < total:
+                        next_line, next_indent = lines[idx]
+                        if _is_independent_json_event(next_line, next_indent, indent):
+                            break
+                        idx += 1
+                        if not oversized:
+                            collected.append(next_line)
+                            collected_chars += len(next_line) + 1
+                            collected_line_count += 1
+                            if (
+                                collected_chars > _MULTILINE_JSON_MAX_CHARS
+                                or collected_line_count > _MULTILINE_JSON_MAX_LINES
+                            ):
+                                oversized = True
+                                collected = []
+                        depth, in_string, escape = _scan_json_struct(
+                            next_line, depth, in_string, escape,
+                        )
+                        if depth <= 0:
+                            completed = True
+                    if not completed or oversized:
+                        for raw_part in collected:
+                            pem_state["in_pem"] = _advance_pem_state_light(
+                                raw_part, pem_state["in_pem"],
+                            )
+                        entries.append([_UNPARSEABLE_JSON_MARKER, False])
+                        continue
+                    try:
+                        block_obj = json.loads("\n".join(collected))
+                    except ValueError:
+                        block_obj = None
+                    if isinstance(block_obj, (dict, list)):
+                        pem_state["unmatched_end"] = False
+                        redacted_blk = _redact_json_value(block_obj, pem_state=pem_state)
+                        if pem_state.pop("unmatched_end", False):
+                            _mask_previous_text_frames()
+                        entries.append([redacted_blk, True])
+                    else:
+                        for raw_part in collected:
+                            pem_state["in_pem"] = _advance_pem_state_light(
+                                raw_part, pem_state["in_pem"],
+                            )
+                        entries.append([_UNPARSEABLE_JSON_MARKER, False])
+                    continue
+        redacted_line, unmatched_end = _redact_text_with_pem_state(line, pem_state)
+        if unmatched_end:
+            _mask_previous_non_json()
+        if redacted_line == "[SECRET_REDACTED]":
+            entries.append([redacted_line, False])
+        else:
+            entries.append([redacted_line[-_DIAGNOSTIC_TAIL_LIMIT:], False])
 
     selected: list[list[Any]] = []
     tail_len = 0
@@ -1219,19 +1471,31 @@ def is_quota_signal_in_tails(stdout_tail: str, stderr_tail: str) -> bool:
 def _cli_failure(
     stdout_events: list[dict[str, Any]], stderr_events: list[dict[str, Any]],
     stdout_plain: list[str], stderr_plain: list[str], fallback: str, summary: str,
-    info: dict[str, Any],
+    info: dict[str, Any], *, stdout_tail: str = "", stderr_tail: str = "",
 ) -> tuple[str, str]:
     message = info["message"]
     detail = message.strip() if isinstance(message, str) else ""
     if not detail or detail == "非代码任务执行失败":
-        safe_plain = [
-            line
-            for stream in (stderr_plain, stdout_plain)
-            for line in _redacted_stream_tail("\n".join(stream).encode("utf-8")).split("\n")
-            if line
-        ]
-        detail = next((line for line in safe_plain
-                       if not re.match(r"^(?:\{|(?:warn(?:ing)?|info|debug)\b)", line, re.I)), "")
+        safe_plain: list[str] = []
+        for tail in (stderr_tail, stdout_tail):
+            for raw_line in tail.split("\n"):
+                candidate = raw_line.strip()
+                if not candidate or candidate == _UNPARSEABLE_JSON_MARKER:
+                    continue
+                if candidate.startswith(("{", "[")):
+                    if candidate.startswith("{"):
+                        continue
+                    try:
+                        if isinstance(json.loads(candidate), (list, dict)):
+                            continue
+                    except ValueError:
+                        pass
+                if re.match(r"^(?:warn(?:ing)?|info|debug)\b", candidate, re.I):
+                    continue
+                if candidate.startswith(("at ", "Traceback (", 'File "')):
+                    continue
+                safe_plain.append(candidate)
+        detail = safe_plain[0] if safe_plain else ""
     if not detail:
         detail = str(info["fallback_name"] or summary or "")
 
@@ -1719,10 +1983,22 @@ def run_worker_cli(
         stderr_bytes.decode("utf-8", errors="replace"), complete=True,
     )
     raw_events = stdout_events
+    non_warning_stderr_plain = [
+        line for line in stderr_plain
+        if not re.match(r"^(?:warn(?:ing)?|info|debug)\b", line, re.I)
+    ]
+    stderr_plain_failure = (
+        _classify_provider_streams([], [], [], non_warning_stderr_plain)
+        if exit_code == 0 and not parsed_ok
+        else None
+    )
     stderr_has_authoritative_error = (
         exit_code == 0
         and not parsed_ok
-        and _extract_provider_error_info(stderr_events)["found"]
+        and (
+            _extract_provider_error_info(stderr_events)["found"]
+            or stderr_plain_failure in ("headless_quota_exceeded", "headless_auth_failed")
+        )
     )
     if exit_code != 0 or ((raw_events or early_stopped) and not parsed_ok) or stderr_has_authoritative_error:
         err_info = _pick_authoritative_error_info(stdout_events, stderr_events)
@@ -1744,6 +2020,7 @@ def run_worker_cli(
             rc = f"headless_cli_exit_{exit_code}" if (exit_code or 0) > 0 else "headless_cli_failed"
         rc, summary = _cli_failure(
             stdout_events, stderr_events, stdout_plain, stderr_plain, rc, summary, err_info,
+            stdout_tail=stdout_tail, stderr_tail=stderr_tail,
         )
         return WorkerRunOutcome(
             completed=False, exit_code=exit_code, reason_code=rc,

@@ -1810,6 +1810,7 @@ class TeamUpStore:
         incarnation_id: str = "",
         tx_fence: Callable[[], Any] | None = None,
         per_role_concurrency: int = DEFAULT_PER_ROLE_CONCURRENCY,
+        max_concurrency: int | None = None,
         extra_active_dispatches: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
         """Atomically pick one ready DAG task and the least-active eligible role."""
@@ -1845,6 +1846,8 @@ class TeamUpStore:
                         continue
                     counted_ids.add(did)
                     role_active_counts[role] = role_active_counts.get(role, 0) + 1
+                if max_concurrency is not None and len(counted_ids) >= max(1, int(max_concurrency)):
+                    return None
                 role_limit = max(1, int(per_role_concurrency))
                 free_roles = {
                     r for r in available_roles

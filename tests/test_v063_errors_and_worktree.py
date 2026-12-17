@@ -480,7 +480,8 @@ class DispatchErrorTests(unittest.TestCase):
                 inspect_blob = json.dumps(self.store.get_run_inspect(job["taskRef"]), ensure_ascii=False)
                 stats = json.loads(stats_json)
                 tail = stats[f"{stream}Tail"]
-                self.assertEqual(tail.count("[SECRET_REDACTED]"), 3)
+                expected_redactions = 4 if name == "unclosed_stdout" else 3
+                self.assertEqual(tail.count("[SECRET_REDACTED]"), expected_redactions)
                 self.assertLessEqual(len(tail), 3072)
                 for secret in secrets:
                     self.assertNotIn(secret, stats_json)
@@ -490,10 +491,11 @@ class DispatchErrorTests(unittest.TestCase):
                     self.assertEqual(json.loads(lines[0])["text"], "before")
                     self.assertEqual(json.loads(lines[-1])["text"], "after")
                 if name == "unclosed_stdout":
-                    self.assertEqual(json.loads(tail.split("\n", 1)[0])["text"], "before")
-                    self.assertTrue(all(
-                        line == "[SECRET_REDACTED]" for line in tail.split("\n")[1:]
-                    ))
+                    lines = tail.split("\n")
+                    self.assertEqual(json.loads(lines[0])["text"], "before")
+                    self.assertEqual(lines[1], "[SECRET_REDACTED]")
+                    self.assertEqual(lines[2], "[SECRET_REDACTED]")
+                    self.assertEqual(json.loads(lines[3])["text"], "[SECRET_REDACTED]")
 
     def test_codex_r4_sensitive_json_containers_persist_redacted(self):
         cases = (
@@ -561,6 +563,121 @@ class DispatchErrorTests(unittest.TestCase):
                 card = self.store.get_run_detail(job["taskRef"])["cards"][0]
                 self.assertEqual((card["status"], card["attempt"]), ("queued", 0))
                 self.assertEqual(card["reasonCode"], expected)
+
+    def test_codex_r5_cross_frame_pem_indented_json_and_zero_exit_plain_http(self):
+        # P0-1a: PEM split across 3 JSONL OpenCode part.text frames (stdout & stderr)
+        parts = ["-----BEGIN PRIVATE KEY-----", "FIXTURE_123", "-----END PRIVATE KEY-----"]
+        jsonl_pem = b"\n".join(
+            json.dumps({"type": "text", "part": {"type": "text", "text": part}}).encode()
+            for part in parts
+        )
+        for stream in ("stdout", "stderr"):
+            with self.subTest(p0_1="jsonl_frames", stream=stream):
+                kwargs = {stream: jsonl_pem}
+                self.runner.side_effect = lambda *a, _kw=kwargs, **kw: WorkerErrorTests().run_cli(**_kw, exit_code=1)
+                job = self.claim()
+                self.scheduler._execute_job(job, threading.Event())
+                with self.store._read() as conn:
+                    stats_json = conn.execute(
+                        "SELECT stats_json FROM dispatches WHERE dispatch_id=?", (job["dispatchId"],),
+                    ).fetchone()["stats_json"]
+                inspect_blob = json.dumps(self.store.get_run_inspect(job["taskRef"]), ensure_ascii=False)
+                self.assertNotIn("FIXTURE_123", stats_json)
+                self.assertNotIn("FIXTURE_123", inspect_blob)
+                tail_lines = json.loads(stats_json)[f"{stream}Tail"].split("\n")
+                self.assertEqual(len(tail_lines), 3)
+                for raw_l in tail_lines:
+                    self.assertEqual(json.loads(raw_l)["part"]["text"], "[SECRET_REDACTED]")
+                self.store.cancel_run(job["taskRef"])
+
+        # P0-1b: Mixed JSONL BEGIN/END with plain middle line + unclosed BEGIN -> summary & stats_json never leak
+        mixed_pem = b"\n".join([
+            json.dumps({"type": "text", "part": {"type": "text", "text": "-----BEGIN PRIVATE KEY-----"}}).encode(),
+            b"FIXTURE_MIXED_MID",
+            json.dumps({"type": "text", "part": {"type": "text", "text": "-----END PRIVATE KEY-----"}}).encode(),
+        ])
+        out_mixed = WorkerErrorTests().run_cli(stderr=mixed_pem, exit_code=1)
+        self.assertNotIn("FIXTURE_MIXED_MID", out_mixed.summary)
+        self.assertNotIn("FIXTURE_MIXED_MID", out_mixed.stderr_tail)
+
+        unclosed_pem = b"\n".join([
+            json.dumps({"type": "text", "part": {"type": "text", "text": "-----BEGIN PRIVATE KEY-----"}}).encode(),
+            json.dumps({"type": "text", "part": {"type": "text", "text": "FIXTURE_UNCLOSED"}}).encode(),
+        ])
+        out_unclosed = WorkerErrorTests().run_cli(stderr=unclosed_pem, exit_code=1)
+        self.assertNotIn("FIXTURE_UNCLOSED", out_unclosed.stderr_tail)
+
+        # P0-2: Pretty-printed (indent=2) JSON object, array, and truncated block + subsequent independent event
+        indented_obj = json.dumps({"type": "error", "credentials": {"value": "FIXTURE_INDENT_OBJ"}}, indent=2).encode()
+        self.runner.side_effect = lambda *a, **kw: WorkerErrorTests().run_cli(stderr=indented_obj, exit_code=1)
+        job_obj = self.claim()
+        self.scheduler._execute_job(job_obj, threading.Event())
+        with self.store._read() as conn:
+            stats_obj = conn.execute(
+                "SELECT stats_json FROM dispatches WHERE dispatch_id=?", (job_obj["dispatchId"],),
+            ).fetchone()["stats_json"]
+        inspect_obj = json.dumps(self.store.get_run_inspect(job_obj["taskRef"]), ensure_ascii=False)
+        self.assertNotIn("FIXTURE_INDENT_OBJ", stats_obj)
+        self.assertNotIn("FIXTURE_INDENT_OBJ", inspect_obj)
+        self.assertEqual(json.loads(json.loads(stats_obj)["stderrTail"])["credentials"], "[SECRET_REDACTED]")
+        self.store.cancel_run(job_obj["taskRef"])
+
+        indented_arr = json.dumps([{"credentials": {"value": "FIXTURE_INDENT_ARR"}}], indent=2).encode()
+        out_arr = WorkerErrorTests().run_cli(stderr=indented_arr, exit_code=1)
+        self.assertNotIn("FIXTURE_INDENT_ARR", out_arr.stderr_tail)
+        self.assertNotIn("FIXTURE_INDENT_ARR", out_arr.summary)
+
+        truncated_plus_next = (
+            b'{\n  "type": "error",\n  "credentials": {\n    "value": "FIXTURE_TRUNC"\n'
+            + json.dumps({"type": "error", "status": 429, "message": "busy"}).encode()
+        )
+        out_trunc = WorkerErrorTests().run_cli(stderr=truncated_plus_next, exit_code=1)
+        self.assertNotIn("FIXTURE_TRUNC", out_trunc.stderr_tail)
+        self.assertNotIn("FIXTURE_TRUNC", out_trunc.summary)
+        self.assertEqual(out_trunc.reason_code, "headless_quota_exceeded")
+        self.assertIn('"status": 429', out_trunc.stderr_tail)
+
+        # Plain bracketed log line `[ERROR] HTTP 401 Unauthorized` stays intact (not mistaken for unparseable JSON array)
+        out_bracket = WorkerErrorTests().run_cli(stderr=b"[ERROR] HTTP 401 Unauthorized", exit_code=1)
+        self.assertEqual(out_bracket.reason_code, "headless_auth_failed")
+        self.assertIn("[ERROR] HTTP 401 Unauthorized", out_bracket.stderr_tail)
+
+        # P1-1: exit=0 with empty stdout + plain stderr HTTP 429/401/403 must fail (consult requeues, controlled_op blocks)
+        for line, expected_rc in (
+            (b"HTTP 429 Too Many Requests", "headless_quota_exceeded"),
+            (b"HTTP 401 Unauthorized", "headless_auth_failed"),
+            (b"HTTP 403 Permission denied", "headless_auth_failed"),
+        ):
+            with self.subTest(p1_1="consult", line=line):
+                self.runner.side_effect = lambda *a, _l=line, **kw: WorkerErrorTests().run_cli(stderr=_l, exit_code=0)
+                job_p = self.claim("consult", attempts=1)
+                self.scheduler._execute_job(job_p, threading.Event())
+                card_p = self.store.get_run_detail(job_p["taskRef"])["cards"][0]
+                self.assertEqual((card_p["status"], card_p["attempt"]), ("queued", 0))
+                self.assertEqual(card_p["reasonCode"], expected_rc)
+                self.store.cancel_run(job_p["taskRef"])
+
+        # controlled_op + exit=0 + plain stderr HTTP 429 -> blocked_non_retryable (readback_required_before_retry)
+        self.runner.side_effect = lambda *a, **kw: WorkerErrorTests().run_cli(
+            stderr=b"HTTP 429 Too Many Requests", exit_code=0,
+        )
+        job_op = self.claim("controlled_op", attempts=3)
+        self.scheduler._execute_job(job_op, threading.Event())
+        card_op = self.store.get_run_detail(job_op["taskRef"])["cards"][0]
+        self.assertEqual(card_op["status"], "blocked_non_retryable")
+        self.assertEqual(card_op["reasonCode"], "readback_required_before_retry")
+
+        # Controls: warning, tool_result, and real parsed_completed=True with exit=0 stay completed=True
+        for ctrl_stderr in (
+            b"Warning: HTTP 429 retry hint ignored",
+            json.dumps({"type": "tool_result", "status": "failed", "result": "HTTP 429 Too Many Requests"}).encode(),
+        ):
+            out_ctrl = WorkerErrorTests().run_cli(stderr=ctrl_stderr, exit_code=0)
+            self.assertTrue(out_ctrl.completed)
+            self.assertEqual(out_ctrl.reason_code, "completed")
+        ok_stdout = json.dumps({"type": "step_finish", "part": {"type": "step-finish", "reason": "stop"}}).encode()
+        out_ok = WorkerErrorTests().run_cli(stdout=ok_stdout, stderr=b"HTTP 429 Too Many Requests", exit_code=0)
+        self.assertTrue(out_ok.completed)
 
     def test_quota_refunds_switches_role_and_clears_detail_on_success(self):
         job = self.claim()

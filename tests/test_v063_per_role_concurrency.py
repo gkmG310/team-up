@@ -12,7 +12,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
-from teamupd.scheduler import DispatchScheduler
+from teamupd.scheduler import DispatchScheduler, drain_orphaned_dispatch_process
 from teamupd.store import DEFAULT_PER_ROLE_CONCURRENCY, TeamUpStore
 from teamupd.workers import HostCliInfo, WorkerRunOutcome
 
@@ -224,6 +224,132 @@ class PerRoleConcurrencyTests(unittest.TestCase):
         self.assertIsNotNone(refill)
         self.assertEqual(refill["role"], "opencode")
         self.assertIsNone(self._claim({"opencode"}))
+
+    def test_global_concurrency_counts_previous_incarnation_drain_hold(self) -> None:
+        old_run = self._create_run(
+            count=1,
+            prefix="old-drain",
+            roles=("opencode",),
+            artifact_type="research",
+        )
+        old_job = self._claim({"opencode"}, incarnation_id="old-incarnation")
+        assert old_job is not None
+        old_dispatch_id = str(old_job["dispatchId"])
+        self.store.mark_dispatch_runtime(
+            old_dispatch_id,
+            proc_meta={"state": "launching", "workerEntered": True},
+        )
+        _, active_pids, cancelled_ids = self.store.cancel_run(old_run["taskRef"], prune=False)
+        self.assertEqual(active_pids, [])
+        self.assertEqual(cancelled_ids, [old_dispatch_id])
+
+        self.store.recover_orphaned_dispatches(
+            drain_orphan=drain_orphaned_dispatch_process,
+            current_incarnation_id="new-incarnation",
+        )
+        with self.store._read() as conn:
+            old_row = conn.execute(
+                "SELECT status, pid, pgid, proc_meta_json FROM dispatches WHERE dispatch_id = ?",
+                (old_dispatch_id,),
+            ).fetchone()
+        old_meta = json.loads(old_row["proc_meta_json"])
+        self.assertEqual(old_row["status"], "cancelled")
+        self.assertIsNone(old_row["pid"])
+        self.assertIsNone(old_row["pgid"])
+        self.assertEqual(old_meta["state"], "launching")
+        self.assertTrue(old_meta["workerEntered"])
+        self.assertTrue(old_meta["drainHeld"])
+
+        roles = ("opencode", "kimicode", "antigravity", "dsh")
+        self._create_run(
+            project_id=self.other_project["project_id"],
+            count=16,
+            prefix="global-cap",
+            roles=roles,
+            artifact_type="research",
+        )
+        clis = {
+            role: HostCliInfo(role=role, configured=True, exe=f"{role}.exe", status="ready")
+            for role in roles
+        }
+        eleven_entered = threading.Event()
+        twelve_entered = threading.Event()
+        release_workers = threading.Event()
+        state_lock = threading.Lock()
+        state = {"entered": 0}
+
+        def blocking_worker(cli: HostCliInfo, **kwargs: object) -> WorkerRunOutcome:
+            with state_lock:
+                state["entered"] += 1
+                if state["entered"] == 11:
+                    eleven_entered.set()
+                if state["entered"] == 12:
+                    twelve_entered.set()
+            release_workers.wait(timeout=10)
+            return WorkerRunOutcome(completed=True, exit_code=0, summary="done")
+
+        scheduler = DispatchScheduler(
+            store=self.store,
+            runtime=_RuntimeStub(),
+            data_root=self.root / "global-cap-data",
+            quota_bridge=_QuotaStub(),
+            clis=clis,
+            worker_runner=blocking_worker,
+            incarnation_id="new-incarnation",
+        )
+        self.assertEqual(scheduler.max_concurrency, 12)
+        self.assertEqual(scheduler.per_role_concurrency, 4)
+        try:
+            scheduler._dispatch_available()
+            self.assertTrue(eleven_entered.wait(timeout=5), state)
+            with scheduler._lock:
+                active_roles = dict(scheduler._active_dispatch_roles)
+                threads = list(scheduler._active_threads.values())
+            self.assertEqual(state["entered"], 11)
+            self.assertEqual(len(active_roles), 11)
+            self.assertEqual(len(threads), 11)
+            for role in roles:
+                self.assertLessEqual(sum(r == role for r in active_roles.values()), 4)
+
+            drained, unverified = self.store.drain_dispatches(
+                [old_dispatch_id],
+                drain_orphan=lambda _item: (True, []),
+            )
+            self.assertTrue(drained)
+            self.assertEqual(unverified, [])
+            scheduler._dispatch_available()
+            self.assertTrue(twelve_entered.wait(timeout=5), state)
+            with scheduler._lock:
+                active_roles = dict(scheduler._active_dispatch_roles)
+                threads = list(scheduler._active_threads.values())
+            self.assertEqual(state["entered"], 12)
+            self.assertEqual(len(active_roles), 12)
+            self.assertEqual(len(threads), 12)
+            for role in roles:
+                self.assertLessEqual(sum(r == role for r in active_roles.values()), 4)
+        finally:
+            release_workers.set()
+            with scheduler._lock:
+                threads = list(scheduler._active_threads.values())
+            for thread in threads:
+                thread.join(timeout=5)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+
+    def test_global_concurrency_dedupes_database_and_extra_active_dispatch(self) -> None:
+        self._create_run(count=2, prefix="global-dedupe")
+        first = self._claim()
+        assert first is not None
+        first_id = str(first["dispatchId"])
+
+        second = self._claim(
+            max_concurrency=2,
+            extra_active_dispatches={first_id: "opencode"},
+        )
+        self.assertIsNotNone(second)
+        self.assertIsNone(self._claim(
+            max_concurrency=2,
+            extra_active_dispatches={first_id: "opencode"},
+        ))
 
     def test_inflight_extra_active_dispatch_race_window_dedupes_and_blocks_fifth(self) -> None:
         run = self._create_run(count=7, prefix="race")
