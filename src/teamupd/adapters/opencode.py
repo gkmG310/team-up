@@ -84,7 +84,12 @@ class OpenCodeAdapter(CliAdapter):
             local_app_data = str(os.environ.get("LOCALAPPDATA") or "").strip()
             desktop_roots: list[Path] = []
             if local_app_data:
-                desktop_roots.append(Path(local_app_data) / "Programs" / "ai.opencode.desktop")
+                try:
+                    local_root = Path(local_app_data)
+                except (OSError, ValueError):
+                    local_root = None
+                if local_root is not None and local_root.is_absolute():
+                    desktop_roots.append(local_root / "Programs" / "ai.opencode.desktop")
             default_desktop = home / "AppData" / "Local" / "Programs" / "ai.opencode.desktop"
             if default_desktop not in desktop_roots:
                 desktop_roots.append(default_desktop)

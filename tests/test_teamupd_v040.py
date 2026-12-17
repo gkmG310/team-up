@@ -241,18 +241,21 @@ class TestV040AdaptersAndRegistry(unittest.TestCase):
             DeclarativeCliAdapter("kimiwork", exe=sys.executable, args=["-V"])
 
     def test_opencode_windows_discovery_prefers_v261_root_and_falls_back_to_resources(self) -> None:
+        from types import SimpleNamespace
+
         fake_home = self.tmp / "home"
         fake_local = self.tmp / "localappdata"
         legacy_exe = fake_local / "Programs" / "ai.opencode.desktop" / "resources" / "opencode-cli.exe"
         v261_exe = fake_local / "Programs" / "ai.opencode.desktop" / "opencode-cli.exe"
         standalone_exe = fake_home / ".opencode" / "bin" / "opencode.exe"
+        home_v261_exe = fake_home / "AppData" / "Local" / "Programs" / "ai.opencode.desktop" / "opencode-cli.exe"
         legacy_exe.parent.mkdir(parents=True, exist_ok=True)
         legacy_exe.write_bytes(b"legacy")
 
         adapter = OpenCodeAdapter()
-        with mock.patch("teamupd.adapters.opencode.os.name", "nt"), \
+        fake_env = dict(os.environ, LOCALAPPDATA=str(fake_local))
+        with mock.patch("teamupd.adapters.opencode.os", SimpleNamespace(name="nt", environ=fake_env)), \
                 mock.patch("teamupd.adapters.opencode.Path.home", return_value=fake_home), \
-                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(fake_local)}, clear=False), \
                 mock.patch("teamupd.adapters.opencode.shutil.which", return_value=None):
             # 1) Legacy resources/opencode-cli.exe still works when root exe is absent
             exe1, _, _ = adapter.discover_exe()
@@ -268,6 +271,26 @@ class TestV040AdaptersAndRegistry(unittest.TestCase):
             standalone_exe.write_bytes(b"standalone")
             exe3, _, _ = adapter.discover_exe()
             self.assertEqual(Path(exe3), standalone_exe)
+
+        # 4) Relative LOCALAPPDATA must be ignored (falls back to home/AppData/Local, never hijacks CWD)
+        rel_cwd = self.tmp / "rel_cwd"
+        rel_hijack = rel_cwd / "rel_local" / "Programs" / "ai.opencode.desktop" / "opencode-cli.exe"
+        rel_hijack.parent.mkdir(parents=True, exist_ok=True)
+        rel_hijack.write_bytes(b"hijack")
+        home_v261_exe.parent.mkdir(parents=True, exist_ok=True)
+        home_v261_exe.write_bytes(b"home-v261")
+        standalone_exe.unlink()
+        old_cwd = Path.cwd()
+        try:
+            os.chdir(rel_cwd)
+            rel_env = dict(os.environ, LOCALAPPDATA="rel_local")
+            with mock.patch("teamupd.adapters.opencode.os", SimpleNamespace(name="nt", environ=rel_env)), \
+                    mock.patch("teamupd.adapters.opencode.Path.home", return_value=fake_home), \
+                    mock.patch("teamupd.adapters.opencode.shutil.which", return_value=None):
+                exe4, _, _ = adapter.discover_exe()
+                self.assertEqual(Path(exe4), home_v261_exe)
+        finally:
+            os.chdir(old_cwd)
 
     def test_dsh_atomic_patch_and_zcode_waiting_bg(self) -> None:
         dsh = DshAdapter()
