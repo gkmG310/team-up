@@ -32,7 +32,6 @@ from .adapters import (
     extract_safe_cmd_program,
     extract_usage_from_jsonl_events,
     get_registry,
-    parse_jsonl_events,
 )
 from .adapters.kimicode import (
     advance_kimi_state as _advance_kimi_state,
@@ -802,6 +801,123 @@ _TOOL_EVENT_TYPES = frozenset((
     "tool_use", "tool_result", "tool_call", "tool.updated", "tool.start",
     "item.started", "item.completed", "part.started", "part.delta", "part.upserted",
 ))
+_DIAGNOSTIC_TAIL_LIMIT = 3072
+_REDACT_INPUT_LIMIT = 16384
+_TRUNCATION_MARKER = "...[truncated]..."
+_SENSITIVE_JSON_KEY_RE = re.compile(
+    r"(?:api[_-]?key|token|secret|password|passwd|authorization|credential)|(?:^|[_-])key$", re.I,
+)
+_NUMERIC_TOKEN_METRIC_KEYS = frozenset((
+    "inputtokens", "outputtokens", "cachedtokens", "totaltokens",
+    "total_tokens", "token_count", "max_tokens",
+))
+_HTTP_STATUS_TEXT_RE = re.compile(
+    r"\b(?:http(?:\s+status)?|status(?:[ _-]?code)?)\s*[:=#(]?\s*(?:401|403|429)\b|"
+    r"\b403\s+forbidden\b|\b401\s+unauthorized\b|\b429\s+too\s+many\s+requests\b",
+    re.I,
+)
+
+
+def _head_tail_truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= len(_TRUNCATION_MARKER):
+        return text[:limit]
+    tail_len = (limit - len(_TRUNCATION_MARKER)) // 2
+    head_len = limit - len(_TRUNCATION_MARKER) - tail_len
+    tail = text[-tail_len:] if tail_len else ""
+    return text[:head_len] + _TRUNCATION_MARKER + tail
+
+
+def _redact_json_value(value: Any, key: str = "", *, _depth: int = 0) -> Any:
+    if isinstance(value, dict):
+        return {k: _redact_json_value(v, str(k), _depth=_depth + 1) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_json_value(item, _depth=_depth + 1) for item in value]
+    if not isinstance(value, str):
+        return value
+    normalized_key = key.casefold()
+    numeric_metric = (
+        normalized_key in _NUMERIC_TOKEN_METRIC_KEYS
+        and value.isascii()
+        and bool(re.fullmatch(r"[0-9]+", value))
+    )
+    if key and _SENSITIVE_JSON_KEY_RE.search(key) and not numeric_metric:
+        return "[SECRET_REDACTED]"
+    stripped = value.strip()
+    if _depth < 6 and len(stripped) <= _REDACT_INPUT_LIMIT and (
+        (stripped.startswith("{") and stripped.endswith("}"))
+        or (stripped.startswith("[") and stripped.endswith("]"))
+    ):
+        try:
+            nested = json.loads(stripped)
+        except ValueError:
+            nested = None
+        if isinstance(nested, (dict, list)):
+            return json.dumps(_redact_json_value(nested, _depth=_depth + 1), ensure_ascii=False)
+    return redact_secrets_only(_head_tail_truncate(value, _REDACT_INPUT_LIMIT))
+
+
+def _cap_json_strings(value: Any, limit: int) -> Any:
+    if isinstance(value, dict):
+        return {k: _cap_json_strings(v, limit) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_cap_json_strings(item, limit) for item in value]
+    if isinstance(value, str) and len(value) > max(64, limit):
+        return _head_tail_truncate(value, max(64, limit))
+    return value
+
+
+def _fit_json_diagnostic_line(value: dict[str, Any]) -> str:
+    serialized = json.dumps(value, ensure_ascii=False)
+    if len(serialized) <= _DIAGNOSTIC_TAIL_LIMIT:
+        return serialized
+    low, high = 0, _REDACT_INPUT_LIMIT
+    best = ""
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = json.dumps(_cap_json_strings(value, middle), ensure_ascii=False)
+        if len(candidate) <= _DIAGNOSTIC_TAIL_LIMIT:
+            best = candidate
+            low = middle + 1
+        else:
+            high = middle - 1
+    if best:
+        return best
+    event_type = str(value.get("type") or "diagnostic")[:64]
+    return json.dumps({"type": event_type, "truncated": True}, ensure_ascii=False)
+
+
+def _redacted_stream_tail(raw_bytes: bytes) -> str:
+    if not raw_bytes:
+        return ""
+    tail_lines: list[str] = []
+    tail_len = 0
+    for raw_line in reversed(raw_bytes.decode("utf-8", errors="replace").split("\n")):
+        line = raw_line.strip()
+        if not line:
+            continue
+        parsed: dict[str, Any] | None = None
+        if line.startswith("{"):
+            try:
+                candidate = json.loads(line)
+                if isinstance(candidate, dict):
+                    parsed = candidate
+            except ValueError:
+                pass
+        if parsed is not None:
+            redacted = _redact_json_value(parsed)
+            rendered = _fit_json_diagnostic_line(redacted)
+        elif line.startswith("{"):
+            rendered = "[unparseable JSON diagnostic omitted]"
+        else:
+            rendered = redact_secrets_only(line[-_REDACT_INPUT_LIMIT:])[-_DIAGNOSTIC_TAIL_LIMIT:]
+        added = len(rendered) + (1 if tail_lines else 0)
+        if tail_len + added > _DIAGNOSTIC_TAIL_LIMIT:
+            break
+        tail_lines.append(rendered)
+        tail_len += added
+    return "\n".join(reversed(tail_lines))
 
 
 def _coerce_http_status(val: Any) -> int | None:
@@ -833,11 +949,13 @@ def _coerce_retry_ms(val: Any) -> int | None:
 
 
 def _extract_provider_error_info(events: list[dict[str, Any]]) -> dict[str, Any]:
-    """Extract authoritative structured error info from the latest top-level provider/turn error event.
+    """Extract strongest authoritative structured error info from top-level provider/turn error events.
 
     Explicitly skips tool-call/tool-result events and NEVER inspects response headers (`headers`),
     so `x-ratelimit-remaining` headers or tool output quoting HTTP 401/403/429 never misclassify.
     """
+    best: dict[str, Any] | None = None
+    best_strength = 0
     for ev in reversed(events):
         if not isinstance(ev, dict):
             continue
@@ -938,7 +1056,7 @@ def _extract_provider_error_info(events: list[dict[str, Any]]) -> dict[str, Any]
         if msg and msg not in semantic_parts:
             semantic_parts.append(msg)
         fallback_name = str(err_dict.get("name") or err_dict.get("code") or data_dict.get("code") or ev.get("code") or "").strip()
-        return {
+        cand = {
             "found": True,
             "status_code": status_code,
             "retry_after_ms": retry_after_ms,
@@ -946,6 +1064,14 @@ def _extract_provider_error_info(events: list[dict[str, Any]]) -> dict[str, Any]
             "semantic_text": "\n".join(semantic_parts),
             "fallback_name": fallback_name,
         }
+        cand_strength = _provider_error_strength(cand)
+        if best is None or cand_strength > best_strength:
+            best = cand
+            best_strength = cand_strength
+            if best_strength >= 3:
+                return best
+    if best is not None:
+        return best
     return {
         "found": False,
         "status_code": None,
@@ -956,23 +1082,42 @@ def _extract_provider_error_info(events: list[dict[str, Any]]) -> dict[str, Any]
     }
 
 
+def _is_complete_json_dict_line(line: str) -> bool:
+    s = line.strip()
+    if not s.startswith("{"):
+        return False
+    try:
+        return isinstance(json.loads(s), dict)
+    except ValueError:
+        return False
+
+
 def _diagnostic_lines_from_tail(tail: str) -> list[str]:
     if not tail:
         return []
-    if len(tail) == 3072 and "\n" in tail:
-        tail = tail.split("\n", 1)[1]
+    if len(tail) >= _DIAGNOSTIC_TAIL_LIMIT:
+        first_line = tail.split("\n", 1)[0]
+        if not _is_complete_json_dict_line(first_line):
+            if "\n" not in tail:
+                return []
+            tail = tail.split("\n", 1)[1]
     return [
         line.strip()
-        for line in tail.splitlines()
+        for line in tail.split("\n")
         if line.strip() and not line.lstrip().startswith(("at ", "Traceback (", 'File "'))
     ]
 
 
-def _split_stream_lines(tail: str) -> tuple[list[dict[str, Any]], list[str]]:
+def _split_stream_lines(tail: str, *, complete: bool = False) -> tuple[list[dict[str, Any]], list[str]]:
     """Separate structured JSONL object lines from plain diagnostic text on stdout/stderr."""
     parsed_events: list[dict[str, Any]] = []
     plain_lines: list[str] = []
-    for line in _diagnostic_lines_from_tail(tail):
+    lines = _diagnostic_lines_from_tail(tail) if not complete else [
+        line.strip()
+        for line in tail.split("\n")
+        if line.strip() and not line.lstrip().startswith(("at ", "Traceback (", 'File "'))
+    ]
+    for line in lines:
         if line.startswith("{"):
             try:
                 obj = json.loads(line)
@@ -980,25 +1125,43 @@ def _split_stream_lines(tail: str) -> tuple[list[dict[str, Any]], list[str]]:
                     parsed_events.append(obj)
             except ValueError:
                 pass
-        else:
+        elif not re.search(r'["\]]\s*[}\]]+\s*$', line):
             plain_lines.append(line)
     return parsed_events, plain_lines
+
+
+def _provider_error_strength(info: dict[str, Any]) -> int:
+    if not info["found"]:
+        return 0
+    if info["status_code"] in (401, 403, 429):
+        return 3
+    if _QUOTA_ERROR.search(info["semantic_text"]) or _AUTH_ERROR.search(info["semantic_text"]):
+        return 2
+    return 1
+
+
+def _pick_authoritative_error_info(
+    stdout_events: list[dict[str, Any]], stderr_events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    stdout_info = _extract_provider_error_info(stdout_events)
+    stderr_info = _extract_provider_error_info(stderr_events)
+    if _provider_error_strength(stdout_info) >= _provider_error_strength(stderr_info):
+        return stdout_info
+    return stderr_info
 
 
 def is_quota_signal_in_tails(stdout_tail: str, stderr_tail: str) -> bool:
     """Pure quota/429 classifier shared with historical telemetry (excludes tool events & bare numbers)."""
     stdout_events, stdout_plain = _split_stream_lines(stdout_tail)
     stderr_events, stderr_plain = _split_stream_lines(stderr_tail)
-    all_events = stdout_events + stderr_events
-    if all_events:
-        info = _extract_provider_error_info(all_events)
-        if info["found"]:
-            if info["status_code"] == 429:
-                return True
-            if info["status_code"] in (401, 403):
-                return False
-            if _QUOTA_ERROR.search(info["semantic_text"]):
-                return True
+    info = _pick_authoritative_error_info(stdout_events, stderr_events)
+    if info["found"]:
+        if info["status_code"] == 429:
+            return True
+        if info["status_code"] in (401, 403):
+            return False
+        if _QUOTA_ERROR.search(info["semantic_text"]):
+            return True
     stderr_text = "\n".join(stderr_plain)
     if stderr_text and _QUOTA_ERROR.search(stderr_text):
         return True
@@ -1010,19 +1173,14 @@ def is_quota_signal_in_tails(stdout_tail: str, stderr_tail: str) -> bool:
 
 
 def _cli_failure(
-    events: list[dict[str, Any]], stderr_tail: str, stdout_tail: str, fallback: str, summary: str,
+    stdout_events: list[dict[str, Any]], stderr_events: list[dict[str, Any]],
+    stdout_plain: list[str], stderr_plain: list[str], fallback: str, summary: str,
+    info: dict[str, Any],
 ) -> tuple[str, str]:
-    stderr_events, stderr = _split_stream_lines(stderr_tail)
-    all_events = list(events) + stderr_events
-    info = _extract_provider_error_info(all_events)
     message = info["message"]
-
-    # When stdout already parsed as structured JSONL, never scan raw stdout_tail fragments as freeform text.
-    _, stdout_plain = ([], []) if events else _split_stream_lines(stdout_tail)
-    stdout = stdout_plain
     detail = message.strip() if isinstance(message, str) else ""
     if not detail or detail == "非代码任务执行失败":
-        detail = next((line for line in stderr + stdout
+        detail = next((line for line in stderr_plain + stdout_plain
                        if not re.match(r"^(?:\{|(?:warn(?:ing)?|info|debug)\b)", line, re.I)), "")
     if not detail:
         detail = str(info["fallback_name"] or summary or "")
@@ -1041,7 +1199,7 @@ def _cli_failure(
             elif _AUTH_ERROR.search(info["semantic_text"]):
                 classified = "headless_auth_failed"
         if classified is None:
-            for source in ("\n".join(stderr), "\n".join(stdout)):
+            for source in ("\n".join(stdout_plain), "\n".join(stderr_plain)):
                 if not source:
                     continue
                 if _QUOTA_ERROR.search(source):
@@ -1053,7 +1211,9 @@ def _cli_failure(
 
         if classified == "headless_quota_exceeded":
             fallback = "headless_quota_exceeded"
-            diagnostics = "\n".join(p for p in (info["semantic_text"], "\n".join(stderr), "\n".join(stdout)) if p)
+            diagnostics = "\n".join(p for p in (
+                info["semantic_text"], "\n".join(stdout_plain), "\n".join(stderr_plain),
+            ) if p)
             hint = _RESET_HINT.search(diagnostics)
             retry_ms = info["retry_after_ms"]
             if retry_ms is None:
@@ -1072,6 +1232,7 @@ def _cli_failure(
     if not detail.strip() or detail.strip() == "非代码任务执行失败":
         detail = (f"CLI 非零退出 ({fallback.rsplit('_', 1)[-1]})" if fallback.startswith("headless_cli_exit_")
                   else "CLI 未返回有效的完成结果")
+    detail = _head_tail_truncate(detail, _REDACT_INPUT_LIMIT)
     return fallback, " ".join(redact_secrets_only(detail).split())[:220]
 
 
@@ -1436,12 +1597,14 @@ def run_worker_cli(
     stdout_bytes = res.stdout or b""
     stderr_bytes = res.stderr or b""
     out_bytes = max(last_stats["bytes"], len(stdout_bytes) + len(stderr_bytes))
-    stdout_tail = redact_secrets_only(stdout_bytes[-16384:].decode("utf-8", errors="replace"))[-3072:] if stdout_bytes else ""
-    stderr_tail = redact_secrets_only(stderr_bytes[-16384:].decode("utf-8", errors="replace"))[-3072:] if stderr_bytes else ""
+    stdout_tail = _redacted_stream_tail(stdout_bytes)
+    stderr_tail = _redacted_stream_tail(stderr_bytes)
     parsed_ok, sid, actual_model, raw_summary = adapter.parse_output(stdout_bytes)
     if not actual_model and model and caps.model_override:
         actual_model = str(model).strip()
-    summary = clean_worker_summary(redact_secrets_only(raw_summary)) if raw_summary else ""
+    summary = clean_worker_summary(redact_secrets_only(
+        _head_tail_truncate(raw_summary, _REDACT_INPUT_LIMIT),
+    )) if raw_summary else ""
     attempted_fwd = actual_prompt_bytes
     launched_ok = status in ("exited", "timeout", "timed_out", "stalled", "output_limit", "cancelled")
     fwd_bytes = attempted_fwd if launched_ok else 0
@@ -1516,27 +1679,34 @@ def run_worker_cli(
             forward_bytes=0, attempted_forward_bytes=attempted_fwd, transmitted_prompt="", usage_records=usage_records,
         )
 
-    raw_events = parse_jsonl_events(stdout_bytes)
+    stdout_events, stdout_plain = _split_stream_lines(
+        stdout_bytes.decode("utf-8", errors="replace"), complete=True,
+    )
+    stderr_events, stderr_plain = _split_stream_lines(
+        stderr_bytes.decode("utf-8", errors="replace"), complete=True,
+    )
+    raw_events = stdout_events
     if exit_code != 0 or ((raw_events or early_stopped) and not parsed_ok):
-        # Parse structured JSONL on BOTH stdout and stderr to exclude tool_result payloads,
-        # and respect authoritative provider HTTP 401/403/429 over generic "permission denied" prose.
-        stderr_events, stderr_plain = _split_stream_lines(stderr_tail)
-        all_events = list(raw_events) + stderr_events
-        err_info = _extract_provider_error_info(all_events) if all_events else {"semantic_text": "", "status_code": None}
-        diag_parts = [err_info["semantic_text"], "\n".join(stderr_plain)]
-        if not raw_events:
-            diag_parts.append(stdout_tail)
+        err_info = _pick_authoritative_error_info(stdout_events, stderr_events)
+        diag_parts = [err_info["semantic_text"], "\n".join(stdout_plain), "\n".join(stderr_plain)]
         combined_low = "\n".join(p for p in diag_parts if p).lower()
+        has_http_status = bool(_HTTP_STATUS_TEXT_RE.search("\n".join(diag_parts)))
         if exit_code != 0 and ("windows-acl workspace grant failed" in combined_low or ("mxc" in combined_low and "0xc0000142" in combined_low)):
             rc = "headless_sandbox_failed"
         elif exit_code != 0 and (
             "tool call denied" in combined_low
-            or ("permission denied" in combined_low and err_info["status_code"] not in (401, 403, 429))
+            or (
+                "permission denied" in combined_low
+                and _provider_error_strength(err_info) < 2
+                and not has_http_status
+            )
         ):
             rc = "headless_tool_permission_denied"
         else:
             rc = f"headless_cli_exit_{exit_code}" if (exit_code or 0) > 0 else "headless_cli_failed"
-        rc, summary = _cli_failure(raw_events, stderr_tail, stdout_tail, rc, summary)
+        rc, summary = _cli_failure(
+            stdout_events, stderr_events, stdout_plain, stderr_plain, rc, summary, err_info,
+        )
         return WorkerRunOutcome(
             completed=False, exit_code=exit_code, reason_code=rc,
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,

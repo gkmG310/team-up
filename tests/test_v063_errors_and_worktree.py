@@ -1,16 +1,22 @@
 """Provider errors, retry accounting, and cancellation during worktree preparation."""
 import json
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO / "src") not in sys.path:
+    sys.path.insert(0, str(REPO / "src"))
 
 from teamupd.runtime import LocalWorktreeRuntime, WorktreeHandle
 from teamupd.scheduler import DispatchScheduler
 from teamupd.store import StoreError, TeamUpStore
 from teamupd.workers import HostCliInfo, WorkerRunOutcome, run_worker_cli
 from trisession.headless_job import HeadlessProcessResult
+from trisession.readable_diff import redact_secrets_only
 
 
 CLI = HostCliInfo(role="opencode", configured=True, exe="opencode", status="ready")
@@ -59,7 +65,10 @@ class WorkerErrorTests(unittest.TestCase):
                 self.assertFalse(DispatchScheduler._is_fast_infra_crash(out))
 
     def test_timeout_and_stall_override_partial_output(self):
-        out = self.run_cli(b"x" * 2202009, status="timeout", elapsed=600)
+        with patch("teamupd.workers.redact_secrets_only", wraps=redact_secrets_only) as redact:
+            out = self.run_cli(b"x" * 2202009, status="timeout", elapsed=600)
+        self.assertTrue(redact.call_args_list)
+        self.assertLessEqual(max(len(call.args[0]) for call in redact.call_args_list), 16384)
         self.assertEqual(out.reason_code, "headless_timed_out")
         self.assertEqual(out.summary, "已运行 600s，达到本卡 10 分钟 (600s) 超时上限（累计输出 2.1 MB），建议拆分卡片或调大 timeoutSeconds")
         out = self.run_cli(b"data", b"429", status="stalled", elapsed=127)
@@ -226,6 +235,90 @@ class WorkerErrorTests(unittest.TestCase):
         ev_sup_retry = json.dumps({"type": "error", "status": 429, "retryAfterMs": "\u00b2", "message": "busy"}).encode()
         self.assertEqual(self.run_cli(ev_sup_retry, exit_code=1).reason_code, "headless_quota_exceeded")
 
+    def test_codex_r3_jsonl_structured_redaction_and_safe_line_limits(self):
+        stdout_event = {
+            "type": "error",
+            "message": 'HTTP 401 https://example.invalid/?token="FIXTURE_123"&page=2',
+            "nested": {"api_key": "FIXTURE_123", "totalTokens": "123"},
+        }
+        stderr_event = {
+            "type": "error", "status": 401,
+            "message": "HTTP 401 Authorization: Bearer FIXTURE_123",
+        }
+        out = self.run_cli(json.dumps(stdout_event).encode(), json.dumps(stderr_event).encode())
+        self.assertEqual(out.reason_code, "headless_auth_failed")
+        stdout_obj = json.loads(out.stdout_tail)
+        stderr_obj = json.loads(out.stderr_tail)
+        self.assertIn("page=2", stdout_obj["message"])
+        self.assertEqual(stdout_obj["nested"]["api_key"], "[SECRET_REDACTED]")
+        self.assertEqual(stdout_obj["nested"]["totalTokens"], "123")
+        self.assertEqual(stderr_obj["status"], 401)
+        for blob in (out.stdout_tail, out.stderr_tail, out.summary):
+            self.assertNotIn("FIXTURE_123", blob)
+        self.assertLessEqual(len(out.stdout_tail), 3072)
+        self.assertLessEqual(len(out.stderr_tail), 3072)
+
+        tool_event = json.dumps({
+            "type": "tool_result",
+            "result": "HTTP 429 " + "x" * 3500 + " token=FIXTURE_123",
+        }).encode()
+        out_tool = self.run_cli(tool_event)
+        self.assertEqual(out_tool.reason_code, "headless_cli_exit_1")
+        self.assertLessEqual(len(out_tool.stdout_tail), 3072)
+        self.assertEqual(json.loads(out_tool.stdout_tail)["type"], "tool_result")
+        self.assertNotIn("FIXTURE_123", out_tool.stdout_tail)
+
+        long_tool_event = json.dumps({"type": "tool_result", "result": "x" * 20000}).encode()
+        with patch("teamupd.workers.redact_secrets_only", wraps=redact_secrets_only) as redact:
+            out_long = self.run_cli(long_tool_event)
+        self.assertLessEqual(max(len(call.args[0]) for call in redact.call_args_list), 16384)
+        self.assertLessEqual(len(out_long.stdout_tail), 3072)
+        self.assertEqual(json.loads(out_long.stdout_tail)["type"], "tool_result")
+
+        malformed = b'{"type":"error","message":"HTTP 429 token=FIXTURE_123'
+        out_bad = self.run_cli(malformed)
+        self.assertEqual(out_bad.reason_code, "headless_cli_exit_1")
+        self.assertNotIn("FIXTURE_123", out_bad.stdout_tail)
+        self.assertNotIn("FIXTURE_123", out_bad.summary)
+
+    def test_codex_r3_strict_lf_dual_stream_strength_and_http_priority(self):
+        unicode_event = json.dumps(
+            {"type": "error", "message": "HTTP 429\u2028too many requests"},
+            ensure_ascii=False,
+        ).encode()
+        out_unicode = self.run_cli(unicode_event)
+        self.assertEqual(out_unicode.reason_code, "headless_quota_exceeded")
+        self.assertIn("\u2028", json.loads(out_unicode.stdout_tail)["message"])
+
+        stdout_429 = json.dumps({"type": "error", "status": 429, "message": "busy"}).encode()
+        for message in ("CLI exited with code 1", "Permission denied"):
+            with self.subTest(message=message):
+                stderr_event = json.dumps({"type": "error", "message": message}).encode()
+                self.assertEqual(
+                    self.run_cli(stdout_429, stderr_event).reason_code,
+                    "headless_quota_exceeded",
+                )
+
+        for stdout, stderr in (
+            (b"", b"HTTP 403 Permission denied"),
+            (json.dumps({"type": "error", "message": "HTTP 403 Permission denied"}).encode(), b""),
+            (b"", json.dumps({"type": "error", "message": "HTTP 403 Permission denied"}).encode()),
+            (b"", b"HTTP 429 Too Many Requests\nPermission denied"),
+        ):
+            with self.subTest(stdout=stdout, stderr=stderr):
+                reason = self.run_cli(stdout, stderr).reason_code
+                expected = "headless_quota_exceeded" if b"429" in stdout + stderr else "headless_auth_failed"
+                self.assertEqual(reason, expected)
+        self.assertEqual(self.run_cli(stderr=b"Permission denied").reason_code, "headless_tool_permission_denied")
+        self.assertEqual(
+            self.run_cli(stderr=b"tool call denied: HTTP 403 Forbidden").reason_code,
+            "headless_tool_permission_denied",
+        )
+        self.assertEqual(
+            self.run_cli(stderr=b"Permission denied by host sandbox").reason_code,
+            "headless_tool_permission_denied",
+        )
+
 
 class DispatchErrorTests(unittest.TestCase):
     def setUp(self):
@@ -263,6 +356,45 @@ class DispatchErrorTests(unittest.TestCase):
         events, _ = self.store.list_events()
         return next(e["meta"] for e in events if e["kind"] == "worker_blocked"
                     and e["meta"].get("dispatchId") == job["dispatchId"])
+
+    def test_codex_r3_stats_inspect_redaction_and_dual_stream_refund(self):
+        stdout_event = json.dumps({
+            "type": "error",
+            "message": 'HTTP 401 https://example.invalid/?token="FIXTURE_123"&page=2',
+        }).encode()
+        stderr_event = json.dumps({
+            "type": "error", "status": 401,
+            "message": "HTTP 401 Authorization: Bearer FIXTURE_123",
+        }).encode()
+        self.runner.side_effect = lambda *args, **kwargs: WorkerErrorTests().run_cli(
+            stdout_event, stderr_event,
+        )
+        job = self.claim()
+        self.scheduler._execute_job(job, threading.Event())
+        with self.store._read() as conn:
+            stats_json = conn.execute(
+                "SELECT stats_json FROM dispatches WHERE dispatch_id=?", (job["dispatchId"],),
+            ).fetchone()["stats_json"]
+        inspect = self.store.get_run_inspect(job["taskRef"])
+        self.assertNotIn("FIXTURE_123", stats_json)
+        self.assertNotIn("FIXTURE_123", json.dumps(inspect, ensure_ascii=False))
+        stats = json.loads(stats_json)
+        self.assertIn("page=2", stats["stdoutTail"])
+        self.assertEqual(json.loads(stats["stdoutTail"])["type"], "error")
+        self.assertEqual(json.loads(stats["stderrTail"])["status"], 401)
+
+        stdout_429 = json.dumps({"type": "error", "status": 429, "message": "busy"}).encode()
+        for message in ("CLI exited with code 1", "Permission denied"):
+            with self.subTest(message=message):
+                stderr_line = json.dumps({"type": "error", "message": message}).encode()
+                self.runner.side_effect = lambda *args, _stderr=stderr_line, **kwargs: WorkerErrorTests().run_cli(
+                    stdout_429, _stderr,
+                )
+                dual_job = self.claim()
+                self.scheduler._execute_job(dual_job, threading.Event())
+                card = self.store.get_run_detail(dual_job["taskRef"])["cards"][0]
+                self.assertEqual((card["status"], card["attempt"]), ("queued", 0))
+                self.assertEqual(card["reasonCode"], "headless_quota_exceeded")
 
     def test_quota_refunds_switches_role_and_clears_detail_on_success(self):
         job = self.claim()

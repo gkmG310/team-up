@@ -315,6 +315,42 @@ class TelemetryBreakpointTests(unittest.TestCase):
         self.assertEqual(hosts["zcode"]["blockedCount"], 2)
         self.assertEqual(hosts["dsh"]["quotaCount"], 0)
 
+    def test_codex_r3_truncated_fragments_lf_and_dual_stream_strength(self) -> None:
+        stdout_429 = json.dumps({"type": "error", "status": 429, "message": "busy"})
+        for message in ("CLI exited with code 1", "Permission denied"):
+            with self.subTest(message=message):
+                stderr_event = json.dumps({"type": "error", "message": message})
+                self.assertTrue(_is_quota_dispatch(
+                    "headless_cli_exit_1",
+                    {"stdoutTail": stdout_429, "stderrTail": stderr_event},
+                ))
+
+        stdout_401 = json.dumps({"type": "error", "status": 401, "message": "unauthorized"})
+        self.assertFalse(_is_quota_dispatch(
+            "headless_cli_exit_1", {"stdoutTail": stdout_401, "stderrTail": stdout_429},
+        ))
+        generic = json.dumps({"type": "error", "message": "CLI exited with code 1"})
+        self.assertTrue(_is_quota_dispatch(
+            "headless_cli_exit_1", {"stdoutTail": generic, "stderrTail": stdout_429},
+        ))
+
+        no_lf = "HTTP 429 Too Many Requests" + "x" * 3100
+        self.assertFalse(_is_quota_dispatch("headless_cli_exit_1", {"stdoutTail": no_lf}))
+        with_lf = no_lf + "\nordinary failure"
+        self.assertFalse(_is_quota_dispatch("headless_cli_exit_1", {"stderrTail": with_lf}))
+        self.assertFalse(_is_quota_dispatch(
+            "headless_cli_exit_1", {"stderrTail": 'truncated HTTP 429 Too Many Requests"}'},
+        ))
+        self.assertFalse(_is_quota_dispatch(
+            "headless_cli_exit_1", {"stdoutTail": '{"type":"error","message":"HTTP 429'},
+        ))
+
+        unicode_event = json.dumps(
+            {"type": "error", "message": "HTTP 429\u2028too many requests"},
+            ensure_ascii=False,
+        )
+        self.assertTrue(_is_quota_dispatch("headless_cli_exit_1", {"stdoutTail": unicode_event}))
+
 
 if __name__ == "__main__":
     unittest.main()
