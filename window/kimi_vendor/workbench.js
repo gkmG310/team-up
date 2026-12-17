@@ -7538,7 +7538,13 @@
     return lastKimiAutoRenewAt > 0 && (now - lastKimiAutoRenewAt) < KIMI_AUTO_RENEW_COOLDOWN_MS;
   }
 
+  function canUseKimiRenewal() {
+    return latestOpsCard?.capabilities?.kimiRenewal?.wired === true
+      && latestOpsCard?.capabilities?.kimiRenewal?.supported !== false;
+  }
+
   function maybeAutoRenewKimiPool(data) {
+    if (latestOpsCard && !canUseKimiRenewal() && latestOpsCard?.capabilities?.providerSwitch?.wired === false) return false;
     if (quotaManualRefreshActive || quotaAutoRefreshInFlight) return false;
     const now = Date.now();
     if (lastQuotaForceRefreshAt > 0 && (now - lastQuotaForceRefreshAt) < 5000) return false;
@@ -7759,6 +7765,7 @@
     credential_confirmation_invalid: "换号确认已失效，请重新打开换号确认。",
     kimi_config_invalid: "Kimi Code 配置校验失败，请在终端运行 kimi doctor config。",
     kimi_region_mismatch: "Kimi 当前登录地区已变化，请刷新额度页后重试。",
+    kimi_credential_changed: "Kimi 凭据已被其他操作更新，请刷新额度查看。",
     kimi_renewal_required: "当前凭据无法续期，请选择换号或重新登录。",
     kimi_renewal_timeout: "Kimi 凭据续期超时，请检查网络后重试。",
     kimi_switch_conflict: "Kimi 凭据已被其他操作更新，请刷新后重新确认。",
@@ -7798,7 +7805,13 @@
   }
 
   async function requestPoolLogin(pool, region, mode = "", confirmation = "") {
-    if (latestOpsCard?.capabilities?.providerSwitch?.wired === false) return;
+    if (typeof latestOpsCard !== "undefined" && latestOpsCard) {
+      const kimiLogin = pool.provider === "kimi_official" && pool.reauthRole === "kimicode";
+      const allowed = kimiLogin
+        ? canUseKimiRenewal() || latestOpsCard?.capabilities?.providerSwitch?.wired === true
+        : latestOpsCard?.capabilities?.providerSwitch?.wired === true;
+      if (!allowed) return;
+    }
     const role = pool.reauthRole;
     const current = poolLoginActivity.get(pool.id);
     if (!reauthRoles.has(role) || current?.busy) return;
@@ -8106,6 +8119,7 @@
 
       const choices = node("div", "", "quota-account-actions");
       const canUseLegacyOpsDialogs = latestOpsCard?.capabilities?.providerSwitch?.wired === true;
+      const canShowKimiRenewal = canUseKimiRenewal() || canUseLegacyOpsDialogs;
       if (pool.provider === "kimiwork") {
         card.append(node("p", "月度总额度（Kimi / Code 拆分）无官方公开 API。", "chat-msg-meta"));
         if (canUseLegacyOpsDialogs) {
@@ -8124,7 +8138,7 @@
           choices.append(subscription);
         }
       }
-      if (canUseLegacyOpsDialogs && reauthRoles.has(pool.reauthRole)) {
+      if (reauthRoles.has(pool.reauthRole) && (kimiLogin ? canShowKimiRenewal : canUseLegacyOpsDialogs)) {
         if (kimiLogin) {
           const region = pool.reauthRegion;
           const renew = node("button", "立即续期", "button button-secondary");
