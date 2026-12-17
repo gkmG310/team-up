@@ -15,6 +15,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -31,11 +32,12 @@ if str(REPO) not in sys.path:
 from teamupd import DEPLOYMENT_ID, SUPPORTED_ROLES, VERSION
 from teamupd import sound_notify as sound_notify_mod
 from teamupd.quota_bridge import QuotaAndModelBridge
+from teamupd.runtime import LocalWorktreeRuntime
 from teamupd.scheduler import DispatchScheduler
 from teamupd.server import TeamUpApp, TeamUpHTTPServer
 from teamupd.sound_notify import SystemSoundNotifier, classify_sound_event
 from teamupd.store import TeamUpStore
-from teamupd.workers import HostCliInfo
+from teamupd.workers import HostCliInfo, WorkerRunOutcome
 
 
 class _FakeClock:
@@ -73,6 +75,21 @@ def _wait_until(predicate, *, timeout: float = 2.0, interval: float = 0.01) -> b
             return True
         time.sleep(interval)
     return bool(predicate())
+
+
+def _init_git_repo(repo: Path) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True, capture_output=True)
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    (repo / "src" / "auth.py").write_text("def check_token(t: str) -> bool:\n    return bool(t)\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=repo, check=True, capture_output=True)
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout.strip()
 
 
 class ClassifySoundEventTests(unittest.TestCase):
@@ -272,9 +289,201 @@ class DebounceAndLifecycleTests(unittest.TestCase):
         self.assertTrue(_wait_until(lambda: len(played) == 2, timeout=2.0))
         self.assertEqual(played, ["ready", "attention"])
 
+    def test_attention_upgrades_untaken_ready_in_place(self) -> None:
+        clock = _FakeClock()
+        player = _RecordingPlayer()
+        notifier = self._make_notifier(clock, player)
+        ready = {"kind": "workbench_sync", "taskId": "TASK-UP", "meta": {"status": "ready_to_accept"}}
+        blocked = {"kind": "review_blocked", "taskId": "TASK-UP", "meta": {}}
+        with notifier._cond:
+            notifier.on_event(ready)
+            self.assertEqual(notifier._pending, "ready")
+            clock.advance(0.2)
+            notifier.on_event(blocked)
+            self.assertEqual(notifier._pending, "attention")
+            self.assertIsNone(notifier._pending_due_at)
+        self.assertTrue(_wait_until(lambda: player.snapshot() == ["attention"], timeout=2.0))
+        time.sleep(0.12)
+        self.assertEqual(player.snapshot(), ["attention"])
+
+    def test_deferred_attention_after_ready_consumed_at_boundaries(self) -> None:
+        cases = [
+            (0.015, "review_blocked", {"kind": "review_blocked", "taskId": "TASK-BND", "meta": {}}),
+            (0.79, "review_blocked", {"kind": "review_blocked", "taskId": "TASK-BND", "meta": {}}),
+            (
+                0.015,
+                "autoAcceptError",
+                {"kind": "workbench_sync", "taskId": "TASK-BND", "meta": {"autoAcceptError": "auto merge failed"}},
+            ),
+            (
+                0.79,
+                "autoAcceptError",
+                {"kind": "workbench_sync", "taskId": "TASK-BND", "meta": {"autoAcceptError": "auto merge failed"}},
+            ),
+        ]
+        for offset, label, attention_ev in cases:
+            with self.subTest(offset=offset, kind=label):
+                clock = _FakeClock()
+                player = _RecordingPlayer()
+                notifier = self._make_notifier(clock, player)
+                ready = {"kind": "workbench_sync", "taskId": "TASK-BND", "meta": {"status": "ready_to_accept"}}
+                notifier.on_event(ready)
+                self.assertTrue(_wait_until(lambda: player.snapshot() == ["ready"], timeout=2.0))
+                with notifier._cond:
+                    self.assertIsNone(notifier._pending)
+                    last_global = notifier._last_global
+                    self.assertEqual(last_global, clock.now)
+                clock.advance(offset)
+                notifier.on_event(attention_ev)
+                with notifier._cond:
+                    self.assertEqual(notifier._pending, "attention")
+                    due = notifier._pending_due_at
+                    self.assertIsNotNone(due)
+                    self.assertAlmostEqual(due or 0.0, (last_global or 0.0) + 0.8, places=6)
+                    self.assertEqual(notifier._last_global, last_global)
+                # No third event and a frozen clock: the deferred attention must stay silent.
+                time.sleep(0.08)
+                self.assertEqual(player.snapshot(), ["ready"])
+                # Advance the clock to the due boundary; the worker must wake on its own.
+                clock.advance(0.8 - offset)
+                self.assertTrue(
+                    _wait_until(lambda: player.snapshot() == ["ready", "attention"], timeout=2.0),
+                    f"deferred attention never played for {label} at {offset}s",
+                )
+                self.assertEqual(player.snapshot(), ["ready", "attention"])
+                with notifier._cond:
+                    self.assertIsNotNone(notifier._last_global)
+                    self.assertGreaterEqual(notifier._last_global or 0.0, (last_global or 0.0) + 0.8 - 1e-6)
+                notifier.close()
+
+    def test_pending_attention_not_overwritten_by_ready(self) -> None:
+        clock = _FakeClock()
+        player = _RecordingPlayer()
+        notifier = self._make_notifier(clock, player)
+        ready_a = {"kind": "workbench_sync", "taskId": "TASK-A", "meta": {"status": "ready_to_accept"}}
+        ready_b = {"kind": "workbench_sync", "taskId": "TASK-B", "meta": {"status": "ready_to_accept"}}
+        blocked_a = {"kind": "review_blocked", "taskId": "TASK-A", "meta": {}}
+        notifier.on_event(ready_a)
+        self.assertTrue(_wait_until(lambda: player.snapshot() == ["ready"], timeout=2.0))
+        clock.advance(0.1)
+        notifier.on_event(blocked_a)
+        with notifier._cond:
+            self.assertEqual(notifier._pending, "attention")
+            due = notifier._pending_due_at
+            self.assertIsNotNone(due)
+        # During the wait window a ready cue is throttled and must leave attention untouched.
+        clock.advance(0.2)
+        notifier.on_event(ready_b)
+        with notifier._cond:
+            self.assertEqual(notifier._pending, "attention")
+            self.assertEqual(notifier._pending_due_at, due)
+        # Right at/after the window edge, while the worker is still waiting, ready still cannot overwrite attention.
+        with notifier._cond:
+            clock.advance(0.8)
+            self.assertGreater(clock.now, due or 0.0)
+            notifier.on_event(ready_b)
+            self.assertEqual(notifier._pending, "attention")
+            self.assertEqual(notifier._pending_due_at, due)
+        self.assertTrue(_wait_until(lambda: player.snapshot() == ["ready", "attention"], timeout=2.0))
+        time.sleep(0.1)
+        self.assertEqual(player.snapshot(), ["ready", "attention"])
+        notifier.close()
+
+    def test_short_window_attention_repeats_play_only_once(self) -> None:
+        clock = _FakeClock()
+        player = _RecordingPlayer()
+        notifier = self._make_notifier(clock, player)
+        blocked = {"kind": "review_blocked", "taskId": "TASK-DUP", "meta": {}}
+        auto_err = {
+            "kind": "workbench_sync", "taskId": "TASK-DUP", "meta": {"autoAcceptError": "merge conflict"},
+        }
+        notifier.on_event(blocked)
+        self.assertTrue(_wait_until(lambda: player.snapshot() == ["attention"], timeout=2.0))
+        clock.advance(0.1)
+        notifier.on_event(blocked)
+        clock.advance(0.1)
+        notifier.on_event(auto_err)
+        # Even past the global 0.8s window, the same-task 3.0s cooldown still suppresses repeats.
+        clock.advance(1.0)
+        notifier.on_event(auto_err)
+        time.sleep(0.15)
+        self.assertEqual(player.snapshot(), ["attention"])
+        # Once the 3.0s cooldown expires, attention plays again.
+        clock.advance(2.0)
+        notifier.on_event(blocked)
+        self.assertTrue(_wait_until(lambda: player.snapshot() == ["attention", "attention"], timeout=2.0))
+        self.assertEqual(player.snapshot(), ["attention", "attention"])
+        notifier.close()
+
+        # A second short-window attention for another task coalesces into the already pending deferred attention.
+        clock = _FakeClock()
+        player = _RecordingPlayer()
+        notifier = self._make_notifier(clock, player)
+        notifier.on_event({"kind": "workbench_sync", "taskId": "TASK-FIRST", "meta": {"status": "ready_to_accept"}})
+        self.assertTrue(_wait_until(lambda: player.snapshot() == ["ready"], timeout=2.0))
+        clock.advance(0.1)
+        notifier.on_event({"kind": "review_blocked", "taskId": "TASK-FIRST", "meta": {}})
+        with notifier._cond:
+            due = notifier._pending_due_at
+            self.assertEqual(notifier._pending, "attention")
+        clock.advance(0.1)
+        notifier.on_event({"kind": "workbench_sync", "taskId": "TASK-OTHER", "meta": {"autoAcceptError": "boom"}})
+        with notifier._cond:
+            self.assertEqual(notifier._pending, "attention")
+            self.assertEqual(notifier._pending_due_at, due)
+        clock.advance(0.6)
+        self.assertTrue(_wait_until(lambda: player.snapshot() == ["ready", "attention"], timeout=2.0))
+        time.sleep(0.12)
+        self.assertEqual(player.snapshot(), ["ready", "attention"])
+        notifier.close()
+
+    def test_close_wakes_and_discards_deferred_attention(self) -> None:
+        clock = _FakeClock()
+        player = _RecordingPlayer()
+        notifier = self._make_notifier(clock, player)
+        notifier.on_event({"kind": "workbench_sync", "taskId": "TASK-CLOSE", "meta": {"status": "ready_to_accept"}})
+        self.assertTrue(_wait_until(lambda: player.snapshot() == ["ready"], timeout=2.0))
+        clock.advance(0.1)
+        notifier.on_event({"kind": "review_blocked", "taskId": "TASK-CLOSE", "meta": {}})
+        with notifier._cond:
+            self.assertEqual(notifier._pending, "attention")
+            self.assertIsNotNone(notifier._pending_due_at)
+            worker = notifier._worker
+        self.assertIsNotNone(worker)
+        # Let the worker settle into its bounded wait on the future due timestamp.
+        time.sleep(0.08)
+        started = time.monotonic()
+        notifier.close()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.5)
+        assert worker is not None
+        self.assertFalse(worker.is_alive())
+        with notifier._cond:
+            self.assertTrue(notifier._closed)
+            self.assertIsNone(notifier._pending)
+            self.assertIsNone(notifier._pending_due_at)
+        # Even after crossing the original due timestamp, the discarded cue must never play.
+        clock.advance(10.0)
+        time.sleep(0.15)
+        self.assertEqual(player.snapshot(), ["ready"])
+
 
 class _StubRuntime:
     name = "local_worktree"
+
+
+class _StaticQuotaBridge:
+    def role_quota_score(self, role: str) -> float:
+        return 80.0
+
+    def get_quota_pools(self, *, force_refresh: bool = False, roles: list[str] | None = None) -> dict:
+        return {"ok": True, "pools": {}, "bindings": {}, "cache": {"stale": False}}
+
+    def get_cached_quota_pools(self) -> dict:
+        return {"ok": True, "pools": {}, "bindings": {}, "cache": {"stale": False}}
+
+    def get_models(self, *, force_refresh: bool = False, defaults: dict | None = None) -> dict:
+        return {"ok": True, "roles": {}}
 
 
 class StoreAppWiringTests(unittest.TestCase):
@@ -437,6 +646,125 @@ class StoreAppWiringTests(unittest.TestCase):
         # Broadcaster still received the event even though player raises asynchronously
         self.assertGreaterEqual(app.broadcaster._seq, int(ev["seq"]))
         time.sleep(0.1)
+
+    def test_turbo_dual_card_zero_reviewers_defers_attention_after_ready(self) -> None:
+        repo = self.root / "turbo_repo"
+        base = _init_git_repo(repo)
+        data_dir = self.root / "turbo_data"
+        store = TeamUpStore(self.root / "turbo.sqlite3")
+        runtime = LocalWorktreeRuntime(cache_dir=self.root / "turbo_cache")
+        project = store.create_project(name="v064-turbo", workspace_path=str(repo), repo_branch="main")
+
+        def _fake_worker(cli, workspace, prompt, **kw):
+            if "c2" in prompt:
+                (Path(workspace) / "src" / "auth.py").write_text(
+                    "def check_token(t: str) -> bool:\n    return len(t) > 5\n", encoding="utf-8",
+                )
+            else:
+                (Path(workspace) / "src" / "app.py").write_text(
+                    "def add(a: int, b: int) -> int:\n    return a + b + 3\n", encoding="utf-8",
+                )
+            return WorkerRunOutcome(
+                completed=True, exit_code=0, reason_code="completed",
+                summary="ok", parsed_completed=True, elapsed_sec=0.1,
+            )
+
+        clis = {
+            "opencode": HostCliInfo(role="opencode", configured=True, exe="opencode.exe", status="ready"),
+            "kimicode": HostCliInfo(role="kimicode", configured=True, exe="kimi.exe", status="ready"),
+        }
+        scheduler = DispatchScheduler(
+            store, runtime, data_dir,
+            quota_bridge=_StaticQuotaBridge(), clis=clis,
+            worker_runner=_fake_worker,
+            advisor_contract_verifier=lambda c: (True, "ok"),
+        )
+
+        ready_started = threading.Event()
+        release_ready = threading.Event()
+        calls: list[str] = []
+        calls_lock = threading.Lock()
+
+        def _gated_player(category: str) -> None:
+            with calls_lock:
+                calls.append(category)
+            if category == "ready" and not ready_started.is_set():
+                ready_started.set()
+                release_ready.wait(timeout=3.0)
+
+        def _calls_snapshot() -> list[str]:
+            with calls_lock:
+                return list(calls)
+
+        notifier = SystemSoundNotifier(player=_gated_player, env={})
+        self.addCleanup(notifier.close)
+        app = TeamUpApp(
+            store=store, runtime=runtime, scheduler=scheduler,
+            quota_bridge=_StaticQuotaBridge(),
+            static_dir=REPO / "window" / "kimi_vendor",
+            port=0, sound_notifier=notifier,
+        )
+        self.assertIs(app.sound_notifier, notifier)
+        # Synchronize only to guarantee the ready cue was genuinely consumed by the sound worker
+        # (empty slot) before the turbo gate emits review_blocked milliseconds later on the same thread.
+        base_store_hook = store._on_event
+        assert base_store_hook is not None
+
+        def _sync_store_hook(ev: dict) -> None:
+            base_store_hook(ev)
+            if classify_sound_event(ev) == "ready":
+                self.assertTrue(ready_started.wait(timeout=2.0), "ready sound did not start promptly")
+
+        store._on_event = _sync_store_hook
+        scheduler.start()
+        try:
+            run = store.create_run(
+                project_id=project["project_id"], title="Turbo Dual Card", scope="two cards",
+                base_commit=base, approval_mode="turbo",
+                cards=[
+                    {"cardId": "c1", "title": "c1", "summary": "edit c1", "paths": ["src/app.py"], "eligibleRoles": ["opencode"]},
+                    {"cardId": "c2", "title": "c2", "summary": "edit c2", "paths": ["src/auth.py"], "eligibleRoles": ["kimicode"]},
+                ],
+            )
+            task_ref = run["taskRef"]
+            scheduler.wake()
+            self.assertTrue(ready_started.wait(timeout=5.0), f"ready sound never started; calls={_calls_snapshot()}")
+            t_ready = time.monotonic()
+            blocked_ev: dict | None = None
+            for _ in range(100):
+                evs, _ = store.list_events(since=0, project_id=project["project_id"])
+                for ev in evs:
+                    if (
+                        ev.get("taskId") == task_ref
+                        and ev.get("kind") == "review_blocked"
+                        and (ev.get("meta") or {}).get("autoReviewError") == "review_no_configured_reviewer"
+                    ):
+                        blocked_ev = ev
+                        break
+                if blocked_ev is not None:
+                    break
+                time.sleep(0.01)
+            elapsed = time.monotonic() - t_ready
+            self.assertIsNotNone(blocked_ev, "expected review_blocked with review_no_configured_reviewer")
+            self.assertLess(elapsed, 0.8, f"review_blocked took {elapsed:.3f}s, expected sub-throttle arrival")
+            # Auto-merge is paused and the attention slot is deferred behind the just-played ready cue.
+            self.assertEqual(store.get_run_detail(task_ref)["status"], "ready_to_accept")
+            self.assertEqual(_calls_snapshot(), ["ready"])
+            with notifier._cond:
+                self.assertEqual(notifier._pending, "attention")
+                self.assertIsNotNone(notifier._pending_due_at)
+            release_ready.set()
+            self.assertTrue(
+                _wait_until(lambda: _calls_snapshot() == ["ready", "attention"], timeout=2.5),
+                f"expected deferred attention after ready, got {_calls_snapshot()}",
+            )
+            time.sleep(0.15)
+            self.assertEqual(_calls_snapshot(), ["ready", "attention"])
+            self.assertEqual(store.get_run_detail(task_ref)["status"], "ready_to_accept")
+        finally:
+            release_ready.set()
+            scheduler.stop()
+            notifier.close()
 
     def _http_request(self, port: int, path: str) -> tuple[int, dict]:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)

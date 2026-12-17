@@ -25,6 +25,7 @@ SOUND_CATEGORIES = ("ready", "attention")
 
 _ENV_VAR = "TEAMUP_SOUND_NOTIFY"
 _DISABLED_VALUES = frozenset({"0", "false", "off", "no"})
+_DUE_EPSILON_SEC = 1e-9
 
 
 def _env_enabled(env: Mapping[str, str] | None) -> bool:
@@ -127,6 +128,7 @@ class SystemSoundNotifier:
         self._closed = False
         self._worker: threading.Thread | None = None
         self._pending: str | None = None
+        self._pending_due_at: float | None = None
         self._last_by_key: dict[tuple[str, str], float] = {}
         self._last_global: float | None = None
 
@@ -158,6 +160,12 @@ class SystemSoundNotifier:
             "triggers": list(SOUND_CATEGORIES),
         }
 
+    def _ensure_worker_locked(self) -> None:
+        if self._worker is None or not self._worker.is_alive():
+            worker = threading.Thread(target=self._run, name="teamupd-sound-notify", daemon=True)
+            self._worker = worker
+            worker.start()
+
     def on_event(self, ev: dict[str, Any]) -> None:
         """Classify, debounce, and enqueue playback without blocking the caller."""
         category = classify_sound_event(ev)
@@ -174,12 +182,6 @@ class SystemSoundNotifier:
             last_key = self._last_by_key.get(key)
             if last_key is not None and (now - last_key) < self._cooldown_sec:
                 return
-            if self._last_global is not None and (now - self._last_global) < self._min_interval_sec:
-                if category == "attention" and self._pending == "ready":
-                    self._pending = "attention"
-                    self._last_by_key[key] = now
-                    self._cond.notify_all()
-                return
             if len(self._last_by_key) > 512:
                 self._last_by_key = {
                     k: ts for k, ts in self._last_by_key.items() if (now - ts) < self._cooldown_sec
@@ -187,13 +189,30 @@ class SystemSoundNotifier:
                 if len(self._last_by_key) > 512:
                     newest = sorted(self._last_by_key.items(), key=lambda item: item[1], reverse=True)[:512]
                     self._last_by_key = dict(newest)
+            last_global = self._last_global
+            if last_global is not None and (now - last_global) < self._min_interval_sec:
+                if category != "attention":
+                    return
+                if self._pending == "ready":
+                    # Upgrade an untaken ready slot in place, keeping its due time.
+                    self._pending = "attention"
+                elif self._pending is None:
+                    # Ready was already taken for playback: defer attention until the global window reopens.
+                    self._pending = "attention"
+                    self._pending_due_at = last_global + self._min_interval_sec
+                # An already pending attention coalesces short-window repeats into a single cue.
+                self._last_by_key[key] = now
+                self._ensure_worker_locked()
+                self._cond.notify_all()
+                return
+            if self._pending == "attention" and category == "ready":
+                # Never let a ready cue overwrite an untaken higher-priority attention slot.
+                return
             self._last_by_key[key] = now
             self._last_global = now
             self._pending = category
-            if self._worker is None or not self._worker.is_alive():
-                worker = threading.Thread(target=self._run, name="teamupd-sound-notify", daemon=True)
-                self._worker = worker
-                worker.start()
+            self._pending_due_at = None
+            self._ensure_worker_locked()
             self._cond.notify_all()
 
     def _run(self) -> None:
@@ -203,8 +222,18 @@ class SystemSoundNotifier:
                     self._cond.wait()
                 if self._closed:
                     return
+                due_at = self._pending_due_at
+                if due_at is not None:
+                    remaining = due_at - float(self._clock())
+                    if remaining > _DUE_EPSILON_SEC:
+                        # Bounded slices keep close() responsive while still waking promptly once
+                        # an injected clock crosses the deferred attention due timestamp.
+                        self._cond.wait(timeout=min(remaining, 0.05))
+                        continue
                 category = self._pending
                 self._pending = None
+                self._pending_due_at = None
+                self._last_global = float(self._clock())
             player = self._player
             if player is None:
                 continue
@@ -218,6 +247,7 @@ class SystemSoundNotifier:
         with self._cond:
             self._closed = True
             self._pending = None
+            self._pending_due_at = None
             worker = self._worker
             self._cond.notify_all()
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
