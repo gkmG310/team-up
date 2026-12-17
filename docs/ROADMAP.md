@@ -2,8 +2,8 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项并更新版本锚点；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.6.2`（tag `refs/tags/v0.6.2`，`release/v0.6.2` `6051443`，最后同步日期：2026-12-17）
-> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）与热修 `v0.6.2` 均已收口发版**
+> **现网基线**：`v0.6.3`（tag `refs/tags/v0.6.3`，`release/v0.6.3`，Codex R13 APPROVED `02db10a`，最后同步日期：2026-12-17）
+> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）与稳定性/并发/超时治理（`v0.6.2`–`v0.6.3`）均已收口发版**
 
 ---
 
@@ -46,12 +46,17 @@
 - [x] **`v0.6.2`**（`refs/tags/v0.6.2` / `release/v0.6.2` `6051443`，Codex R3 APPROVED）
   - **适配器驱动的只读启动目录隔离（根治 DSH 撞目标仓库 `.env` 秒崩与业务 Key 串味）**：`CliAdapter` 新增 `needs_clean_launch_cwd(workspace, *, read_only=False)` 通用钩子与 `build_argv(..., read_only=False)`（9 端 LSP 对齐 + 旧插件签名兼容）；`DshAdapter` 在只读任务（`consult` / `research`）无条件使用空临时目录作启动 `cwd` + 原生 `--permission-mode read-only` + `--add-dir <resolved_workspace>`，消灭 `.env` TOCTOU 窗口且写卡（`code`/`file`/`controlled_op`）行为不变。
   - **安全与边界加固**：`workers.py` 注入与抬头一致的 `[隔离启动目录锚点]`（自动附带仓库内非逃逸 `AGENTS.md` 路径，对 ASCII 控制符/DEL 及 Unicode 分行符 `U+0085`/`U+2028`/`U+2029` 采用可逆 ASCII JSON 转义）；Win32 30k 命令行预算改按 UTF-16 码元计量（防非 BMP 字符触发 `WinError 206`）；临时目录采用 `safe_remove_tree_no_follow` 无跟随清理，`JobDrainUnverified` 冻结保留，重启恢复与在线 `retry_card`/`cancel`/`rework` 共用 `drain_orphaned_dispatch_process` 物理排空后回收。
+- [x] **`v0.6.3`**（`refs/tags/v0.6.3` / `release/v0.6.3`，Codex R13 APPROVED `02db10a`）
+  - **精准报错分类、脱敏与遥测断点重构**：新增 `headless_quota_exceeded` / `headless_auth_failed` 精确分类、真实 `timeoutSeconds` 展示、单行脱敏 `errorDetail`（含统一流帧解析 `_iter_stream_frames`、跨帧 PEM 脱敏与真 `O(1)` 栈深 `_OversizedJsonTracker`）；`telemetry.py` 独立拆分额度限流/认证失效/守卫门禁断点、全量中文主因与历史 `headless_stalled` 429 归因。
+  - **单端 4 并发 / 全局 12 并发**：同端可跨独立 worktree 并行承接最多 4 张卡片，闲端优先均衡调度，保留 `runningRoles` 多槽聚合向后兼容、`drainHeld` 全局+单端槽位记账与 `_publish_rev` 栅栏。
+  - **活动感知软超时 + 活跃顺延（Option A）与 480s 静默看门狗**：覆盖写代码与只读对抗性审查（`consult`/`research`）全链路；软超时后若仍在吐字/调工具/有 CPU 活动则自动顺延（最多 `+15 分钟`、总硬顶 `<=45 分钟`，顺延期内 `90s` 静默即切，统一 AGY 内外层硬截止预算与 Windows 定时门禁），默认静默看门狗由 `300s` 提升至 `480s`。
+  - **现网断点根因闭环与技术债清零**：Z-Code / 通用 429 长退避（`>=60s`）权威单对象早停（成功终帧撤销、双流终态错误与纯文本 HTTP 5xx 优先于短退避兜底、Z-Code 失败 `result` 5 秒收尾计时）；非零退出带改动时走客观 `verifyCommands` 兜底验收或热交接（保留 `detach_repo_map` 清理门禁与真实退出码/来源留痕）；彻底关闭 `prepare_worktree` 返回前取消路径补记与建树失败清理技术债。
 
 ---
 
 ## 二、后续跟踪项（非阻塞技术债）
 
-- [ ] **`prepare_worktree` 返回前取消路径补记（历史基线 `780afc1` 遗留）**：当 `prepare_worktree` 已建成工作树目录但在返回登记前被取消，允许同 `dispatch_id` 仅补记工作树路径以便后续终态清理（不改新任务状态）。
+- 暂无未结技术债（`prepare_worktree` 返回前取消路径补记已随 `v0.6.3` 清零）。
 
 ---
 
