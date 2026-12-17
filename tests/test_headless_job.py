@@ -5,8 +5,14 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
 
 from trisession.headless_job import JobLaunchUnstarted, run_headless_process
 
@@ -221,3 +227,149 @@ class HeadlessJobTests(unittest.TestCase):
             self.assertFalse(within2)
             self.assertEqual(len(captured[0]) + len(captured[1]), 96 * 1024)
             self.assertEqual(bytes(captured[1]), b"E")
+
+
+class HeadlessActiveGraceTests(unittest.TestCase):
+    def test_active_progress_extends_soft_timeout_and_reports_grace(self):
+        stdout_script = (
+            "import time\n"
+            "for i in range(28):\n"
+            "    print(i, flush=True)\n"
+            "    time.sleep(0.05)\n"
+        )
+        file_script = (
+            "import time\n"
+            "from pathlib import Path\n"
+            "p = Path('activity.txt')\n"
+            "for i in range(28):\n"
+            "    p.write_text(str(i))\n"
+            "    time.sleep(0.05)\n"
+        )
+        for label, script in (("stdout", stdout_script), ("file", file_script)):
+            with self.subTest(source=label), tempfile.TemporaryDirectory() as path:
+                events = []
+                result = run_headless_process(
+                    [sys.executable, "-I", "-B", "-c", script],
+                    Path(path),
+                    timeout=1.0,
+                    active_grace_seconds=2.5,
+                    grace_idle_timeout=0.5,
+                    on_progress=events.append,
+                )
+                self.assertEqual((result.status, result.exit_code), ("exited", 0))
+                grace_reports = [e for e in events if e.get("timeoutGraceActive") is True]
+                self.assertTrue(grace_reports)
+                self.assertTrue(all("graceRemainingSec" in e for e in grace_reports))
+                self.assertTrue(all(e["graceRemainingSec"] >= 0.0 for e in grace_reports))
+
+    def test_silent_process_times_out_at_soft_deadline_without_grace(self):
+        with tempfile.TemporaryDirectory() as path:
+            events = []
+            started = time.monotonic()
+            result = run_headless_process(
+                [sys.executable, "-I", "-B", "-c", "import time; time.sleep(5)"],
+                Path(path),
+                timeout=0.5,
+                active_grace_seconds=2.5,
+                grace_idle_timeout=0.5,
+                on_progress=events.append,
+            )
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.status, "timeout")
+            self.assertLess(elapsed, 2.0)
+            self.assertFalse([e for e in events if e.get("timeoutGraceActive")])
+
+    def test_grace_stops_after_idle_exceeds_grace_idle_timeout(self):
+        script = (
+            "import time\n"
+            "end = time.monotonic() + 0.9\n"
+            "while time.monotonic() < end:\n"
+            "    print('working', flush=True)\n"
+            "    time.sleep(0.05)\n"
+            "time.sleep(5)\n"
+        )
+        with tempfile.TemporaryDirectory() as path:
+            events = []
+            started = time.monotonic()
+            result = run_headless_process(
+                [sys.executable, "-I", "-B", "-c", script],
+                Path(path),
+                timeout=0.6,
+                active_grace_seconds=2.5,
+                grace_idle_timeout=0.4,
+                on_progress=events.append,
+            )
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.status, "timeout")
+            self.assertLess(elapsed, 2.4)
+            self.assertTrue(any(e.get("timeoutGraceActive") is True for e in events))
+
+    def test_waiting_background_blocks_active_grace(self):
+        script = (
+            "import time\n"
+            "for i in range(100):\n"
+            "    print(i, flush=True)\n"
+            "    time.sleep(0.05)\n"
+        )
+        with tempfile.TemporaryDirectory() as path:
+            events = []
+            started = time.monotonic()
+            result = run_headless_process(
+                [sys.executable, "-I", "-B", "-c", script],
+                Path(path),
+                timeout=0.6,
+                active_grace_seconds=2.5,
+                grace_idle_timeout=0.5,
+                is_waiting_background=lambda: True,
+                on_progress=events.append,
+            )
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.status, "timeout")
+            self.assertLess(elapsed, 2.0)
+            self.assertFalse([e for e in events if e.get("timeoutGraceActive")])
+
+    def test_active_process_still_stopped_at_hard_deadline(self):
+        script = (
+            "import time\n"
+            "for i in range(100):\n"
+            "    print(i, flush=True)\n"
+            "    time.sleep(0.05)\n"
+        )
+        with tempfile.TemporaryDirectory() as path:
+            events = []
+            started = time.monotonic()
+            result = run_headless_process(
+                [sys.executable, "-I", "-B", "-c", script],
+                Path(path),
+                timeout=0.5,
+                active_grace_seconds=0.6,
+                grace_idle_timeout=0.4,
+                on_progress=events.append,
+            )
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.status, "timeout")
+            self.assertGreaterEqual(elapsed, 0.8)
+            self.assertLess(elapsed, 2.2)
+            self.assertTrue(any(e.get("timeoutGraceActive") is True for e in events))
+
+    def test_invalid_grace_parameters_raise_value_error(self):
+        with tempfile.TemporaryDirectory() as path:
+            for kwargs in (
+                {"active_grace_seconds": -0.1},
+                {"active_grace_seconds": 1800.1},
+                {"active_grace_seconds": True},
+                {"active_grace_seconds": float("nan")},
+                {"grace_idle_timeout": 0.0},
+                {"grace_idle_timeout": -1.0},
+                {"grace_idle_timeout": 600.1},
+                {"grace_idle_timeout": True},
+                {"grace_idle_timeout": float("nan")},
+            ):
+                with self.subTest(kwargs=kwargs):
+                    with self.assertRaises(ValueError):
+                        run_headless_process(
+                            [sys.executable, "-I", "-B", "-c", "pass"],
+                            Path(path),
+                            timeout=1.0,
+                            **kwargs,
+                        )

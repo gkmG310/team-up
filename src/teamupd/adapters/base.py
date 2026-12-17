@@ -704,7 +704,7 @@ class AdapterCapabilities:
     model_override: bool = True
     effort_override: bool = True
     output_limit_bytes: int = 8 * 1024 * 1024
-    stall_timeout_sec: int = 300
+    stall_timeout_sec: int = 480
     use_default_desktop: bool = False
     ignore_stderr_activity: bool = True
     stateful_stream: bool = False

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 import ctypes
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import selectors
@@ -83,6 +84,77 @@ class HeadlessProcessResult:
     exit_code: int
     stdout: bytes
     stderr: bytes
+
+
+def _validate_grace_params(active_grace_seconds: float, grace_idle_timeout: float) -> tuple[float, float]:
+    for name, value in (
+        ("active_grace_seconds", active_grace_seconds),
+        ("grace_idle_timeout", grace_idle_timeout),
+    ):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name} must be a finite number")
+    active = float(active_grace_seconds)
+    idle = float(grace_idle_timeout)
+    if not math.isfinite(active) or not (0.0 <= active <= 1800.0):
+        raise ValueError("active_grace_seconds must be in [0, 1800]")
+    if not math.isfinite(idle) or not (0.0 < idle <= 600.0):
+        raise ValueError("grace_idle_timeout must be in (0, 600]")
+    return active, idle
+
+
+def _compute_grace_deadlines(loop_started: float, timeout: float, active_grace_seconds: float) -> tuple[float, float]:
+    soft_deadline = loop_started + timeout
+    hard_deadline = min(loop_started + 3600.0, soft_deadline + max(0.0, float(active_grace_seconds)))
+    return soft_deadline, hard_deadline
+
+
+def _evaluate_active_grace(
+    *,
+    now: float,
+    soft_deadline: float,
+    hard_deadline: float,
+    active_grace_seconds: float,
+    grace_idle_timeout: float,
+    grace_active: bool,
+    fs_changes: int,
+    activity_output_size: int,
+    last_io_activity: float,
+    is_waiting_background=None,
+    windows_cpu: bool = False,
+    last_cpu_activity: float = 0.0,
+    last_cpu_seconds: float = 0.0,
+) -> tuple[bool, bool, bool]:
+    """Pure soft-deadline grace decision: (timeout_now, grace_active, entered_grace)."""
+    if now < soft_deadline:
+        return False, grace_active, False
+    if active_grace_seconds <= 0 or now >= hard_deadline:
+        return True, grace_active, False
+    waiting_bg = False
+    if is_waiting_background is not None:
+        try:
+            waiting_bg = bool(is_waiting_background())
+        except Exception:
+            waiting_bg = False
+    has_progress = (fs_changes > 0) or (activity_output_size > 0)
+    idle = float(grace_idle_timeout)
+    io_window = idle if grace_active else min(60.0, idle)
+    has_recent_io = (now - last_io_activity) <= io_window
+    if windows_cpu:
+        has_recent_cpu = (now - last_cpu_activity) <= min(30.0, idle) and last_cpu_seconds >= 0.25
+    else:
+        has_recent_cpu = False
+    if not waiting_bg and has_progress and (has_recent_io or has_recent_cpu):
+        return False, True, not grace_active
+    return True, grace_active, False
+
+
+def _grace_progress_fields(grace_active: bool, hard_deadline: float, now: float) -> dict[str, Any]:
+    if not grace_active:
+        return {}
+    return {
+        "timeoutGraceActive": True,
+        "graceRemainingSec": round(max(0.0, hard_deadline - now), 1),
+    }
 
 
 def _kernel():
@@ -656,8 +728,11 @@ def _run_headless_process_posix(
     is_waiting_background=None,
     no_fs_change_timeout: float | None = None,
     ignore_stderr_activity: bool = False,
+    active_grace_seconds: float = 0.0,
+    grace_idle_timeout: float = 90.0,
 ) -> HeadlessProcessResult:
     """POSIX implementation using `start_new_session=True`, `selectors` fair pipe draining, and `os.killpg`."""
+    active_grace_seconds, grace_idle_timeout = _validate_grace_params(active_grace_seconds, grace_idle_timeout)
     deadline = time.monotonic() + timeout
     if cancelled is not None and cancelled():
         return HeadlessProcessResult("cancelled", 1, b"", b"")
@@ -734,11 +809,13 @@ def _run_headless_process_posix(
                 pass
 
         loop_started = time.monotonic()
+        soft_deadline, hard_deadline = _compute_grace_deadlines(loop_started, timeout, active_grace_seconds)
+        grace_active = False
         last_io_activity = loop_started
         last_activity_output_size = 0
         last_progress_report = loop_started
         last_fs_poll = loop_started
-        watch_fs = stall_timeout is not None or no_fs_change_timeout is not None
+        watch_fs = stall_timeout is not None or no_fs_change_timeout is not None or active_grace_seconds > 0
         fs_scanner = _WorkspaceScanCursor(workspace) if watch_fs else None
         if fs_scanner is not None:
             fs_scanner.step(full_sweep=False)
@@ -747,7 +824,7 @@ def _run_headless_process_posix(
         waiting_bg_since: float | None = None
 
         while True:
-            remaining_sec = deadline - time.monotonic()
+            remaining_sec = hard_deadline - time.monotonic()
             if remaining_sec <= 0:
                 status = "timeout"
                 break
@@ -792,29 +869,63 @@ def _run_headless_process_posix(
                 status = "cancelled"
                 break
             now = time.monotonic()
-            if now >= deadline:
+            output_changed = activity_output_size != last_activity_output_size
+            if output_changed:
+                last_io_activity = now
+                last_activity_output_size = activity_output_size
+            changed_fs = False
+            if (active_grace_seconds > 0 and fs_scanner is not None
+                    and now >= soft_deadline and not grace_active):
+                last_fs_poll = now
+                if fs_scanner.step(full_sweep=False):
+                    fs_changes += 1
+                    changed_fs = True
+                    last_io_activity = now
+                now = time.monotonic()
+            timed_out, grace_active, entered_grace = _evaluate_active_grace(
+                now=now,
+                soft_deadline=soft_deadline,
+                hard_deadline=hard_deadline,
+                active_grace_seconds=active_grace_seconds,
+                grace_idle_timeout=grace_idle_timeout,
+                grace_active=grace_active,
+                fs_changes=fs_changes,
+                activity_output_size=activity_output_size,
+                last_io_activity=last_io_activity,
+                is_waiting_background=is_waiting_background,
+            )
+            if timed_out:
                 status = "timeout"
                 break
             if proc.poll() is not None:
                 break
 
-            changed_fs = False
             if fs_scanner is not None and (now - last_fs_poll) >= 0.5:
                 last_fs_poll = now
                 if fs_scanner.step(full_sweep=False):
                     fs_changes += 1
                     changed_fs = True
                 now = time.monotonic()
-                if now >= deadline:
+                if changed_fs:
+                    last_io_activity = now
+                timed_out, grace_active, entered = _evaluate_active_grace(
+                    now=now,
+                    soft_deadline=soft_deadline,
+                    hard_deadline=hard_deadline,
+                    active_grace_seconds=active_grace_seconds,
+                    grace_idle_timeout=grace_idle_timeout,
+                    grace_active=grace_active,
+                    fs_changes=fs_changes,
+                    activity_output_size=activity_output_size,
+                    last_io_activity=last_io_activity,
+                    is_waiting_background=is_waiting_background,
+                )
+                entered_grace = entered_grace or entered
+                if timed_out:
                     status = "timeout"
                     break
 
-            io_changed = changed_fs or activity_output_size != last_activity_output_size
-            if io_changed:
-                last_io_activity = now
-                last_activity_output_size = activity_output_size
-
-            if on_progress is not None and (changed_fs or now - last_progress_report >= 2.0):
+            if on_progress is not None and (entered_grace or changed_fs or now - last_progress_report >= 2.0):
                 last_progress_report = now
                 try:
                     on_progress({
@@ -827,6 +938,7 @@ def _run_headless_process_posix(
                         "outputBytes": output_size,
                         "elapsedSec": round(now - loop_started, 1),
                         **({"zeroProgressWarning": True} if zero_progress_warned and fs_changes == 0 else {}),
+                        **_grace_progress_fields(grace_active, hard_deadline, now),
                     })
                 except Exception:
                     pass
@@ -835,14 +947,14 @@ def _run_headless_process_posix(
                 sweep_changed = False
                 sweep_done = True
                 if fs_scanner is not None:
-                    sweep_changed, sweep_done = fs_scanner.verify_before_stall(deadline=deadline, cancelled=cancelled)
+                    sweep_changed, sweep_done = fs_scanner.verify_before_stall(deadline=hard_deadline, cancelled=cancelled)
                 if sweep_changed:
                     fs_changes += 1
                     last_io_activity = time.monotonic()
                 elif cancelled is not None and cancelled():
                     status = "cancelled"
                     break
-                elif time.monotonic() >= deadline:
+                elif time.monotonic() >= hard_deadline:
                     status = "timeout"
                     break
                 elif sweep_done:
@@ -860,6 +972,7 @@ def _run_headless_process_posix(
                                     "outputBytes": output_size,
                                     "elapsedSec": round(now - loop_started, 1),
                                     "zeroProgressWarning": True,
+                                    **_grace_progress_fields(grace_active, hard_deadline, now),
                                 })
                             except Exception:
                                 pass
@@ -891,7 +1004,7 @@ def _run_headless_process_posix(
                     sweep_changed = False
                     sweep_done = True
                     if fs_scanner is not None:
-                        sweep_changed, sweep_done = fs_scanner.verify_before_stall(deadline=deadline, cancelled=cancelled)
+                        sweep_changed, sweep_done = fs_scanner.verify_before_stall(deadline=hard_deadline, cancelled=cancelled)
                     if sweep_changed:
                         fs_changes += 1
                         last_io_activity = time.monotonic()
@@ -899,7 +1012,7 @@ def _run_headless_process_posix(
                     elif cancelled is not None and cancelled():
                         status = "cancelled"
                         break
-                    elif time.monotonic() >= deadline:
+                    elif time.monotonic() >= hard_deadline:
                         status = "timeout"
                         break
                     elif sweep_done:
@@ -947,8 +1060,11 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                          on_progress=None, is_waiting_background=None,
                          no_fs_change_timeout: float | None = None,
                          use_default_desktop: bool = False,
-                         ignore_stderr_activity: bool = False) -> HeadlessProcessResult:
+                         ignore_stderr_activity: bool = False,
+                         active_grace_seconds: float = 0.0,
+                         grace_idle_timeout: float = 90.0) -> HeadlessProcessResult:
     """Run an approved command after enrolling it in an OS-isolated process tree."""
+    active_grace_seconds, grace_idle_timeout = _validate_grace_params(active_grace_seconds, grace_idle_timeout)
     if (not argv or not Path(argv[0]).is_absolute() or not workspace.is_absolute()
             or not 0 < timeout <= 3600 or not 0 < output_limit <= 64 * 1024 * 1024
             or (use_default_desktop and appcontainer is not None)
@@ -974,6 +1090,8 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             is_waiting_background=is_waiting_background,
             no_fs_change_timeout=no_fs_change_timeout,
             ignore_stderr_activity=ignore_stderr_activity,
+            active_grace_seconds=active_grace_seconds,
+            grace_idle_timeout=grace_idle_timeout,
         )
     deadline = time.monotonic() + timeout
     if cancelled is not None and cancelled():
@@ -991,7 +1109,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             api.CloseHandle(job)
             job = None
             raise PermissionError("verifier_job_already_exists")
-        if stall_timeout is not None or no_fs_change_timeout is not None:
+        if stall_timeout is not None or no_fs_change_timeout is not None or active_grace_seconds > 0:
             # File/directory names, size and last-write changes, recursively.
             change_watch = api.FindFirstChangeNotificationW(str(workspace), True, 0x1B)
             if not change_watch or change_watch == ctypes.c_void_p(-1).value:
@@ -1027,8 +1145,12 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                     pass
             status = "exited"
             loop_started = time.monotonic()
+            soft_deadline, hard_deadline = _compute_grace_deadlines(loop_started, timeout, active_grace_seconds)
+            grace_active = False
+            grace_cpu_interval = min(0.5, max(0.05, float(grace_idle_timeout) / 3.0))
             last_io_activity = loop_started
             last_cpu_activity = loop_started
+            last_cpu_sample = loop_started
             last_activity_output_size = 0
             last_cpu_seconds = 0.0
             last_progress_report = loop_started
@@ -1058,11 +1180,42 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                 if wait != 258:
                     raise ctypes.WinError(ctypes.get_last_error())
                 now = time.monotonic()
-                if now >= deadline:
+                output_changed = activity_output_size != last_activity_output_size
+                if output_changed:
+                    last_io_activity = now
+                    last_activity_output_size = activity_output_size
+                changed_fs = False
+                prepolled_change = False
+                if (change_watch and active_grace_seconds > 0 and now >= soft_deadline
+                        and not grace_active):
+                    prepolled_change = True
+                    changed = api.WaitForSingleObject(change_watch, 0)
+                    if changed == 0:
+                        _checked(api.FindNextChangeNotification(change_watch))
+                        fs_changes += 1
+                        changed_fs = True
+                        last_io_activity = now
+                    elif changed != 258:
+                        raise ctypes.WinError(ctypes.get_last_error())
+                timed_out, grace_active, entered_grace = _evaluate_active_grace(
+                    now=now,
+                    soft_deadline=soft_deadline,
+                    hard_deadline=hard_deadline,
+                    active_grace_seconds=active_grace_seconds,
+                    grace_idle_timeout=grace_idle_timeout,
+                    grace_active=grace_active,
+                    fs_changes=fs_changes,
+                    activity_output_size=activity_output_size,
+                    last_io_activity=last_io_activity,
+                    is_waiting_background=is_waiting_background,
+                    windows_cpu=True,
+                    last_cpu_activity=last_cpu_activity,
+                    last_cpu_seconds=last_cpu_seconds,
+                )
+                if timed_out:
                     status = "timeout"
                     break
-                changed_fs = False
-                if change_watch:
+                if change_watch and not prepolled_change:
                     changed = api.WaitForSingleObject(change_watch, 0)
                     if changed == 0:
                         _checked(api.FindNextChangeNotification(change_watch))
@@ -1070,14 +1223,17 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                         changed_fs = True
                     elif changed != 258:
                         raise ctypes.WinError(ctypes.get_last_error())
-                io_changed = changed_fs or activity_output_size != last_activity_output_size
-                if io_changed:
+                io_changed = changed_fs or output_changed
+                if changed_fs:
                     last_io_activity = now
-                    last_activity_output_size = activity_output_size
-                need_cpu = (on_progress is not None and (changed_fs or now - last_progress_report >= 2.0)) or (
-                    change_watch and not io_changed and now - last_progress_report >= 2.0
+                report_due = on_progress is not None and (
+                    entered_grace or changed_fs or now - last_progress_report >= 2.0
                 )
+                stale_cpu_due = change_watch and not io_changed and now - last_progress_report >= 2.0
+                grace_cpu_due = active_grace_seconds > 0 and now - last_cpu_sample >= grace_cpu_interval
+                need_cpu = report_due or stale_cpu_due or grace_cpu_due
                 if need_cpu:
+                    last_cpu_sample = now
                     try:
                         _, cpu_seconds = _job_accounting(api, job)
                     except OSError:
@@ -1085,19 +1241,22 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                     if cpu_seconds - last_cpu_seconds >= 0.25:
                         last_cpu_seconds = cpu_seconds
                         last_cpu_activity = now
-                    last_progress_report = now
-                    if on_progress is not None:
-                        try:
-                            on_progress({
-                                "pid": int(process.pid),
-                                "cpuSeconds": round(cpu_seconds, 2),
-                                "fsChanges": fs_changes,
-                                "outputBytes": output_size,
-                                "elapsedSec": round(now - loop_started, 1),
-                                **({"zeroProgressWarning": True} if zero_progress_warned and fs_changes == 0 else {}),
-                            })
-                        except Exception:
-                            pass
+                    if report_due or stale_cpu_due:
+                        last_progress_report = now
+                    if report_due:
+                        if on_progress is not None:
+                            try:
+                                on_progress({
+                                    "pid": int(process.pid),
+                                    "cpuSeconds": round(cpu_seconds, 2),
+                                    "fsChanges": fs_changes,
+                                    "outputBytes": output_size,
+                                    "elapsedSec": round(now - loop_started, 1),
+                                    **({"zeroProgressWarning": True} if zero_progress_warned and fs_changes == 0 else {}),
+                                    **_grace_progress_fields(grace_active, hard_deadline, now),
+                                })
+                            except Exception:
+                                pass
                 if no_fs_change_timeout is not None and fs_changes == 0 and (now - loop_started) >= no_fs_change_timeout:
                     if not zero_progress_warned:
                         zero_progress_warned = True
@@ -1109,6 +1268,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                                     "outputBytes": output_size,
                                     "elapsedSec": round(now - loop_started, 1),
                                     "zeroProgressWarning": True,
+                                    **_grace_progress_fields(grace_active, hard_deadline, now),
                                 })
                             except Exception:
                                 pass
