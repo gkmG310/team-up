@@ -34,7 +34,7 @@ from .advisor import (
 from .quota_bridge import QuotaAndModelBridge
 from .review_committee import run_review_committee, select_review_roles, should_auto_review_turbo
 from .runtime import RuntimeAdapter, WorktreeHandle, _run_git, _strip_dot_slash, safe_remove_tree_no_follow
-from .store import StoreError, TeamUpStore
+from .store import DEFAULT_PER_ROLE_CONCURRENCY, StoreError, TeamUpStore
 from .telemetry import record_telemetry_event
 from .workers import (
     HostCliInfo,
@@ -466,7 +466,8 @@ class DispatchScheduler:
         advisor_timeout_sec: int = 60,
         review_runner: Callable[..., dict[str, Any]] | None = None,
         incarnation_id: str = "",
-        max_concurrency: int = 4,
+        max_concurrency: int = 12,
+        per_role_concurrency: int = DEFAULT_PER_ROLE_CONCURRENCY,
         fast_crash_window_sec: float = 600.0,
         fast_crash_threshold: int = 2,
         cooldown_sec: float = 900.0,
@@ -523,6 +524,7 @@ class DispatchScheduler:
         self._custom_review_runner = review_runner is not None
         self.incarnation_id = incarnation_id
         self.max_concurrency = max(1, int(max_concurrency))
+        self.per_role_concurrency = max(1, int(per_role_concurrency))
         self._fast_crash_window_sec = float(fast_crash_window_sec)
         self._fast_crash_threshold = max(1, int(fast_crash_threshold))
         self._cooldown_sec = float(cooldown_sec)
@@ -1122,6 +1124,7 @@ class DispatchScheduler:
                 role_priority=lambda r: priorities.get(r, (0.0, 90)),
                 incarnation_id=self.incarnation_id,
                 tx_fence=_claim_fence,
+                per_role_concurrency=self.per_role_concurrency,
             )
             if not job:
                 if fenced_stale["stale"]:

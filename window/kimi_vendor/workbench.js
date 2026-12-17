@@ -1123,10 +1123,16 @@
           };
         }
         const busyOther = globalRunningRoles?.[roleId];
+        const busyOtherItems = Array.isArray(busyOther?.items) ? busyOther.items : null;
+        const currentTaskRef = snapshot?.task?.id;
+        const hasOtherTask = busyOtherItems
+          ? busyOtherItems.some((item) => typeof item?.taskRef === "string" && item.taskRef && item.taskRef !== currentTaskRef)
+            && !busyOtherItems.some((item) => item?.taskRef === currentTaskRef)
+          : Boolean(busyOther && typeof busyOther.taskRef === "string" && busyOther.taskRef
+            && busyOther.taskRef !== currentTaskRef);
         if (roleId !== leadRole && !pool.terminal && !(roleRow && Number(roleRow.claimed || 0) > 0)
-            && activeLiveTaskRefs.has(snapshot?.task?.id)
-            && busyOther && typeof busyOther.taskRef === "string" && busyOther.taskRef
-            && busyOther.taskRef !== snapshot?.task?.id) {
+            && activeLiveTaskRefs.has(currentTaskRef)
+            && hasOtherTask) {
           return {
             statusKey: "executing",
             statusText: "执行他务",

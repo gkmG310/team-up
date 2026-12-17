@@ -29,6 +29,9 @@ from .artifacts import evaluate_artifact_acceptance, normalize_artifact_type, re
 from .runtime import ALLOWED_VERIFY_EXECUTABLES, LocalWorktreeRuntime, validate_verify_commands
 
 
+DEFAULT_PER_ROLE_CONCURRENCY = 4
+
+
 def _active_roles() -> tuple[str, ...]:
     return get_registry().valid_roles(include_disabled=False)
 
@@ -1806,18 +1809,26 @@ class TeamUpStore:
         role_priority: Callable[[str], tuple[Any, ...]] | None = None,
         incarnation_id: str = "",
         tx_fence: Callable[[], Any] | None = None,
+        per_role_concurrency: int = DEFAULT_PER_ROLE_CONCURRENCY,
     ) -> dict[str, Any] | None:
-        """Atomically pick one ready DAG task + best non-busy rotated role and start its dispatch."""
+        """Atomically pick one ready DAG task and the least-active eligible role."""
         now = utcnow()
         with self._tx() as (conn, pending):
             with (tx_fence() if tx_fence is not None else nullcontext(True)) as fence_ok:
                 if not fence_ok:
                     return None
-                busy_roles = {
-                    r["role"]
-                    for r in conn.execute("SELECT DISTINCT role FROM dispatches WHERE status IN ('running','verifying')").fetchall()
+                role_active_counts = {
+                    str(r["role"]): int(r["cnt"])
+                    for r in conn.execute(
+                        "SELECT role, COUNT(*) AS cnt FROM dispatches "
+                        "WHERE status IN ('running','verifying') GROUP BY role"
+                    ).fetchall()
                 }
-                free_roles = set(available_roles) - busy_roles
+                role_limit = max(1, int(per_role_concurrency))
+                free_roles = {
+                    r for r in available_roles
+                    if role_active_counts.get(r, 0) < role_limit
+                }
                 if not free_roles:
                     return None
                 return self._claim_next_dispatch_locked(
@@ -1826,6 +1837,7 @@ class TeamUpStore:
                     now=now,
                     available_roles=available_roles,
                     free_roles=free_roles,
+                    role_active_counts=role_active_counts,
                     role_priority=role_priority,
                     incarnation_id=incarnation_id,
                 )
@@ -1838,6 +1850,7 @@ class TeamUpStore:
         now: str,
         available_roles: set[str],
         free_roles: set[str],
+        role_active_counts: dict[str, int],
         role_priority: Callable[[str], tuple[Any, ...]] | None,
         incarnation_id: str,
     ) -> dict[str, Any] | None:
@@ -1924,7 +1937,9 @@ class TeamUpStore:
                             continue
                         pool = candidates
                     if role_priority:
-                        pool.sort(key=role_priority)
+                        pool.sort(key=lambda r: (role_active_counts.get(r, 0), role_priority(r)))
+                    else:
+                        pool.sort(key=lambda r: role_active_counts.get(r, 0))
                     chosen_role = pool[0]
 
                     next_attempt = int(task["attempt"]) + 1
@@ -5346,14 +5361,27 @@ class TeamUpStore:
                 })
             running_roles: dict[str, dict[str, Any]] = {}
             for d in conn.execute(
-                "SELECT d.role, d.card_id, d.status, r.task_ref FROM dispatches d "
-                "JOIN runs r ON r.run_id = d.run_id WHERE d.status IN ('running','verifying')"
+                "SELECT d.role, d.card_id, d.status, d.started_at, d.dispatch_id, r.task_ref FROM dispatches d "
+                "JOIN runs r ON r.run_id = d.run_id WHERE d.status IN ('running','verifying') "
+                "ORDER BY d.started_at ASC, d.dispatch_id ASC"
             ).fetchall():
-                running_roles[d["role"]] = {
+                item = {
                     "taskRef": d["task_ref"],
                     "cardId": d["card_id"],
                     "state": "verifying" if d["status"] == "verifying" else "executing",
                 }
+                role = str(d["role"])
+                if role not in running_roles:
+                    running_roles[role] = {
+                        **item,
+                        "count": 0,
+                        "maxConcurrency": DEFAULT_PER_ROLE_CONCURRENCY,
+                        "items": [],
+                    }
+                running_roles[role]["count"] += 1
+                running_roles[role]["items"].append(item)
+                if item["state"] == "verifying":
+                    running_roles[role]["state"] = "verifying"
             return active_tasks, running_roles
 
     @staticmethod
