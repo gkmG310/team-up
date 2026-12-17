@@ -684,7 +684,8 @@ class DispatchErrorTests(unittest.TestCase):
         self.assertNotIn("FIXTURE_TRUNC", out_trunc.stderr_tail)
         self.assertNotIn("FIXTURE_TRUNC", out_trunc.summary)
         self.assertEqual(out_trunc.reason_code, "headless_quota_exceeded")
-        self.assertIn('"status": 429', out_trunc.stderr_tail)
+        self.assertIn("[unparseable JSON diagnostic omitted]", out_trunc.stderr_tail)
+        self.assertNotIn('"status": 429', out_trunc.stderr_tail)
 
         # Truncated sensitive parent followed by untyped child dict must NOT leak child secret
         trunc_sensitive_child = b'{"credentials":[\n{"value":"FIXTURE_CHILD_TRUNC"}'
@@ -786,6 +787,195 @@ class DispatchErrorTests(unittest.TestCase):
                 card = self.store.get_run_detail(job["taskRef"])["cards"][0]
                 self.assertEqual(card["status"], "blocked_non_retryable")
                 self.assertEqual(card["reasonCode"], "readback_required_before_retry")
+
+    def test_codex_r7_p0_1_separate_classification_from_display(self):
+        leaves = (
+            '{"type":"fixture","value":"FIXTURE_123"}',
+            '{"status":"failed","value":"FIXTURE_123"}',
+        )
+        for stream in ("stdout", "stderr"):
+            for leaf in leaves:
+                for closed in (False, True):
+                    block = '{"credentials":[\n' + leaf + ("\n]}" if closed else "")
+                    with self.subTest(stream=stream, leaf=leaf, closed=closed):
+                        self.runner.side_effect = lambda *a, _b=block, _s=stream, **kw: WorkerErrorTests().run_cli(
+                            **{_s: _b.encode()}, exit_code=1,
+                        )
+                        job = self.claim()
+                        self.scheduler._execute_job(job, threading.Event())
+                        with self.store._read() as conn:
+                            row = conn.execute(
+                                "SELECT summary, stats_json FROM dispatches WHERE dispatch_id=?",
+                                (job["dispatchId"],),
+                            ).fetchone()
+                        inspect_blob = json.dumps(self.store.get_run_inspect(job["taskRef"]), ensure_ascii=False)
+                        error_detail = self.blocked_meta(job)["errorDetail"]
+                        stats = json.loads(row["stats_json"])
+                        tail = stats[f"{stream}Tail"]
+                        for blob in (row["summary"], row["stats_json"], inspect_blob, error_detail):
+                            self.assertNotIn("FIXTURE_123", blob)
+                        if closed:
+                            self.assertEqual(json.loads(tail)["credentials"], "[SECRET_REDACTED]")
+                        else:
+                            self.assertEqual(tail, "[unparseable JSON diagnostic omitted]")
+
+    def test_codex_r7_p0_2_decoded_json_pem_state_parity(self):
+        begin = "-----BEGIN PRIVATE KEY-----"
+        end = "-----END PRIVATE KEY-----"
+        frames_three = [
+            {"type": "text", "part": {"type": "text", "text": begin}},
+            {"type": "error", "message": "FIXTURE_123"},
+            {"type": "text", "part": {"type": "text", "text": end}},
+        ]
+        frames_two = [
+            {"type": "text", "part": {"type": "text", "text": begin}},
+            {"type": "error", "message": "FIXTURE_123"},
+        ]
+
+        def wire(frames, escaped):
+            lines = []
+            for frame in frames:
+                line = json.dumps(frame, separators=(",", ":"))
+                if escaped:
+                    line = line.replace("PRIVATE KEY", "PRIVATE\\u0020KEY")
+                lines.append(line)
+            return "\n".join(lines)
+
+        for label, frames in (("three_frame", frames_three), ("two_frame_eof", frames_two)):
+            plain_lines = wire(frames, False).split("\n")
+            escaped_lines = wire(frames, True).split("\n")
+            for plain_line, escaped_line in zip(plain_lines, escaped_lines):
+                self.assertEqual(json.loads(plain_line), json.loads(escaped_line))
+            for stream in ("stdout", "stderr"):
+                for escaped in (False, True):
+                    payload = wire(frames, escaped).encode()
+                    with self.subTest(label=label, stream=stream, escaped=escaped):
+                        self.runner.side_effect = lambda *a, _p=payload, _s=stream, **kw: WorkerErrorTests().run_cli(
+                            **{_s: _p}, exit_code=1,
+                        )
+                        job = self.claim("consult", attempts=1)
+                        self.scheduler._execute_job(job, threading.Event())
+                        with self.store._read() as conn:
+                            row = conn.execute(
+                                "SELECT summary, stats_json FROM dispatches WHERE dispatch_id=?",
+                                (job["dispatchId"],),
+                            ).fetchone()
+                        inspect_blob = json.dumps(self.store.get_run_inspect(job["taskRef"]), ensure_ascii=False)
+                        error_detail = self.blocked_meta(job)["errorDetail"]
+                        for blob in (row["summary"], row["stats_json"], inspect_blob, error_detail):
+                            self.assertNotIn("FIXTURE_123", blob)
+                        for blob in (row["summary"], row["stats_json"], error_detail):
+                            self.assertIn("[SECRET_REDACTED]", blob)
+                        self.store.cancel_run(job["taskRef"])
+
+    def test_codex_r7_p1_1_oversized_multiline_error_fail_closed(self):
+        def lines_obj(item_count):
+            return json.dumps({
+                "type": "error",
+                "status": 429,
+                "message": "busy",
+                "context": [f"item-{idx}" for idx in range(item_count)],
+            }, indent=2)
+
+        ok_lines = lines_obj(505)
+        bad_lines = lines_obj(506)
+        self.assertEqual(len(ok_lines.split("\n")), 512)
+        self.assertEqual(len(bad_lines.split("\n")), 513)
+
+        def chars_obj(target):
+            base = json.dumps({
+                "type": "error", "status": 429, "message": "busy", "context": "",
+            }, indent=2)
+            pad = target - len(base)
+            text = json.dumps({
+                "type": "error", "status": 429, "message": "busy", "context": "x" * pad,
+            }, indent=2)
+            self.assertEqual(len(text), target)
+            return text
+
+        ok_chars = chars_obj(65536)
+        bad_chars = chars_obj(65537)
+        context_first = json.dumps({
+            "type": "error",
+            "context": [f"item-{idx}" for idx in range(600)],
+            "status": 429,
+            "message": "busy",
+        }, indent=2)
+        self.assertGreater(len(context_first.split("\n")), 512)
+
+        cases = (
+            ("lines_512", ok_lines, "headless_quota_exceeded"),
+            ("lines_513", bad_lines, "headless_quota_exceeded"),
+            ("chars_65536", ok_chars, "headless_quota_exceeded"),
+            ("chars_65537", bad_chars, "headless_quota_exceeded"),
+            ("context_before_status", context_first, "headless_cli_failed"),
+        )
+        for name, text, expected_rc in cases:
+            payload = text.encode()
+            with self.subTest(case=name, kind="consult"):
+                self.runner.side_effect = lambda *a, _p=payload, **kw: WorkerErrorTests().run_cli(
+                    stderr=_p, exit_code=0,
+                )
+                job = self.claim("consult", attempts=1)
+                self.scheduler._execute_job(job, threading.Event())
+                card = self.store.get_run_detail(job["taskRef"])["cards"][0]
+                self.assertNotIn(card["status"], ("passed", "completed"))
+                self.assertEqual(card["reasonCode"], expected_rc)
+                self.store.cancel_run(job["taskRef"])
+            with self.subTest(case=name, kind="controlled_op"):
+                self.runner.side_effect = lambda *a, _p=payload, **kw: WorkerErrorTests().run_cli(
+                    stderr=_p, exit_code=0,
+                )
+                job_op = self.claim("controlled_op", attempts=3)
+                self.scheduler._execute_job(job_op, threading.Event())
+                card_op = self.store.get_run_detail(job_op["taskRef"])["cards"][0]
+                self.assertEqual(card_op["status"], "blocked_non_retryable")
+                self.assertEqual(card_op["reasonCode"], "readback_required_before_retry")
+
+        oversized_tool = json.dumps({
+            "type": "tool_result",
+            "context": [f"item-{idx}" for idx in range(600)],
+        }, indent=2)
+        self.assertGreater(len(oversized_tool.split("\n")), 512)
+        out_tool = WorkerErrorTests().run_cli(stderr=oversized_tool.encode(), exit_code=0)
+        self.assertTrue(out_tool.completed)
+        self.assertEqual(out_tool.reason_code, "completed")
+        self.assertEqual(out_tool.stderr_tail, "[unparseable JSON diagnostic omitted]")
+
+    def test_codex_r7_p1_2_truncated_block_signal_survives_trailing_log(self):
+        prefix = '{\n"key": "incomplete"\n{"type":"error","status":429,"message":"busy"}\n'
+        for trailing in ("[WARN] Retrying later", "log end"):
+            payload = (prefix + trailing).encode()
+            with self.subTest(trailing=trailing, kind="consult"):
+                self.runner.side_effect = lambda *a, _p=payload, **kw: WorkerErrorTests().run_cli(
+                    stderr=_p, exit_code=0,
+                )
+                job = self.claim("consult", attempts=1)
+                self.scheduler._execute_job(job, threading.Event())
+                card = self.store.get_run_detail(job["taskRef"])["cards"][0]
+                self.assertEqual((card["status"], card["attempt"]), ("queued", 0))
+                self.assertEqual(card["reasonCode"], "headless_quota_exceeded")
+                self.store.cancel_run(job["taskRef"])
+            with self.subTest(trailing=trailing, kind="controlled_op"):
+                self.runner.side_effect = lambda *a, _p=payload, **kw: WorkerErrorTests().run_cli(
+                    stderr=_p, exit_code=0,
+                )
+                job_op = self.claim("controlled_op", attempts=3)
+                self.scheduler._execute_job(job_op, threading.Event())
+                card_op = self.store.get_run_detail(job_op["taskRef"])["cards"][0]
+                self.assertEqual(card_op["status"], "blocked_non_retryable")
+                self.assertEqual(card_op["reasonCode"], "readback_required_before_retry")
+                with self.store._read() as conn:
+                    stats_json = conn.execute(
+                        "SELECT stats_json FROM dispatches WHERE dispatch_id=?",
+                        (job_op["dispatchId"],),
+                    ).fetchone()["stats_json"]
+                self.assertNotIn("incomplete", stats_json)
+                self.assertNotIn('"status": 429', stats_json)
+                self.assertEqual(
+                    json.loads(stats_json)["stderrTail"],
+                    "[unparseable JSON diagnostic omitted]",
+                )
 
     def test_quota_refunds_switches_role_and_clears_detail_on_success(self):
         job = self.claim()

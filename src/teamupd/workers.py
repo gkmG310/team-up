@@ -824,6 +824,19 @@ _HTTP_STATUS_TEXT_RE = re.compile(
     r"\b403\s+forbidden\b|\b401\s+unauthorized\b|\b429\s+too\s+many\s+requests\b",
     re.I,
 )
+_OVERSIZED_STATUS_FIELD_RE = re.compile(
+    r'"(?:status|statusCode|status_code|httpStatus|http_status|code|errorCode|error_code)"'
+    r'\s*:\s*"?(429|401|403)(?![0-9])',
+    re.I,
+)
+_OVERSIZED_RETRY_AFTER_RE = re.compile(
+    r'"(?:retryAfterMs|retry_after_ms)"\s*:\s*"?([0-9]{1,15})(?![0-9])',
+    re.I,
+)
+_OVERSIZED_TOOL_TYPE_RE = re.compile(
+    r'"type"\s*:\s*"(?:' + "|".join(re.escape(t) for t in _TOOL_EVENT_TYPES) + r')"',
+    re.I,
+)
 
 
 def _head_tail_truncate(text: str, limit: int) -> str:
@@ -1002,6 +1015,82 @@ def _advance_pem_state_light(line: str, in_pem: bool) -> bool:
     return False
 
 
+def _advance_pem_state_from_obj(value: Any, in_pem: bool, *, _depth: int = 0) -> bool:
+    """Advance cross-frame PEM state from decoded JSON leaves (including nested JSON strings)."""
+    if isinstance(value, dict):
+        for item in value.values():
+            in_pem = _advance_pem_state_from_obj(item, in_pem, _depth=_depth + 1)
+        return in_pem
+    if isinstance(value, list):
+        for item in value:
+            in_pem = _advance_pem_state_from_obj(item, in_pem, _depth=_depth + 1)
+        return in_pem
+    if not isinstance(value, str):
+        return in_pem
+    text = value
+    # Fast path: markers always contain the literal word PRIVATE (even when spaces are \u0020-escaped
+    # outside nested JSON); no marker means in_pem stays unchanged and no regex needs to run.
+    if "PRIVATE" not in text and "\\u" not in text:
+        return in_pem
+    stripped = text.strip()
+    if _depth < 6 and len(stripped) <= _REDACT_INPUT_LIMIT and (
+        (stripped.startswith("{") and stripped.endswith("}"))
+        or (stripped.startswith("[") and stripped.endswith("]"))
+    ):
+        try:
+            nested = json.loads(stripped)
+        except ValueError:
+            nested = None
+        if isinstance(nested, (dict, list)):
+            return _advance_pem_state_from_obj(nested, in_pem, _depth=_depth + 1)
+    if "PRIVATE KEY" not in text:
+        return in_pem
+    for line in text.split("\n"):
+        in_pem = _advance_pem_state_light(line, in_pem)
+    return in_pem
+
+
+def _signal_from_provider_info(info: dict[str, Any]) -> dict[str, Any] | None:
+    if _provider_error_strength(info) < 2:
+        return None
+    signal: dict[str, Any] = {"type": "error"}
+    status_code = info.get("status_code")
+    if status_code is not None:
+        signal["status"] = status_code
+    retry_after_ms = info.get("retry_after_ms")
+    if retry_after_ms is not None:
+        signal["retryAfterMs"] = retry_after_ms
+    semantic_text = str(info.get("semantic_text") or "")
+    quota_hit = status_code == 429 or bool(_QUOTA_ERROR.search(semantic_text))
+    auth_hit = status_code in (401, 403) or bool(_AUTH_ERROR.search(semantic_text))
+    if quota_hit:
+        signal["code"] = "rate_limit_exceeded"
+    elif auth_hit:
+        signal["code"] = "invalid_api_key"
+    return signal
+
+
+def _signal_from_oversized_prefix(head_sample: str) -> dict[str, Any] | None:
+    status_match = _OVERSIZED_STATUS_FIELD_RE.search(head_sample)
+    signal: dict[str, Any] = {"type": "error"}
+    if status_match is not None:
+        signal["status"] = int(status_match.group(1))
+        retry_match = _OVERSIZED_RETRY_AFTER_RE.search(head_sample)
+        if retry_match is not None:
+            retry_ms = int(retry_match.group(1))
+            if 0 < retry_ms <= 10**15:
+                signal["retryAfterMs"] = retry_ms
+        signal["code"] = "rate_limit_exceeded" if signal["status"] == 429 else "invalid_api_key"
+        return signal
+    if _QUOTA_ERROR.search(head_sample):
+        signal["code"] = "rate_limit_exceeded"
+        return signal
+    if _AUTH_ERROR.search(head_sample):
+        signal["code"] = "invalid_api_key"
+        return signal
+    return None
+
+
 def _iter_stream_frames(text: str, *, complete: bool = True):
     """Yield `(kind, value, pem_before)` logical frames from complete or historical streams."""
     lines = text.split("\n") if complete else _diagnostic_lines_from_tail(text)
@@ -1013,7 +1102,6 @@ def _iter_stream_frames(text: str, *, complete: bool = True):
         if not line or line.startswith(("at ", "Traceback (", 'File "')):
             continue
         pem_before = pem_light
-        pem_light = _advance_pem_state_light(line, pem_light)
 
         if line.startswith("{") or (line.startswith("[") and not pem_before):
             try:
@@ -1021,8 +1109,11 @@ def _iter_stream_frames(text: str, *, complete: bool = True):
             except ValueError:
                 candidate = None
             if isinstance(candidate, dict) or (isinstance(candidate, list) and not pem_before):
+                pem_light = _advance_pem_state_from_obj(candidate, pem_before)
                 yield "json", candidate, pem_before
                 continue
+
+        pem_light = _advance_pem_state_light(line, pem_light)
 
         if not pem_before and line.startswith(("{", "[")):
             depth, in_string, escape = _scan_json_struct(line)
@@ -1037,6 +1128,7 @@ def _iter_stream_frames(text: str, *, complete: bool = True):
                 collected_chars > _MULTILINE_JSON_MAX_CHARS
                 or collected_line_count > _MULTILINE_JSON_MAX_LINES
             )
+            oversized_head = "\n".join(collected[:32])[:4096] if oversized else ""
             if oversized:
                 collected = []
             while depth > 0 and idx < len(lines):
@@ -1054,51 +1146,61 @@ def _iter_stream_frames(text: str, *, complete: bool = True):
                         or collected_line_count > _MULTILINE_JSON_MAX_LINES
                     ):
                         oversized = True
+                        oversized_head = "\n".join(collected[:32])[:4096]
                         collected = []
                 depth, in_string, escape = _scan_json_struct(
                     next_line, depth, in_string, escape,
                 )
 
-            if not oversized:
-                try:
-                    block_obj = json.loads("\n".join(collected))
-                except ValueError:
-                    block_obj = None
-                if isinstance(block_obj, (dict, list)):
-                    yield "json", block_obj, pem_before
-                    continue
-
-                def _is_standalone_event_dict_line(raw_part: str) -> bool:
-                    s = raw_part.strip()
-                    if not s.startswith("{"):
-                        return False
-                    try:
-                        obj = json.loads(s)
-                    except ValueError:
-                        return False
-                    if not isinstance(obj, dict):
-                        return False
-                    ev_t = obj.get("type")
-                    if isinstance(ev_t, str) and ev_t.strip():
-                        return True
-                    return bool(_extract_provider_error_info([(obj, False)])["found"])
-
-                recovery_start = next((
-                    k for k in range(1, len(collected))
-                    if all(_is_standalone_event_dict_line(part) for part in collected[k:])
-                ), None)
-                if recovery_start is not None:
+            if oversized:
+                if _OVERSIZED_TOOL_TYPE_RE.search(oversized_head):
                     yield "unparseable", None, pem_before
-                    recovery_pem = pem_before
-                    for part in collected[:recovery_start]:
-                        recovery_pem = _advance_pem_state_light(part, recovery_pem)
-                    for part in collected[recovery_start:]:
-                        part_pem_before = recovery_pem
-                        recovery_pem = _advance_pem_state_light(part, recovery_pem)
-                        yield "json", json.loads(part), part_pem_before
                     continue
+                oversized_signal = _signal_from_oversized_prefix(oversized_head)
+                if oversized_signal is not None:
+                    yield "unparseable", None, pem_before
+                    yield "signal", oversized_signal, pem_before
+                    continue
+                if line.startswith("{"):
+                    yield "oversized_error", None, pem_before
+                else:
+                    yield "unparseable", None, pem_before
+                continue
 
+            try:
+                block_obj = json.loads("\n".join(collected))
+            except ValueError:
+                block_obj = None
+            if isinstance(block_obj, (dict, list)):
+                pem_light = _advance_pem_state_from_obj(block_obj, pem_before)
+                yield "json", block_obj, pem_before
+                continue
+
+            # Corrupted/EOF-truncated block: never recover ambiguous child fields for display/outlets.
             yield "unparseable", None, pem_before
+            recovery_pem = pem_before
+            for part_idx, part in enumerate(collected):
+                candidate_line = part.strip()
+                candidate_obj: dict[str, Any] | list[Any] | None = None
+                if candidate_line.startswith(("{", "[")):
+                    try:
+                        parsed_part = json.loads(candidate_line)
+                    except ValueError:
+                        parsed_part = None
+                    if isinstance(parsed_part, (dict, list)):
+                        candidate_obj = parsed_part
+                if candidate_obj is None:
+                    recovery_pem = _advance_pem_state_light(part, recovery_pem)
+                    continue
+                recovery_pem = _advance_pem_state_from_obj(candidate_obj, recovery_pem)
+                if part_idx == 0 or not isinstance(candidate_obj, dict):
+                    continue
+                signal = _signal_from_provider_info(
+                    _extract_provider_error_info([(candidate_obj, False)]),
+                )
+                if signal is not None:
+                    yield "signal", signal, pem_before
+            pem_light = recovery_pem
             continue
 
         yield "plain", line, pem_before
@@ -1111,6 +1213,8 @@ def _redacted_stream_tail(raw_bytes: bytes) -> str:
     units: deque[tuple[str, Any, bool, int]] = deque()
     window_chars = 0
     for kind, value, pem_before in _iter_stream_frames(text, complete=True):
+        if kind == "signal":
+            continue
         if kind == "json":
             cost = len(json.dumps(value, ensure_ascii=False)) + 1
         elif kind == "plain":
@@ -1152,7 +1256,7 @@ def _redacted_stream_tail(raw_bytes: bytes) -> str:
                 _mask_previous_text_frames()
             entries.append([redacted_obj, True])
             continue
-        if kind == "unparseable":
+        if kind in ("unparseable", "oversized_error"):
             entries.append([_UNPARSEABLE_JSON_MARKER, False])
             continue
         redacted_line, unmatched_end = _redact_text_with_pem_state(value, pem_state)
@@ -1414,19 +1518,27 @@ def _is_non_error_log_line(line: str) -> bool:
     ) is not None
 
 
-def _split_stream_lines(tail: str, *, complete: bool = False) -> tuple[list[Any], list[str]]:
-    """Separate logical provider events from filtered plain diagnostic text."""
+def _split_stream_frames(tail: str, *, complete: bool = False) -> tuple[list[Any], list[str], bool]:
     parsed_events: list[Any] = []
     plain_lines: list[str] = []
+    has_oversized_error = False
     for kind, value, pem_before in _iter_stream_frames(tail, complete=complete):
-        if kind == "json" and isinstance(value, dict):
+        if kind in ("json", "signal") and isinstance(value, dict):
             parsed_events.append((value, pem_before))
+        elif kind == "oversized_error":
+            has_oversized_error = True
         elif (
             kind == "plain"
             and not _is_non_error_log_line(value)
             and not re.search(r'["\]]\s*[}\]]+\s*$', value)
         ):
             plain_lines.append(value)
+    return parsed_events, plain_lines, has_oversized_error
+
+
+def _split_stream_lines(tail: str, *, complete: bool = False) -> tuple[list[Any], list[str]]:
+    """Separate logical provider events from filtered plain diagnostic text."""
+    parsed_events, plain_lines, _ = _split_stream_frames(tail, complete=complete)
     return parsed_events, plain_lines
 
 
@@ -1992,10 +2104,10 @@ def run_worker_cli(
             forward_bytes=0, attempted_forward_bytes=attempted_fwd, transmitted_prompt="", usage_records=usage_records,
         )
 
-    stdout_events, stdout_plain = _split_stream_lines(
+    stdout_events, stdout_plain, stdout_oversized_error = _split_stream_frames(
         stdout_bytes.decode("utf-8", errors="replace"), complete=True,
     )
-    stderr_events, stderr_plain = _split_stream_lines(
+    stderr_events, stderr_plain, stderr_oversized_error = _split_stream_frames(
         stderr_bytes.decode("utf-8", errors="replace"), complete=True,
     )
     raw_events = stdout_events
@@ -2010,9 +2122,14 @@ def run_worker_cli(
         and (
             _extract_provider_error_info(stderr_events)["found"]
             or stderr_plain_failure in ("headless_quota_exceeded", "headless_auth_failed")
+            or stderr_oversized_error
         )
     )
-    if exit_code != 0 or ((raw_events or early_stopped) and not parsed_ok) or stderr_has_authoritative_error:
+    if (
+        exit_code != 0
+        or ((raw_events or early_stopped or stdout_oversized_error) and not parsed_ok)
+        or stderr_has_authoritative_error
+    ):
         err_info = _pick_authoritative_error_info(stdout_events, stderr_events)
         diag_parts = [err_info["semantic_text"], "\n".join(stdout_plain), "\n".join(stderr_plain)]
         combined_low = "\n".join(p for p in diag_parts if p).lower()
