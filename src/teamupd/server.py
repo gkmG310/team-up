@@ -1589,6 +1589,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/ops/credential-dialog":
             pool = None
+            rejected_401_digest: str | None = None
             if (
                 isinstance(body, dict)
                 and str(body.get("role") or "").strip().lower() == "kimicode"
@@ -1596,33 +1597,54 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 and isinstance(body.get("poolId"), str)
             ):
                 try:
-                    peek_fn = getattr(self.app.quota_bridge, "peek_cached_quota_pools", None)
-                    if callable(peek_fn):
-                        snap = peek_fn()
+                    peek_snap_fn = getattr(self.app.quota_bridge, "peek_cached_quota_snapshot", None)
+                    if callable(peek_snap_fn):
+                        snap, snap_meta = peek_snap_fn()
                     else:
-                        snap = self.app.quota_bridge.get_quota_pools(force_refresh=False)
+                        peek_fn = getattr(self.app.quota_bridge, "peek_cached_quota_pools", None)
+                        snap = peek_fn() if callable(peek_fn) else self.app.quota_bridge.get_quota_pools(force_refresh=False)
+                        snap_meta = {}
                     cache_meta = snap.get("cache") if isinstance(snap, dict) and isinstance(snap.get("cache"), dict) else {}
                     if not cache_meta.get("stale"):
                         pools = snap.get("pools") if isinstance(snap, dict) else None
                         candidate = pools.get(body.get("poolId")) if isinstance(pools, dict) else None
                         if isinstance(candidate, dict):
                             pool = candidate
+                            raw_digest = snap_meta.get("kimi_401_digest") if isinstance(snap_meta, dict) else None
+                            if isinstance(raw_digest, str):
+                                rejected_401_digest = raw_digest
                 except Exception:
                     pool = None
-            status, payload = self.app.kimi_renewal.handle_post(body, current_pool=pool)
+                    rejected_401_digest = None
+            status, payload = self.app.kimi_renewal.handle_post(
+                body,
+                current_pool=pool,
+                rejected_401_digest=rejected_401_digest,
+            )
             self._send_json(payload, status=status, close=is_cli or status in (400, 413))
             return
 
         if path == "/api/quota-pools/refresh":
             roles = body.get("roles") if isinstance(body.get("roles"), list) else None
             # Keep full pool map in response so excluding kimicode from auto-renew never removes the Kimi card from UI.
-            data = self.app.quota_bridge.get_quota_pools(force_refresh=True)
+            read_meta_fn = getattr(self.app.quota_bridge, "get_quota_pools_with_meta", None)
+            if callable(read_meta_fn):
+                data, refresh_meta = read_meta_fn(force_refresh=True)
+            else:
+                data = self.app.quota_bridge.get_quota_pools(force_refresh=True)
+                refresh_meta = {}
+            superseded = bool(isinstance(refresh_meta, dict) and refresh_meta.get("superseded"))
             include_kimi = (roles is None) or ("kimicode" in {str(r).strip().lower() for r in roles})
-            if include_kimi:
+            if not superseded and include_kimi:
                 maybe_auto = getattr(self.app.kimi_renewal, "maybe_auto_renew", None)
-                renewal = maybe_auto(data) if callable(maybe_auto) else None
-                if renewal:
-                    data["kimiRenewal"] = renewal
+                if callable(maybe_auto):
+                    raw_digest = refresh_meta.get("kimi_401_digest") if isinstance(refresh_meta, dict) else None
+                    renewal = maybe_auto(
+                        data,
+                        rejected_401_digest=raw_digest if isinstance(raw_digest, str) else None,
+                    )
+                    if renewal:
+                        data["kimiRenewal"] = renewal
             data["serverEpoch"] = self.app.server_epoch
             self._send_json(data, close=is_cli)
             return

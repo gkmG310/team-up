@@ -299,7 +299,9 @@ class KimiRenewalManagerTests(unittest.TestCase):
         body = {"role": "kimicode", "poolId": self.pool_id, "region": "mainland-cn"}
 
         status, payload = manager.handle_post(
-            body, current_pool={"errorNote": "credential_rejected_401"}
+            body,
+            current_pool={"errorNote": "credential_rejected_401"},
+            rejected_401_digest=expected_digest,
         )
         self.assertEqual((status, payload["state"]), (202, "active"))
         receipt = payload["loginReceipt"]
@@ -675,28 +677,28 @@ class KimiRenewalManagerTests(unittest.TestCase):
         manager._confirmation["expires"] = 0.0
 
         with patch.object(kimi_renewal, "due_for_renewal", return_value=False) as due:
-            failed = manager.maybe_auto_renew(snap)
+            failed = manager.maybe_auto_renew(snap, rejected_401_digest=digest)
             self.assertEqual((failed["mode"], failed["poolId"], failed["state"], failed["errorCode"]),
                              ("renew", self.pool_id, "failed", "kimi_renewal_required"))
             due.assert_called_once()
             due.assert_called_with(profile, force_on_401=True)
         self.assertEqual(calls, [])
 
-        active = manager.maybe_auto_renew(snap)
+        active = manager.maybe_auto_renew(snap, rejected_401_digest=digest)
         self.assertTrue(started.wait(timeout=2))
         self.assertEqual(active["state"], "active")
         self.assertEqual(active["mode"], "renew")
         self.assertEqual(calls[0]["force_on_401"], True)
         self.assertEqual(calls[0]["expected_digest"], digest)
         # Active renew is reused idempotently.
-        again = manager.maybe_auto_renew(snap)
+        again = manager.maybe_auto_renew(snap, rejected_401_digest=digest)
         self.assertEqual(again["loginReceipt"], active["loginReceipt"])
         self.assertEqual(len(calls), 1)
         finish.set()
         receipt = active["loginReceipt"]
         self.assertTrue(_wait_for(lambda: manager.handle_get(receipt)[1]["state"] == "completed"))
         # Cooldown suppresses immediate re-launch even after completion.
-        self.assertIsNone(manager.maybe_auto_renew(snap))
+        self.assertIsNone(manager.maybe_auto_renew(snap, rejected_401_digest=digest))
         self.assertEqual(len(calls), 1)
 
     def test_stop_sets_event_used_as_cancelled(self) -> None:
@@ -1402,6 +1404,335 @@ class KimiRenewalAdversarialRegressionTests(unittest.TestCase):
             self.assertEqual(st_kimi, 200)
             self.assertEqual(data_kimi.get("kimiRenewal", {}).get("state"), "active")
             self.assertTrue(_wait_for(lambda: len(auto_calls) == 1))
+
+    def test_codex_r1_p1_stale_401_never_force_renews_replacement_credential_b(self) -> None:
+        from trisession import quota_pool
+
+        # Credential A has a future expiry, but the usage API rejects it with 401.
+        _write_credential(
+            self.home,
+            expires_at=time.time() + 3600,
+            access="cred-a-access",
+            refresh="cred-a-refresh",
+        )
+        profile = kimi_renewal.managed_profile(self.home)
+        digest_a = kimi_renewal.credential_digest(profile)
+        cc_dir = self.home / ".cc-switch"
+        cc_dir.mkdir(parents=True, exist_ok=True)
+
+        def fake_401_fetcher(url: str, *, method="GET", headers=None, body=None, timeout=5.0):
+            if "kimi.com" in url or "kimi.ai" in url:
+                return 401, {}, b'{"error":"unauthorized"}'
+            return 200, {}, b"{}"
+
+        quota_pool.clear_quota_pool_cache()
+        self.addCleanup(quota_pool.clear_quota_pool_cache)
+        internal_meta: dict[str, object] = {}
+        with (
+            patch.object(Path, "home", return_value=self.home),
+            patch("trisession.quota_pool.cc_switch_engine.default_cc_switch_dir", return_value=cc_dir),
+        ):
+            snap_a = quota_pool.read_quota_pools(
+                cc_dir,
+                force_refresh=True,
+                http_fetcher=fake_401_fetcher,
+                internal_meta=internal_meta,
+            )
+
+        pool_a = snap_a["pools"][self.pool_id]
+        self.assertEqual(pool_a["status"], "refresh_pending")
+        self.assertEqual(pool_a["errorNote"], "credential_rejected_401")
+        # Fingerprint stays strictly internal and never leaks into the public snapshot.
+        self.assertEqual(internal_meta.get("kimi_401_digest"), digest_a)
+        self.assertNotIn(digest_a, json.dumps(snap_a, ensure_ascii=False))
+
+        # Another process replaces Credential A with fresh Credential B before renewal starts.
+        _write_credential(
+            self.home,
+            expires_at=time.time() + 3600,
+            access="cred-b-access",
+            refresh="cred-b-refresh",
+        )
+        digest_b = kimi_renewal.credential_digest(profile)
+        self.assertNotEqual(digest_a, digest_b)
+
+        login_calls: list[dict] = []
+
+        def forbid_login(*_args, **kwargs):
+            login_calls.append(kwargs)
+            return True
+
+        mgr = KimiRenewalManager(
+            home_dir=self.home,
+            cc_switch_dir=cc_dir,
+            cli_resolver=lambda: str(self.home / "kimi.exe"),
+            run_login_fn=forbid_login,
+            platform_supported=True,
+        )
+        self.addCleanup(mgr.stop)
+
+        # Manual renewal bound to A's 401 digest must reject rather than force-renewing B.
+        status_manual, body_manual = mgr.handle_post(
+            {"role": "kimicode", "poolId": self.pool_id, "mode": "renew"},
+            current_pool=pool_a,
+            rejected_401_digest=digest_a,
+        )
+        self.assertEqual(status_manual, 409)
+        self.assertEqual(body_manual["code"], "kimi_credential_changed")
+        self.assertEqual(login_calls, [])
+
+        # Missing 401 digest also fails closed and never force-renews B.
+        status_missing, body_missing = mgr.handle_post(
+            {"role": "kimicode", "poolId": self.pool_id, "mode": "renew"},
+            current_pool=pool_a,
+            rejected_401_digest=None,
+        )
+        self.assertEqual(status_missing, 409)
+        self.assertEqual(body_missing["code"], "kimi_credential_changed")
+        self.assertEqual(login_calls, [])
+
+        # Automatic renewal bound to A's 401 digest must ignore B without burning cooldown.
+        self.assertIsNone(mgr.maybe_auto_renew(snap_a, rejected_401_digest=digest_a))
+        self.assertEqual(login_calls, [])
+        self.assertEqual(mgr._auto_last_attempt, -float("inf"))
+
+        # End-to-end HTTP POST /api/ops/credential-dialog through QuotaAndModelBridge also blocks B.
+        class _Static401Prov:
+            name = "static_401"
+
+            def is_available(self) -> bool:
+                return True
+
+            def read_quota_pools_with_meta(self, *, force_refresh: bool = False):
+                return snap_a, {"kimi_401_digest": digest_a}
+
+            def read_quota_pools(self, *, force_refresh: bool = False):
+                return snap_a
+
+            def probe_models(self):
+                return {"ok": True, "roles": {}}
+
+        bridge = QuotaAndModelBridge(provider=_Static401Prov())
+        bridge.get_quota_pools_with_meta(force_refresh=True)
+        store = TeamUpStore(self.home.parent / "p1_teamup.db")
+        runtime = Mock()
+        runtime.name = "local_worktree"
+        scheduler = DispatchScheduler(store=store, runtime=runtime, data_root=self.home.parent / "p1_data")
+        self.addCleanup(scheduler.stop)
+        app = TeamUpApp(
+            store=store,
+            runtime=runtime,
+            scheduler=scheduler,
+            quota_bridge=bridge,
+            static_dir=ROOT / "window" / "kimi_vendor",
+            port=0,
+            enable_local_lead_cli=False,
+            kimi_renewal_manager=mgr,
+        )
+        server = TeamUpHTTPServer(("127.0.0.1", 0), app)
+        port = server.server_address[1]
+        app.port = port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(timeout=2)))
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            payload = json.dumps({"role": "kimicode", "poolId": self.pool_id, "mode": "renew"}).encode("utf-8")
+            conn.request(
+                "POST",
+                "/api/ops/credential-dialog",
+                body=payload,
+                headers={
+                    "Host": f"127.0.0.1:{port}",
+                    "Origin": f"http://127.0.0.1:{port}",
+                    "Sec-Fetch-Site": "same-origin",
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(payload)),
+                },
+            )
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+        finally:
+            conn.close()
+        self.assertEqual(resp.status, 409)
+        self.assertEqual(body["code"], "kimi_credential_changed")
+        self.assertEqual(login_calls, [])
+
+    def test_codex_r1_p2_concurrent_forced_refreshes_keep_newer_result_and_suppress_superseded_auto_renew(self) -> None:
+        profile = kimi_renewal.managed_profile(self.home)
+        digest_a = kimi_renewal.credential_digest(profile)
+        stale_401_snap = {
+            "ok": True,
+            "bindings": {"kimicode": self.pool_id},
+            "pools": {
+                self.pool_id: {
+                    "id": self.pool_id,
+                    "provider": "kimi_official",
+                    "reauthRole": "kimicode",
+                    "reauthRegion": "mainland-cn",
+                    "status": "refresh_pending",
+                    "errorNote": "credential_rejected_401",
+                    "subPools": [],
+                }
+            },
+            "cache": {"stale": False},
+        }
+        newer_ok_snap = {
+            "ok": True,
+            "bindings": {"kimicode": self.pool_id},
+            "pools": {
+                self.pool_id: {
+                    "id": self.pool_id,
+                    "provider": "kimi_official",
+                    "reauthRole": "kimicode",
+                    "reauthRegion": "mainland-cn",
+                    "status": "ok",
+                    "errorNote": "",
+                    "subPools": [{"name": "5 小时额度", "pct": 88.0}],
+                }
+            },
+            "cache": {"stale": False},
+        }
+
+        # Case 1: Older forced refresh finishes with stale 401 AFTER newer forced refresh succeeded ->
+        # newer snapshot stays authoritative and superseded older refresh cannot trigger auto-renew.
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        self.addCleanup(release_first.set)
+        seq_lock = threading.Lock()
+        call_num = {"n": 0}
+
+        class _RacingProv:
+            name = "racing"
+
+            def __init__(self, first_raises: bool = False) -> None:
+                self.first_raises = first_raises
+
+            def is_available(self) -> bool:
+                return True
+
+            def read_quota_pools_with_meta(self, *, force_refresh: bool = False):
+                with seq_lock:
+                    call_num["n"] += 1
+                    mine = call_num["n"]
+                if mine == 1:
+                    first_entered.set()
+                    release_first.wait(timeout=5.0)
+                    if self.first_raises:
+                        raise RuntimeError("stale_network_error")
+                    return stale_401_snap, {"kimi_401_digest": digest_a}
+                return newer_ok_snap, {"kimi_401_digest": None}
+
+            def read_quota_pools(self, *, force_refresh: bool = False):
+                return self.read_quota_pools_with_meta(force_refresh=force_refresh)[0]
+
+            def probe_models(self):
+                return {"ok": True, "roles": {}}
+
+        bridge = QuotaAndModelBridge(provider=_RacingProv(first_raises=False))
+        auto_calls: list[str] = []
+        mgr = KimiRenewalManager(
+            home_dir=self.home,
+            cli_resolver=lambda: str(self.home / "kimi.exe"),
+            run_login_fn=lambda *a, **kw: (auto_calls.append("run"), True)[1],
+            platform_supported=True,
+        )
+        self.addCleanup(mgr.stop)
+        store = TeamUpStore(self.home.parent / "p2_teamup.db")
+        runtime = Mock()
+        runtime.name = "local_worktree"
+        scheduler = DispatchScheduler(store=store, runtime=runtime, data_root=self.home.parent / "p2_data")
+        self.addCleanup(scheduler.stop)
+        app = TeamUpApp(
+            store=store,
+            runtime=runtime,
+            scheduler=scheduler,
+            quota_bridge=bridge,
+            static_dir=ROOT / "window" / "kimi_vendor",
+            port=0,
+            enable_local_lead_cli=False,
+            kimi_renewal_manager=mgr,
+        )
+        server = TeamUpHTTPServer(("127.0.0.1", 0), app)
+        port = server.server_address[1]
+        app.port = port
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), srv_thread.join(timeout=2)))
+
+        def post_refresh():
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=6)
+            try:
+                payload = b"{}"
+                conn.request(
+                    "POST",
+                    "/api/quota-pools/refresh",
+                    body=payload,
+                    headers={
+                        "Host": f"127.0.0.1:{port}",
+                        "Origin": f"http://127.0.0.1:{port}",
+                        "Sec-Fetch-Site": "same-origin",
+                        "Content-Type": "application/json",
+                        "Content-Length": str(len(payload)),
+                    },
+                )
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+
+        older_res: list[tuple[int, dict]] = []
+        t_old = threading.Thread(target=lambda: older_res.append(post_refresh()), daemon=True)
+        t_old.start()
+        self.assertTrue(first_entered.wait(timeout=2.0))
+
+        # Newer refresh completes first with status="ok".
+        st_new, data_new = post_refresh()
+        self.assertEqual(st_new, 200)
+        self.assertEqual(data_new["pools"][self.pool_id]["status"], "ok")
+        self.assertNotIn("kimiRenewal", data_new)
+
+        # Now release older refresh (which returns a stale 401).
+        release_first.set()
+        t_old.join(timeout=4.0)
+        self.assertEqual(len(older_res), 1)
+        st_old, data_old = older_res[0]
+        self.assertEqual(st_old, 200)
+        self.assertEqual(data_old["pools"][self.pool_id]["status"], "ok")
+        self.assertNotIn("kimiRenewal", data_old)
+        self.assertEqual(auto_calls, [])
+
+        # Bridge cache still holds the newer "ok" snapshot with no stale 401 digest.
+        cached_snap, cached_meta = bridge.peek_cached_quota_snapshot()
+        self.assertEqual(cached_snap["pools"][self.pool_id]["status"], "ok")
+        self.assertIsNone(cached_meta.get("kimi_401_digest"))
+
+        # Case 2: Older forced refresh raises an exception after newer forced refresh succeeded ->
+        # newer snapshot must NOT be overwritten with a degraded error payload.
+        first_entered.clear()
+        release_first.clear()
+        call_num["n"] = 0
+        bridge_err = QuotaAndModelBridge(provider=_RacingProv(first_raises=True))
+        err_holder: list[tuple[dict, dict]] = []
+        t_err = threading.Thread(
+            target=lambda: err_holder.append(bridge_err.get_quota_pools_with_meta(force_refresh=True)),
+            daemon=True,
+        )
+        t_err.start()
+        self.assertTrue(first_entered.wait(timeout=2.0))
+        ok_data, ok_meta = bridge_err.get_quota_pools_with_meta(force_refresh=True)
+        self.assertEqual(ok_data["pools"][self.pool_id]["status"], "ok")
+        self.assertFalse(ok_meta["superseded"])
+        release_first.set()
+        t_err.join(timeout=4.0)
+        self.assertEqual(len(err_holder), 1)
+        old_err_data, old_err_meta = err_holder[0]
+        self.assertTrue(old_err_meta["superseded"])
+        self.assertEqual(old_err_data["pools"][self.pool_id]["status"], "ok")
+        final_snap, _ = bridge_err.peek_cached_quota_snapshot()
+        self.assertEqual(final_snap["pools"][self.pool_id]["status"], "ok")
+        self.assertFalse(final_snap.get("degraded", False))
 
 
 if __name__ == "__main__":

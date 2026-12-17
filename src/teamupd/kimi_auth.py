@@ -36,6 +36,7 @@ _KIMI_LOGIN_ERRORS: dict[str, str] = {
 
 _LOGIN_RECEIPT_RE = re.compile(r"login-[a-f0-9]{24}")
 _CONFIRM_NONCE_RE = re.compile(r"confirm-[0-9a-f]{32}")
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 _LOGIN_FIELDS = ("loginReceipt", "role", "poolId", "mode", "region", "pollExpiresAt")
 _LOGIN_REQUEST_FIELDS = frozenset({"role", "poolId", "region", "mode", "confirmation"})
 
@@ -212,6 +213,10 @@ def kimi_device_challenge(capture: LoginCapture, region: str) -> tuple[str | Non
     if code and url and urlsplit(url).netloc in domains:
         return code, url
     return None, None
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value))
 
 
 def _pool_field(pool: Any, name: str) -> Any:
@@ -529,6 +534,8 @@ class KimiRenewalManager:
         self,
         data: Any,
         current_pool: Any = None,
+        *,
+        rejected_401_digest: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         if not isinstance(data, Mapping):
             return 400, {"ok": False, "code": "bad_credential_dialog_request"}
@@ -589,13 +596,17 @@ class KimiRenewalManager:
             if note is None:
                 note = _pool_field(current_pool, "note")
             if note == "credential_rejected_401":
+                if not _is_sha256_hex(rejected_401_digest):
+                    return 409, {"ok": False, "code": "kimi_credential_changed"}
                 try:
-                    expected_digest = kimi_renewal.credential_digest(profile)
+                    current_digest = kimi_renewal.credential_digest(profile)
                 except Exception as exc:
                     code = str(exc) if isinstance(exc, kimi_renewal.KimiAuthError) else ""
                     mapped = code if code in (*_KIMI_LOGIN_ERRORS, "kimi_config_invalid") else "credential_dialog_unavailable"
                     return 409, {"ok": False, "code": mapped}
-                force_kwargs = {"force_on_401": True, "expected_digest": expected_digest}
+                if not secrets.compare_digest(current_digest, rejected_401_digest):
+                    return 409, {"ok": False, "code": "kimi_credential_changed"}
+                force_kwargs = {"force_on_401": True, "expected_digest": rejected_401_digest}
             started = self._start_managed_kimi_login(region, mode, **force_kwargs)
 
         status = 409 if started.get("state") == "failed" else 202
@@ -649,7 +660,12 @@ class KimiRenewalManager:
                 return failed_payload
             return None
 
-    def maybe_auto_renew(self, snap: Any) -> dict[str, Any] | None:
+    def maybe_auto_renew(
+        self,
+        snap: Any,
+        *,
+        rejected_401_digest: str | None = None,
+    ) -> dict[str, Any] | None:
         if not self.platform_supported:
             return None
         pools = snap.get("pools") if isinstance(snap, Mapping) else None
@@ -691,6 +707,12 @@ class KimiRenewalManager:
                 profile = kimi_renewal.managed_profile(self.home_dir)
                 note = pool.get("errorNote") or pool.get("note")
                 is_401 = note == "credential_rejected_401"
+                if is_401:
+                    if not _is_sha256_hex(rejected_401_digest):
+                        return None
+                    current_digest = kimi_renewal.credential_digest(profile)
+                    if not secrets.compare_digest(current_digest, rejected_401_digest):
+                        return None
                 if not kimi_renewal.due_for_renewal(profile, force_on_401=is_401):
                     return {
                         "mode": "renew",
@@ -701,7 +723,7 @@ class KimiRenewalManager:
                 force: dict[str, Any] = {}
                 if is_401:
                     force["force_on_401"] = True
-                    force["expected_digest"] = kimi_renewal.credential_digest(profile)
+                    force["expected_digest"] = rejected_401_digest
                 renewal = self._start_managed_kimi_login(profile.region, "renew", auto=True, **force)
                 if renewal.get("errorCode") in ("credential_confirmation_required", "credential_dialog_busy"):
                     return None

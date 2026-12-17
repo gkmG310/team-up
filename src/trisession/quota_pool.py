@@ -81,6 +81,7 @@ class _InflightFetch:
         self.event = threading.Event()
         self.credential_revision = credential_revision
         self.result: dict[str, Any] | None = None
+        self.internal_meta: dict[str, Any] = {}
         self.error: BaseException | None = None
 
 
@@ -1307,6 +1308,7 @@ def _collect_all_pools(
     timeout: float,
     cockpit_dir: Path | None = None,
     zcode_profile_dir: Path | None = None,
+    internal_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from . import kimi_renewal, model_probe
 
@@ -1344,6 +1346,7 @@ def _collect_all_pools(
     kimi_service = native.get("kimicode", {}).get("quotaService", "kimi_official")
     managed = kimi_renewal.MANAGED_ACCOUNT
     native_region = None
+    native_digest: str | None = None
     managed_available = False
     managed_credential_busy = False
     if home is not None:
@@ -1354,12 +1357,17 @@ def _collect_all_pools(
             try:
                 profile = kimi_renewal.managed_profile(home)
                 native_region = profile.region
-                native_kimi = kimi_renewal._token_fields(kimi_renewal._read_credential(profile))
+                native_raw = kimi_renewal._read_credential(profile)
+                if native_raw is not None:
+                    native_digest = hashlib.sha256(native_raw).hexdigest()
+                native_kimi = kimi_renewal._token_fields(native_raw)
             except OSError as exc:
                 managed_credential_busy = getattr(exc, "winerror", None) in (32, 6800)
                 native_kimi = None
+                native_digest = None
             except (RuntimeError, ValueError):
                 native_kimi = None
+                native_digest = None
         else:
             native_kimi = None
             kimi_accounts.pop(managed, None)
@@ -1433,6 +1441,11 @@ def _collect_all_pools(
             }
             if aid == managed and managed_available:
                 pools[pool_id]["reauthRole"] = "kimicode"
+                if isinstance(internal_meta, dict):
+                    if note == "credential_rejected_401" and native_digest:
+                        internal_meta["kimi_401_digest"] = native_digest
+                    else:
+                        internal_meta.pop("kimi_401_digest", None)
             official_current = _mapping(kimi_data).get("current_id") or _mapping(kimi_data).get("default_account_id")
             if kimi_service == "kimi_official" and (aid == official_current or (not official_current and aid == managed)):
                 bindings["kimicode"] = pool_id
@@ -1611,6 +1624,7 @@ def read_quota_pools(
     http_fetcher: Callable[..., Any] | None = None,
     now: float | None = None,
     cache_only: bool = False,
+    internal_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Read-only two-layer Role -> Binding -> QuotaPool snapshot with 60s TTL & single-flight."""
     from .kimi_renewal import POOL_ID
@@ -1634,10 +1648,14 @@ def read_quota_pools(
         if cache_only:
             if entry is None or not 0 <= eff_now - entry["ts"] < CACHE_TTL_SECONDS:
                 return {}
+            if isinstance(internal_meta, dict) and entry.get("kimi_401_digest"):
+                internal_meta["kimi_401_digest"] = entry["kimi_401_digest"]
             return copy.deepcopy(entry["data"])
         if not force_refresh and entry is not None:
             age = eff_now - float(entry["ts"])
             if 0.0 <= age < CACHE_TTL_SECONDS:
+                if isinstance(internal_meta, dict) and entry.get("kimi_401_digest"):
+                    internal_meta["kimi_401_digest"] = entry["kimi_401_digest"]
                 cached = copy.deepcopy(entry["data"])
                 cached["cache"] = {"ttlSeconds": int(CACHE_TTL_SECONDS), "hit": True, "stale": False}
                 return cached
@@ -1660,6 +1678,8 @@ def read_quota_pools(
         assert inflight is not None
         inflight.event.wait(timeout=MAX_TIMEOUT_SEC + 2.0)
         if inflight.result is not None:
+            if isinstance(internal_meta, dict) and inflight.internal_meta.get("kimi_401_digest"):
+                internal_meta["kimi_401_digest"] = inflight.internal_meta["kimi_401_digest"]
             shared_copy = copy.deepcopy(inflight.result)
             shared_copy["cache"] = {"ttlSeconds": int(CACHE_TTL_SECONDS), "hit": True, "stale": False}
             return shared_copy
@@ -1675,6 +1695,7 @@ def read_quota_pools(
 
     assert inflight is not None
     result: dict[str, Any] | None = None
+    collected_meta: dict[str, Any] = {}
     try:
         result = _collect_all_pools(
             base_dir,
@@ -1682,6 +1703,7 @@ def read_quota_pools(
             timeout=DEFAULT_TIMEOUT_SEC,
             cockpit_dir=Path(cockpit_dir) if cockpit_dir is not None else None,
             zcode_profile_dir=Path(zcode_profile_dir) if zcode_profile_dir is not None else None,
+            internal_meta=collected_meta,
         )
     except BaseException as exc:
         inflight.error = exc
@@ -1690,6 +1712,7 @@ def read_quota_pools(
         with _CACHE_LOCK:
             if result is not None:
                 inflight.result = result
+                inflight.internal_meta = dict(collected_meta)
             if _INFLIGHT.get(cache_key) is inflight:
                 if result is not None:
                     old_pool = ((entry or {}).get("data") or {}).get("pools", {}).get(POOL_ID, {})
@@ -1701,8 +1724,15 @@ def read_quota_pools(
                             and old_pool.get("subPools")):
                         pool.update(subPools=copy.deepcopy(old_pool["subPools"]), stale=True)
                         sample_ts = previous_sample
-                    _CACHE[cache_key] = {"ts": eff_now, "data": copy.deepcopy(result),
-                                         "credential_revision": revision, "kimi_sample_ts": sample_ts}
+                    _CACHE[cache_key] = {
+                        "ts": eff_now,
+                        "data": copy.deepcopy(result),
+                        "credential_revision": revision,
+                        "kimi_sample_ts": sample_ts,
+                        "kimi_401_digest": collected_meta.get("kimi_401_digest"),
+                    }
                 _INFLIGHT.pop(cache_key, None)
             inflight.event.set()
+    if isinstance(internal_meta, dict) and collected_meta.get("kimi_401_digest"):
+        internal_meta["kimi_401_digest"] = collected_meta["kimi_401_digest"]
     return result

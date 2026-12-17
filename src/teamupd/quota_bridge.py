@@ -92,14 +92,16 @@ class CcSwitchQuotaProvider:
     def is_available(self) -> bool:
         return self._resolved_cc_switch_dir() is not None
 
-    def read_quota_pools(self, *, force_refresh: bool = False) -> dict[str, Any]:
+    def read_quota_pools_with_meta(self, *, force_refresh: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
         from trisession.quota_pool import read_quota_pools
 
         cc_dir = self._resolved_cc_switch_dir()
         default_cc = self._home / ".cc-switch"
+        meta: dict[str, Any] = {}
         kwargs: dict[str, Any] = {
             "force_refresh": force_refresh,
             "zcode_profile_dir": self._home,
+            "internal_meta": meta,
         }
         if cc_dir is not None and cc_dir != default_cc:
             kwargs["cc_switch_dir"] = cc_dir
@@ -108,8 +110,11 @@ class CcSwitchQuotaProvider:
             out = dict(data)
             out.setdefault("ok", True)
             out.setdefault("provider", self.name)
-            return out
-        return {"ok": True, "provider": self.name, "bindings": {}, "pools": {}, "localUsage": {}}
+            return out, meta
+        return {"ok": True, "provider": self.name, "bindings": {}, "pools": {}, "localUsage": {}}, meta
+
+    def read_quota_pools(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        return self.read_quota_pools_with_meta(force_refresh=force_refresh)[0]
 
     def invalidate_cache(self) -> None:
         from trisession.quota_pool import clear_quota_pool_cache
@@ -166,9 +171,12 @@ class QuotaAndModelBridge:
         self._provider: QuotaProvider = provider if provider is not None else resolve_quota_provider()
         self._registry = registry
         self._quota_cache: dict[str, Any] | None = None
+        self._quota_meta: dict[str, Any] = {}
         self._quota_ts: float = 0.0
         self._quota_ttl: float = 60.0
         self._quota_refreshing: bool = False
+        self._quota_req_seq: int = 0
+        self._quota_published_seq: int = 0
         self._models_cache: dict[str, Any] | None = None
         self._models_ts: float = 0.0
         self._models_ttl: float = 120.0
@@ -189,16 +197,21 @@ class QuotaAndModelBridge:
             "degraded": not avail,
         }
 
-    def peek_cached_quota_pools(self) -> dict[str, Any]:
-        """Pure side-effect-free peek of cached quota pools (never spawns a background refresh)."""
+    def peek_cached_quota_snapshot(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Pure side-effect-free peek of cached quota pools and internal metadata (never spawns a background refresh)."""
         now = time.monotonic()
         with self._lock:
             cached = dict(self._quota_cache) if self._quota_cache else {}
             stale = (not cached) or ((now - self._quota_ts) >= self._quota_ttl)
+            meta = {} if stale else dict(self._quota_meta)
         if cached and stale:
             prev_cache = cached.get("cache") if isinstance(cached.get("cache"), dict) else {}
             cached["cache"] = {**prev_cache, "stale": True}
-        return cached
+        return cached, meta
+
+    def peek_cached_quota_pools(self) -> dict[str, Any]:
+        """Pure side-effect-free peek of cached quota pools (never spawns a background refresh)."""
+        return self.peek_cached_quota_snapshot()[0]
 
     def get_cached_quota_pools(self) -> dict[str, Any]:
         """Non-blocking cached quota snapshot for latency-sensitive endpoints; refreshes in background if stale."""
@@ -223,28 +236,53 @@ class QuotaAndModelBridge:
             threading.Thread(target=_bg, daemon=True, name="teamup-quota-bg").start()
         return cached
 
-    def get_quota_pools(self, *, force_refresh: bool = False, roles: list[str] | None = None) -> dict[str, Any]:
+    def get_quota_pools_with_meta(
+        self,
+        *,
+        force_refresh: bool = False,
+        roles: list[str] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         now = time.monotonic()
+        req_seq = 0
         with self._lock:
             if not force_refresh and self._quota_cache and (now - self._quota_ts) < self._quota_ttl:
                 cached = dict(self._quota_cache)
+                meta: dict[str, Any] = {**self._quota_meta, "superseded": False}
             else:
                 cached = None
+                meta = {"kimi_401_digest": None, "superseded": False}
+                self._quota_req_seq += 1
+                req_seq = self._quota_req_seq
             gen = self._cache_gen
         if cached is None:
             try:
-                data = self._provider.read_quota_pools(force_refresh=force_refresh)
+                read_with_meta = getattr(self._provider, "read_quota_pools_with_meta", None)
+                if callable(read_with_meta):
+                    data, prov_meta = read_with_meta(force_refresh=force_refresh)
+                    if not isinstance(prov_meta, dict):
+                        prov_meta = {}
+                else:
+                    data = self._provider.read_quota_pools(force_refresh=force_refresh)
+                    prov_meta = {}
                 if not isinstance(data, dict):
                     data = NoopQuotaProvider().read_quota_pools()
                 data = dict(data)
                 data.setdefault("ok", True)
                 data.setdefault("provider", getattr(self._provider, "name", "none"))
+                digest = prov_meta.get("kimi_401_digest")
+                next_meta = {"kimi_401_digest": digest if isinstance(digest, str) else None}
                 with self._lock:
-                    if self._cache_gen == gen:
+                    if self._cache_gen == gen and req_seq >= self._quota_published_seq:
+                        self._quota_published_seq = req_seq
                         self._quota_cache = dict(data)
+                        self._quota_meta = dict(next_meta)
                         self._quota_ts = time.monotonic()
                         self._quota_ttl = 60.0
-                cached = data
+                        cached = data
+                        meta = {**next_meta, "superseded": False}
+                    else:
+                        cached = dict(self._quota_cache) if self._quota_cache else data
+                        meta = {"kimi_401_digest": None, "superseded": True}
             except Exception as exc:
                 err_payload = {
                     "ok": True,
@@ -256,18 +294,27 @@ class QuotaAndModelBridge:
                     "cache": {"stale": True, "error": type(exc).__name__},
                 }
                 with self._lock:
-                    if self._cache_gen == gen:
+                    if self._cache_gen == gen and req_seq >= self._quota_published_seq:
+                        self._quota_published_seq = req_seq
                         self._quota_cache = dict(err_payload)
+                        self._quota_meta = {}
                         self._quota_ts = time.monotonic()
                         self._quota_ttl = 10.0
-                cached = err_payload
+                        cached = err_payload
+                        meta = {"kimi_401_digest": None, "superseded": False}
+                    else:
+                        cached = dict(self._quota_cache) if self._quota_cache else err_payload
+                        meta = {"kimi_401_digest": None, "superseded": True}
         if roles:
             role_set = {str(r).strip().lower() for r in roles if str(r).strip()}
             bindings = {k: v for k, v in (cached.get("bindings") or {}).items() if k in role_set}
             pool_ids = set(bindings.values())
             pools = {k: v for k, v in (cached.get("pools") or {}).items() if k in pool_ids}
-            return {**cached, "bindings": bindings, "pools": pools}
-        return cached
+            return {**cached, "bindings": bindings, "pools": pools}, meta
+        return cached, meta
+
+    def get_quota_pools(self, *, force_refresh: bool = False, roles: list[str] | None = None) -> dict[str, Any]:
+        return self.get_quota_pools_with_meta(force_refresh=force_refresh, roles=roles)[0]
 
     def _adapter_default_model_row(self, adapter: Any) -> dict[str, Any]:
         caps = adapter.capabilities
@@ -366,7 +413,9 @@ class QuotaAndModelBridge:
     def invalidate_cache(self) -> None:
         with self._lock:
             self._cache_gen += 1
+            self._quota_published_seq = max(self._quota_published_seq, self._quota_req_seq)
             self._quota_cache = None
+            self._quota_meta = {}
             self._quota_ts = 0.0
             self._models_cache = None
             self._models_ts = 0.0
