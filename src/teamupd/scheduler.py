@@ -39,6 +39,7 @@ from .telemetry import record_telemetry_event
 from .workers import (
     HostCliInfo,
     PromptBudgetExceededError,
+    WorkerRunOutcome,
     _MAX_PROMPT_CHARS,
     _fit_sections_to_budget,
     build_non_code_prompt_sections,
@@ -596,7 +597,8 @@ class DispatchScheduler:
         rc = str(outcome.reason_code or "")
         infra_reason = (
             rc.startswith("headless_cli_exit_")
-            or rc in ("headless_launch_failed", "headless_sandbox_failed", "headless_cli_failed")
+            or rc in ("headless_launch_failed", "headless_sandbox_failed", "headless_cli_failed",
+                      "headless_quota_exceeded", "headless_auth_failed")
         )
         return infra_reason and float(outcome.elapsed_sec or 0.0) < 30.0 and int(outcome.fs_changes or 0) <= 2
 
@@ -1191,12 +1193,26 @@ class DispatchScheduler:
                 model = job.get("modelOverride") or role_def.get("model") or (ad_default_model or None)
                 effort = job.get("effortOverride") or role_def.get("effort") or (ad_default_effort or None)
 
+                def record_non_code_outcome(result: WorkerRunOutcome) -> bool:
+                    if artifact_type == "controlled_op":
+                        return False
+                    fast_crash = self._record_role_outcome(
+                        role, result, project_id=job["projectId"], task_ref=job["taskRef"],
+                        has_custom_override=bool(job.get("modelOverride") or job.get("effortOverride")),
+                    )
+                    has_alt_role = any(r != role for r in (job.get("eligibleRoles") or ()))
+                    return fast_crash and has_alt_role
+
                 if not (cli.configured and cli.exe):
+                    unavailable = WorkerRunOutcome(
+                        completed=False, reason_code="headless_launch_failed", summary=cli.reason or f"执行端 {role} 不可用",
+                    )
                     self.store.finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code="readback_required_before_retry" if artifact_type == "controlled_op" else "headless_launch_failed",
-                        summary=cli.reason or f"执行端 {role} 不可用",
+                        summary=unavailable.summary,
+                        is_infra_crash=record_non_code_outcome(unavailable),
                     )
                     return
 
@@ -1383,7 +1399,7 @@ class DispatchScheduler:
                 if not outcome.completed and artifact_type == "controlled_op" and fail_rc != "task_cancelled":
                     # Never auto-retry an external side effect whose outcome is unknown!
                     fail_rc = "readback_required_before_retry"
-                final_nc_summary = outcome.summary or ("已完成非代码任务交回" if outcome.completed else "非代码任务执行失败")
+                final_nc_summary = outcome.summary or ("已完成非代码任务交回" if outcome.completed else self._best_summary(outcome))
                 nc_delivery = (
                     {
                         "deliverySummary": final_nc_summary,
@@ -1404,6 +1420,7 @@ class DispatchScheduler:
                     actual_model=outcome.actual_model,
                     summary=final_nc_summary,
                     delivery=nc_delivery,
+                    is_infra_crash=record_non_code_outcome(outcome),
                     stats=self._build_stats(outcome, early_stopped=bool(getattr(outcome, "early_stopped", False))),
                 )
                 return
@@ -1419,6 +1436,15 @@ class DispatchScheduler:
                     shared_dirs=shared_dirs,
                     upstream_commits=job.get("upstreamCommits") or [],
                 )
+                self.store.mark_dispatch_runtime(dispatch_id, worktree_path=str(handle.worktree_dir), status="running")
+                if self._is_cancelled(dispatch_id, cancel_ev):
+                    self._clear_handoff(job["runId"], job["cardId"])
+                    self.store.finish_dispatch(
+                        dispatch_id,
+                        passed=False,
+                        reason_code="task_cancelled",
+                    )
+                    return
                 repo_map_file: Path | None = None
                 repo_map_text = ""
                 if hasattr(self.runtime, "build_repo_map_text"):
@@ -1431,7 +1457,6 @@ class DispatchScheduler:
                         repo_map_file = self.runtime.ensure_repo_map_file(handle, job["paths"])
                     except Exception:
                         repo_map_file = None
-                self.store.mark_dispatch_runtime(dispatch_id, worktree_path=str(handle.worktree_dir), status="running")
             except Exception as exc:
                 self.store.finish_dispatch(
                     dispatch_id,
@@ -2084,6 +2109,8 @@ class DispatchScheduler:
                 advisor_info["rescued"] = True
             final_summary = self._best_summary(last_outcome)
             if salvaged:
+                if final_summary.startswith("已运行 ") and ("超时上限" in final_summary or "静默无活动" in final_summary):
+                    final_summary = "已完成改动并通过兜底验收"
                 final_summary = f"[超时/静默兜底验收通过] {final_summary}".strip()[:600]
             settled = self.store.finish_dispatch(
                 dispatch_id,
@@ -2136,8 +2163,12 @@ class DispatchScheduler:
                 except Exception:
                     pass
                 try:
-                    if self.store.is_dispatch_cancelled(dispatch_id):
+                    if self._is_cancelled(dispatch_id, cancel_ev):
                         self.store.prune_terminal_worktrees(self.runtime, job["taskRef"])
+                        # Also remove this specific cancelled dispatch's worktree even while the run
+                        # stays active (e.g. retry_card cancelled attempt 1 during prepare_worktree).
+                        if handle.worktree_dir.exists():
+                            self.runtime.cleanup_worktree(handle)
                 except Exception:
                     pass
             with self._lock:

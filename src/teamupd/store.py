@@ -56,6 +56,8 @@ REASON_ZH: dict[str, str] = {
     "headless_write_scope_mismatch": "改动超出卡片批准路径",
     "headless_no_project_changes": "未产生有效代码改动",
     "headless_timed_out": "执行超时",
+    "headless_quota_exceeded": "额度或速率受限 (429)",
+    "headless_auth_failed": "认证或凭据失效",
     "headless_launch_failed": "CLI 启动失败",
     "headless_cli_failed": "CLI 执行失败",
     "headless_bad_model_override": "模型或推理档位无效",
@@ -111,6 +113,13 @@ def _normalize_card_path(value: object) -> str:
         return normalize_exclusive_path(s)
     except ValueError as exc:
         raise StoreError("invalid_cli_write_paths", f"无效的写域路径: {value}") from exc
+
+
+def _error_detail(summary: str | None) -> dict[str, str]:
+    detail = " ".join(redact_secrets_only(summary or "").split())
+    if detail.rstrip("。.!！") in ("", "非代码任务执行失败", "任务执行失败", "执行失败", "CLI 执行失败"):
+        return {}
+    return {"errorDetail": detail[:220]}
 
 
 def reason_label(code: str | None) -> tuple[str | None, str | None]:
@@ -1977,6 +1986,7 @@ class TeamUpStore:
                         "verifyPythonPath": _json_loads(task["verify_python_path_json"], []),
                         "timeoutSeconds": int(task["timeout_seconds"]),
                         "maxAttempts": int(task["max_attempts"]),
+                        "eligibleRoles": _json_loads(task["eligible_roles_json"], []),
                         "attempt": next_attempt,
                         "role": chosen_role,
                         "branchName": branch_name,
@@ -2011,6 +2021,13 @@ class TeamUpStore:
                 if incoming_state == "launching":
                     raise StoreError("dispatch_already_cancelled", "执行记录已取消，禁止启动新子进程", status=409)
                 if not self._is_dispatch_drain_held(row):
+                    # prepare_worktree may return after cancellation and even after a new claim.
+                    if worktree_path and worktree_path.strip():
+                        conn.execute(
+                            "UPDATE dispatches SET worktree_path = ? WHERE dispatch_id = ? "
+                            "AND status = 'cancelled' AND COALESCE(worktree_path, '') = ''",
+                            (worktree_path, dispatch_id),
+                        )
                     return
                 # Late same-generation runtime registration or drain completion on a cancelled drain-held dispatch:
                 # update ONLY this dispatch row (never overwrite `tasks` or any newer attempt!).
@@ -2153,7 +2170,7 @@ class TeamUpStore:
                 return self._project_run_detail_conn(conn, run["task_ref"])
 
             code_norm, zh_norm = reason_label("completed" if passed else (reason_code or "headless_cli_failed"))
-            if run["status"] == "cancelled":
+            if run["status"] == "cancelled" or (not passed and code_norm == "task_cancelled"):
                 disp_status = "cancelled"
                 if code_norm != "orphan_process_drain_unverified":
                     code_norm, zh_norm = reason_label("task_cancelled")
@@ -2184,7 +2201,7 @@ class TeamUpStore:
 
             # Only advance task state if this dispatch is still the active dispatch
             if task["active_dispatch_id"] == dispatch_id:
-                if run["status"] == "cancelled":
+                if run["status"] == "cancelled" or (not passed and code_norm == "task_cancelled"):
                     conn.execute(
                         "UPDATE tasks SET status = 'cancelled', active_dispatch_id = NULL, "
                         "reason_code = 'task_cancelled', reason_zh = '已取消', ended_at = ?, updated_at = ? "
@@ -2273,7 +2290,11 @@ class TeamUpStore:
                         conn, pending,
                         kind="worker_blocked", project_id=run["project_id"], task_ref=run["task_ref"],
                         sender_role=disp["role"], text=f"{disp['role']} 在 {card_id} 失败：{zh_norm}",
-                        meta={"cardId": card_id, "dispatchId": dispatch_id, "reasonCode": code_norm},
+                        meta={
+                            "cardId": card_id, "dispatchId": dispatch_id, "reasonCode": code_norm,
+                            "reasonZh": zh_norm, "timeoutSeconds": int(task["timeout_seconds"]),
+                            **_error_detail(summary),
+                        },
                     )
 
             self._recompute_run_status(conn, pending, run_id, now)
@@ -5400,6 +5421,7 @@ class TeamUpStore:
                     "actualModel": d["actual_model"],
                     "reasonCode": d["reason_code"],
                     "reasonZh": d["reason_zh"],
+                    **(_error_detail(d["summary"]) if d["status"] == "failed" else {}),
                     **({"verifyFailure": d_vf} if d_vf else {}),
                 })
             live_prog = self.get_live_progress(t["active_dispatch_id"]) if t["status"] in ("running", "verifying") else None
@@ -5416,6 +5438,7 @@ class TeamUpStore:
                 "eligibleRoles": _json_loads(t["eligible_roles_json"], []),
                 "attempt": int(t["attempt"]),
                 "maxAttempts": int(t["max_attempts"]),
+                "timeoutSeconds": int(t["timeout_seconds"]),
                 "startedAt": _iso_to_epoch_ms(t["started_at"]),
                 "endedAt": _iso_to_epoch_ms(t["ended_at"]),
                 "commitSha": t["commit_sha"],
@@ -5429,6 +5452,9 @@ class TeamUpStore:
                 **({"delivery": delivery} if delivery else {}),
                 **({"liveProgress": live_prog} if live_prog else {}),
             }
+            if (runs_list and t["status"] in ("failed_exhausted", "blocked_failed", "queued")
+                    and t["reason_code"] == runs_list[-1]["reasonCode"] and "errorDetail" in runs_list[-1]):
+                card_obj["errorDetail"] = runs_list[-1]["errorDetail"]
             cards_out.append(card_obj)
             branches_out.append({
                 "role": t["assigned_role"] or t["card_id"],

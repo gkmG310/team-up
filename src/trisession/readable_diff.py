@@ -36,8 +36,8 @@ _PEM_BEGIN_RE = re.compile(r"-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY(?:\s+BLOCK)?----
 _PEM_END_RE = re.compile(r"-----END\s+[A-Z0-9 ]*PRIVATE KEY(?:\s+BLOCK)?-----")
 
 _SENSITIVE_WORD_PATTERN = (
-    r"(?:password|passwd|secret|token|dsn|api_key|apikey|access_token|"
-    r"client_secret|private_key|authorization|auth_token|secret_key|credential)"
+    r"(?:password|passwd|secret|token|dsn|api[_-]?key|apikey|access[_-]?token|"
+    r"client[_-]?secret|private[_-]?key|authorization|auth[_-]?token|secret[_-]?key|credential)"
 )
 _SENSITIVE_KEY_RE = re.compile(_SENSITIVE_WORD_PATTERN, re.IGNORECASE)
 _NUMERIC_TOKEN_METRIC_KEYS = frozenset((
@@ -61,29 +61,34 @@ _YAML_KV_RE = re.compile(
     rf'^([ \t]*(?:-\s+)?)(["\']?(?:\\.|[^"\':\r\n])*?["\']?)(\s*:\s*)(.*)$'
 )
 _ASSIGN_KV_RE = re.compile(
-    rf'(\b(?:[A-Za-z0-9_]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_]*|[A-Z0-9_]+_KEY))'
-    rf'(\s*(?::?=|:)\s*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;#"\\\'`]+)',
+    rf'(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
+    rf'(\s*(?::?=|:)\s*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;#"\\\'`&]+)',
     re.IGNORECASE,
 )
 _UNCLOSED_KV_RE = re.compile(
-    rf'(\b(?:[A-Za-z0-9_]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_]*|[A-Z0-9_]+_KEY))'
+    rf'(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
     rf'(\s*(?::?=|:)\s*)(?:{_STRING_PREFIX_RE_PART}?["\'][^\r\n]*)',
     re.IGNORECASE,
 )
 _ASSIGN_START_RE = re.compile(
-    rf'^([ \t]*(?:(?:export|const|let|var|readonly)[ \t]+)*(?:[A-Za-z0-9_]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_]*|[A-Z0-9_]+_KEY))'
+    rf'^([ \t]*(?:(?:export|const|let|var|readonly)[ \t]+)*(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
     r'(\s*(?::?=|:)\s*)(.*)$',
     re.IGNORECASE,
 )
 _URL_USERINFO_RE = re.compile(
     r'([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s:/@"\'<>]+):([^\s/@"\'<>]+)@'
 )
+_URL_QUERY_SECRET_RE = re.compile(
+    r'([?&](?:key|api[_-]?key|apikey|token|access[_-]?token|auth[_-]?token|secret)=)([^&\s"\'<>#]+)',
+    re.IGNORECASE,
+)
 _AUTH_SCHEME_RE = re.compile(
-    r'(\b(?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]{6,})',
+    r'(\bAuthorization\s*:\s*[A-Za-z0-9._-]+\s+|\b(?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]{6,})',
     re.IGNORECASE,
 )
 _TOKEN_PATTERNS = (
-    re.compile(r'\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{12,}\b'),
+    re.compile(r'\b(?:[a-z]{1,6}_)?sk[-_](?:proj[-_]|live[-_]|test[-_])?[A-Za-z0-9_-]{12,}\b'),
+    re.compile(r'\b(?:pk|rk)[-_](?:live|test)[-_][A-Za-z0-9_-]{12,}\b'),
     re.compile(r'\bgh[pousr]_[A-Za-z0-9_]{12,}\b'),
     re.compile(r'\bgithub_pat_[A-Za-z0-9_]{16,}\b'),
     re.compile(r'\b(?:AKIA|ASIA)[A-Z0-9]{16}\b'),
@@ -327,6 +332,7 @@ def _redact_line_checked_ex(text: str) -> tuple[str, bool, int]:
     out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", out)
     out, json_ambig, unclosed_depth = _redact_json_kv_line_ex(out)
     out = _ASSIGN_KV_RE.sub(_redact_assignment_kv, out)
+    out = _URL_QUERY_SECRET_RE.sub(rf"\1{_REDACTED}", out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     for pat in _TOKEN_PATTERNS:
         out = pat.sub(_REDACTED, out)
@@ -348,6 +354,7 @@ def _redact_secrets_in_segment(seg: str) -> str:
     if not seg:
         return seg
     out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", seg)
+    out = _URL_QUERY_SECRET_RE.sub(rf"\1{_REDACTED}", out)
     out, _, _ = _redact_json_kv_line_ex(out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _ASSIGN_KV_RE.sub(_redact_assignment_kv, out)

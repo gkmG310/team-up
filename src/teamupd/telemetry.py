@@ -20,6 +20,50 @@ from trisession.readable_diff import redact_secrets_only
 _SUCCESS_OUTCOMES = frozenset({"ok", "pass", "passed", "success", "reused"})
 _FAILURE_OUTCOMES = frozenset({"blocked", "error", "fail", "failed", "failure", "cancelled", "canceled"})
 _VERIFY_REASONS = frozenset({"verify_hook_failed", "verify_hook_timeout", "verify_hook_config_invalid"})
+_QUOTA_REASONS = frozenset({"headless_quota_exceeded"})
+_AUTH_REASONS = frozenset({"headless_auth_failed"})
+_GUARD_OR_BUDGET_REASONS = frozenset({
+    "prompt_budget_exceeded",
+    "readback_required_before_retry",
+    "orphan_process_drain_unverified",
+})
+_EXEC_TIMEOUT_REASONS = frozenset({"headless_timed_out", "verify_hook_timeout"})
+_STALL_REASONS = frozenset({"headless_stalled", "headless_zero_progress_stalled"})
+_QUOTA_429_SIGNALS = (
+    "provider.go-limit",
+    "gousagelimiterror",
+    "usage limit reached",
+    "insufficient_quota",
+    "rate_limit_exceeded",
+)
+_REASON_ZH = {
+    "headless_quota_exceeded": "额度/限流受限",
+    "headless_auth_failed": "认证或凭据失效",
+    "prompt_budget_exceeded": "提示预算超限",
+    "readback_required_before_retry": "重试前需回读确认",
+    "orphan_process_drain_unverified": "旧进程排空未核实",
+    "headless_timed_out": "执行超时",
+    "verify_hook_timeout": "验证超时",
+    "lead_timeout": "主控超时",
+    "timeout": "执行超时",
+    "headless_stalled": "静默假死",
+    "headless_zero_progress_stalled": "零进展静默假死",
+    "verify_hook_failed": "验证门禁失败",
+    "verify_hook_config_invalid": "验证配置无效",
+    "headless_launch_failed": "宿主启动失败",
+    "headless_sandbox_failed": "沙箱启动失败",
+    "headless_output_parse": "输出解析失败",
+    "headless_output_limit": "输出超过上限",
+    "headless_write_scope_mismatch": "改动超出批准写域",
+    "headless_no_project_changes": "未产生有效代码改动",
+    "headless_bad_model_override": "模型或推理档位无效",
+    "headless_tool_permission_denied": "宿主拒绝执行工具命令",
+    "headless_result_overdue": "执行租约已过期",
+    "readonly_mount_tampered": "只读依赖挂载目录异常",
+    "worktree_prepare_failed": "工作树创建失败",
+    "merge_conflict": "合入主仓冲突",
+    "upstream_dependency_failed": "上游依赖卡未通过",
+}
 _TIMEOUT_REASONS = frozenset({
     "headless_timed_out",
     "headless_stalled",
@@ -398,6 +442,26 @@ def _duration_ms(meta: dict[str, Any]) -> int:
     return 0
 
 
+def _is_quota_dispatch(reason: str, stats: dict[str, Any]) -> bool:
+    if reason in _QUOTA_REASONS:
+        return True
+    if reason != "headless_cli_failed" and not reason.startswith("headless_cli_exit_"):
+        return False
+    stats_obj = _json_obj(stats)
+    tails = " ".join(
+        str(stats_obj.get(key) or "").lower() for key in ("stdoutTail", "stderrTail")
+    )
+    return any(signal in tails for signal in _QUOTA_429_SIGNALS)
+
+
+def _reason_zh(reason: str) -> str:
+    if reason in _REASON_ZH:
+        return _REASON_ZH[reason]
+    if reason == "headless_cli_failed" or reason.startswith("headless_cli_exit_"):
+        return "CLI 异常退出"
+    return reason
+
+
 def _new_host(role: str) -> dict[str, Any]:
     return {
         "role": role,
@@ -405,9 +469,16 @@ def _new_host(role: str) -> dict[str, Any]:
         "passedCount": 0,
         "blockedCount": 0,
         "timeoutCount": 0,
+        "quotaCount": 0,
+        "execTimeoutCount": 0,
+        "stallCount": 0,
         "reusedCount": 0,
         "salvagedCount": 0,
+        "_authCount": 0,
+        "_guardReasons": Counter(),
         "_reasons": Counter(),
+        "_reasonLabels": {},
+        "_stabilityReasons": Counter(),
     }
 
 
@@ -622,16 +693,33 @@ def _build_from_conn(
             continue
         if row["status"] == "cancelled" or reason in _INFRA_OR_MANUAL_REASONS:
             continue
+        stats = _json_obj(row["stats_json"])
+        is_quota = _is_quota_dispatch(reason, stats)
+        is_guard = reason in _GUARD_OR_BUDGET_REASONS
+        is_timeout = reason in _TIMEOUT_REASONS or "timed_out" in reason or "stalled" in reason
         host["total"] += 1
         if row["status"] == "passed":
             host["passedCount"] += 1
-        elif reason in _TIMEOUT_REASONS or "timed_out" in reason or "stalled" in reason:
+        elif is_quota:
+            host["quotaCount"] += 1
+        elif is_guard:
+            host["_guardReasons"][reason] += 1
+        elif is_timeout:
             host["timeoutCount"] += 1
+            if reason in _STALL_REASONS or "stalled" in reason:
+                host["stallCount"] += 1
+            else:
+                host["execTimeoutCount"] += 1
+            host["_stabilityReasons"][reason or "timeout"] += 1
         elif row["status"] == "failed":
             host["blockedCount"] += 1
+            host["_stabilityReasons"][reason or str(row["status"])] += 1
+        if reason in _AUTH_REASONS and row["status"] == "failed":
+            host["_authCount"] += 1
         if row["status"] == "failed":
-            host["_reasons"][reason or str(row["status"])] += 1
-        stats = _json_obj(row["stats_json"])
+            failed_reason = "headless_quota_exceeded" if is_quota else (reason or str(row["status"]))
+            host["_reasons"][failed_reason] += 1
+            host["_reasonLabels"][failed_reason] = _reason_zh(failed_reason)
         if stats.get("salvaged") is True:
             host["salvagedCount"] += 1
 
@@ -762,15 +850,31 @@ def _build_from_conn(
             elif outcome not in ("cancelled", "canceled") and reason not in _INFRA_OR_MANUAL_REASONS:
                 host = hosts.setdefault(role, _new_host(role))
                 host["total"] += 1
+                is_quota_ev = reason in _QUOTA_REASONS
+                is_guard_ev = reason in _GUARD_OR_BUDGET_REASONS
                 is_timeout_ev = outcome == "timeout" or reason in _TIMEOUT_REASONS or "timed_out" in reason or "stalled" in reason
                 if outcome in _SUCCESS_OUTCOMES:
                     host["passedCount"] += 1
+                elif is_quota_ev:
+                    host["quotaCount"] += 1
+                elif is_guard_ev:
+                    host["_guardReasons"][reason] += 1
                 elif is_timeout_ev:
                     host["timeoutCount"] += 1
+                    if reason in _STALL_REASONS or "stalled" in reason:
+                        host["stallCount"] += 1
+                    else:
+                        host["execTimeoutCount"] += 1
+                    host["_stabilityReasons"][reason or outcome] += 1
                 elif outcome in _FAILURE_OUTCOMES:
                     host["blockedCount"] += 1
+                    host["_stabilityReasons"][reason or outcome] += 1
+                if reason in _AUTH_REASONS and outcome in _FAILURE_OUTCOMES:
+                    host["_authCount"] += 1
                 if outcome in _FAILURE_OUTCOMES or outcome == "timeout":
-                    host["_reasons"][reason or outcome] += 1
+                    failed_reason = reason or outcome
+                    host["_reasons"][failed_reason] += 1
+                    host["_reasonLabels"][failed_reason] = _reason_zh(failed_reason)
                 if meta.get("salvaged") is True:
                     host["salvagedCount"] += 1
                 exit_code = meta.get("exitCode")
@@ -780,6 +884,9 @@ def _build_from_conn(
                     and not isinstance(exit_code, bool)
                     and exit_code != 0
                     and not is_timeout_ev
+                    and not is_quota_ev
+                    and reason not in _AUTH_REASONS
+                    and not is_guard_ev
                     and reason not in _VERIFY_REASONS
                 ):
                     early_crash_ids.add(dispatch_id or f"telemetry:{int(row['id'])}")
@@ -891,8 +998,14 @@ def _build_from_conn(
         early_reason = reason in _EARLY_CRASH_REASONS
         cli_crash = reason == "headless_cli_failed" and fast
         is_timeout = reason in _TIMEOUT_REASONS or "timed_out" in reason or "stalled" in reason
-        if row["status"] == "failed" and reason not in _VERIFY_REASONS and not is_timeout and (
-            nonzero_exit or explicit_crash or early_reason or cli_crash
+        if (
+            row["status"] == "failed"
+            and reason not in _VERIFY_REASONS
+            and reason not in _AUTH_REASONS
+            and reason not in _GUARD_OR_BUDGET_REASONS
+            and not _is_quota_dispatch(reason, stats)
+            and not is_timeout
+            and (nonzero_exit or explicit_crash or early_reason or cli_crash)
         ):
             early_crash_count += 1
 
@@ -994,6 +1107,14 @@ def _build_from_conn(
     )
 
     worker_timeouts = sum(int(host["timeoutCount"]) for host in hosts.values())
+    exec_timeouts = sum(int(host["execTimeoutCount"]) for host in hosts.values())
+    stall_count = sum(int(host["stallCount"]) for host in hosts.values())
+    quota_count = sum(int(host["quotaCount"]) for host in hosts.values())
+    auth_count = sum(int(host["_authCount"]) for host in hosts.values())
+    guard_reasons = Counter()
+    for host in hosts.values():
+        guard_reasons.update(host["_guardReasons"])
+    guard_count = sum(guard_reasons.values())
     salvaged_count = sum(int(host["salvagedCount"]) for host in hosts.values())
     failed_only_run_count = sum(
         1 for row in runs
@@ -1013,14 +1134,55 @@ def _build_from_conn(
             f"拦截 {verify_failed} / {verify_total} 次（通过率 {round((verify_pass_rate or 0) * 100)}%）",
             "把失败检查项写入返工上下文，并要求执行端交回前运行同一组验证命令。",
         ))
+    if quota_count:
+        quota_roles = " · ".join(
+            f"{role} {host['quotaCount']}" for role, host in hosts.items() if host["quotaCount"]
+        )
+        breakpoints.append(_breakpoint(
+            "quota_rate_limited",
+            "订阅额度或速率受限（429）",
+            "high" if quota_count >= 2 else "medium",
+            f"额度/限流受限 {quota_count} 次（{quota_roles}）",
+            "先运行 status 核对各订阅池余量，切池分流，并避免高倍率 -fast 模型。",
+        ))
+    if auth_count:
+        auth_roles = " · ".join(
+            f"{role} {host['_authCount']}" for role, host in hosts.items() if host["_authCount"]
+        )
+        breakpoints.append(_breakpoint(
+            "auth_or_credential_failed",
+            "宿主认证或凭据失效",
+            "high",
+            f"认证/凭据失效 {auth_count} 次（{auth_roles}）",
+            "重新登录对应宿主或刷新 API Key，恢复认证后再派发任务。",
+        ))
+    if guard_count:
+        guard_metric = " · ".join(
+            f"{reason} {count}" for reason, count in sorted(guard_reasons.items())
+        )
+        breakpoints.append(_breakpoint(
+            "guard_or_budget_blocked",
+            "安全门禁或预算上限拦截",
+            "medium",
+            f"安全门禁/预算拦截 {guard_count} 次（{guard_metric}）",
+            "prompt_budget_exceeded：精简规格；readback_required_before_retry：先回读确认；orphan_process_drain_unverified：核实旧进程排空后再重试。",
+        ))
     total_timeouts = worker_timeouts + lead_timeouts
     if total_timeouts:
+        if exec_timeouts >= stall_count and exec_timeouts:
+            timeout_recommendation = "执行超时为主：拆分卡片缩小执行范围，或调大 timeoutSeconds 后重试。"
+        elif stall_count:
+            timeout_recommendation = "静默假死为主：检查宿主进程与看门狗，排查长时间零进展原因。"
+        elif lead_timeouts:
+            timeout_recommendation = "主控超时为主：检查主控宿主负载与响应链路，必要时缩短单次讨论范围。"
+        else:
+            timeout_recommendation = "检查宿主负载与执行链路，按具体 reasonCode 分流处理超时。"
         breakpoints.append(_breakpoint(
             "timeout_or_stall",
             "主控或执行端超时/静默",
             "high" if total_timeouts >= 2 else "medium",
-            f"超时/静默 {total_timeouts} 次（主控 {lead_timeouts} · 执行 {worker_timeouts}）",
-            "检查宿主负载与配额，保留静态提示前缀，并对长时间零进展任务缩短看门狗间隔。",
+            f"超时/静默 {total_timeouts} 次（执行超时 {exec_timeouts} · 静默假死 {stall_count} · 主控 {lead_timeouts}）",
+            timeout_recommendation,
         ))
     if infra_interrupted_count:
         breakpoints.append(_breakpoint(
@@ -1086,12 +1248,14 @@ def _build_from_conn(
     for role, host in hosts.items():
         bad = int(host["blockedCount"]) + int(host["timeoutCount"])
         if bad >= 2 and host["total"] and bad / host["total"] >= 0.25:
-            top_reason = host["_reasons"].most_common(1)[0][0] if host["_reasons"] else "unknown"
+            top_reason = host["_stabilityReasons"].most_common(1)[0][0] if host["_stabilityReasons"] else "unknown"
+            top_zh = _reason_zh(top_reason)
+            reason_display = f"{top_zh} ({top_reason})" if top_zh and top_zh != top_reason else top_reason
             breakpoints.append(_breakpoint(
                 f"host_unstable_{role}",
                 f"{role} 端失败/阻断率偏高",
                 "medium",
-                f"{bad}/{host['total']}（主因：{top_reason}）",
+                f"{bad}/{host['total']}（主因：{reason_display}）",
                 f"检查 {role} 宿主登录、配额与写域授权，恢复前将新卡片分流到健康端。",
             ))
     severity_rank = {"high": 0, "medium": 1, "low": 2}
@@ -1101,15 +1265,20 @@ def _build_from_conn(
     host_reliability = []
     for role in sorted(hosts, key=lambda item: (core_order.get(item, len(core_order)), item)):
         host = hosts[role]
+        top_reason = host["_reasons"].most_common(1)[0][0] if host["_reasons"] else ""
         host_reliability.append({
             "role": role,
             "total": int(host["total"]),
             "passedCount": int(host["passedCount"]),
             "blockedCount": int(host["blockedCount"]),
             "timeoutCount": int(host["timeoutCount"]),
+            "quotaCount": int(host["quotaCount"]),
+            "execTimeoutCount": int(host["execTimeoutCount"]),
+            "stallCount": int(host["stallCount"]),
             "reusedCount": int(host["reusedCount"]),
             "salvagedCount": int(host["salvagedCount"]),
-            "topReason": host["_reasons"].most_common(1)[0][0] if host["_reasons"] else "",
+            "topReason": top_reason,
+            "topReasonZh": host["_reasonLabels"].get(top_reason, _reason_zh(top_reason)) if top_reason else "",
         })
 
     recent_by_card: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1889,14 +2058,15 @@ def render_telemetry_report(
         "",
         "## 各端稳定性",
         "",
-        "| 角色 | 总数 | 通过 | 阻断 | 超时 | 复用 | 兜底验收 | 首要原因 |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| 角色 | 总数 | 通过 | 阻断 | 超时 | 额度/限流 | 执行超时 | 静默假死 | 复用 | 兜底验收 | 首要原因 | 中文主因 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
     ])
     for host in summary["hostReliability"]:
         lines.append(
             f"| {_md(host['role'])} | {host['total']} | {host['passedCount']} | {host['blockedCount']} "
-            f"| {host['timeoutCount']} | {host['reusedCount']} | {host['salvagedCount']} "
-            f"| `{_md(host['topReason'] or '-')}` |"
+            f"| {host['timeoutCount']} | {host['quotaCount']} | {host['execTimeoutCount']} | {host['stallCount']} "
+            f"| {host['reusedCount']} | {host['salvagedCount']} | `{_md(host['topReason'] or '-')}` "
+            f"| {_md(host['topReasonZh'] or '-')} |"
         )
 
     lines.extend([

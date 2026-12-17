@@ -780,6 +780,134 @@ def clean_worker_summary(raw: str, max_chars: int = 500) -> str:
     return text[:limit - 3].rstrip() + "..."
 
 
+_QUOTA_ERROR = re.compile(
+    r"\b(?:http(?:\s+status)?|status(?:[ _-]?code)?|error(?:[ _-]?code)?|code)\s*[:=#(]?\s*429\b|"
+    r"provider\.go-limit|gousagelimiterror|usage limit reached|rate[ _-]?limit(?:_exceeded|\s+exceeded|\s+reached)?|"
+    r"insufficient_quota|quota\s+exceeded|too many requests",
+    re.I,
+)
+_AUTH_ERROR = re.compile(
+    r"\b(?:http(?:\s+status)?|status(?:[ _-]?code)?|error(?:[ _-]?code)?|code)\s*[:=#(]?\s*(?:401|403)\b|"
+    r"\b403\s+forbidden\b|\b401\s+unauthorized\b|"
+    r"invalid_api_key|authentication_error|unauthorized|token\s+expired|"
+    r"(?:invalid|missing|incorrect|expired|bad)\s+api[ _-]?key|"
+    r"api[ _-]?key\s+(?:is\s+)?(?:invalid|missing|incorrect|expired|required|not set)",
+    re.I,
+)
+_RESET_HINT = re.compile(
+    r"(?:\d{1,4}[- ]hours?,?\s*)?resets in\s+(?:\d{1,8}\s*(?:hours?|minutes?|seconds?|[hmsd])\s*){1,4}", re.I,
+)
+_TOOL_EVENT_TYPES = frozenset((
+    "tool_use", "tool_result", "tool_call", "tool.updated", "tool.start",
+    "item.started", "item.completed", "part.started", "part.delta", "part.upserted",
+))
+
+
+def _extract_provider_error_event(events: list[dict[str, Any]]) -> tuple[dict[str, Any], str]:
+    """Find the most recent top-level provider/turn error event across all built-in adapter envelopes.
+
+    Explicitly skips tool-call / tool-result events so HTTP 401/403/429 strings inside pytest/curl
+    tool output never masquerade as provider auth/quota failures.
+    """
+    for ev in reversed(events):
+        if not isinstance(ev, dict):
+            continue
+        ev_type = str(ev.get("type") or "").strip().lower()
+        if ev_type in _TOOL_EVENT_TYPES:
+            continue
+        err_val = ev.get("error")
+        proj = ev.get("projection") if isinstance(ev.get("projection"), dict) else {}
+        res_obj = ev.get("result") if isinstance(ev.get("result"), dict) else {}
+        reason_obj = ev.get("reason") if isinstance(ev.get("reason"), dict) else {}
+        top_status = str(ev.get("status") or "").strip().lower()
+        proj_status = str(proj.get("status") or "").strip().lower()
+        res_status = str(res_obj.get("status") or "").strip().lower()
+        reason_kind = str(reason_obj.get("kind") or "").strip().lower()
+
+        is_err_event = (
+            bool(err_val)
+            or ev_type in ("error", "turn.failed")
+            or bool(ev.get("is_error"))
+            or top_status in ("failed", "error", "401", "403", "429")
+            or proj_status in ("failed", "error")
+            or res_status in ("failed", "error")
+            or (ev_type == "final" and bool(reason_kind) and reason_kind != "completed")
+        )
+        if not is_err_event:
+            continue
+
+        fields = err_val if isinstance(err_val, dict) else ev
+        data = fields.get("data") if isinstance(fields.get("data"), dict) else {}
+        res_err = res_obj.get("error")
+        candidates = (
+            fields.get("message"),
+            data.get("message"),
+            err_val if isinstance(err_val, str) else None,
+            reason_obj.get("message"),
+            res_err.get("message") if isinstance(res_err, dict) else (res_err if isinstance(res_err, str) else None),
+            ev.get("message"),
+            ev.get("result") if isinstance(ev.get("result"), str) else None,
+            ev.get("response") if isinstance(ev.get("response"), str) else None,
+            ev.get("text") if isinstance(ev.get("text"), str) else None,
+        )
+        msg = next((str(c).strip() for c in candidates if isinstance(c, str) and c.strip()), "")
+        return ev, msg
+    return {}, ""
+
+
+def _cli_failure(
+    events: list[dict[str, Any]], stderr_tail: str, stdout_tail: str, fallback: str, summary: str,
+) -> tuple[str, str]:
+    event, message = _extract_provider_error_event(events)
+    error = event.get("error")
+    fields = error if isinstance(error, dict) else event
+
+    def diagnostic_lines(tail: str) -> list[str]:
+        # The first line of a full tail can start midway through a token or tool event.
+        if len(tail) == 3072 and "\n" in tail:
+            tail = tail.split("\n", 1)[1]
+        return [line.strip() for line in tail.splitlines()
+                if line.strip() and not line.lstrip().startswith(("at ", "Traceback (", 'File "'))]
+
+    stderr = diagnostic_lines(stderr_tail)
+    # When stdout already parsed as structured JSONL, never scan raw stdout_tail fragments as freeform text.
+    stdout = [] if events else [line for line in diagnostic_lines(stdout_tail) if not line.startswith("{")]
+    detail = message.strip() if isinstance(message, str) else ""
+    if not detail or detail == "非代码任务执行失败":
+        detail = next((line for line in stderr + stdout
+                       if not re.match(r"^(?:\{|(?:warn(?:ing)?|info|debug)\b)", line, re.I)), "")
+    if not detail:
+        detail = str(fields.get("name") or fields.get("code") or summary or "")
+
+    # Never overwrite already-classified specific reasons (e.g. headless_tool_permission_denied / headless_sandbox_failed).
+    can_reclassify = fallback == "headless_cli_failed" or fallback.startswith("headless_cli_exit_")
+    evidence = json.dumps(event, ensure_ascii=False) if event else ""
+    sources = (evidence, "\n".join(stderr), "\n".join(stdout))
+    if can_reclassify:
+        for source in sources:
+            if not source:
+                continue
+            if _QUOTA_ERROR.search(source):
+                fallback = "headless_quota_exceeded"
+                diagnostics = "\n".join(sources)
+                hint = _RESET_HINT.search(diagnostics)
+                retry = re.search(r"""retryAfterMs["']?\s*[:=]\s*["']?(\d{1,15})\b""", diagnostics, re.I)
+                if hint:
+                    detail = hint.group().strip()
+                elif retry:
+                    detail = f"建议 {(int(retry[1]) + 999) // 1000}s 后重试，{detail}".rstrip("，")
+                detail = "订阅额度或速率受限 (429)：" + (detail or "请稍后重试")
+                break
+            if _AUTH_ERROR.search(source):
+                fallback = "headless_auth_failed"
+                detail = "认证或凭据失效：" + (detail or "请检查登录状态或 API Key")
+                break
+    if not detail.strip() or detail.strip() == "非代码任务执行失败":
+        detail = (f"CLI 非零退出 ({fallback.rsplit('_', 1)[-1]})" if fallback.startswith("headless_cli_exit_")
+                  else "CLI 未返回有效的完成结果")
+    return fallback, " ".join(redact_secrets_only(detail).split())[:220]
+
+
 def run_worker_cli(
     cli: HostCliInfo,
     *,
@@ -1084,11 +1212,12 @@ def run_worker_cli(
                     "lastEventAt": act_snap.get("lastEventAt"),
                 })
 
+        timeout_limit = max(60, int(timeout_seconds))
         try:
             res = run_headless_process(
                 argv,
                 launch_cwd,
-                timeout=max(60, int(timeout_seconds)),
+                timeout=timeout_limit,
                 stall_timeout=int(caps.stall_timeout_sec),
                 no_fs_change_timeout=None,
                 output_limit=out_limit,
@@ -1181,6 +1310,12 @@ def run_worker_cli(
             forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt, usage_records=usage_records,
         )
     if status in ("timeout", "timed_out"):
+        limit = f"{timeout_limit}s"
+        if timeout_limit % 60 == 0:
+            limit = f"{timeout_limit // 60} 分钟 ({limit})"
+        size = f"{out_bytes / (1024 ** 2):.1f} MB" if out_bytes >= 1024 ** 2 else f"{out_bytes} 字节"
+        summary = (f"已运行 {elapsed:g}s，达到本卡 {limit} 超时上限（累计输出 {size}），"
+                   "建议拆分卡片或调大 timeoutSeconds")
         return WorkerRunOutcome(
             completed=False, exit_code=exit_code, reason_code="headless_timed_out",
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
@@ -1189,6 +1324,7 @@ def run_worker_cli(
             forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt, usage_records=usage_records,
         )
     if status == "stalled":
+        summary = f"已运行 {elapsed:g}s，CLI 长时间静默无活动（累计输出 {out_bytes} 字节）"
         return WorkerRunOutcome(
             completed=False, exit_code=exit_code, reason_code="headless_stalled",
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
@@ -1213,31 +1349,19 @@ def run_worker_cli(
             forward_bytes=0, attempted_forward_bytes=attempted_fwd, transmitted_prompt="", usage_records=usage_records,
         )
 
-    combined_low = (stdout_tail + "\n" + stderr_tail).lower()
-    if exit_code != 0:
-        if "permission denied" in combined_low or "tool call denied" in combined_low:
+    raw_events = parse_jsonl_events(stdout_bytes)
+    if exit_code != 0 or ((raw_events or early_stopped) and not parsed_ok):
+        combined_low = (stdout_tail + "\n" + stderr_tail).lower()
+        if exit_code != 0 and ("permission denied" in combined_low or "tool call denied" in combined_low):
             rc = "headless_tool_permission_denied"
-        elif "windows-acl workspace grant failed" in combined_low or ("mxc" in combined_low and "0xc0000142" in combined_low):
+        elif exit_code != 0 and ("windows-acl workspace grant failed" in combined_low or ("mxc" in combined_low and "0xc0000142" in combined_low)):
             rc = "headless_sandbox_failed"
         else:
             rc = f"headless_cli_exit_{exit_code}" if (exit_code or 0) > 0 else "headless_cli_failed"
+        rc, summary = _cli_failure(raw_events, stderr_tail, stdout_tail, rc, summary)
         return WorkerRunOutcome(
             completed=False, exit_code=exit_code, reason_code=rc,
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
-            elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
-            fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
-            forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt,
-            transmitted_mention_ids=list(transmitted_mention_ids) if transmitted_mention_ids is not None else None,
-            usage_records=usage_records,
-        )
-
-    raw_events = parse_jsonl_events(stdout_bytes)
-    if (raw_events or early_stopped) and not parsed_ok:
-        return WorkerRunOutcome(
-            completed=False, exit_code=0, reason_code="headless_cli_failed",
-            session_id=sid, actual_model=actual_model,
-            summary=summary or clean_worker_summary(stdout_tail[-400:]),
-            parsed_completed=False,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
             early_stopped=early_stopped,

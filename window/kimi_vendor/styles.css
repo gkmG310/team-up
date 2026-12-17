@@ -2225,7 +2225,7 @@ button.composer-model-effort-tick:hover { background: var(--surface); color: var
 .gantt-detail-reason {
   padding: 6px 10px; border-radius: 7px; font-size: 11.5px;
   background: var(--danger-soft); border: 1px solid var(--gantt-danger-border); color: var(--gantt-danger-ink);
-  display: flex; align-items: center; gap: 6px;
+  display: flex; align-items: center; gap: 6px; overflow-wrap: anywhere;
 }
 .gantt-detail-runs { display: grid; gap: 4px; }
 .gantt-detail-run {
@@ -2233,7 +2233,7 @@ button.composer-model-effort-tick:hover { background: var(--surface); color: var
   padding: 5px 8px; border-radius: 7px; background: var(--surface); border: 1px solid var(--line); font-size: 11.5px;
 }
 .gantt-detail-run-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.gantt-detail-run-right { display: flex; align-items: center; gap: 8px; color: var(--ink-tertiary); font-size: 11px; font-variant-numeric: tabular-nums; }
+.gantt-detail-run-right { display: flex; align-items: center; gap: 8px; color: var(--ink-tertiary); font-size: 11px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; min-width: 0; }
 .gantt-detail-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--ink-tertiary); }
 .gantt-detail-actions .kanban-card-action { min-height: 32px; padding: 4px 10px; }
 
@@ -2257,12 +2257,12 @@ button.composer-model-effort-tick:hover { background: var(--surface); color: var
   max-width: 280px; padding: 8px 10px; border-radius: 9px;
   background: var(--surface); border: 1px solid var(--line-strong);
   box-shadow: var(--shadow-float); font-size: 11.5px; color: var(--ink);
-  display: grid; gap: 3px;
+  display: grid; gap: 3px; overflow-wrap: anywhere;
 }
 .gantt-tooltip[hidden] { display: none; }
 .gantt-tt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 650; }
 .gantt-tt-meta { color: var(--ink-secondary); font-size: 11px; }
-.gantt-tt-err { color: var(--gantt-danger-ink); font-size: 11px; }
+.gantt-tt-err { color: var(--gantt-danger-ink); font-size: 11px; overflow-wrap: anywhere; }
 
 .gantt-empty {
   margin: auto; padding: 36px 16px; display: grid; justify-items: center; gap: 8px;

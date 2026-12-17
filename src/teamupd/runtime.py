@@ -573,47 +573,62 @@ class LocalWorktreeRuntime:
         _run_git(repo_path, "worktree", "prune", check=False)
         _run_git(repo_path, "worktree", "add", "-f", "-B", branch_name, str(worktree_dir), base_commit)
 
-        effective_base = base_commit
-        # Inherit upstream DAG dependency commits cleanly so downstream cards see upstream changes
-        if upstream_commits:
-            for up_sha in upstream_commits:
-                if not up_sha:
-                    continue
-                parent_chk = _run_git(repo_path, "rev-parse", "--verify", f"{up_sha}^", check=False)
-                diff_from = f"{up_sha}^" if parent_chk.returncode == 0 else base_commit
-                patch_bytes = _run_git_bytes(repo_path, "diff", "--binary", diff_from, up_sha).stdout
-                if not patch_bytes.strip():
-                    continue
-                with tempfile.NamedTemporaryFile("wb", suffix=".patch", delete=False) as tf:
-                    tf.write(patch_bytes)
-                    p_file = Path(tf.name)
-                try:
-                    _run_git(worktree_dir, "apply", "--3way", "--index", str(p_file))
-                finally:
-                    p_file.unlink(missing_ok=True)
-            diff_cached = _run_git(worktree_dir, "diff", "--cached", "--quiet", check=False)
-            if diff_cached.returncode != 0:
-                _run_git(
-                    worktree_dir,
-                    "-c", "user.name=Team Up Base",
-                    "-c", "user.email=teamup-base@localhost",
-                    "commit", "--no-verify", "-m", "teamup: inherit upstream DAG commits",
-                )
-                effective_base = _run_git(worktree_dir, "rev-parse", "HEAD").stdout.strip()
-
         linked: list[str] = []
-        for item in shared_dirs or []:
-            target_rel = normalize_exclusive_path(str(item.get("target") or ""))
-            src_raw = str(item.get("source") or target_rel)
-            src_path = Path(src_raw) if Path(src_raw).is_absolute() else (repo_path / src_raw)
-            if not src_path.exists() or not src_path.is_dir():
-                continue
-            dst_path = worktree_dir / target_rel
-            if dst_path.exists() or os.path.lexists(dst_path):
-                continue
-            dst_path.parent.mkdir(parents=True, exist_ok=True)
-            if self._link_directory(src_path.resolve(), dst_path):
-                linked.append(target_rel)
+        try:
+            effective_base = base_commit
+            # Inherit upstream DAG dependency commits cleanly so downstream cards see upstream changes
+            if upstream_commits:
+                for up_sha in upstream_commits:
+                    if not up_sha:
+                        continue
+                    parent_chk = _run_git(repo_path, "rev-parse", "--verify", f"{up_sha}^", check=False)
+                    diff_from = f"{up_sha}^" if parent_chk.returncode == 0 else base_commit
+                    patch_bytes = _run_git_bytes(repo_path, "diff", "--binary", diff_from, up_sha).stdout
+                    if not patch_bytes.strip():
+                        continue
+                    with tempfile.NamedTemporaryFile("wb", suffix=".patch", delete=False) as tf:
+                        tf.write(patch_bytes)
+                        p_file = Path(tf.name)
+                    try:
+                        _run_git(worktree_dir, "apply", "--3way", "--index", str(p_file))
+                    finally:
+                        p_file.unlink(missing_ok=True)
+                diff_cached = _run_git(worktree_dir, "diff", "--cached", "--quiet", check=False)
+                if diff_cached.returncode != 0:
+                    _run_git(
+                        worktree_dir,
+                        "-c", "user.name=Team Up Base",
+                        "-c", "user.email=teamup-base@localhost",
+                        "commit", "--no-verify", "-m", "teamup: inherit upstream DAG commits",
+                    )
+                    effective_base = _run_git(worktree_dir, "rev-parse", "HEAD").stdout.strip()
+
+            for item in shared_dirs or []:
+                target_rel = normalize_exclusive_path(str(item.get("target") or ""))
+                src_raw = str(item.get("source") or target_rel)
+                src_path = Path(src_raw) if Path(src_raw).is_absolute() else (repo_path / src_raw)
+                if not src_path.exists() or not src_path.is_dir():
+                    continue
+                dst_path = worktree_dir / target_rel
+                if dst_path.exists() or os.path.lexists(dst_path):
+                    continue
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                if self._link_directory(src_path.resolve(), dst_path):
+                    linked.append(target_rel)
+        except Exception:
+            partial_handle = WorktreeHandle(
+                repo_path=repo_path,
+                worktree_dir=worktree_dir,
+                branch_name=branch_name,
+                base_commit=base_commit,
+                effective_base=base_commit,
+                linked_mounts=linked,
+            )
+            try:
+                self.cleanup_worktree(partial_handle)
+            except Exception:
+                pass
+            raise
 
         return WorktreeHandle(
             repo_path=repo_path,

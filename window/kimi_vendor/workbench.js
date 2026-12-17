@@ -820,7 +820,7 @@
   const BLOCKED_REASON_LABELS = {
     headless_bad_model_override: "模型或档位校验未通过",
     headless_write_scope_mismatch: "改动超出独占写域（含未忽略的临时/缓存文件）",
-    headless_timed_out: "单次执行超时（达到 30 分钟上限，建议拆分任务）",
+    headless_timed_out: "单次执行超时（建议拆分任务或调大超时）",
     headless_stalled: "执行长时间无活动",
     headless_zero_progress_stalled: "360s 零文件进展早退",
     headless_no_project_changes: "未产生有效工作树改动",
@@ -828,6 +828,14 @@
     headless_cli_failed: "无头 CLI 执行异常退出",
     headless_launch_failed: "无头 CLI 启动失败",
     headless_result_overdue: "执行租约已过期",
+    headless_quota_exceeded: "订阅额度或速率受限 (429)（建议切换其他额度池）",
+    headless_auth_failed: "宿主认证或凭据失效",
+    headless_sandbox_failed: "宿主沙箱启动失败",
+    headless_output_limit: "输出超过上限",
+    prompt_budget_exceeded: "强制输入超出提示词预算",
+    readback_required_before_retry: "受控操作重试前需先回读确认",
+    orphan_process_drain_unverified: "旧进程排空未核实，已暂停续派",
+    worktree_prepare_failed: "工作树创建失败",
     readonly_mount_tampered: "只读依赖挂载目录异常",
     verify_hook_failed: "验证钩子执行失败",
     verify_hook_timeout: "验证钩子执行超时",
@@ -846,11 +854,67 @@
     return "";
   }
 
-  function blockReasonText(code) {
+  function formatTimeoutLimitText(timeoutSeconds) {
+    const seconds = Number(timeoutSeconds);
+    if (!Number.isFinite(seconds) || seconds <= 0) return "";
+    return seconds % 60 === 0 ? `${seconds / 60} 分钟 (${seconds}s)` : `${seconds}s`;
+  }
+
+  function blockReasonText(code, ctx) {
     if (!code) return "";
-    const label = BLOCKED_REASON_LABELS[code]
+    let label = BLOCKED_REASON_LABELS[code]
       || (/^headless_cli_exit_[1-9][0-9]{0,9}$/.test(code) ? "无头 CLI 执行异常退出" : "本次执行待核验");
+    if (code === "headless_timed_out") {
+      const limit = formatTimeoutLimitText(ctx?.timeoutSeconds);
+      if (limit) label = `单次执行超时（达到 ${limit} 上限，建议拆卡或调大超时）`;
+    }
     return `${label}（${code}）`;
+  }
+
+  function blockedErrorDetail(ctx) {
+    if (typeof ctx?.errorDetail !== "string") return "";
+    const trimmed = ctx.errorDetail.trim();
+    if (!trimmed) return "";
+    return trimmed.split(/\r\n|\n|\r/, 1)[0].replace(/\s+/g, " ").trim().slice(0, 240);
+  }
+
+  function blockedReasonDisplay(reasonCode, reasonZh, ctx) {
+    const rawZh = typeof reasonZh === "string" ? reasonZh.trim() : "";
+    const preferredZh = rawZh && rawZh !== reasonCode ? rawZh : "";
+    const reason = reasonCode === "headless_timed_out"
+      ? blockReasonText(reasonCode, ctx)
+      : (preferredZh || blockReasonText(reasonCode, ctx));
+    const detail = blockedErrorDetail(ctx);
+    if (!reason) return detail;
+    return detail && !reason.includes(detail) ? `${reason} · ${detail}` : reason;
+  }
+
+  const SECURITY_BLOCK_REASONS = new Set([
+    "headless_write_scope_mismatch",
+    "headless_tool_permission_denied",
+    "readonly_mount_tampered",
+    "prompt_budget_exceeded",
+    "readback_required_before_retry",
+    "orphan_process_drain_unverified",
+  ]);
+
+  function blockedChipMeta(reasonCode, reasonZh, ctx) {
+    if (reasonCode === "headless_quota_exceeded") return { text: "额度受限 · 429", tone: "warn" };
+    if (reasonCode === "headless_timed_out") {
+      const seconds = Number(ctx?.timeoutSeconds);
+      const limit = Number.isFinite(seconds) && seconds > 0
+        ? (seconds % 60 === 0 ? `${seconds / 60}分钟` : `${seconds}s`)
+        : "";
+      return { text: `执行超时${limit ? ` · ${limit}` : ""}`, tone: "warn" };
+    }
+    if (reasonCode === "headless_stalled") return { text: "静默超时", tone: "warn" };
+    if (reasonCode === "headless_auth_failed") return { text: "认证失效", tone: "danger" };
+    if (["headless_cli_failed", "headless_launch_failed", "headless_sandbox_failed"].includes(reasonCode)
+        || /^headless_cli_exit_[1-9][0-9]{0,9}$/.test(reasonCode || "")) {
+      return { text: "CLI 异常", tone: "danger" };
+    }
+    if (SECURITY_BLOCK_REASONS.has(reasonCode)) return { text: "安全门禁", tone: "danger" };
+    return { text: reasonZh || blockReasonText(reasonCode, ctx) || "执行受阻", tone: "danger" };
   }
 
   function snapshotBlockRecords(snapshot) {
@@ -1342,11 +1406,12 @@
         if (!run || !run.role) continue;
         const nextRun = runs[i + 1] || null;
         const isRetryOrHandoffFailure = run.status === "rework_failed"
-          || ((run.status === "blocked_non_retryable" || run.status === "failed_exhausted") && Boolean(nextRun));
+          || ((run.status === "failed" || run.status === "blocked_non_retryable" || run.status === "failed_exhausted") && Boolean(nextRun));
         if (isRetryOrHandoffFailure) {
           const runKey = `pool-run:${cardId}:${run.attempt || i + 1}:${run.kind || "worker"}`;
           if (!byKey.has(runKey)) addedNewRun = true;
-          const reason = run.reasonZh || blockReasonText(run.reasonCode) || "执行未通过";
+          const runCtx = { timeoutSeconds: run.timeoutSeconds ?? card.timeoutSeconds, errorDetail: run.errorDetail };
+          const reason = blockedReasonDisplay(run.reasonCode, run.reasonZh, runCtx) || "执行未通过";
           const handoff = nextRun && nextRun.role
             ? `，已转交 ${humanRoleName(nextRun.role)} ${nextRun.kind === "rescue" ? "兜底接手" : "接手重试"}`
             : "";
@@ -1454,7 +1519,7 @@
           canDiff: canOpenRoleDiff,
         }, { moveToEnd: upgraded });
       } else if (card.status === "blocked_non_retryable" || card.status === "failed_exhausted" || card.status === "rescue_failed") {
-        const reason = card.reasonZh || blockReasonText(card.reasonCode) || "需要处理";
+        const reason = blockedReasonDisplay(card.reasonCode, card.reasonZh, card) || "需要处理";
         upsertPoolEvent(cardKey, {
           kind: "worker-report",
           roleId,
@@ -2300,7 +2365,9 @@
     const isCollapsibleProgress = kind === "worker_claimed" || kind === "worker_progress";
     const cardKey = String(meta.cardId || rec.cardId || "").trim();
     const progressKey = isCollapsibleProgress ? `${cardKey || roleId}:${roleId}` : "";
-    const reportSummary = kind === "worker_blocked" ? (blockReasonText(reasonCode) || badgeText) : text || title || badgeText;
+    const reportSummary = kind === "worker_blocked"
+      ? (blockedReasonDisplay(reasonCode, meta.reasonZh || rec.reasonZh, { ...rec, ...meta }) || badgeText)
+      : text || title || badgeText;
     if (kind === "worker_blocked") task.brief = null;
     if (kind === "worker_progress" && progressKey) {
       // Stop scan at the first non-collapsible event so retries never mutate stale folds across intervening messages!
@@ -9498,7 +9565,9 @@
     const dot = node("i", "", "kanban-avatar-dot");
     dot.setAttribute("aria-hidden", "true");
     avatar.append(dot);
-    author.append(avatar, node("span", meta || humanRoleName(roleId), "kanban-card-meta"));
+    const metaNode = node("span", meta || humanRoleName(roleId), "kanban-card-meta");
+    if (meta && meta.length > 24) metaNode.title = meta;
+    author.append(avatar, metaNode);
     foot.append(author);
 
     if (actionLabel && onAction) {
@@ -10104,7 +10173,8 @@
               ? `兜底 · ${durText}`
               : (runs.length > 1 ? `#${run.attempt} · ${durText}` : durText);
             seg.append(accent, node("span", labelTxt, "gantt-seg-label"));
-            const errTxt = run.reasonZh || (run.reasonCode ? blockReasonText(run.reasonCode) : "");
+            const runCtx = { timeoutSeconds: run.timeoutSeconds ?? card.timeoutSeconds, errorDetail: run.errorDetail };
+            const errTxt = blockedReasonDisplay(run.reasonCode, run.reasonZh, runCtx);
             bindBarTooltip(
               seg,
               `${card.cardId} · ${run.kind === "rescue" ? "Codex 兜底" : `第 ${run.attempt} 次`}`,
@@ -10126,7 +10196,7 @@
           const accent = node("span", "", "gantt-seg-accent");
           accent.setAttribute("aria-hidden", "true");
           seg.append(accent, node("span", poolStatusLabel(card.status, card.attempt, card.maxAttempts), "gantt-seg-label"));
-          bindBarTooltip(seg, `${card.cardId}`, "", `${assigneeText} · ${poolStatusLabel(card.status, card.attempt, card.maxAttempts)}`, card.reasonZh || "");
+          bindBarTooltip(seg, `${card.cardId}`, "", `${assigneeText} · ${poolStatusLabel(card.status, card.attempt, card.maxAttempts)}`, blockedReasonDisplay(card.reasonCode, card.reasonZh, card));
           track.append(seg);
         }
 
@@ -10156,14 +10226,17 @@
             verify_hook_config_invalid: "验证配置无效",
             lead_offline_or_unconfigured: "主控未就绪",
           };
-          const cardReason = card.reasonZh || (card.reasonCode ? blockReasonText(card.reasonCode) : "");
+          const cardReason = blockedReasonDisplay(card.reasonCode, card.reasonZh, card);
           const rescueSkipText = typeof card.rescueSkippedReason === "string" && card.rescueSkippedReason.trim()
             ? (RESCUE_SKIP_LABELS[card.rescueSkippedReason.trim()] || card.rescueSkippedReason.trim())
             : "";
           if (cardReason || rescueSkipText) {
             const reasonBox = node("div", "", "gantt-detail-reason");
             const parts = [];
-            if (cardReason) parts.push(card.reasonCode ? `${cardReason} (${card.reasonCode})` : cardReason);
+            if (cardReason) {
+              const hasCode = card.reasonCode && cardReason.includes(card.reasonCode);
+              parts.push(card.reasonCode && !hasCode ? `${cardReason} (${card.reasonCode})` : cardReason);
+            }
             if (rescueSkipText) parts.push(`未兜底：${rescueSkipText}`);
             reasonBox.append(
               svgIcon("icon-alert-triangle"),
@@ -10201,7 +10274,8 @@
                 rLeft.append(node("span", "热接棒", "gantt-micro-badge is-rework"));
               }
               const rRight = node("div", "", "gantt-detail-run-right");
-              const rReason = r.reasonZh || (r.reasonCode ? blockReasonText(r.reasonCode) : "");
+              const rCtx = { timeoutSeconds: r.timeoutSeconds ?? card.timeoutSeconds, errorDetail: r.errorDetail };
+              const rReason = blockedReasonDisplay(r.reasonCode, r.reasonZh, rCtx);
               if (rReason) rRight.append(node("span", rReason));
               const rStart = validTs(r.startedAt) ? r.startedAt : r.claimedAt;
               const rEnd = validTs(r.endedAt) ? r.endedAt : maxTs;
@@ -10369,15 +10443,22 @@
           [originLabel, originType, originIcon],
           [poolStatusLabel(poolCard.status, poolCard.attempt, poolCard.maxAttempts), chipTone],
         ];
-        const reasonSummary = poolCard.reasonZh || (poolCard.reasonCode ? blockReasonText(poolCard.reasonCode) : "");
+        const rawCardZh = typeof poolCard.reasonZh === "string" ? poolCard.reasonZh.trim() : "";
+        const cardZh = rawCardZh && rawCardZh !== poolCard.reasonCode ? rawCardZh : "";
+        const reasonSummary = poolCard.reasonCode === "headless_timed_out"
+          ? blockReasonText(poolCard.reasonCode, poolCard)
+          : cardZh || (poolCard.reasonCode ? blockReasonText(poolCard.reasonCode, poolCard) : "");
         if (grp === "red" && reasonSummary) {
-          chips.push([reasonSummary, "danger"]);
+          const chipMeta = blockedChipMeta(poolCard.reasonCode, reasonSummary, poolCard);
+          chips.push([chipMeta.text, chipMeta.tone]);
         } else if (poolCard.status === "rescued_passed") {
           chips.push(["Codex 兜底", "info"]);
         }
         const metaText = poolCard.assignedRole
           ? humanRoleName(poolCard.assignedRole)
           : `待领 · ${(poolCard.eligibleRoles || []).map((r) => humanRoleName(r)).join(" / ")}`;
+        const errorDetail = grp === "red" ? blockedErrorDetail(poolCard) : "";
+        const cardMeta = [metaText, errorDetail].filter(Boolean).join(" · ");
         const canDiff = Boolean(
           isViewingLive && resolveTaskRef(activeTask) && poolCard.assignedRole
           && (poolCard.assignedRole !== snapLead || poolCard.status === "rescued_passed" || poolCard.rescueAttempted === true)
@@ -10388,7 +10469,7 @@
           roleId: displayRole,
           statusKey,
           chips,
-          meta: metaText,
+          meta: cardMeta,
           reasonCode: null,
           actionLabel: canDiff ? "看改动" : null,
           onAction: canDiff ? () => openDiffForRole(poolCard.assignedRole, poolCard.cardId) : null,
@@ -10788,7 +10869,7 @@
       if (pool?.mode === "dynamic_pool" && Array.isArray(pool.cards)) {
         for (const c of pool.cards) {
           if (classifyPoolGroup(c.status) === "red") {
-            const msg = c.reasonZh || (c.reasonCode ? blockReasonText(c.reasonCode) : "子卡受阻");
+            const msg = blockedReasonDisplay(c.reasonCode, c.reasonZh, c) || "子卡受阻";
             const vf = c.verifyFailure && typeof c.verifyFailure === "object" ? c.verifyFailure : null;
             const vfBrief = vf
               ? ` · ${vf.checkName || "verify"}${Number.isInteger(vf.exitCode) ? `(exit=${vf.exitCode})` : ""}${vf.mutatedWorktree ? " 工作树被写入" : ""}`
@@ -13154,10 +13235,28 @@
     const hosts = Array.isArray(summary.hostReliability) ? summary.hostReliability : [];
     for (const hr of hosts) {
       const row = node("div", "", "analytics-host-row");
-      const detail = `总 ${Number(hr?.total || 0)} · 阻断 ${Number(hr?.blockedCount || 0)} · 超时 ${Number(hr?.timeoutCount || 0)} · 复用 ${Number(hr?.reusedCount || 0)}${hr?.topReason ? ` · ${hr.topReason}` : ""}`;
+      const timeoutCount = Number(hr?.timeoutCount || 0);
+      const stalledCount = Number(hr?.stallCount ?? hr?.stalledCount ?? 0);
+      const execTimeoutCount = hr?.execTimeoutCount !== undefined && hr?.execTimeoutCount !== null
+        ? Number(hr.execTimeoutCount)
+        : Math.max(0, timeoutCount - stalledCount);
+      const quotaCount = Number(hr?.quotaCount || 0);
+      const timeoutText = stalledCount > 0 || (execTimeoutCount > 0 && execTimeoutCount !== timeoutCount)
+        ? `超时 ${execTimeoutCount} · 静默 ${stalledCount}`
+        : `超时 ${timeoutCount}`;
+      const rawTopZh = typeof hr?.topReasonZh === "string" ? hr.topReasonZh.trim() : "";
+      const topReason = (rawTopZh && rawTopZh !== hr?.topReason ? rawTopZh : "") || blockReasonText(hr?.topReason);
+      const detailParts = [
+        `总 ${Number(hr?.total || 0)}`,
+        `阻断 ${Number(hr?.blockedCount || 0)}`,
+        timeoutText,
+        `复用 ${Number(hr?.reusedCount || 0)}`,
+      ];
+      if (quotaCount > 0) detailParts.push(`额度受限 ${quotaCount}`);
+      if (topReason) detailParts.push(`主因 ${topReason}`);
       row.append(
         node("strong", humanRoleName(String(hr?.role || ""))),
-        node("span", detail, "analytics-kpi-label"),
+        node("span", detailParts.join(" · "), "analytics-kpi-label"),
       );
       hostSec.append(row);
     }

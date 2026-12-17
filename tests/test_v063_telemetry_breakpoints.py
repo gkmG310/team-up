@@ -1,0 +1,273 @@
+"""Telemetry breakpoint classification and host stability regression tests."""
+from __future__ import annotations
+
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO / "src") not in sys.path:
+    sys.path.insert(0, str(REPO / "src"))
+
+from teamupd.telemetry import (
+    _is_quota_dispatch,
+    build_telemetry_summary,
+    record_telemetry_event,
+    render_telemetry_report,
+)
+
+
+class TelemetryBreakpointTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.db_path = Path(self._tmp.name) / "telemetry.sqlite3"
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE dispatches (
+                    dispatch_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    card_id TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'implement',
+                    role TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    exit_code INTEGER,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    reason_code TEXT NOT NULL DEFAULT '',
+                    stats_json TEXT NOT NULL DEFAULT '{}',
+                    started_at TEXT NOT NULL,
+                    ended_at TEXT
+                )
+                """
+            )
+            self.now = now
+
+    def _dispatch(
+        self,
+        dispatch_id: str,
+        role: str,
+        reason: str,
+        *,
+        exit_code: int | None = 1,
+        stats: dict[str, object] | None = None,
+    ) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                INSERT INTO dispatches (
+                    dispatch_id, run_id, card_id, role, status, exit_code,
+                    reason_code, stats_json, started_at, ended_at
+                ) VALUES (?, ?, ?, ?, 'failed', ?, ?, ?, ?, ?)
+                """,
+                (
+                    dispatch_id,
+                    f"run-{dispatch_id}",
+                    f"card-{dispatch_id}",
+                    role,
+                    exit_code,
+                    reason,
+                    json.dumps(stats or {}),
+                    self.now,
+                    self.now,
+                ),
+            )
+            conn.commit()
+
+    def _event(self, name: str, *, outcome: str, role: str, reason: str) -> None:
+        record_telemetry_event(self.db_path, {
+            "category": "worker",
+            "event_name": name,
+            "outcome": outcome,
+            "role": role,
+            "meta": {"reasonCode": reason, "exitCode": 1},
+        })
+
+    def _summary(self) -> dict[str, object]:
+        return build_telemetry_summary(self.db_path, window_hours=24)
+
+    @staticmethod
+    def _breakpoints(summary: dict[str, object]) -> dict[str, dict[str, str]]:
+        return {item["code"]: item for item in summary["breakpoints"]}
+
+    @staticmethod
+    def _hosts(summary: dict[str, object]) -> dict[str, dict[str, object]]:
+        return {item["role"]: item for item in summary["hostReliability"]}
+
+    def test_legacy_429_signals_and_non_signal_fallback(self) -> None:
+        signals = (
+            "provider.go-limit",
+            "goUsageLimitError",
+            "usage limit reached",
+            "insufficient_quota",
+            "rate_limit_exceeded",
+        )
+        for index, signal in enumerate(signals):
+            with self.subTest(signal=signal):
+                stats = {"stdoutTail" if index % 2 == 0 else "stderrTail": f"prefix {signal} suffix"}
+                self.assertTrue(_is_quota_dispatch("headless_cli_exit_1", stats))
+                self.assertTrue(_is_quota_dispatch("headless_cli_failed", stats))
+        self.assertTrue(_is_quota_dispatch("headless_quota_exceeded", {}))
+        self.assertFalse(_is_quota_dispatch("headless_cli_exit_1", {"stdoutTail": "ordinary failure"}))
+        self.assertFalse(_is_quota_dispatch("headless_launch_failed", {"stdoutTail": "insufficient_quota"}))
+
+        self._dispatch(
+            "legacy-quota",
+            "opencode",
+            "headless_cli_failed",
+            stats={"stderrTail": "ERROR: goUsageLimitError", "elapsedSec": 2},
+        )
+        self._dispatch("real-crash", "opencode", "headless_cli_exit_1", stats={"elapsedSec": 2})
+        breakpoints = self._breakpoints(self._summary())
+        self.assertEqual(breakpoints["quota_rate_limited"]["severity"], "medium")
+        self.assertIn("额度/限流受限 1 次（opencode 1）", breakpoints["quota_rate_limited"]["metric"])
+        self.assertIn("status", breakpoints["quota_rate_limited"]["recommendation"])
+        self.assertIn("-fast", breakpoints["quota_rate_limited"]["recommendation"])
+        self.assertIn("异常退出 1 次", breakpoints["early_crash_or_nonzero_exit"]["metric"])
+
+    def test_quota_does_not_pollute_early_crash_or_host_instability(self) -> None:
+        self._dispatch("quota-1", "opencode", "headless_quota_exceeded")
+        summary = self._summary()
+        self.assertEqual(self._breakpoints(summary)["quota_rate_limited"]["severity"], "medium")
+        self._dispatch("quota-2", "opencode", "headless_quota_exceeded")
+
+        summary = self._summary()
+        breakpoints = self._breakpoints(summary)
+        host = self._hosts(summary)["opencode"]
+        self.assertEqual(breakpoints["quota_rate_limited"]["severity"], "high")
+        self.assertIn("额度/限流受限 2 次（opencode 2）", breakpoints["quota_rate_limited"]["metric"])
+        self.assertNotIn("early_crash_or_nonzero_exit", breakpoints)
+        self.assertNotIn("host_unstable_opencode", breakpoints)
+        self.assertEqual(host["total"], 2)
+        self.assertEqual(host["blockedCount"], 0)
+        self.assertEqual(host["quotaCount"], 2)
+        self.assertEqual(host["topReason"], "headless_quota_exceeded")
+        self.assertEqual(host["topReasonZh"], "额度/限流受限")
+
+    def test_auth_failure_is_separate_from_early_crash(self) -> None:
+        self._dispatch("auth-1", "codex", "headless_auth_failed")
+        summary = self._summary()
+        breakpoints = self._breakpoints(summary)
+        self.assertEqual(breakpoints["auth_or_credential_failed"]["severity"], "high")
+        self.assertIn("认证/凭据失效 1 次（codex 1）", breakpoints["auth_or_credential_failed"]["metric"])
+        self.assertIn("重新登录", breakpoints["auth_or_credential_failed"]["recommendation"])
+        self.assertIn("API Key", breakpoints["auth_or_credential_failed"]["recommendation"])
+        self.assertNotIn("early_crash_or_nonzero_exit", breakpoints)
+        self.assertEqual(self._hosts(summary)["codex"]["topReasonZh"], "认证或凭据失效")
+
+    def test_all_guard_and_budget_reasons_are_isolated(self) -> None:
+        reasons = (
+            "prompt_budget_exceeded",
+            "readback_required_before_retry",
+            "orphan_process_drain_unverified",
+        )
+        for index, reason in enumerate(reasons):
+            self._dispatch(f"guard-{index}", "dsh", reason)
+        summary = self._summary()
+        breakpoints = self._breakpoints(summary)
+        guard = breakpoints["guard_or_budget_blocked"]
+        self.assertEqual(guard["severity"], "medium")
+        self.assertIn("安全门禁/预算拦截 3 次", guard["metric"])
+        for reason in reasons:
+            self.assertIn(f"{reason} 1", guard["metric"])
+        self.assertIn("精简规格", guard["recommendation"])
+        self.assertIn("先回读确认", guard["recommendation"])
+        self.assertIn("核实旧进程排空", guard["recommendation"])
+        self.assertNotIn("early_crash_or_nonzero_exit", breakpoints)
+        self.assertNotIn("host_unstable_dsh", breakpoints)
+        self.assertEqual(self._hosts(summary)["dsh"]["blockedCount"], 0)
+
+    def test_exec_timeout_stall_lead_split_chinese_reason_and_markdown(self) -> None:
+        self._dispatch("timeout-1", "dsh", "headless_timed_out")
+        self._dispatch("timeout-2", "dsh", "headless_timed_out")
+        self._dispatch("stall-1", "dsh", "headless_zero_progress_stalled")
+        record_telemetry_event(self.db_path, {
+            "category": "lead",
+            "event_name": "discuss",
+            "outcome": "timeout",
+            "meta": {"reasonCode": "lead_timeout"},
+        })
+        summary = self._summary()
+        breakpoints = self._breakpoints(summary)
+        timeout = breakpoints["timeout_or_stall"]
+        self.assertIn("超时/静默 4 次（执行超时 2 · 静默假死 1 · 主控 1）", timeout["metric"])
+        self.assertIn("拆分卡片", timeout["recommendation"])
+        self.assertIn("timeoutSeconds", timeout["recommendation"])
+        self.assertIn("主因：执行超时 (headless_timed_out)", breakpoints["host_unstable_dsh"]["metric"])
+
+        host = self._hosts(summary)["dsh"]
+        self.assertEqual(host["timeoutCount"], 3)
+        self.assertEqual(host["execTimeoutCount"], 2)
+        self.assertEqual(host["stallCount"], 1)
+        self.assertEqual(host["quotaCount"], 0)
+        self.assertEqual(host["topReasonZh"], "执行超时")
+
+        markdown = render_telemetry_report(self.db_path, window_hours=24)
+        for text in ("额度/限流", "执行超时", "静默假死", "中文主因", "主因：执行超时 (headless_timed_out)"):
+            self.assertIn(text, markdown)
+
+    def test_stall_dominant_recommendation_targets_host_and_watchdog(self) -> None:
+        self._dispatch("stall-1", "opencode", "headless_stalled")
+        self._dispatch("stall-2", "opencode", "headless_zero_progress_stalled")
+        self._dispatch("timeout-1", "opencode", "verify_hook_timeout")
+        summary = self._summary()
+        breakpoints = self._breakpoints(summary)
+        self.assertIn("执行超时 1 · 静默假死 2 · 主控 0", breakpoints["timeout_or_stall"]["metric"])
+        self.assertIn("静默假死为主", breakpoints["timeout_or_stall"]["recommendation"])
+        self.assertIn("宿主进程与看门狗", breakpoints["timeout_or_stall"]["recommendation"])
+        self.assertNotIn("early_crash_or_nonzero_exit", breakpoints)
+
+    def test_event_only_failures_share_the_same_classification(self) -> None:
+        self._event("dispatch_failed", outcome="failed", role="zcode", reason="headless_quota_exceeded")
+        self._event("dispatch_failed", outcome="failed", role="zcode", reason="headless_auth_failed")
+        self._event("dispatch_failed", outcome="failed", role="zcode", reason="prompt_budget_exceeded")
+        self._event("dispatch_failed", outcome="timeout", role="zcode", reason="headless_stalled")
+        summary = self._summary()
+        breakpoints = self._breakpoints(summary)
+        for code in ("quota_rate_limited", "auth_or_credential_failed", "guard_or_budget_blocked", "timeout_or_stall"):
+            self.assertIn(code, breakpoints)
+        self.assertNotIn("early_crash_or_nonzero_exit", breakpoints)
+        host = self._hosts(summary)["zcode"]
+        self.assertEqual(host["quotaCount"], 1)
+        self.assertEqual(host["execTimeoutCount"], 0)
+        self.assertEqual(host["stallCount"], 1)
+        self.assertEqual(host["blockedCount"], 1)
+
+    def test_mixed_legacy_429_and_real_crashes_do_not_corrupt_top_reason_and_timeout_sum_matches(self) -> None:
+        # 3 real headless_cli_exit_1 crashes + 1 trailing legacy 429 headless_cli_exit_1
+        for i in range(3):
+            self._dispatch(f"crash-{i}", "opencode", "headless_cli_exit_1", stats={"stderrTail": "boom", "elapsedSec": 2})
+        self._dispatch(
+            "legacy-q",
+            "opencode",
+            "headless_cli_exit_1",
+            stats={"stdoutTail": '{"error":{"type":"provider.go-limit"}}', "elapsedSec": 2},
+        )
+        # Generic timeout event with reason="timeout" must still be counted in execTimeoutCount so sum == timeoutCount
+        self._event("generic_to", outcome="timeout", role="opencode", reason="timeout")
+        # Write scope mismatch must map to Chinese label (not raw English)
+        self._dispatch("ws-1", "dsh", "headless_write_scope_mismatch")
+        self._dispatch("ws-2", "dsh", "headless_write_scope_mismatch")
+
+        summary = self._summary()
+        hosts = self._hosts(summary)
+        oc = hosts["opencode"]
+        self.assertEqual(oc["topReason"], "headless_cli_exit_1")
+        self.assertEqual(oc["topReasonZh"], "CLI 异常退出")
+        self.assertEqual(oc["quotaCount"], 1)
+        self.assertEqual(oc["timeoutCount"], oc["execTimeoutCount"] + oc["stallCount"])
+
+        dsh = hosts["dsh"]
+        self.assertEqual(dsh["topReasonZh"], "改动超出批准写域")
+        bps = self._breakpoints(summary)
+        self.assertIn("主因：改动超出批准写域 (headless_write_scope_mismatch)", bps["host_unstable_dsh"]["metric"])
+
+
+if __name__ == "__main__":
+    unittest.main()
