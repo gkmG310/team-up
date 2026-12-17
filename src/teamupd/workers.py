@@ -39,6 +39,7 @@ from .adapters import (
     extract_safe_cmd_program,
     extract_usage_from_jsonl_events,
     get_registry,
+    parse_jsonl_events,
 )
 from .adapters.kimicode import (
     advance_kimi_state as _advance_kimi_state,
@@ -508,6 +509,46 @@ def build_worker_argv(
     )
 
 
+def _is_success_terminal_event(event: dict[str, Any]) -> bool:
+    if event.get("is_error") or event.get("error"):
+        return False
+    projection = event.get("projection") if isinstance(event.get("projection"), dict) else {}
+    result = event.get("result") if isinstance(event.get("result"), dict) else {}
+    failed_statuses = ("failed", "error", "cancelled")
+    if any(
+        str(scope.get("status") or "").strip().lower() in failed_statuses
+        for scope in (event, projection, result)
+    ):
+        return False
+    reason = event.get("reason") if isinstance(event.get("reason"), dict) else {}
+    reason_kind = str(reason.get("kind") or "").strip().lower()
+    if reason_kind in failed_statuses:
+        return False
+    if event.get("type") == "final" and reason_kind and reason_kind != "completed":
+        return False
+    return True
+
+
+def _stream_has_confirmed_terminal_success(adapter: Any, raw_stdout: bytes) -> bool:
+    confirmed = False
+    replay_state = adapter.new_stream_state()
+    for event in parse_jsonl_events(raw_stdout):
+        is_term, revoke_early, _ = adapter.advance_stream_state(
+            replay_state, event, provisional=False,
+        )
+        if revoke_early:
+            confirmed = False
+        if is_term and _is_success_terminal_event(event):
+            confirmed = True
+        elif (
+            event.get("type") in ("error", "turn.failed")
+            or event.get("is_error")
+            or event.get("error")
+        ):
+            confirmed = False
+    return confirmed
+
+
 def _is_terminal_worker_event(role: str, event: dict[str, Any]) -> bool:
     adapter = get_registry().get(role)
     if adapter is None:
@@ -799,6 +840,16 @@ _AUTH_ERROR = re.compile(
     r"(?<![A-Za-z0-9_./\\-])(?:invalid_api_key|authentication_error|unauthorized|token\s+expired|"
     r"(?:invalid|missing|incorrect|expired|bad)\s+api[ _-]?key|"
     r"api[ _-]?key\s+(?:is\s+)?(?:invalid|missing|incorrect|expired|required|not\s+set))(?![A-Za-z0-9_/\\-]|\.[A-Za-z0-9_])",
+    re.I,
+)
+_PLAIN_OTHER_HTTP_ERROR = re.compile(
+    r"\b(?:http(?:\s+status)?|status(?:[ _-]?code)?)\s*[:=#(]?\s*"
+    r"(?!(?:401|403|429)\b)[45]\d{2}\b|"
+    r"\b(?!(?:401|403|429)\b)[45]\d{2}\s+(?:"
+    r"internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout|"
+    r"bad\s+request|not\s+found|request\s+timeout|conflict|payload\s+too\s+large|"
+    r"unprocessable\s+(?:entity|content)"
+    r")\b",
     re.I,
 )
 _RESET_HINT = re.compile(
@@ -2093,6 +2144,7 @@ def _classify_provider_streams(
             return "headless_quota_exceeded"
         if _AUTH_ERROR.search(info["semantic_text"]):
             return "headless_auth_failed"
+    has_plain_other_http_error = False
     for source in ("\n".join(stdout_plain), "\n".join(stderr_plain)):
         if not source:
             continue
@@ -2100,6 +2152,10 @@ def _classify_provider_streams(
             return "headless_quota_exceeded"
         if _AUTH_ERROR.search(source):
             return "headless_auth_failed"
+        if _PLAIN_OTHER_HTTP_ERROR.search(source):
+            has_plain_other_http_error = True
+    if has_plain_other_http_error:
+        return None
     if info["found"] and info.get("from_retry_fallback"):
         return "headless_quota_exceeded"
     return None
@@ -2329,17 +2385,9 @@ def run_worker_cli(
                     live_activity["lastEventAt"] = time.time()
 
         is_term, revoke_early, w_bg = adapter.advance_stream_state(stream_state, event, provisional=provisional)
-        if is_term:
-            ev_proj = event.get("projection") if isinstance(event.get("projection"), dict) else {}
-            ev_proj_status = str(ev_proj.get("status") or "").strip().lower()
-            is_success_term = (
-                not event.get("is_error")
-                and not event.get("error")
-                and ev_proj_status not in ("failed", "error")
-            )
-            if is_success_term:
-                quota_early_stop["triggered"] = False
-                quota_early_stop["retry_ms"] = None
+        if is_term and _is_success_terminal_event(event):
+            quota_early_stop["triggered"] = False
+            quota_early_stop["retry_ms"] = None
         if not provisional:
             waiting_bg[0] = bool(w_bg)
         if revoke_early:
@@ -2581,7 +2629,11 @@ def run_worker_cli(
         and quota_cancel_fired
         and not external_cancelled
     )
-    quota_succeeded = quota_early_stopped and parsed_ok
+    quota_succeeded = (
+        quota_early_stopped
+        and parsed_ok
+        and _stream_has_confirmed_terminal_success(adapter, stdout_bytes)
+    )
     if quota_succeeded:
         quota_early_stop["triggered"] = False
         quota_early_stop["retry_ms"] = None

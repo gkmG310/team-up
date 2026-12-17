@@ -538,6 +538,62 @@ class TelemetryBreakpointTests(unittest.TestCase):
         self.assertEqual(zcode["timeoutCount"], len(mixed_tails))
         self.assertEqual(zcode["topReason"], "headless_stalled")
 
+    def test_codex_r11_plain_http_errors_block_historical_retry_quota(self):
+        retry = json.dumps({
+            "type": "model_retry_scheduled", "statusCode": 429, "retryAfterMs": 5000,
+        })
+        cases = (
+            (retry, "HTTP 500 Internal Server Error"),
+            (retry, "fatal: HTTP 503 Service Unavailable"),
+            ("HTTP 500 Internal Server Error", retry),
+            ("fatal: HTTP 503 Service Unavailable", retry),
+        )
+        for reason in ("headless_cli_exit_1", "headless_stalled"):
+            for index, (stdout_tail, stderr_tail) in enumerate(cases):
+                with self.subTest(reason=reason, mixed=index):
+                    self.assertFalse(is_quota_signal_in_tails(stdout_tail, stderr_tail))
+                    self._dispatch(
+                        f"r11-{reason}-{index}", "zcode", reason,
+                        stats={
+                            "stdoutTail": stdout_tail, "stderrTail": stderr_tail,
+                            "elapsedSec": 305 if reason == "headless_stalled" else 2,
+                        },
+                    )
+        zcode = self._hosts(self._summary())["zcode"]
+        self.assertEqual(zcode["quotaCount"], 0)
+        self.assertEqual(zcode["blockedCount"], 4)
+        self.assertEqual(zcode["stallCount"], 4)
+        self.assertEqual(zcode["timeoutCount"], 4)
+
+    def test_codex_r11_http_error_controls_preserve_historical_retry_quota(self):
+        retry = json.dumps({
+            "type": "model_retry_scheduled", "statusCode": 429, "retryAfterMs": 5000,
+        })
+        controls = (
+            "[WARN] HTTP 500 ignored",
+            "processed 500 items",
+            json.dumps({
+                "type": "tool_result", "status": "failed",
+                "result": "HTTP 500 Internal Server Error",
+            }),
+        )
+        for reason in ("headless_cli_exit_1", "headless_stalled"):
+            for index, control in enumerate(controls):
+                with self.subTest(reason=reason, control=index):
+                    self.assertTrue(is_quota_signal_in_tails(retry, control))
+                    self._dispatch(
+                        f"r11-control-{reason}-{index}", "opencode", reason,
+                        stats={
+                            "stdoutTail": retry, "stderrTail": control,
+                            "elapsedSec": 305 if reason == "headless_stalled" else 2,
+                        },
+                    )
+        opencode = self._hosts(self._summary())["opencode"]
+        self.assertEqual(opencode["quotaCount"], 6)
+        self.assertEqual(opencode["blockedCount"], 0)
+        self.assertEqual(opencode["stallCount"], 0)
+        self.assertEqual(opencode["timeoutCount"], 0)
+
     def test_codex_r6_multiline_history_and_warning_filter_parity(self):
         pretty_429 = json.dumps({"type": "error", "status": 429, "message": "busy"}, indent=2)
         pretty_tool = json.dumps({

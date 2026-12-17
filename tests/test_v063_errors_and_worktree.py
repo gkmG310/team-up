@@ -11,6 +11,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
+from teamupd.adapters import DeclarativeCliAdapter
 from teamupd.runtime import LocalWorktreeRuntime, WorktreeHandle
 from teamupd.scheduler import DispatchScheduler
 from teamupd.store import StoreError, TeamUpStore
@@ -64,6 +65,25 @@ class WorkerErrorTests(unittest.TestCase):
                 cancel_check=cancel_check,
             )
         return outcome, cancelled[-1]
+
+    def run_plain_retry_event(self, event):
+        cli = HostCliInfo(role="plaincli", configured=True, exe="plaincli", status="ready")
+        adapter = DeclarativeCliAdapter(
+            "plaincli", exe="plaincli", args=["{prompt}"], output_format="plain",
+        )
+        raw = json.dumps(event).encode() + b"\n"
+
+        def fake_run(_argv, _workspace, **kwargs):
+            kwargs["on_output"]("stdout", raw)
+            self.assertTrue(kwargs["cancelled"]())
+            return HeadlessProcessResult("cancelled", 1, raw, b"")
+
+        with patch("teamupd.workers.run_headless_process", side_effect=fake_run), \
+                patch("teamupd.workers.time.monotonic", return_value=100.0):
+            return run_worker_cli(
+                cli, workspace=Path.cwd(), prompt="test", timeout_seconds=600,
+                adapter=adapter,
+            )
 
     def test_opencode_error_before_tail_and_zero_exit(self):
         event = {"type": "error", "error": {
@@ -790,6 +810,109 @@ class WorkerErrorTests(unittest.TestCase):
                 out = self.run_cli(json.dumps(retry).encode())
                 self.assertEqual(out.reason_code, "headless_quota_exceeded")
 
+    def test_codex_r11_plain_output_cannot_reverse_quota_cancel(self):
+        events = (
+            {"type": "error", "statusCode": 429, "retryAfterMs": 60000},
+            {"type": "model_retry_scheduled", "statusCode": 429, "retryAfterMs": 60000},
+        )
+        for event in events:
+            with self.subTest(event_type=event["type"]):
+                out = self.run_plain_retry_event(event)
+                self.assertFalse(out.completed)
+                self.assertFalse(out.early_stopped)
+                self.assertEqual(out.exit_code, 1)
+                self.assertEqual(out.reason_code, "headless_quota_exceeded")
+
+    def test_codex_r11_zcode_error_terminal_never_confirms_success(self):
+        zcli = HostCliInfo(
+            role="zcode", configured=True, exe="zcode", status="ready",
+            extra={"cjs": "zcode.cjs"},
+        )
+        retry = {
+            "type": "model_retry_scheduled", "statusCode": 429, "retryAfterMs": 60000,
+        }
+        retry_raw = json.dumps(retry).encode() + b"\n"
+        terminals = (
+            {"type": "result", "projection": {"status": " ERROR "}, "response": "failed"},
+            {"type": "result", "status": " Error ", "response": "failed"},
+        )
+
+        def run_terminal(terminal, timing):
+            terminal_raw = json.dumps(terminal).encode() + b"\n"
+            raw = retry_raw + terminal_raw
+
+            def fake_run(_argv, _workspace, **kwargs):
+                if timing == "before_cancel":
+                    kwargs["on_output"]("stdout", raw)
+                    self.assertTrue(kwargs["cancelled"]())
+                else:
+                    kwargs["on_output"]("stdout", retry_raw)
+                    self.assertTrue(kwargs["cancelled"]())
+                    if timing == "drain_callback":
+                        kwargs["on_output"]("stdout", terminal_raw)
+                return HeadlessProcessResult("cancelled", 1, raw, b"")
+
+            with patch("teamupd.workers.run_headless_process", side_effect=fake_run), \
+                    patch("teamupd.workers.time.monotonic", return_value=100.0):
+                return run_worker_cli(
+                    zcli, workspace=Path.cwd(), prompt="test", timeout_seconds=600,
+                )
+
+        for terminal in terminals:
+            for timing in ("before_cancel", "drain_callback", "final_bytes_only"):
+                with self.subTest(status=terminal.get("status", "projection"), timing=timing):
+                    out = run_terminal(terminal, timing)
+                    self.assertFalse(out.completed)
+                    self.assertFalse(out.parsed_completed)
+                    self.assertFalse(out.early_stopped)
+                    self.assertEqual(out.exit_code, 1)
+                    self.assertEqual(out.reason_code, "headless_quota_exceeded")
+
+        success = {
+            "type": "result", "sessionId": "z-r11", "response": "ok",
+            "projection": {"status": "idle"},
+        }
+        out = run_terminal(success, "final_bytes_only")
+        self.assertTrue(out.completed)
+        self.assertTrue(out.parsed_completed)
+        self.assertTrue(out.early_stopped)
+        self.assertEqual(out.exit_code, 0)
+        self.assertEqual(out.reason_code, "completed")
+        self.assertEqual(out.summary, "ok")
+
+    def test_codex_r11_plain_http_errors_block_short_retry_fallback(self):
+        retry = json.dumps({
+            "type": "model_retry_scheduled", "statusCode": 429, "retryAfterMs": 5000,
+        }).encode()
+        cases = (
+            (retry, b"HTTP 500 Internal Server Error", "HTTP 500"),
+            (retry, b"fatal: HTTP 503 Service Unavailable", "HTTP 503"),
+            (b"HTTP 500 Internal Server Error", retry, "HTTP 500"),
+            (b"fatal: HTTP 503 Service Unavailable", retry, "HTTP 503"),
+        )
+        for stdout, stderr, diagnostic in cases:
+            with self.subTest(diagnostic=diagnostic, stdout=stdout == retry):
+                out = self.run_cli(stdout, stderr)
+                self.assertFalse(out.completed)
+                self.assertEqual(out.exit_code, 1)
+                self.assertEqual(out.reason_code, "headless_cli_exit_1")
+                self.assertIn(diagnostic, out.summary)
+                self.assertNotIn("建议 5s 后重试", out.summary)
+
+        controls = (
+            b"[WARN] HTTP 500 ignored",
+            b"processed 500 items",
+            json.dumps({
+                "type": "tool_result", "status": "failed",
+                "result": "HTTP 500 Internal Server Error",
+            }).encode(),
+        )
+        for control in controls:
+            with self.subTest(control=control):
+                out = self.run_cli(retry, control)
+                self.assertEqual(out.reason_code, "headless_quota_exceeded")
+                self.assertIn("建议 5s 后重试", out.summary)
+
     def test_codex_r9_oversized_json_tracker_stack_is_depth_bounded(self):
         for depth in (8, 32, 128):
             with self.subTest(depth=depth):
@@ -834,12 +957,16 @@ class DispatchErrorTests(unittest.TestCase):
         )
 
     def claim(self, kind="consult", attempts=1):
-        specs = {"consult": {"deliverable": "结论"}, "controlled_op": {"action": "notify"}, "code": {}}
+        specs = {
+            "consult": {"deliverable": "结论"}, "research": {"deliverable": "调研结论"},
+            "controlled_op": {"action": "notify"}, "code": {},
+        }
         self.store.create_run(
             project_id="p", title="task", scope="test", lead_role="codex", base_commit="abc123",
             artifact_type=kind, artifact_spec=specs[kind], approval_mode="auto",
             cards=[{"cardId": "c", "title": "test", "summary": "test",
-                    "paths": ["a.py"] if kind == "code" else [], "eligibleRoles": ["opencode", "dsh"],
+                    "paths": ["a.py"] if kind == "code" else [],
+                    "eligibleRoles": ["opencode"] if kind == "research" else ["opencode", "dsh"],
                     "maxAttempts": attempts, "timeoutSeconds": 600}],
         )
         job = self.store.claim_next_dispatch(available_roles=["opencode"])
@@ -1532,6 +1659,53 @@ class DispatchErrorTests(unittest.TestCase):
         self.assertNotIn("errorDetail", done)
         self.assertNotIn("errorDetail", done["runs"][-1])
         self.assertEqual(done["runs"][0]["errorDetail"], self.runner.return_value.summary)
+
+    def test_codex_r11_plain_quota_failure_reaches_terminal_card_states(self):
+        events = (
+            {"type": "error", "statusCode": 429, "retryAfterMs": 60000},
+            {"type": "model_retry_scheduled", "statusCode": 429, "retryAfterMs": 60000},
+        )
+        for event in events:
+            self.runner.side_effect = lambda *a, _event=event, **kw: (
+                WorkerErrorTests().run_plain_retry_event(_event)
+            )
+            for kind in ("research", "controlled_op"):
+                with self.subTest(event_type=event["type"], kind=kind):
+                    job = self.claim(kind, attempts=1 if kind == "research" else 3)
+                    self.scheduler._execute_job(job, threading.Event())
+                    card = self.store.get_run_detail(job["taskRef"])["cards"][0]
+                    if kind == "research":
+                        self.assertEqual(card["status"], "failed_exhausted")
+                        self.assertEqual(card["reasonCode"], "headless_quota_exceeded")
+                        self.assertFalse(card.get("delivery"))
+                    else:
+                        self.assertEqual(card["status"], "blocked_non_retryable")
+                        self.assertEqual(card["reasonCode"], "readback_required_before_retry")
+
+    def test_codex_r11_zcode_error_result_reaches_terminal_card_states(self):
+        retry = {
+            "type": "model_retry_scheduled", "statusCode": 429, "retryAfterMs": 60000,
+        }
+        terminals = (
+            {"type": "result", "projection": {"status": "error"}, "response": "failed"},
+            {"type": "result", "status": "error", "response": "failed"},
+        )
+        for terminal in terminals:
+            self.runner.side_effect = lambda *a, _terminal=terminal, **kw: (
+                WorkerErrorTests().run_zcode_events([retry, _terminal])[0]
+            )
+            for kind in ("research", "controlled_op"):
+                with self.subTest(status=terminal.get("status", "projection"), kind=kind):
+                    job = self.claim(kind, attempts=1 if kind == "research" else 3)
+                    self.scheduler._execute_job(job, threading.Event())
+                    card = self.store.get_run_detail(job["taskRef"])["cards"][0]
+                    if kind == "research":
+                        self.assertEqual(card["status"], "failed_exhausted")
+                        self.assertEqual(card["reasonCode"], "headless_quota_exceeded")
+                        self.assertFalse(card.get("delivery"))
+                    else:
+                        self.assertEqual(card["status"], "blocked_non_retryable")
+                        self.assertEqual(card["reasonCode"], "readback_required_before_retry")
 
     def test_controlled_op_never_replays_on_quota(self):
         job = self.claim("controlled_op", attempts=3)
