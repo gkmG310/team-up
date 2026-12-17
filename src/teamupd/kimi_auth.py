@@ -439,10 +439,13 @@ class KimiRenewalManager:
         auto: bool = False,
         force_on_401: bool = False,
         expected_digest: str | None = None,
+        observation_current: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             if self._stop_event.is_set():
                 return {"state": "failed", "errorCode": "credential_dialog_unavailable"}
+            if auto and callable(observation_current) and not observation_current():
+                return {"state": "failed", "errorCode": "observation_superseded"}
             if auto and time.monotonic() < self._confirmation.get("expires", 0.0):
                 return {"state": "failed", "errorCode": "credential_confirmation_required"}
             if self._login.get("state") in ("active", "refreshing"):
@@ -665,8 +668,11 @@ class KimiRenewalManager:
         snap: Any,
         *,
         rejected_401_digest: str | None = None,
+        observation_current: Callable[[], bool] | None = None,
     ) -> dict[str, Any] | None:
         if not self.platform_supported:
+            return None
+        if callable(observation_current) and not observation_current():
             return None
         pools = snap.get("pools") if isinstance(snap, Mapping) else None
         pool = pools.get(kimi_renewal.POOL_ID) if isinstance(pools, Mapping) else None
@@ -678,6 +684,8 @@ class KimiRenewalManager:
             if not self._managed_available():
                 return None
             with self._auto_lock:
+                if callable(observation_current) and not observation_current():
+                    return None
                 with self._lock:
                     login = self._login
                     active = login.get("state") in ("active", "refreshing")
@@ -713,6 +721,8 @@ class KimiRenewalManager:
                     current_digest = kimi_renewal.credential_digest(profile)
                     if not secrets.compare_digest(current_digest, rejected_401_digest):
                         return None
+                if callable(observation_current) and not observation_current():
+                    return None
                 if not kimi_renewal.due_for_renewal(profile, force_on_401=is_401):
                     return {
                         "mode": "renew",
@@ -724,8 +734,18 @@ class KimiRenewalManager:
                 if is_401:
                     force["force_on_401"] = True
                     force["expected_digest"] = rejected_401_digest
-                renewal = self._start_managed_kimi_login(profile.region, "renew", auto=True, **force)
-                if renewal.get("errorCode") in ("credential_confirmation_required", "credential_dialog_busy"):
+                renewal = self._start_managed_kimi_login(
+                    profile.region,
+                    "renew",
+                    auto=True,
+                    observation_current=observation_current,
+                    **force,
+                )
+                if renewal.get("errorCode") in (
+                    "credential_confirmation_required",
+                    "credential_dialog_busy",
+                    "observation_superseded",
+                ):
                     return None
                 self._auto_last_attempt = time.monotonic()
                 return {"mode": "renew", "poolId": kimi_renewal.POOL_ID, **renewal}

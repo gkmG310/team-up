@@ -1635,6 +1635,12 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 refresh_meta = {}
             superseded = bool(isinstance(refresh_meta, dict) and refresh_meta.get("superseded"))
             include_kimi = (roles is None) or ("kimicode" in {str(r).strip().lower() for r in roles})
+            obs_check = None
+            obs_gen = refresh_meta.get("cache_gen") if isinstance(refresh_meta, dict) else None
+            obs_seq = refresh_meta.get("published_seq") if isinstance(refresh_meta, dict) else None
+            is_curr_fn = getattr(self.app.quota_bridge, "is_quota_observation_current", None)
+            if callable(is_curr_fn) and isinstance(obs_gen, int) and isinstance(obs_seq, int):
+                obs_check = lambda g=obs_gen, s=obs_seq: bool(is_curr_fn(g, s))
             if not superseded and include_kimi:
                 maybe_auto = getattr(self.app.kimi_renewal, "maybe_auto_renew", None)
                 if callable(maybe_auto):
@@ -1642,9 +1648,15 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     renewal = maybe_auto(
                         data,
                         rejected_401_digest=raw_digest if isinstance(raw_digest, str) else None,
+                        observation_current=obs_check,
                     )
                     if renewal:
                         data["kimiRenewal"] = renewal
+            if callable(obs_check) and not obs_check():
+                peek_fn = getattr(self.app.quota_bridge, "peek_cached_quota_pools", None)
+                newer = peek_fn() if callable(peek_fn) else None
+                if isinstance(newer, dict) and newer.get("pools"):
+                    data = newer
             data["serverEpoch"] = self.app.server_epoch
             self._send_json(data, close=is_cli)
             return

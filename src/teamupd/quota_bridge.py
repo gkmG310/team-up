@@ -197,6 +197,11 @@ class QuotaAndModelBridge:
             "degraded": not avail,
         }
 
+    def is_quota_observation_current(self, cache_gen: int, published_seq: int) -> bool:
+        """Return True iff the quota snapshot identified by (cache_gen, published_seq) is still authoritative."""
+        with self._lock:
+            return self._cache_gen == cache_gen and self._quota_published_seq == published_seq
+
     def peek_cached_quota_snapshot(self) -> tuple[dict[str, Any], dict[str, Any]]:
         """Pure side-effect-free peek of cached quota pools and internal metadata (never spawns a background refresh)."""
         now = time.monotonic()
@@ -247,7 +252,12 @@ class QuotaAndModelBridge:
         with self._lock:
             if not force_refresh and self._quota_cache and (now - self._quota_ts) < self._quota_ttl:
                 cached = dict(self._quota_cache)
-                meta: dict[str, Any] = {**self._quota_meta, "superseded": False}
+                meta: dict[str, Any] = {
+                    **self._quota_meta,
+                    "superseded": False,
+                    "cache_gen": self._cache_gen,
+                    "published_seq": self._quota_published_seq,
+                }
             else:
                 cached = None
                 meta = {"kimi_401_digest": None, "superseded": False}
@@ -279,7 +289,12 @@ class QuotaAndModelBridge:
                         self._quota_ts = time.monotonic()
                         self._quota_ttl = 60.0
                         cached = data
-                        meta = {**next_meta, "superseded": False}
+                        meta = {
+                            **next_meta,
+                            "superseded": False,
+                            "cache_gen": gen,
+                            "published_seq": req_seq,
+                        }
                     else:
                         cached = dict(self._quota_cache) if self._quota_cache else data
                         meta = {"kimi_401_digest": None, "superseded": True}
@@ -301,7 +316,12 @@ class QuotaAndModelBridge:
                         self._quota_ts = time.monotonic()
                         self._quota_ttl = 10.0
                         cached = err_payload
-                        meta = {"kimi_401_digest": None, "superseded": False}
+                        meta = {
+                            "kimi_401_digest": None,
+                            "superseded": False,
+                            "cache_gen": gen,
+                            "published_seq": req_seq,
+                        }
                     else:
                         cached = dict(self._quota_cache) if self._quota_cache else err_payload
                         meta = {"kimi_401_digest": None, "superseded": True}

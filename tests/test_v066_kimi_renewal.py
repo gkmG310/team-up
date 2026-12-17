@@ -1734,6 +1734,120 @@ class KimiRenewalAdversarialRegressionTests(unittest.TestCase):
         self.assertEqual(final_snap["pools"][self.pool_id]["status"], "ok")
         self.assertFalse(final_snap.get("degraded", False))
 
+    def test_codex_r2_post_publication_superseded_refresh_cannot_initiate_renewal(self) -> None:
+        from types import SimpleNamespace
+        from teamupd.server import TeamUpRequestHandler
+
+        profile = kimi_renewal.managed_profile(self.home)
+        digest_a = kimi_renewal.credential_digest(profile)
+
+        class _TwoStepProv:
+            name = "two_step"
+            n = 0
+
+            def is_available(self) -> bool:
+                return True
+
+            def read_quota_pools_with_meta(self, *, force_refresh: bool = False):
+                self.n += 1
+                if self.n == 1:
+                    return (
+                        {
+                            "ok": True,
+                            "bindings": {"kimicode": self.pool_id},
+                            "pools": {
+                                self.pool_id: {
+                                    "id": self.pool_id,
+                                    "provider": "kimi_official",
+                                    "reauthRole": "kimicode",
+                                    "reauthRegion": "mainland-cn",
+                                    "status": "refresh_pending",
+                                    "errorNote": "credential_rejected_401",
+                                    "subPools": [],
+                                }
+                            },
+                            "cache": {"stale": False},
+                        },
+                        {"kimi_401_digest": digest_a},
+                    )
+                return (
+                    {
+                        "ok": True,
+                        "bindings": {"kimicode": self.pool_id},
+                        "pools": {
+                            self.pool_id: {
+                                "id": self.pool_id,
+                                "provider": "kimi_official",
+                                "reauthRole": "kimicode",
+                                "reauthRegion": "mainland-cn",
+                                "status": "ok",
+                                "errorNote": "",
+                                "subPools": [{"name": "5 小时额度", "pct": 91.0}],
+                            }
+                        },
+                        "cache": {"stale": False},
+                    },
+                    {"kimi_401_digest": None},
+                )
+
+            def read_quota_pools(self, *, force_refresh: bool = False):
+                return self.read_quota_pools_with_meta(force_refresh=force_refresh)[0]
+
+            def probe_models(self):
+                return {"ok": True, "roles": {}}
+
+        prov = _TwoStepProv()
+        prov.pool_id = self.pool_id
+        bridge = QuotaAndModelBridge(provider=prov)
+        mgr = KimiRenewalManager(
+            home_dir=self.home,
+            cli_resolver=lambda: str(self.home / "kimi.exe"),
+            platform_supported=True,
+        )
+        self.addCleanup(mgr.stop)
+        mgr._start_managed_kimi_login = Mock(return_value={"state": "active"})
+
+        sent: list[dict] = []
+        handler = SimpleNamespace(
+            app=SimpleNamespace(quota_bridge=bridge, kimi_renewal=mgr, server_epoch="ep-test"),
+            _send_json=lambda payload, **_kw: sent.append(dict(payload)),
+        )
+
+        published_first = threading.Event()
+        resume_first = threading.Event()
+        self.addCleanup(resume_first.set)
+        orig_read = bridge.get_quota_pools_with_meta
+
+        def pause_after_first_publication(**kwargs):
+            result = orig_read(**kwargs)
+            if result[1].get("kimi_401_digest"):
+                published_first.set()
+                resume_first.wait(timeout=4.0)
+            return result
+
+        bridge.get_quota_pools_with_meta = pause_after_first_publication  # type: ignore[method-assign]
+
+        def post_refresh() -> None:
+            TeamUpRequestHandler._dispatch_post(handler, "/api/quota-pools/refresh", {}, is_cli=False)
+
+        t_old = threading.Thread(target=post_refresh, daemon=True)
+        t_old.start()
+        self.assertTrue(published_first.wait(timeout=3.0))
+
+        # Newer refresh succeeds while older handler is paused post-publication.
+        post_refresh()
+        resume_first.set()
+        t_old.join(timeout=4.0)
+
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0]["pools"][self.pool_id]["status"], "ok")
+        self.assertEqual(sent[1]["pools"][self.pool_id]["status"], "ok")
+        self.assertNotIn("kimiRenewal", sent[0])
+        self.assertNotIn("kimiRenewal", sent[1])
+        self.assertEqual(bridge.peek_cached_quota_pools()["pools"][self.pool_id]["status"], "ok")
+        mgr._start_managed_kimi_login.assert_not_called()
+        self.assertEqual(mgr._auto_last_attempt, -float("inf"))
+
 
 if __name__ == "__main__":
     unittest.main()
