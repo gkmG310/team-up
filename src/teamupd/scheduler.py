@@ -533,6 +533,7 @@ class DispatchScheduler:
         self._wake = threading.Event()
         self._lock = threading.Lock()
         self._active_threads: dict[str, threading.Thread] = {}
+        self._active_dispatch_roles: dict[str, str] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._role_fast_crashes: dict[str, list[float]] = {}
         self._role_cooldown_until: dict[str, tuple[float, str]] = {}
@@ -561,6 +562,7 @@ class DispatchScheduler:
                 else:
                     if cd and cd[0] <= now:
                         self._role_cooldown_until.pop(role, None)
+                        self._publish_rev += 1
                     out[role] = info
             return out, dict(self._adapters), (self._discovery_gen, self._publish_rev)
 
@@ -621,9 +623,14 @@ class DispatchScheduler:
         tripped_reason = ""
         with self._lock:
             if not fast_crash:
-                if outcome is not None and (outcome.completed or float(outcome.elapsed_sec or 0.0) >= 30.0):
-                    self._role_fast_crashes.pop(role, None)
-                    self._role_cooldown_until.pop(role, None)
+                if outcome is not None:
+                    if outcome.completed:
+                        self._role_fast_crashes.pop(role, None)
+                        cleared_cd = self._role_cooldown_until.pop(role, None)
+                        if cleared_cd is not None:
+                            self._publish_rev += 1
+                    elif float(outcome.elapsed_sec or 0.0) >= 30.0:
+                        self._role_fast_crashes.pop(role, None)
                 return False
             hist = [ts for ts in self._role_fast_crashes.get(role, []) if now - ts <= self._fast_crash_window_sec]
             hist.append(now)
@@ -632,6 +639,7 @@ class DispatchScheduler:
                 detail = self._best_summary(outcome)[:180] or str(outcome.reason_code or "fast_crash")
                 self._role_cooldown_until[role] = (now + self._cooldown_sec, detail)
                 self._role_fast_crashes[role] = []
+                self._publish_rev += 1
                 tripped_reason = detail
         if tripped_reason:
             dur_lbl = f"{int(self._cooldown_sec // 60)} 分钟" if self._cooldown_sec >= 60 else f"{int(self._cooldown_sec)} 秒"
@@ -1100,8 +1108,13 @@ class DispatchScheduler:
         while not self._stop.is_set():
             with self._lock:
                 self._active_threads = {k: t for k, t in self._active_threads.items() if t.is_alive()}
+                live_ids = set(self._active_threads)
+                self._active_dispatch_roles = {
+                    k: v for k, v in self._active_dispatch_roles.items() if k in live_ids
+                }
                 if len(self._active_threads) >= self.max_concurrency:
                     return
+                extra_active_dispatches = dict(self._active_dispatch_roles)
             # Revalidate discovery generation right before claiming and fence the SQLite write tx atomically.
             cur_clis, cur_adapters, cur_gen = self.clis_and_adapters_versioned()
             if cur_gen != snap_gen:
@@ -1125,6 +1138,7 @@ class DispatchScheduler:
                 incarnation_id=self.incarnation_id,
                 tx_fence=_claim_fence,
                 per_role_concurrency=self.per_role_concurrency,
+                extra_active_dispatches=extra_active_dispatches,
             )
             if not job:
                 if fenced_stale["stale"]:
@@ -1145,6 +1159,7 @@ class DispatchScheduler:
             with self._lock:
                 self._cancel_events[job["dispatchId"]] = cancel_ev
                 self._active_threads[job["dispatchId"]] = t
+                self._active_dispatch_roles[job["dispatchId"]] = job["role"]
             t.start()
 
     def _is_cancelled(self, dispatch_id: str, cancel_ev: threading.Event) -> bool:
@@ -2213,6 +2228,8 @@ class DispatchScheduler:
                     pass
             with self._lock:
                 self._cancel_events.pop(dispatch_id, None)
+                self._active_threads.pop(dispatch_id, None)
+                self._active_dispatch_roles.pop(dispatch_id, None)
             self.wake()
 
     def _get_review_lock(self, task_ref: str) -> threading.Lock:

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -171,6 +173,282 @@ class PerRoleConcurrencyTests(unittest.TestCase):
                 thread.join(timeout=5)
 
         self.assertTrue(all(not thread.is_alive() for thread in threads))
+
+    def test_cancel_drain_hold_blocks_refill_until_verified_and_other_roles_unaffected(self) -> None:
+        run = self._create_run(count=6, prefix="drain")
+        self._create_run(count=1, prefix="other", roles=("kimicode",))
+        claimed = [self._claim() for _ in range(4)]
+        self.assertTrue(all(job is not None for job in claimed))
+        first = claimed[0]
+        assert first is not None
+        # workerEntered without pid/pgid/state must still stamp drainHeld in the cancel transaction
+        self.store.mark_dispatch_runtime(first["dispatchId"], proc_meta={"workerEntered": True})
+        _, _, cancelled_ids = self.store.retry_card(
+            run["taskRef"],
+            card_id=first["cardId"],
+            drain_orphan=lambda _item: (True, []),
+        )
+        self.assertEqual(cancelled_ids, [first["dispatchId"]])
+        with self.store._read() as conn:
+            row = conn.execute(
+                "SELECT status, proc_meta_json FROM dispatches WHERE dispatch_id = ?",
+                (first["dispatchId"],),
+            ).fetchone()
+        self.assertEqual(row["status"], "cancelled")
+        self.assertTrue(json.loads(row["proc_meta_json"]).get("drainHeld"))
+
+        # 4 slots still occupied (3 running + 1 drain-held): no 5th opencode worker
+        self.assertIsNone(self._claim({"opencode"}))
+        # Other roles remain unaffected while opencode is at capacity
+        other_job = self._claim({"opencode", "kimicode"})
+        self.assertIsNotNone(other_job)
+        self.assertEqual(other_job["role"], "kimicode")
+
+        # Failed drain verification keeps the hold and still blocks the 5th worker
+        drained, unverified = self.store.drain_dispatches(
+            [first["dispatchId"]],
+            drain_orphan=lambda _item: (False, []),
+        )
+        self.assertFalse(drained)
+        self.assertIn(first["dispatchId"], unverified)
+        self.assertIsNone(self._claim({"opencode"}))
+
+        # Confirmed drain clears the hold -> refill exactly one slot
+        drained, unverified = self.store.drain_dispatches(
+            [first["dispatchId"]],
+            drain_orphan=lambda _item: (True, []),
+        )
+        self.assertTrue(drained)
+        self.assertEqual(unverified, [])
+        refill = self._claim({"opencode"})
+        self.assertIsNotNone(refill)
+        self.assertEqual(refill["role"], "opencode")
+        self.assertIsNone(self._claim({"opencode"}))
+
+    def test_inflight_extra_active_dispatch_race_window_dedupes_and_blocks_fifth(self) -> None:
+        run = self._create_run(count=7, prefix="race")
+        claimed = [self._claim() for _ in range(4)]
+        self.assertTrue(all(job is not None for job in claimed))
+        jobs = [job for job in claimed if job is not None]
+        # Remove first two from DB active/held counts while their in-flight threads are still alive
+        for job in jobs[:2]:
+            self.store.mark_dispatch_runtime(job["dispatchId"], proc_meta={"workerEntered": True})
+            _, _, cancelled_ids = self.store.retry_card(
+                run["taskRef"],
+                card_id=job["cardId"],
+                drain_orphan=lambda _item: (True, []),
+            )
+            self.assertEqual(cancelled_ids, [job["dispatchId"]])
+            drained, _ = self.store.drain_dispatches(
+                [job["dispatchId"]],
+                drain_orphan=lambda _item: (True, []),
+            )
+            self.assertTrue(drained)
+
+        id0, id1, id2, id3 = (job["dispatchId"] for job in jobs)
+        # DB counts 2 active; extra adds both still-inflight cancelled ids; id2 is deduped -> 4 total
+        self.assertIsNone(self._claim(
+            {"opencode"},
+            extra_active_dispatches={id0: "opencode", id1: "opencode", id2: "opencode"},
+        ))
+        # One in-flight thread exited: DB 2 + extra id0 (id2 deduped) = 3 -> allows exactly one refill
+        refill = self._claim(
+            {"opencode"},
+            extra_active_dispatches={id0: "opencode", id2: "opencode"},
+        )
+        self.assertIsNotNone(refill)
+        self.assertEqual(refill["role"], "opencode")
+        # DB now 3 active; remaining in-flight extra makes 4 -> blocks 5th
+        self.assertIsNone(self._claim(
+            {"opencode"},
+            extra_active_dispatches={id0: "opencode"},
+        ))
+        # Once reset drained and thread exits, extra is empty -> one slot can be filled, then none
+        self.assertIsNotNone(self._claim({"opencode"}, extra_active_dispatches={}))
+        self.assertIsNone(self._claim({"opencode"}, extra_active_dispatches={}))
+        self.assertIsNotNone(id3)
+
+    def test_cooldown_survives_old_inflight_failure_and_recovers_after_expiry(self) -> None:
+        data_root = self.root / "cooldown-data"
+        clis = {
+            "opencode": HostCliInfo(
+                role="opencode", configured=True, exe="opencode.exe", status="ready",
+            ),
+        }
+        release_workers = threading.Event()
+
+        def blocking_worker(cli: HostCliInfo, **kwargs: object) -> WorkerRunOutcome:
+            release_workers.wait(timeout=10)
+            return WorkerRunOutcome(completed=True, exit_code=0, summary="done")
+
+        scheduler = DispatchScheduler(
+            store=self.store,
+            runtime=_RuntimeStub(),
+            data_root=data_root,
+            quota_bridge=_QuotaStub(),
+            clis=clis,
+            worker_runner=blocking_worker,
+            fast_crash_threshold=2,
+            fast_crash_window_sec=600.0,
+            cooldown_sec=60.0,
+        )
+        try:
+            # Same role 4 slots full
+            self._create_run(count=4, prefix="slots", artifact_type="research")
+            active_jobs = [self._claim({"opencode"}) for _ in range(4)]
+            self.assertTrue(all(job is not None for job in active_jobs))
+            self.assertIsNone(self._claim({"opencode"}))
+
+            fast = WorkerRunOutcome(
+                completed=False, exit_code=1, reason_code="headless_quota_exceeded",
+                elapsed_sec=2.0, fs_changes=0, summary="429 too many requests",
+            )
+            self.assertTrue(scheduler._record_role_outcome("opencode", fast, turn=0))
+            self.assertEqual(scheduler.clis()["opencode"].status, "ready")
+            rev_before_trip = scheduler._publish_rev
+            self.assertTrue(scheduler._record_role_outcome("opencode", fast, turn=0))
+            self.assertGreater(scheduler._publish_rev, rev_before_trip)
+            self.assertEqual(scheduler.clis()["opencode"].status, "cooldown")
+
+            # Old in-flight 300s failure must NOT clear the active cooldown
+            old = WorkerRunOutcome(
+                completed=False, exit_code=1, reason_code="headless_cli_failed",
+                elapsed_sec=300.0, fs_changes=0, summary="old in-flight failure",
+            )
+            self.assertFalse(scheduler._record_role_outcome("opencode", old, turn=0))
+            self.assertEqual(scheduler.clis()["opencode"].status, "cooldown")
+            self.assertIn("opencode", scheduler._role_cooldown_until)
+
+            # Free all 4 DB slots so only cooldown can block new claims
+            for job in active_jobs:
+                assert job is not None
+                self.store.finish_dispatch(job["dispatchId"], passed=False, reason_code="task_cancelled")
+            queued_run = self._create_run(count=1, prefix="queued", artifact_type="research")
+            scheduler._dispatch_available()
+            self.assertEqual(len(scheduler._active_threads), 0)
+            _, running_roles = self.store.get_active_summary()
+            self.assertEqual(running_roles, {})
+            detail = self.store.get_run_detail(queued_run["taskRef"])
+            self.assertEqual(detail["cards"][0]["status"], "queued")
+
+            # Expire cooldown -> generation bumps and claim recovers
+            rev_before_expiry = scheduler._publish_rev
+            with scheduler._lock:
+                scheduler._role_cooldown_until["opencode"] = (time.monotonic() - 1.0, "expired")
+            self.assertEqual(scheduler.clis()["opencode"].status, "ready")
+            self.assertGreater(scheduler._publish_rev, rev_before_expiry)
+            scheduler._dispatch_available()
+            self.assertEqual(len(scheduler._active_threads), 1)
+            detail_after = self.store.get_run_detail(queued_run["taskRef"])
+            self.assertEqual(detail_after["cards"][0]["status"], "executing")
+        finally:
+            release_workers.set()
+            with scheduler._lock:
+                threads = list(scheduler._active_threads.values())
+            for thread in threads:
+                thread.join(timeout=5)
+
+    def test_single_dispatch_cycle_generation_blocks_second_claim_after_cooldown(self) -> None:
+        data_root = self.root / "generation-data"
+        clis = {
+            "zcode": HostCliInfo(role="zcode", configured=True, exe="zcode.exe", status="ready"),
+            "opencode": HostCliInfo(role="opencode", configured=True, exe="oc.exe", status="ready"),
+        }
+        release_workers = threading.Event()
+
+        def worker(cli: HostCliInfo, **kwargs: object) -> WorkerRunOutcome:
+            if cli.role == "zcode":
+                return WorkerRunOutcome(
+                    completed=False, exit_code=1, reason_code="headless_quota_exceeded",
+                    elapsed_sec=1.0, fs_changes=0, summary="429",
+                )
+            release_workers.wait(timeout=10)
+            return WorkerRunOutcome(completed=True, exit_code=0, summary="done")
+
+        scheduler = DispatchScheduler(
+            store=self.store,
+            runtime=_RuntimeStub(),
+            data_root=data_root,
+            quota_bridge=_QuotaStub(),
+            clis=clis,
+            worker_runner=worker,
+            fast_crash_threshold=1,
+            cooldown_sec=60.0,
+        )
+        scheduler._role_priority = lambda role: (0 if role == "zcode" else 1,)
+
+        tripped = threading.Event()
+        orig_record = scheduler._record_role_outcome
+
+        def record_spy(role: str, outcome: object, **kwargs: object) -> bool:
+            result = orig_record(role, outcome, **kwargs)
+            if role == "zcode" and result:
+                tripped.set()
+            return result
+
+        scheduler._record_role_outcome = record_spy  # type: ignore[method-assign]
+        orig_versioned = scheduler.clis_and_adapters_versioned
+        calls = {"n": 0}
+
+        def gated_versioned():
+            calls["n"] += 1
+            if calls["n"] >= 3:
+                self.assertTrue(tripped.wait(timeout=5.0))
+            return orig_versioned()
+
+        scheduler.clis_and_adapters_versioned = gated_versioned  # type: ignore[method-assign]
+        try:
+            run = self._create_run(
+                count=2,
+                prefix="gen",
+                roles=("zcode", "opencode"),
+                artifact_type="research",
+            )
+            scheduler._dispatch_available()
+            self.assertTrue(tripped.is_set())
+            self.assertEqual(scheduler.clis()["zcode"].status, "cooldown")
+            detail = self.store.get_run_detail(run["taskRef"])
+            all_runs = [r for card in detail["cards"] for r in card["runs"]]
+            zcode_runs = [r for r in all_runs if r["role"] == "zcode"]
+            opencode_runs = [r for r in all_runs if r["role"] == "opencode"]
+            self.assertEqual(len(zcode_runs), 1, all_runs)
+            self.assertGreaterEqual(len(opencode_runs), 1, all_runs)
+        finally:
+            release_workers.set()
+            with scheduler._lock:
+                threads = list(scheduler._active_threads.values())
+            for thread in threads:
+                thread.join(timeout=5)
+
+    def test_active_summary_representative_item_and_custom_max_concurrency(self) -> None:
+        run = self._create_run(count=2, prefix="mix")
+        claimed = [self._claim() for _ in range(2)]
+        by_card = {job["cardId"]: job for job in claimed if job is not None}
+        self.assertEqual(set(by_card), {"mix-1", "mix-2"})
+        self.store.mark_dispatch_runtime(by_card["mix-2"]["dispatchId"], status="verifying")
+
+        _, running_roles = self.store.get_active_summary()
+        summary = running_roles["opencode"]
+        self.assertEqual(summary["count"], 2)
+        self.assertEqual(summary["maxConcurrency"], DEFAULT_PER_ROLE_CONCURRENCY)
+        self.assertEqual(summary["taskRef"], run["taskRef"])
+        self.assertEqual(summary["cardId"], "mix-2")
+        self.assertEqual(summary["state"], "verifying")
+        self.assertIn(
+            {"taskRef": run["taskRef"], "cardId": "mix-2", "state": "verifying"},
+            summary["items"],
+        )
+        self.assertIn(
+            {"taskRef": run["taskRef"], "cardId": "mix-1", "state": "executing"},
+            summary["items"],
+        )
+        self.assertIn(
+            (summary["cardId"], summary["state"]),
+            {(item["cardId"], item["state"]) for item in summary["items"]},
+        )
+
+        _, custom_roles = self.store.get_active_summary(per_role_concurrency=2)
+        self.assertEqual(custom_roles["opencode"]["maxConcurrency"], 2)
 
 
 if __name__ == "__main__":

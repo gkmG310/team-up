@@ -39,7 +39,7 @@ from .review_committee import (
 )
 from .runtime import RuntimeAdapter, _path_within_allowed
 from .scheduler import DispatchScheduler, drain_orphaned_dispatch_process
-from .store import StoreError, TeamUpStore, utcnow
+from .store import DEFAULT_PER_ROLE_CONCURRENCY, StoreError, TeamUpStore, utcnow
 from .telemetry import build_telemetry_summary, build_usage_ledger, record_telemetry_event, render_telemetry_report
 from trisession import lead_router
 from trisession.readable_diff import redact_secrets_only
@@ -278,7 +278,11 @@ class TeamUpApp:
             reliability_7d = self.store.role_recent_reliability(window_days=7)
         except Exception:
             reliability_7d = {}
-        active_tasks, running_roles = self.store.get_active_summary()
+        active_tasks, running_roles = self.store.get_active_summary(
+            per_role_concurrency=getattr(
+                self.scheduler, "per_role_concurrency", DEFAULT_PER_ROLE_CONCURRENCY
+            )
+        )
         policy = self.store.get_setting("approval_policy", "auto") or "auto"
         ctrl = self.store.get_setting("control_role", "codex") or "codex"
 
@@ -494,7 +498,11 @@ class TeamUpApp:
         return sessions
 
     def build_snapshot(self, task_ref: str = "") -> dict[str, Any]:
-        active_tasks, running_roles = self.store.get_active_summary()
+        active_tasks, running_roles = self.store.get_active_summary(
+            per_role_concurrency=getattr(
+                self.scheduler, "per_role_concurrency", DEFAULT_PER_ROLE_CONCURRENCY
+            )
+        )
         policy = self.store.get_setting("approval_policy", "auto") or "auto"
         ctrl = self.store.get_setting("control_role", "codex") or "codex"
         detail = self.store.get_run_detail(task_ref) if task_ref else None

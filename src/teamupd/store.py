@@ -1810,6 +1810,7 @@ class TeamUpStore:
         incarnation_id: str = "",
         tx_fence: Callable[[], Any] | None = None,
         per_role_concurrency: int = DEFAULT_PER_ROLE_CONCURRENCY,
+        extra_active_dispatches: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
         """Atomically pick one ready DAG task and the least-active eligible role."""
         now = utcnow()
@@ -1817,13 +1818,33 @@ class TeamUpStore:
             with (tx_fence() if tx_fence is not None else nullcontext(True)) as fence_ok:
                 if not fence_ok:
                     return None
-                role_active_counts = {
-                    str(r["role"]): int(r["cnt"])
-                    for r in conn.execute(
-                        "SELECT role, COUNT(*) AS cnt FROM dispatches "
-                        "WHERE status IN ('running','verifying') GROUP BY role"
-                    ).fetchall()
-                }
+                active_rows = conn.execute(
+                    "SELECT dispatch_id, role, status, reason_code, proc_meta_json, pid, pgid "
+                    "FROM dispatches "
+                    "WHERE status IN ('running','verifying') "
+                    "   OR (status IN ('cancelled','failed') AND ("
+                    "       reason_code = 'orphan_process_drain_unverified' "
+                    "       OR proc_meta_json LIKE '%\"drainHeld\":true%' "
+                    "       OR (status = 'cancelled' AND (pid IS NOT NULL OR pgid IS NOT NULL))))"
+                ).fetchall()
+                counted_ids: set[str] = set()
+                role_active_counts: dict[str, int] = {}
+                for r in active_rows:
+                    did = str(r["dispatch_id"])
+                    if did in counted_ids:
+                        continue
+                    if r["status"] in ("cancelled", "failed") and not self._is_dispatch_drain_held(r):
+                        continue
+                    counted_ids.add(did)
+                    role = str(r["role"])
+                    role_active_counts[role] = role_active_counts.get(role, 0) + 1
+                for did_raw, role_raw in (extra_active_dispatches or {}).items():
+                    did = str(did_raw)
+                    role = str(role_raw)
+                    if not did or not role or did in counted_ids:
+                        continue
+                    counted_ids.add(did)
+                    role_active_counts[role] = role_active_counts.get(role, 0) + 1
                 role_limit = max(1, int(per_role_concurrency))
                 free_roles = {
                     r for r in available_roles
@@ -2617,6 +2638,7 @@ class TeamUpStore:
             row["pid"] is not None
             or row["pgid"] is not None
             or meta_state in ("launching", "running")
+            or meta.get("workerEntered") is True
             or meta.get("drainHeld") is True
         )
         if needs_hold:
@@ -5333,7 +5355,11 @@ class TeamUpStore:
                 })
             return out
 
-    def get_active_summary(self) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    def get_active_summary(
+        self,
+        *,
+        per_role_concurrency: int = DEFAULT_PER_ROLE_CONCURRENCY,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
         with self._read() as conn:
             runs = conn.execute(
                 "SELECT * FROM runs WHERE deleted = 0 AND archived = 0 "
@@ -5373,15 +5399,21 @@ class TeamUpStore:
                 role = str(d["role"])
                 if role not in running_roles:
                     running_roles[role] = {
-                        **item,
                         "count": 0,
-                        "maxConcurrency": DEFAULT_PER_ROLE_CONCURRENCY,
+                        "maxConcurrency": max(1, int(per_role_concurrency)),
                         "items": [],
                     }
                 running_roles[role]["count"] += 1
                 running_roles[role]["items"].append(item)
-                if item["state"] == "verifying":
-                    running_roles[role]["state"] = "verifying"
+            for entry in running_roles.values():
+                items = entry["items"]
+                representative = next(
+                    (it for it in items if it["state"] == "verifying"),
+                    items[0],
+                )
+                entry["taskRef"] = representative["taskRef"]
+                entry["cardId"] = representative["cardId"]
+                entry["state"] = representative["state"]
             return active_tasks, running_roles
 
     @staticmethod

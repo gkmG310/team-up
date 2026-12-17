@@ -767,16 +767,40 @@ class TestLocalWorktreeRuntimeAndE2E(unittest.TestCase):
                     time.sleep(0.15)
                 self.assertTrue(c1_passed)
                 self.assertEqual(det["cards"][0]["assignedRole"], "opencode")
-                # Wait briefly for zcode to crash once more on c2 -> trips zcode into cooldown!
+                # Wait until zcode is in cooldown AND c2 stays queued at the same time
                 deadline2 = time.monotonic() + 10.0
+                det2 = store.get_run_detail(run["taskRef"])
                 while time.monotonic() < deadline2:
-                    if sched.clis()["zcode"].status == "cooldown":
+                    det2 = store.get_run_detail(run["taskRef"])
+                    if (
+                        sched.clis()["zcode"].status == "cooldown"
+                        and det2["cards"][1]["status"] == "queued"
+                    ):
                         break
                     time.sleep(0.15)
                 self.assertEqual(sched.clis()["zcode"].status, "cooldown")
-                # c2 must stay queued during temporary cooldown (not prematurely failed!)
-                det2 = store.get_run_detail(run["taskRef"])
                 self.assertEqual(det2["cards"][1]["status"], "queued")
+                zcode_runs_c2 = [r for r in det2["cards"][1]["runs"] if r["role"] == "zcode"]
+                self.assertEqual(len(zcode_runs_c2), 1)
+                zcode_ids_before = {
+                    r["dispatchId"]
+                    for c in det2["cards"]
+                    for r in c["runs"]
+                    if r["role"] == "zcode"
+                }
+                # Verify c2 stays queued during cooldown and no new zcode dispatch is issued
+                time.sleep(0.5)
+                det2_after = store.get_run_detail(run["taskRef"])
+                self.assertEqual(sched.clis()["zcode"].status, "cooldown")
+                self.assertEqual(det2_after["cards"][1]["status"], "queued")
+                zcode_ids_after = {
+                    r["dispatchId"]
+                    for c in det2_after["cards"]
+                    for r in c["runs"]
+                    if r["role"] == "zcode"
+                }
+                self.assertEqual(zcode_ids_after, zcode_ids_before)
+                self.assertEqual(len(zcode_ids_after), 2)
             finally:
                 sched.stop()
 

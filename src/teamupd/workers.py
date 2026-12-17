@@ -16,7 +16,13 @@ from typing import Any, Callable
 import uuid
 
 from trisession.headless_job import JobDrainUnverified, JobLaunchUnstarted, run_headless_process
-from trisession.readable_diff import redact_secrets_only
+from trisession.readable_diff import (
+    _NUMERIC_TOKEN_METRIC_KEYS,
+    _PEM_BEGIN_RE,
+    _PEM_END_RE,
+    _SENSITIVE_KEY_RE,
+    redact_secrets_only,
+)
 from trisession.repo_map import build_repo_map_summary
 
 from .runtime import safe_remove_tree_no_follow
@@ -804,13 +810,7 @@ _TOOL_EVENT_TYPES = frozenset((
 _DIAGNOSTIC_TAIL_LIMIT = 3072
 _REDACT_INPUT_LIMIT = 16384
 _TRUNCATION_MARKER = "...[truncated]..."
-_SENSITIVE_JSON_KEY_RE = re.compile(
-    r"(?:api[_-]?key|token|secret|password|passwd|authorization|credential)|(?:^|[_-])key$", re.I,
-)
-_NUMERIC_TOKEN_METRIC_KEYS = frozenset((
-    "inputtokens", "outputtokens", "cachedtokens", "totaltokens",
-    "total_tokens", "token_count", "max_tokens",
-))
+_SENSITIVE_JSON_KEY_SUFFIX_RE = re.compile(r"(?:^|[_-])key$", re.I)
 _HTTP_STATUS_TEXT_RE = re.compile(
     r"\b(?:http(?:\s+status)?|status(?:[ _-]?code)?)\s*[:=#(]?\s*(?:401|403|429)\b|"
     r"\b403\s+forbidden\b|\b401\s+unauthorized\b|\b429\s+too\s+many\s+requests\b",
@@ -830,20 +830,25 @@ def _head_tail_truncate(text: str, limit: int) -> str:
 
 
 def _redact_json_value(value: Any, key: str = "", *, _depth: int = 0) -> Any:
+    normalized_key = key.casefold()
+    numeric_metric = normalized_key in _NUMERIC_TOKEN_METRIC_KEYS and (
+        (isinstance(value, int) and not isinstance(value, bool))
+        or (
+            isinstance(value, str)
+            and value.isascii()
+            and bool(re.fullmatch(r"[0-9]+", value))
+        )
+    )
+    if key and not numeric_metric and (
+        _SENSITIVE_KEY_RE.search(key) or _SENSITIVE_JSON_KEY_SUFFIX_RE.search(key)
+    ):
+        return "[SECRET_REDACTED]"
     if isinstance(value, dict):
         return {k: _redact_json_value(v, str(k), _depth=_depth + 1) for k, v in value.items()}
     if isinstance(value, list):
         return [_redact_json_value(item, _depth=_depth + 1) for item in value]
     if not isinstance(value, str):
         return value
-    normalized_key = key.casefold()
-    numeric_metric = (
-        normalized_key in _NUMERIC_TOKEN_METRIC_KEYS
-        and value.isascii()
-        and bool(re.fullmatch(r"[0-9]+", value))
-    )
-    if key and _SENSITIVE_JSON_KEY_RE.search(key) and not numeric_metric:
-        return "[SECRET_REDACTED]"
     stripped = value.strip()
     if _depth < 6 and len(stripped) <= _REDACT_INPUT_LIMIT and (
         (stripped.startswith("{") and stripped.endswith("}"))
@@ -891,33 +896,60 @@ def _fit_json_diagnostic_line(value: dict[str, Any]) -> str:
 def _redacted_stream_tail(raw_bytes: bytes) -> str:
     if not raw_bytes:
         return ""
-    tail_lines: list[str] = []
-    tail_len = 0
-    for raw_line in reversed(raw_bytes.decode("utf-8", errors="replace").split("\n")):
+    entries: list[list[Any]] = []
+    in_pem = False
+    for raw_line in raw_bytes.decode("utf-8", errors="replace").split("\n"):
         line = raw_line.strip()
         if not line:
             continue
-        parsed: dict[str, Any] | None = None
+        if in_pem:
+            entries.append(["[SECRET_REDACTED]", False])
+            if _PEM_END_RE.search(line):
+                in_pem = False
+            continue
         if line.startswith("{"):
             try:
                 candidate = json.loads(line)
-                if isinstance(candidate, dict):
-                    parsed = candidate
             except ValueError:
-                pass
-        if parsed is not None:
-            redacted = _redact_json_value(parsed)
-            rendered = _fit_json_diagnostic_line(redacted)
-        elif line.startswith("{"):
-            rendered = "[unparseable JSON diagnostic omitted]"
-        else:
-            rendered = redact_secrets_only(line[-_REDACT_INPUT_LIMIT:])[-_DIAGNOSTIC_TAIL_LIMIT:]
-        added = len(rendered) + (1 if tail_lines else 0)
+                candidate = None
+            if isinstance(candidate, dict):
+                entries.append([_redact_json_value(candidate), True])
+                continue
+            entries.append(["[unparseable JSON diagnostic omitted]", False])
+            continue
+        begin_match = _PEM_BEGIN_RE.search(line)
+        if begin_match is not None:
+            entries.append(["[SECRET_REDACTED]", False])
+            in_pem = _PEM_END_RE.search(line, begin_match.end()) is None
+            continue
+        if _PEM_END_RE.search(line):
+            for entry in reversed(entries):
+                if entry[1]:
+                    break
+                entry[0] = "[SECRET_REDACTED]"
+            entries.append(["[SECRET_REDACTED]", False])
+            continue
+        entries.append([
+            redact_secrets_only(line[-_REDACT_INPUT_LIMIT:])[-_DIAGNOSTIC_TAIL_LIMIT:],
+            False,
+        ])
+
+    selected: list[list[Any]] = []
+    tail_len = 0
+    for entry in reversed(entries):
+        rendered = json.dumps(entry[0], ensure_ascii=False) if entry[1] else entry[0]
+        added = len(rendered) + (1 if selected else 0)
         if tail_len + added > _DIAGNOSTIC_TAIL_LIMIT:
+            if not selected and entry[1]:
+                selected.append(entry)
             break
-        tail_lines.append(rendered)
+        selected.append(entry)
         tail_len += added
-    return "\n".join(reversed(tail_lines))
+    rendered_lines = [
+        _fit_json_diagnostic_line(entry[0]) if entry[1] else entry[0]
+        for entry in reversed(selected)
+    ]
+    return "\n".join(rendered_lines)
 
 
 def _coerce_http_status(val: Any) -> int | None:
@@ -1150,26 +1182,38 @@ def _pick_authoritative_error_info(
     return stderr_info
 
 
+def _classify_provider_streams(
+    stdout_events: list[dict[str, Any]], stderr_events: list[dict[str, Any]],
+    stdout_plain: list[str], stderr_plain: list[str], info: dict[str, Any] | None = None,
+) -> str | None:
+    if info is None:
+        info = _pick_authoritative_error_info(stdout_events, stderr_events)
+    if info["found"]:
+        if info["status_code"] == 429:
+            return "headless_quota_exceeded"
+        if info["status_code"] in (401, 403):
+            return "headless_auth_failed"
+        if _QUOTA_ERROR.search(info["semantic_text"]):
+            return "headless_quota_exceeded"
+        if _AUTH_ERROR.search(info["semantic_text"]):
+            return "headless_auth_failed"
+    for source in ("\n".join(stdout_plain), "\n".join(stderr_plain)):
+        if not source:
+            continue
+        if _QUOTA_ERROR.search(source):
+            return "headless_quota_exceeded"
+        if _AUTH_ERROR.search(source):
+            return "headless_auth_failed"
+    return None
+
+
 def is_quota_signal_in_tails(stdout_tail: str, stderr_tail: str) -> bool:
     """Pure quota/429 classifier shared with historical telemetry (excludes tool events & bare numbers)."""
     stdout_events, stdout_plain = _split_stream_lines(stdout_tail)
     stderr_events, stderr_plain = _split_stream_lines(stderr_tail)
-    info = _pick_authoritative_error_info(stdout_events, stderr_events)
-    if info["found"]:
-        if info["status_code"] == 429:
-            return True
-        if info["status_code"] in (401, 403):
-            return False
-        if _QUOTA_ERROR.search(info["semantic_text"]):
-            return True
-    stderr_text = "\n".join(stderr_plain)
-    if stderr_text and _QUOTA_ERROR.search(stderr_text):
-        return True
-    if not stdout_events and stdout_plain:
-        stdout_text = "\n".join(stdout_plain)
-        if _QUOTA_ERROR.search(stdout_text):
-            return True
-    return False
+    return _classify_provider_streams(
+        stdout_events, stderr_events, stdout_plain, stderr_plain,
+    ) == "headless_quota_exceeded"
 
 
 def _cli_failure(
@@ -1180,7 +1224,13 @@ def _cli_failure(
     message = info["message"]
     detail = message.strip() if isinstance(message, str) else ""
     if not detail or detail == "非代码任务执行失败":
-        detail = next((line for line in stderr_plain + stdout_plain
+        safe_plain = [
+            line
+            for stream in (stderr_plain, stdout_plain)
+            for line in _redacted_stream_tail("\n".join(stream).encode("utf-8")).split("\n")
+            if line
+        ]
+        detail = next((line for line in safe_plain
                        if not re.match(r"^(?:\{|(?:warn(?:ing)?|info|debug)\b)", line, re.I)), "")
     if not detail:
         detail = str(info["fallback_name"] or summary or "")
@@ -1188,26 +1238,9 @@ def _cli_failure(
     # Never overwrite already-classified specific reasons (e.g. headless_tool_permission_denied / headless_sandbox_failed).
     can_reclassify = fallback == "headless_cli_failed" or fallback.startswith("headless_cli_exit_")
     if can_reclassify:
-        classified: str | None = None
-        if info["found"]:
-            if info["status_code"] == 429:
-                classified = "headless_quota_exceeded"
-            elif info["status_code"] in (401, 403):
-                classified = "headless_auth_failed"
-            elif _QUOTA_ERROR.search(info["semantic_text"]):
-                classified = "headless_quota_exceeded"
-            elif _AUTH_ERROR.search(info["semantic_text"]):
-                classified = "headless_auth_failed"
-        if classified is None:
-            for source in ("\n".join(stdout_plain), "\n".join(stderr_plain)):
-                if not source:
-                    continue
-                if _QUOTA_ERROR.search(source):
-                    classified = "headless_quota_exceeded"
-                    break
-                if _AUTH_ERROR.search(source):
-                    classified = "headless_auth_failed"
-                    break
+        classified = _classify_provider_streams(
+            stdout_events, stderr_events, stdout_plain, stderr_plain, info,
+        )
 
         if classified == "headless_quota_exceeded":
             fallback = "headless_quota_exceeded"
@@ -1686,7 +1719,12 @@ def run_worker_cli(
         stderr_bytes.decode("utf-8", errors="replace"), complete=True,
     )
     raw_events = stdout_events
-    if exit_code != 0 or ((raw_events or early_stopped) and not parsed_ok):
+    stderr_has_authoritative_error = (
+        exit_code == 0
+        and not parsed_ok
+        and _extract_provider_error_info(stderr_events)["found"]
+    )
+    if exit_code != 0 or ((raw_events or early_stopped) and not parsed_ok) or stderr_has_authoritative_error:
         err_info = _pick_authoritative_error_info(stdout_events, stderr_events)
         diag_parts = [err_info["semantic_text"], "\n".join(stdout_plain), "\n".join(stderr_plain)]
         combined_low = "\n".join(p for p in diag_parts if p).lower()

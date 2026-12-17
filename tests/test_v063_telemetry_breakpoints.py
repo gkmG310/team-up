@@ -20,6 +20,7 @@ from teamupd.telemetry import (
     record_telemetry_event,
     render_telemetry_report,
 )
+from teamupd.workers import _classify_provider_streams, _split_stream_lines
 
 
 class TelemetryBreakpointTests(unittest.TestCase):
@@ -350,6 +351,30 @@ class TelemetryBreakpointTests(unittest.TestCase):
             ensure_ascii=False,
         )
         self.assertTrue(_is_quota_dispatch("headless_cli_exit_1", {"stdoutTail": unicode_event}))
+    def test_codex_r4_mixed_jsonl_and_stdout_auth_precedence_match_history(self):
+        mixed = '{"type":"text","text":"info"}\nHTTP 429 Too Many Requests'
+        stdout_events, stdout_plain = _split_stream_lines(mixed)
+        stderr_events, stderr_plain = _split_stream_lines("")
+        self.assertEqual(
+            _classify_provider_streams(stdout_events, stderr_events, stdout_plain, stderr_plain),
+            "headless_quota_exceeded",
+        )
+        self.assertTrue(_is_quota_dispatch("headless_cli_exit_1", {"stdoutTail": mixed}))
+        self._dispatch("r4-mixed", "opencode", "headless_cli_exit_1", stats={"stdoutTail": mixed})
+
+        stdout_events, stdout_plain = _split_stream_lines("HTTP 401")
+        stderr_events, stderr_plain = _split_stream_lines("HTTP 429 Too Many Requests")
+        self.assertEqual(
+            _classify_provider_streams(stdout_events, stderr_events, stdout_plain, stderr_plain),
+            "headless_auth_failed",
+        )
+        stats = {"stdoutTail": "HTTP 401", "stderrTail": "HTTP 429 Too Many Requests"}
+        self.assertFalse(_is_quota_dispatch("headless_cli_exit_1", stats))
+        self._dispatch("r4-auth-first", "opencode", "headless_cli_exit_1", stats=stats)
+
+        host = self._hosts(self._summary())["opencode"]
+        self.assertEqual(host["quotaCount"], 1)
+        self.assertEqual(host["blockedCount"], 1)
 
 
 if __name__ == "__main__":

@@ -320,6 +320,37 @@ class WorkerErrorTests(unittest.TestCase):
         )
 
 
+    def test_codex_r4_stderr_only_zero_exit_and_warning_controls(self):
+        for status, expected in ((429, "headless_quota_exceeded"), (401, "headless_auth_failed")):
+            with self.subTest(status=status):
+                event = json.dumps({
+                    "type": "error", "status": status,
+                    "message": "HTTP 429 Too Many Requests" if status == 429 else "HTTP 401 Unauthorized",
+                }).encode()
+                out = self.run_cli(stderr=event, exit_code=0)
+                self.assertFalse(out.completed)
+                self.assertEqual(out.reason_code, expected)
+
+        controls = (
+            b"warning: harmless diagnostic",
+            json.dumps({"type": "warning", "message": "harmless diagnostic"}).encode(),
+            json.dumps({"type": "tool_result", "status": "failed", "result": "HTTP 429 Too Many Requests"}).encode(),
+        )
+        for stderr in controls:
+            with self.subTest(control=stderr):
+                out = self.run_cli(stderr=stderr, exit_code=0)
+                self.assertTrue(out.completed)
+                self.assertEqual(out.reason_code, "completed")
+
+    def test_codex_r4_live_mixed_text_and_auth_precedence(self):
+        mixed = b'{"type":"text","text":"info"}\nHTTP 429 Too Many Requests'
+        out = self.run_cli(mixed, exit_code=1)
+        self.assertEqual(out.reason_code, "headless_quota_exceeded")
+
+        out = self.run_cli(b"HTTP 401", b"HTTP 429 Too Many Requests", exit_code=1)
+        self.assertEqual(out.reason_code, "headless_auth_failed")
+
+
 class DispatchErrorTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -395,6 +426,141 @@ class DispatchErrorTests(unittest.TestCase):
                 card = self.store.get_run_detail(dual_job["taskRef"])["cards"][0]
                 self.assertEqual((card["status"], card["attempt"]), ("queued", 0))
                 self.assertEqual(card["reasonCode"], "headless_quota_exceeded")
+
+    def test_codex_r4_pem_redaction_survives_persistence_and_inspect(self):
+        cases = (
+            (
+                "complete_stdout", "stdout",
+                b"-----BEGIN PRIVATE KEY-----\nFIXTURE_COMPLETE_STDOUT\n-----END PRIVATE KEY-----\nHTTP 401",
+                b"",
+                ("FIXTURE_COMPLETE_STDOUT",),
+            ),
+            (
+                "complete_stderr", "stderr",
+                b"",
+                b"-----BEGIN PRIVATE KEY-----\nFIXTURE_COMPLETE_STDERR\n-----END PRIVATE KEY-----\nHTTP 401",
+                ("FIXTURE_COMPLETE_STDERR",),
+            ),
+            (
+                "complete_mixed", "stdout",
+                b'{"type":"text","text":"before"}\n-----BEGIN PRIVATE KEY-----\nFIXTURE_COMPLETE_MIXED\n-----END PRIVATE KEY-----\n{"type":"text","text":"after"}',
+                json.dumps({"type": "error", "status": 401, "message": "unauthorized"}).encode(),
+                ("FIXTURE_COMPLETE_MIXED",),
+            ),
+            (
+                "unclosed_stdout", "stdout",
+                b'{"type":"text","text":"before"}\n-----BEGIN PRIVATE KEY-----\nFIXTURE_UNCLOSED_STDOUT\n{"type":"text","text":"FIXTURE_UNCLOSED_AFTER"}',
+                b"",
+                ("FIXTURE_UNCLOSED_STDOUT", "FIXTURE_UNCLOSED_AFTER"),
+            ),
+            (
+                "orphan_stderr", "stderr",
+                b"",
+                b"FIXTURE_ORPHAN_STDERR_A\nFIXTURE_ORPHAN_STDERR_B\n-----END PRIVATE KEY-----\nHTTP 401",
+                ("FIXTURE_ORPHAN_STDERR_A", "FIXTURE_ORPHAN_STDERR_B"),
+            ),
+            (
+                "orphan_mixed", "stdout",
+                b'{"type":"text","text":"before"}\nFIXTURE_ORPHAN_MIXED_A\nFIXTURE_ORPHAN_MIXED_B\n-----END PRIVATE KEY-----\n{"type":"text","text":"after"}',
+                json.dumps({"type": "error", "status": 401, "message": "unauthorized"}).encode(),
+                ("FIXTURE_ORPHAN_MIXED_A", "FIXTURE_ORPHAN_MIXED_B"),
+            ),
+        )
+        for name, stream, stdout, stderr, secrets in cases:
+            with self.subTest(case=name):
+                self.runner.side_effect = lambda *args, _stdout=stdout, _stderr=stderr, **kwargs: (
+                    WorkerErrorTests().run_cli(_stdout, _stderr)
+                )
+                job = self.claim()
+                self.scheduler._execute_job(job, threading.Event())
+                with self.store._read() as conn:
+                    stats_json = conn.execute(
+                        "SELECT stats_json FROM dispatches WHERE dispatch_id=?", (job["dispatchId"],),
+                    ).fetchone()["stats_json"]
+                inspect_blob = json.dumps(self.store.get_run_inspect(job["taskRef"]), ensure_ascii=False)
+                stats = json.loads(stats_json)
+                tail = stats[f"{stream}Tail"]
+                self.assertEqual(tail.count("[SECRET_REDACTED]"), 3)
+                self.assertLessEqual(len(tail), 3072)
+                for secret in secrets:
+                    self.assertNotIn(secret, stats_json)
+                    self.assertNotIn(secret, inspect_blob)
+                if name in ("complete_mixed", "orphan_mixed"):
+                    lines = tail.split("\n")
+                    self.assertEqual(json.loads(lines[0])["text"], "before")
+                    self.assertEqual(json.loads(lines[-1])["text"], "after")
+                if name == "unclosed_stdout":
+                    self.assertEqual(json.loads(tail.split("\n", 1)[0])["text"], "before")
+                    self.assertTrue(all(
+                        line == "[SECRET_REDACTED]" for line in tail.split("\n")[1:]
+                    ))
+
+    def test_codex_r4_sensitive_json_containers_persist_redacted(self):
+        cases = (
+            (
+                "credentials",
+                {
+                    "credentials": {"value": "FIXTURE_CREDENTIALS"},
+                    "payload": json.dumps({"credentials": {"value": "FIXTURE_NESTED_CREDENTIALS"}}),
+                },
+                ("FIXTURE_CREDENTIALS", "FIXTURE_NESTED_CREDENTIALS"),
+            ),
+            (
+                "authorization_list",
+                {"headers": {"Authorization": ["FIXTURE_AUTHORIZATION"]}},
+                ("FIXTURE_AUTHORIZATION",),
+            ),
+            ("password_number", {"password": 123456789}, ("123456789",)),
+            ("dsn", {"dsn": "FIXTURE_DSN"}, ("FIXTURE_DSN",)),
+        )
+        for name, fields, secrets in cases:
+            with self.subTest(case=name):
+                event = json.dumps({
+                    "type": "error", "message": "HTTP 401",
+                    "totalTokens": 123, "max_tokens": "456", **fields,
+                }).encode()
+                self.runner.side_effect = lambda *args, _event=event, **kwargs: (
+                    WorkerErrorTests().run_cli(_event)
+                )
+                job = self.claim()
+                self.scheduler._execute_job(job, threading.Event())
+                with self.store._read() as conn:
+                    stats_json = conn.execute(
+                        "SELECT stats_json FROM dispatches WHERE dispatch_id=?", (job["dispatchId"],),
+                    ).fetchone()["stats_json"]
+                inspect_blob = json.dumps(self.store.get_run_inspect(job["taskRef"]), ensure_ascii=False)
+                tail = json.loads(json.loads(stats_json)["stdoutTail"])
+                if name == "credentials":
+                    self.assertEqual(tail["credentials"], "[SECRET_REDACTED]")
+                    nested = json.loads(tail["payload"])
+                    self.assertEqual(nested["credentials"], "[SECRET_REDACTED]")
+                elif name == "authorization_list":
+                    self.assertEqual(tail["headers"]["Authorization"], "[SECRET_REDACTED]")
+                elif name == "password_number":
+                    self.assertEqual(tail["password"], "[SECRET_REDACTED]")
+                else:
+                    self.assertEqual(tail[name], "[SECRET_REDACTED]")
+                self.assertEqual(tail["totalTokens"], 123)
+                self.assertEqual(tail["max_tokens"], "456")
+                for secret in secrets:
+                    self.assertNotIn(secret, stats_json)
+                    self.assertNotIn(secret, inspect_blob)
+
+    def test_codex_r4_stderr_only_zero_exit_recovers_dual_candidate(self):
+        for status, expected in ((429, "headless_quota_exceeded"), (401, "headless_auth_failed")):
+            with self.subTest(status=status):
+                event = json.dumps({
+                    "type": "error", "status": status,
+                    "message": "Too Many Requests" if status == 429 else "Unauthorized",
+                }).encode()
+                self.runner.side_effect = lambda *args, _event=event, **kwargs: (
+                    WorkerErrorTests().run_cli(stderr=_event, exit_code=0)
+                )
+                job = self.claim(attempts=1)
+                self.scheduler._execute_job(job, threading.Event())
+                card = self.store.get_run_detail(job["taskRef"])["cards"][0]
+                self.assertEqual((card["status"], card["attempt"]), ("queued", 0))
+                self.assertEqual(card["reasonCode"], expected)
 
     def test_quota_refunds_switches_role_and_clears_detail_on_success(self):
         job = self.claim()
