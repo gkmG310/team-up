@@ -412,11 +412,18 @@ def _call_adapter_build_argv(
     return adapter.build_argv(cli, **kwargs)
 
 
+_SPECIAL_PATH_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def _is_win32_cmdline_platform() -> bool:
+    return os.name == "nt"
+
+
 def _format_prompt_path(raw: Path | str) -> str:
-    """Render a path safely on a single prompt line; lossless JSON-escaped if it contains control chars."""
+    """Render a path safely on a single prompt line; reversible ASCII JSON-escaped for control/line-break chars."""
     text = str(raw)
-    if re.search(r"[\x00-\x1f\x7f]", text):
-        return json.dumps(text, ensure_ascii=False)
+    if _SPECIAL_PATH_CHAR_RE.search(text):
+        return json.dumps(text, ensure_ascii=True).replace("\x7f", "\\u007f")
     return text
 
 
@@ -429,11 +436,21 @@ def _build_isolated_cwd_anchor(workspace: Path) -> str:
     ws_path = Path(workspace).resolve()
     ws_raw = str(ws_path)
     ws_display = _format_prompt_path(ws_raw)
-    ws_cmd = json.dumps(ws_raw, ensure_ascii=False) if re.search(r'[\x00-\x1f\x7f"]', ws_raw) else f'"{ws_raw}"'
+    has_special = bool(_SPECIAL_PATH_CHAR_RE.search(ws_raw) or '"' in ws_raw)
+    if has_special:
+        cmd_guidance = (
+            "所有文件读取、搜索与只读 git 查询必须显式使用上述目标仓库绝对路径，"
+            "禁止依赖当前目录相对路径，且禁止修改仓库文件或执行 git 写操作。"
+        )
+    else:
+        cmd_guidance = (
+            f'所有文件读取、搜索与只读 git 查询必须显式使用上述绝对路径（例如 git -C "{ws_raw}" status / diff / log），'
+            "禁止依赖当前目录相对路径，且禁止修改仓库文件或执行 git 写操作。"
+        )
     lines = [
         "[隔离启动目录锚点]",
         f"进程启动目录为空隔离目录（仅用于隔绝目标仓库 .env），目标仓库绝对路径为: {ws_display}",
-        f"所有文件读取、搜索与只读 git 查询必须显式使用上述绝对路径（例如 git -C {ws_cmd} status / diff / log），禁止依赖当前目录相对路径，且禁止修改仓库文件或执行 git 写操作。",
+        cmd_guidance,
     ]
     agents_md = ws_path / "AGENTS.md"
     try:
@@ -450,7 +467,7 @@ def _normalize_isolated_header(header: str, target_workspace: Path) -> str:
         return header
     ws_display = _format_prompt_path(target_workspace)
     out_lines: list[str] = []
-    for line in header.splitlines():
+    for line in header.replace("\r\n", "\n").split("\n"):
         if line.startswith("工作目录:") or line.startswith("目标仓库路径:"):
             out_lines.append(f"目标仓库路径: {ws_display}")
         else:
@@ -581,7 +598,7 @@ def _fit_win32_cmdline_structured(
         )
 
     def _cmdline_fits(p_text: str) -> bool:
-        if os.name != "nt":
+        if not _is_win32_cmdline_platform():
             return True
         return _win32_cmdline_utf16_units(_mk(p_text)) <= 30_000
 
@@ -592,7 +609,7 @@ def _fit_win32_cmdline_structured(
         return best_argv, best_prompt, len(best_prompt.encode("utf-8")), tx_mids
 
     argv = _mk(prompt)
-    if os.name != "nt" or _win32_cmdline_utf16_units(argv) <= 30_000:
+    if not _is_win32_cmdline_platform() or _win32_cmdline_utf16_units(argv) <= 30_000:
         return argv, prompt, len(prompt.encode("utf-8")), None
 
     # Fallback unstructured path (legacy direct callers): still preserve mandatory blocks without dropping hard constraints!

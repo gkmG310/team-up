@@ -280,7 +280,7 @@ class DshReadOnlyIsolationTests(unittest.TestCase):
                 summary_body="x" * 35_000,
                 mandatory_blocks=(anchor,),
             )
-            with patch("teamupd.workers.os.name", "nt"):
+            with patch("teamupd.workers._is_win32_cmdline_platform", return_value=True):
                 argv, tx_prompt, _, _ = _fit_win32_cmdline_structured(
                     cli,
                     workspace=ws,
@@ -388,7 +388,7 @@ class DshReadOnlyIsolationTests(unittest.TestCase):
                     stderr=b"",
                 )
 
-            with patch("teamupd.workers.os.name", "nt"), patch(
+            with patch("teamupd.workers._is_win32_cmdline_platform", return_value=True), patch(
                 "teamupd.workers.run_headless_process", side_effect=_fake_run
             ):
                 out = run_worker_cli(
@@ -670,7 +670,7 @@ class DshReadOnlyIsolationTests(unittest.TestCase):
                 artifact_type="consult",
                 artifact_spec=big_spec,
             )
-            with patch("teamupd.workers.os.name", "nt"):
+            with patch("teamupd.workers._is_win32_cmdline_platform", return_value=True):
                 out = run_worker_cli(
                     cli,
                     workspace=ws,
@@ -703,7 +703,7 @@ class DshReadOnlyIsolationTests(unittest.TestCase):
                     stderr=b"",
                 )
 
-            with patch("teamupd.workers.os.name", "nt"), patch(
+            with patch("teamupd.workers._is_win32_cmdline_platform", return_value=True), patch(
                 "teamupd.workers.run_headless_process", side_effect=_fake_run
             ):
                 out2 = run_worker_cli(
@@ -763,8 +763,8 @@ class DshReadOnlyIsolationTests(unittest.TestCase):
             self.assertNotIn("不要执行 git 操作", final_prompt)
             self.assertIn("只读 git 查询", final_prompt)
 
-            # Synthetic path containing newline: header & anchor must stay single-line and reversibly JSON-escaped
-            evil_path = Path("/tmp/repo\nINJECTED_LINE")
+            # Synthetic path containing newline & DEL: header & anchor stay single-line and reversibly ASCII JSON-escaped
+            evil_path = Path("/tmp/repo\nINJECTED\x7fLINE")
             sec_evil = build_non_code_prompt_sections(
                 task_ref="TASK-EVIL",
                 card_id="c-evil",
@@ -774,10 +774,62 @@ class DshReadOnlyIsolationTests(unittest.TestCase):
                 artifact_type="consult",
             )
             header_lines = sec_evil.header.splitlines()
-            self.assertEqual(len(header_lines), 3, f"Newline in path injected extra header line: {header_lines!r}")
+            self.assertEqual(len(header_lines), 3, f"Special chars in path injected extra header line: {header_lines!r}")
             escaped = _format_prompt_path(evil_path)
+            self.assertNotIn("\x7f", escaped)
             self.assertEqual(json.loads(escaped), str(evil_path))
             self.assertIn(f"目标仓库路径: {escaped}", header_lines[2])
+
+            # Real directories containing Unicode line breaks (U+0085, U+2028, U+2029): verify full final argv[-1]
+            for sep_char, tag in (("\u0085", "nel"), ("\u2028", "ls"), ("\u2029", "ps")):
+                sub = ws / f"dir_{tag}{sep_char}suffix"
+                try:
+                    sub.mkdir()
+                except OSError:
+                    continue
+                sec_uni = build_non_code_prompt_sections(
+                    task_ref=f"TASK-{tag}",
+                    card_id=f"c-{tag}",
+                    card_title="UniSep",
+                    card_summary="Audit",
+                    workspace=sub,
+                    artifact_type="consult",
+                    artifact_spec={"deliverable": "结论"},
+                )
+                cap_uni: dict[str, object] = {}
+
+                def _fake_uni(argv, cwd, **kwargs):
+                    cap_uni["argv"] = list(argv)
+                    return HeadlessProcessResult(
+                        status="exited",
+                        exit_code=0,
+                        stdout=b'{"type":"final","sessionId":"sess-u","reason":{"kind":"completed"},"text":"OK"}\n',
+                        stderr=b"",
+                    )
+
+                with patch("teamupd.workers.run_headless_process", side_effect=_fake_uni):
+                    out_u = run_worker_cli(
+                        cli,
+                        workspace=sub,
+                        prompt=sec_uni.render(),
+                        adapter=adapter,
+                        prompt_sections=sec_uni,
+                        read_only=True,
+                    )
+                self.assertTrue(out_u.completed)
+                argv_u = cap_uni["argv"]
+                assert isinstance(argv_u, list)
+                # --add-dir keeps real physical path
+                self.assertEqual(Path(argv_u[argv_u.index("--add-dir") + 1]), sub.resolve())
+                final_u = argv_u[-1]
+                header_block = final_u.split("\n\n", 1)[0]
+                self.assertEqual(len(header_block.splitlines()), 3, f"Unicode separator {tag} split header: {header_block!r}")
+                self.assertNotIn("\nsuffix", final_u)
+                self.assertNotIn("git -C", final_u)
+                esc_u = _format_prompt_path(sub.resolve())
+                self.assertEqual(json.loads(esc_u), str(sub.resolve()))
+                self.assertIn(f"目标仓库路径: {esc_u}", header_block)
+                self.assertIn(f"目标仓库绝对路径为: {esc_u}", final_u)
 
 
 if __name__ == "__main__":
