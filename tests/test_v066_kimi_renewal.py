@@ -1848,6 +1848,122 @@ class KimiRenewalAdversarialRegressionTests(unittest.TestCase):
         mgr._start_managed_kimi_login.assert_not_called()
         self.assertEqual(mgr._auto_last_attempt, -float("inf"))
 
+    def test_codex_r3_supersession_inside_start_managed_login_blocks_worker_and_cooldown(self) -> None:
+        profile = kimi_renewal.managed_profile(self.home)
+        digest_a = kimi_renewal.credential_digest(profile)
+
+        def snap(status: str) -> dict:
+            return {
+                "ok": True,
+                "bindings": {"kimicode": self.pool_id},
+                "pools": {
+                    self.pool_id: {
+                        "id": self.pool_id,
+                        "provider": "kimi_official",
+                        "reauthRole": "kimicode",
+                        "reauthRegion": "mainland-cn",
+                        "status": status,
+                        "errorNote": "credential_rejected_401" if status != "ok" else "",
+                        "subPools": [] if status != "ok" else [{"name": "5 小时额度", "pct": 95.0}],
+                    }
+                },
+                "cache": {"stale": False},
+            }
+
+        prov = Mock()
+        prov.name = "race_r3"
+        prov.is_available.return_value = True
+        prov.read_quota_pools_with_meta.side_effect = [
+            (snap("refresh_pending"), {"kimi_401_digest": digest_a}),
+            (snap("ok"), {"kimi_401_digest": None}),
+        ]
+        bridge = QuotaAndModelBridge(provider=prov)
+        first_snap, first_meta = bridge.get_quota_pools_with_meta(force_refresh=True)
+        obs_gen = first_meta["cache_gen"]
+        obs_seq = first_meta["published_seq"]
+        obs_check = lambda: bridge.is_quota_observation_current(obs_gen, obs_seq)
+        obs_guard = lambda: bridge.quota_observation_guard(obs_gen, obs_seq)
+
+        mgr = KimiRenewalManager(
+            home_dir=self.home,
+            cli_resolver=lambda: str(self.home / "kimi.exe"),
+            platform_supported=True,
+        )
+        self.addCleanup(mgr.stop)
+
+        # Inject a newer successful quota publication on the 2nd _managed_available() call
+        # (inside _start_managed_kimi_login(), right before the guarded worker startup).
+        call_count = {"n": 0}
+
+        def publish_newer_inside_start() -> bool:
+            call_count["n"] += 1
+            if call_count["n"] == 2:
+                newer_snap, _ = bridge.get_quota_pools_with_meta(force_refresh=True)
+                self.assertEqual(newer_snap["pools"][self.pool_id]["status"], "ok")
+                self.assertFalse(obs_check())
+            return True
+
+        mgr._managed_available = publish_newer_inside_start  # type: ignore[method-assign]
+        with patch("threading.Thread.start") as mock_start:
+            result = mgr.maybe_auto_renew(
+                first_snap,
+                rejected_401_digest=digest_a,
+                observation_current=obs_check,
+                observation_guard=obs_guard,
+            )
+            self.assertIsNone(result)
+            mock_start.assert_not_called()
+        self.assertEqual(mgr._auto_last_attempt, -float("inf"))
+        self.assertEqual(mgr._login, {})
+
+        # Verify mutual exclusion: while observation_guard holds bridge._lock, a concurrent
+        # quota publication blocks until the guard exits rather than interleaving before worker.start().
+        prov2 = Mock()
+        prov2.name = "race_r3_mutex"
+        prov2.is_available.return_value = True
+        prov2.read_quota_pools_with_meta.side_effect = [
+            (snap("refresh_pending"), {"kimi_401_digest": digest_a}),
+            (snap("ok"), {"kimi_401_digest": None}),
+        ]
+        bridge2 = QuotaAndModelBridge(provider=prov2)
+        s1, m1 = bridge2.get_quota_pools_with_meta(force_refresh=True)
+        in_start = threading.Event()
+        pub_done = threading.Event()
+
+        def pub_newer() -> None:
+            bridge2.get_quota_pools_with_meta(force_refresh=True)
+            pub_done.set()
+
+        t_pub: list[threading.Thread] = []
+        orig_thread_start = threading.Thread.start
+
+        def fake_thread_start(self_thread) -> None:
+            in_start.set()
+            t = threading.Thread(target=pub_newer, daemon=True)
+            t_pub.append(t)
+            orig_thread_start(t)
+            # Give pub_newer time to reach bridge2._lock; it MUST NOT complete while guard is held.
+            self.assertFalse(pub_done.wait(timeout=0.15))
+
+        mgr2 = KimiRenewalManager(
+            home_dir=self.home,
+            cli_resolver=lambda: str(self.home / "kimi.exe"),
+            platform_supported=True,
+        )
+        self.addCleanup(mgr2.stop)
+        with patch("threading.Thread.start", autospec=True, side_effect=fake_thread_start):
+            res2 = mgr2.maybe_auto_renew(
+                s1,
+                rejected_401_digest=digest_a,
+                observation_guard=lambda: bridge2.quota_observation_guard(m1["cache_gen"], m1["published_seq"]),
+            )
+        self.assertIsNotNone(res2)
+        self.assertEqual(res2["state"], "active")
+        self.assertTrue(in_start.is_set())
+        self.assertTrue(pub_done.wait(timeout=2.0))
+        if t_pub:
+            t_pub[0].join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

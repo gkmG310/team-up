@@ -6,6 +6,7 @@ and automatically overlays all registered `CliAdapter` roles into `/api/models`.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import threading
@@ -201,6 +202,12 @@ class QuotaAndModelBridge:
         """Return True iff the quota snapshot identified by (cache_gen, published_seq) is still authoritative."""
         with self._lock:
             return self._cache_gen == cache_gen and self._quota_published_seq == published_seq
+
+    @contextmanager
+    def quota_observation_guard(self, cache_gen: int, published_seq: int):
+        """Serialize final renewal authorization against quota publication under the bridge lock."""
+        with self._lock:
+            yield (self._cache_gen == cache_gen and self._quota_published_seq == published_seq)
 
     def peek_cached_quota_snapshot(self) -> tuple[dict[str, Any], dict[str, Any]]:
         """Pure side-effect-free peek of cached quota pools and internal metadata (never spawns a background refresh)."""

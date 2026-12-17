@@ -6,6 +6,7 @@ output is parsed line-by-line and never retained or returned.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -440,6 +441,7 @@ class KimiRenewalManager:
         force_on_401: bool = False,
         expected_digest: str | None = None,
         observation_current: Callable[[], bool] | None = None,
+        observation_guard: Callable[[], AbstractContextManager[bool]] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             if self._stop_event.is_set():
@@ -464,74 +466,83 @@ class KimiRenewalManager:
             if not self._managed_available():
                 return {"state": "failed", "errorCode": "credential_dialog_unavailable"}
 
-            if not auto:
-                self._confirmation.clear()
-            receipt = "login-" + secrets.token_hex(12)
-            capture = LoginCapture()
-            initial = {
-                "state": "active",
-                "loginReceipt": receipt,
-                "role": "kimicode",
-                "poolId": kimi_renewal.POOL_ID,
-                "mode": mode,
-                "region": region,
-                "pollExpiresAt": int((time.time() + (95 if mode == "renew" else 335)) * 1000),
-            }
-            self._login.clear()
-            self._login.update(initial, capture=capture)
+            if auto and callable(observation_guard):
+                guard_cm = observation_guard()
+                use_fallback_check = False
+            else:
+                guard_cm = nullcontext(True)
+                use_fallback_check = bool(auto and callable(observation_current))
+            with guard_cm as guard_current:
+                if auto and (not guard_current or (use_fallback_check and not observation_current())):
+                    return {"state": "failed", "errorCode": "observation_superseded"}
+                if not auto:
+                    self._confirmation.clear()
+                receipt = "login-" + secrets.token_hex(12)
+                capture = LoginCapture()
+                initial = {
+                    "state": "active",
+                    "loginReceipt": receipt,
+                    "role": "kimicode",
+                    "poolId": kimi_renewal.POOL_ID,
+                    "mode": mode,
+                    "region": region,
+                    "pollExpiresAt": int((time.time() + (95 if mode == "renew" else 335)) * 1000),
+                }
+                self._login.clear()
+                self._login.update(initial, capture=capture)
 
-            def run() -> None:
-                try:
-                    renewed = self._run_managed_kimi_login(
-                        region,
-                        mode,
-                        capture,
-                        self._stop_event.is_set,
-                        force_on_401=force_on_401,
-                        expected_digest=expected_digest,
-                    )
-                except Exception as exc:
-                    code = str(exc) if isinstance(exc, kimi_renewal.KimiAuthError) else ""
-                    config_error = code == "kimi_config_invalid" or capture.snapshot()[2]
-                    result: dict[str, Any] = {
-                        "state": "failed",
-                        **_login_failure("kimicode", config_error),
-                    }
-                    if code in _KIMI_LOGIN_ERRORS:
-                        result.update(errorCode=code, errorMessage=_KIMI_LOGIN_ERRORS[code])
-                else:
-                    with self._lock:
-                        if self._login.get("loginReceipt") != receipt:
-                            return
-                        self._login["state"] = "refreshing"
-                    refreshed = False
+                def run() -> None:
                     try:
-                        if callable(self.refresh_quota_fn):
-                            snap = self.refresh_quota_fn()
-                            if isinstance(snap, Mapping):
-                                cache = snap.get("cache") if isinstance(snap.get("cache"), Mapping) else {}
-                                pools = snap.get("pools") if isinstance(snap.get("pools"), Mapping) else {}
-                                pool = pools.get(kimi_renewal.POOL_ID, {})
-                                refreshed = (
-                                    not cache.get("stale")
-                                    and isinstance(pool, Mapping)
-                                    and pool.get("status") == "ok"
-                                    and bool(pool.get("subPools"))
-                                )
-                    except Exception:
+                        renewed = self._run_managed_kimi_login(
+                            region,
+                            mode,
+                            capture,
+                            self._stop_event.is_set,
+                            force_on_401=force_on_401,
+                            expected_digest=expected_digest,
+                        )
+                    except Exception as exc:
+                        code = str(exc) if isinstance(exc, kimi_renewal.KimiAuthError) else ""
+                        config_error = code == "kimi_config_invalid" or capture.snapshot()[2]
+                        result: dict[str, Any] = {
+                            "state": "failed",
+                            **_login_failure("kimicode", config_error),
+                        }
+                        if code in _KIMI_LOGIN_ERRORS:
+                            result.update(errorCode=code, errorMessage=_KIMI_LOGIN_ERRORS[code])
+                    else:
+                        with self._lock:
+                            if self._login.get("loginReceipt") != receipt:
+                                return
+                            self._login["state"] = "refreshing"
                         refreshed = False
-                    result = {"state": "completed", "renewed": renewed, "quotaRefreshed": refreshed}
-                with self._lock:
-                    if self._login.get("loginReceipt") == receipt:
-                        self._login.update(result, ended=time.monotonic())
-                        self._login.pop("capture", None)
-                    if self._worker_thread is threading.current_thread():
-                        self._worker_thread = None
+                        try:
+                            if callable(self.refresh_quota_fn):
+                                snap = self.refresh_quota_fn()
+                                if isinstance(snap, Mapping):
+                                    cache = snap.get("cache") if isinstance(snap.get("cache"), Mapping) else {}
+                                    pools = snap.get("pools") if isinstance(snap.get("pools"), Mapping) else {}
+                                    pool = pools.get(kimi_renewal.POOL_ID, {})
+                                    refreshed = (
+                                        not cache.get("stale")
+                                        and isinstance(pool, Mapping)
+                                        and pool.get("status") == "ok"
+                                        and bool(pool.get("subPools"))
+                                    )
+                        except Exception:
+                            refreshed = False
+                        result = {"state": "completed", "renewed": renewed, "quotaRefreshed": refreshed}
+                    with self._lock:
+                        if self._login.get("loginReceipt") == receipt:
+                            self._login.update(result, ended=time.monotonic())
+                            self._login.pop("capture", None)
+                        if self._worker_thread is threading.current_thread():
+                            self._worker_thread = None
 
-            worker = threading.Thread(target=run, name="teamup-kimi-login", daemon=True)
-            self._worker_thread = worker
-            worker.start()
-            return dict(initial)
+                worker = threading.Thread(target=run, name="teamup-kimi-login", daemon=True)
+                self._worker_thread = worker
+                worker.start()
+                return dict(initial)
 
     def handle_post(
         self,
@@ -669,6 +680,7 @@ class KimiRenewalManager:
         *,
         rejected_401_digest: str | None = None,
         observation_current: Callable[[], bool] | None = None,
+        observation_guard: Callable[[], AbstractContextManager[bool]] | None = None,
     ) -> dict[str, Any] | None:
         if not self.platform_supported:
             return None
@@ -739,6 +751,7 @@ class KimiRenewalManager:
                     "renew",
                     auto=True,
                     observation_current=observation_current,
+                    observation_guard=observation_guard,
                     **force,
                 )
                 if renewal.get("errorCode") in (

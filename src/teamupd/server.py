@@ -1636,11 +1636,15 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             superseded = bool(isinstance(refresh_meta, dict) and refresh_meta.get("superseded"))
             include_kimi = (roles is None) or ("kimicode" in {str(r).strip().lower() for r in roles})
             obs_check = None
+            obs_guard = None
             obs_gen = refresh_meta.get("cache_gen") if isinstance(refresh_meta, dict) else None
             obs_seq = refresh_meta.get("published_seq") if isinstance(refresh_meta, dict) else None
             is_curr_fn = getattr(self.app.quota_bridge, "is_quota_observation_current", None)
+            guard_fn = getattr(self.app.quota_bridge, "quota_observation_guard", None)
             if callable(is_curr_fn) and isinstance(obs_gen, int) and isinstance(obs_seq, int):
                 obs_check = lambda g=obs_gen, s=obs_seq: bool(is_curr_fn(g, s))
+            if callable(guard_fn) and isinstance(obs_gen, int) and isinstance(obs_seq, int):
+                obs_guard = lambda g=obs_gen, s=obs_seq: guard_fn(g, s)
             if not superseded and include_kimi:
                 maybe_auto = getattr(self.app.kimi_renewal, "maybe_auto_renew", None)
                 if callable(maybe_auto):
@@ -1649,6 +1653,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         data,
                         rejected_401_digest=raw_digest if isinstance(raw_digest, str) else None,
                         observation_current=obs_check,
+                        observation_guard=obs_guard,
                     )
                     if renewal:
                         data["kimiRenewal"] = renewal
