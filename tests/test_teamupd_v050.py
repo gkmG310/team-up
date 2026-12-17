@@ -45,8 +45,8 @@ def _load_teamup_cli():
 
 class TestV050LegacyCleanupAndDocs(unittest.TestCase):
     def test_version_anchor(self) -> None:
-        self.assertEqual(VERSION, "0.6.1")
-        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V061-LOCAL")
+        self.assertEqual(VERSION, "0.6.2")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V062-LOCAL")
 
     def test_legacy_r1_r10_artifacts_removed(self) -> None:
         removed = (
@@ -585,7 +585,7 @@ print(f'POSIX_IMPORT_SWEEP_OK count={len(mods)}')
                 self.assertTrue(shim_bytes.startswith(b"#!/bin/sh\n"))
                 self.assertIn(b"teamup_cli.py", shim_bytes)
                 sess_data = json.loads(sess.read_text(encoding="utf-8"))
-                self.assertEqual(sess_data["deploymentId"], "TEAMUP-V061-LOCAL")
+                self.assertEqual(sess_data["deploymentId"], "TEAMUP-V062-LOCAL")
 
                 # Single-read _reload_session captures pid/port/token cleanly
                 wb = cli_mod.Workbench.__new__(cli_mod.Workbench)

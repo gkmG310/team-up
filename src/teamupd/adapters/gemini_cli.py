@@ -79,6 +79,7 @@ class GeminiCliAdapter(CliAdapter):
         effort: str | None = None,
         resume_session_id: str = "",
         timeout_seconds: int = 1200,
+        read_only: bool = False,
     ) -> list[str]:
         entry_js = str(cli.extra.get("entry_js") or "").strip()
         argv = [cli.exe, entry_js] if entry_js else [cli.exe]

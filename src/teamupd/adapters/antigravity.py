@@ -61,6 +61,7 @@ class AntigravityAdapter(CliAdapter):
         effort: str | None = None,
         resume_session_id: str = "",
         timeout_seconds: int = 1200,
+        read_only: bool = False,
     ) -> list[str]:
         m_args: list[str] = []
         if model:

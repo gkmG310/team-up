@@ -70,6 +70,22 @@ class DshAdapter(CliAdapter):
         env["ELECTRON_RUN_AS_NODE"] = "1"
         return env
 
+    def needs_clean_launch_cwd(self, workspace: Path, *, read_only: bool = False) -> bool:
+        """Isolate DSH's launch cwd on read-only tasks when the target repo has a root `.env`.
+
+        DSH's `loadLayeredEnv()` unconditionally loads `process.cwd()/.env` ahead of `~/.dsh/.env`
+        and hard-aborts on repo bootstrap vars (`DEEPSEEK_BASE_URL`, proxy vars, `PYTHONPATH`, etc.).
+        Write-mode (`code`/`file`/`controlled_op`) tasks keep `workspace` as cwd so relative edits
+        remain natural; read-only (`consult`/`research`) tasks decouple cwd + keep `--add-dir`.
+        """
+        if not read_only:
+            return False
+        dot_env = Path(workspace) / ".env"
+        try:
+            return dot_env.exists() or dot_env.is_symlink()
+        except OSError:
+            return True
+
     def build_argv(
         self,
         cli: HostCliInfo,
@@ -80,6 +96,7 @@ class DshAdapter(CliAdapter):
         effort: str | None = None,
         resume_session_id: str = "",
         timeout_seconds: int = 1200,
+        read_only: bool = False,
     ) -> list[str]:
         patch_args: list[str] = []
         if model or effort:
@@ -115,10 +132,11 @@ class DshAdapter(CliAdapter):
                         tmp_name = tf.name
                     os.replace(tmp_name, pf)
                 patch_args = ["--patch", str(pf)]
+        perm_mode = "read-only" if read_only else "workspace-write"
         argv = [
             cli.exe, "--expose-internals", cli.extra["cli_js"],
             "--profile", "headless", *patch_args, "--json",
-            "--permission-mode", "workspace-write", "--approval-policy", "never",
+            "--permission-mode", perm_mode, "--approval-policy", "never",
             "--add-dir", str(workspace),
         ]
         if resume_session_id:

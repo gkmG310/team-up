@@ -3,19 +3,23 @@ from __future__ import annotations
 
 import codecs
 from dataclasses import dataclass, field
+import inspect
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable
 import uuid
 
-from trisession.headless_job import JobLaunchUnstarted, run_headless_process
+from trisession.headless_job import JobDrainUnverified, JobLaunchUnstarted, run_headless_process
 from trisession.readable_diff import redact_secrets_only
 from trisession.repo_map import build_repo_map_summary
+
+from .runtime import safe_remove_tree_no_follow
 
 from .adapters import (
     HostCliInfo,
@@ -374,6 +378,59 @@ def _child_env(role: str, *, effort: str | None = None, cli_info: HostCliInfo | 
     return base
 
 
+def _call_adapter_build_argv(
+    adapter: Any,
+    cli: HostCliInfo,
+    *,
+    workspace: Path,
+    prompt: str,
+    model: str | None = None,
+    effort: str | None = None,
+    resume_session_id: str = "",
+    timeout_seconds: int = 1200,
+    read_only: bool = False,
+) -> list[str]:
+    kwargs: dict[str, Any] = {
+        "workspace": workspace,
+        "prompt": prompt,
+        "model": model,
+        "effort": effort,
+        "resume_session_id": resume_session_id,
+        "timeout_seconds": timeout_seconds,
+    }
+    try:
+        params = inspect.signature(adapter.build_argv).parameters
+        if "read_only" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs["read_only"] = bool(read_only)
+    except (TypeError, ValueError):
+        pass
+    return adapter.build_argv(cli, **kwargs)
+
+
+def _sanitize_anchor_path_text(raw: str) -> str:
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw or "")).strip()
+
+
+def _build_isolated_cwd_anchor(workspace: Path) -> str:
+    ws_path = Path(workspace).resolve()
+    ws_str = _sanitize_anchor_path_text(str(ws_path))
+    ws_quoted = ws_str.replace('"', '\\"')
+    lines = [
+        "[隔离启动目录锚点]",
+        f"当前进程工作目录为空隔离目录（仅用于隔绝目标仓库 .env），目标仓库绝对路径为: {ws_str}",
+        f'所有文件读取、搜索与 git 命令必须显式使用上述绝对路径（例如 git -C "{ws_quoted}" ...），禁止依赖当前目录相对路径。',
+    ]
+    agents_md = ws_path / "AGENTS.md"
+    try:
+        resolved_agents = agents_md.resolve()
+        if agents_md.is_file() and resolved_agents.is_relative_to(ws_path):
+            safe_agents = _sanitize_anchor_path_text(str(resolved_agents))
+            lines.append(f"目标仓库根目录存在项目规则文件 {safe_agents}，审查前请先读取。")
+    except OSError:
+        pass
+    return "\n".join(lines)
+
+
 def build_worker_argv(
     cli: HostCliInfo,
     *,
@@ -383,11 +440,13 @@ def build_worker_argv(
     effort: str | None = None,
     resume_session_id: str = "",
     timeout_seconds: int = 1200,
+    read_only: bool = False,
 ) -> list[str]:
     adapter = get_registry().get(cli.role)
     if adapter is None:
         raise ValueError(f"unsupported_role: {cli.role}")
-    return adapter.build_argv(
+    return _call_adapter_build_argv(
+        adapter,
         cli,
         workspace=workspace,
         prompt=prompt,
@@ -395,6 +454,7 @@ def build_worker_argv(
         effort=effort,
         resume_session_id=resume_session_id,
         timeout_seconds=timeout_seconds,
+        read_only=read_only,
     )
 
 
@@ -435,6 +495,7 @@ def _fit_win32_cmdline_full(
     adapter: Any | None = None,
     mandatory_blocks: list[str] | None = None,
     prompt_sections: PromptSections | None = None,
+    read_only: bool = False,
 ) -> tuple[list[str], str, int]:
     """Fit prompt into Win32 30k cmdline budget while NEVER silently truncating mandatory blocks or mid-slicing mentions."""
     argv, tx_prompt, nbytes, _ = _fit_win32_cmdline_structured(
@@ -448,6 +509,7 @@ def _fit_win32_cmdline_full(
         adapter=adapter,
         mandatory_blocks=mandatory_blocks,
         prompt_sections=prompt_sections,
+        read_only=read_only,
     )
     return argv, tx_prompt, nbytes
 
@@ -464,19 +526,31 @@ def _fit_win32_cmdline_structured(
     adapter: Any | None = None,
     mandatory_blocks: list[str] | None = None,
     prompt_sections: PromptSections | None = None,
+    read_only: bool = False,
 ) -> tuple[list[str], str, int, list[int] | None]:
     """Return `(argv, transmitted_prompt, actual_bytes, transmitted_mention_ids)` enforcing full mandatory blocks & atomic mentions."""
     def _mk(p_text: str) -> list[str]:
         if adapter is not None:
-            return adapter.build_argv(
-                cli, workspace=workspace, prompt=p_text,
-                model=model, effort=effort, resume_session_id=resume_session_id,
+            return _call_adapter_build_argv(
+                adapter,
+                cli,
+                workspace=workspace,
+                prompt=p_text,
+                model=model,
+                effort=effort,
+                resume_session_id=resume_session_id,
                 timeout_seconds=timeout_seconds,
+                read_only=read_only,
             )
         return build_worker_argv(
-            cli, workspace=workspace, prompt=p_text,
-            model=model, effort=effort, resume_session_id=resume_session_id,
+            cli,
+            workspace=workspace,
+            prompt=p_text,
+            model=model,
+            effort=effort,
+            resume_session_id=resume_session_id,
             timeout_seconds=timeout_seconds,
+            read_only=read_only,
         )
 
     def _cmdline_fits(p_text: str) -> bool:
@@ -495,17 +569,24 @@ def _fit_win32_cmdline_structured(
         return argv, prompt, len(prompt.encode("utf-8")), None
 
     # Fallback unstructured path (legacy direct callers): still preserve mandatory blocks without dropping hard constraints!
-    detected_mandatory: list[str] = list(mandatory_blocks or [])
-    if not detected_mandatory:
-        for sec in prompt.split("\n\n"):
-            if (
-                sec.startswith("[已拍板决定")
-                or sec.startswith("已拍板决定（必须严格遵守）:")
-                or sec.startswith("[产物验收规格]")
-                or sec.startswith("批准修改路径")
-                or sec.startswith("硬性约束:")
-                or sec.startswith("验收门禁命令")
-            ):
+    detected_mandatory: list[str] = []
+    seen_mandatory: set[str] = set()
+    for blk in (mandatory_blocks or ()):
+        if blk and blk not in seen_mandatory:
+            seen_mandatory.add(blk)
+            detected_mandatory.append(blk)
+    for sec in prompt.split("\n\n"):
+        if (
+            sec.startswith("[隔离启动目录锚点]")
+            or sec.startswith("[已拍板决定")
+            or sec.startswith("已拍板决定（必须严格遵守）:")
+            or sec.startswith("[产物验收规格]")
+            or sec.startswith("批准修改路径")
+            or sec.startswith("硬性约束:")
+            or sec.startswith("验收门禁命令")
+        ):
+            if sec not in seen_mandatory:
+                seen_mandatory.add(sec)
                 detected_mandatory.append(sec)
     mandatory_suffix = ("\n\n" + "\n\n".join(detected_mandatory)) if detected_mandatory else ""
     if mandatory_suffix:
@@ -545,6 +626,7 @@ def _fit_win32_cmdline_with_bytes(
     resume_session_id: str,
     timeout_seconds: int = 1200,
     adapter: Any | None = None,
+    read_only: bool = False,
 ) -> tuple[list[str], int]:
     argv, _, nbytes = _fit_win32_cmdline_full(
         cli,
@@ -555,6 +637,7 @@ def _fit_win32_cmdline_with_bytes(
         resume_session_id=resume_session_id,
         timeout_seconds=timeout_seconds,
         adapter=adapter,
+        read_only=read_only,
     )
     return argv, nbytes
 
@@ -569,6 +652,7 @@ def _fit_win32_cmdline(
     resume_session_id: str,
     timeout_seconds: int = 1200,
     adapter: Any | None = None,
+    read_only: bool = False,
 ) -> list[str]:
     argv, _ = _fit_win32_cmdline_with_bytes(
         cli,
@@ -579,6 +663,7 @@ def _fit_win32_cmdline(
         resume_session_id=resume_session_id,
         timeout_seconds=timeout_seconds,
         adapter=adapter,
+        read_only=read_only,
     )
     return argv
 
@@ -666,6 +751,7 @@ def run_worker_cli(
     cancel_check: Callable[[], bool] | None = None,
     adapter: Any | None = None,
     prompt_sections: PromptSections | None = None,
+    read_only: bool = False,
 ) -> WorkerRunOutcome:
     if cli is None or not cli.configured or not cli.exe:
         return WorkerRunOutcome(completed=False, reason_code="headless_launch_failed")
@@ -675,17 +761,56 @@ def run_worker_cli(
     adapter = pinned_adapter
 
     caps = adapter.capabilities
+    needs_clean_cwd = False
+    clean_cwd_hook = getattr(adapter, "needs_clean_launch_cwd", None)
+    if callable(clean_cwd_hook):
+        accepts_ro = False
+        try:
+            hk_params = inspect.signature(clean_cwd_hook).parameters
+            accepts_ro = "read_only" in hk_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in hk_params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_ro = False
+        if accepts_ro:
+            needs_clean_cwd = bool(clean_cwd_hook(workspace, read_only=bool(read_only)))
+        else:
+            needs_clean_cwd = bool(clean_cwd_hook(workspace))
+
+    target_workspace = Path(workspace).resolve() if needs_clean_cwd else workspace
+    eff_prompt = prompt
+    eff_sections = prompt_sections
+    extra_mandatory: list[str] | None = None
+    if needs_clean_cwd:
+        anchor_block = _build_isolated_cwd_anchor(target_workspace)
+        if eff_sections is not None:
+            eff_sections = PromptSections(
+                header=eff_sections.header,
+                summary_prefix=eff_sections.summary_prefix,
+                summary_body=eff_sections.summary_body,
+                mandatory_blocks=(anchor_block, *eff_sections.mandatory_blocks),
+                optional_blocks=eff_sections.optional_blocks,
+                mention_header=eff_sections.mention_header,
+                mention_items=eff_sections.mention_items,
+            )
+            eff_prompt = eff_sections.render()
+        else:
+            eff_prompt = f"{anchor_block}\n\n{prompt}" if prompt else anchor_block
+            extra_mandatory = [anchor_block]
+
     try:
         argv, transmitted_prompt, actual_prompt_bytes, transmitted_mention_ids = _fit_win32_cmdline_structured(
             cli,
-            workspace=workspace,
-            prompt=prompt,
+            workspace=target_workspace,
+            prompt=eff_prompt,
             model=model,
             effort=effort,
             resume_session_id=resume_session_id,
             timeout_seconds=timeout_seconds,
             adapter=adapter,
-            prompt_sections=prompt_sections,
+            mandatory_blocks=extra_mandatory,
+            prompt_sections=eff_sections,
+            read_only=bool(read_only),
         )
     except PromptBudgetExceededError as exc:
         return WorkerRunOutcome(
@@ -693,7 +818,7 @@ def run_worker_cli(
             reason_code="prompt_budget_exceeded",
             summary=str(exc),
             forward_bytes=0,
-            attempted_forward_bytes=len(prompt.encode("utf-8")),
+            attempted_forward_bytes=len(eff_prompt.encode("utf-8")),
             transmitted_prompt="",
             transmitted_mention_ids=[],
         )
@@ -823,119 +948,146 @@ def run_worker_cli(
         env = dict(env)
     env["TEAMUP_RUN_TOKEN"] = run_token
 
-    if on_proc_meta is not None:
-        last_launch_err: Exception | None = None
-        launch_saved = False
-        for _attempt in range(3):
+    isolated_cwd: Path | None = None
+    launch_cwd = target_workspace
+    if needs_clean_cwd:
+        isolated_cwd = Path(tempfile.mkdtemp(prefix="teamup-cwd-")).resolve()
+        if os.name != "nt":
             try:
-                on_proc_meta({
-                    "state": "launching",
-                    "runToken": run_token,
-                    "workspace": str(workspace),
-                    "phase": "worker",
-                })
-                launch_saved = True
-                break
-            except Exception as exc:
-                last_launch_err = exc
-                if getattr(exc, "code", "") == "dispatch_already_cancelled":
-                    break
-                time.sleep(0.05)
-        if not launch_saved:
-            raise JobLaunchUnstarted(
-                f"failed to persist pre-launch worker state before spawn: {last_launch_err}"
-            ) from last_launch_err
+                os.chmod(isolated_cwd, 0o700)
+            except OSError:
+                pass
+        launch_cwd = isolated_cwd
 
-    def _progress_cb(info: dict[str, Any]) -> None:
-        if info.get("pid") and not pid_reported["done"]:
-            pid_val = int(info["pid"])
-            pgid_val = int(info["pgid"]) if info.get("pgid") else (pid_val if os.name != "nt" else None)
-            meta_payload: dict[str, Any] = {
-                "state": "running",
-                "pid": pid_val,
-                "pgid": pgid_val,
-                "sid": pgid_val,
-                "runToken": str(info.get("runToken") or run_token),
-                "workspace": str(workspace),
-                "phase": "worker",
-                "transmittedPrompt": transmitted_prompt,
-                **({"transmittedMentionIds": list(transmitted_mention_ids)} if transmitted_mention_ids is not None else {}),
-            }
-            if info.get("startTicks") is not None:
-                meta_payload["startTicks"] = int(info["startTicks"])
+    def _meta_workspace_fields() -> dict[str, Any]:
+        if isolated_cwd is not None:
+            return {"workspace": str(launch_cwd), "targetWorkspace": str(target_workspace)}
+        return {"workspace": str(workspace)}
+
+    drain_unverified = False
+    try:
+        if on_proc_meta is not None:
+            last_launch_err: Exception | None = None
+            launch_saved = False
+            for _attempt in range(3):
+                try:
+                    on_proc_meta({
+                        "state": "launching",
+                        "runToken": run_token,
+                        **_meta_workspace_fields(),
+                        "phase": "worker",
+                    })
+                    launch_saved = True
+                    break
+                except Exception as exc:
+                    last_launch_err = exc
+                    if getattr(exc, "code", "") == "dispatch_already_cancelled":
+                        break
+                    time.sleep(0.05)
+            if not launch_saved:
+                raise JobLaunchUnstarted(
+                    f"failed to persist pre-launch worker state before spawn: {last_launch_err}"
+                ) from last_launch_err
+
+        def _progress_cb(info: dict[str, Any]) -> None:
+            if info.get("pid") and not pid_reported["done"]:
+                pid_val = int(info["pid"])
+                pgid_val = int(info["pgid"]) if info.get("pgid") else (pid_val if os.name != "nt" else None)
+                meta_payload: dict[str, Any] = {
+                    "state": "running",
+                    "pid": pid_val,
+                    "pgid": pgid_val,
+                    "sid": pgid_val,
+                    "runToken": str(info.get("runToken") or run_token),
+                    **_meta_workspace_fields(),
+                    "phase": "worker",
+                    "transmittedPrompt": transmitted_prompt,
+                    **({"transmittedMentionIds": list(transmitted_mention_ids)} if transmitted_mention_ids is not None else {}),
+                }
+                if info.get("startTicks") is not None:
+                    meta_payload["startTicks"] = int(info["startTicks"])
+                if on_proc_meta is not None:
+                    try:
+                        on_proc_meta(meta_payload)
+                        pid_reported["done"] = True
+                    except Exception:
+                        # Leave pid_reported["done"] = False so subsequent ticks retry atomic registration
+                        pass
+                elif on_pid is not None:
+                    try:
+                        on_pid(pid_val)
+                        pid_reported["done"] = True
+                    except Exception:
+                        pass
+                else:
+                    pid_reported["done"] = True
+            last_stats["cpu"] = round(float(info.get("cpuSeconds") or last_stats["cpu"]), 1)
+            last_stats["bytes"] = int(info.get("outputBytes") or last_stats["bytes"])
+            last_stats["fs"] = int(info.get("fsChanges") or last_stats["fs"])
+            if on_progress:
+                with activity_lock:
+                    act_snap = dict(live_activity)
+                on_progress({
+                    "elapsedSec": round(time.monotonic() - started, 1),
+                    "cpuSeconds": last_stats["cpu"],
+                    "outputBytes": last_stats["bytes"],
+                    "fsChanges": last_stats["fs"],
+                    "lastActivityAt": info.get("lastActivityAt"),
+                    "lastTool": act_snap.get("currentAction") or info.get("lastTool") or "",
+                    "phase": act_snap.get("phase") or "thinking",
+                    "currentAction": act_snap.get("currentAction") or "",
+                    "toolCallCount": int(act_snap.get("toolCallCount") or 0),
+                    "lastEventAt": act_snap.get("lastEventAt"),
+                })
+
+        try:
+            res = run_headless_process(
+                argv,
+                launch_cwd,
+                timeout=max(60, int(timeout_seconds)),
+                stall_timeout=int(caps.stall_timeout_sec),
+                no_fs_change_timeout=None,
+                output_limit=out_limit,
+                env=env,
+                use_default_desktop=bool(caps.use_default_desktop),
+                ignore_stderr_activity=bool(caps.ignore_stderr_activity),
+                is_waiting_background=lambda: waiting_bg[0],
+                on_output=_output_cb,
+                on_progress=_progress_cb,
+                cancelled=_cancelled,
+            )
+        except JobLaunchUnstarted:
             if on_proc_meta is not None:
                 try:
-                    on_proc_meta(meta_payload)
-                    pid_reported["done"] = True
-                except Exception:
-                    # Leave pid_reported["done"] = False so subsequent ticks retry atomic registration
-                    pass
-            elif on_pid is not None:
-                try:
-                    on_pid(pid_val)
-                    pid_reported["done"] = True
+                    on_proc_meta({
+                        "state": "drained",
+                        "runToken": run_token,
+                        **_meta_workspace_fields(),
+                        "phase": "worker",
+                    })
                 except Exception:
                     pass
-            else:
-                pid_reported["done"] = True
-        last_stats["cpu"] = round(float(info.get("cpuSeconds") or last_stats["cpu"]), 1)
-        last_stats["bytes"] = int(info.get("outputBytes") or last_stats["bytes"])
-        last_stats["fs"] = int(info.get("fsChanges") or last_stats["fs"])
-        if on_progress:
-            with activity_lock:
-                act_snap = dict(live_activity)
-            on_progress({
-                "elapsedSec": round(time.monotonic() - started, 1),
-                "cpuSeconds": last_stats["cpu"],
-                "outputBytes": last_stats["bytes"],
-                "fsChanges": last_stats["fs"],
-                "lastActivityAt": info.get("lastActivityAt"),
-                "lastTool": act_snap.get("currentAction") or info.get("lastTool") or "",
-                "phase": act_snap.get("phase") or "thinking",
-                "currentAction": act_snap.get("currentAction") or "",
-                "toolCallCount": int(act_snap.get("toolCallCount") or 0),
-                "lastEventAt": act_snap.get("lastEventAt"),
-            })
+            raise
+        except JobDrainUnverified:
+            drain_unverified = True
+            raise
 
-    try:
-        res = run_headless_process(
-            argv,
-            workspace,
-            timeout=max(60, int(timeout_seconds)),
-            stall_timeout=int(caps.stall_timeout_sec),
-            no_fs_change_timeout=None,
-            output_limit=out_limit,
-            env=env,
-            use_default_desktop=bool(caps.use_default_desktop),
-            ignore_stderr_activity=bool(caps.ignore_stderr_activity),
-            is_waiting_background=lambda: waiting_bg[0],
-            on_output=_output_cb,
-            on_progress=_progress_cb,
-            cancelled=_cancelled,
-        )
-    except JobLaunchUnstarted:
         if on_proc_meta is not None:
             try:
                 on_proc_meta({
                     "state": "drained",
                     "runToken": run_token,
-                    "workspace": str(workspace),
+                    **_meta_workspace_fields(),
                     "phase": "worker",
                 })
             except Exception:
                 pass
-        raise
-
-    if on_proc_meta is not None:
-        try:
-            on_proc_meta({
-                "state": "drained",
-                "runToken": run_token,
-                "workspace": str(workspace),
-                "phase": "worker",
-            })
-        except Exception:
-            pass
+    finally:
+        if isolated_cwd is not None and not drain_unverified:
+            try:
+                safe_remove_tree_no_follow(isolated_cwd)
+            except Exception:
+                pass
 
     early_stopped = res.status == "cancelled" and early_stop_requested["done"]
     status = "exited" if early_stopped else res.status

@@ -14,6 +14,7 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -32,7 +33,7 @@ from .advisor import (
 )
 from .quota_bridge import QuotaAndModelBridge
 from .review_committee import run_review_committee, select_review_roles, should_auto_review_turbo
-from .runtime import RuntimeAdapter, WorktreeHandle, _run_git, _strip_dot_slash
+from .runtime import RuntimeAdapter, WorktreeHandle, _run_git, _strip_dot_slash, safe_remove_tree_no_follow
 from .store import StoreError, TeamUpStore
 from .telemetry import record_telemetry_event
 from .workers import (
@@ -407,6 +408,34 @@ def drain_orphaned_dispatch_process(item: dict[str, Any]) -> tuple[bool, list[in
     return False, []
 
 
+def _cleanup_orphaned_isolated_cwd(item: dict[str, Any]) -> None:
+    """Remove an orphaned `teamup-cwd-*` temp launch dir ONLY after orphan process drain is verified."""
+    proc_meta = item.get("procMeta")
+    if isinstance(proc_meta, str) and proc_meta.strip():
+        try:
+            proc_meta = json.loads(proc_meta)
+        except ValueError:
+            proc_meta = None
+    if not isinstance(proc_meta, dict):
+        return
+    if not str(proc_meta.get("targetWorkspace") or "").strip():
+        return
+    ws_raw = str(proc_meta.get("workspace") or "").strip()
+    if not ws_raw:
+        return
+    try:
+        ws_path = Path(ws_raw)
+        if not ws_path.name.startswith("teamup-cwd-") or ws_path.is_symlink():
+            return
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        if ws_path.resolve().parent != tmp_root:
+            return
+        if ws_path.is_dir():
+            safe_remove_tree_no_follow(ws_path)
+    except OSError:
+        return
+
+
 class DispatchScheduler:
     """Pulls DAG-ready cards from TeamUpStore and executes them concurrently across free roles."""
 
@@ -452,6 +481,7 @@ class DispatchScheduler:
             _has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _wr_params.values())
             self._worker_runner_accepts_adapter = "adapter" in _wr_params or _has_var_kw
             self._worker_runner_accepts_prompt_sections = "prompt_sections" in _wr_params or _has_var_kw
+            self._worker_runner_accepts_read_only = "read_only" in _wr_params or _has_var_kw
             _on_pid_param = _wr_params.get("on_pid")
             _has_explicit_on_pid = _on_pid_param is not None
             _requires_on_pid = (
@@ -470,6 +500,7 @@ class DispatchScheduler:
         except (TypeError, ValueError):
             self._worker_runner_accepts_adapter = False
             self._worker_runner_accepts_prompt_sections = False
+            self._worker_runner_accepts_read_only = False
             self._worker_runner_accepts_proc_meta = False
             self._worker_runner_requires_on_pid = False
         self._advisor_runner = advisor_runner or run_advisor_consult
@@ -815,6 +846,8 @@ class DispatchScheduler:
             drained, killed = drain_orphaned_dispatch_process(item)
             if not drained:
                 unverified_dispatch_ids.add(str(item.get("dispatchId") or ""))
+            else:
+                _cleanup_orphaned_isolated_cwd(item)
             return drained, killed
 
         self.store.recover_orphaned_dispatches(
@@ -1261,6 +1294,8 @@ class DispatchScheduler:
                     runner_kwargs_nc["adapter"] = adapter_snap
                 if self._worker_runner_accepts_prompt_sections:
                     runner_kwargs_nc["prompt_sections"] = non_code_sections
+                if self._worker_runner_accepts_read_only:
+                    runner_kwargs_nc["read_only"] = artifact_type in ("consult", "research")
                 outcome = self._worker_runner(cli, **runner_kwargs_nc)
                 last_outcome = outcome
                 # Confirm mention delivery ONLY if worker actually launched AND ONLY for mentions surviving intact!
@@ -1585,6 +1620,8 @@ class DispatchScheduler:
                     runner_kwargs["adapter"] = adapter_snap
                 if self._worker_runner_accepts_prompt_sections:
                     runner_kwargs["prompt_sections"] = code_sections
+                if self._worker_runner_accepts_read_only:
+                    runner_kwargs["read_only"] = False
                 outcome = self._worker_runner(cli, **runner_kwargs)
                 last_outcome = outcome
                 if outcome.reason_code not in ("headless_launch_failed", "prompt_budget_exceeded") and not self._is_cancelled(dispatch_id, cancel_ev):

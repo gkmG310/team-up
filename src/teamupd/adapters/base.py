@@ -1065,6 +1065,10 @@ class CliAdapter:
     ) -> dict[str, str]:
         return dict(base_env)
 
+    def needs_clean_launch_cwd(self, workspace: Path, *, read_only: bool = False) -> bool:
+        """Return True when launching in `workspace` risks loading repo-local bootstrap config (e.g. `.env`)."""
+        return False
+
     def build_argv(
         self,
         cli: HostCliInfo,
@@ -1075,6 +1079,7 @@ class CliAdapter:
         effort: str | None = None,
         resume_session_id: str = "",
         timeout_seconds: int = 1200,
+        read_only: bool = False,
     ) -> list[str]:
         raise NotImplementedError(f"{self.__class__.__name__}.build_argv not implemented")
 
