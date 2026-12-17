@@ -35,6 +35,7 @@ from .quota_bridge import QuotaAndModelBridge
 from .runtime import LocalWorktreeRuntime, MicroVMRuntime
 from .scheduler import DispatchScheduler
 from .server import TeamUpApp, TeamUpHTTPServer
+from .sound_notify import SystemSoundNotifier
 from .store import TeamUpStore, utcnow
 
 
@@ -237,6 +238,7 @@ def run_daemon(
     mutex = None if skip_mutex else _acquire_single_instance_mutex(lock_dir=mutex_dir)
     scheduler: DispatchScheduler | None = None
     httpd: TeamUpHTTPServer | None = None
+    sound_notifier: SystemSoundNotifier | None = None
     try:
         incarnation_id = uuid.uuid4().hex
         cli_token = secrets.token_hex(32)
@@ -259,6 +261,7 @@ def run_daemon(
             quota_bridge=quota_bridge,
             incarnation_id=incarnation_id,
         )
+        sound_notifier = SystemSoundNotifier.from_env()
         app = TeamUpApp(
             store=store,
             runtime=runtime,
@@ -267,6 +270,7 @@ def run_daemon(
             static_dir=static_dir,
             port=port,
             cli_token=cli_token,
+            sound_notifier=sound_notifier,
         )
         httpd = TeamUpHTTPServer(("127.0.0.1", int(port)), app)
 
@@ -293,6 +297,8 @@ def run_daemon(
             scheduler.stop()
         if httpd is not None:
             httpd.server_close()
+        if sound_notifier is not None:
+            sound_notifier.close()
         _close_mutex(mutex)
     return 0
 

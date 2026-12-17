@@ -39,6 +39,7 @@ from .review_committee import (
 )
 from .runtime import RuntimeAdapter, _path_within_allowed
 from .scheduler import DispatchScheduler, drain_orphaned_dispatch_process
+from .sound_notify import SystemSoundNotifier
 from .store import DEFAULT_PER_ROLE_CONCURRENCY, StoreError, TeamUpStore, utcnow
 from .telemetry import build_telemetry_summary, build_usage_ledger, record_telemetry_event, render_telemetry_report
 from trisession import lead_router
@@ -158,6 +159,7 @@ class TeamUpApp:
         lead_discusser: Any = None,
         lead_synthesizer: Any = None,
         lead_request_budget_sec: float = 110.0,
+        sound_notifier: SystemSoundNotifier | None = None,
     ) -> None:
         self.store = store
         self.runtime = runtime
@@ -168,7 +170,8 @@ class TeamUpApp:
         self.cli_token = cli_token or secrets.token_hex(32)
         self.server_epoch = f"ep-{os.getpid()}-{uuid.uuid4().hex[:12]}"
         self.broadcaster = EventBroadcaster()
-        self.store._on_event = self.broadcaster.notify
+        self.sound_notifier = sound_notifier
+        self.store._on_event = self._on_store_event
         self.store._on_live_progress = self.broadcaster.notify_live_progress
         self.enable_local_lead_cli = bool(enable_local_lead_cli)
         self.lead_discusser = lead_discusser
@@ -182,6 +185,15 @@ class TeamUpApp:
         self._lead_cli_pins_cache: dict[str, tuple[str, int, int, str]] = {}
         self._inflight_propose_lock = threading.Lock()
         self._inflight_propose: dict[str, set[object]] = {}
+
+    def _on_store_event(self, ev: dict[str, Any]) -> None:
+        self.broadcaster.notify(ev)
+        notifier = self.sound_notifier
+        if notifier is not None:
+            try:
+                notifier.on_event(ev)
+            except Exception:
+                pass
 
     def evict_idle_session_gens_locked(self, protected_key: tuple[str, str, str, str, str] | None = None, max_entries: int = 128) -> None:
         """Bound _lead_session_gen while preserving every key with an in-flight discuss turn."""
@@ -420,6 +432,11 @@ class TeamUpApp:
                     "wired": True,
                     "wiredToProduction": True,
                     "mode": "browser_notification",
+                    "systemSound": (
+                        self.sound_notifier.status()
+                        if self.sound_notifier is not None
+                        else {"enabled": False, "supported": os.name == "nt", "mode": "system_sound"}
+                    ),
                 },
                 "leadDiscuss": {
                     "wired": True,

@@ -1,0 +1,224 @@
+"""Native system sound notifications for Team Up daemon events.
+
+Two semantic cues only:
+- ``ready``: a task reached ``ready_to_accept`` (work finished, awaiting human acceptance).
+- ``attention``: human intervention required (run failed, strict approval pending,
+  review blocked, turbo auto-accept conflict).
+
+Playback is strictly asynchronous: ``on_event`` only classifies, debounces, and
+signals a single daemon worker thread holding one latest-pending slot, so the
+SQLite event callback thread is never blocked and playback errors never escape.
+"""
+from __future__ import annotations
+
+import os
+import threading
+import time
+from typing import Any, Callable, Mapping
+
+try:  # pragma: no cover - only importable on Windows
+    import winsound  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    winsound = None  # type: ignore[assignment]
+
+SOUND_CATEGORIES = ("ready", "attention")
+
+_ENV_VAR = "TEAMUP_SOUND_NOTIFY"
+_DISABLED_VALUES = frozenset({"0", "false", "off", "no"})
+
+
+def _env_enabled(env: Mapping[str, str] | None) -> bool:
+    source: Mapping[str, str] = os.environ if env is None else env
+    raw = source.get(_ENV_VAR)
+    if raw is None:
+        return True
+    return str(raw).strip().lower() not in _DISABLED_VALUES
+
+
+def classify_sound_event(ev: dict[str, Any]) -> str | None:
+    """Map a persisted store event to ``"ready"``, ``"attention"``, or ``None`` (silent)."""
+    if not isinstance(ev, dict):
+        return None
+    kind = str(ev.get("kind") or "")
+    meta_raw = ev.get("meta")
+    meta = meta_raw if isinstance(meta_raw, dict) else {}
+    if kind == "review_blocked":
+        return "attention"
+    if kind == "lead_plan" and meta.get("status") == "pending_approval":
+        return "attention"
+    if kind == "workbench_sync":
+        status = meta.get("status")
+        if status == "ready_to_accept":
+            return "ready"
+        if status == "failed":
+            return "attention"
+        if bool(meta.get("autoAcceptError")):
+            return "attention"
+    return None
+
+
+def _event_task_key(ev: dict[str, Any]) -> str:
+    for key in ("taskId", "taskRef"):
+        val = ev.get(key)
+        if val:
+            return str(val)
+    meta = ev.get("meta")
+    if isinstance(meta, dict):
+        for key in ("taskRef", "taskId"):
+            val = meta.get(key)
+            if val:
+                return str(val)
+    val = ev.get("projectId")
+    return str(val) if val else ""
+
+
+def _play_windows(category: str) -> None:
+    """Play a built-in Windows system sound asynchronously; fall back to MessageBeep."""
+    mod = winsound
+    if mod is None:
+        try:  # pragma: no cover - defensive fallback
+            import winsound as _winsound  # type: ignore[import-not-found]
+
+            mod = _winsound
+        except Exception:
+            return
+    if category == "ready":
+        alias, fallback_attr = "SystemAsterisk", "MB_ICONASTERISK"
+    else:
+        alias, fallback_attr = "SystemExclamation", "MB_ICONEXCLAMATION"
+    try:
+        flags = int(mod.SND_ALIAS) | int(mod.SND_ASYNC) | int(mod.SND_NODEFAULT)
+        mod.PlaySound(alias, flags)
+    except Exception:
+        try:
+            fallback = getattr(mod, fallback_attr, getattr(mod, "MB_OK", 0))
+            mod.MessageBeep(fallback)
+        except Exception:
+            pass
+
+
+class SystemSoundNotifier:
+    """Debounced, non-blocking native system sound notifier."""
+
+    def __init__(
+        self,
+        *,
+        player: Callable[[str], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        cooldown_sec: float = 3.0,
+        min_interval_sec: float = 0.8,
+        enabled: bool | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
+        self._clock = clock
+        self._cooldown_sec = max(0.0, float(cooldown_sec))
+        self._min_interval_sec = max(0.0, float(min_interval_sec))
+        if player is not None:
+            self._player: Callable[[str], None] | None = player
+            self._supported = True
+        elif os.name == "nt":
+            self._player = _play_windows
+            self._supported = True
+        else:
+            self._player = None
+            self._supported = False
+        self._enabled = _env_enabled(env) if enabled is None else bool(enabled)
+        self._cond = threading.Condition()
+        self._closed = False
+        self._worker: threading.Thread | None = None
+        self._pending: str | None = None
+        self._last_by_key: dict[tuple[str, str], float] = {}
+        self._last_global: float | None = None
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        player: Callable[[str], None] | None = None,
+        cooldown_sec: float = 3.0,
+        min_interval_sec: float = 0.8,
+        env: Mapping[str, str] | None = None,
+    ) -> "SystemSoundNotifier":
+        return cls(
+            player=player,
+            clock=clock,
+            cooldown_sec=cooldown_sec,
+            min_interval_sec=min_interval_sec,
+            env=env,
+        )
+
+    def status(self) -> dict[str, Any]:
+        with self._cond:
+            closed = self._closed
+        return {
+            "enabled": bool(self._enabled and not closed),
+            "supported": bool(self._supported),
+            "mode": "system_sound",
+            "triggers": list(SOUND_CATEGORIES),
+        }
+
+    def on_event(self, ev: dict[str, Any]) -> None:
+        """Classify, debounce, and enqueue playback without blocking the caller."""
+        category = classify_sound_event(ev)
+        if category is None:
+            return
+        if not self._enabled or not self._supported:
+            return
+        task_key = _event_task_key(ev)
+        now = float(self._clock())
+        with self._cond:
+            if self._closed:
+                return
+            key = (category, task_key)
+            last_key = self._last_by_key.get(key)
+            if last_key is not None and (now - last_key) < self._cooldown_sec:
+                return
+            if self._last_global is not None and (now - self._last_global) < self._min_interval_sec:
+                if category == "attention" and self._pending == "ready":
+                    self._pending = "attention"
+                    self._last_by_key[key] = now
+                    self._cond.notify_all()
+                return
+            if len(self._last_by_key) > 512:
+                self._last_by_key = {
+                    k: ts for k, ts in self._last_by_key.items() if (now - ts) < self._cooldown_sec
+                }
+                if len(self._last_by_key) > 512:
+                    newest = sorted(self._last_by_key.items(), key=lambda item: item[1], reverse=True)[:512]
+                    self._last_by_key = dict(newest)
+            self._last_by_key[key] = now
+            self._last_global = now
+            self._pending = category
+            if self._worker is None or not self._worker.is_alive():
+                worker = threading.Thread(target=self._run, name="teamupd-sound-notify", daemon=True)
+                self._worker = worker
+                worker.start()
+            self._cond.notify_all()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while self._pending is None and not self._closed:
+                    self._cond.wait()
+                if self._closed:
+                    return
+                category = self._pending
+                self._pending = None
+            player = self._player
+            if player is None:
+                continue
+            try:
+                player(category)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        """Wake and stop the worker thread; idempotent."""
+        with self._cond:
+            self._closed = True
+            self._pending = None
+            worker = self._worker
+            self._cond.notify_all()
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=1.0)
