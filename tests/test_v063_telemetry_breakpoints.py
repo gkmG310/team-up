@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -20,7 +21,14 @@ from teamupd.telemetry import (
     record_telemetry_event,
     render_telemetry_report,
 )
-from teamupd.workers import _classify_provider_streams, _split_stream_lines
+from teamupd.workers import (
+    _classify_provider_streams,
+    _is_non_error_log_line,
+    _iter_stream_frames,
+    _redacted_stream_tail,
+    _split_stream_lines,
+    is_quota_signal_in_tails,
+)
 
 
 class TelemetryBreakpointTests(unittest.TestCase):
@@ -375,6 +383,52 @@ class TelemetryBreakpointTests(unittest.TestCase):
         host = self._hosts(self._summary())["opencode"]
         self.assertEqual(host["quotaCount"], 1)
         self.assertEqual(host["blockedCount"], 1)
+
+    def test_codex_r6_multiline_history_and_warning_filter_parity(self):
+        pretty_429 = json.dumps({"type": "error", "status": 429, "message": "busy"}, indent=2)
+        pretty_tool = json.dumps({
+            "type": "tool_result", "status": "failed", "result": "HTTP 429 Too Many Requests",
+        }, indent=2)
+        self.assertTrue(is_quota_signal_in_tails("", pretty_429))
+        self.assertFalse(is_quota_signal_in_tails("", pretty_tool))
+        self.assertFalse(is_quota_signal_in_tails("", "[WARN] HTTP 429 retry hint ignored"))
+        self.assertFalse(is_quota_signal_in_tails("", "Info: HTTP 429 retry hint ignored"))
+        self.assertTrue(is_quota_signal_in_tails("", "Info: HTTP 429 retry hint ignored\nHTTP 429 Too Many Requests"))
+
+        for line in ("warn: hint", "WARNING hint", "[Info] hint", " [DEBUG] hint ", "trace: hint"):
+            with self.subTest(line=line):
+                self.assertTrue(_is_non_error_log_line(line))
+        for line in ("[ERROR] HTTP 401 Unauthorized", "Error: HTTP 401", "HTTP 429 Too Many Requests"):
+            with self.subTest(line=line):
+                self.assertFalse(_is_non_error_log_line(line))
+        _events, plain = _split_stream_lines("[WARN] HTTP 429\nInfo: HTTP 429\nHTTP 401 Unauthorized")
+        self.assertEqual(plain, ["HTTP 401 Unauthorized"])
+
+    def test_codex_r6_bounded_large_frames_and_jsonl_tail_smoke(self):
+        oversized = "[\n" + "\n".join(
+            json.dumps({"value": f"FIXTURE_{idx}"}) for idx in range(1000)
+        ) + "\n]"
+        frames = list(_iter_stream_frames(oversized))
+        self.assertEqual(frames, [("unparseable", None, False)])
+        tail = _redacted_stream_tail(oversized.encode())
+        self.assertEqual(tail, "[unparseable JSON diagnostic omitted]")
+        self.assertNotIn("FIXTURE_", tail)
+
+        jsonl = "\n".join(
+            json.dumps({"type": "text", "text": f"line-{idx}"}) for idx in range(10000)
+        ).encode()
+        started = time.monotonic()
+        tail = _redacted_stream_tail(jsonl)
+        jsonl_elapsed = time.monotonic() - started
+        self.assertIn("line-9999", tail)
+        self.assertLessEqual(len(tail), 3072)
+        self.assertLess(jsonl_elapsed, 3.0)
+
+        started = time.monotonic()
+        long_tail = _redacted_stream_tail(b"x" * (2 * 1024 * 1024))
+        long_elapsed = time.monotonic() - started
+        self.assertLessEqual(len(long_tail), 3072)
+        self.assertLess(long_elapsed, 3.0)
 
 
 if __name__ == "__main__":

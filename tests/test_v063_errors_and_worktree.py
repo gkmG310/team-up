@@ -350,6 +350,55 @@ class WorkerErrorTests(unittest.TestCase):
         out = self.run_cli(b"HTTP 401", b"HTTP 429 Too Many Requests", exit_code=1)
         self.assertEqual(out.reason_code, "headless_auth_failed")
 
+    def test_codex_r6_aligned_parent_json_and_unified_warning_filters(self):
+        blocks = (
+            b'{"credentials":[\n{"value":"FIXTURE_123"}\n]}',
+            b'{\n"credentials":{\n"value":"FIXTURE_123"}\n}',
+        )
+        for block in blocks:
+            with self.subTest(aligned_json=block):
+                out = self.run_cli(stderr=block, exit_code=1)
+                self.assertNotIn("FIXTURE_123", out.stderr_tail)
+                self.assertNotIn("FIXTURE_123", out.summary)
+                self.assertNotIn("]}", out.summary)
+                self.assertIn("[SECRET_REDACTED]", out.stderr_tail)
+
+        for warning in (
+            b"[WARN] HTTP 429 retry hint ignored",
+            b" [warning] HTTP 429 retry hint ignored ",
+            b"Info: HTTP 429 retry hint ignored",
+            b"debug HTTP 429 retry hint ignored",
+            b"TRACE: HTTP 429 retry hint ignored",
+        ):
+            with self.subTest(warning=warning):
+                out = self.run_cli(stderr=warning, exit_code=0)
+                self.assertTrue(out.completed)
+                self.assertEqual(out.reason_code, "completed")
+
+        out = self.run_cli(stderr=b"Info: HTTP 429 retry hint ignored\nHTTP 401 Unauthorized", exit_code=1)
+        self.assertEqual(out.reason_code, "headless_auth_failed")
+        self.assertEqual(out.summary, "认证或凭据失效：HTTP 401 Unauthorized")
+        out = self.run_cli(stderr=b"[ERROR] HTTP 401 Unauthorized", exit_code=0)
+        self.assertFalse(out.completed)
+        self.assertEqual(out.reason_code, "headless_auth_failed")
+
+    def test_codex_r6_multiline_errors_and_tool_result_zero_exit(self):
+        for status, expected in ((429, "headless_quota_exceeded"), (401, "headless_auth_failed"), (403, "headless_auth_failed")):
+            with self.subTest(status=status):
+                event = json.dumps({"type": "error", "status": status, "message": "busy"}, indent=2).encode()
+                out = self.run_cli(stderr=event, exit_code=0)
+                self.assertFalse(out.completed)
+                self.assertEqual(out.reason_code, expected)
+
+        tool_event = json.dumps({
+            "type": "tool_result", "status": "failed", "result": "HTTP 429 Too Many Requests",
+        }, indent=2).encode()
+        out_ok = self.run_cli(stderr=tool_event, exit_code=0)
+        self.assertTrue(out_ok.completed)
+        out_failed = self.run_cli(stderr=tool_event, exit_code=1)
+        self.assertEqual(out_failed.reason_code, "headless_cli_exit_1")
+        self.assertNotIn("HTTP 429", out_failed.summary)
+
 
 class DispatchErrorTests(unittest.TestCase):
     def setUp(self):
@@ -637,6 +686,12 @@ class DispatchErrorTests(unittest.TestCase):
         self.assertEqual(out_trunc.reason_code, "headless_quota_exceeded")
         self.assertIn('"status": 429', out_trunc.stderr_tail)
 
+        # Truncated sensitive parent followed by untyped child dict must NOT leak child secret
+        trunc_sensitive_child = b'{"credentials":[\n{"value":"FIXTURE_CHILD_TRUNC"}'
+        out_child_trunc = WorkerErrorTests().run_cli(stderr=trunc_sensitive_child, exit_code=1)
+        self.assertNotIn("FIXTURE_CHILD_TRUNC", out_child_trunc.stderr_tail)
+        self.assertNotIn("FIXTURE_CHILD_TRUNC", out_child_trunc.summary)
+
         # Plain bracketed log line `[ERROR] HTTP 401 Unauthorized` stays intact (not mistaken for unparseable JSON array)
         out_bracket = WorkerErrorTests().run_cli(stderr=b"[ERROR] HTTP 401 Unauthorized", exit_code=1)
         self.assertEqual(out_bracket.reason_code, "headless_auth_failed")
@@ -678,6 +733,59 @@ class DispatchErrorTests(unittest.TestCase):
         ok_stdout = json.dumps({"type": "step_finish", "part": {"type": "step-finish", "reason": "stop"}}).encode()
         out_ok = WorkerErrorTests().run_cli(stdout=ok_stdout, stderr=b"HTTP 429 Too Many Requests", exit_code=0)
         self.assertTrue(out_ok.completed)
+
+    def test_codex_r6_cross_frame_error_message_redaction_everywhere(self):
+        for first_type in ("text", "error"):
+            for closed in (False, True):
+                with self.subTest(first_type=first_type, closed=closed):
+                    frames = [
+                        {"type": first_type, "message": "-----BEGIN PRIVATE KEY-----"},
+                        {"type": "error", "message": "FIXTURE_123"},
+                    ]
+                    if closed:
+                        frames.append({"type": "text", "message": "-----END PRIVATE KEY-----"})
+                    stream = "\n".join(json.dumps(frame) for frame in frames).encode()
+                    self.runner.side_effect = lambda *a, _stream=stream, **kw: WorkerErrorTests().run_cli(
+                        stderr=_stream, exit_code=1,
+                    )
+                    job = self.claim()
+                    self.scheduler._execute_job(job, threading.Event())
+                    with self.store._read() as conn:
+                        row = conn.execute(
+                            "SELECT summary, stats_json FROM dispatches WHERE dispatch_id=?",
+                            (job["dispatchId"],),
+                        ).fetchone()
+                    inspect_blob = json.dumps(self.store.get_run_inspect(job["taskRef"]), ensure_ascii=False)
+                    error_detail = self.blocked_meta(job)["errorDetail"]
+                    for blob in (row["summary"], row["stats_json"], inspect_blob, error_detail):
+                        self.assertNotIn("FIXTURE_123", blob)
+                    self.assertIn("[SECRET_REDACTED]", row["summary"])
+                    self.assertIn("[SECRET_REDACTED]", error_detail)
+                    self.store.cancel_run(job["taskRef"])
+
+    def test_codex_r6_multiline_zero_exit_consult_and_controlled_op(self):
+        for status, expected in ((429, "headless_quota_exceeded"), (401, "headless_auth_failed"), (403, "headless_auth_failed")):
+            event = json.dumps({"type": "error", "status": status, "message": "busy"}, indent=2).encode()
+            with self.subTest(kind="consult", status=status):
+                self.runner.side_effect = lambda *a, _event=event, **kw: WorkerErrorTests().run_cli(
+                    stderr=_event, exit_code=0,
+                )
+                job = self.claim("consult", attempts=1)
+                self.scheduler._execute_job(job, threading.Event())
+                card = self.store.get_run_detail(job["taskRef"])["cards"][0]
+                self.assertEqual((card["status"], card["attempt"]), ("queued", 0))
+                self.assertEqual(card["reasonCode"], expected)
+                self.store.cancel_run(job["taskRef"])
+
+            with self.subTest(kind="controlled_op", status=status):
+                self.runner.side_effect = lambda *a, _event=event, **kw: WorkerErrorTests().run_cli(
+                    stderr=_event, exit_code=0,
+                )
+                job = self.claim("controlled_op", attempts=3)
+                self.scheduler._execute_job(job, threading.Event())
+                card = self.store.get_run_detail(job["taskRef"])["cards"][0]
+                self.assertEqual(card["status"], "blocked_non_retryable")
+                self.assertEqual(card["reasonCode"], "readback_required_before_retry")
 
     def test_quota_refunds_switches_role_and_clears_detail_on_success(self):
         job = self.claim()
