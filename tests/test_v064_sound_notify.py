@@ -656,7 +656,7 @@ class StoreAppWiringTests(unittest.TestCase):
         project = store.create_project(name="v064-turbo", workspace_path=str(repo), repo_branch="main")
 
         def _fake_worker(cli, workspace, prompt, **kw):
-            if "c2" in prompt:
+            if cli.role == "kimicode":
                 (Path(workspace) / "src" / "auth.py").write_text(
                     "def check_token(t: str) -> bool:\n    return len(t) > 5\n", encoding="utf-8",
                 )
