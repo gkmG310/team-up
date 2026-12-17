@@ -491,6 +491,53 @@ class TelemetryBreakpointTests(unittest.TestCase):
         })
         self.assertFalse(is_quota_signal_in_tails(retry_503, ""))
 
+    def test_codex_r10_historical_terminal_errors_override_retry_fallback(self):
+        retry_events = (
+            {
+                "type": "session.updated",
+                "payload": {
+                    "type": "model_retry_scheduled", "statusCode": 429,
+                    "retryAfterMs": 5000,
+                },
+            },
+            {"type": "model_retry_scheduled", "statusCode": 429, "retryAfterMs": 5000},
+        )
+        mixed_tails = []
+        for retry in retry_events:
+            for status in (401, 500):
+                retry_line = json.dumps(retry)
+                fatal_line = json.dumps({"type": "error", "status": status, "message": "fatal"})
+                mixed_tails.append((retry_line, fatal_line))
+                mixed_tails.append((fatal_line, retry_line))
+        mixed_tails.append((
+            "\n".join((json.dumps(retry_events[1]), json.dumps({
+                "type": "error", "status": 500, "message": "Internal Server Error",
+            }))),
+            "",
+        ))
+        for index, (stdout_tail, stderr_tail) in enumerate(mixed_tails):
+            with self.subTest(mixed=index):
+                self.assertFalse(is_quota_signal_in_tails(stdout_tail, stderr_tail))
+                self._dispatch(
+                    f"r10-terminal-{index}", "zcode", "headless_stalled",
+                    stats={"stdoutTail": stdout_tail, "stderrTail": stderr_tail, "elapsedSec": 305},
+                )
+
+        for index, retry in enumerate(retry_events):
+            line = json.dumps(retry)
+            with self.subTest(pure_retry=index):
+                self.assertTrue(is_quota_signal_in_tails(line, ""))
+                self._dispatch(
+                    f"r10-pure-retry-{index}", "zcode", "headless_stalled",
+                    stats={"stdoutTail": line, "elapsedSec": 305},
+                )
+
+        zcode = self._hosts(self._summary())["zcode"]
+        self.assertEqual(zcode["quotaCount"], 2)
+        self.assertEqual(zcode["stallCount"], len(mixed_tails))
+        self.assertEqual(zcode["timeoutCount"], len(mixed_tails))
+        self.assertEqual(zcode["topReason"], "headless_stalled")
+
     def test_codex_r6_multiline_history_and_warning_filter_parity(self):
         pretty_429 = json.dumps({"type": "error", "status": 429, "message": "busy"}, indent=2)
         pretty_tool = json.dumps({

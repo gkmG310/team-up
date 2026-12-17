@@ -37,6 +37,34 @@ class WorkerErrorTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["timeout"], 600)
         return outcome
 
+    def run_zcode_events(
+        self, events, *, split_callbacks=False, cancel_check=None,
+        force_status=None, force_exit_code=None,
+    ):
+        zcli = HostCliInfo(role="zcode", configured=True, exe="zcode", status="ready", extra={"cjs": "zcode.cjs"})
+        raw_events = [json.dumps(event).encode() + b"\n" for event in events]
+        raw = b"".join(raw_events)
+        cancelled = []
+
+        def fake_run(_argv, _workspace, **kwargs):
+            if split_callbacks:
+                for raw_event in raw_events:
+                    kwargs["on_output"]("stdout", raw_event)
+            else:
+                kwargs["on_output"]("stdout", raw)
+            cancelled.append(bool(kwargs["cancelled"]()))
+            status = force_status or ("cancelled" if cancelled[-1] else "exited")
+            exit_code = force_exit_code if force_exit_code is not None else (1 if cancelled[-1] else 0)
+            return HeadlessProcessResult(status, exit_code, raw, b"")
+
+        with patch("teamupd.workers.run_headless_process", side_effect=fake_run), \
+                patch("teamupd.workers.time.monotonic", return_value=100.0):
+            outcome = run_worker_cli(
+                zcli, workspace=Path.cwd(), prompt="test", timeout_seconds=600,
+                cancel_check=cancel_check,
+            )
+        return outcome, cancelled[-1]
+
     def test_opencode_error_before_tail_and_zero_exit(self):
         event = {"type": "error", "error": {
             "name": "GoUsageLimitError", "code": "provider.go-limit",
@@ -591,6 +619,176 @@ class WorkerErrorTests(unittest.TestCase):
         out, stopped = run_event(retry_event, cancel_check=lambda: True)
         self.assertTrue(stopped)
         self.assertEqual(out.reason_code, "task_cancelled")
+
+    def test_codex_r10_non_retry_payload_and_successful_terminal_precedence(self):
+        non_retry = {
+            "type": "session.updated",
+            "payload": {
+                "type": "model_request_started",
+                "statusCode": 429,
+                "retryAfterMs": 60000,
+            },
+        }
+        out, stopped = self.run_zcode_events([non_retry])
+        self.assertFalse(stopped)
+        self.assertNotEqual(out.reason_code, "headless_quota_exceeded")
+
+        retry = {
+            "type": "session.updated",
+            "payload": {
+                "type": "model_retry_scheduled",
+                "statusCode": 429,
+                "retryAfterMs": 60000,
+            },
+        }
+        success = {
+            "type": "result", "sessionId": "z-r10", "response": "ok",
+            "projection": {"status": "idle"},
+        }
+        for split_callbacks in (False, True):
+            with self.subTest(split_callbacks=split_callbacks):
+                out, stopped = self.run_zcode_events(
+                    [retry, success], split_callbacks=split_callbacks,
+                )
+                self.assertFalse(stopped)
+                self.assertTrue(out.completed)
+                self.assertTrue(out.parsed_completed)
+                self.assertEqual(out.reason_code, "completed")
+                self.assertEqual(out.summary, "ok")
+                self.assertNotIn("429", out.summary)
+
+        out, stopped = self.run_zcode_events([retry])
+        self.assertTrue(stopped)
+        self.assertFalse(out.completed)
+        self.assertEqual(out.reason_code, "headless_quota_exceeded")
+
+        out, stopped = self.run_zcode_events([retry], cancel_check=lambda: True)
+        self.assertTrue(stopped)
+        self.assertEqual(out.reason_code, "task_cancelled")
+
+        out, stopped = self.run_zcode_events(
+            [retry, success], force_status="exited", force_exit_code=1,
+        )
+        self.assertFalse(stopped)
+        self.assertFalse(out.completed)
+        self.assertTrue(out.parsed_completed)
+        self.assertEqual(out.exit_code, 1)
+        self.assertNotEqual(out.reason_code, "completed")
+
+        zcli = HostCliInfo(role="zcode", configured=True, exe="zcode", status="ready", extra={"cjs": "zcode.cjs"})
+        retry_raw = json.dumps(retry).encode() + b"\n"
+        success_raw = json.dumps(success).encode() + b"\n"
+
+        def fake_cancelled_with_success(_argv, _workspace, **kwargs):
+            kwargs["on_output"]("stdout", retry_raw)
+            self.assertTrue(kwargs["cancelled"]())
+            return HeadlessProcessResult("cancelled", 1, retry_raw + success_raw, b"")
+
+        with patch("teamupd.workers.run_headless_process", side_effect=fake_cancelled_with_success), \
+                patch("teamupd.workers.time.monotonic", return_value=100.0):
+            out = run_worker_cli(zcli, workspace=Path.cwd(), prompt="test", timeout_seconds=600)
+        self.assertTrue(out.completed)
+        self.assertTrue(out.parsed_completed)
+        self.assertTrue(out.early_stopped)
+        self.assertEqual(out.exit_code, 0)
+        self.assertEqual(out.reason_code, "completed")
+        self.assertEqual(out.summary, "ok")
+        self.assertNotIn("429", out.summary)
+
+        # Drain race: cancelled() fires for quota BEFORE success arrives in on_output during pipe drain.
+        def fake_cancelled_then_drained_success(_argv, _workspace, **kwargs):
+            kwargs["on_output"]("stdout", retry_raw)
+            self.assertTrue(kwargs["cancelled"]())
+            kwargs["on_output"]("stdout", success_raw)
+            return HeadlessProcessResult("cancelled", 1, retry_raw + success_raw, b"")
+
+        with patch("teamupd.workers.run_headless_process", side_effect=fake_cancelled_then_drained_success), \
+                patch("teamupd.workers.time.monotonic", return_value=100.0):
+            out_drain = run_worker_cli(zcli, workspace=Path.cwd(), prompt="test", timeout_seconds=600)
+        self.assertTrue(out_drain.completed)
+        self.assertTrue(out_drain.parsed_completed)
+        self.assertEqual(out_drain.exit_code, 0)
+        self.assertEqual(out_drain.reason_code, "completed")
+
+        # Error result must NOT revoke pending quota early-stop.
+        error_result = {"type": "result", "is_error": True, "projection": {"status": "failed"}}
+        out_err_res, stopped_err_res = self.run_zcode_events([retry, error_result])
+        self.assertTrue(stopped_err_res)
+        self.assertFalse(out_err_res.completed)
+        self.assertEqual(out_err_res.reason_code, "headless_quota_exceeded")
+
+    def test_codex_r10_top_level_retry_and_generic_error_early_stop(self):
+        events = (
+            {"type": "model_retry_scheduled", "statusCode": 429, "retryAfterMs": 60000},
+            {
+                "type": "model_retry_scheduled", "statusCode": 429, "retryAfterMs": 60000,
+                "payload": {"taskId": "Q1"},
+            },
+            {"type": "error", "statusCode": 429, "retryAfterMs": 60000},
+        )
+        for event in events:
+            with self.subTest(event=event):
+                out, stopped = self.run_zcode_events([event])
+                self.assertTrue(stopped)
+                self.assertEqual(out.reason_code, "headless_quota_exceeded")
+
+        for event in (
+            {"type": "model_retry_scheduled", "statusCode": 429, "retryAfterMs": 59999},
+            {"type": "error", "statusCode": 429, "retryAfterMs": 59999},
+        ):
+            with self.subTest(event=event):
+                _out, stopped = self.run_zcode_events([event])
+                self.assertFalse(stopped)
+
+    def test_codex_r10_terminal_errors_override_retry_fallback_across_streams(self):
+        retry_events = (
+            {
+                "type": "session.updated",
+                "payload": {
+                    "type": "model_retry_scheduled", "statusCode": 429,
+                    "retryAfterMs": 5000,
+                },
+            },
+            {"type": "model_retry_scheduled", "statusCode": 429, "retryAfterMs": 5000},
+        )
+        for retry in retry_events:
+            for status, expected in (
+                (401, "headless_auth_failed"),
+                (403, "headless_auth_failed"),
+                (500, "headless_cli_exit_1"),
+            ):
+                with self.subTest(retry_type=retry["type"], status=status):
+                    fatal = json.dumps({
+                        "type": "error", "status": status,
+                        "message": "Internal Server Error" if status == 500 else "access denied",
+                    }).encode()
+                    out = self.run_cli(json.dumps(retry).encode(), fatal)
+                    self.assertEqual(out.reason_code, expected)
+                    self.assertNotIn("429", out.summary)
+                    self.assertNotIn("5s", out.summary)
+
+        for status, expected in ((401, "headless_auth_failed"), (500, "headless_cli_exit_1")):
+            for retry in retry_events:
+                with self.subTest(swapped=True, retry_type=retry["type"], status=status):
+                    fatal = json.dumps({"type": "error", "status": status, "message": "fatal"}).encode()
+                    out = self.run_cli(fatal, json.dumps(retry).encode())
+                    self.assertEqual(out.reason_code, expected)
+                    self.assertNotIn("429", out.summary)
+                    self.assertNotIn("5s", out.summary)
+
+        same_stream = "\n".join((
+            json.dumps(retry_events[1]),
+            json.dumps({"type": "error", "status": 500, "message": "Internal Server Error"}),
+        )).encode()
+        out = self.run_cli(same_stream)
+        self.assertEqual(out.reason_code, "headless_cli_exit_1")
+        self.assertNotIn("429", out.summary)
+        self.assertNotIn("5s", out.summary)
+
+        for retry in retry_events:
+            with self.subTest(pure_retry=retry["type"]):
+                out = self.run_cli(json.dumps(retry).encode())
+                self.assertEqual(out.reason_code, "headless_quota_exceeded")
 
     def test_codex_r9_oversized_json_tracker_stack_is_depth_bounded(self):
         for depth in (8, 32, 128):

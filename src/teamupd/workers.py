@@ -1783,7 +1783,7 @@ def _extract_provider_error_info(events: list[Any]) -> dict[str, Any]:
             if status_code is not None:
                 break
 
-        is_err_event = (
+        is_err_event = ev_type != "model_retry_scheduled" and (
             bool(err_val)
             or ev_type in ("error", "turn.failed")
             or bool(ev.get("is_error"))
@@ -1802,6 +1802,7 @@ def _extract_provider_error_info(events: list[Any]) -> dict[str, Any]:
                 "message": "",
                 "semantic_text": "model_rate_limited",
                 "fallback_name": "model_rate_limited",
+                "from_retry_fallback": True,
             }
         if not is_err_event:
             continue
@@ -1839,6 +1840,7 @@ def _extract_provider_error_info(events: list[Any]) -> dict[str, Any]:
             "message": msg,
             "semantic_text": "\n".join(semantic_parts),
             "fallback_name": fallback_name,
+            "from_retry_fallback": False,
         }
         cand_strength = _provider_error_strength(cand)
         if is_quota_retry and cand_strength < 2:
@@ -1876,6 +1878,7 @@ def _extract_provider_error_info(events: list[Any]) -> dict[str, Any]:
         "message": "",
         "semantic_text": "",
         "fallback_name": "",
+        "from_retry_fallback": False,
     }
 
 
@@ -1904,56 +1907,86 @@ def _extract_retry_quota_signal(obj: dict[str, Any]) -> tuple[bool, int | None]:
         return False, None
 
     def _retry_ms(scope: dict[str, Any]) -> int | None:
-        for key in ("retryAfterMs", "retryDelayMs"):
+        for key in ("retryAfterMs", "retryDelayMs", "retry_after_ms"):
             retry_ms = _coerce_retry_ms(scope.get(key))
             if retry_ms is not None:
                 return retry_ms
         return None
 
-    def _api_retry_signal(scope: dict[str, Any]) -> tuple[bool, int | None]:
+    is_quota_retry = False
+    retry_ms: int | None = None
+
+    def _record(quota_hit: bool, scope_retry_ms: int | None) -> None:
+        nonlocal is_quota_retry, retry_ms
+        if not quota_hit:
+            return
+        is_quota_retry = True
+        if scope_retry_ms is not None and (retry_ms is None or scope_retry_ms > retry_ms):
+            retry_ms = scope_retry_ms
+
+    def _model_retry_signal(scope: dict[str, Any]) -> tuple[bool, int | None]:
+        quota_hit = (
+            str(scope.get("errorCode") or "").strip().lower() == "model_rate_limited"
+            or any(_coerce_http_status(scope.get(key)) == 429 for key in ("status", "statusCode", "errorStatus"))
+            or any(
+                isinstance(scope.get(key), str) and bool(_QUOTA_ERROR.search(scope[key]))
+                for key in ("error", "message")
+            )
+        )
+        return quota_hit, _retry_ms(scope) if quota_hit else None
+
+    if obj_type == "model_retry_scheduled":
+        _record(*_model_retry_signal(obj))
+        if payload:
+            _record(*_model_retry_signal(payload))
+    elif obj_type == "session.updated" and payload:
+        payload_type = str(payload.get("type") or "").strip().lower()
+        if payload_type == "model_retry_scheduled" or (
+            not payload_type
+            and str(payload.get("errorCode") or "").strip().lower() == "model_rate_limited"
+        ):
+            _record(*_model_retry_signal(payload))
+
+    for scope in (obj, payload):
         meta = scope.get("_meta") if isinstance(scope.get("_meta"), dict) else {}
         zcode = meta.get("zcode") if isinstance(meta.get("zcode"), dict) else {}
         api_retry = zcode.get("apiRetry") if isinstance(zcode.get("apiRetry"), dict) else {}
         if not api_retry:
-            return False, None
+            continue
         error = api_retry.get("error")
         quota_hit = (
-            _coerce_http_status(api_retry.get("errorStatus")) == 429
-            or _coerce_http_status(api_retry.get("statusCode")) == 429
+            any(_coerce_http_status(api_retry.get(key)) == 429 for key in ("errorStatus", "statusCode", "status"))
             or (isinstance(error, str) and bool(_QUOTA_ERROR.search(error)))
         )
-        retry_ms = _retry_ms(api_retry)
-        return quota_hit, retry_ms if quota_hit else None
+        _record(quota_hit, _retry_ms(api_retry) if quota_hit else None)
 
-    is_quota_retry = False
-    retry_ms: int | None = None
-    retry_scope = payload if payload else (obj if obj_type == "model_retry_scheduled" else {})
-    if obj_type in ("session.updated", "model_retry_scheduled") and retry_scope:
-        scope_retry_ms = _retry_ms(retry_scope)
-        scope_err_text = " ".join(
-            str(retry_scope.get(k) or "") for k in ("error", "message")
-            if isinstance(retry_scope.get(k), str)
-        )
-        payload_quota_hit = (
-            str(retry_scope.get("errorCode") or "").strip().lower() == "model_rate_limited"
-            or _coerce_http_status(retry_scope.get("statusCode")) == 429
-            or _coerce_http_status(retry_scope.get("errorStatus")) == 429
-            or (
-                (obj_type == "model_retry_scheduled" or str(retry_scope.get("type") or "").strip().lower() == "model_retry_scheduled")
-                and bool(scope_err_text)
-                and bool(_QUOTA_ERROR.search(scope_err_text))
+    if obj_type in ("error", "turn.failed") or bool(obj.get("is_error")):
+        err_dict = obj.get("error") if isinstance(obj.get("error"), dict) else {}
+        error_scopes = [obj]
+        if err_dict:
+            error_scopes.append(err_dict)
+            if isinstance(err_dict.get("data"), dict):
+                error_scopes.append(err_dict["data"])
+        if isinstance(obj.get("response"), dict):
+            error_scopes.append(obj["response"])
+        if isinstance(err_dict.get("response"), dict):
+            error_scopes.append(err_dict["response"])
+        for scope in error_scopes:
+            scope_retry_ms = _retry_ms(scope)
+            if scope_retry_ms is None:
+                continue
+            quota_hit = (
+                any(
+                    _coerce_http_status(scope.get(key)) == 429
+                    for key in ("status", "statusCode", "status_code", "httpStatus", "http_status", "code")
+                )
+                or str(scope.get("errorCode") or "").strip().lower() == "model_rate_limited"
+                or any(
+                    isinstance(scope.get(key), str) and bool(_QUOTA_ERROR.search(scope[key]))
+                    for key in ("message", "code", "name", "type")
+                )
             )
-        )
-        if payload_quota_hit:
-            is_quota_retry = True
-            retry_ms = scope_retry_ms
-
-    for scope in (obj, payload):
-        api_quota_hit, api_retry_ms = _api_retry_signal(scope)
-        if api_quota_hit:
-            is_quota_retry = True
-            if api_retry_ms is not None and (retry_ms is None or api_retry_ms > retry_ms):
-                retry_ms = api_retry_ms
+            _record(quota_hit, scope_retry_ms if quota_hit else None)
     return is_quota_retry, retry_ms
 
 
@@ -2030,6 +2063,16 @@ def _pick_authoritative_error_info(
 ) -> dict[str, Any]:
     stdout_info = _extract_provider_error_info(stdout_events)
     stderr_info = _extract_provider_error_info(stderr_events)
+    stdout_explicit = stdout_info["found"] and not stdout_info.get("from_retry_fallback")
+    stderr_explicit = stderr_info["found"] and not stderr_info.get("from_retry_fallback")
+    if stdout_explicit and stderr_explicit:
+        if _provider_error_strength(stdout_info) >= _provider_error_strength(stderr_info):
+            return stdout_info
+        return stderr_info
+    if stdout_explicit:
+        return stdout_info
+    if stderr_explicit:
+        return stderr_info
     if _provider_error_strength(stdout_info) >= _provider_error_strength(stderr_info):
         return stdout_info
     return stderr_info
@@ -2041,7 +2084,7 @@ def _classify_provider_streams(
 ) -> str | None:
     if info is None:
         info = _pick_authoritative_error_info(stdout_events, stderr_events)
-    if info["found"]:
+    if info["found"] and not info.get("from_retry_fallback"):
         if info["status_code"] == 429:
             return "headless_quota_exceeded"
         if info["status_code"] in (401, 403):
@@ -2057,6 +2100,8 @@ def _classify_provider_streams(
             return "headless_quota_exceeded"
         if _AUTH_ERROR.search(source):
             return "headless_auth_failed"
+    if info["found"] and info.get("from_retry_fallback"):
+        return "headless_quota_exceeded"
     return None
 
 
@@ -2238,7 +2283,7 @@ def run_worker_cli(
     early_done_at: list[float | None] = [None]
     early_done_provisional = [False]
     early_stop_requested = {"done": False}
-    quota_early_stop: dict[str, Any] = {"triggered": False, "retry_ms": None}
+    quota_early_stop: dict[str, Any] = {"triggered": False, "retry_ms": None, "cancelled_by_quota": False}
     waiting_bg = [False]
     stream_state = adapter.new_stream_state()
     stateful_stream = bool(caps.stateful_stream)
@@ -2284,6 +2329,17 @@ def run_worker_cli(
                     live_activity["lastEventAt"] = time.time()
 
         is_term, revoke_early, w_bg = adapter.advance_stream_state(stream_state, event, provisional=provisional)
+        if is_term:
+            ev_proj = event.get("projection") if isinstance(event.get("projection"), dict) else {}
+            ev_proj_status = str(ev_proj.get("status") or "").strip().lower()
+            is_success_term = (
+                not event.get("is_error")
+                and not event.get("error")
+                and ev_proj_status not in ("failed", "error")
+            )
+            if is_success_term:
+                quota_early_stop["triggered"] = False
+                quota_early_stop["retry_ms"] = None
         if not provisional:
             waiting_bg[0] = bool(w_bg)
         if revoke_early:
@@ -2347,6 +2403,7 @@ def run_worker_cli(
         if cancel_check and cancel_check():
             return True
         if quota_early_stop["triggered"]:
+            quota_early_stop["cancelled_by_quota"] = True
             return True
         done_at = early_done_at[0]
         if done_at is not None and time.monotonic() - done_at >= 5.0:
@@ -2514,13 +2571,27 @@ def run_worker_cli(
             except Exception:
                 pass
 
+    stdout_bytes = res.stdout or b""
+    stderr_bytes = res.stderr or b""
+    parsed_ok, sid, actual_model, raw_summary = adapter.parse_output(stdout_bytes)
     external_cancelled = bool(cancel_check and cancel_check())
+    quota_cancel_fired = bool(quota_early_stop["cancelled_by_quota"] or quota_early_stop["triggered"])
     quota_early_stopped = (
         res.status == "cancelled"
-        and bool(quota_early_stop["triggered"])
+        and quota_cancel_fired
         and not external_cancelled
     )
-    early_stopped = res.status == "cancelled" and early_stop_requested["done"] and not quota_early_stopped
+    quota_succeeded = quota_early_stopped and parsed_ok
+    if quota_succeeded:
+        quota_early_stop["triggered"] = False
+        quota_early_stop["retry_ms"] = None
+        quota_early_stopped = False
+    early_stopped = (
+        res.status == "cancelled"
+        and not external_cancelled
+        and not quota_early_stopped
+        and (early_stop_requested["done"] or quota_succeeded)
+    )
     if quota_early_stopped:
         status = "exited"
         exit_code = 1
@@ -2528,12 +2599,9 @@ def run_worker_cli(
         status = "exited" if early_stopped else res.status
         exit_code = 0 if early_stopped else res.exit_code
     elapsed = round(time.monotonic() - started, 1)
-    stdout_bytes = res.stdout or b""
-    stderr_bytes = res.stderr or b""
     out_bytes = max(last_stats["bytes"], len(stdout_bytes) + len(stderr_bytes))
     stdout_tail = _redacted_stream_tail(stdout_bytes)
     stderr_tail = _redacted_stream_tail(stderr_bytes)
-    parsed_ok, sid, actual_model, raw_summary = adapter.parse_output(stdout_bytes)
     if not actual_model and model and caps.model_override:
         actual_model = str(model).strip()
     summary = clean_worker_summary(redact_secrets_only(
