@@ -248,10 +248,15 @@ def build_non_code_prompt_sections(
     confirmed_decisions: list[dict[str, Any]] | None = None,
     targeted_mention_entries: list[tuple[int, str]] | None = None,
 ) -> PromptSections:
+    ws_display = _format_prompt_path(workspace)
+    if artifact_type in ("consult", "research"):
+        mode_note = f"{artifact_type}（只读分析/审查模式：禁止修改仓库文件或执行 git 写操作；允许只读读取与只读 git 查询）"
+    else:
+        mode_note = f"{artifact_type}（非代码写仓模式，禁止执行 git 写操作）"
     header = (
         f"任务: {task_ref} / 卡片: {card_id} — {card_title}\n"
-        f"产物类型: {artifact_type}（非代码写仓模式，不要执行 git 操作）\n"
-        f"工作目录: {workspace}"
+        f"产物类型: {mode_note}\n"
+        f"目标仓库路径: {ws_display}"
     )
     mandatory: list[str] = [
         "硬性约束:\n"
@@ -407,28 +412,50 @@ def _call_adapter_build_argv(
     return adapter.build_argv(cli, **kwargs)
 
 
-def _sanitize_anchor_path_text(raw: str) -> str:
-    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw or "")).strip()
+def _format_prompt_path(raw: Path | str) -> str:
+    """Render a path safely on a single prompt line; lossless JSON-escaped if it contains control chars."""
+    text = str(raw)
+    if re.search(r"[\x00-\x1f\x7f]", text):
+        return json.dumps(text, ensure_ascii=False)
+    return text
+
+
+def _win32_cmdline_utf16_units(argv: list[str]) -> int:
+    """Return Windows CreateProcessW UTF-16 code unit count (supplementary plane chars count as 2)."""
+    return len(subprocess.list2cmdline(argv).encode("utf-16-le", errors="surrogatepass")) // 2
 
 
 def _build_isolated_cwd_anchor(workspace: Path) -> str:
     ws_path = Path(workspace).resolve()
-    ws_str = _sanitize_anchor_path_text(str(ws_path))
-    ws_quoted = ws_str.replace('"', '\\"')
+    ws_raw = str(ws_path)
+    ws_display = _format_prompt_path(ws_raw)
+    ws_cmd = json.dumps(ws_raw, ensure_ascii=False) if re.search(r'[\x00-\x1f\x7f"]', ws_raw) else f'"{ws_raw}"'
     lines = [
         "[隔离启动目录锚点]",
-        f"当前进程工作目录为空隔离目录（仅用于隔绝目标仓库 .env），目标仓库绝对路径为: {ws_str}",
-        f'所有文件读取、搜索与 git 命令必须显式使用上述绝对路径（例如 git -C "{ws_quoted}" ...），禁止依赖当前目录相对路径。',
+        f"进程启动目录为空隔离目录（仅用于隔绝目标仓库 .env），目标仓库绝对路径为: {ws_display}",
+        f"所有文件读取、搜索与只读 git 查询必须显式使用上述绝对路径（例如 git -C {ws_cmd} status / diff / log），禁止依赖当前目录相对路径，且禁止修改仓库文件或执行 git 写操作。",
     ]
     agents_md = ws_path / "AGENTS.md"
     try:
         resolved_agents = agents_md.resolve()
         if agents_md.is_file() and resolved_agents.is_relative_to(ws_path):
-            safe_agents = _sanitize_anchor_path_text(str(resolved_agents))
-            lines.append(f"目标仓库根目录存在项目规则文件 {safe_agents}，审查前请先读取。")
+            lines.append(f"目标仓库根目录存在项目规则文件 {_format_prompt_path(resolved_agents)}，审查前请先读取。")
     except OSError:
         pass
     return "\n".join(lines)
+
+
+def _normalize_isolated_header(header: str, target_workspace: Path) -> str:
+    if not header:
+        return header
+    ws_display = _format_prompt_path(target_workspace)
+    out_lines: list[str] = []
+    for line in header.splitlines():
+        if line.startswith("工作目录:") or line.startswith("目标仓库路径:"):
+            out_lines.append(f"目标仓库路径: {ws_display}")
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines)
 
 
 def build_worker_argv(
@@ -556,7 +583,7 @@ def _fit_win32_cmdline_structured(
     def _cmdline_fits(p_text: str) -> bool:
         if os.name != "nt":
             return True
-        return len(subprocess.list2cmdline(_mk(p_text))) <= 30_000
+        return _win32_cmdline_utf16_units(_mk(p_text)) <= 30_000
 
     # Preferred structured path (P1-4): NEVER reverse-parse `\n\n`, NEVER lose hard constraints/decisions/specs, NEVER slice mentions!
     if prompt_sections is not None:
@@ -565,7 +592,7 @@ def _fit_win32_cmdline_structured(
         return best_argv, best_prompt, len(best_prompt.encode("utf-8")), tx_mids
 
     argv = _mk(prompt)
-    if os.name != "nt" or len(subprocess.list2cmdline(argv)) <= 30_000:
+    if os.name != "nt" or _win32_cmdline_utf16_units(argv) <= 30_000:
         return argv, prompt, len(prompt.encode("utf-8")), None
 
     # Fallback unstructured path (legacy direct callers): still preserve mandatory blocks without dropping hard constraints!
@@ -590,7 +617,7 @@ def _fit_win32_cmdline_structured(
                 detected_mandatory.append(sec)
     mandatory_suffix = ("\n\n" + "\n\n".join(detected_mandatory)) if detected_mandatory else ""
     if mandatory_suffix:
-        if len(subprocess.list2cmdline(_mk(mandatory_suffix.lstrip("\n")))) > 30_000:
+        if _win32_cmdline_utf16_units(_mk(mandatory_suffix.lstrip("\n"))) > 30_000:
             raise PromptBudgetExceededError("必传硬性约束、已拍板决定或产物规格超出 Windows 命令行上限，已拒绝静默截断")
         base_prompt = prompt
         for m_sec in detected_mandatory:
@@ -605,7 +632,7 @@ def _fit_win32_cmdline_structured(
         mid = (lo + hi) // 2
         cand_prompt = (base_prompt[:mid].rstrip() + mandatory_suffix).lstrip("\n")
         cand = _mk(cand_prompt)
-        if len(subprocess.list2cmdline(cand)) <= 30_000:
+        if _win32_cmdline_utf16_units(cand) <= 30_000:
             best = cand
             best_prompt = cand_prompt
             lo = mid + 1
@@ -785,7 +812,7 @@ def run_worker_cli(
         anchor_block = _build_isolated_cwd_anchor(target_workspace)
         if eff_sections is not None:
             eff_sections = PromptSections(
-                header=eff_sections.header,
+                header=_normalize_isolated_header(eff_sections.header, target_workspace),
                 summary_prefix=eff_sections.summary_prefix,
                 summary_body=eff_sections.summary_body,
                 mandatory_blocks=(anchor_block, *eff_sections.mandatory_blocks),

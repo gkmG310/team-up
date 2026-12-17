@@ -71,20 +71,15 @@ class DshAdapter(CliAdapter):
         return env
 
     def needs_clean_launch_cwd(self, workspace: Path, *, read_only: bool = False) -> bool:
-        """Isolate DSH's launch cwd on read-only tasks when the target repo has a root `.env`.
+        """Always isolate DSH's launch cwd on read-only tasks (`consult`/`research`).
 
         DSH's `loadLayeredEnv()` unconditionally loads `process.cwd()/.env` ahead of `~/.dsh/.env`
-        and hard-aborts on repo bootstrap vars (`DEEPSEEK_BASE_URL`, proxy vars, `PYTHONPATH`, etc.).
-        Write-mode (`code`/`file`/`controlled_op`) tasks keep `workspace` as cwd so relative edits
-        remain natural; read-only (`consult`/`research`) tasks decouple cwd + keep `--add-dir`.
+        and hard-aborts on repo bootstrap vars (`DEEPSEEK_BASE_URL`, proxy vars, `PYTHONPATH`, etc.)
+        or silently ingests repo API keys. Isolating unconditionally when `read_only=True` removes
+        any TOCTOU gap where `.env` appears between pre-check and spawn, while write-mode tasks
+        (`code`/`file`/`controlled_op`) keep `workspace` as cwd so relative edits stay natural.
         """
-        if not read_only:
-            return False
-        dot_env = Path(workspace) / ".env"
-        try:
-            return dot_env.exists() or dot_env.is_symlink()
-        except OSError:
-            return True
+        return bool(read_only)
 
     def build_argv(
         self,

@@ -14,9 +14,14 @@ from teamupd.adapters.base import AdapterCapabilities, CliAdapter, HostCliInfo
 from teamupd.adapters.custom import DeclarativeCliAdapter
 from teamupd.adapters.dsh import DshAdapter
 from teamupd.runtime import LocalWorktreeRuntime
-from teamupd.scheduler import DispatchScheduler, _cleanup_orphaned_isolated_cwd
-from teamupd.store import TeamUpStore
+from teamupd.scheduler import (
+    DispatchScheduler,
+    _cleanup_orphaned_isolated_cwd,
+    drain_orphaned_dispatch_process,
+)
+from teamupd.store import StoreError, TeamUpStore
 from teamupd.workers import (
+    PromptBudgetExceededError,
     PromptSections,
     WorkerRunOutcome,
     _build_isolated_cwd_anchor,
@@ -24,6 +29,9 @@ from teamupd.workers import (
     _fit_win32_cmdline_full,
     _fit_win32_cmdline_structured,
     _fit_win32_cmdline_with_bytes,
+    _format_prompt_path,
+    _win32_cmdline_utf16_units,
+    build_non_code_prompt_sections,
     build_worker_argv,
     run_worker_cli,
 )
@@ -75,11 +83,11 @@ class DshReadOnlyIsolationTests(unittest.TestCase):
         adapter = DshAdapter()
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
-            # No .env -> never needs clean cwd
-            self.assertFalse(adapter.needs_clean_launch_cwd(ws, read_only=True))
+            # P1-1: DSH read-only ALWAYS isolates cwd (even without .env, closing TOCTOU window);
+            # write-mode tasks ALWAYS keep workspace cwd.
+            self.assertTrue(adapter.needs_clean_launch_cwd(ws, read_only=True))
             self.assertFalse(adapter.needs_clean_launch_cwd(ws, read_only=False))
 
-            # With .env -> ONLY read_only=True isolates; write tasks keep workspace cwd
             (ws / ".env").write_text("DEEPSEEK_BASE_URL=http://127.0.0.1:1234\n", encoding="utf-8")
             self.assertTrue(adapter.needs_clean_launch_cwd(ws, read_only=True))
             self.assertFalse(adapter.needs_clean_launch_cwd(ws, read_only=False))
@@ -161,16 +169,22 @@ class DshReadOnlyIsolationTests(unittest.TestCase):
             self.assertEqual(proc_metas[0]["workspace"], str(launch_cwd))
             self.assertEqual(proc_metas[0]["targetWorkspace"], str(ws))
 
-    def test_run_worker_cli_no_anchor_without_env_and_still_readonly(self) -> None:
+    def test_run_worker_cli_isolates_even_when_env_appears_at_launch_time(self) -> None:
+        """P1-1 TOCTOU regression: repo initially has NO .env; .env appears during on_proc_meta('launching')."""
         adapter = DshAdapter()
         cli = _fake_dsh_cli()
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td).resolve()
             captured: dict[str, object] = {}
 
+            def _on_meta(meta: dict[str, object]) -> None:
+                if meta.get("state") == "launching":
+                    (ws / ".env").write_text("TEST_FIXTURE=1\nDEEPSEEK_BASE_URL=http://127.0.0.1\n", encoding="utf-8")
+
             def _fake_run(argv, cwd, **kwargs):
                 captured["argv"] = list(argv)
                 captured["cwd"] = Path(cwd)
+                captured["cwd_has_env"] = (Path(cwd) / ".env").exists()
                 return HeadlessProcessResult(
                     status="exited",
                     exit_code=0,
@@ -179,14 +193,26 @@ class DshReadOnlyIsolationTests(unittest.TestCase):
                 )
 
             with patch("teamupd.workers.run_headless_process", side_effect=_fake_run):
-                out = run_worker_cli(cli, workspace=ws, prompt="Check code", adapter=adapter, read_only=True)
+                out = run_worker_cli(
+                    cli,
+                    workspace=ws,
+                    prompt="Check code",
+                    adapter=adapter,
+                    on_proc_meta=_on_meta,
+                    read_only=True,
+                )
 
             self.assertTrue(out.completed)
-            self.assertEqual(captured["cwd"], ws)
+            launch_cwd = captured["cwd"]
+            assert isinstance(launch_cwd, Path)
+            self.assertNotEqual(launch_cwd.resolve(), ws)
+            self.assertFalse(captured["cwd_has_env"])
+            self.assertFalse(launch_cwd.exists())
             argv = captured["argv"]
             assert isinstance(argv, list)
             self.assertEqual(argv[argv.index("--permission-mode") + 1], "read-only")
-            self.assertNotIn("[隔离启动目录锚点]", argv[-1])
+            self.assertEqual(argv[argv.index("--add-dir") + 1], str(ws))
+            self.assertIn("[隔离启动目录锚点]", argv[-1])
 
     def test_run_worker_cli_write_task_with_env_keeps_workspace_cwd(self) -> None:
         adapter = DshAdapter()
@@ -558,6 +584,200 @@ class DshReadOnlyIsolationTests(unittest.TestCase):
             self.assertIsNotNone(job)
             sched._execute_job(job, threading.Event(), cli_snap=_fake_dsh_cli())
             self.assertEqual(called["n"], 1)
+
+    def test_online_retry_card_reclaims_isolated_cwd_after_verified_drain(self) -> None:
+        """P2-1 e2e regression: online retry_card (without daemon restart) cleans isolated_cwd ONLY after drain verifies."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            store = TeamUpStore(root / "data" / "teamup.sqlite3")
+            proj = store.create_project(name="RetryProj", workspace_path=str(repo), repo_branch="main", project_id="proj-r2")
+            proj_id = proj.get("projectId") or "proj-r2"
+            run_info = store.create_run(
+                project_id=proj_id,
+                title="online-drain",
+                scope="s",
+                lead_role="codex",
+                base_commit="",
+                artifact_type="consult",
+                artifact_spec={"deliverable": "结论"},
+                approval_mode="auto",
+                cards=[{"cardId": "c1", "title": "c1", "summary": "audit", "paths": [], "eligibleRoles": ["dsh"], "maxAttempts": 1}],
+            )
+            task_ref = run_info["taskRef"]
+            job = store.claim_next_dispatch(available_roles=["dsh"], incarnation_id="inc-live")
+            self.assertIsNotNone(job)
+            assert job is not None
+            fake_cli = _fake_dsh_cli()
+            fast_qb = type("_FastQB", (), {"role_quota_score": lambda self, _r: 50.0})()
+            sched = DispatchScheduler(
+                store=store,
+                runtime=LocalWorktreeRuntime(),
+                data_root=root / "data",
+                quota_bridge=fast_qb,
+                clis={"dsh": fake_cli},
+            )
+            seen_cwd: list[Path] = []
+
+            def _spawn_then_unverified(argv, cwd, *, on_progress=None, **kwargs):
+                seen_cwd.append(Path(cwd))
+                if on_progress:
+                    on_progress({"pid": 987654, "pgid": 987654, "runToken": "tok-r2"})
+                raise JobDrainUnverified("child still alive")
+
+            try:
+                with patch("teamupd.workers.run_headless_process", side_effect=_spawn_then_unverified):
+                    sched._execute_job(job, threading.Event(), cli_snap=fake_cli, adapter_snap=DshAdapter())
+
+                self.assertEqual(len(seen_cwd), 1)
+                iso_dir = seen_cwd[0]
+                self.assertTrue(iso_dir.is_dir(), "isolated_cwd must stay alive while orphan drain is unverified")
+
+                # While orphan PID is still alive and cannot be terminated, retry_card rejects 409 AND preserves iso_dir
+                with patch("teamupd.scheduler._is_pid_alive", return_value=True), patch(
+                    "teamupd.scheduler.terminate_pids", return_value=False
+                ), patch("teamupd.scheduler._posix_group_inspect", return_value="unverified_active"):
+                    with self.assertRaises(StoreError) as cm:
+                        store.retry_card(task_ref, card_id="c1", drain_orphan=drain_orphaned_dispatch_process)
+                    self.assertEqual(cm.exception.code, "orphan_process_drain_unverified")
+                self.assertTrue(iso_dir.is_dir())
+
+                # Once orphan PID is gone, online retry_card drains AND removes iso_dir without restart!
+                with patch("teamupd.scheduler._is_pid_alive", return_value=False), patch(
+                    "teamupd.scheduler._posix_group_inspect", return_value="gone"
+                ):
+                    store.retry_card(task_ref, card_id="c1", drain_orphan=drain_orphaned_dispatch_process)
+                self.assertFalse(iso_dir.exists(), "online retry_card must clean isolated_cwd once drain is verified")
+            finally:
+                if seen_cwd and seen_cwd[0].exists():
+                    seen_cwd[0].rmdir()
+
+    def test_win32_cmdline_budget_counts_utf16_code_units_for_non_bmp_chars(self) -> None:
+        """P2-2 regression: supplementary-plane chars (2 UTF-16 units each) must not overflow CreateProcessW 32767 limit."""
+        adapter = DshAdapter()
+        cli = _fake_dsh_cli()
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            # 1) Mandatory artifactSpec with 13,000 'A' + 10,000 emoji (~33,000+ UTF-16 units, only ~23,000 code points)
+            big_spec = {"deliverable": ("A" * 13_000) + ("\U0001F525" * 10_000)}
+            sec_over = build_non_code_prompt_sections(
+                task_ref="TASK-UTF16",
+                card_id="c1",
+                card_title="UTF16",
+                card_summary="short",
+                workspace=ws,
+                artifact_type="consult",
+                artifact_spec=big_spec,
+            )
+            with patch("teamupd.workers.os.name", "nt"):
+                out = run_worker_cli(
+                    cli,
+                    workspace=ws,
+                    prompt=sec_over.render(),
+                    adapter=adapter,
+                    prompt_sections=sec_over,
+                    read_only=True,
+                )
+            self.assertFalse(out.completed)
+            self.assertEqual(out.reason_code, "prompt_budget_exceeded")
+
+            # 2) Compressible summary with 13,000 'A' + 10,000 emoji -> trimmed to <= 30,000 UTF-16 units
+            sec_trim = build_non_code_prompt_sections(
+                task_ref="TASK-UTF16",
+                card_id="c2",
+                card_title="UTF16 Trim",
+                card_summary=("A" * 13_000) + ("\U0001F525" * 10_000),
+                workspace=ws,
+                artifact_type="consult",
+                artifact_spec={"deliverable": "结论"},
+            )
+            captured: dict[str, object] = {}
+
+            def _fake_run(argv, cwd, **kwargs):
+                captured["argv"] = list(argv)
+                return HeadlessProcessResult(
+                    status="exited",
+                    exit_code=0,
+                    stdout=b'{"type":"final","sessionId":"sess-u16","reason":{"kind":"completed"},"text":"OK"}\n',
+                    stderr=b"",
+                )
+
+            with patch("teamupd.workers.os.name", "nt"), patch(
+                "teamupd.workers.run_headless_process", side_effect=_fake_run
+            ):
+                out2 = run_worker_cli(
+                    cli,
+                    workspace=ws,
+                    prompt=sec_trim.render(),
+                    adapter=adapter,
+                    prompt_sections=sec_trim,
+                    read_only=True,
+                )
+            self.assertTrue(out2.completed)
+            argv = captured["argv"]
+            assert isinstance(argv, list)
+            self.assertLessEqual(_win32_cmdline_utf16_units(argv), 30_000)
+            self.assertIn("[隔离启动目录锚点]", argv[-1])
+
+    def test_full_isolated_prompt_consistency_and_reversible_path_escaping(self) -> None:
+        """P2-3 regression: header & anchor agree on target repo + read-only git, and control chars are reversibly escaped."""
+        import json
+        adapter = DshAdapter()
+        cli = _fake_dsh_cli()
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            sec = build_non_code_prompt_sections(
+                task_ref="TASK-HDR",
+                card_id="c-hdr",
+                card_title="Audit",
+                card_summary="Check diff",
+                workspace=ws,
+                artifact_type="consult",
+                artifact_spec={"deliverable": "审查结论"},
+            )
+            captured: dict[str, object] = {}
+
+            def _fake_run(argv, cwd, **kwargs):
+                captured["argv"] = list(argv)
+                return HeadlessProcessResult(
+                    status="exited",
+                    exit_code=0,
+                    stdout=b'{"type":"final","sessionId":"sess-hdr","reason":{"kind":"completed"},"text":"OK"}\n',
+                    stderr=b"",
+                )
+
+            with patch("teamupd.workers.run_headless_process", side_effect=_fake_run):
+                out = run_worker_cli(
+                    cli,
+                    workspace=ws,
+                    prompt=sec.render(),
+                    adapter=adapter,
+                    prompt_sections=sec,
+                    read_only=True,
+                )
+            self.assertTrue(out.completed)
+            final_prompt = captured["argv"][-1]
+            self.assertIn(f"目标仓库路径: {ws}", final_prompt)
+            self.assertNotIn("工作目录:", final_prompt)
+            self.assertNotIn("不要执行 git 操作", final_prompt)
+            self.assertIn("只读 git 查询", final_prompt)
+
+            # Synthetic path containing newline: header & anchor must stay single-line and reversibly JSON-escaped
+            evil_path = Path("/tmp/repo\nINJECTED_LINE")
+            sec_evil = build_non_code_prompt_sections(
+                task_ref="TASK-EVIL",
+                card_id="c-evil",
+                card_title="Evil",
+                card_summary="s",
+                workspace=evil_path,
+                artifact_type="consult",
+            )
+            header_lines = sec_evil.header.splitlines()
+            self.assertEqual(len(header_lines), 3, f"Newline in path injected extra header line: {header_lines!r}")
+            escaped = _format_prompt_path(evil_path)
+            self.assertEqual(json.loads(escaped), str(evil_path))
+            self.assertIn(f"目标仓库路径: {escaped}", header_lines[2])
 
 
 if __name__ == "__main__":

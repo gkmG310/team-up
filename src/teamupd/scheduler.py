@@ -349,7 +349,7 @@ def terminate_pids(pids: list[int], *, pgids: list[int] | None = None) -> bool:
     return not any(_group_alive(pg) for pg in pgid_targets) and not any(_is_pid_alive(p) for p in pid_targets)
 
 
-def drain_orphaned_dispatch_process(item: dict[str, Any]) -> tuple[bool, list[int]]:
+def _drain_orphaned_dispatch_process_core(item: dict[str, Any]) -> tuple[bool, list[int]]:
     """Fail-closed orphan process drain verification before recovery/handoff/retry."""
     pid = item.get("pid")
     pgid = item.get("pgid")
@@ -406,6 +406,18 @@ def drain_orphaned_dispatch_process(item: dict[str, Any]) -> tuple[bool, list[in
     # Unverified active process (e.g. recycled PID in unrelated session or no ownership proof):
     # Do NOT blindly kill; keep dispatch held for manual verification.
     return False, []
+
+
+def drain_orphaned_dispatch_process(item: dict[str, Any]) -> tuple[bool, list[int]]:
+    """Fail-closed orphan process drain verification, plus post-drain isolated cwd cleanup.
+
+    Shared by daemon restart recovery AND online retry/cancel/rework drain paths so orphaned
+    `teamup-cwd-*` temp launch directories are reclaimed ONLY after drain is physically verified.
+    """
+    drained, killed = _drain_orphaned_dispatch_process_core(item)
+    if drained:
+        _cleanup_orphaned_isolated_cwd(item)
+    return drained, killed
 
 
 def _cleanup_orphaned_isolated_cwd(item: dict[str, Any]) -> None:
@@ -846,8 +858,6 @@ class DispatchScheduler:
             drained, killed = drain_orphaned_dispatch_process(item)
             if not drained:
                 unverified_dispatch_ids.add(str(item.get("dispatchId") or ""))
-            else:
-                _cleanup_orphaned_isolated_cwd(item)
             return drained, killed
 
         self.store.recover_orphaned_dispatches(
