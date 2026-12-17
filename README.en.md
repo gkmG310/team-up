@@ -13,9 +13,9 @@
 
 <br />
 
-<img src="docs/assets/workbench-kanban.png" alt="Team Up 3-Column Workbench & Multi-Agent Kanban" width="96%" />
+<img src="docs/assets/workbench-home.png" alt="Team Up Default Workbench Home" width="96%" />
 
-*Three-column workbench: project & ops sidebar · streaming lead discussion & delivery timeline · 4-view stage (Deliverables / Kanban / Gantt / Diff)*
+*Default workbench home: unified natural-language composer · left project, quota, and cache telemetry sidebar · 4-view stage (Deliverables / Kanban / Gantt / Diff)*
 
 </div>
 
@@ -59,14 +59,23 @@ Most developers already run multiple AI coding tools locally—each with its own
 
 ---
 
-## Visual Preview: Diff & Independent Review
+## Visual Preview: Parallel Execution & Independent Review
+
+### Multi-Agent Parallel Kanban (CLI + Desktop Unified)
+
+<div align="center">
+<img src="docs/assets/workbench-kanban.png" alt="Team Up Multi-Agent Parallel Kanban View" width="96%" />
+</div>
+
+- **Instant situational awareness**: Live 3-column layout linking worker handbacks, file diffs, native verification badges, `All / Desktop / CLI` filters, the `Approve — Execute — Review — Accept` stage bar, and the real-time cache hit ring.
+
+### Code Diff & Multi-Lens Adversarial Review
 
 <div align="center">
 <img src="docs/assets/workbench-diff.png" alt="Team Up Code Diff & Independent Adversarial Review" width="96%" />
 </div>
 
-- **4-Stage Delivery Bar**: Tracks `Approve — Execute — Review — Accept` live alongside the real-time cache hit ring.
-- **Unattended Native Sound Alerts (`v0.6.4`)**: Daemon-level non-blocking OS sound notifications chime when a task is ready to merge (`ready`) or needs human intervention (`attention` on failure, strict approval, review block, or merge conflict)—even with the browser closed or minimized.
+- **Committee gate + unattended OS sound alerts (`v0.6.4`)**: Parallel read-only review (`Codex` correctness + `Antigravity` security) plus non-blocking daemon-level system chimes whenever a run is ready to merge (`ready`) or needs human intervention (`attention`)—even with the browser closed or minimized.
 
 ---
 
