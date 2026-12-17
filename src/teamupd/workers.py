@@ -824,19 +824,7 @@ _HTTP_STATUS_TEXT_RE = re.compile(
     r"\b403\s+forbidden\b|\b401\s+unauthorized\b|\b429\s+too\s+many\s+requests\b",
     re.I,
 )
-_OVERSIZED_STATUS_FIELD_RE = re.compile(
-    r'"(?:status|statusCode|status_code|httpStatus|http_status|code|errorCode|error_code)"'
-    r'\s*:\s*"?(429|401|403)(?![0-9])',
-    re.I,
-)
-_OVERSIZED_RETRY_AFTER_RE = re.compile(
-    r'"(?:retryAfterMs|retry_after_ms)"\s*:\s*"?([0-9]{1,15})(?![0-9])',
-    re.I,
-)
-_OVERSIZED_TOOL_TYPE_RE = re.compile(
-    r'"type"\s*:\s*"(?:' + "|".join(re.escape(t) for t in _TOOL_EVENT_TYPES) + r')"',
-    re.I,
-)
+
 
 
 def _head_tail_truncate(text: str, limit: int) -> str:
@@ -1050,6 +1038,24 @@ def _advance_pem_state_from_obj(value: Any, in_pem: bool, *, _depth: int = 0) ->
     return in_pem
 
 
+def _advance_pem_state_from_raw_json_line(line: str, in_pem: bool) -> bool:
+    """Advance PEM state from raw JSON line text without buffering the whole block."""
+    if "PRIVATE" not in line and "\\u" not in line:
+        return in_pem
+    matched = False
+    for match in _JSON_STRING_TOKEN_RE.finditer(line):
+        matched = True
+        try:
+            decoded = json.loads(match.group(0))
+        except ValueError:
+            continue
+        if isinstance(decoded, str):
+            in_pem = _advance_pem_state_from_obj(decoded, in_pem)
+    if not matched:
+        return _advance_pem_state_light(line, in_pem)
+    return in_pem
+
+
 def _signal_from_provider_info(info: dict[str, Any]) -> dict[str, Any] | None:
     if _provider_error_strength(info) < 2:
         return None
@@ -1070,25 +1076,362 @@ def _signal_from_provider_info(info: dict[str, Any]) -> dict[str, Any] | None:
     return signal
 
 
-def _signal_from_oversized_prefix(head_sample: str) -> dict[str, Any] | None:
-    status_match = _OVERSIZED_STATUS_FIELD_RE.search(head_sample)
-    signal: dict[str, Any] = {"type": "error"}
-    if status_match is not None:
-        signal["status"] = int(status_match.group(1))
-        retry_match = _OVERSIZED_RETRY_AFTER_RE.search(head_sample)
-        if retry_match is not None:
-            retry_ms = int(retry_match.group(1))
-            if 0 < retry_ms <= 10**15:
-                signal["retryAfterMs"] = retry_ms
-        signal["code"] = "rate_limit_exceeded" if signal["status"] == 429 else "invalid_api_key"
+class _OversizedJsonTracker:
+    """Stream JSON tokens line-by-line to extract authoritative fields in O(1) memory."""
+
+    _AUTHORITATIVE_PATHS = frozenset((
+        (),
+        ("error",),
+        ("result",),
+        ("projection",),
+        ("reason",),
+        ("response",),
+        ("error", "data"),
+        ("error", "response"),
+        ("result", "error"),
+    ))
+    _STATUS_KEYS = ("status", "statusCode", "status_code", "httpStatus", "http_status", "code")
+    _RETRY_KEYS = ("retryAfterMs", "retry_after_ms")
+    _SEMANTIC_KEYS = frozenset(("type", "name", "code", "message"))
+    _TRACKED_KEYS = frozenset(_STATUS_KEYS + _RETRY_KEYS + ("type", "name", "message", "is_error"))
+    _STATUS_PRIORITY = (
+        ("error",),
+        ("error", "data"),
+        ("error", "response"),
+        ("response",),
+        ("result", "error"),
+        ("result",),
+        (),
+    )
+    _KEY_LIMIT = 64
+    _VALUE_LIMIT = 128
+    _SEMANTIC_CHUNK = 1024
+    _SEMANTIC_OVERLAP = 256
+
+    def __init__(self) -> None:
+        self._stack: list[dict[str, Any]] = []
+        self._fields: dict[tuple[str, ...], dict[str, Any]] = {}
+        self.top_type: str | None = None
+        self.quota_semantic = False
+        self.auth_semantic = False
+        self._in_string = False
+        self._escape_pending = False
+        self._unicode_hex: str | None = None
+        self._str_role = ""
+        self._str_path: tuple[str, ...] | None = None
+        self._str_key: str | None = None
+        self._str_exact = False
+        self._str_limit = 0
+        self._str_chars: list[str] = []
+        self._str_overflow = False
+        self._str_semantic = False
+        self._str_sem_buf: list[str] = []
+        self._scalar_chars: list[str] = []
+        self._scalar_overflow = False
+
+    def feed_line(self, line: str) -> None:
+        for ch in line:
+            if self._in_string:
+                self._consume_string_char(ch)
+                continue
+            if ch.isspace():
+                self._flush_scalar()
+                continue
+            if ch == '"':
+                self._flush_scalar()
+                self._start_string()
+                continue
+            if ch in "{}[]:,":
+                self._flush_scalar()
+                self._handle_struct(ch)
+                continue
+            if len(self._scalar_chars) < 64:
+                self._scalar_chars.append(ch)
+            else:
+                self._scalar_overflow = True
+        self._flush_scalar()
+
+    def _reset_string_capture(self) -> None:
+        self._str_role = ""
+        self._str_path = None
+        self._str_key = None
+        self._str_exact = False
+        self._str_limit = 0
+        self._str_chars = []
+        self._str_overflow = False
+        self._str_semantic = False
+        self._str_sem_buf = []
+
+    def _start_string(self) -> None:
+        self._in_string = True
+        self._escape_pending = False
+        self._unicode_hex = None
+        self._reset_string_capture()
+        if not self._stack:
+            return
+        frame = self._stack[-1]
+        if frame["kind"] == "{":
+            if frame["state"] == "key":
+                self._str_role = "key"
+                self._str_exact = True
+                self._str_limit = self._KEY_LIMIT
+            elif frame["state"] == "value":
+                self._str_role = "value"
+                path = frame["path"]
+                key = frame["key"]
+                self._str_path = path
+                self._str_key = key
+                if path is not None and path in self._AUTHORITATIVE_PATHS and key in self._TRACKED_KEYS:
+                    if key in self._SEMANTIC_KEYS:
+                        self._str_semantic = True
+                    if key != "message":
+                        self._str_exact = True
+                        self._str_limit = self._VALUE_LIMIT
+        elif frame["kind"] == "[" and frame["state"] == "value":
+            self._str_role = "array"
+
+    def _consume_string_char(self, ch: str) -> None:
+        if self._unicode_hex is not None:
+            if ch in "0123456789abcdefABCDEF":
+                self._unicode_hex += ch
+                if len(self._unicode_hex) == 4:
+                    self._append_decoded_char(chr(int(self._unicode_hex, 16)))
+                    self._unicode_hex = None
+                return
+            self._unicode_hex = None
+        if self._escape_pending:
+            self._escape_pending = False
+            if ch == "u":
+                self._unicode_hex = ""
+                return
+            mapping = {
+                '"': '"', "\\": "\\", "/": "/",
+                "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+            }
+            self._append_decoded_char(mapping.get(ch, ch))
+            return
+        if ch == "\\":
+            self._escape_pending = True
+            return
+        if ch == '"':
+            self._finish_string()
+            self._in_string = False
+            return
+        self._append_decoded_char(ch)
+
+    def _append_decoded_char(self, ch: str) -> None:
+        if self._str_exact and not self._str_overflow:
+            if len(self._str_chars) < self._str_limit:
+                self._str_chars.append(ch)
+            else:
+                self._str_overflow = True
+                self._str_chars = []
+        if self._str_semantic:
+            self._str_sem_buf.append(ch)
+            if len(self._str_sem_buf) >= self._SEMANTIC_CHUNK:
+                self._note_semantic("".join(self._str_sem_buf))
+                self._str_sem_buf = self._str_sem_buf[-self._SEMANTIC_OVERLAP:]
+
+    def _note_semantic(self, text: str) -> None:
+        if not text:
+            return
+        if not self.quota_semantic and _QUOTA_ERROR.search(text):
+            self.quota_semantic = True
+        if not self.auth_semantic and _AUTH_ERROR.search(text):
+            self.auth_semantic = True
+
+    def _finish_string(self) -> None:
+        role = self._str_role
+        value = "".join(self._str_chars) if self._str_exact and not self._str_overflow else None
+        if self._str_semantic and self._str_sem_buf:
+            self._note_semantic("".join(self._str_sem_buf))
+        if role == "key":
+            if self._stack:
+                frame = self._stack[-1]
+                if frame["kind"] == "{" and frame["state"] == "key":
+                    frame["key"] = value
+                    frame["state"] = "colon"
+        elif role == "value":
+            if self._stack:
+                frame = self._stack[-1]
+                if frame["kind"] == "{" and frame["state"] == "value":
+                    path = self._str_path
+                    key = self._str_key
+                    if path is not None and key is not None:
+                        self._record_string(path, key, value, self._str_overflow)
+                    frame["state"] = "comma"
+                    frame["key"] = None
+        elif role == "array":
+            if self._stack:
+                frame = self._stack[-1]
+                if frame["kind"] == "[" and frame["state"] == "value":
+                    frame["state"] = "comma"
+        self._reset_string_capture()
+
+    def _record_string(
+        self, path: tuple[str, ...], key: str, value: str | None, overflow: bool,
+    ) -> None:
+        if path not in self._AUTHORITATIVE_PATHS or key not in self._TRACKED_KEYS:
+            return
+        fields = self._fields.setdefault(path, {})
+        if key in self._STATUS_KEYS:
+            fields[key] = None if overflow else _coerce_http_status(value)
+        elif key in self._RETRY_KEYS:
+            fields[key] = None if overflow else _coerce_retry_ms(value)
+        elif key == "is_error":
+            fields[key] = True if overflow else bool(value)
+        elif key == "type":
+            fields[key] = value
+            if path == ():
+                self.top_type = value
+
+    def _flush_scalar(self) -> None:
+        if not self._scalar_chars and not self._scalar_overflow:
+            return
+        overflow = self._scalar_overflow
+        token = "" if overflow else "".join(self._scalar_chars)
+        self._scalar_chars = []
+        self._scalar_overflow = False
+        if overflow:
+            return
+        if not self._stack:
+            return
+        frame = self._stack[-1]
+        if frame["kind"] == "{":
+            if frame["state"] != "value":
+                return
+            path = frame["path"]
+            key = frame["key"]
+            frame["state"] = "comma"
+            frame["key"] = None
+            if path is not None and key is not None:
+                self._record_scalar(path, key, token)
+        elif frame["kind"] == "[" and frame["state"] == "value":
+            frame["state"] = "comma"
+
+    def _record_scalar(self, path: tuple[str, ...], key: str, token: str) -> None:
+        if path not in self._AUTHORITATIVE_PATHS or key not in self._TRACKED_KEYS:
+            return
+        fields = self._fields.setdefault(path, {})
+        if key in self._STATUS_KEYS:
+            number: int | None = None
+            if token.isdigit() or (token.startswith("-") and token[1:].isdigit()):
+                try:
+                    number = int(token)
+                except ValueError:
+                    number = None
+            fields[key] = _coerce_http_status(number) if number is not None else None
+        elif key in self._RETRY_KEYS:
+            number = int(token) if token.isdigit() else None
+            fields[key] = _coerce_retry_ms(number) if number is not None else None
+        elif key == "is_error":
+            if token == "true":
+                fields[key] = True
+            elif token in ("false", "null"):
+                fields[key] = False
+            else:
+                try:
+                    fields[key] = bool(float(token))
+                except ValueError:
+                    fields[key] = True
+        elif key == "type":
+            fields[key] = token
+            if path == ():
+                self.top_type = token
+
+    def _handle_struct(self, ch: str) -> None:
+        if ch in "{[":
+            if not self._stack:
+                child_path: tuple[str, ...] | None = ()
+            else:
+                frame = self._stack[-1]
+                if frame["kind"] == "{":
+                    if frame["state"] == "value":
+                        parent_path = frame["path"]
+                        key = frame["key"]
+                        if parent_path is not None and key is not None and len(parent_path) < 3:
+                            child_path = parent_path + (key,)
+                        else:
+                            child_path = None
+                        frame["state"] = "comma"
+                        frame["key"] = None
+                    else:
+                        child_path = None
+                else:
+                    if frame["state"] == "value":
+                        child_path = frame["path"]
+                        frame["state"] = "comma"
+                    else:
+                        child_path = None
+            self._stack.append({
+                "kind": ch,
+                "path": child_path,
+                "state": "key" if ch == "{" else "value",
+                "key": None,
+            })
+            return
+        if ch in "}]":
+            if self._stack:
+                self._stack.pop()
+            return
+        if ch == ":":
+            if self._stack:
+                frame = self._stack[-1]
+                if frame["kind"] == "{" and frame["state"] == "colon":
+                    frame["state"] = "value"
+            return
+        if ch == ",":
+            if self._stack:
+                frame = self._stack[-1]
+                if frame["kind"] == "{":
+                    if frame["state"] == "comma":
+                        frame["state"] = "key"
+                        frame["key"] = None
+                elif frame["state"] == "comma":
+                    frame["state"] = "value"
+
+    def status_code(self) -> int | None:
+        for path in self._STATUS_PRIORITY:
+            fields = self._fields.get(path)
+            if not fields:
+                continue
+            for key in self._STATUS_KEYS:
+                code = fields.get(key)
+                if code is not None:
+                    return code
+        return None
+
+    def retry_after_ms(self) -> int | None:
+        for path in self._STATUS_PRIORITY:
+            fields = self._fields.get(path)
+            if not fields:
+                continue
+            for key in self._RETRY_KEYS:
+                retry_ms = fields.get(key)
+                if retry_ms is not None:
+                    return retry_ms
+        return None
+
+    def is_tool_event(self) -> bool:
+        return str(self.top_type or "").strip().lower() in _TOOL_EVENT_TYPES
+
+    def signal(self) -> dict[str, Any] | None:
+        status_code = self.status_code()
+        if status_code is None and not self.quota_semantic and not self.auth_semantic:
+            return None
+        signal: dict[str, Any] = {"type": "error"}
+        if status_code is not None:
+            signal["status"] = status_code
+        retry_ms = self.retry_after_ms()
+        if retry_ms is not None:
+            signal["retryAfterMs"] = retry_ms
+        quota_hit = status_code == 429 or self.quota_semantic
+        auth_hit = status_code in (401, 403) or self.auth_semantic
+        if quota_hit:
+            signal["code"] = "rate_limit_exceeded"
+        elif auth_hit:
+            signal["code"] = "invalid_api_key"
         return signal
-    if _QUOTA_ERROR.search(head_sample):
-        signal["code"] = "rate_limit_exceeded"
-        return signal
-    if _AUTH_ERROR.search(head_sample):
-        signal["code"] = "invalid_api_key"
-        return signal
-    return None
 
 
 def _iter_stream_frames(text: str, *, complete: bool = True):
@@ -1128,16 +1471,25 @@ def _iter_stream_frames(text: str, *, complete: bool = True):
                 collected_chars > _MULTILINE_JSON_MAX_CHARS
                 or collected_line_count > _MULTILINE_JSON_MAX_LINES
             )
-            oversized_head = "\n".join(collected[:32])[:4096] if oversized else ""
+            tracker: _OversizedJsonTracker | None = None
             if oversized:
+                tracker = _OversizedJsonTracker()
+                pem_light = pem_before
+                for collected_line in collected:
+                    pem_light = _advance_pem_state_from_raw_json_line(collected_line, pem_light)
+                    tracker.feed_line(collected_line)
                 collected = []
             while depth > 0 and idx < len(lines):
                 next_line = lines[idx].strip()
                 idx += 1
                 if not next_line:
                     continue
-                pem_light = _advance_pem_state_light(next_line, pem_light)
-                if not oversized:
+                if oversized:
+                    pem_light = _advance_pem_state_from_raw_json_line(next_line, pem_light)
+                    if tracker is not None:
+                        tracker.feed_line(next_line)
+                else:
+                    pem_light = _advance_pem_state_light(next_line, pem_light)
                     collected.append(next_line)
                     collected_chars += len(next_line) + 1
                     collected_line_count += 1
@@ -1146,17 +1498,23 @@ def _iter_stream_frames(text: str, *, complete: bool = True):
                         or collected_line_count > _MULTILINE_JSON_MAX_LINES
                     ):
                         oversized = True
-                        oversized_head = "\n".join(collected[:32])[:4096]
+                        tracker = _OversizedJsonTracker()
+                        pem_light = pem_before
+                        for collected_line in collected:
+                            pem_light = _advance_pem_state_from_raw_json_line(collected_line, pem_light)
+                            tracker.feed_line(collected_line)
                         collected = []
                 depth, in_string, escape = _scan_json_struct(
                     next_line, depth, in_string, escape,
                 )
 
             if oversized:
-                if _OVERSIZED_TOOL_TYPE_RE.search(oversized_head):
+                if tracker is None:
+                    tracker = _OversizedJsonTracker()
+                if tracker.is_tool_event():
                     yield "unparseable", None, pem_before
                     continue
-                oversized_signal = _signal_from_oversized_prefix(oversized_head)
+                oversized_signal = tracker.signal()
                 if oversized_signal is not None:
                     yield "unparseable", None, pem_before
                     yield "signal", oversized_signal, pem_before

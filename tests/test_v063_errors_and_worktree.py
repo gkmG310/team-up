@@ -14,7 +14,7 @@ if str(REPO / "src") not in sys.path:
 from teamupd.runtime import LocalWorktreeRuntime, WorktreeHandle
 from teamupd.scheduler import DispatchScheduler
 from teamupd.store import StoreError, TeamUpStore
-from teamupd.workers import HostCliInfo, WorkerRunOutcome, run_worker_cli
+from teamupd.workers import HostCliInfo, WorkerRunOutcome, _iter_stream_frames, run_worker_cli
 from trisession.headless_job import HeadlessProcessResult
 from trisession.readable_diff import redact_secrets_only
 
@@ -882,19 +882,33 @@ class DispatchErrorTests(unittest.TestCase):
         self.assertEqual(len(ok_lines.split("\n")), 512)
         self.assertEqual(len(bad_lines.split("\n")), 513)
 
+        def effective_chars(text):
+            return sum(len(line.strip()) + 1 for line in text.split("\n")) - 1
+
         def chars_obj(target):
             base = json.dumps({
                 "type": "error", "status": 429, "message": "busy", "context": "",
             }, indent=2)
-            pad = target - len(base)
+            pad = target - effective_chars(base)
+            self.assertGreater(pad, 0)
             text = json.dumps({
                 "type": "error", "status": 429, "message": "busy", "context": "x" * pad,
             }, indent=2)
-            self.assertEqual(len(text), target)
+            self.assertEqual(effective_chars(text), target)
             return text
 
         ok_chars = chars_obj(65536)
         bad_chars = chars_obj(65537)
+        self.assertEqual(effective_chars(ok_chars), 65536)
+        self.assertEqual(effective_chars(bad_chars), 65537)
+        ok_frames = list(_iter_stream_frames(ok_chars))
+        self.assertEqual(ok_frames[0][0], "json")
+        self.assertEqual(ok_frames[0][1]["status"], 429)
+        bad_frames = list(_iter_stream_frames(bad_chars))
+        self.assertEqual([frame[0] for frame in bad_frames], ["unparseable", "signal"])
+        self.assertEqual(bad_frames[1][1]["status"], 429)
+        self.assertEqual(bad_frames[1][1]["code"], "rate_limit_exceeded")
+
         context_first = json.dumps({
             "type": "error",
             "context": [f"item-{idx}" for idx in range(600)],
@@ -908,7 +922,7 @@ class DispatchErrorTests(unittest.TestCase):
             ("lines_513", bad_lines, "headless_quota_exceeded"),
             ("chars_65536", ok_chars, "headless_quota_exceeded"),
             ("chars_65537", bad_chars, "headless_quota_exceeded"),
-            ("context_before_status", context_first, "headless_cli_failed"),
+            ("context_before_status", context_first, "headless_quota_exceeded"),
         )
         for name, text, expected_rc in cases:
             payload = text.encode()
@@ -976,6 +990,120 @@ class DispatchErrorTests(unittest.TestCase):
                     json.loads(stats_json)["stderrTail"],
                     "[unparseable JSON diagnostic omitted]",
                 )
+
+    def test_codex_r8_p0_1_oversized_pem_state_advances_and_recovers(self):
+        begin = "-----BEGIN PRIVATE KEY-----"
+        end = "-----END PRIVATE KEY-----"
+
+        def pem_frame(line_count, escaped):
+            frame = json.dumps({
+                "type": "text",
+                "text": begin,
+                "context": [f"item-{idx}" for idx in range(line_count - 6)],
+            }, indent=2)
+            self.assertEqual(len(frame.split("\n")), line_count)
+            if escaped:
+                frame = frame.replace("PRIVATE KEY", "PRIVATE\\u0020KEY")
+            return frame
+
+        for line_count in (512, 513):
+            for escaped in (False, True):
+                for stream in ("stdout", "stderr"):
+                    with self.subTest(line_count=line_count, escaped=escaped, stream=stream):
+                        end_frame = json.dumps({"type": "text", "message": end})
+                        if escaped:
+                            end_frame = end_frame.replace("PRIVATE KEY", "PRIVATE\\u0020KEY")
+                        stream_text = "\n".join((
+                            pem_frame(line_count, escaped),
+                            json.dumps({"type": "error", "message": "FIXTURE_123"}),
+                            end_frame,
+                            "AFTER_PEM_VISIBLE_LOG",
+                        ))
+                        payload = stream_text.encode()
+                        self.runner.side_effect = lambda *a, _p=payload, _s=stream, **kw: WorkerErrorTests().run_cli(
+                            **{_s: _p}, exit_code=1,
+                        )
+                        job = self.claim("consult", attempts=1)
+                        self.scheduler._execute_job(job, threading.Event())
+                        with self.store._read() as conn:
+                            row = conn.execute(
+                                "SELECT summary, stats_json FROM dispatches WHERE dispatch_id=?",
+                                (job["dispatchId"],),
+                            ).fetchone()
+                        inspect_blob = json.dumps(
+                            self.store.get_run_inspect(job["taskRef"]), ensure_ascii=False,
+                        )
+                        error_detail = self.blocked_meta(job)["errorDetail"]
+                        for blob in (row["summary"], row["stats_json"], inspect_blob, error_detail):
+                            self.assertNotIn("FIXTURE_123", blob)
+                        self.assertIn("[SECRET_REDACTED]", row["summary"])
+                        self.assertIn("[SECRET_REDACTED]", error_detail)
+                        tail = json.loads(row["stats_json"])[f"{stream}Tail"]
+                        self.assertIn("[SECRET_REDACTED]", tail)
+                        self.assertIn("AFTER_PEM_VISIBLE_LOG", tail)
+                        self.store.cancel_run(job["taskRef"])
+
+    def test_codex_r8_p1_1_inner_tool_result_cannot_exempt_oversized_error(self):
+        for status, expected_rc in ((429, "headless_quota_exceeded"), (401, "headless_auth_failed")):
+            block = json.dumps({
+                "type": "error",
+                "status": status,
+                "message": "busy",
+                "context": {"type": "tool_result", "rows": list(range(503))},
+            }, indent=2)
+            self.assertEqual(len(block.split("\n")), 513)
+            payload = block.encode()
+            with self.subTest(status=status, kind="consult"):
+                self.runner.side_effect = lambda *a, _p=payload, **kw: WorkerErrorTests().run_cli(
+                    stderr=_p, exit_code=0,
+                )
+                job = self.claim("consult", attempts=1)
+                self.scheduler._execute_job(job, threading.Event())
+                card = self.store.get_run_detail(job["taskRef"])["cards"][0]
+                self.assertEqual((card["status"], card["attempt"]), ("queued", 0))
+                self.assertEqual(card["reasonCode"], expected_rc)
+                self.store.cancel_run(job["taskRef"])
+            with self.subTest(status=status, kind="controlled_op"):
+                self.runner.side_effect = lambda *a, _p=payload, **kw: WorkerErrorTests().run_cli(
+                    stderr=_p, exit_code=0,
+                )
+                job_op = self.claim("controlled_op", attempts=3)
+                self.scheduler._execute_job(job_op, threading.Event())
+                card_op = self.store.get_run_detail(job_op["taskRef"])["cards"][0]
+                self.assertEqual(card_op["status"], "blocked_non_retryable")
+                self.assertEqual(card_op["reasonCode"], "readback_required_before_retry")
+
+        late_tool = json.dumps({
+            "status": "failed",
+            "context": list(range(600)),
+            "type": "tool_result",
+        }, indent=2)
+        self.assertGreater(len(late_tool.split("\n")), 512)
+        out_tool = WorkerErrorTests().run_cli(stderr=late_tool.encode(), exit_code=0)
+        self.assertTrue(out_tool.completed)
+        self.assertEqual(out_tool.reason_code, "completed")
+        self.assertEqual(out_tool.stderr_tail, "[unparseable JSON diagnostic omitted]")
+
+    def test_codex_r8_p1_2_request_status_cannot_override_top_level_status(self):
+        for request_first in (True, False):
+            fields = [
+                ("type", "error"),
+                ("request", {"status": 429}),
+                ("status", 401),
+                ("message", "unauthorized"),
+                ("context", list(range(600))),
+            ]
+            if not request_first:
+                fields[1], fields[2] = fields[2], fields[1]
+            event = dict(fields)
+            block = json.dumps(event, indent=2)
+            self.assertGreater(len(block.split("\n")), 512)
+            compact = json.dumps(event, separators=(",", ":"))
+            with self.subTest(request_first=request_first):
+                out_single = WorkerErrorTests().run_cli(stderr=compact.encode(), exit_code=0)
+                out_multi = WorkerErrorTests().run_cli(stderr=block.encode(), exit_code=0)
+                self.assertEqual(out_single.reason_code, "headless_auth_failed")
+                self.assertEqual(out_multi.reason_code, "headless_auth_failed")
 
     def test_quota_refunds_switches_role_and_clears_detail_on_success(self):
         job = self.claim()
