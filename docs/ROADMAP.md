@@ -2,8 +2,8 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项、**合回 `main` 分支（确保 `main` 始终指向最新已发布稳定版）**、在 `main` 上打 tag 并推送；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.7.0`（tag `refs/tags/v0.7.0`，`main` / `release/v0.7.0`，最后同步日期：2026-12-18）
-> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）、热修（`v0.6.2`–`v0.6.6`）与 E1 优雅换版（`v0.7.0`）均已收口发版**
+> **现网基线**：`v0.7.1`（tag `refs/tags/v0.7.1`，`main` / `release/v0.7.1`，最后同步日期：2026-12-18）
+> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）、热修（`v0.6.2`–`v0.6.6`）、E1 优雅换版（`v0.7.0`）与 E2/E3/E5 工程底座及通宵可靠性（`v0.7.1`）均已收口发版**
 
 ---
 
@@ -62,18 +62,14 @@
 - [x] **`v0.7.0`**（`refs/tags/v0.7.0` / `main`，Codex R5 APPROVED `9f966b2`）
   - **E1. 守护进程无中断优雅换版、隔离快照崩溃自回滚与登录 `PATH` 同步**：新增 `src/teamupd/env_sync.py`（Windows 注册表 + POSIX 登录 shell 哨兵隔离 `PATH` 同步与安全消毒）与 `src/teamupd/reloader.py`（`data/releases/last-good/` 54 项完整运行时传递依赖 + 隔离可导入校验 + 跨进程锁原子晋升与中断对账 + 独立脱离监督器连续失败自动回滚不改动用户仓库）；打通 `scheduler.py` 受管准入挂起/原子认领预留/外部审查与 Kimi 续期准入关闭、`daemon.py` 受管启动验收握手与 POSIX `SIGHUP` 异步管道、`server.py` 单调代次排空状态机与 `GET /api/ops/upgrade-status` + `POST /api/ops/drain` + `POST /api/ops/reload-accept`、`teamup reload --wait` 钉死会话严格终态校验与工作台 Ops 换版状态/按钮/有界轮询。
   - **Team Up 专属柔和和弦提示音**：改造 `src/teamupd/sound_notify.py`，以纯标准库内存合成 22050 Hz 16-bit PCM WAV（有界两槽缓存、后台线程 `SND_MEMORY | SND_NODEFAULT` 同步播放）替代 Windows 默认系统提示音（`ready` 轻快上行大三和弦 C5→E5→G5、`attention` 温暖双拍下行 D5→A4），一眼听出是 Team Up 任务事件。
+- [x] **`v0.7.1`**（`refs/tags/v0.7.1` / `main`，Codex R13 APPROVED `54bef3f`）
+  - **E2. 仓库防腐烂门禁、垂线架构地图、环境清洗与模块化拆分**：新增 `scripts/repo_hygiene_check.py` 六项静态门禁（文档死链含嵌套徽章、中英文 README 版本一致、无主文档、AI 波次噪音注释、Windows `CREATE_NO_WINDOW` 严格 AST 校验、`reloader.REQUIRED_SNAPSHOT_FILES` 传递依赖与未解析本地导入校验）、`docs/architecture.md` 与 `docs/DESLOP_CHECKLIST.md`；在守护进程启动、`adapters/base.py` 与 `workers.py` 全路径统一剥离父级 Agent 会话环境变量与 `TEAMUP_CLI_TOKEN`；完成 `store.py`→`store_telemetry.py`、`workers.py`→`worker_stream.py` 零破坏拆分与兼容重导出。
+  - **E3. SSE 零丢帧水位接缝、取消双事实围栏与写操作幂等**：新增 `window/kimi_vendor/workbench-sse.js` 并接入 `workbench.js`（先订阅缓冲→独立分页游标拉历史→仅在完整分页后提交 `seq > H` 水位、硬上限溢出恢复期间保持同步缓冲、服务端世代切换重置轮询游标、历史 `approval_decided` 合并刷新）；后端 `/api/events` 返回精确 `page_cursor` + `hasMore`；`scheduler.py` 补齐 `dispatchId` 取消围栏覆盖进度、落盘、验证、提交、熔断记账与 Turbo 自动合入；`server.py`/`store.py` 实现带令牌写操作输入指纹去重（在途项免驱逐、满载 503 背压、等待超时 409）与 `retry_card` 事务内 `expected_dispatch_id` 409 校验。
+  - **E5. 守护进程防休眠与睡醒看门狗宽限（`Keep Awake` + `Wake Grace`）**：新增 `src/teamupd/keep_awake.py`（Windows 专用线程 `SetThreadExecutionState` 接电防休眠且释放失败自动重试、macOS `caffeinate -i` 意外退出自动回收重建、Linux 优雅降级，支持 Ops 状态透出与无丢唤醒请求序号校验）及 `WakeJumpDetector`（墙钟与单调时钟跳变检测 + 有界总宽限预算），接入 `src/trisession/headless_job.py`（120s 睡醒宽限与有界硬上限封顶）。
 
 ---
 
 ## 二、下一阶段工程演进路线（`v0.7.x` 分版规划）
-
-### `v0.7.1` — 工程底座、防污染门禁与通宵运行可靠性
-- [ ] **E2. 仓库防腐烂门禁、垂线架构地图、环境清洗与巨型单文件拆分**
-  - 建立仓库内置静态门禁（拦截文档死链、中英文 `README` 脱节、无主过程文档、AI 波次编号噪音注释，以及除白名单外所有子进程必须带 `CREATE_NO_WINDOW` 防 Windows 闪黑窗）与 `deslop` 审查准入清单；启动 `teamupd` 及拉起子 CLI 前统一剥离父会话环境印记（`CLAUDECODE`、`CLAUDE_CODE_SESSION_ID`、`CODEX_THREAD_ID` 等），杜绝嵌套启动串味；补齐 `docs/architecture.md` 垂线索引表，并按职责拆分 `store.py`、`workers.py`、`workbench.js` 等巨型单文件。
-- [ ] **E3. SSE 零丢帧水位接缝与取消双事实围栏**
-  - 前端与观察者切为「先订阅缓冲增量 → 再拉历史取水位 `H` → 仅放行 `seq > H`」消除断线/刷新丢帧；强化取消/重试的 `dispatchId` 双事实围栏与输入指纹幂等，防止高频并发下旧回合迟到事件串台。
-- [ ] **E5. 守护进程防休眠与睡醒看门狗宽限（`Keep Awake` + `Wake Grace`）**
-  - 有卡片在跑时自动阻止系统空闲休眠（Windows `SetThreadExecutionState` / macOS `caffeinate -i`，屏幕正常熄灭，默认仅接电源生效）；检测系统休眠唤醒后的墙钟跳变，给静默看门狗与活动顺延窗口约 2 分钟恢复宽限，根治通宵挂机断流与睡醒瞬间误判超时。
 
 ### `v0.7.2` — 协作效率、标准化 UI 沙箱验收与可观测诊断
 - [ ] **E4. 跨端交接与评审「首行结论 + 按需展开」上下文预算协议**
