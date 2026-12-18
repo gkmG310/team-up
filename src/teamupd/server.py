@@ -2583,13 +2583,13 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     "task": updated,
                 }
 
-            rework_status, rework_payload, _ = self.app.execute_idempotent_write(
-                rework_fp,
-                _do_rework,
-                persist_after_complete=bool(
-                    rework_client_request_id or rework_dispatch_id or (exp_review_id and exp_fp)
-                ),
+            has_rework_token = bool(
+                rework_client_request_id or rework_dispatch_id or (exp_review_id and exp_fp)
             )
+            if has_rework_token:
+                rework_status, rework_payload, _ = self.app.execute_idempotent_write(rework_fp, _do_rework)
+            else:
+                rework_status, rework_payload = _do_rework()
             self._send_json(rework_payload, status=rework_status, close=is_cli)
             return
 
@@ -2640,11 +2640,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         resp["requestId"] = ref
                     return 200, resp
 
-                cancel_status, cancel_payload, _ = self.app.execute_idempotent_write(
-                    cancel_fp,
-                    _do_cancel,
-                    persist_after_complete=bool(cancel_client_request_id or cancel_dispatch_id),
-                )
+                if cancel_client_request_id or cancel_dispatch_id:
+                    cancel_status, cancel_payload, _ = self.app.execute_idempotent_write(cancel_fp, _do_cancel)
+                else:
+                    cancel_status, cancel_payload = _do_cancel()
                 self._send_json(cancel_payload, status=cancel_status, close=is_cli)
                 return
             if action == "approve":
@@ -2691,11 +2690,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     self.app.scheduler.wake()
                     return 200, {"ok": True, "state": "queued", "taskRef": detail["taskRef"], "cardId": cid}
 
-                retry_status, retry_payload, _ = self.app.execute_idempotent_write(
-                    retry_fp,
-                    _do_retry,
-                    persist_after_complete=bool(retry_client_request_id or retry_dispatch_id),
-                )
+                if retry_client_request_id or retry_dispatch_id:
+                    retry_status, retry_payload, _ = self.app.execute_idempotent_write(retry_fp, _do_retry)
+                else:
+                    retry_status, retry_payload = _do_retry()
                 self._send_json(retry_payload, status=retry_status, close=is_cli)
                 return
             if action == "accept":
