@@ -250,26 +250,26 @@ def _windows_truthiness(test: ast.AST) -> bool | None:
     comparison = _platform_comparison(test)
     if comparison is not None:
         name, operator, value = comparison
-        posix_values = {"posix", "darwin", "linux"} if name != "os.name" else {"posix"}
-        windows_values = {"nt", "win32", "Windows", "windows"}
-        if value in windows_values:
-            return operator == "=="
-        if value in posix_values:
-            return operator == "!="
+        exact_windows = {
+            "os.name": "nt",
+            "sys.platform": "win32",
+            "platform.system": "Windows",
+        }
+        expected_win = exact_windows.get(name)
+        if expected_win is not None:
+            is_win_value = value == expected_win
+            return is_win_value if operator == "==" else (not is_win_value)
     if (
         isinstance(test, ast.Call)
         and isinstance(test.func, ast.Attribute)
         and test.func.attr == "startswith"
-        and _expression_name(test.func.value) in {"sys.platform", "platform"}
+        and _expression_name(test.func.value) == "sys.platform"
         and len(test.args) == 1
         and isinstance(test.args[0], ast.Constant)
         and isinstance(test.args[0].value, str)
     ):
-        prefix = test.args[0].value.lower()
-        if prefix.startswith("win"):
-            return True
-        if prefix in {"darwin", "linux"}:
-            return False
+        prefix = test.args[0].value
+        return "win32".startswith(prefix)
     return None
 
 
@@ -586,6 +586,8 @@ def _package_defined_names(root: Path, package: str) -> set[str]:
 
 def _catches_import_error(handlers: list[ast.ExceptHandler]) -> bool:
     for handler in handlers:
+        if any(isinstance(stmt, ast.Raise) for stmt in handler.body):
+            continue
         if handler.type is None:
             return True
         names: list[str] = []
@@ -605,6 +607,10 @@ def _import_refs(root: Path, path: Path, tree: ast.AST) -> list[tuple[str, int, 
 
     def walk(node: ast.AST, optional_import: bool):
         yield node, optional_import
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            for child in ast.iter_child_nodes(node):
+                yield from walk(child, False)
+            return
         if isinstance(node, ast.Try):
             body_optional = optional_import or _catches_import_error(node.handlers)
             for child in node.body:

@@ -393,6 +393,67 @@ class RepoHygieneTests(unittest.TestCase):
                 violations,
             )
 
+    def test_windows_truthiness_rejects_mismatched_platform_apis_and_long_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(
+                root,
+                "src/teamupd/platform_tricky.py",
+                "import os\n"
+                "import subprocess\n"
+                "import sys\n\n"
+                "def bad1():\n"
+                "    return subprocess.run(['cmd'], creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'nt' else 0)\n\n"
+                "def bad2():\n"
+                "    return subprocess.run(['cmd'], creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'win32' else 0)\n\n"
+                "def bad3():\n"
+                "    return subprocess.run(['cmd'], creationflags=subprocess.CREATE_NO_WINDOW if sys.platform.startswith('windows') else 0)\n\n"
+                "def good1():\n"
+                "    return subprocess.run(['cmd'], creationflags=subprocess.CREATE_NO_WINDOW if sys.platform.startswith('win') else 0)\n",
+            )
+            violations = hygiene.check_windows_subprocess(root)
+            self.assertEqual(len(violations), 3, violations)
+            joined = "\n".join(violations)
+            self.assertIn(":6:", joined)
+            self.assertIn(":9:", joined)
+            self.assertIn(":12:", joined)
+            self.assertNotIn(":15:", joined)
+
+    def test_snapshot_dependencies_rejects_deferred_def_in_try_and_reraising_handler(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "src/teamupd/__init__.py", 'VERSION = "0.7.1"\n')
+            write(
+                root,
+                "src/teamupd/__main__.py",
+                "try:\n"
+                "    def f():\n"
+                "        from .missing_r3_def import foo\n"
+                "        return foo\n"
+                "except ImportError:\n"
+                "    pass\n\n"
+                "try:\n"
+                "    from .missing_r3_reraise import bar\n"
+                "except Exception:\n"
+                "    raise\n",
+            )
+            write(
+                root,
+                "src/teamupd/reloader.py",
+                "from pathlib import Path\n"
+                "REQUIRED_SNAPSHOT_FILES = (\n"
+                '    Path("src/teamupd/__init__.py"),\n'
+                '    Path("src/teamupd/__main__.py"),\n'
+                '    Path("src/teamupd/reloader.py"),\n'
+                '    Path("window/kimi_vendor/index.html"),\n'
+                ")\n",
+            )
+            write(root, "window/kimi_vendor/index.html", "<!doctype html><html></html>\n")
+            violations = hygiene.check_snapshot_dependencies(root)
+            joined = "\n".join(violations)
+            self.assertIn("unresolved local import: teamupd.missing_r3_def", joined)
+            self.assertIn("unresolved local import: teamupd.missing_r3_reraise", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

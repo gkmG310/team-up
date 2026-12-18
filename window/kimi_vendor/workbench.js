@@ -2725,6 +2725,17 @@
       }
       if (typeof isEventStreamAlive === "function" && isEventStreamAlive() && typeof connectEventStream === "function") {
         connectEventStream();
+      } else {
+        if (typeof eventStreamGen === "number") {
+          eventStreamGen += 1;
+        }
+        if (typeof eventPollTimer !== "undefined" && eventPollTimer && typeof window !== "undefined" && typeof window.clearTimeout === "function") {
+          window.clearTimeout(eventPollTimer);
+          eventPollTimer = null;
+        }
+        if (typeof eventsMode !== "undefined" && eventsMode === "polling" && typeof pollEventsOnce === "function") {
+          void pollEventsOnce(typeof eventStreamGen === "number" ? eventStreamGen : undefined);
+        }
       }
       const active = findActiveTask();
       if (active && active.kind === "live") {
@@ -15965,7 +15976,10 @@
     }
     if (eventsMode === "polling") {
       eventPollTimer = window.setTimeout(
-        () => void pollEventsOnce(pollGen, { startCursor: historyCursor, commitWatermarkOnComplete }),
+        () => void pollEventsOnce(
+          pollGen,
+          incompletePagination ? { startCursor: historyCursor, commitWatermarkOnComplete } : {}
+        ),
         incompletePagination ? 50 : 3000
       );
     } else if ((incompletePagination || (commitWatermarkOnComplete && fetchFailed)) && eventsMode !== "disabled") {

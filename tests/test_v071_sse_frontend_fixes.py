@@ -261,6 +261,7 @@ async function bootWorkbench({ fetchImpl, maxBufferOverride } = {}) {
     sseGate,
     pollEventsOnce,
     connectEventStream,
+    startPollingFallback,
     handleLiveChatEvent,
     syncServerEpoch,
     flushSseWatermark,
@@ -921,6 +922,99 @@ class SseFrontendFixesNodeTests(unittest.TestCase):
 })().then(() => console.log("DONE"), (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
 """,
             "V071_SSE_OVERFLOW_706_OK",
+        )
+
+    def test_polling_epoch_reset_between_cycles_restarts_from_zero_without_missing_events(self) -> None:
+        _run_node(
+            self,
+            r"""
+(async () => {
+  const seenUrls = [];
+  let epoch = "ep-a";
+  const epochAEvents = Array.from({ length: 5 }, (_, i) => ({
+    seq: i + 1,
+    id: `a-${i + 1}`,
+    kind: "worker_progress",
+    taskId: "TASK-A",
+    text: `a-${i + 1}`,
+  }));
+  const epochBEvents = Array.from({ length: 10 }, (_, i) => ({
+    seq: i + 1,
+    id: `b-${i + 1}`,
+    kind: "worker_progress",
+    taskId: "TASK-B",
+    text: `b-${i + 1}`,
+  }));
+
+  const timers = [];
+  let nextTimerId = 9000;
+  const { win, api } = await bootWorkbench({
+    fetchImpl: async (url) => {
+      const target = String(url || "");
+      if (target.startsWith("/api/events?since=")) {
+        seenUrls.push(target);
+        const since = Number(new URLSearchParams(target.slice(target.indexOf("?") + 1)).get("since"));
+        const src = epoch === "ep-a" ? epochAEvents : epochBEvents;
+        const page = src.filter((ev) => ev.seq > since);
+        return makeResp({
+          ok: true,
+          serverEpoch: epoch,
+          events: page,
+          cursor: src.length,
+          latestSeq: src.length,
+          hasMore: false,
+          discussionStates: [],
+          fellBehind: false,
+        });
+      }
+      if (target.includes("/api/projects")) return makeResp({ ok: true, projects: [], taskStates: {} });
+      return makeResp({ ok: true, messages: [], events: [], hosts: [], models: {}, drafts: [] });
+    },
+  });
+  win.setTimeout = (fn, delay) => {
+    const entry = { id: ++nextTimerId, fn, delay, cleared: false };
+    timers.push(entry);
+    return entry.id;
+  };
+  win.clearTimeout = (id) => {
+    for (const t of timers) {
+      if (t.id === id) t.cleared = true;
+    }
+  };
+
+  win.__v071Events.length = 0;
+  api.startPollingFallback();
+  await flushTicks(30);
+  assert.strictEqual(api.getLastEventSeq(), 5, "polling finishes epoch A at seq 5");
+
+  // Capture any scheduled polling timer before epoch switches.
+  const staleTimers = timers.filter((t) => !t.cleared && t.delay === 3000);
+  assert.ok(staleTimers.length >= 1, "ordinary 3000ms polling timer scheduled");
+
+  // Another HTTP response announces epoch B -> syncServerEpoch resets cursor to 0 and restarts polling from 0.
+  epoch = "ep-b";
+  assert.strictEqual(api.syncServerEpoch("ep-b"), true);
+  assert.ok(staleTimers.every((t) => t.cleared), "epoch reset clears stale polling timer");
+
+  // Even if an old timer callback somehow runs, stale pollGen must be ignored.
+  for (const t of staleTimers) {
+    try { t.fn(); } catch (_) {}
+  }
+  await flushTicks(40);
+
+  const bSeqs = win.__v071Events
+    .filter((ev) => String(ev?.id || "").startsWith("b-"))
+    .map((ev) => ev.seq);
+  assert.deepStrictEqual(
+    bSeqs,
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    `epoch B must deliver 1..10 without skipping 1..5 (urls=${seenUrls.join(",")})`,
+  );
+  assert.strictEqual(api.getLastEventSeq(), 10);
+  console.log("V071_POLLING_EPOCH_RESET_OK");
+})().then(() => console.log("DONE"), (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+""",
+            "V071_POLLING_EPOCH_RESET_OK",
         )
 
 
