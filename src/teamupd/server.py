@@ -1034,8 +1034,8 @@ class TeamUpApp:
         advisor_verified_roles = get_cached_advisor_readiness(
             clis,
             contract_verifier=advisor_verifier,
-            trigger_refresh=True,
-            refresh_clis_fn=refresh_fn,
+            trigger_refresh=not self.sandbox_mode,
+            refresh_clis_fn=(None if self.sandbox_mode else refresh_fn),
         )
         release = read_release_state(self.data_root)
         last_good_raw = release.get("lastGood")
@@ -1317,23 +1317,36 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         self._teamup_response_status = int(code)
         super().send_response(code, message)
 
+    def parse_request(self) -> bool:
+        ok = super().parse_request()
+        if ok:
+            self._teamup_req_started = time.perf_counter()
+        return ok
+
+    def send_header(self, keyword: str, value: str) -> None:
+        if str(keyword).lower() == "content-type" and "text/event-stream" in str(value).lower():
+            self._teamup_is_stream = True
+        super().send_header(keyword, value)
+
     def handle_one_request(self) -> None:
-        started = time.perf_counter()
+        self._teamup_req_started = None
         self._teamup_response_status = 0
+        self._teamup_is_stream = False
         try:
             super().handle_one_request()
         finally:
+            started = self._teamup_req_started
             status = int(getattr(self, "_teamup_response_status", 0) or 0)
             operation = f"{getattr(self, 'command', None) or 'HTTP'} {urlparse(getattr(self, 'path', '') or '').path}"
-            duration_ms = (time.perf_counter() - started) * 1000.0
             try:
-                self.app.diagnostics.record_slow_op(
-                    kind="http",
-                    op=operation,
-                    duration_ms=duration_ms,
-                    ok=status < 500,
-                )
-                if 500 <= status <= 599:
+                if started is not None and status > 0 and not self._teamup_is_stream:
+                    self.app.diagnostics.record_slow_op(
+                        kind="http",
+                        op=operation,
+                        duration_ms=(time.perf_counter() - started) * 1000.0,
+                        ok=status < 500,
+                    )
+                if started is not None and 500 <= status <= 599:
                     self.app.diagnostics.record_incident(
                         scope="internal",
                         category="http_5xx",
@@ -1603,7 +1616,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         budget_deadline = time.monotonic() + 8.0
         for card in detail.get("cards") or []:
             worktree = card.get("worktreePath") or ""
-            if worktree and time.monotonic() < budget_deadline:
+            if worktree and not self.app.sandbox_mode and time.monotonic() < budget_deadline:
                 card["worktreeDiffStat"] = self.app.runtime.worktree_diff_stat(worktree, mounts)
             else:
                 card["worktreeDiffStat"] = ""
@@ -1757,7 +1770,12 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if q1("inspect") in ("1", "true"):
                 if not ref:
                     raise StoreError("bad_task_query", "inspect 需要指定 --task")
-                self._send_json(self._task_inspect_detail(ref, q1("card")), close=is_cli)
+                detail = self._task_inspect_detail(ref, q1("card"))
+                if q1("full") in ("1", "true"):
+                    detail = compact_task_inspect_payload(detail, full=True)
+                elif q1("compact") in ("1", "true"):
+                    detail = compact_task_inspect_payload(detail, full=False)
+                self._send_json(detail, close=is_cli)
                 return
             if q1("retry_failed") in ("1", "true"):
                 self._send_json(self.app.store.get_retry_failed_spec(ref), close=is_cli)
@@ -1785,6 +1803,13 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/diff":
+            if self.app.sandbox_mode:
+                self._send_json({
+                    "ok": False,
+                    "code": "sandbox_read_only",
+                    "error": "沙箱预览模式（TEAMUP_SANDBOX=1）禁止访问宿主机仓库 diff 或导出 bundle",
+                }, status=403, close=is_cli)
+                return
             ref = q1("task_ref") or q1("task")
             card_id = q1("card")
             role = q1("role")
@@ -1809,6 +1834,13 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/cli/export":
+            if self.app.sandbox_mode:
+                self._send_json({
+                    "ok": False,
+                    "code": "sandbox_read_only",
+                    "error": "沙箱预览模式（TEAMUP_SANDBOX=1）禁止访问宿主机仓库 diff 或导出 bundle",
+                }, status=403, close=is_cli)
+                return
             if not is_cli:
                 raise StoreError("cli_access_denied", "仅允许持有 CLI 会话令牌访问", status=403)
             ref = q1("task")
@@ -1959,9 +1991,9 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         task_match = re.fullmatch(r"/api/tasks/([^/]+)", path)
         if task_match:
             detail = self._task_inspect_detail(task_match.group(1), q1("card"))
-            if q1("full") == "1":
+            if q1("full") in ("1", "true"):
                 detail = compact_task_inspect_payload(detail, full=True)
-            elif q1("compact") == "1":
+            elif q1("compact") in ("1", "true"):
                 detail = compact_task_inspect_payload(detail, full=False)
             self._send_json(detail, close=is_cli)
             return

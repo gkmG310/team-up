@@ -65,7 +65,7 @@ teamup wait --task TASK-XXXXXXXX --until collect_ready --timeout 1800
 - 派单成功后拿到 `taskRef`（`TASK-XXXXXXXX`），用 `teamup wait --until collect_ready` 阻塞等待，直到任务可进入验收或已验收；命令命中即输出一行 JSON 并退出，适合放在后台命令中等待，禁止高频轮询 `teamup task status` 消耗上下文。
 - `--until collect_ready` 同时覆盖验收就绪与已验收状态；如需等待审批结果用 `--until approved`，等待整单终态用 `--until terminal`。
 - 超时或失败时返回 `ok: false` 与对应 `code`（如 `wait_timeout`、`pool_failed`），按返回的失败卡片与 `reason` 处理，不要盲目重派整批。
-- 收到 `collect_ready` 后查看脱敏 diff（`teamup diff --task TASK-XXXXXXXX --text`），确认无误再执行 `teamup task accept --task TASK-XXXXXXXX`（`turbo` 已自动合入的批次无需重复验收）。
+- 收到 `collect_ready` 后查看脱敏 diff（`teamup diff --task TASK-XXXXXXXX --card <CARD_ID> --text`，可用 `--role <ROLE>` 替代 `--card <CARD_ID>`），确认无误再执行 `teamup task accept --task TASK-XXXXXXXX`（`turbo` 已自动合入的批次无需重复验收）。
 
 ## 5. 失败诊断与按需展开（`teamup task inspect`）
 
@@ -112,7 +112,7 @@ teamup --skill
   -> teamup dispatch --project <PROJECT_ID> --spec-file ./cards.json --approval-mode auto --dry-run
   -> teamup dispatch --project <PROJECT_ID> --spec-file ./cards.json --approval-mode auto
   -> teamup wait --task TASK-XXXXXXXX --until collect_ready --timeout 1800
-  -> teamup diff --task TASK-XXXXXXXX --text
+  -> teamup diff --task TASK-XXXXXXXX --card <CARD_ID> --text
   -> 失败/阻断时 teamup task inspect --task <REF> [--full] 与 retry-card
   -> 通过后 teamup task accept --task TASK-XXXXXXXX（turbo 自动合入除外）
   -> 升级/换版后 teamup reload --wait 并重新 teamup --skill

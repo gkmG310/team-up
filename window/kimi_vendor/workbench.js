@@ -12996,9 +12996,11 @@
         ));
       }
       for (const [kind, entry] of Object.entries(slowStats).slice(0, 3)) {
+        const p95Ms = Number.isFinite(entry?.p95Ms) ? entry.p95Ms.toFixed(1) : "0.0";
+        const maxMs = Number.isFinite(entry?.maxMs) ? entry.maxMs.toFixed(1) : "0.0";
         diagnosticsList.append(node(
           "span",
-          `${kind} · ${Number(entry?.count || 0)} 次 · p95 ${Number(entry?.p95Ms || 0).toFixed(1)} ms · 最大 ${Number(entry?.maxMs || 0).toFixed(1)} ms`,
+          `${kind} · ${Number(entry?.count || 0)} 次 · p95 ${p95Ms} ms · 最大 ${maxMs} ms`,
           "ops-host-reason",
         ));
       }

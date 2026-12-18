@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -37,6 +38,14 @@ SECRET_PEM = (
     "MIIEowIBAAKCAQEA1234567890abcdefghijklmnopqrstuvwxyzABCD\n"
     "-----END RSA PRIVATE KEY-----"
 )
+
+
+class _CapturedOutput:
+    def __init__(self) -> None:
+        self.buffer = io.BytesIO()
+
+    def getvalue(self) -> str:
+        return self.buffer.getvalue().decode("utf-8")
 
 
 class ClassifyFailureScopeTests(unittest.TestCase):
@@ -477,6 +486,14 @@ class PreviewSandboxTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_current_home_with_spaces_is_redacted_before_generic_path_regex(self) -> None:
+        home = Path("C:/Users/Alice Smith")
+        with patch.object(preview_sandbox.Path, "home", return_value=home):
+            sanitized = preview_sandbox.sanitize_sandbox_value(r"C:\Users\Alice Smith\private\secret.txt")
+        self.assertEqual(sanitized, "[USER_HOME]")
+        self.assertNotIn("Alice Smith", sanitized)
+        self.assertNotIn("private", sanitized)
+
     def test_same_path_and_missing_source_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -501,12 +518,70 @@ class PreviewSandboxTests(unittest.TestCase):
             blob = dest.read_bytes()
             self.assertTrue(b"stale plaintext secret" not in blob, "stale destination content was not replaced")
 
+    def test_wal_without_shm_uses_temporary_copy_after_readonly_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            source = tmp_path / "wal.sqlite3"
+            dest = tmp_path / "sandbox.sqlite3"
+            wal = Path(str(source) + "-wal")
+            shm = Path(str(source) + "-shm")
+            conn = sqlite3.connect(str(source))
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA wal_autocheckpoint = 0")
+                conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, body TEXT)")
+                conn.execute("INSERT INTO messages(body) VALUES (?)", (f"token={SECRET_TOKEN_VALUE}",))
+                conn.commit()
+                source_bytes = source.read_bytes()
+                wal_bytes = wal.read_bytes()
+            finally:
+                conn.close()
+            source.write_bytes(source_bytes)
+            wal.write_bytes(wal_bytes)
+            shm.unlink(missing_ok=True)
+            self.assertTrue(wal.is_file())
+            self.assertFalse(shm.exists())
+
+            real_connect = sqlite3.connect
+
+            class ReadOnlyVacuumFailure:
+                def __init__(self, target: str) -> None:
+                    self.conn = real_connect(target, uri=True, isolation_level=None)
+
+                def execute(self, sql: str, parameters=()):
+                    if sql == "VACUUM INTO ?":
+                        raise sqlite3.OperationalError("readonly WAL database has no SHM")
+                    return self.conn.execute(sql, parameters)
+
+                def close(self) -> None:
+                    self.conn.close()
+
+            def fake_connect(target, *args, **kwargs):
+                if kwargs.get("uri") and str(target).endswith("?mode=ro"):
+                    return ReadOnlyVacuumFailure(str(target))
+                return real_connect(target, *args, **kwargs)
+
+            with patch.object(preview_sandbox.sqlite3, "connect", new=fake_connect):
+                stats = preview_sandbox.create_sanitized_sandbox_db(source, dest)
+
+            self.assertTrue(stats["vacuumed"])
+            self.assertEqual(source.read_bytes(), source_bytes)
+            self.assertEqual(wal.read_bytes(), wal_bytes)
+            self.assertFalse(shm.exists())
+            conn = sqlite3.connect(str(dest))
+            try:
+                body = conn.execute("SELECT body FROM messages").fetchone()[0]
+                self.assertNotIn(SECRET_TOKEN_VALUE, body)
+                self.assertIn("[SECRET_REDACTED]", body)
+            finally:
+                conn.close()
+
     def test_prepare_only_cli_outputs_json_and_sandbox_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "real.sqlite3"
             _create_source_db(source)
-            buffer = io.StringIO()
-            error_buffer = io.StringIO()
+            buffer = _CapturedOutput()
+            error_buffer = _CapturedOutput()
             with redirect_stdout(buffer), redirect_stderr(error_buffer):
                 code = preview_sandbox.main(["--source-db", str(source), "--prepare-only"])
             self.assertEqual(code, 0, error_buffer.getvalue())
@@ -528,6 +603,8 @@ class PreviewSandboxTests(unittest.TestCase):
             env = preview_sandbox.sandbox_env(root, root / "data")
             self.assertEqual(env["TEAMUP_SANDBOX"], "1")
             self.assertEqual(env["TEAMUP_DATA_ROOT"], str(root / "data"))
+            self.assertEqual(env["TEAMUP_QUOTA_PROVIDER"], "none")
+            self.assertEqual(env["TEAMUP_KEEP_AWAKE"], "0")
             self.assertTrue(env["PYTHONPATH"])
             self.assertIn(str(SRC), env["PYTHONPATH"])
         self.assertTrue(preview_sandbox._status_reports_sandbox({"sandboxMode": True}))
@@ -546,6 +623,8 @@ class UiSnapshotTests(unittest.TestCase):
         self.assertEqual(ui_snapshot.parse_themes(" Dark , LIGHT , dark "), ["dark", "light"])
         with self.assertRaises(ValueError):
             ui_snapshot.parse_themes(" , ")
+        with self.assertRaises(ValueError):
+            ui_snapshot.parse_themes("../../evil")
         self.assertEqual(ui_snapshot.parse_viewports("1440x900,900x760"), [(1440, 900), (900, 760)])
         self.assertEqual(ui_snapshot.parse_viewports("1440X900, 1440x900"), [(1440, 900)])
         for bad in ("abc", "1440*900", "0x900", "-10x20"):
@@ -666,6 +745,55 @@ class UiSnapshotTests(unittest.TestCase):
             ui_snapshot.build_comparison_html(manifest, None, out_html)
             text = out_html.read_text(encoding="utf-8")
             self.assertIn("../shots/theme.png", text)
+
+    def test_image_ref_rejects_schemes_encodes_relative_paths_and_uses_uri_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_html = tmp_path / "report" / "comparison.html"
+            for raw in ("javascript:alert(1)", "http://example.test/a.png", "data:image/png;base64,AAAA"):
+                with self.subTest(raw=raw):
+                    self.assertEqual(ui_snapshot._image_ref({}, {"file": raw}, out_html), "")
+
+            image = tmp_path / "shots" / "a #% b.png"
+            image.parent.mkdir()
+            image.write_bytes(b"png")
+            manifest = {"outDir": str(image.parent)}
+            shot = {"file": image.name}
+            self.assertEqual(
+                ui_snapshot._image_ref(manifest, shot, out_html),
+                "../shots/a%20%23%25%20b.png",
+            )
+            self.assertEqual(
+                ui_snapshot._image_ref(manifest, {"file": "missing #?% b.png"}, out_html),
+                "../shots/missing%20%23%3F%25%20b.png",
+            )
+            expected_uri = image.resolve().as_uri()
+            with patch.object(ui_snapshot.os.path, "relpath", side_effect=ValueError("different drives")):
+                self.assertEqual(ui_snapshot._image_ref(manifest, shot, out_html), expected_uri)
+
+    def test_main_returns_error_and_exit_one_when_capture_fails(self) -> None:
+        manifest = {
+            "shotCount": 1,
+            "shots": [{"file": "", "error": "截图失败"}],
+            "pageErrors": ["capture failed: 截图失败"],
+            "consoleErrors": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            stdout = _CapturedOutput()
+            stderr = _CapturedOutput()
+            with (
+                patch.object(ui_snapshot, "capture_snapshots", return_value=manifest) as capture,
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+            ):
+                code = ui_snapshot.main(["--url", "http://127.0.0.1:8766/", "--out-dir", tmp])
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(code, 1)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["shotCount"], 1)
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertEqual(capture.call_args.kwargs["wait_until"], "networkidle")
+            self.assertEqual(capture.call_args.kwargs["settle_ms"], 400)
 
 
 if __name__ == "__main__":

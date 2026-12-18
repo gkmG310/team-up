@@ -1220,6 +1220,7 @@ body.is-resizing-pane * { cursor: col-resize !important; }
 .ops-host-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .ops-host-reason { font-size: 11px; color: var(--ink-secondary); overflow-wrap: anywhere; }
 .ops-host-action { font-size: 11px; color: var(--accent); overflow-wrap: anywhere; }
+.cli-version-outdated .ops-host-action.host-mode-warning { color: var(--danger); }
 .ops-cred-row {
   padding: 10px 12px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line);
   display: grid; gap: 6px; font-size: 12px;

@@ -1,11 +1,13 @@
 """Tests for Team Up v0.7.2 (E6): version-bound SKILL.md and CLI minimum version gate."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -13,7 +15,9 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from teamupd import cli_versions  # noqa: E402
-from teamupd.adapters.base import HostCliInfo  # noqa: E402
+from teamupd.adapters.base import CliAdapter, HostCliInfo  # noqa: E402
+from teamupd.adapters.dsh import DshAdapter  # noqa: E402
+from teamupd.adapters.zcode import ZCodeAdapter  # noqa: E402
 
 
 class ParseSemverTests(unittest.TestCase):
@@ -82,6 +86,29 @@ class EvaluateCliVersionTests(unittest.TestCase):
                 self.assertIn("0.100.0", result["message"])
                 self.assertIn(result["upgradeCommand"], result["message"])
 
+    def test_role_lookup_is_case_insensitive(self) -> None:
+        upper = cli_versions.evaluate_cli_version("Codex", "codex-cli 0.179.0")
+        self.assertEqual(upper["role"], "codex")
+        self.assertEqual(upper["status"], "ok")
+        self.assertFalse(upper["blocked"])
+        self.assertEqual(upper["minVersion"], "0.100.0")
+        self.assertEqual(upper["upgradeCommand"], cli_versions.CLI_UPGRADE_HINTS["codex"])
+
+        outdated = cli_versions.evaluate_cli_version("  OpEnCoDe ", "0.0.9")
+        self.assertEqual(outdated["role"], "opencode")
+        self.assertEqual(outdated["status"], "outdated")
+        self.assertTrue(outdated["blocked"])
+
+        custom = cli_versions.evaluate_cli_version("CoDeX", "1.9.9", min_versions={"Codex": "2.0.0"})
+        self.assertEqual(custom["status"], "outdated")
+        self.assertEqual(custom["minVersion"], "2.0.0")
+
+        exact_first = cli_versions.evaluate_cli_version(
+            "Codex", "2.5.0", min_versions={"codex": "2.0.0", "Codex": "3.0.0"},
+        )
+        self.assertEqual(exact_first["minVersion"], "2.0.0")
+        self.assertEqual(exact_first["status"], "ok")
+
     def test_undeclared_role_is_allowed_as_unverified(self) -> None:
         result = cli_versions.evaluate_cli_version("my-local-bot", "1.2.3")
         self.assertEqual(result["status"], "unverified")
@@ -131,6 +158,138 @@ class EvaluateCliVersionTests(unittest.TestCase):
         for role in expected_roles:
             self.assertIsNotNone(cli_versions.parse_semver(cli_versions.CLI_MIN_VERSIONS[role]), role)
             self.assertTrue(cli_versions.CLI_UPGRADE_HINTS[role].strip(), role)
+
+
+class DetectCliVersionTests(unittest.TestCase):
+    def test_sandbox_and_missing_path_skip_without_subprocess(self) -> None:
+        with patch("teamupd.cli_versions.subprocess.run") as run_mock:
+            self.assertEqual(
+                cli_versions.detect_cli_version(["fake", "--version"], env={"TEAMUP_SANDBOX": "1"}),
+                "",
+            )
+            self.assertEqual(
+                cli_versions.detect_cli_version(
+                    ["fake", "--version"], env={"TEAMUP_SKIP_CLI_VERSION_PROBE": "true"},
+                ),
+                "",
+            )
+            self.assertEqual(
+                cli_versions.detect_cli_version(
+                    ["fake", "--version"], env={"TEAMUP_SKIP_CLI_VERSION_PROBE": "YES"},
+                ),
+                "",
+            )
+            self.assertEqual(cli_versions.detect_cli_version([], env={}), "")
+            self.assertEqual(cli_versions.detect_cli_version(["fake"], env={}), "")
+            with tempfile.TemporaryDirectory() as tmp:
+                missing = Path(tmp) / "does-not-exist" / "tool.exe"
+                self.assertEqual(
+                    cli_versions.detect_cli_version([str(missing), "--version"], env={"PATH": ""}),
+                    "",
+                )
+                self.assertEqual(cli_versions.detect_cli_version([tmp], env={"PATH": ""}), "")
+            run_mock.assert_not_called()
+
+    def test_probe_reads_first_line_and_caches_by_stat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "fake-cli.exe"
+            exe.write_text("stub", encoding="utf-8")
+            completed = SimpleNamespace(stdout="\ncodex-cli 0.179.0\nsecond line\n", stderr="")
+            clean_env = {"PATH": "", "TEAMUP_SANDBOX": "", "TEAMUP_SKIP_CLI_VERSION_PROBE": ""}
+            with patch.dict(os.environ, {"TEAMUP_SANDBOX": "", "TEAMUP_SKIP_CLI_VERSION_PROBE": ""}, clear=False), \
+                    patch("teamupd.cli_versions.subprocess.run", return_value=completed) as run_mock:
+                first = cli_versions.detect_cli_version([str(exe), "--version"], env=clean_env)
+                second = cli_versions.detect_cli_version([str(exe), "--version"], env=clean_env)
+            self.assertEqual(first, "codex-cli 0.179.0")
+            self.assertEqual(second, "codex-cli 0.179.0")
+            self.assertEqual(run_mock.call_count, 1)
+
+
+class BuildVersionArgvTests(unittest.TestCase):
+    def test_default_builtin_and_custom_plugin(self) -> None:
+        info = HostCliInfo(role="codex", configured=True, exe="/opt/codex", status="ready")
+        self.assertEqual(CliAdapter().build_version_argv(info), ["/opt/codex", "--version"])
+        custom = CliAdapter()
+        custom.builtin = False
+        self.assertEqual(custom.build_version_argv(info), [])
+        self.assertEqual(
+            CliAdapter().build_version_argv(
+                HostCliInfo(role="codex", configured=True, exe="", status="missing"),
+            ),
+            [],
+        )
+
+    def test_zcode_and_dsh_version_argv_never_launch_gui_directly(self) -> None:
+        zcode = ZCodeAdapter()
+        z_info = HostCliInfo(
+            role="zcode",
+            configured=True,
+            exe=r"C:\Zcode\ZCode.exe",
+            status="ready",
+            extra={
+                "cjs": r"C:\Zcode\resources\glm\zcode.cjs",
+                "builtin": r"C:\Zcode\resources\config\provider\zcode-builtin.json",
+            },
+        )
+        z_argv = zcode.build_version_argv(z_info)
+        self.assertEqual(
+            z_argv,
+            [r"C:\Zcode\ZCode.exe", r"C:\Zcode\resources\glm\zcode.cjs", "--version"],
+        )
+        self.assertEqual(len(z_argv), 3)
+        self.assertEqual(
+            zcode.build_version_argv(
+                HostCliInfo(role="zcode", configured=True, exe=r"C:\Zcode\ZCode.exe", status="ready", extra={}),
+            ),
+            [],
+        )
+        self.assertEqual(
+            zcode.build_env({"PATH": ""}, cli_info=z_info).get("ELECTRON_RUN_AS_NODE"),
+            "1",
+        )
+
+        dsh = DshAdapter()
+        d_info = HostCliInfo(
+            role="dsh",
+            configured=True,
+            exe=r"C:\DSH\DeepSeek Harness.exe",
+            status="ready",
+            extra={"cli_js": r"C:\DSH\resources\app.asar\dsh\cli.js"},
+        )
+        self.assertEqual(
+            dsh.build_version_argv(d_info),
+            [r"C:\DSH\DeepSeek Harness.exe", r"C:\DSH\resources\app.asar\dsh\cli.js", "--version"],
+        )
+        self.assertEqual(
+            dsh.build_version_argv(
+                HostCliInfo(
+                    role="dsh",
+                    configured=True,
+                    exe=r"C:\DSH\DeepSeek Harness.exe",
+                    status="ready",
+                    extra={},
+                ),
+            ),
+            [],
+        )
+        self.assertEqual(
+            dsh.build_env({"PATH": ""}, cli_info=d_info).get("ELECTRON_RUN_AS_NODE"),
+            "1",
+        )
+
+    def test_discover_probes_version_with_adapter_env(self) -> None:
+        adapter = DshAdapter()
+        with patch.object(
+            adapter,
+            "discover_exe",
+            return_value=(r"C:\fake\dsh.exe", {"cli_js": r"C:\fake\cli.js"}, ""),
+        ), patch("teamupd.adapters.base.detect_cli_version", return_value="dsh 0.2.0") as probe:
+            info = adapter.discover()
+        self.assertEqual(info.version, "dsh 0.2.0")
+        probe.assert_called_once()
+        called_argv = probe.call_args.args[0]
+        self.assertEqual(called_argv, [r"C:\fake\dsh.exe", r"C:\fake\cli.js", "--version"])
+        self.assertEqual(probe.call_args.kwargs["env"].get("ELECTRON_RUN_AS_NODE"), "1")
 
 
 class EvaluateAllCliVersionsTests(unittest.TestCase):

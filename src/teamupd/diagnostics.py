@@ -236,7 +236,7 @@ def _normalize_scope(scope: Any, category: str, status_code: int | None) -> str:
     value = str(scope or "").strip().casefold()
     if value in ("external", "internal"):
         return value
-    return classify_failure_scope(value or category, status_code=status_code)
+    return classify_failure_scope(category or value, status_code=status_code)
 
 
 def _public_incident(record: Mapping[str, Any]) -> dict[str, Any]:

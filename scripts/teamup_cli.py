@@ -1234,6 +1234,7 @@ def run(args, wb):
             "ok": True, "deploymentId": card.get("deploymentId"), "servicesOk": card.get("servicesOk"),
             "approvalReady": card.get("approvalReady"), "approvalReadinessSource": card.get("approvalReadinessSource"),
             "approvalPolicy": card.get("approvalPolicy"), "controlRole": card.get("controlRole"),
+            "sandboxMode": bool(card.get("sandboxMode")), "cliVersions": card.get("cliVersions") or {},
             "cli": {**((card.get("cliHealth") or {}).get("roles") or {}),
                                            "kimiwork": hosts.get("kimiwork") if isinstance(hosts, dict) else None},
             "pendingDraftsCount": len(pending.get("drafts") or []),
@@ -1381,12 +1382,12 @@ def run(args, wb):
         if args.action == "inspect":
             if not re.fullmatch(r"(?:TASK-[A-F0-9]{8}|start-[0-9a-fA-F]{32})", args.task):
                 raise CliError("bad_task_query")
-            query = {"full": "1"} if args.full else {"compact": "1"}
+            query = {"task": args.task, "inspect": "1", "full" if args.full else "compact": "1"}
             if args.card is not None:
                 if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", args.card):
                     raise CliError("bad_task_query")
                 query["card"] = args.card
-            return wb.call("/api/tasks/" + quote(args.task, safe=""), query=query)
+            return wb.call("/api/cli/tasks", query=query)
         if args.action == "retry-failed":
             if not re.fullmatch(r"TASK-[A-F0-9]{8}", args.task):
                 raise CliError("bad_task_query")
@@ -1600,12 +1601,17 @@ def main():
     try:
         args = parser().parse_args()
         if args.skill:
+            repo_root = Path(__file__).resolve().parents[1]
+            src_root = str(repo_root / "src")
+            if not sys.path or sys.path[0] != src_root:
+                sys.path.insert(0, src_root)
+            from teamupd.cli_versions import load_bundled_skill_markdown
             try:
-                from teamupd.cli_versions import load_bundled_skill_markdown
-            except ModuleNotFoundError:
-                sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-                from teamupd.cli_versions import load_bundled_skill_markdown
-            sys.stdout.buffer.write(load_bundled_skill_markdown().encode("utf-8"))
+                markdown = load_bundled_skill_markdown(repo_root=repo_root)
+            except OSError as exc:
+                raise CliError("skill_unavailable", str(exc)) from exc
+            sys.stdout.buffer.write(markdown.encode("utf-8"))
+            sys.stdout.buffer.flush()
             return 0
         if not args.command:
             raise CliError("invalid_arguments", "Use --help for the command syntax.")

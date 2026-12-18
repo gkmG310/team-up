@@ -90,6 +90,20 @@ _HOME_PATH_RES = _home_path_regexes()
 
 def _redact_local_paths(text: str) -> str:
     out = text
+    try:
+        current_home = str(Path.home())
+    except Exception:
+        current_home = ""
+    if current_home and current_home not in ("/", "\\"):
+        home_variants = {current_home, current_home.replace("\\", "/"), current_home.replace("/", "\\")}
+        for home in sorted(home_variants, key=len, reverse=True):
+            home_pattern = (
+                re.escape(home)
+                + r"(?=$|[\\/\s\"'<>|,;)\]}])"
+                + r"(?:[\\/]+[^\s\"'<>|,;)\]}]+)*"
+            )
+            flags = re.IGNORECASE if os.name == "nt" else 0
+            out = re.sub(home_pattern, _USER_HOME_PLACEHOLDER, out, flags=flags)
     for pattern in _HOME_PATH_RES:
         out = pattern.sub(_USER_HOME_PLACEHOLDER, out)
     out = _WINDOWS_HOME_PATH_RE.sub(_USER_HOME_PLACEHOLDER, out)
@@ -190,73 +204,82 @@ def _sanitize_database(dest_db: Path) -> dict[str, Any]:
                 "AND name NOT LIKE 'sqlite_%' ORDER BY name"
             ).fetchall()
         ]
-        for table in table_names:
-            quoted = _quote_identifier(table)
-            columns = conn.execute(f"PRAGMA table_info({quoted})").fetchall()
-            # PRAGMA table_info rows: (cid, name, type, notnull, dflt_value, pk)
-            pk_names = {str(col[1]) for col in columns if int(col[5] or 0) > 0}
-            text_indexes = [
-                index
-                for index, col in enumerate(columns)
-                if str(col[1]) not in pk_names and _is_text_column(col[2])
-            ]
-            table_rows = 0
-            table_rows_sanitized = 0
-            table_fields_sanitized = 0
-            if not columns:
-                table_stats[table] = {"rows": 0, "rowsSanitized": 0, "fieldsSanitized": 0}
-                continue
-            use_rowid = True
-            try:
-                rows = conn.execute(f'SELECT rowid AS "__teamup_rowid__", * FROM {quoted}').fetchall()
-            except sqlite3.OperationalError:
-                use_rowid = False
-                rows = conn.execute(f"SELECT * FROM {quoted}").fetchall()
-            if use_rowid:
-                all_names = ["__teamup_rowid__", *[str(col[1]) for col in columns]]
-            else:
-                all_names = [str(col[1]) for col in columns]
-            for row in rows:
-                table_rows += 1
-                rows_scanned += 1
-                record = dict(zip(all_names, row))
-                updates: dict[str, str] = {}
-                for index in text_indexes:
-                    col_name = str(columns[index][1])
-                    value = record.get(col_name)
-                    if not isinstance(value, str) or not value:
-                        continue
-                    sanitized = sanitize_sandbox_value(value)
-                    if sanitized != value:
-                        updates[col_name] = sanitized
-                if not updates:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for table in table_names:
+                quoted = _quote_identifier(table)
+                columns = conn.execute(f"PRAGMA table_info({quoted})").fetchall()
+                # PRAGMA table_info rows: (cid, name, type, notnull, dflt_value, pk)
+                pk_names = {str(col[1]) for col in columns if int(col[5] or 0) > 0}
+                text_indexes = [
+                    index
+                    for index, col in enumerate(columns)
+                    if str(col[1]) not in pk_names and _is_text_column(col[2])
+                ]
+                table_rows = 0
+                table_rows_sanitized = 0
+                table_fields_sanitized = 0
+                if not columns:
+                    table_stats[table] = {"rows": 0, "rowsSanitized": 0, "fieldsSanitized": 0}
                     continue
-                table_rows_sanitized += 1
-                rows_sanitized += 1
-                table_fields_sanitized += len(updates)
-                fields_sanitized += len(updates)
-                set_clause = ", ".join(f"{_quote_identifier(name)} = ?" for name in updates)
-                values = list(updates.values())
+                use_rowid = True
+                try:
+                    rows = conn.execute(f'SELECT rowid AS "__teamup_rowid__", * FROM {quoted}').fetchall()
+                except sqlite3.OperationalError:
+                    use_rowid = False
+                    rows = conn.execute(f"SELECT * FROM {quoted}").fetchall()
                 if use_rowid:
-                    conn.execute(
-                        f"UPDATE {quoted} SET {set_clause} WHERE rowid = ?",
-                        [*values, record["__teamup_rowid__"]],
-                    )
+                    all_names = ["__teamup_rowid__", *[str(col[1]) for col in columns]]
                 else:
-                    pk_columns = [str(col[1]) for col in columns if str(col[1]) in pk_names]
-                    where_clause = " AND ".join(
-                        f"{_quote_identifier(name)} = ?" for name in pk_columns
-                    )
-                    where_values = [record.get(name) for name in pk_columns]
-                    conn.execute(
-                        f"UPDATE {quoted} SET {set_clause} WHERE {where_clause}",
-                        [*values, *where_values],
-                    )
-            table_stats[table] = {
-                "rows": table_rows,
-                "rowsSanitized": table_rows_sanitized,
-                "fieldsSanitized": table_fields_sanitized,
-            }
+                    all_names = [str(col[1]) for col in columns]
+                for row in rows:
+                    table_rows += 1
+                    rows_scanned += 1
+                    record = dict(zip(all_names, row))
+                    updates: dict[str, str] = {}
+                    for index in text_indexes:
+                        col_name = str(columns[index][1])
+                        value = record.get(col_name)
+                        if not isinstance(value, str) or not value:
+                            continue
+                        sanitized = sanitize_sandbox_value(value)
+                        if sanitized != value:
+                            updates[col_name] = sanitized
+                    if not updates:
+                        continue
+                    table_rows_sanitized += 1
+                    rows_sanitized += 1
+                    table_fields_sanitized += len(updates)
+                    fields_sanitized += len(updates)
+                    set_clause = ", ".join(f"{_quote_identifier(name)} = ?" for name in updates)
+                    values = list(updates.values())
+                    if use_rowid:
+                        conn.execute(
+                            f"UPDATE {quoted} SET {set_clause} WHERE rowid = ?",
+                            [*values, record["__teamup_rowid__"]],
+                        )
+                    else:
+                        pk_columns = [str(col[1]) for col in columns if str(col[1]) in pk_names]
+                        where_clause = " AND ".join(
+                            f"{_quote_identifier(name)} = ?" for name in pk_columns
+                        )
+                        where_values = [record.get(name) for name in pk_columns]
+                        conn.execute(
+                            f"UPDATE {quoted} SET {set_clause} WHERE {where_clause}",
+                            [*values, *where_values],
+                        )
+                table_stats[table] = {
+                    "rows": table_rows,
+                    "rowsSanitized": table_rows_sanitized,
+                    "fieldsSanitized": table_fields_sanitized,
+                }
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
         conn.execute("VACUUM")
     finally:
         conn.close()
@@ -298,16 +321,31 @@ def create_sanitized_sandbox_db(source_db: Path, dest_db: Path) -> dict[str, Any
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     _unlink_database_files(dest_path)
 
-    source_uri = source_path.resolve().as_uri() + "?mode=ro"
-    source_conn = sqlite3.connect(source_uri, uri=True, isolation_level=None)
+    def vacuum_into(source: Path, *, read_only: bool) -> None:
+        target = source.resolve().as_uri() + "?mode=ro" if read_only else str(source)
+        source_conn = sqlite3.connect(target, uri=read_only, isolation_level=None)
+        try:
+            source_conn.execute("PRAGMA busy_timeout = 5000")
+            source_conn.execute("VACUUM INTO ?", (str(dest_path.resolve()),))
+        finally:
+            source_conn.close()
+
     try:
-        source_conn.execute("PRAGMA busy_timeout = 5000")
-        source_conn.execute("VACUUM INTO ?", (str(dest_path.resolve()),))
+        try:
+            vacuum_into(source_path, read_only=True)
+        except sqlite3.OperationalError:
+            _unlink_database_files(dest_path)
+            with tempfile.TemporaryDirectory(prefix="teamup-sandbox-source-") as tmp:
+                copied_source = Path(tmp) / source_path.name
+                shutil.copy2(source_path, copied_source)
+                for suffix in ("-wal", "-shm"):
+                    companion = Path(str(source_path) + suffix)
+                    if companion.is_file():
+                        shutil.copy2(companion, Path(str(copied_source) + suffix))
+                vacuum_into(copied_source, read_only=False)
     except BaseException:
         _unlink_database_files(dest_path)
         raise
-    finally:
-        source_conn.close()
 
     try:
         stats = _sanitize_database(dest_path)
@@ -368,6 +406,8 @@ def sandbox_env(sandbox_root: Path, data_dir: Path) -> dict[str, str]:
     env["TEAMUP_DATA_ROOT"] = str(data_dir)
     env["TEAMUP_SESSION_DIR"] = str(Path(sandbox_root) / "session")
     env["TEAMUP_SOUND_NOTIFY"] = "0"
+    env["TEAMUP_QUOTA_PROVIDER"] = "none"
+    env["TEAMUP_KEEP_AWAKE"] = "0"
     existing_pythonpath = str(env.get("PYTHONPATH") or "")
     src_text = str(SRC_ROOT)
     env["PYTHONPATH"] = src_text if not existing_pythonpath else (src_text + os.pathsep + existing_pythonpath)
@@ -546,13 +586,16 @@ def main(argv: list[str] | None = None) -> int:
                 "previewUrl": f"http://127.0.0.1:{port}/",
                 **prepared,
             }
-            print(json.dumps(payload, ensure_ascii=False), flush=True)
+            sys.stdout.buffer.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+            sys.stdout.buffer.flush()
             return 0
         return run_sandbox_forever(source_db, port=port)
     except KeyboardInterrupt:
         return 0
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
+        payload = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n"
+        sys.stderr.buffer.write(payload.encode("utf-8"))
+        sys.stderr.buffer.flush()
         return 1
 
 

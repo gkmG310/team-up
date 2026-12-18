@@ -81,6 +81,11 @@ class DshAdapter(CliAdapter):
         """
         return bool(read_only)
 
+    def build_version_argv(self, cli: HostCliInfo) -> list[str]:
+        if cli.exe and cli.extra.get("cli_js"):
+            return [cli.exe, cli.extra["cli_js"], "--version"]
+        return []
+
     def build_argv(
         self,
         cli: HostCliInfo,

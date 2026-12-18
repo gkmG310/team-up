@@ -13,13 +13,16 @@ import html
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any
+from urllib.parse import quote
 
 DEFAULT_THEMES = "light,dark"
 DEFAULT_VIEWPORTS = "1440x900,900x760"
-DEFAULT_WAIT_UNTIL = "domcontentloaded"
+DEFAULT_WAIT_UNTIL = "networkidle"
 DEFAULT_TIMEOUT_MS = 30000
+DEFAULT_SETTLE_MS = 400
 
 
 def _utcnow() -> str:
@@ -33,6 +36,8 @@ def parse_themes(raw: str | None) -> list[str]:
         item = part.strip().casefold()
         if not item:
             continue
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", item):
+            raise ValueError(f"invalid theme: {part!r}")
         if item not in themes:
             themes.append(item)
     if not themes:
@@ -127,6 +132,8 @@ def _image_ref(
     if not raw:
         return ""
     base_dir = _manifest_base_dir(manifest)
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", raw) and not re.match(r"^[A-Za-z]:[\\/]", raw):
+        return ""
     raw_path = Path(raw)
     if raw_path.is_absolute():
         candidate = raw_path
@@ -137,16 +144,16 @@ def _image_ref(
     if candidate.exists():
         try:
             relative = os.path.relpath(str(candidate), str(out_html.parent))
-            return relative.replace("\\", "/")
+            return quote(relative.replace("\\", "/"), safe="/")
         except ValueError:
-            return str(candidate)
+            return candidate.resolve().as_uri()
     if base_dir is not None and not raw_path.is_absolute():
         try:
             relative = os.path.relpath(str(candidate), str(out_html.parent))
-            return relative.replace("\\", "/")
+            return quote(relative.replace("\\", "/"), safe="/")
         except ValueError:
-            return raw
-    return raw
+            return candidate.resolve().as_uri()
+    return raw if raw_path.is_absolute() else quote(raw.replace("\\", "/"), safe="/")
 
 
 def _esc(value: Any) -> str:
@@ -388,6 +395,7 @@ def capture_snapshots(
     viewports: list[tuple[int, int]] | None = None,
     wait_until: str = DEFAULT_WAIT_UNTIL,
     timeout_ms: int = DEFAULT_TIMEOUT_MS,
+    settle_ms: int = DEFAULT_SETTLE_MS,
 ) -> dict[str, Any]:
     """Capture screenshots with headless system Chrome and write manifest.json."""
     theme_list = list(themes) if themes else parse_themes(DEFAULT_THEMES)
@@ -395,7 +403,7 @@ def capture_snapshots(
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     try:
-        from playwright.sync_api import sync_playwright
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
     except Exception as exc:  # pragma: no cover - environment dependent
         raise RuntimeError("playwright is required for ui_snapshot capture") from exc
 
@@ -436,15 +444,20 @@ def capture_snapshots(
                             "viewport": viewport_label,
                             "width": width,
                             "height": height,
-                            "file": filename,
+                            "file": "",
                             "title": "",
                             "pageErrors": [],
                             "consoleErrors": [],
                         }
                         try:
-                            page.goto(url, wait_until=wait_until, timeout=timeout_ms)
                             try:
-                                page.wait_for_timeout(150)
+                                page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+                            except PlaywrightTimeoutError:
+                                if wait_until != "networkidle":
+                                    raise
+                                page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                            try:
+                                page.wait_for_timeout(settle_ms)
                             except Exception:
                                 pass
                             try:
@@ -452,6 +465,7 @@ def capture_snapshots(
                             except Exception:
                                 shot["title"] = ""
                             page.screenshot(path=str(screenshot_path), full_page=False)
+                            shot["file"] = filename
                         except Exception as exc:
                             shot["error"] = str(exc)
                             page_errors.append(f"capture failed: {exc}")
@@ -533,6 +547,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Directory (or manifest.json) from an earlier run to compare against",
     )
+    parser.add_argument(
+        "--wait-until",
+        default=DEFAULT_WAIT_UNTIL,
+        choices=("commit", "domcontentloaded", "load", "networkidle"),
+        help="Playwright navigation wait condition (default: networkidle)",
+    )
+    parser.add_argument(
+        "--settle-ms",
+        type=int,
+        default=DEFAULT_SETTLE_MS,
+        help="Additional page settle time before capture (default: 400)",
+    )
     return parser
 
 
@@ -548,6 +574,8 @@ def main(argv: list[str] | None = None) -> int:
             out_dir,
             themes=themes,
             viewports=viewports,
+            wait_until=args.wait_until,
+            settle_ms=args.settle_ms,
         )
         comparison_path: Path | None = None
         if args.compare_before is not None:
@@ -560,18 +588,22 @@ def main(argv: list[str] | None = None) -> int:
                 before_manifest,
                 out_dir / "comparison.html",
             )
+        capture_failed = any(shot.get("error") for shot in _manifest_shots(manifest))
         summary = {
-            "ok": True,
+            "ok": not capture_failed,
             "manifest": str(out_dir / "manifest.json"),
             "shotCount": manifest.get("shotCount", 0),
             "pageErrors": manifest.get("pageErrors", []),
             "consoleErrors": manifest.get("consoleErrors", []),
             "comparisonHtml": str(comparison_path) if comparison_path is not None else "",
         }
-        print(json.dumps(summary, ensure_ascii=False), flush=True)
-        return 0
+        sys.stdout.buffer.write((json.dumps(summary, ensure_ascii=False) + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
+        return 1 if capture_failed else 0
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
+        payload = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n"
+        sys.stderr.buffer.write(payload.encode("utf-8"))
+        sys.stderr.buffer.flush()
         return 1
 
 

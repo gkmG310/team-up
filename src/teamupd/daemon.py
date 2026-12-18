@@ -44,7 +44,7 @@ try:
     from .keep_awake import KeepAwakeController
 except Exception:
     KeepAwakeController = None  # type: ignore[assignment,misc]
-from .quota_bridge import QuotaAndModelBridge
+from .quota_bridge import NoopQuotaProvider, QuotaAndModelBridge
 from .reloader import record_healthy_release, resolve_git_head_sha, spawn_detached_reloader
 from .runtime import LocalWorktreeRuntime, MicroVMRuntime
 from .scheduler import DispatchScheduler
@@ -312,6 +312,10 @@ def run_daemon(
     skip_mutex: bool = False,
     skip_session_publish: bool = False,
 ) -> int:
+    sandbox_mode = str(os.environ.get("TEAMUP_SANDBOX") or "").strip().lower() in ("1", "true", "yes")
+    if sandbox_mode:
+        skip_mutex = True
+        skip_session_publish = True
     sanitizer = sanitize_process_env_inplace
     if sanitizer is None:
         try:
@@ -345,9 +349,8 @@ def run_daemon(
         cli_token = secrets.token_hex(32)
 
         diagnostics = DiagnosticsTracker()
-        sandbox_mode = str(os.environ.get("TEAMUP_SANDBOX") or "").strip().lower() in ("1", "true", "yes")
         store = TeamUpStore(data_root / "teamup.sqlite3", diagnostics=diagnostics)
-        if not store.get_setting("legacy_import_done", False):
+        if not sandbox_mode and not store.get_setting("legacy_import_done", False):
             legacy_db = _find_latest_legacy_workbench_db()
             if legacy_db is not None:
                 try:
@@ -356,7 +359,10 @@ def run_daemon(
                 except Exception:
                     pass
         runtime = MicroVMRuntime() if runtime_mode == "microvm_sbx" else LocalWorktreeRuntime(cache_dir=data_root / "cache")
-        path_sync = sync_login_path()
+        path_sync = (
+            {"applied": False, "skipped": True, "reason": "sandbox_mode"}
+            if sandbox_mode else sync_login_path()
+        )
         rollback_active = str(os.environ.get("TEAMUP_ROLLBACK_ACTIVE") or "").strip().lower() in ("1", "true", "yes")
         supervised_boot = str(os.environ.get("TEAMUP_SUPERVISED_BOOT") or "").strip().lower() in ("1", "true", "yes")
         target_repo_root = repo_root
@@ -368,9 +374,11 @@ def run_daemon(
                     target_repo_root = candidate
             except OSError:
                 pass
-        quota_bridge = QuotaAndModelBridge()
-        keep_awake_cls = KeepAwakeController
-        if keep_awake_cls is None:
+        quota_bridge = QuotaAndModelBridge(
+            provider=NoopQuotaProvider(probe_native_models=False)
+        ) if sandbox_mode else QuotaAndModelBridge()
+        keep_awake_cls = None if sandbox_mode else KeepAwakeController
+        if keep_awake_cls is None and not sandbox_mode:
             try:
                 from . import keep_awake as _keep_awake_mod
                 keep_awake_cls = getattr(_keep_awake_mod, "KeepAwakeController", None)
@@ -394,7 +402,7 @@ def run_daemon(
             diagnostics=diagnostics,
             sandbox_mode=sandbox_mode,
         )
-        sound_notifier = SystemSoundNotifier.from_env()
+        sound_notifier = None if sandbox_mode else SystemSoundNotifier.from_env()
         shutting_down = threading.Event()
 
         def _shutdown(_sig=None, _frame=None):
@@ -456,7 +464,7 @@ def run_daemon(
         def _on_reload_accept() -> str | None:
             nonlocal release_snapshot_thread
             scheduler.resume_admission()
-            if rollback_active:
+            if rollback_active or sandbox_mode:
                 return None
             with release_snapshot_lock:
                 if release_snapshot_thread is not None and release_snapshot_thread.is_alive():
@@ -481,6 +489,7 @@ def run_daemon(
             static_dir=static_dir,
             port=port,
             cli_token=cli_token,
+            enable_local_lead_cli=not sandbox_mode,
             sound_notifier=sound_notifier,
             data_root=data_root,
             repo_root=target_repo_root,
@@ -510,7 +519,7 @@ def run_daemon(
 
         signal.signal(signal.SIGINT, _shutdown)
         signal.signal(signal.SIGTERM, _shutdown)
-        if os.name != "nt" and hasattr(signal, "SIGHUP"):
+        if not sandbox_mode and os.name != "nt" and hasattr(signal, "SIGHUP"):
             try:
                 r_fd, w_fd, listener = _start_sighup_pipe_listener(
                     lambda: app.request_drain(action="start", reload=True, reason="sighup")

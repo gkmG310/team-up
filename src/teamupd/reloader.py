@@ -86,6 +86,7 @@ REQUIRED_SNAPSHOT_FILES = (
     Path("window/kimi_vendor/app.js"),
     Path("window/kimi_vendor/workbench-sse.js"),
     Path("window/kimi_vendor/workbench.js"),
+    Path("SKILL.md"),
     Path("manifest.json"),
 )
 _RECONCILE_LAST_GOOD_FIELDS = ("version", "deploymentId", "commitSha", "repoRoot", "verifiedAt")
@@ -570,6 +571,10 @@ def record_healthy_release(
             if not source.is_dir() or _has_reparse_point(repo_root, Path(relative)):
                 raise RuntimeError("incomplete_runtime_source")
             shutil.copytree(source, staging / relative, ignore=_copy_ignore)
+        skill_src = repo_root / "SKILL.md"
+        if not skill_src.is_file() or _has_reparse_point(repo_root, Path("SKILL.md")):
+            raise RuntimeError("incomplete_runtime_source")
+        shutil.copy2(skill_src, staging / "SKILL.md")
         manifest = {
             "version": version,
             "deploymentId": deployment_id,

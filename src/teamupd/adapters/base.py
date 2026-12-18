@@ -13,6 +13,7 @@ from typing import Any
 
 from trisession.readable_diff import redact_secrets_only
 
+from ..cli_versions import detect_cli_version
 from ..env_sync import strip_parent_agent_session_env
 
 
@@ -1052,7 +1053,7 @@ class CliAdapter:
                 reason=missing_reason or f"未检测到 {self.label or self.role} CLI",
                 extra=merged_extra,
             )
-        return HostCliInfo(
+        info = HostCliInfo(
             role=self.role,
             configured=True,
             exe=exe,
@@ -1060,6 +1061,22 @@ class CliAdapter:
             reason="",
             extra=merged_extra,
         )
+        version_argv = self.build_version_argv(info)
+        if version_argv:
+            try:
+                info.version = detect_cli_version(
+                    version_argv,
+                    env=self.build_env(dict(os.environ), cli_info=info),
+                )
+            except Exception:
+                info.version = ""
+        return info
+
+    def build_version_argv(self, cli: HostCliInfo) -> list[str]:
+        """Return argv that probes the CLI version without launching a desktop GUI shell."""
+        if self.builtin and cli.exe:
+            return [cli.exe, "--version"]
+        return []
 
     def build_env(
         self,

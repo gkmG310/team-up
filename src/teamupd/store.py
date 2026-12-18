@@ -64,6 +64,7 @@ REASON_ZH: dict[str, str] = {
     "headless_quota_exceeded": "额度或速率受限 (429)",
     "headless_auth_failed": "认证或凭据失效",
     "headless_launch_failed": "CLI 启动失败",
+    "cli_version_outdated": "候选 CLI 版本低于最低兼容版本，请升级后重试",
     "headless_cli_failed": "CLI 执行失败",
     "headless_bad_model_override": "模型或推理档位无效",
     "headless_tool_permission_denied": "宿主拒绝执行工具命令",
@@ -2383,7 +2384,7 @@ class TeamUpStore(StoreTelemetryMixin):
                         excluded = set(_json_loads(t["excluded_roles_json"], []))
                         remaining = eligible - excluded
                         if not (remaining & available_roles):
-                            version_blocked = bool(remaining) and remaining.issubset(outdated_roles or set())
+                            version_blocked = bool(remaining & (outdated_roles or set()))
                             reason_code = "cli_version_outdated" if version_blocked else "headless_launch_failed"
                             reason_zh = (
                                 "候选 CLI 版本低于最低兼容版本，请升级后重试"

@@ -65,6 +65,11 @@ class ZCodeAdapter(CliAdapter):
             env.setdefault("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE", cli_info.extra["builtin"])
         return env
 
+    def build_version_argv(self, cli: HostCliInfo) -> list[str]:
+        if cli.exe and cli.extra.get("cjs"):
+            return [cli.exe, cli.extra["cjs"], "--version"]
+        return []
+
     def build_argv(
         self,
         cli: HostCliInfo,

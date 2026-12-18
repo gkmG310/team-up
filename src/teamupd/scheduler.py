@@ -57,6 +57,15 @@ from .workers import (
 )
 
 
+def _cap_diff_before_redaction(text: str, limit: int = 16384) -> str:
+    if len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        text = text[:cut] if cut > 0 else ""
+    if text.count("-----BEGIN ") > text.count("-----END "):
+        text = text[:text.rfind("-----BEGIN ")]
+    return text
+
+
 def _is_pid_alive(pid: int) -> bool:
     if type(pid) is not int or pid <= 0:
         return False
@@ -776,6 +785,25 @@ class DispatchScheduler:
         verify_failure: dict[str, Any] | None,
     ) -> None:
         """Snapshot a failed worktree as bounded, redacted feedback before mounts detach."""
+        def run_git(op: str, repo: Path, *args: Any, **kwargs: Any) -> Any:
+            started = time.perf_counter()
+            ok = False
+            try:
+                proc = _run_git(repo, *args, **kwargs)
+                ok = proc.returncode == 0
+                return proc
+            finally:
+                if self.diagnostics is not None:
+                    try:
+                        self.diagnostics.record_slow_op(
+                            kind="git",
+                            op=op,
+                            duration_ms=(time.perf_counter() - started) * 1000.0,
+                            ok=ok,
+                        )
+                    except Exception:
+                        pass
+
         try:
             if not self.runtime.has_worktree_changes(handle):
                 return
@@ -809,17 +837,17 @@ class DispatchScheduler:
             for rel in (".teamup", *sorted(mount_exact)):
                 if rel:
                     pathspec.extend((f":(exclude){rel}", f":(exclude){rel}/**"))
-            stat_proc = _run_git(
-                wt, "diff", "--no-color", "--stat", base, "--", *pathspec, check=False, timeout=5.0,
+            stat_proc = run_git(
+                "diff_stat", wt, "diff", "--no-color", "--stat", base, "--", *pathspec, check=False, timeout=5.0,
             )
-            diff_proc = _run_git(
-                wt, "diff", "--no-color", "--unified=3", base, "--", *pathspec, check=False, timeout=5.0,
+            diff_proc = run_git(
+                "diff", wt, "diff", "--no-color", "--unified=3", base, "--", *pathspec, check=False, timeout=5.0,
             )
             diff_stat = stat_proc.stdout if stat_proc.returncode == 0 else ""
             unified_diff = diff_proc.stdout if diff_proc.returncode == 0 else ""
 
-            untracked_proc = _run_git(
-                wt, "ls-files", "--others", "--exclude-standard", "-z", check=False, timeout=3.0,
+            untracked_proc = run_git(
+                "ls-files", wt, "ls-files", "--others", "--exclude-standard", "-z", check=False, timeout=3.0,
             )
             untracked = [
                 rel.replace("\\", "/") for rel in (untracked_proc.stdout or "").split("\0")
@@ -834,15 +862,15 @@ class DispatchScheduler:
                 if len(unified_diff) >= 2500:
                     break
                 try:
-                    proc = _run_git(
-                        wt, "diff", "--no-index", "--no-color", "--unified=3", "--", "/dev/null", rel,
+                    proc = run_git(
+                        "diff_no_index", wt, "diff", "--no-index", "--no-color", "--unified=3", "--", "/dev/null", rel,
                         check=False, timeout=3.0,
                     )
                     if proc.returncode in (0, 1) and proc.stdout:
                         unified_diff += ("\n" if unified_diff else "") + proc.stdout
                 except Exception:
                     continue
-            unified_diff = unified_diff[:16384]
+            unified_diff = _cap_diff_before_redaction(unified_diff)
 
             verify_summary = ""
             if verify_failure:
@@ -1389,14 +1417,17 @@ class DispatchScheduler:
         # Only fail cards permanently when NO compatible configured CLI exists (temporary cooldown keeps cards queued),
         # fenced atomically against registry/refresh generation so a concurrent re-enable never fails a card.
         clis_snap, adapters_snap, snap_gen = self.clis_and_adapters_versioned()
-        cfg_roles = self._compatible_ready_roles(clis_snap)
         outdated_roles = self._outdated_roles(clis_snap)
+        cfg_roles = {
+            role for role, cli in clis_snap.items()
+            if cli.configured and cli.status in ("ready", "cooldown") and role not in outdated_roles
+        }
         self.store.fail_unclaimable_tasks(
             cfg_roles,
             tx_fence=lambda: self._discovery_fence(snap_gen),
             outdated_roles=outdated_roles,
         )
-        ready = set(cfg_roles)
+        ready = self._compatible_ready_roles(clis_snap)
         if not ready:
             return
         # Pre-compute role priorities OUTSIDE the SQLite write lock so quota/reliability I/O never blocks DB tx

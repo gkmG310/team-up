@@ -52,6 +52,9 @@ class _Quota:
     def role_quota_score(self, role: str) -> float:
         return 100.0
 
+    def get_quota_pools(self, *, force_refresh: bool = False) -> dict:
+        return {"ok": True, "bindings": {}, "pools": {}}
+
 
 class _KimiRenewal:
     def capability_status(self) -> dict:
@@ -335,6 +338,139 @@ class SandboxVersionAndDiagnosticsIntegrationTests(unittest.TestCase):
             snapshot = harness.diagnostics.snapshot()
             self.assertEqual(snapshot["internalCount"], 1)
             self.assertEqual(snapshot["incidents"][0]["category"], "dispatch_settlement_failed")
+
+    def test_status_cli_projects_cli_versions_and_sandbox_mode(self) -> None:
+        with _Harness(sandbox=True, versions={"codex": "0.99.0"}) as harness:
+            wb = harness.workbench()
+            payload = teamup_cli.run(teamup_cli.parser().parse_args(["status"]), wb)
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["sandboxMode"])
+            self.assertIn("codex", payload["cliVersions"])
+            self.assertEqual(payload["cliVersions"]["codex"]["status"], "outdated")
+            self.assertTrue(payload["cliVersions"]["codex"]["blocked"])
+
+    def test_failed_card_inspect_compacts_dispatches_and_surfaces_verify_failure(self) -> None:
+        with _Harness() as harness:
+            run = harness.create_run()
+            ref = run["taskRef"]
+            conn = sqlite3.connect(str(harness.store.db_path))
+            try:
+                run_id = conn.execute("SELECT run_id FROM runs WHERE task_ref = ?", (ref,)).fetchone()[0]
+                vf = {"checkName": "pytest", "exitCode": 1, "outputPreview": "AssertionError: boom\n" + ("log " * 500)}
+                conn.execute(
+                    "UPDATE tasks SET status = 'blocked_failed', reason_code = 'verify_hook_failed', "
+                    "reason_zh = '验收命令未通过', verify_failure_json = ? WHERE run_id = ? AND card_id = 'card-1'",
+                    (json.dumps(vf, ensure_ascii=False), run_id),
+                )
+                for idx in range(1, 5):
+                    stats = {"stdoutTail": f"out-{idx}-" + ("a" * 1800), "stderrTail": f"err-{idx}-" + ("b" * 1800)}
+                    conn.execute(
+                        "INSERT INTO dispatches (dispatch_id, run_id, card_id, attempt, role, status, summary, stats_json, started_at) "
+                        "VALUES (?, ?, 'card-1', ?, 'codex', 'failed', ?, ?, '2026-12-18T00:00:00Z')",
+                        (f"dsp-{idx}", run_id, idx, f"attempt {idx} failed", json.dumps(stats)),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+            wb = harness.workbench()
+            compact = teamup_cli.run(teamup_cli.parser().parse_args(["task", "inspect", "--task", ref]), wb)
+            self.assertTrue(compact["ok"])
+            self.assertTrue(compact["truncated"])
+            self.assertIn("card-1", compact["conclusion"])
+            self.assertIn("pytest", compact["conclusion"])
+            card_c = compact["cards"][0]
+            self.assertEqual(len(card_c["dispatches"]), 1)
+            self.assertEqual(card_c["omittedDispatches"], 3)
+            self.assertLessEqual(len(card_c["dispatches"][0]["stdoutTail"]), 400)
+
+            full = teamup_cli.run(teamup_cli.parser().parse_args(["task", "inspect", "--task", ref, "--full"]), wb)
+            self.assertFalse(full["truncated"])
+            self.assertEqual(len(full["cards"][0]["dispatches"]), 4)
+            self.assertGreater(len(full["cards"][0]["dispatches"][0]["stdoutTail"]), 1000)
+
+    def test_sandbox_blocks_host_git_diff_export_and_skips_advisor_refresh(self) -> None:
+        with _Harness(sandbox=True) as harness:
+            run = harness.create_run()
+            ref = run["taskRef"]
+            with patch("teamupd.server.get_cached_advisor_readiness", return_value=[]) as adv:
+                status, _ = harness.request("GET", "/api/ops/status")
+                self.assertEqual(status, 200)
+                self.assertFalse(adv.call_args.kwargs["trigger_refresh"])
+                self.assertIsNone(adv.call_args.kwargs["refresh_clis_fn"])
+            for path in (f"/api/diff?task={ref}&card=card-1", f"/api/cli/export?task={ref}"):
+                status, payload = harness.request("GET", path)
+                self.assertEqual(status, 403)
+                self.assertEqual(payload["code"], "sandbox_read_only")
+
+    def test_http_slow_ops_ignore_keepalive_idle_wait_and_sse_streams(self) -> None:
+        with _Harness() as harness:
+            harness.diagnostics = DiagnosticsTracker(slow_op_thresholds={"http": 80.0})
+            harness.app.diagnostics = harness.diagnostics
+            conn = http.client.HTTPConnection("127.0.0.1", harness.port, timeout=5)
+            try:
+                conn.request("GET", "/api/ops/status")
+                with conn.getresponse() as resp:
+                    self.assertEqual(resp.status, 200)
+                    resp.read()
+                import time as _time
+                _time.sleep(0.15)
+                conn.request("GET", "/api/ops/diagnostics")
+                with conn.getresponse() as resp:
+                    self.assertEqual(resp.status, 200)
+                    resp.read()
+            finally:
+                conn.close()
+            slow_ops = harness.diagnostics.snapshot()["slowOps"]
+            self.assertEqual([op for op in slow_ops if op["kind"] == "http"], [])
+
+    def test_outdated_plus_missing_role_fails_with_cli_version_outdated_and_handoff_cap_is_secret_safe(self) -> None:
+        with _Harness(versions={"codex": "0.99.0"}) as harness:
+            run = harness.store.create_run(
+                project_id=harness.project["project_id"],
+                title="multi-role outdated",
+                base_commit="a" * 40,
+                cards=[{
+                    "cardId": "card-1",
+                    "title": "multi-role",
+                    "summary": "test",
+                    "paths": ["src/example.py"],
+                    "eligibleRoles": ["codex", "opencode"],
+                }],
+            )
+            harness.store.approve_run(run["taskRef"])
+            harness.scheduler._dispatch_available()
+            card = harness.store.get_run_detail(run["taskRef"])["cards"][0]
+            self.assertEqual(card["reasonCode"], "cli_version_outdated")
+
+            from teamupd.diagnostics import DiagnosticsTracker as _DT
+            dt = _DT()
+            dt.record_incident(scope="weird_value", category="protocol_error", message="bad frame")
+            self.assertEqual(dt.snapshot()["internalCount"], 1)
+
+            from teamupd.scheduler import _cap_diff_before_redaction
+            secret = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz1234567890"
+            prefix = ("a" * 100 + "\n") * 162
+            raw = prefix + f"+API_KEY={secret}\n+tail\n"
+            capped = _cap_diff_before_redaction(raw, limit=16384)
+            self.assertLessEqual(len(capped), 16384)
+            self.assertNotIn("sk-proj-", capped)
+
+    def test_skill_missing_returns_structured_cli_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_cli = Path(tmp) / "scripts" / "teamup_cli.py"
+            fake_cli.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SCRIPTS / "teamup_cli.py", fake_cli)
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(SRC)
+            proc = subprocess.run(
+                [sys.executable, str(fake_cli), "--skill"],
+                cwd=tmp, env=env, capture_output=True, timeout=15,
+            )
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout.decode("utf-8"))
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["code"], "skill_unavailable")
 
 
 class OpsUiIntegrationTests(unittest.TestCase):

@@ -12,6 +12,7 @@ if str(SRC_ROOT) not in sys.path:
 
 from teamupd.advisor import _sanitize_full_text, build_advisor_brief, format_advisor_plan, AdvisorVerdict
 from teamupd.context_budget import (
+    _verify_failure_summary,
     compact_task_inspect_payload,
     extract_first_line_conclusion,
     format_bounded_payload,
@@ -186,6 +187,150 @@ class TestCompactTaskInspectPayload(unittest.TestCase):
         self.assertEqual(out["omittedChars"], 0)
         self.assertFalse(out["cards"][0]["truncated"])
         self.assertEqual(out["cards"][0]["conclusion"], "短交付")
+
+    def test_verify_failure_summary_formats_and_omits_empty_preview(self) -> None:
+        self.assertEqual(_verify_failure_summary(None), "")
+        self.assertEqual(_verify_failure_summary("not-a-dict"), "")
+        self.assertEqual(
+            _verify_failure_summary({"checkName": "pytest", "exitCode": 1}),
+            "pytest (exitCode=1)",
+        )
+        self.assertEqual(
+            _verify_failure_summary({
+                "checkName": "pytest",
+                "exitCode": 2,
+                "outputPreview": "\nFAILED tests/test_x.py::test_a\nmore detail",
+            }),
+            "pytest (exitCode=2): FAILED tests/test_x.py::test_a",
+        )
+
+    def test_conclusion_priority_verify_failure_dispatch_and_failed_cards(self) -> None:
+        detail = {
+            "taskRef": "TASK-PRIO0001",
+            "title": "优先级",
+            "cards": [
+                {
+                    "cardId": "c1",
+                    "title": "t1",
+                    "status": "blocked_non_retryable",
+                    "verifyFailure": {
+                        "checkName": "pytest",
+                        "exitCode": 2,
+                        "outputPreview": "ERROR collecting\nmore",
+                    },
+                    "dispatches": [{"summary": "dispatch 摘要", "reasonZh": "dispatch 原因"}],
+                },
+                {
+                    "cardId": "c2",
+                    "title": "t2",
+                    "status": "failed",
+                    "dispatches": [{"reasonZh": "dispatch 原因"}],
+                },
+                {
+                    "cardId": "c3",
+                    "title": "t3",
+                    "status": "failed",
+                    "reasonCode": "should_not_appear",
+                },
+            ],
+        }
+        out = compact_task_inspect_payload(detail, full=False, max_summary_chars=100)
+        self.assertEqual(out["cards"][0]["conclusion"], "pytest (exitCode=2): ERROR collecting")
+        self.assertEqual(out["cards"][1]["conclusion"], "dispatch 原因")
+        self.assertEqual(
+            out["conclusion"],
+            "c1: pytest (exitCode=2): ERROR collecting; c2: dispatch 原因",
+        )
+
+    def test_compact_real_inspect_failure_card_truncates_dispatches_and_fields(self) -> None:
+        detail = {
+            "ok": True,
+            "taskRef": "TASK-REAL0001",
+            "title": "真实 inspect 任务",
+            "status": "running",
+            "cards": [
+                {
+                    "cardId": "card-1",
+                    "title": "失败卡",
+                    "status": "blocked_non_retryable",
+                    "dbStatus": "blocked_failed",
+                    "reasonCode": "verify_hook_failed",
+                    "reasonZh": "验收命令未通过",
+                    "worktreePath": "",
+                    "worktreeDiffStat": " src/a.py | 2 +-\n" * 120,
+                    "verifyFailure": {
+                        "checkName": "pytest",
+                        "exitCode": 1,
+                        "outputPreview": "FAILED tests/test_x.py::test_a\n" + ("日志详情" * 500),
+                    },
+                    "delivery": None,
+                    "dispatches": [
+                        {
+                            "dispatchId": f"d{i}",
+                            "attempt": i,
+                            "role": "opencode",
+                            "status": "failed",
+                            "summary": "历史摘要" * 200,
+                            "stdoutTail": f"attempt-{i}-" + ("stdout line\n" * 400),
+                            "stderrTail": "错误输出" * 400,
+                            "verifyFailure": {
+                                "checkName": "pytest",
+                                "exitCode": 1,
+                                "outputPreview": f"preview-{i}-" + ("x" * 1000),
+                            },
+                        }
+                        for i in range(1, 6)
+                    ],
+                }
+            ],
+        }
+        snapshot = copy.deepcopy(detail)
+        out = compact_task_inspect_payload(detail, full=False, max_summary_chars=1200)
+        self.assertEqual(detail, snapshot)
+        card = out["cards"][0]
+        expected_conclusion = "pytest (exitCode=1): FAILED tests/test_x.py::test_a"
+        self.assertEqual(card["conclusion"], expected_conclusion)
+        self.assertEqual(out["conclusion"], f"card-1: {expected_conclusion}")
+        self.assertLessEqual(len(card["worktreeDiffStat"]), 600)
+        self.assertLessEqual(len(card["verifyFailure"]["outputPreview"]), 600)
+        self.assertEqual(len(card["dispatches"]), 1)
+        self.assertEqual(card["dispatches"][0]["dispatchId"], "d5")
+        self.assertEqual(card["omittedDispatches"], 4)
+        kept = card["dispatches"][0]
+        self.assertLessEqual(len(kept["stdoutTail"]), 400)
+        self.assertLessEqual(len(kept["stderrTail"]), 400)
+        self.assertLessEqual(len(kept["summary"]), 400)
+        self.assertLessEqual(len(kept["verifyFailure"]["outputPreview"]), 400)
+        self.assertTrue(card["truncated"])
+        self.assertGreater(card["omittedChars"], 0)
+        self.assertEqual(card["fullHint"], "teamup task inspect --task TASK-REAL0001 --full")
+        self.assertTrue(out["truncated"])
+        self.assertGreater(out["omittedChars"], 0)
+        self.assertEqual(out["fullHint"], "teamup task inspect --task TASK-REAL0001 --full")
+
+        full = compact_task_inspect_payload(detail, full=True, max_summary_chars=1200)
+        full_card = full["cards"][0]
+        self.assertFalse(full["truncated"])
+        self.assertEqual(full["omittedChars"], 0)
+        self.assertFalse(full_card["truncated"])
+        self.assertEqual(full_card["omittedChars"], 0)
+        self.assertEqual(len(full_card["dispatches"]), 5)
+        self.assertNotIn("omittedDispatches", full_card)
+        self.assertEqual(full_card["worktreeDiffStat"], detail["cards"][0]["worktreeDiffStat"])
+        self.assertEqual(
+            full_card["verifyFailure"]["outputPreview"],
+            detail["cards"][0]["verifyFailure"]["outputPreview"],
+        )
+        self.assertEqual(
+            full_card["dispatches"][0]["stdoutTail"],
+            detail["cards"][0]["dispatches"][0]["stdoutTail"],
+        )
+        self.assertEqual(
+            full_card["dispatches"][4]["summary"],
+            detail["cards"][0]["dispatches"][4]["summary"],
+        )
+        self.assertEqual(full_card["conclusion"], expected_conclusion)
+        self.assertEqual(full["conclusion"], f"card-1: {expected_conclusion}")
 
 
 class TestReviewCommitteeAndAdvisorIntegration(unittest.TestCase):

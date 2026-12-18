@@ -312,6 +312,70 @@ def _truncate_inspect_field(value: str, limit: int, hint: str) -> tuple[str, boo
     return str(payload["preview"]), True, int(payload["omittedChars"])
 
 
+def _verify_failure_summary(vf: Any) -> str:
+    """Summarize a ``verifyFailure`` mapping as ``checkName (exitCode=...): preview首行``."""
+    if not isinstance(vf, Mapping):
+        return ""
+    check = _as_text(vf.get("checkName"))
+    exit_code = vf.get("exitCode")
+    head = f"{check} (exitCode={_as_text(exit_code) if exit_code is not None else 'None'})" if check else ""
+    raw_preview = vf.get("outputPreview")
+    preview_line = ""
+    if raw_preview is not None:
+        preview_text = raw_preview if isinstance(raw_preview, str) else str(raw_preview)
+        if preview_text.strip():
+            preview_line = extract_first_line_conclusion(preview_text, max_chars=220)
+    if head and preview_line:
+        return f"{head}: {preview_line}"
+    return head or preview_line
+
+
+def _json_size(value: Any) -> int:
+    try:
+        return len(json.dumps(value, ensure_ascii=False, default=str))
+    except (TypeError, ValueError):
+        return len(str(value))
+
+
+def _compact_dispatches(card: dict[str, Any], *, tail_limit: int, hint: str) -> tuple[bool, int]:
+    """Keep only the latest dispatch in compact mode and bound its heavy text tails."""
+    dispatches = card.get("dispatches")
+    if not isinstance(dispatches, list):
+        return False, 0
+    truncated = False
+    omitted_chars = 0
+    if len(dispatches) > 1:
+        omitted_items = dispatches[:-1]
+        kept = dispatches[-1]
+        card["omittedDispatches"] = len(omitted_items)
+        for item in omitted_items:
+            omitted_chars += _json_size(item)
+        truncated = True
+        dispatches = [kept]
+        card["dispatches"] = dispatches
+    for dispatch in dispatches:
+        if not isinstance(dispatch, dict):
+            continue
+        for field in ("stdoutTail", "stderrTail", "summary"):
+            val = dispatch.get(field)
+            if isinstance(val, str) and len(val) > tail_limit:
+                preview, is_trunc, omitted = _truncate_inspect_field(val, tail_limit, hint)
+                if is_trunc:
+                    dispatch[field] = preview
+                    omitted_chars += omitted
+                    truncated = True
+        dispatch_vf = dispatch.get("verifyFailure")
+        if isinstance(dispatch_vf, dict):
+            preview_val = dispatch_vf.get("outputPreview")
+            if isinstance(preview_val, str) and len(preview_val) > tail_limit:
+                preview, is_trunc, omitted = _truncate_inspect_field(preview_val, tail_limit, hint)
+                if is_trunc:
+                    dispatch_vf["outputPreview"] = preview
+                    omitted_chars += omitted
+                    truncated = True
+    return truncated, omitted_chars
+
+
 def compact_task_inspect_payload(
     detail: Mapping[str, Any],
     *,
@@ -352,13 +416,29 @@ def compact_task_inspect_payload(
             if not isinstance(card, dict):
                 continue
             delivery = card.get("delivery") if isinstance(card.get("delivery"), dict) else None
+            raw_dispatches = card.get("dispatches")
+            latest_dispatch = (
+                raw_dispatches[-1]
+                if isinstance(raw_dispatches, list)
+                and raw_dispatches
+                and isinstance(raw_dispatches[-1], dict)
+                else None
+            )
             conclusion_sources: list[Any] = []
             if delivery is not None:
                 conclusion_sources.append(delivery.get("deliverySummary"))
+            conclusion_sources.append(_verify_failure_summary(card.get("verifyFailure")))
             conclusion_sources.extend([
                 card.get("summary"),
                 card.get("errorDetail"),
                 card.get("reasonZh"),
+            ])
+            if latest_dispatch is not None:
+                conclusion_sources.extend([
+                    latest_dispatch.get("summary"),
+                    latest_dispatch.get("reasonZh"),
+                ])
+            conclusion_sources.extend([
                 card.get("reasonCode"),
                 card.get("title"),
                 card.get("cardId"),
@@ -394,6 +474,31 @@ def compact_task_inspect_payload(
                         card[field] = preview
                         card_truncated = True
                         card_omitted += omitted
+            diff_stat_cap = min(limit, 600)
+            diff_stat = card.get("worktreeDiffStat")
+            if isinstance(diff_stat, str) and len(diff_stat) > diff_stat_cap:
+                preview, is_trunc, omitted = _truncate_inspect_field(diff_stat, diff_stat_cap, hint)
+                if is_trunc:
+                    card["worktreeDiffStat"] = preview
+                    card_truncated = True
+                    card_omitted += omitted
+            card_vf = card.get("verifyFailure")
+            if isinstance(card_vf, dict):
+                vf_preview = card_vf.get("outputPreview")
+                if isinstance(vf_preview, str) and len(vf_preview) > diff_stat_cap:
+                    preview, is_trunc, omitted = _truncate_inspect_field(vf_preview, diff_stat_cap, hint)
+                    if is_trunc:
+                        card_vf["outputPreview"] = preview
+                        card_truncated = True
+                        card_omitted += omitted
+            dispatches_truncated, dispatches_omitted = _compact_dispatches(
+                card,
+                tail_limit=min(limit, 400),
+                hint=hint,
+            )
+            if dispatches_truncated:
+                card_truncated = True
+                card_omitted += dispatches_omitted
 
             card["truncated"] = card_truncated
             card["omittedChars"] = card_omitted
@@ -402,10 +507,29 @@ def compact_task_inspect_payload(
                 top_truncated = True
                 total_omitted += card_omitted
 
+    failed_card_bits: list[str] = []
+    if isinstance(cards, list):
+        for card in cards:
+            if not isinstance(card, dict):
+                continue
+            status_val = str(card.get("status") or "")
+            db_status_val = str(card.get("dbStatus") or "")
+            if status_val not in ("blocked_failed", "failed", "blocked", "blocked_non_retryable") and db_status_val not in ("blocked_failed", "failed"):
+                continue
+            conclusion_val = card.get("conclusion")
+            if not isinstance(conclusion_val, str) or not conclusion_val.strip():
+                continue
+            card_id_val = str(card.get("cardId") or "").strip()
+            failed_card_bits.append(f"{card_id_val}: {conclusion_val}" if card_id_val else conclusion_val)
+            if len(failed_card_bits) >= 2:
+                break
+    failed_cards_summary = "; ".join(failed_card_bits)
+
     top_source = ""
     for candidate in (
         review_summary_raw,
         out.get("summary"),
+        failed_cards_summary,
         out.get("title"),
         out.get("scope"),
         out.get("status"),

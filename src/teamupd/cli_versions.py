@@ -7,9 +7,14 @@ versions without ever blocking unrecognised wrappers or test stubs.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
+import os
 from pathlib import Path
 import re
+import stat
+import subprocess
+import threading
 from typing import Any
 
 __all__ = [
@@ -17,6 +22,7 @@ __all__ = [
     "CLI_UPGRADE_HINTS",
     "parse_semver",
     "evaluate_cli_version",
+    "detect_cli_version",
     "evaluate_all_cli_versions",
     "load_bundled_skill_markdown",
 ]
@@ -90,9 +96,16 @@ def evaluate_cli_version(
     are reported as ``unverified`` and allowed through.
     """
     table: Mapping[str, str] = CLI_MIN_VERSIONS if min_versions is None else min_versions
-    role_key = str(role or "").strip()
+    role_key = str(role or "").strip().lower()
     detected_text = str(detected_version or "").strip()
-    min_raw = table.get(role_key)
+    if role_key in table:
+        min_raw: Any = table[role_key]
+    else:
+        min_raw = None
+        for key, value in table.items():
+            if str(key).strip().lower() == role_key:
+                min_raw = value
+                break
     min_text = str(min_raw or "").strip()
     upgrade = CLI_UPGRADE_HINTS.get(role_key, "")
 
@@ -132,6 +145,76 @@ def evaluate_cli_version(
         "upgradeCommand": upgrade,
         "message": message,
     }
+
+
+_VERSION_CACHE_MAX = 64
+_VERSION_CACHE: OrderedDict[tuple[tuple[str, ...], int, int], str] = OrderedDict()
+_VERSION_CACHE_LOCK = threading.Lock()
+_TRUE_ENV_VALUES = frozenset(("1", "true", "yes"))
+
+
+def _env_flag_truthy(env: Mapping[str, str] | None, key: str) -> bool:
+    if not isinstance(env, Mapping):
+        return False
+    return str(env.get(key) or "").strip().lower() in _TRUE_ENV_VALUES
+
+
+def detect_cli_version(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 2.5,
+) -> str:
+    """Best-effort real CLI version probe with sandbox skip and stat-keyed cache."""
+    args = [str(x) for x in (argv or ())]
+    if not args:
+        return ""
+    if (
+        _env_flag_truthy(env, "TEAMUP_SANDBOX")
+        or _env_flag_truthy(env, "TEAMUP_SKIP_CLI_VERSION_PROBE")
+        or _env_flag_truthy(os.environ, "TEAMUP_SANDBOX")
+        or _env_flag_truthy(os.environ, "TEAMUP_SKIP_CLI_VERSION_PROBE")
+    ):
+        return ""
+    try:
+        st = os.stat(Path(args[0]))
+    except OSError:
+        return ""
+    if not stat.S_ISREG(st.st_mode):
+        return ""
+    cache_key = (tuple(args), int(st.st_mtime_ns), int(st.st_size))
+    with _VERSION_CACHE_LOCK:
+        cached = _VERSION_CACHE.get(cache_key)
+        if cached is not None:
+            _VERSION_CACHE.move_to_end(cache_key)
+            return cached
+    probe_env = dict(env) if env is not None else None
+    version = ""
+    try:
+        proc = subprocess.run(
+            args,
+            env=probe_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        )
+        raw = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+        for raw_line in raw.splitlines():
+            line = raw_line.strip()
+            if line:
+                version = line[:120]
+                break
+    except Exception:
+        version = ""
+    with _VERSION_CACHE_LOCK:
+        _VERSION_CACHE[cache_key] = version
+        _VERSION_CACHE.move_to_end(cache_key)
+        while len(_VERSION_CACHE) > _VERSION_CACHE_MAX:
+            _VERSION_CACHE.popitem(last=False)
+    return version
 
 
 def _entry_role_and_version(entry: Any, fallback_role: str) -> tuple[str, str]:
