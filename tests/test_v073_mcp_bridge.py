@@ -1290,6 +1290,7 @@ class R2RegressionTests(unittest.TestCase):
     def test_p1_1_pending_settlement_queue_retries_without_reverify_or_recommit(self) -> None:
         with _Harness() as harness:
             manager = harness.app.mcp_leases
+            manager.settlement_retry_interval_sec = 0.0
             original_finish = harness.store.finish_dispatch
             for idx, (artifact_type, after_write) in enumerate(
                 [("code", False), ("code", True), ("consult", False), ("consult", True)]
@@ -1341,7 +1342,7 @@ class R2RegressionTests(unittest.TestCase):
                     res = manager.submit(
                         did, role="kimiwork", summary=f"deliver {artifact_type}", passed=True,
                     )
-                    self.assertTrue(res.get("accepted"), (artifact_type, after_write, res))
+                    self.assertFalse(res.get("accepted"), (artifact_type, after_write, res))
                     self.assertFalse(res.get("settled"), (artifact_type, after_write, res))
                     self.assertTrue(res.get("settlementPending"), (artifact_type, after_write, res))
                     pending = manager._pending_settlements.get(did)
@@ -1904,6 +1905,424 @@ class R2RegressionTests(unittest.TestCase):
             self.assertIsNone(res["verifyFailure"].get("exitCode"))
             self.assertLess(elapsed, 6.0)
             self.assertTrue(wt.is_dir())
+
+    def test_r2_p1_1_claim_and_wait_never_hand_out_card_when_cancel_state_unknown(self) -> None:
+        with _Harness() as harness:
+            clock = [100.0]
+            manager = harness.app.mcp_leases
+            manager._monotonic = lambda: clock[0]
+            manager.settlement_retry_interval_sec = 2.0
+
+            # Case A: card cancelled after mark_dispatch_runtime + single cancel-query error during wait(autoClaim=True).
+            run1 = harness.create_run(role="kimiwork", card_id="r2-claim-cancel")
+            orig_mark = harness.store.mark_dispatch_runtime
+            orig_is_cancelled = harness.store.is_dispatch_cancelled
+            injected = {"marked": False, "errored": False}
+
+            def mark_then_cancel(dispatch_id, **kwargs):
+                res = orig_mark(dispatch_id, **kwargs)
+                if not injected["marked"] and kwargs.get("status") == "running":
+                    injected["marked"] = True
+                    harness.store.cancel_run(run1["taskRef"], runtime=harness.runtime, prune=False)
+                return res
+
+            def fail_once_cancel(dispatch_id):
+                if injected["marked"] and not injected["errored"]:
+                    injected["errored"] = True
+                    raise sqlite3.OperationalError("database is locked")
+                return orig_is_cancelled(dispatch_id)
+
+            harness.store.mark_dispatch_runtime = mark_then_cancel
+            harness.store.is_dispatch_cancelled = fail_once_cancel
+            try:
+                status, payload = harness.request(
+                    "POST", "/api/mcp/worker/wait",
+                    {"role": "kimiwork", "timeoutSec": 5, "autoClaim": True},
+                )
+            finally:
+                harness.store.mark_dispatch_runtime = orig_mark
+                harness.store.is_dispatch_cancelled = orig_is_cancelled
+
+            self.assertEqual(status, 503, payload)
+            self.assertEqual(payload.get("code"), "mcp_state_unavailable")
+            self.assertEqual(manager._leases, {})
+            self.assertEqual(len(manager._pending_claim_verifications), 1)
+            did1 = next(iter(manager._pending_claim_verifications))
+            wt1 = Path(manager._pending_claim_verifications[did1]["worktree_path"])
+            self.assertTrue(wt1.is_dir())
+            self.assertGreaterEqual(manager.active_count(), 1)
+            harness.scheduler.begin_drain(reason="pending_claim_verify")
+            try:
+                self.assertFalse(harness.scheduler.wait_until_drained(timeout=0.1))
+            finally:
+                harness.scheduler.cancel_drain()
+            # Recover and sweep once clock advances past retry interval -> cancelled settled once & worktree removed.
+            clock[0] += 3.0
+            self.assertEqual(manager.sweep_expired_leases(), 1)
+            self.assertEqual(manager._pending_claim_verifications, {})
+            self.assertEqual(manager.active_count(), 0)
+            self.assertFalse(wt1.exists())
+            self.assertEqual(manager.sweep_expired_leases(), 0)
+            self.assertEqual(harness.store.get_run_detail(run1["taskRef"])["status"], "cancelled")
+
+            # Case B: non-cancelled card hits single cancel-query error during claim -> recovers and delivers via wait/claim.
+            run2 = harness.create_run(role="kimiwork", card_id="r2-claim-ok", paths=["src/r2_ok.txt"])
+            errored2 = {"done": False}
+
+            def fail_once_cancel_ok(dispatch_id):
+                if not errored2["done"]:
+                    errored2["done"] = True
+                    raise sqlite3.OperationalError("database is locked")
+                return orig_is_cancelled(dispatch_id)
+
+            harness.store.is_dispatch_cancelled = fail_once_cancel_ok
+            try:
+                status, payload = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+            finally:
+                harness.store.is_dispatch_cancelled = orig_is_cancelled
+
+            self.assertEqual(status, 503, payload)
+            self.assertEqual(payload.get("code"), "mcp_state_unavailable")
+            self.assertEqual(manager._leases, {})
+            self.assertEqual(len(manager._pending_claim_verifications), 1)
+            did2 = next(iter(manager._pending_claim_verifications))
+            wt2 = Path(manager._pending_claim_verifications[did2]["worktree_path"])
+            self.assertTrue(wt2.is_dir())
+
+            # After recovery, wait(autoClaim=True) resolves the pending claim and delivers the exact same dispatch.
+            status, recovered = harness.request(
+                "POST", "/api/mcp/worker/wait",
+                {"role": "kimiwork", "timeoutSec": 5, "autoClaim": True},
+            )
+            self.assertEqual(status, 200, recovered)
+            self.assertTrue(recovered.get("claimed"), recovered)
+            self.assertEqual(recovered["card"]["dispatchId"], did2)
+            self.assertEqual(manager._pending_claim_verifications, {})
+            self.assertIn(did2, manager._leases)
+            (wt2 / "src" / "r2_ok.txt").write_text("recovered\n", encoding="utf-8")
+            done = manager.submit(did2, role="kimiwork", summary="ok after recovery", passed=True)
+            self.assertTrue(done.get("accepted"), done)
+            self.assertTrue(done.get("settled"), done)
+            self.assertEqual(harness.store.get_run_detail(run2["taskRef"])["cards"][0]["status"], "passed")
+
+    def test_r2_p1_2_authoritative_dispatch_settlement_rejects_cancelled_and_stale_dispatches(self) -> None:
+        with _Harness() as harness:
+            manager = harness.app.mcp_leases
+            manager.settlement_retry_interval_sec = 0.0
+
+            # Case A: code card cancelled before commit_scoped_changes returns + is_dispatch_cancelled throws while finish_dispatch hits real SQLite.
+            run_code = harness.create_run(role="kimiwork", card_id="r2-commit-cancel", paths=["src/allowed.txt"])
+            claim_code = manager.claim_next("kimiwork")
+            self.assertTrue(claim_code["claimed"], claim_code)
+            did_code = claim_code["card"]["dispatchId"]
+            wt_code = Path(claim_code["card"]["worktreePath"])
+            (wt_code / "src" / "allowed.txt").write_text("race\n", encoding="utf-8")
+
+            orig_commit = harness.runtime.commit_scoped_changes
+            orig_is_cancelled = harness.store.is_dispatch_cancelled
+            commit_ran = {"yes": False}
+
+            def commit_then_cancel(handle, paths, message):
+                res = orig_commit(handle, paths, message)
+                harness.store.cancel_run(run_code["taskRef"], runtime=harness.runtime, prune=False)
+                commit_ran["yes"] = True
+                return res
+
+            def cancel_read_broken_after_commit(dispatch_id):
+                if commit_ran["yes"]:
+                    raise sqlite3.OperationalError("database is locked")
+                return orig_is_cancelled(dispatch_id)
+
+            harness.runtime.commit_scoped_changes = commit_then_cancel
+            harness.store.is_dispatch_cancelled = cancel_read_broken_after_commit
+            try:
+                status, res = harness.request(
+                    "POST", "/api/mcp/worker/submit",
+                    {"role": "kimiwork", "dispatchId": did_code, "summary": "raced", "passed": True},
+                )
+            finally:
+                harness.runtime.commit_scoped_changes = orig_commit
+                harness.store.is_dispatch_cancelled = orig_is_cancelled
+
+            self.assertEqual(status, 200, res)
+            self.assertFalse(res.get("ok"), res)
+            self.assertEqual(res.get("code"), "dispatch_cancelled")
+            self.assertTrue(res.get("cancelled"))
+            self.assertNotIn("accepted", res)
+            detail_code = harness.store.get_run_detail(run_code["taskRef"])
+            self.assertEqual(detail_code["status"], "cancelled")
+            self.assertIsNone(detail_code["cards"][0]["commitSha"])
+
+            # Case B: non-code consult card cancelled between pre-check and finish_dispatch.
+            run_nc = harness.create_run(role="kimiwork", card_id="r2-nc-cancel", paths=[], artifact_type="consult")
+            claim_nc = manager.claim_next("kimiwork")
+            did_nc = claim_nc["card"]["dispatchId"]
+            orig_finish = harness.store.finish_dispatch
+
+            def cancel_before_finish(dispatch_id, **kwargs):
+                harness.store.cancel_run(run_nc["taskRef"], runtime=harness.runtime, prune=False)
+                return orig_finish(dispatch_id, **kwargs)
+
+            harness.store.finish_dispatch = cancel_before_finish
+            try:
+                res_nc = manager.submit(did_nc, role="kimiwork", summary="consult raced", passed=True)
+            finally:
+                harness.store.finish_dispatch = orig_finish
+            self.assertEqual(res_nc, {"ok": False, "code": "dispatch_cancelled", "cancelled": True})
+
+            # Case C: re-dispatched old dispatch (d1 failed, d2 passed) never reads d2's passed status as d1 accepted.
+            run_retry = harness.create_run(role="kimiwork", card_id="r2-stale", paths=[], artifact_type="consult", max_attempts=2)
+            c1 = manager.claim_next("kimiwork")
+            d1 = c1["card"]["dispatchId"]
+            manager.release(d1, role="kimiwork", reason="retry me")
+            c2 = manager.claim_next("kimiwork")
+            d2 = c2["card"]["dispatchId"]
+            ok2 = manager.submit(d2, role="kimiwork", summary="attempt 2 passed", passed=True)
+            self.assertTrue(ok2.get("accepted"), ok2)
+            detail_retry = harness.store.get_run_detail(run_retry["taskRef"])
+            self.assertEqual(manager._inspect_settled_dispatch(detail_retry, d1)[0], "failed")
+            self.assertEqual(manager._inspect_settled_dispatch(detail_retry, d2)[0], "accepted")
+
+            # Case D: delayed pending settlement for a turbo card cancelled while pending never triggers accept_run_safely.
+            run_turbo = harness.create_run(
+                role="kimiwork", card_id="r2-delayed-cancel", paths=["src/allowed.txt"], approval_mode="turbo",
+            )
+            ct = manager.claim_next("kimiwork")
+            dt = ct["card"]["dispatchId"]
+            wt_t = Path(ct["card"]["worktreePath"])
+            (wt_t / "src" / "allowed.txt").write_text("delayed\n", encoding="utf-8")
+            accept_calls = {"n": 0}
+            orig_accept = harness.store.accept_run_safely
+
+            def fail_finish_once(dispatch_id, **kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+            def spy_accept(*args, **kwargs):
+                accept_calls["n"] += 1
+                return orig_accept(*args, **kwargs)
+
+            harness.store.finish_dispatch = fail_finish_once
+            harness.store.accept_run_safely = spy_accept
+            try:
+                res_t = manager.submit(dt, role="kimiwork", summary="pending turbo", passed=True)
+                self.assertFalse(res_t.get("accepted"), res_t)
+                self.assertFalse(res_t.get("settled"), res_t)
+                self.assertTrue(res_t.get("settlementPending"), res_t)
+            finally:
+                harness.store.finish_dispatch = orig_finish
+            try:
+                harness.store.cancel_run(run_turbo["taskRef"], runtime=harness.runtime, prune=False)
+                self.assertEqual(manager.flush_pending_settlements(), 1)
+            finally:
+                harness.store.accept_run_safely = orig_accept
+            self.assertEqual(accept_calls["n"], 0)
+            self.assertEqual(harness.store.get_run_detail(run_turbo["taskRef"])["status"], "cancelled")
+
+    def test_r2_p1_3_pending_settlement_backoff_prevents_busy_loop(self) -> None:
+        with _Harness() as harness:
+            clock = [100.0]
+            manager = harness.app.mcp_leases
+            manager._monotonic = lambda: clock[0]
+            manager.settlement_retry_interval_sec = 2.0
+
+            run1 = harness.create_run(role="kimiwork", card_id="r2-backoff-1", paths=[], artifact_type="consult")
+            claim1 = manager.claim_next("kimiwork")
+            did1 = claim1["card"]["dispatchId"]
+
+            orig_finish = harness.store.finish_dispatch
+            fail_calls = {"d1": 0, "d2": 0}
+            fail_d1 = {"on": True}
+
+            def selective_failing_finish(dispatch_id, **kwargs):
+                if dispatch_id == did1:
+                    fail_calls["d1"] += 1
+                    if fail_d1["on"]:
+                        raise sqlite3.OperationalError("database is locked")
+                else:
+                    fail_calls["d2"] += 1
+                return orig_finish(dispatch_id, **kwargs)
+
+            harness.store.finish_dispatch = selective_failing_finish
+            harness.scheduler.begin_drain(reason="backoff_check", reload=True)
+            try:
+                res1 = manager.submit(did1, role="kimiwork", summary="pending consult", passed=True)
+                self.assertFalse(res1.get("accepted"), res1)
+                self.assertFalse(res1.get("settled"), res1)
+                self.assertTrue(res1.get("settlementPending"), res1)
+                self.assertEqual(fail_calls["d1"], 1)
+                self.assertFalse(harness.scheduler.wait_until_drained(timeout=0.05))
+
+                # Even with real scheduler._loop + wakeups and repeated sweeps at the same monotonic timestamp, no retry spin occurs.
+                harness.scheduler._stop.clear()
+                loop_thread = threading.Thread(target=harness.scheduler._loop, daemon=True)
+                loop_thread.start()
+                try:
+                    for _ in range(10):
+                        harness.scheduler.wake()
+                        manager.sweep_expired_leases()
+                    time.sleep(0.08)
+                    self.assertEqual(fail_calls["d1"], 1)
+
+                    # Advancing past first backoff (2s) triggers exactly 1 retry; immediate repeats stay blocked by 4s backoff.
+                    clock[0] += 2.1
+                    manager.sweep_expired_leases()
+                    self.assertEqual(fail_calls["d1"], 2)
+                    for _ in range(5):
+                        manager.sweep_expired_leases()
+                    self.assertEqual(fail_calls["d1"], 2)
+
+                    # Other unrelated settlements are unaffected by did1's backoff.
+                    harness.scheduler.cancel_drain()
+                    from unittest import mock as _mock
+                    with _mock.patch.dict(os.environ, {"TEAMUP_MCP_PULL_ROLES": "desktopqa"}):
+                        run2 = harness.create_run(role="desktopqa", card_id="r2-backoff-2", paths=[], artifact_type="consult")
+                        claim2 = manager.claim_next("desktopqa")
+                        self.assertTrue(claim2.get("claimed"), claim2)
+                        did2 = claim2["card"]["dispatchId"]
+                        res2 = manager.submit(did2, role="desktopqa", summary="other ok", passed=True)
+                    self.assertTrue(res2.get("accepted"), res2)
+                    self.assertEqual(fail_calls["d2"], 1)
+                    self.assertEqual(harness.store.get_run_detail(run2["taskRef"])["cards"][0]["status"], "passed")
+
+                    # Clear fault and advance past second backoff (4s) -> settles exactly once.
+                    harness.scheduler.begin_drain(reason="backoff_recover", reload=True)
+                    fail_d1["on"] = False
+                    clock[0] += 4.1
+                    harness.scheduler.wake()
+                    self.assertTrue(harness.scheduler.wait_until_drained(timeout=2.0))
+                finally:
+                    harness.scheduler._stop.set()
+                    harness.scheduler.wake()
+                    loop_thread.join(timeout=5.0)
+            finally:
+                harness.store.finish_dispatch = orig_finish
+                harness.scheduler.cancel_drain()
+
+            self.assertEqual(fail_calls["d1"], 3)
+            self.assertEqual(manager._pending_settlements, {})
+            self.assertEqual(harness.store.get_run_detail(run1["taskRef"])["cards"][0]["status"], "passed")
+
+    def test_r2_p1_4_heartbeat_lock_wait_expiry_and_expired_release(self) -> None:
+        with _Harness() as harness:
+            manager = harness.app.mcp_leases
+
+            # Case A: heartbeat passes cancel check before expiry, blocks on manager._lock across expiry, must reject 409.
+            run1 = harness.create_run(role="kimiwork", card_id="r2-hb-lock", paths=[], artifact_type="consult")
+            claim1 = manager.claim_next("kimiwork")
+            did1 = claim1["card"]["dispatchId"]
+            lease1 = manager._leases[did1]
+            orig_is_cancelled = harness.store.is_dispatch_cancelled
+            cancel_checked = threading.Event()
+            proceed_after_cancel = threading.Event()
+
+            def pausing_cancel_check(dispatch_id):
+                res = orig_is_cancelled(dispatch_id)
+                cancel_checked.set()
+                self.assertTrue(proceed_after_cancel.wait(5.0))
+                return res
+
+            harness.store.is_dispatch_cancelled = pausing_cancel_check
+            hb_result: dict = {}
+
+            def run_hb() -> None:
+                try:
+                    hb_result["res"] = manager.heartbeat(did1, role="kimiwork", message="late behind lock")
+                except Exception as exc:
+                    hb_result["exc"] = exc
+
+            t = threading.Thread(target=run_hb)
+            try:
+                t.start()
+                self.assertTrue(cancel_checked.wait(5.0))
+                with manager._lock:
+                    lease1.lease_expires_at = time.time() + 0.12
+                    proceed_after_cancel.set()
+                    time.sleep(0.22)
+                t.join(timeout=5.0)
+            finally:
+                proceed_after_cancel.set()
+                harness.store.is_dispatch_cancelled = orig_is_cancelled
+            self.assertFalse(t.is_alive())
+            self.assertIsInstance(hb_result.get("exc"), StoreError)
+            self.assertEqual(hb_result["exc"].code, "mcp_lease_expired")
+            self.assertEqual(hb_result["exc"].status, 409)
+            self.assertIsNone(manager._leases.get(did1))
+            detail1 = harness.store.get_run_detail(run1["taskRef"])
+            self.assertEqual(detail1["cards"][0]["runs"][-1]["reasonCode"], "headless_timed_out")
+            harness.store.cancel_run(run1["taskRef"], runtime=harness.runtime, prune=False)
+
+            # Case B: expired lease calling release() must reject 409 and preserve headless_timed_out attribution.
+            run2 = harness.create_run(role="kimiwork", card_id="r2-rel-exp", paths=[], artifact_type="consult")
+            claim2 = manager.claim_next("kimiwork")
+            did2 = claim2["card"]["dispatchId"]
+            manager._leases[did2].lease_expires_at = time.time() - 1.0
+            with self.assertRaises(StoreError) as rctx:
+                manager.release(did2, role="kimiwork", reason="late release")
+            self.assertEqual(rctx.exception.code, "mcp_lease_expired")
+            self.assertEqual(rctx.exception.status, 409)
+            self.assertIsNone(manager._leases.get(did2))
+            self.assertEqual(manager.active_count(), 0)
+            detail2 = harness.store.get_run_detail(run2["taskRef"])
+            self.assertEqual(detail2["cards"][0]["runs"][-1]["reasonCode"], "headless_timed_out")
+            self.assertEqual(manager.sweep_expired_leases(), 0)
+
+    def test_r2_p2_1_failure_and_release_report_settlement_pending_honestly(self) -> None:
+        with _Harness() as harness:
+            manager = harness.app.mcp_leases
+            manager.settlement_retry_interval_sec = 0.0
+            orig_finish = harness.store.finish_dispatch
+
+            for after_write in (False, True):
+                for mode in ("release", "submit_false", "exhausted_summary"):
+                    run = harness.create_run(
+                        role="kimiwork",
+                        card_id=f"r2-p21-{mode}-{'aw' if after_write else 'bw'}",
+                        paths=[],
+                        artifact_type="consult",
+                    )
+                    claim = manager.claim_next("kimiwork")
+                    did = claim["card"]["dispatchId"]
+
+                    def failing_finish(dispatch_id, **kwargs):
+                        if after_write:
+                            orig_finish(dispatch_id, **kwargs)
+                        raise sqlite3.OperationalError("database is locked")
+
+                    harness.store.finish_dispatch = failing_finish
+                    try:
+                        if mode == "release":
+                            res = manager.release(did, role="kimiwork", reason="cannot continue")
+                            self.assertTrue(res.get("released"), res)
+                        elif mode == "submit_false":
+                            res = manager.submit(did, role="kimiwork", summary="failed", passed=False, reason="err")
+                        else:
+                            r1 = manager.submit(did, role="kimiwork", summary="", passed=True)
+                            self.assertTrue(r1.get("retryInPlace"), r1)
+                            r2 = manager.submit(did, role="kimiwork", summary="", passed=True)
+                            self.assertTrue(r2.get("retryInPlace"), r2)
+                            res = manager.submit(did, role="kimiwork", summary="", passed=True)
+                    finally:
+                        harness.store.finish_dispatch = orig_finish
+
+                    self.assertFalse(res.get("accepted"), (mode, after_write, res))
+                    self.assertFalse(res.get("settled"), (mode, after_write, res))
+                    self.assertTrue(res.get("settlementPending"), (mode, after_write, res))
+                    self.assertNotIn(did, manager._leases)
+                    self.assertIn(did, manager._pending_settlements)
+                    self.assertGreaterEqual(manager.active_count(), 1)
+                    harness.scheduler.begin_drain(reason="p21_pending")
+                    try:
+                        self.assertFalse(harness.scheduler.wait_until_drained(timeout=0.05))
+                    finally:
+                        harness.scheduler.cancel_drain()
+
+                    self.assertEqual(manager.flush_pending_settlements(), 1)
+                    self.assertEqual(manager._pending_settlements, {})
+                    self.assertEqual(manager.active_count(), 0)
+                    self.assertEqual(manager.flush_pending_settlements(), 0)
+                    detail = harness.store.get_run_detail(run["taskRef"])
+                    self.assertNotEqual(detail["cards"][0]["status"], "executing")
+                    harness.store.cancel_run(run["taskRef"], runtime=harness.runtime, prune=False)
 
 def _wait_for(predicate, timeout: float = 2.0) -> bool:
     deadline = time.monotonic() + timeout
