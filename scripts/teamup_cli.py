@@ -845,6 +845,37 @@ WAIT_RECHECK_SECONDS = 4.0
 _DRAFT_FAILURES = {"rejected", "expired", "stale"}
 
 
+def _release_state_fingerprint(data_dir):
+    if not data_dir:
+        return None
+    try:
+        raw = (Path(str(data_dir)) / "release-state.json").read_bytes()
+    except OSError:
+        return None
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _changed_failed_upgrade(data_dir, baseline):
+    if not data_dir:
+        return None
+    try:
+        raw = (Path(str(data_dir)) / "release-state.json").read_bytes()
+    except OSError:
+        return None
+    if baseline is not None and hashlib.sha256(raw).hexdigest() == baseline:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    upgrade = payload.get("upgrade")
+    if isinstance(upgrade, dict) and upgrade.get("state") == "failed":
+        return upgrade
+    return None
+
+
 def _wait_admin_request(req_id, args, wb):
     if args.until not in ("approved", "terminal"):
         raise CliError("invalid_wait_until", "策略/主控审批单仅支持 --until approved 或 terminal")
@@ -1001,6 +1032,8 @@ def run(args, wb):
     if args.command == "reload":
         if sum(bool(flag) for flag in (args.status, args.drain_only, args.cancel)) > 1:
             raise CliError("invalid_arguments")
+        if args.wait and (args.status or args.drain_only or args.cancel):
+            raise CliError("invalid_arguments")
         timeout_sec = getattr(args, "timeout", 1800)
         if type(timeout_sec) is not int or not 5 <= timeout_sec <= 7200:
             raise CliError("invalid_arguments", "timeout 须为 5 至 7200 秒")
@@ -1010,14 +1043,28 @@ def run(args, wb):
         if args.cancel:
             return wb.call("/api/ops/drain", data={"action": "cancel"})
         if args.drain_only:
-            return wb.call("/api/ops/drain", data={"action": "start", "reload": False, "reason": reason})
+            return wb.call("/api/ops/drain", data={
+                "action": "start", "reload": False, "reason": reason, "timeoutSeconds": timeout_sec,
+            })
         session = getattr(wb, "session", None)
         old_pid = session.get("pid") if isinstance(session, dict) else getattr(wb, "pid", None)
-        response = wb.call("/api/ops/drain", data={"action": "start", "reload": True, "reason": reason})
+        old_data_dir = getattr(wb, "data_dir", None)
+        if not old_data_dir and isinstance(session, dict):
+            old_data_dir = session.get("dataDir")
+        old_data_dir = str(old_data_dir).strip() if old_data_dir else None
+        baseline = _release_state_fingerprint(old_data_dir)
+        response = wb.call("/api/ops/drain", data={
+            "action": "start", "reload": True, "reason": reason, "timeoutSeconds": timeout_sec,
+        })
         if not args.wait:
             return response
         deadline = time.monotonic() + timeout_sec
+        last_watch = time.monotonic()
         while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            advanced = False
             try:
                 wb._reload_session()
             except CliError:
@@ -1028,19 +1075,80 @@ def run(args, wb):
                     new_pid, new_port = session.get("pid"), session.get("port")
                 else:
                     new_pid, new_port = getattr(wb, "pid", None), getattr(wb, "port", None)
-                if (new_pid is not None and new_pid != old_pid and type(new_port) is int
-                        and probe_cli_ready(new_pid, new_port, 1.0) == "ready"):
-                    try:
-                        st = wb.call("/api/ops/upgrade-status")
-                    except CliError as exc:
-                        if exc.code not in ("workbench_unavailable", "cli_session_stale"):
-                            raise
-                    else:
+                if new_pid is not None and new_pid != old_pid:
+                    advanced = True
+                    if type(new_port) is int:
+                        left = deadline - time.monotonic()
+                        if left > 0:
+                            probe = probe_cli_ready(
+                                new_pid, new_port,
+                                timeout_sec=min(1.0, max(0.2, left)),
+                                expected_data_dir=old_data_dir,
+                            )
+                            if probe == "ready":
+                                left = deadline - time.monotonic()
+                                if left <= 0:
+                                    break
+                                try:
+                                    st = wb.call(
+                                        "/api/ops/upgrade-status",
+                                        timeout=min(5.0, max(0.5, left)),
+                                    )
+                                except CliError as exc:
+                                    if exc.code not in ("workbench_unavailable", "cli_session_stale"):
+                                        raise
+                                else:
+                                    if st.get("state") == "rolled_back" or bool(st.get("rollbackActive")):
+                                        return {
+                                            "ok": False, "reloaded": False, "rolledBack": True,
+                                            "code": "reload_rolled_back", "oldPid": old_pid,
+                                            "pid": new_pid, "version": st.get("version"),
+                                            "deploymentId": st.get("deploymentId"),
+                                            "upgradeStatus": st,
+                                        }
+                                    return {
+                                        "ok": True, "reloaded": True, "oldPid": old_pid, "pid": new_pid,
+                                        "version": st.get("version"), "deploymentId": st.get("deploymentId"),
+                                        "upgradeStatus": st,
+                                    }
+            if not advanced:
+                now = time.monotonic()
+                if now - last_watch >= 1.0:
+                    last_watch = now
+                    failed = _changed_failed_upgrade(old_data_dir, baseline)
+                    if failed is not None:
                         return {
-                            "ok": True, "reloaded": True, "oldPid": old_pid, "pid": new_pid,
-                            "version": st.get("version"), "deploymentId": st.get("deploymentId"),
-                            "upgradeStatus": st,
+                            "ok": False, "reloaded": False, "code": "reload_failed",
+                            "reason": str(failed.get("reason") or ""), "oldPid": old_pid,
                         }
+                    left = deadline - time.monotonic()
+                    if left > 0:
+                        identity = (
+                            getattr(wb, "port", None), getattr(wb, "token", None),
+                            getattr(wb, "pid", None),
+                        )
+                        try:
+                            old_st = wb.call(
+                                "/api/ops/upgrade-status",
+                                timeout=min(1.0, max(0.2, left)),
+                            )
+                        except CliError:
+                            old_st = None
+                        if (getattr(wb, "port", None), getattr(wb, "token", None),
+                                getattr(wb, "pid", None)) != identity:
+                            old_st = None
+                        if isinstance(old_st, dict):
+                            state = old_st.get("state")
+                            if state == "idle":
+                                return {
+                                    "ok": False, "reloaded": False,
+                                    "code": "reload_cancelled", "oldPid": old_pid,
+                                }
+                            if state == "failed":
+                                return {
+                                    "ok": False, "reloaded": False, "code": "reload_failed",
+                                    "reason": str(old_st.get("reason") or ""), "oldPid": old_pid,
+                                }
             left = deadline - time.monotonic()
             if left <= 0:
                 break

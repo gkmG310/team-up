@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
+import tempfile
 import textwrap
 import unittest
 from unittest.mock import patch
@@ -20,9 +22,13 @@ def _load_teamup_cli():
 
 
 class FakeWorkbench:
-    def __init__(self, pid=1001, port=8766):
+    def __init__(self, pid=1001, port=8766, data_dir=None, session_data_dir=None):
         self.session = {"pid": pid, "port": port, "token": "a" * 64}
+        if session_data_dir is not None:
+            self.session["dataDir"] = session_data_dir
+        self.data_dir = data_dir
         self.calls = []
+        self.call_timeouts = []
         self.drain_response = {"ok": True, "state": "draining"}
         self.upgrade_status = {
             "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
@@ -30,11 +36,17 @@ class FakeWorkbench:
         self.reload_steps = []
         self.reload_error = None
         self.reload_count = 0
+        self.on_drain = None
 
     def call(self, path, *, data=None, query=None, timeout=None, idempotency_key=None, _retried_stale=False):
         self.calls.append({
             "path": path, "data": data, "pid": self.session.get("pid"), "port": self.session.get("port"),
         })
+        self.call_timeouts.append((path, timeout))
+        if path == "/api/ops/drain":
+            if data and data.get("action") == "start" and callable(self.on_drain):
+                self.on_drain(self)
+            return dict(self.drain_response)
         if path == "/api/ops/upgrade-status":
             return dict(self.upgrade_status)
         return dict(self.drain_response)
@@ -52,6 +64,41 @@ class FakeWorkbench:
             self.session = step
 
 
+class FlatWorkbench:
+    """Mirrors scripts/teamup_cli.py Workbench's real flat attributes (no .session)."""
+
+    def __init__(self, pid=1001, port=8766, data_dir=None):
+        self.pid = pid
+        self.port = port
+        self.token = "a" * 64
+        self.data_dir = data_dir
+        self.calls = []
+        self.call_timeouts = []
+        self.drain_response = {"ok": True, "state": "draining"}
+        self.upgrade_status = {
+            "ok": True, "state": "draining", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
+        }
+        self.rotation = None
+        self.rotated = False
+
+    def call(self, path, *, data=None, query=None, timeout=None, idempotency_key=None, _retried_stale=False):
+        self.calls.append({
+            "path": path, "data": data, "pid": self.pid, "port": self.port,
+        })
+        self.call_timeouts.append((path, timeout))
+        if path == "/api/ops/upgrade-status":
+            return dict(self.upgrade_status)
+        return dict(self.drain_response)
+
+    def _reload_session(self):
+        if self.rotation and not self.rotated:
+            self.rotated = True
+            self.pid = self.rotation["pid"]
+            self.port = self.rotation["port"]
+            self.token = self.rotation["token"]
+            self.data_dir = self.rotation.get("data_dir", self.data_dir)
+
+
 class TestCliReload(unittest.TestCase):
     def setUp(self):
         self.mod = _load_teamup_cli()
@@ -63,6 +110,22 @@ class TestCliReload(unittest.TestCase):
         with self.assertRaises(self.mod.CliError) as ctx:
             self.mod.run(self.parse(argv), FakeWorkbench())
         self.assertEqual(ctx.exception.code, code)
+
+    @staticmethod
+    def _write_release_state(directory, payload):
+        (Path(directory) / "release-state.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    def _clock_patch(self, clock):
+        def fake_monotonic():
+            return clock[0]
+
+        def fake_sleep(seconds):
+            clock[0] += seconds
+
+        return (
+            patch.object(self.mod.time, "monotonic", side_effect=fake_monotonic),
+            patch.object(self.mod.time, "sleep", side_effect=fake_sleep),
+        )
 
     def test_parser_defaults_and_status(self):
         args = self.parse(["reload"])
@@ -93,23 +156,27 @@ class TestCliReload(unittest.TestCase):
         self.assertEqual(wb.calls[0]["path"], "/api/ops/drain")
         self.assertEqual(wb.calls[0]["data"], {"action": "cancel"})
 
-    def test_drain_only_truncates_reason(self):
+    def test_drain_only_truncates_reason_and_passes_timeout(self):
         wb = FakeWorkbench()
         long_reason = "  " + ("r" * 200) + "  "
-        result = self.mod.run(self.parse(["reload", "--drain-only", "--reason", long_reason]), wb)
+        result = self.mod.run(
+            self.parse(["reload", "--drain-only", "--reason", long_reason, "--timeout", "42"]), wb,
+        )
         self.assertEqual(result, wb.drain_response)
         self.assertEqual(len(wb.calls), 1)
         self.assertEqual(wb.calls[0]["path"], "/api/ops/drain")
-        self.assertEqual(wb.calls[0]["data"], {"action": "start", "reload": False, "reason": "r" * 160})
+        self.assertEqual(wb.calls[0]["data"], {
+            "action": "start", "reload": False, "reason": "r" * 160, "timeoutSeconds": 42,
+        })
 
-    def test_default_reload_without_wait_returns_drain_response(self):
+    def test_default_reload_without_wait_returns_drain_response_and_passes_timeout(self):
         wb = FakeWorkbench()
-        result = self.mod.run(self.parse(["reload", "--reason", "manual"]), wb)
+        result = self.mod.run(self.parse(["reload", "--reason", "manual", "--timeout", "30"]), wb)
         self.assertEqual(result, wb.drain_response)
         self.assertEqual(wb.reload_count, 0)
         self.assertEqual(wb.calls, [{
             "path": "/api/ops/drain",
-            "data": {"action": "start", "reload": True, "reason": "manual"},
+            "data": {"action": "start", "reload": True, "reason": "manual", "timeoutSeconds": 30},
             "pid": 1001, "port": 8766,
         }])
 
@@ -123,20 +190,29 @@ class TestCliReload(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assert_cli_error(argv)
 
+    def test_wait_conflicts_with_other_reload_actions(self):
+        for argv in (
+            ["reload", "--wait", "--status"],
+            ["reload", "--wait", "--cancel"],
+            ["reload", "--wait", "--drain-only"],
+        ):
+            with self.subTest(argv=argv):
+                self.assert_cli_error(argv)
+
     def test_timeout_range_validation(self):
         for value in ("4", "7201", "not-an-int"):
             with self.subTest(value=value):
                 with self.assertRaises(self.mod.CliError) as ctx:
-                    args = self.parse(["reload", "--wait", "--timeout", value])
+                    args = self.parse(["reload", "--timeout", value])
                     self.mod.run(args, FakeWorkbench())
                 self.assertEqual(ctx.exception.code, "invalid_arguments")
-        # Boundaries parse and dispatch cleanly.
+        # Boundaries parse cleanly.
         for value in ("5", "7200"):
-            args = self.parse(["reload", "--wait", "--timeout", value, "--status"])
+            args = self.parse(["reload", "--wait", "--timeout", value])
             self.assertEqual(args.timeout, int(value))
 
     def test_wait_success_tracks_new_pid_and_session_rotation(self):
-        wb = FakeWorkbench(pid=1001, port=8766)
+        wb = FakeWorkbench(pid=1001, port=8766, data_dir="/nonexistent/teamup-data")
         old_session = dict(wb.session)
         new_session = {"pid": 2042, "port": 8767, "token": "b" * 64}
         wb.reload_steps = [
@@ -146,20 +222,15 @@ class TestCliReload(unittest.TestCase):
         ]
         clock = [100.0]
         probe_calls = []
+        monotonic_patch, sleep_patch = self._clock_patch(clock)
 
-        def fake_monotonic():
-            return clock[0]
-
-        def fake_sleep(seconds):
-            clock[0] += seconds
-
-        def fake_probe(pid, port, timeout_sec):
-            probe_calls.append((pid, port, timeout_sec))
+        def fake_probe(pid, port, timeout_sec=1.0, expected_data_dir=None):
+            probe_calls.append((pid, port, timeout_sec, expected_data_dir))
             return "recovering" if len(probe_calls) == 1 else "ready"
 
         with (
-            patch.object(self.mod.time, "monotonic", side_effect=fake_monotonic),
-            patch.object(self.mod.time, "sleep", side_effect=fake_sleep),
+            monotonic_patch,
+            sleep_patch,
             patch.object(self.mod, "probe_cli_ready", side_effect=fake_probe),
         ):
             result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5", "--reason", "upgrade"]), wb)
@@ -171,29 +242,197 @@ class TestCliReload(unittest.TestCase):
             "pid": 2042,
             "version": "0.7.0",
             "deploymentId": "TEAMUP-V070-LOCAL",
-            "upgradeStatus": wb.upgrade_status,
+            "upgradeStatus": {
+                "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
+            },
         })
-        self.assertEqual(probe_calls, [(2042, 8767, 1.0), (2042, 8767, 1.0)])
+        self.assertEqual(probe_calls, [
+            (2042, 8767, 1.0, "/nonexistent/teamup-data"),
+            (2042, 8767, 1.0, "/nonexistent/teamup-data"),
+        ])
         self.assertEqual(wb.reload_count, 3)
         self.assertEqual(wb.calls, [
-            {"path": "/api/ops/drain", "data": {"action": "start", "reload": True, "reason": "upgrade"},
+            {"path": "/api/ops/drain",
+             "data": {"action": "start", "reload": True, "reason": "upgrade", "timeoutSeconds": 5},
              "pid": 1001, "port": 8766},
             {"path": "/api/ops/upgrade-status", "data": None, "pid": 2042, "port": 8767},
         ])
+        self.assertEqual(wb.call_timeouts[0], ("/api/ops/drain", None))
+        self.assertEqual(wb.call_timeouts[1][0], "/api/ops/upgrade-status")
+        self.assertAlmostEqual(wb.call_timeouts[1][1], 4.5)
+
+    def test_wait_probe_uses_session_data_dir_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wb = FakeWorkbench(pid=1001, port=8766, data_dir=None, session_data_dir=tmp)
+            new_session = {"pid": 2042, "port": 8767, "token": "b" * 64, "dataDir": tmp}
+            wb.reload_steps = [dict(new_session)]
+            with (
+                patch.object(self.mod, "probe_cli_ready", return_value="ready") as probe,
+            ):
+                result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5"]), wb)
+            self.assertTrue(result["ok"])
+            self.assertTrue(result["reloaded"])
+            self.assertEqual(probe.call_args.kwargs["expected_data_dir"], tmp)
+            self.assertEqual(probe.call_args.kwargs["timeout_sec"], 1.0)
+            self.assertEqual(wb.calls[0]["data"]["timeoutSeconds"], 5)
+
+    def test_wait_success_with_real_flat_workbench_attributes_and_data_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_release_state(tmp, {"upgrade": {"state": "idle"}})
+            wb = FlatWorkbench(pid=1001, port=8766, data_dir=tmp)
+            wb.rotation = {"pid": 3003, "port": 8770, "token": "c" * 64, "data_dir": tmp}
+            wb.upgrade_status = {
+                "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
+                "rollbackActive": False,
+            }
+            probe_calls = []
+
+            def fake_probe(pid, port, timeout_sec=1.0, expected_data_dir=None):
+                probe_calls.append((pid, port, timeout_sec, expected_data_dir))
+                return "ready"
+
+            with patch.object(self.mod, "probe_cli_ready", side_effect=fake_probe):
+                result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5"]), wb)
+
+            self.assertEqual(result, {
+                "ok": True, "reloaded": True, "oldPid": 1001, "pid": 3003,
+                "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL", "upgradeStatus": wb.upgrade_status,
+            })
+            self.assertEqual(probe_calls[0][:2], (3003, 8770))
+            self.assertEqual(probe_calls[0][3], tmp)
+            self.assertEqual(wb.calls, [
+                {"path": "/api/ops/drain",
+                 "data": {"action": "start", "reload": True, "reason": "", "timeoutSeconds": 5},
+                 "pid": 1001, "port": 8766},
+                {"path": "/api/ops/upgrade-status", "data": None, "pid": 3003, "port": 8770},
+            ])
+
+    def test_wait_rolled_back_and_rollback_active_return_failure(self):
+        old_session = {"pid": 1001, "port": 8766, "token": "a" * 64}
+        new_session = {"pid": 2042, "port": 8767, "token": "b" * 64}
+        for status in (
+            {
+                "ok": True, "state": "rolled_back", "version": "0.6.9", "deploymentId": "TEAMUP-V070-LOCAL",
+                "rollbackActive": True,
+                "lastRollback": {"version": "0.6.9", "commitSha": "oldsha", "reason": "health_probe_failed"},
+                "reason": "health_probe_failed",
+            },
+            {
+                "ok": True, "state": "idle", "version": "0.6.9", "deploymentId": "TEAMUP-V070-LOCAL",
+                "rollbackActive": True,
+            },
+        ):
+            with self.subTest(state=status["state"], rollbackActive=status["rollbackActive"]):
+                wb = FakeWorkbench(pid=1001, port=8766)
+                wb.upgrade_status = status
+                wb.reload_steps = [dict(old_session), dict(new_session)]
+                with patch.object(self.mod, "probe_cli_ready", return_value="ready"):
+                    result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5"]), wb)
+                self.assertEqual(result, {
+                    "ok": False,
+                    "reloaded": False,
+                    "rolledBack": True,
+                    "code": "reload_rolled_back",
+                    "oldPid": 1001,
+                    "pid": 2042,
+                    "version": "0.6.9",
+                    "deploymentId": "TEAMUP-V070-LOCAL",
+                    "upgradeStatus": status,
+                })
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["reloaded"])
+
+    def test_wait_fast_fails_on_updated_failed_release_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_release_state(tmp, {"upgrade": {"state": "failed", "reason": "historical_failure"}})
+            wb = FakeWorkbench(pid=1001, port=8766, data_dir=tmp)
+            wb.upgrade_status = {
+                "ok": True, "state": "draining", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
+            }
+
+            def mark_failed(_wb):
+                self._write_release_state(tmp, {"upgrade": {"state": "failed", "reason": "candidate_start_failed"}})
+
+            wb.on_drain = mark_failed
+            clock = [0.0]
+            monotonic_patch, sleep_patch = self._clock_patch(clock)
+            with (
+                monotonic_patch,
+                sleep_patch,
+                patch.object(self.mod, "probe_cli_ready") as probe,
+            ):
+                result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5"]), wb)
+
+            self.assertEqual(result, {
+                "ok": False, "reloaded": False, "code": "reload_failed",
+                "reason": "candidate_start_failed", "oldPid": 1001,
+            })
+            self.assertLess(clock[0], 5.0)
+            probe.assert_not_called()
+            self.assertEqual([call["path"] for call in wb.calls], ["/api/ops/drain"])
+
+    def test_wait_ignores_preexisting_failed_release_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_release_state(tmp, {"upgrade": {"state": "failed", "reason": "historical_failure"}})
+            wb = FakeWorkbench(pid=1001, port=8766, data_dir=tmp)
+            wb.upgrade_status = {
+                "ok": True, "state": "draining", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
+            }
+            clock = [10.0]
+            monotonic_patch, sleep_patch = self._clock_patch(clock)
+            with (
+                monotonic_patch,
+                sleep_patch,
+                patch.object(self.mod, "probe_cli_ready") as probe,
+            ):
+                result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5"]), wb)
+
+            self.assertEqual(result, {"ok": False, "code": "reload_wait_timeout", "oldPid": 1001})
+            probe.assert_not_called()
+            self.assertTrue(any(call["path"] == "/api/ops/upgrade-status" for call in wb.calls))
+
+    def test_wait_fast_fails_when_old_daemon_reports_cancel_or_failed(self):
+        for status, expected in (
+            (
+                {"ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL"},
+                {"ok": False, "reloaded": False, "code": "reload_cancelled", "oldPid": 1001},
+            ),
+            (
+                {"ok": True, "state": "failed", "reason": "rollback_snapshot_unavailable",
+                 "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL"},
+                {"ok": False, "reloaded": False, "code": "reload_failed",
+                 "reason": "rollback_snapshot_unavailable", "oldPid": 1001},
+            ),
+        ):
+            with self.subTest(state=status["state"]):
+                wb = FakeWorkbench(pid=1001, port=8766)
+                wb.upgrade_status = dict(status)
+                clock = [0.0]
+                monotonic_patch, sleep_patch = self._clock_patch(clock)
+                with (
+                    monotonic_patch,
+                    sleep_patch,
+                    patch.object(self.mod, "probe_cli_ready") as probe,
+                ):
+                    result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5"]), wb)
+                self.assertEqual(result, expected)
+                self.assertLess(clock[0], 5.0)
+                probe.assert_not_called()
+                self.assertEqual(
+                    [call["path"] for call in wb.calls],
+                    ["/api/ops/drain", "/api/ops/upgrade-status"],
+                )
 
     def test_wait_timeout_returns_reload_wait_timeout(self):
         wb = FakeWorkbench(pid=1001, port=8766)
+        wb.upgrade_status = {
+            "ok": True, "state": "draining", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
+        }
         clock = [50.0]
-
-        def fake_monotonic():
-            return clock[0]
-
-        def fake_sleep(seconds):
-            clock[0] += seconds
-
+        monotonic_patch, sleep_patch = self._clock_patch(clock)
         with (
-            patch.object(self.mod.time, "monotonic", side_effect=fake_monotonic),
-            patch.object(self.mod.time, "sleep", side_effect=fake_sleep),
+            monotonic_patch,
+            sleep_patch,
             patch.object(self.mod, "probe_cli_ready") as probe,
         ):
             result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5"]), wb)
@@ -201,24 +440,24 @@ class TestCliReload(unittest.TestCase):
         self.assertEqual(result, {"ok": False, "code": "reload_wait_timeout", "oldPid": 1001})
         probe.assert_not_called()
         self.assertGreater(wb.reload_count, 0)
-        self.assertEqual([call["path"] for call in wb.calls], ["/api/ops/drain"])
+        paths = [call["path"] for call in wb.calls]
+        self.assertEqual(paths[0], "/api/ops/drain")
+        self.assertTrue(paths[1:])
+        self.assertTrue(all(path == "/api/ops/upgrade-status" for path in paths[1:]))
         self.assertGreaterEqual(clock[0], 55.0)
         self.assertLess(clock[0], 55.5)
 
     def test_wait_retries_transient_session_read_error_then_times_out(self):
         wb = FakeWorkbench(pid=1001, port=8766)
+        wb.upgrade_status = {
+            "ok": True, "state": "draining", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
+        }
         wb.reload_error = self.mod.CliError("cli_session_unavailable")
         clock = [10.0]
-
-        def fake_monotonic():
-            return clock[0]
-
-        def fake_sleep(seconds):
-            clock[0] += seconds
-
+        monotonic_patch, sleep_patch = self._clock_patch(clock)
         with (
-            patch.object(self.mod.time, "monotonic", side_effect=fake_monotonic),
-            patch.object(self.mod.time, "sleep", side_effect=fake_sleep),
+            monotonic_patch,
+            sleep_patch,
             patch.object(self.mod, "probe_cli_ready") as probe,
         ):
             result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5"]), wb)
@@ -281,13 +520,17 @@ class TestWorkbenchOpsReloadUi(unittest.TestCase):
               let hostsCatalog = null;
               let reloadingHostsCatalog = false;
               let activeView = "quota";
+              let activeDrawer = "ops";
+              const opsDrawer = { hidden: false };
+              let latestOpsCard = null;
+              let latestUpgradeStatus = null;
               const apiCalls = [];
               const toastCalls = [];
               let opsLoadCalls = 0;
-              let apiReply = { ok: true, data: { ok: true } };
+              let apiHandler = async () => ({ ok: true, status: 200, data: { ok: true } });
               async function apiJson(url, options = {}) {
                 apiCalls.push({ url, options });
-                return apiReply;
+                return apiHandler(url, options);
               }
               function showToast(text, tone) { toastCalls.push({ text, tone }); }
               async function loadOpsStatus() { opsLoadCalls += 1; }
@@ -303,6 +546,29 @@ class TestWorkbenchOpsReloadUi(unittest.TestCase):
               function renderQuotaDashboard() {}
               function renderActiveWorkspace() {}
 
+              let fakeNow = 100000;
+              Date.now = () => fakeNow;
+              let nextTimerId = 1;
+              const timers = new Map();
+              const window = {
+                setTimeout(fn, ms) {
+                  const id = nextTimerId++;
+                  timers.set(id, { fn, at: fakeNow + Number(ms || 0) });
+                  return id;
+                },
+                clearTimeout(id) { timers.delete(id); },
+              };
+              async function runNextTimer() {
+                const entries = [...timers.entries()].sort((a, b) => a[1].at - b[1].at);
+                if (!entries.length) return false;
+                const [id, entry] = entries[0];
+                timers.delete(id);
+                fakeNow = Math.max(fakeNow, entry.at);
+                entry.fn();
+                for (let i = 0; i < 16; i += 1) await Promise.resolve();
+                return true;
+              }
+
               ${renderSrc}
 
               function walk(el, out = []) {
@@ -311,13 +577,57 @@ class TestWorkbenchOpsReloadUi(unittest.TestCase):
                 for (const child of el.children || []) walk(child, out);
                 return out;
               }
-              function renderUpgrade(us, capabilities = { gracefulReload: { wired: true } }, extra = {}) {
+              function upgradeItem() {
+                const all = walk(opsStatusCard);
+                return all.find((el) => el.className === "ops-lock-item"
+                  && walk(el).some((child) => child.tag === "strong" && child.textContent === "版本升级状态"));
+              }
+              function upgradeStatusText() {
+                const item = upgradeItem();
+                if (!item) return null;
+                const status = walk(item).find((el) => el.tag === "span" && el.className === "ops-host-reason");
+                return status ? status.textContent : null;
+              }
+              function upgradeButton() {
+                const item = upgradeItem();
+                if (!item) return null;
+                return walk(item).find((el) => el.tag === "button") || null;
+              }
+              function cardText() {
+                return walk(opsStatusCard).map((el) => el.textContent || "").join(" | ");
+              }
+              function serverUpgradeStatus(overrides = {}) {
+                return {
+                  ok: true,
+                  state: "idle",
+                  version: "0.7.0",
+                  deploymentId: "TEAMUP-V070-LOCAL",
+                  pid: 4242,
+                  rollbackActive: false,
+                  active: { workers: 0, reviews: 0, turboMerges: 0, kimiRenewal: 0, total: 0 },
+                  drain: { reason: "", startedAt: null, reload: false },
+                  lastGood: { version: "0.7.0", commitSha: "abc123", snapshotDir: "snap", snapshotReady: true },
+                  lastRollback: null,
+                  reason: "",
+                  pathSync: {},
+                  ...overrides,
+                };
+              }
+              function resetOps() {
+                timers.clear();
+                latestOpsCard = null;
+                latestUpgradeStatus = null;
+                activeDrawer = "ops";
+                opsDrawer.hidden = false;
                 opsStatusCard.replaceChildren();
                 apiCalls.length = 0;
                 toastCalls.length = 0;
                 opsLoadCalls = 0;
-                apiReply = { ok: true, data: { ok: true } };
-                renderOpsCard({
+                apiHandler = async () => ({ ok: true, status: 200, unavailable: false, networkError: false, data: { ok: true } });
+              }
+              function renderUpgrade(us, capabilities = { gracefulReload: { wired: true } }, extra = {}) {
+                resetOps();
+                const card = {
                   overallStatus: "healthy",
                   servicesOk: true,
                   deploymentId: "TEAMUP-V070-LOCAL",
@@ -325,86 +635,193 @@ class TestWorkbenchOpsReloadUi(unittest.TestCase):
                   capabilities,
                   upgradeStatus: us,
                   ...extra,
-                });
-                const all = walk(opsStatusCard);
-                const item = all.find((el) => el.className === "ops-lock-item"
-                  && walk(el).some((child) => child.tag === "strong" && child.textContent === "版本升级状态"));
-                assert.ok(item, "upgrade status item not rendered");
-                const nodes = walk(item);
-                const status = nodes.find((el) => el.tag === "span" && el.className === "ops-host-reason");
-                const button = nodes.find((el) => el.tag === "button");
-                return { item, statusText: status ? status.textContent : null, button };
+                };
+                latestOpsCard = card;
+                latestUpgradeStatus = us;
+                renderOpsCard(card);
               }
 
               (async () => {
-                let ui = renderUpgrade({ state: "idle", version: "0.7.0", lastGood: { snapshotReady: true } });
-                assert.strictEqual(ui.statusText, "运行正常（v0.7.0） · 回滚快照就绪");
-                assert.strictEqual(ui.button && ui.button.textContent, "优雅换版重启");
-                await ui.button.click();
+                renderUpgrade(serverUpgradeStatus({ state: "idle", version: "0.7.0", lastGood: { snapshotReady: true } }));
+                assert.strictEqual(upgradeStatusText(), "运行正常（v0.7.0） · 回滚快照就绪");
+                assert.strictEqual(upgradeButton() && upgradeButton().textContent, "优雅换版重启");
+                renderUpgrade(serverUpgradeStatus({ state: "idle", version: "0.7.0", lastGood: { snapshotReady: false } }));
+                assert.strictEqual(upgradeStatusText(), "运行正常（v0.7.0）");
+                renderUpgrade(serverUpgradeStatus({ state: "draining", active: { total: 3 } }));
+                assert.strictEqual(upgradeStatusText(), "排空中（等待 3 项在跑任务落盘）");
+                assert.strictEqual(upgradeButton() && upgradeButton().textContent, "取消排空");
+                renderUpgrade(serverUpgradeStatus({ state: "reloading" }));
+                assert.strictEqual(upgradeStatusText(), "正在原地换版重启…");
+                assert.strictEqual(upgradeButton(), null);
+                renderUpgrade(serverUpgradeStatus({
+                  state: "rolled_back",
+                  version: "0.7.0",
+                  lastRollback: { version: "0.6.9", commitSha: "oldsha", reason: "health_probe_failed" },
+                  reason: "health_probe_failed",
+                }));
+                assert.strictEqual(upgradeStatusText(), "已自动回滚至稳定版 0.6.9（health_probe_failed）");
+                assert.strictEqual(upgradeButton() && upgradeButton().textContent, "优雅换版重启");
+                renderUpgrade(serverUpgradeStatus({
+                  state: "rolled_back",
+                  lastRollback: { version: "0.6.9" },
+                  rolledBackToVersion: "0.6.7",
+                  lastGood: { version: "0.6.6", snapshotReady: true },
+                  reason: "",
+                }));
+                assert.strictEqual(upgradeStatusText(), "已自动回滚至稳定版 0.6.9");
+                renderUpgrade(serverUpgradeStatus({
+                  state: "rolled_back",
+                  lastRollback: null,
+                  rolledBackToVersion: "0.6.8",
+                  lastGood: { version: "0.6.10" },
+                  reason: "",
+                }));
+                assert.strictEqual(upgradeStatusText(), "已自动回滚至稳定版 0.6.8");
+                renderUpgrade(serverUpgradeStatus({ state: "failed", reason: "new_version_crash" }));
+                assert.strictEqual(upgradeStatusText(), "换版失败：new_version_crash");
+                assert.strictEqual(upgradeButton() && upgradeButton().textContent, "优雅换版重启");
+                renderUpgrade(serverUpgradeStatus({ state: "failed", reason: "" }));
+                assert.strictEqual(upgradeStatusText(), "换版失败：请检查日志");
+                for (const us of [
+                  serverUpgradeStatus({ state: "idle" }),
+                  serverUpgradeStatus({ state: "draining", active: { total: 1 } }),
+                ]) {
+                  renderUpgrade(us, { gracefulReload: { wired: false } });
+                  assert.strictEqual(upgradeButton(), null);
+                }
+                renderUpgrade(serverUpgradeStatus({ state: "idle" }), {});
+                assert.strictEqual(upgradeButton(), null);
+
+                // Click success merges POST /api/ops/drain payload immediately and schedules bounded polling.
+                renderUpgrade(serverUpgradeStatus({ state: "idle" }));
+                const drainingPayload = serverUpgradeStatus({
+                  state: "draining",
+                  active: { workers: 2, reviews: 0, turboMerges: 0, kimiRenewal: 0, total: 2 },
+                  drain: { reason: "workbench_ops", startedAt: "2026-12-18T00:00:00Z", reload: true },
+                });
+                apiHandler = async (url) => {
+                  if (url === "/api/ops/drain") return { ok: true, status: 200, data: drainingPayload };
+                  return { ok: true, status: 200, data: { ok: true } };
+                };
+                await upgradeButton().click();
                 assert.strictEqual(apiCalls.length, 1);
                 assert.strictEqual(apiCalls[0].url, "/api/ops/drain");
                 assert.strictEqual(apiCalls[0].options.method, "POST");
                 assert.strictEqual(JSON.stringify(apiCalls[0].options.body),
                   JSON.stringify({ action: "start", reload: true, reason: "workbench_ops" }));
+                assert.strictEqual(upgradeStatusText(), "排空中（等待 2 项在跑任务落盘）");
+                assert.strictEqual(latestUpgradeStatus.state, "draining");
+                assert.strictEqual(latestOpsCard.upgradeStatus.state, "draining");
                 assert.strictEqual(toastCalls.length, 1);
                 assert.strictEqual(toastCalls[0].tone, "ok");
                 assert.strictEqual(opsLoadCalls, 1);
+                assert.strictEqual(timers.size, 1);
+                assert.strictEqual([...timers.values()][0].at - fakeNow, 1500);
 
-                ui = renderUpgrade({ state: "idle", version: "0.7.0", lastGood: { snapshotReady: false } });
-                assert.strictEqual(ui.statusText, "运行正常（v0.7.0）");
-                assert.strictEqual(ui.button && ui.button.textContent, "优雅换版重启");
-
-                ui = renderUpgrade({ state: "draining", active: { total: 3 } });
-                assert.strictEqual(ui.statusText, "排空中（等待 3 项在跑任务落盘）");
-                assert.strictEqual(ui.button && ui.button.textContent, "取消排空");
-                await ui.button.click();
-                assert.strictEqual(apiCalls.length, 1);
-                assert.strictEqual(apiCalls[0].url, "/api/ops/drain");
-                assert.strictEqual(apiCalls[0].options.method, "POST");
+                renderUpgrade(serverUpgradeStatus({ state: "draining", active: { total: 1 }, drain: { reload: false } }));
+                const idlePayload = serverUpgradeStatus({ state: "idle", lastGood: { snapshotReady: true } });
+                apiHandler = async () => ({ ok: true, status: 200, data: idlePayload });
+                await upgradeButton().click();
                 assert.strictEqual(JSON.stringify(apiCalls[0].options.body), JSON.stringify({ action: "cancel" }));
-                assert.strictEqual(toastCalls.length, 1);
-                assert.strictEqual(toastCalls[0].tone, "ok");
+                assert.strictEqual(upgradeStatusText(), "运行正常（v0.7.0） · 回滚快照就绪");
+                assert.strictEqual(toastCalls[0].text, "已取消排空，恢复认领新任务");
                 assert.strictEqual(opsLoadCalls, 1);
+                assert.strictEqual(timers.size, 0);
 
-                ui = renderUpgrade({ state: "draining" });
-                assert.strictEqual(ui.statusText, "排空中（等待 0 项在跑任务落盘）");
-
-                ui = renderUpgrade({ state: "reloading" });
-                assert.strictEqual(ui.statusText, "正在原地换版重启…");
-                assert.strictEqual(ui.button, undefined);
-
-                ui = renderUpgrade({ state: "rolled_back", rolledBackToVersion: "0.6.9", reason: "health_probe_failed" });
-                assert.strictEqual(ui.statusText, "已自动回滚至稳定版 0.6.9（health_probe_failed）");
-                assert.strictEqual(ui.button && ui.button.textContent, "优雅换版重启");
-                ui = renderUpgrade({ state: "rolled_back", lastGood: { version: "0.6.8" }, reason: "" });
-                assert.strictEqual(ui.statusText, "已自动回滚至稳定版 0.6.8");
-
-                ui = renderUpgrade({ state: "failed", reason: "new_version_crash" });
-                assert.strictEqual(ui.statusText, "换版失败：new_version_crash");
-                assert.strictEqual(ui.button && ui.button.textContent, "优雅换版重启");
-                ui = renderUpgrade({ state: "failed" });
-                assert.strictEqual(ui.statusText, "换版失败：请检查日志");
-
-                for (const us of [{ state: "idle", version: "0.7.0" }, { state: "draining", active: { total: 1 } }]) {
-                  ui = renderUpgrade(us, { gracefulReload: { wired: false } });
-                  assert.strictEqual(ui.button, undefined);
-                }
-                ui = renderUpgrade({ state: "idle", version: "0.7.0" }, {});
-                assert.strictEqual(ui.button, undefined);
-
-                ui = renderUpgrade({ state: "failed", reason: "crash" });
-                apiReply = { ok: false, data: { error: "busy" } };
-                await ui.button.click();
+                // Click error reads data.code; 409 refreshes ops status automatically.
+                renderUpgrade(serverUpgradeStatus({ state: "idle" }));
+                apiHandler = async () => ({
+                  ok: false, status: 409, unavailable: false, networkError: false,
+                  data: { ok: false, code: "reload_already_in_progress" },
+                });
+                await upgradeButton().click();
                 assert.strictEqual(toastCalls.length, 1);
                 assert.strictEqual(toastCalls[0].tone, "warn");
+                assert.strictEqual(toastCalls[0].text, "reload_already_in_progress");
+                assert.strictEqual(opsLoadCalls, 1);
+                assert.strictEqual(upgradeButton().disabled, false);
+
+                renderUpgrade(serverUpgradeStatus({ state: "failed", reason: "crash" }));
+                apiHandler = async () => ({
+                  ok: false, status: 500, unavailable: false, networkError: false,
+                  data: { ok: false, error: "busy" },
+                });
+                await upgradeButton().click();
+                assert.strictEqual(toastCalls[0].text, "busy");
                 assert.strictEqual(opsLoadCalls, 0);
-                assert.strictEqual(ui.button.disabled, false);
-              })();
+                assert.strictEqual(upgradeButton().disabled, false);
+                renderUpgrade(serverUpgradeStatus({ state: "idle" }));
+                apiHandler = async () => ({
+                  ok: false, status: 500, unavailable: false, networkError: false, data: { ok: false },
+                });
+                await upgradeButton().click();
+                assert.strictEqual(toastCalls[0].text, "操作失败");
+                assert.strictEqual(opsLoadCalls, 0);
+
+                // Restart transient networkError keeps reloading copy and recovers via loadOpsStatus.
+                renderUpgrade(serverUpgradeStatus({ state: "idle" }));
+                const drainPayload = serverUpgradeStatus({
+                  state: "draining",
+                  active: { workers: 1, reviews: 0, turboMerges: 0, kimiRenewal: 0, total: 1 },
+                  drain: { reason: "workbench_ops", startedAt: "2026-12-18T00:00:00Z", reload: true },
+                });
+                apiHandler = async (url) => {
+                  if (url === "/api/ops/drain") return { ok: true, status: 200, data: drainPayload };
+                  return { ok: true, status: 200, data: { ok: true } };
+                };
+                await upgradeButton().click();
+                assert.strictEqual(opsLoadCalls, 1);
+                assert.strictEqual(upgradeStatusText(), "排空中（等待 1 项在跑任务落盘）");
+                assert.strictEqual(timers.size, 1);
+                const pollCalls = [];
+                let pollStep = 0;
+                apiHandler = async (url) => {
+                  pollCalls.push(url);
+                  pollStep += 1;
+                  if (pollStep === 1) {
+                    return { ok: false, status: 0, unavailable: true, networkError: true, data: null };
+                  }
+                  return {
+                    ok: true, status: 200, unavailable: false, networkError: false,
+                    data: serverUpgradeStatus({ state: "idle" }),
+                  };
+                };
+                assert.strictEqual(await runNextTimer(), true);
+                assert.deepStrictEqual(pollCalls, ["/api/ops/upgrade-status"]);
+                assert.strictEqual(upgradeStatusText(), "正在原地换版重启…");
+                assert.ok(!cardText().includes("离线"));
+                assert.ok(!cardText().includes("未连接"));
+                assert.strictEqual(opsLoadCalls, 1);
+                assert.strictEqual(timers.size, 1);
+                assert.strictEqual(await runNextTimer(), true);
+                assert.deepStrictEqual(pollCalls, ["/api/ops/upgrade-status", "/api/ops/upgrade-status"]);
+                assert.strictEqual(upgradeStatusText(), "运行正常（v0.7.0） · 回滚快照就绪");
+                assert.strictEqual(opsLoadCalls, 2);
+                assert.strictEqual(timers.size, 0);
+
+                // Leaving Ops view stops polling on next tick; 120s cap also stops polling.
+                renderUpgrade(serverUpgradeStatus({ state: "reloading" }));
+                assert.strictEqual(timers.size, 1);
+                activeDrawer = "review";
+                apiHandler = async () => { throw new Error("poll should not run after leaving ops view"); };
+                assert.strictEqual(await runNextTimer(), true);
+                assert.strictEqual(timers.size, 0);
+                assert.strictEqual(apiCalls.length, 0);
+                activeDrawer = "ops";
+                renderUpgrade(serverUpgradeStatus({ state: "reloading" }));
+                fakeNow += 120001;
+                assert.strictEqual(await runNextTimer(), true);
+                assert.strictEqual(timers.size, 0);
+                assert.strictEqual(apiCalls.length, 0);
+              })().then(
+                () => console.log("WORKBENCH_RELOAD_UI_OK"),
+                (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); },
+              );
             `;
             const ctx = vm.createContext({ console, assert });
             const result = vm.runInContext(testSource, ctx, { filename: "workbench-reload-ui-vm.js" });
             Promise.resolve(result).then(
-              () => console.log("WORKBENCH_RELOAD_UI_OK"),
+              () => console.log("WORKBENCH_RELOAD_UI_DONE"),
               (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); },
             );
         """)
@@ -414,6 +831,53 @@ class TestWorkbenchOpsReloadUi(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
         self.assertIn("WORKBENCH_RELOAD_UI_OK", proc.stdout)
+
+    def test_sync_server_epoch_refreshes_ops_status_after_restart(self):
+        node_script = textwrap.dedent(r"""
+            const fs = require("fs");
+            const vm = require("vm");
+            const assert = require("assert");
+            const workbench = fs.readFileSync(process.argv[1], "utf8");
+            const from = workbench.indexOf("  function syncServerEpoch(nextEpoch) {");
+            assert.ok(from >= 0, "missing syncServerEpoch");
+            const to = workbench.indexOf("  async function loadTaskConclusions(task) {", from);
+            assert.ok(to > from, "missing loadTaskConclusions");
+            const syncSrc = workbench.slice(from, to);
+            const testSource = `
+              let lastServerEpoch = "";
+              let lastEventSeq = 7;
+              const seenPostEventIds = new Set(["x"]);
+              let activeDrawer = "review";
+              let latestOpsCard = null;
+              let opsLoadCalls = 0;
+              function findActiveTask() { return null; }
+              async function loadOpsStatus() { opsLoadCalls += 1; }
+              async function loadTaskMessages() {}
+              ${syncSrc}
+              assert.strictEqual(syncServerEpoch("epoch-a"), false);
+              activeDrawer = "review";
+              latestOpsCard = null;
+              assert.strictEqual(syncServerEpoch("epoch-b"), true);
+              assert.strictEqual(opsLoadCalls, 0);
+              latestOpsCard = { upgradeStatus: { state: "reloading" } };
+              assert.strictEqual(syncServerEpoch("epoch-c"), true);
+              assert.strictEqual(opsLoadCalls, 1);
+              activeDrawer = "ops";
+              latestOpsCard = null;
+              assert.strictEqual(syncServerEpoch("epoch-d"), true);
+              assert.strictEqual(opsLoadCalls, 2);
+              assert.strictEqual(lastEventSeq, 0);
+              assert.strictEqual(seenPostEventIds.size, 0);
+              console.log("SYNC_EPOCH_OK");
+            `;
+            vm.runInContext(testSource, vm.createContext({ console, assert }), { filename: "workbench-sync-epoch.js" });
+        """)
+        proc = subprocess.run(
+            ["node", "-e", node_script, str(ROOT / "window" / "kimi_vendor" / "workbench.js")],
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("SYNC_EPOCH_OK", proc.stdout)
 
 
 if __name__ == "__main__":

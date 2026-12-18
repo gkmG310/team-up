@@ -2585,6 +2585,11 @@
       if (active && active.kind === "live") {
         void loadTaskMessages(active);
       }
+      const opsVisible = typeof activeDrawer !== "undefined" && activeDrawer === "ops";
+      const opsLoaded = typeof latestOpsCard !== "undefined" && Boolean(latestOpsCard);
+      if (opsVisible || opsLoaded) {
+        void loadOpsStatus();
+      }
       return true;
     }
     return false;
@@ -5051,6 +5056,7 @@
     if (next && activeView === "quota") setActiveView("task");
     const prev = activeDrawer;
     activeDrawer = next === prev && !opts.keepOpen ? "" : next;
+    if (activeDrawer !== "ops" && typeof stopOpsUpgradePoll === "function") stopOpsUpgradePoll();
     if (activeDrawer && window.innerWidth <= U1_MOBILE_BREAKPOINT) setMobileSidebarOpen(false);
     for (const [name, el, trigger] of drawerRegistry) {
       const isOpen = activeDrawer === name;
@@ -12681,6 +12687,7 @@
     if (rebindRow) rebindRow.hidden = !providerSwitchWired;
     if (!card || typeof card !== "object") {
       opsStatusCard.replaceChildren();
+      if (typeof stopOpsUpgradePoll === "function") stopOpsUpgradePoll();
       return;
     }
     const overview = node("div", "", "ops-overview");
@@ -12882,21 +12889,7 @@
       }
       if (card.upgradeStatus) {
         const us = card.upgradeStatus;
-        let usText;
-        if (us.state === "idle") {
-          usText = `运行正常（v${us.version || ""}）${us.lastGood?.snapshotReady ? " · 回滚快照就绪" : ""}`;
-        } else if (us.state === "draining") {
-          usText = `排空中（等待 ${us.active?.total ?? 0} 项在跑任务落盘）`;
-        } else if (us.state === "reloading") {
-          usText = "正在原地换版重启…";
-        } else if (us.state === "rolled_back") {
-          const rbReason = String(us.reason || "").trim();
-          usText = `已自动回滚至稳定版 ${us.rolledBackToVersion || us.lastGood?.version || ""}${rbReason ? `（${rbReason}）` : ""}`;
-        } else if (us.state === "failed") {
-          usText = `换版失败：${us.reason || "请检查日志"}`;
-        } else {
-          usText = `${us.state || "idle"}${us.targetTag ? " · " + us.targetTag : ""}`;
-        }
+        const usText = formatUpgradeStatus(us);
         const uItem = node("div", "", "ops-lock-item");
         const uHead = node("div", "", "ops-host-head");
         uHead.append(node("strong", "版本升级状态"));
@@ -12913,11 +12906,24 @@
                 : { action: "start", reload: true, reason: "workbench_ops" },
             });
             if (out.ok && out.data?.ok !== false) {
+              const nextStatus = out.data && typeof out.data === "object" ? out.data : null;
+              if (nextStatus) {
+                const mergedUs = { ...(latestUpgradeStatus || {}), ...nextStatus };
+                latestUpgradeStatus = mergedUs;
+                if (latestOpsCard && typeof latestOpsCard === "object") {
+                  latestOpsCard = {
+                    ...latestOpsCard,
+                    upgradeStatus: { ...(latestOpsCard.upgradeStatus || {}), ...mergedUs },
+                  };
+                  renderOpsCard(latestOpsCard);
+                }
+              }
               showToast(isDrainCancel ? "已取消排空，恢复认领新任务" : "已发起优雅换版重启", "ok");
               await loadOpsStatus();
             } else {
               actionBtn.disabled = false;
-              showToast(out.data?.error || "操作失败", "warn");
+              showToast(out.data?.error || out.data?.code || "操作失败", "warn");
+              if (out.status === 409) await loadOpsStatus();
             }
           });
           uHead.append(actionBtn);
@@ -12948,6 +12954,157 @@
         : (card.overallStatus === "action_required" || card.overallStatus === "unverified") ? "is-warn" : "is-danger");
       sidebarOpsPill.hidden = false;
     }
+    if (typeof scheduleOpsUpgradePoll === "function") scheduleOpsUpgradePoll();
+  }
+
+  const OPS_UPGRADE_POLL_INTERVAL_MS = 1500;
+  const OPS_UPGRADE_POLL_WINDOW_MS = 120000;
+  let opsUpgradePollTimer = null;
+  let opsUpgradePollStartedAt = 0;
+  let opsUpgradePollGeneration = 0;
+  let opsUpgradePollInFlight = false;
+
+  function formatUpgradeStatus(us) {
+    if (!us || typeof us !== "object") return "";
+    if (us.state === "idle") {
+      return `运行正常（v${us.version || ""}）${us.lastGood?.snapshotReady ? " · 回滚快照就绪" : ""}`;
+    }
+    if (us.state === "draining") {
+      return `排空中（等待 ${us.active?.total ?? 0} 项在跑任务落盘）`;
+    }
+    if (us.state === "reloading") {
+      return "正在原地换版重启…";
+    }
+    if (us.state === "rolled_back") {
+      const rbReason = String(us.reason || "").trim();
+      const rbVersion = us.lastRollback?.version || us.rolledBackToVersion || us.lastGood?.version || "";
+      return `已自动回滚至稳定版 ${rbVersion}${rbReason ? `（${rbReason}）` : ""}`;
+    }
+    if (us.state === "failed") {
+      return `换版失败：${us.reason || "请检查日志"}`;
+    }
+    return `${us.state || "idle"}${us.targetTag ? " · " + us.targetTag : ""}`;
+  }
+
+  function applyUpgradeStatusData(data) {
+    if (!data || typeof data !== "object") return null;
+    const merged = { ...(latestUpgradeStatus || {}), ...data };
+    latestUpgradeStatus = merged;
+    if (!latestOpsCard || typeof latestOpsCard !== "object") return null;
+    latestOpsCard = {
+      ...latestOpsCard,
+      upgradeStatus: { ...(latestOpsCard.upgradeStatus || {}), ...merged },
+    };
+    renderOpsCard(latestOpsCard);
+    return latestOpsCard;
+  }
+
+  function opsUpgradeInFlight(us) {
+    return Boolean(us && (us.state === "draining" || us.state === "reloading"));
+  }
+
+  function opsUpgradeReloadInProgress(us) {
+    return Boolean(us && (us.state === "reloading"
+      || (us.state === "draining" && us.drain?.reload === true)));
+  }
+
+  function opsUpgradeCardVisible() {
+    if (!opsStatusCard) return false;
+    if (typeof opsDrawer !== "undefined" && opsDrawer && opsDrawer.hidden) return false;
+    if (typeof activeDrawer !== "undefined" && activeDrawer && activeDrawer !== "ops") return false;
+    return true;
+  }
+
+  function stopOpsUpgradePoll() {
+    if (opsUpgradePollTimer !== null) {
+      if (typeof window !== "undefined" && typeof window.clearTimeout === "function") {
+        window.clearTimeout(opsUpgradePollTimer);
+      }
+      opsUpgradePollTimer = null;
+    }
+    opsUpgradePollStartedAt = 0;
+    opsUpgradePollGeneration += 1;
+  }
+
+  function scheduleOpsUpgradePoll() {
+    const us = latestOpsCard?.upgradeStatus || latestUpgradeStatus;
+    if (!opsUpgradeInFlight(us) || !opsUpgradeCardVisible()) {
+      stopOpsUpgradePoll();
+      return;
+    }
+    if (typeof window === "undefined" || typeof window.setTimeout !== "function") return;
+    const now = Date.now();
+    if (!opsUpgradePollStartedAt) opsUpgradePollStartedAt = now;
+    if (now - opsUpgradePollStartedAt >= OPS_UPGRADE_POLL_WINDOW_MS) {
+      stopOpsUpgradePoll();
+      return;
+    }
+    if (opsUpgradePollTimer !== null || opsUpgradePollInFlight) return;
+    const generation = opsUpgradePollGeneration;
+    opsUpgradePollTimer = window.setTimeout(() => {
+      opsUpgradePollTimer = null;
+      void pollOpsUpgradeStatus(generation);
+    }, OPS_UPGRADE_POLL_INTERVAL_MS);
+  }
+
+  function ensureOpsUpgradeReloadingView() {
+    const base = latestOpsCard?.upgradeStatus || latestUpgradeStatus;
+    if (!base || typeof base !== "object") return;
+    if (base.state === "reloading") return;
+    const reloading = { ...base, state: "reloading" };
+    latestUpgradeStatus = { ...(latestUpgradeStatus || {}), ...reloading };
+    if (latestOpsCard && typeof latestOpsCard === "object") {
+      latestOpsCard = {
+        ...latestOpsCard,
+        upgradeStatus: { ...(latestOpsCard.upgradeStatus || {}), ...reloading },
+      };
+      renderOpsCard(latestOpsCard);
+    }
+  }
+
+  async function pollOpsUpgradeStatus(generation) {
+    if (generation !== opsUpgradePollGeneration) return;
+    if (!opsUpgradeCardVisible()) {
+      stopOpsUpgradePoll();
+      return;
+    }
+    const current = latestOpsCard?.upgradeStatus || latestUpgradeStatus;
+    if (!opsUpgradeInFlight(current)) {
+      stopOpsUpgradePoll();
+      return;
+    }
+    if (opsUpgradePollStartedAt
+        && Date.now() - opsUpgradePollStartedAt >= OPS_UPGRADE_POLL_WINDOW_MS) {
+      stopOpsUpgradePoll();
+      return;
+    }
+    opsUpgradePollInFlight = true;
+    let res;
+    try {
+      res = await apiJson("/api/ops/upgrade-status");
+    } finally {
+      opsUpgradePollInFlight = false;
+    }
+    if (generation !== opsUpgradePollGeneration) return;
+    if (!opsUpgradeCardVisible()) {
+      stopOpsUpgradePoll();
+      return;
+    }
+    if (res && res.ok && res.data && typeof res.data === "object") {
+      const next = res.data;
+      applyUpgradeStatusData(next);
+      if (opsUpgradeInFlight(next)) {
+        scheduleOpsUpgradePoll();
+        return;
+      }
+      stopOpsUpgradePoll();
+      await loadOpsStatus();
+      return;
+    }
+    if (opsUpgradeReloadInProgress(current)) {
+      ensureOpsUpgradeReloadingView();
+    }
+    scheduleOpsUpgradePoll();
   }
 
   let latestRewireStatus = null;
@@ -12965,8 +13122,16 @@
     ]);
     if (seq !== opsStatusRead) return;
     if (opsRefreshBtn) opsRefreshBtn.disabled = false;
+    if (res.networkError && opsUpgradeReloadInProgress(latestOpsCard?.upgradeStatus || latestUpgradeStatus)) {
+      ensureOpsUpgradeReloadingView();
+      if (opsStatusMsg) opsStatusMsg.textContent = "正在原地换版重启…";
+      scheduleOpsUpgradePoll();
+      return;
+    }
     latestRewireStatus = rewireRes?.ok ? rewireRes.data : null;
-    latestUpgradeStatus = upgRes?.ok ? upgRes.data : null;
+    if (upgRes?.ok && upgRes.data && typeof upgRes.data === "object") {
+      latestUpgradeStatus = upgRes.data;
+    }
 
     const card = res.data?.statusCard || res.data?.card || res.data;
     if (res.ok && card && card.hosts) {
