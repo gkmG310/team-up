@@ -8297,9 +8297,6 @@
         subscription.href = "https://www.kimi.com/settings/subscription";
         subscription.target = "_blank";
         subscription.rel = "noopener noreferrer";
-        subscription.setAttribute("href", "https://www.kimi.com/settings/subscription");
-        subscription.setAttribute("target", "_blank");
-        subscription.setAttribute("rel", "noopener noreferrer");
         choices.append(subscription);
       }
       if (reauthRoles.has(pool.reauthRole) && (kimiLogin ? canShowKimiRenewal : canUseLegacyOpsDialogs)) {

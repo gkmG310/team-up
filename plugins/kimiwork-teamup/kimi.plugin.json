@@ -1,6 +1,7 @@
 {
   "name": "teamup-worker",
   "version": "0.7.3",
+  "description": "按端认领 Team Up 卡片、看门狗自动等待与原地热自修交付",
   "skills": "./skills/",
   "interface": {
     "displayName": "Team Up 自动接单",
@@ -17,6 +18,7 @@
         "--role",
         "kimiwork"
       ],
+      "toolTimeoutMs": 660000,
       "env": {
         "PYTHONPATH": "<TEAMUP_SRC>",
         "PYTHONIOENCODING": "utf-8"

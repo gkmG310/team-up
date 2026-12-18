@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -25,6 +26,8 @@ if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
 from teamupd import VERSION, mcp_worker
+from teamupd.diagnostics import DiagnosticsTracker
+from teamupd.mcp_bridge import McpLeaseManager
 from teamupd.mcp_worker import (
     CLI_PROOF_PREFIX,
     FRAME_CONTENT_LENGTH,
@@ -44,6 +47,10 @@ from teamupd.mcp_worker import (
     session_dir_candidates,
     validate_role,
 )
+from teamupd.runtime import LocalWorktreeRuntime
+from teamupd.scheduler import DispatchScheduler
+from teamupd.server import TeamUpApp, TeamUpHTTPServer
+from teamupd.store import TeamUpStore
 
 
 def _token(seed: str) -> str:
@@ -75,6 +82,7 @@ class FakeWorkbench:
         self.proofs = 0
         self.requests: list[dict] = []
         self.force_worker_status: int | None = None
+        self.force_worker_code = "forced_error"
         self.force_proof_status: int | None = None
         self.drop_next = 0
         self._lock = threading.Lock()
@@ -218,6 +226,7 @@ class FakeWorkbench:
                     if drop > 0:
                         fake.drop_next -= 1
                     forced = fake.force_worker_status
+                    forced_code = fake.force_worker_code
                 if drop > 0:
                     self.close_connection = True
                     try:
@@ -239,7 +248,7 @@ class FakeWorkbench:
                     return
                 if forced is not None:
                     self._send_json(
-                        {"ok": False, "code": "forced_error", "error": f"forced {forced}"},
+                        {"ok": False, "code": forced_code, "error": f"forced {forced}"},
                         status=forced,
                         close=True,
                     )
@@ -360,6 +369,55 @@ class TestFraming(unittest.TestCase):
         reader = FrameReader(io.BytesIO(raw))
         self.assertEqual(json.loads(reader.read_frame()), {"id": 7})
         self.assertEqual(reader.mode, FRAME_CONTENT_LENGTH)
+
+    def test_content_type_before_content_length_detects_frame_mode(self) -> None:
+        first = json.dumps({"id": 1, "text": "中文"}, ensure_ascii=False).encode("utf-8")
+        second = json.dumps({"id": 2, "ok": True}).encode("utf-8")
+        raw = (
+            b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n"
+            b"Content-Length: " + str(len(first)).encode("ascii") + b"\r\n\r\n" + first
+            + b"content-type: application/vscode-jsonrpc\r\n"
+            + b"content-length: " + str(len(second)).encode("ascii") + b"\r\n\r\n" + second
+        )
+        reader = FrameReader(io.BytesIO(raw))
+        self.assertEqual(json.loads(reader.read_frame()), {"id": 1, "text": "中文"})
+        self.assertEqual(reader.mode, FRAME_CONTENT_LENGTH)
+        self.assertEqual(json.loads(reader.read_frame()), {"id": 2, "ok": True})
+        self.assertIsNone(reader.read_frame())
+
+        with self.assertRaises(FrameError):
+            FrameReader(io.BytesIO(b"Content-Type: application/json\r\n\r\n{}")).read_frame()
+
+    def test_frame_reader_rejects_text_streams(self) -> None:
+        with self.assertRaises(TypeError):
+            FrameReader(io.StringIO('{"jsonrpc":"2.0","id":1,"method":"ping"}\n'))
+        with open(os.devnull, "r", encoding="utf-8") as text_handle:
+            with self.assertRaises(TypeError):
+                FrameReader(text_handle)
+
+        class TextLikeStream:
+            def __init__(self) -> None:
+                self._chunks = ['{"id": 1}\n']
+
+            def readline(self, limit=-1):
+                return self._chunks.pop(0) if self._chunks else ""
+
+            def read(self, count=-1):
+                return ""
+
+        reader = FrameReader(TextLikeStream())
+        with self.assertRaises(TypeError):
+            reader.read_frame()
+
+    def test_content_length_framing_handles_multibyte_utf8_without_crossing_frames(self) -> None:
+        body = json.dumps({"id": 1, "text": "中文消息"}, ensure_ascii=False).encode("utf-8")
+        framed = (
+            b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n"
+            b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n\r\n" + body
+        )
+        reader = FrameReader(io.BytesIO(framed))
+        self.assertEqual(json.loads(reader.read_frame()), {"id": 1, "text": "中文消息"})
+        self.assertIsNone(reader.read_frame())
 
 
 class TestProtocol(unittest.TestCase):
@@ -773,6 +831,118 @@ class TestTeamUpWorkerTools(unittest.TestCase):
             self._call_tool(401, "teamup_list_cards", {})
             self.assertEqual(records[-1]["timeout"], 35.0)
 
+    def test_submit_card_uses_630s_timeout_for_long_verify_commands(self) -> None:
+        records: list[dict] = []
+        real_connection = http.client.HTTPConnection
+
+        class RecordingConnection(real_connection):
+            def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, *args, **kwargs):
+                records.append({"host": host, "port": port, "timeout": timeout})
+                super().__init__(host, port, timeout, *args, **kwargs)
+
+        with mock.patch.object(mcp_worker.http.client, "HTTPConnection", RecordingConnection):
+            result = self._call_tool(
+                700,
+                "teamup_submit_card",
+                {"dispatch_id": "disp-1", "summary": "long verify"},
+            )
+        self.assertFalse(result["isError"])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[-1]["host"], "127.0.0.1")
+        self.assertEqual(records[-1]["port"], self.fake.port)
+        self.assertGreaterEqual(records[-1]["timeout"], 630.0)
+        self.assertEqual(records[-1]["timeout"], 630.0)
+        self.assertEqual(self.fake.requests[-1]["path"], "/api/mcp/worker/submit")
+
+    def test_post_connection_drop_after_send_is_never_replayed(self) -> None:
+        calls = [
+            ("wait", lambda: self.client.wait_for_card(timeout_sec=5, auto_claim=False)),
+            ("heartbeat", lambda: self.client.heartbeat(dispatch_id="disp-1", message="x")),
+            ("submit", lambda: self.client.submit_card(dispatch_id="disp-1", summary="s")),
+            ("release", lambda: self.client.release_card(dispatch_id="disp-1", reason="r")),
+        ]
+        for label, invoke in calls:
+            with self.subTest(label=label):
+                self.fake.drop_next = 1
+                before_requests = len(self.fake.requests)
+                before_proofs = self.fake.proofs
+                with self.assertRaises(TeamUpClientError) as ctx:
+                    invoke()
+                self.assertEqual(ctx.exception.code, "workbench_unavailable")
+                self.assertFalse(ctx.exception.retryable)
+                self.assertEqual(len(self.fake.requests) - before_requests, 1)
+                self.assertEqual(self.fake.proofs - before_proofs, 1)
+
+    def test_post_socket_timeout_after_send_is_never_replayed_while_get_retries_once(self) -> None:
+        sends: list[tuple[str, str]] = []
+
+        class TimeoutConnection:
+            def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, *args, **kwargs):
+                self.sock = None
+
+            def connect(self) -> None:
+                pass
+
+            def request(self, method, path, body=None, headers=None) -> None:
+                sends.append((method, path))
+
+            def getresponse(self):
+                raise socket.timeout("timed out after send")
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.object(self.client, "_prove_connection", return_value=None), \
+                mock.patch.object(mcp_worker.http.client, "HTTPConnection", TimeoutConnection):
+            with self.assertRaises(TeamUpClientError) as ctx:
+                self.client.submit_card(dispatch_id="disp-1", summary="slow verify")
+            self.assertEqual(ctx.exception.code, "workbench_unavailable")
+            self.assertFalse(ctx.exception.retryable)
+            self.assertEqual(sends, [("POST", "/api/mcp/worker/submit")])
+
+            sends.clear()
+            with self.assertRaises(TeamUpClientError) as get_ctx:
+                self.client.list_cards()
+            self.assertEqual(get_ctx.exception.code, "workbench_unavailable")
+            self.assertEqual([method for method, _ in sends], ["GET", "GET"])
+
+    def test_http_403_application_codes_never_reload_or_retry(self) -> None:
+        for code in ("mcp_role_mismatch", "sandbox_read_only"):
+            with self.subTest(code=code):
+                self.fake.force_worker_status = 403
+                self.fake.force_worker_code = code
+
+                before_requests = len(self.fake.requests)
+                before_proofs = self.fake.proofs
+                with self.assertRaises(TeamUpClientError) as ctx:
+                    self.client.list_cards()
+                self.assertEqual(ctx.exception.code, code)
+                self.assertEqual(ctx.exception.status, 403)
+                self.assertFalse(ctx.exception.retryable)
+                self.assertEqual(len(self.fake.requests) - before_requests, 1)
+                self.assertEqual(self.fake.proofs - before_proofs, 1)
+
+                before_requests = len(self.fake.requests)
+                before_proofs = self.fake.proofs
+                with self.assertRaises(TeamUpClientError) as ctx:
+                    self.client.submit_card(dispatch_id="disp-1", summary="s")
+                self.assertEqual(ctx.exception.code, code)
+                self.assertEqual(ctx.exception.status, 403)
+                self.assertFalse(ctx.exception.retryable)
+                self.assertEqual(len(self.fake.requests) - before_requests, 1)
+                self.assertEqual(self.fake.proofs - before_proofs, 1)
+
+        # POST 403 with an auth-invalid code must not replay an already-sent write body either.
+        self.fake.force_worker_status = 403
+        self.fake.force_worker_code = "unauthorized"
+        before_requests = len(self.fake.requests)
+        with self.assertRaises(TeamUpClientError) as ctx:
+            self.client.heartbeat(dispatch_id="disp-1", message="x")
+        self.assertEqual(ctx.exception.code, "unauthorized")
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertFalse(ctx.exception.retryable)
+        self.assertEqual(len(self.fake.requests) - before_requests, 1)
+
     def test_token_redaction_in_responses_errors_and_logs(self) -> None:
         token = self.fake.token
 
@@ -893,6 +1063,7 @@ class TestHotReloadAndDiscovery(unittest.TestCase):
         self.assertEqual(len(fake_a.requests), 1)
 
         fake_a.force_worker_status = 403
+        fake_a.force_worker_code = "unauthorized"
         _write_session(self.session_dir, fake_b.port, fake_b.token)
         result = client.list_cards()
         self.assertTrue(result["ok"])
@@ -904,14 +1075,48 @@ class TestHotReloadAndDiscovery(unittest.TestCase):
         fake = FakeWorkbench(_token("always-403"))
         self.addCleanup(self._stop_fake, fake)
         fake.force_worker_status = 403
+        fake.force_worker_code = "unauthorized"
         _write_session(self.session_dir, fake.port, fake.token)
         client = TeamUpSessionClient(role="kimiwork", session_dir=str(self.session_dir), request_timeout=2.0)
         with self.assertRaises(TeamUpClientError) as ctx:
             client.list_cards()
-        self.assertEqual(ctx.exception.code, "forced_error")
+        self.assertEqual(ctx.exception.code, "unauthorized")
         self.assertEqual(ctx.exception.status, 403)
         self.assertEqual(len(fake.requests), 2)
         self.assertEqual(fake.proofs, 2)
+
+    def test_post_pre_send_connection_failure_reloads_session_and_retries(self) -> None:
+        fake_a = FakeWorkbench(_token("post-pre-a"))
+        fake_b = FakeWorkbench(_token("post-pre-b"))
+        self.addCleanup(self._stop_fake, fake_a)
+        self.addCleanup(self._stop_fake, fake_b)
+        _write_session(self.session_dir, fake_a.port, fake_a.token)
+        client = TeamUpSessionClient(role="kimiwork", session_dir=str(self.session_dir), request_timeout=2.0)
+        client.reload_session()
+        self.assertEqual(client.session.port, fake_a.port)
+        fake_a.stop()
+        _write_session(self.session_dir, fake_b.port, fake_b.token)
+        result = client.submit_card(dispatch_id="disp-pre", summary="retry pre-send")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["dispatchId"], "disp-pre")
+        self.assertEqual(len(fake_a.requests), 0)
+        self.assertEqual(len(fake_b.requests), 1)
+        self.assertEqual(client.session.port, fake_b.port)
+        self.assertEqual(client.session.token, fake_b.token)
+
+    def test_post_proof_rejection_reloads_session_before_sending_request(self) -> None:
+        fake = FakeWorkbench(_token("post-proof"))
+        self.addCleanup(self._stop_fake, fake)
+        _write_session(self.session_dir, fake.port, _token("stale-token"))
+        client = TeamUpSessionClient(role="kimiwork", session_dir=str(self.session_dir), request_timeout=2.0)
+        client.reload_session()
+        _write_session(self.session_dir, fake.port, fake.token)
+        result = client.submit_card(dispatch_id="disp-proof", summary="retry after proof")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["dispatchId"], "disp-proof")
+        self.assertEqual(len(fake.requests), 1)
+        self.assertEqual(fake.proofs, 2)
+        self.assertEqual(client.session.token, fake.token)
 
     def test_proof_failure_reloads_once_then_raises_stale(self) -> None:
         fake = FakeWorkbench(_token("proof-rejected"))
@@ -953,6 +1158,55 @@ class TestHotReloadAndDiscovery(unittest.TestCase):
         self.assertIn(xdg / "teamup", xdg_candidates)
         self.assertIn(home / ".local" / "share" / "teamup", xdg_candidates)
         self.assertIn(home / ".local" / "state" / "teamup", xdg_candidates)
+
+    def test_relative_session_dir_resolves_and_never_falls_back_to_production(self) -> None:
+        token = _token("relative-session")
+        prod = self.tmp / "prod-local"
+        _write_session(prod / "TeamUp", 19999, _token("production"))
+        relative = Path("relative-session")
+        expected = (self.tmp / relative).resolve()
+        _write_session(self.tmp / relative, 12351, token)
+        cwd_before = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            env = {
+                "LOCALAPPDATA": str(prod),
+                "XDG_DATA_HOME": str(prod / "xdg-data"),
+                "TEAMUP_SESSION_DIR": "",
+            }
+            self.assertEqual(
+                session_dir_candidates(str(relative), environ=env, home=self.tmp / "home"),
+                [expected],
+            )
+            self.assertEqual(
+                discover_session(str(relative), environ=env, home=self.tmp / "home").port,
+                12351,
+            )
+            with self.assertRaises(TeamUpClientError) as ctx:
+                discover_session("missing-relative", environ=env, home=self.tmp / "home")
+            self.assertEqual(ctx.exception.code, "cli_session_unavailable")
+        finally:
+            os.chdir(cwd_before)
+
+    def test_linux_xdg_state_home_precedes_xdg_data_home(self) -> None:
+        home = self.tmp / "home"
+        state_home = self.tmp / "xdg-state"
+        data_home = self.tmp / "xdg-data"
+        env = {"XDG_STATE_HOME": str(state_home), "XDG_DATA_HOME": str(data_home)}
+        # Patch the module references rather than the real os/sys modules so pathlib
+        # still instantiates the host Path flavour (PosixPath cannot exist on Windows).
+        with mock.patch.object(mcp_worker, "os", SimpleNamespace(name="posix", environ=os.environ)), \
+                mock.patch.object(mcp_worker, "sys", SimpleNamespace(platform="linux")):
+            candidates = session_dir_candidates(None, environ=env, home=home)
+        self.assertEqual(
+            candidates,
+            [
+                state_home / "teamup",
+                home / ".local" / "state" / "teamup",
+                data_home / "teamup",
+                home / ".local" / "share" / "teamup",
+            ],
+        )
 
     def test_discover_session_explicit_env_xdg_and_home_fallback(self) -> None:
         token = _token("discover")
@@ -1122,6 +1376,45 @@ class TestCliEntrypoint(unittest.TestCase):
             list(mcp_worker.TOOL_NAMES),
         )
 
+    def test_main_relative_session_dir_never_falls_back_to_production(self) -> None:
+        production = FakeWorkbench(_token("production-cli"))
+        self.addCleanup(production.stop)
+        production_dir = self.tmp / "prod-local"
+        _write_session(production_dir / "TeamUp", production.port, production.token)
+        relative_name = "relative-cli-session"
+        _write_session(self.tmp / relative_name, self.fake.port, self.fake.token)
+        raw_in = (
+            json.dumps(_tool_call(1, "teamup_list_cards", {}), ensure_ascii=False) + "\n"
+        ).encode("utf-8")
+        out = io.BytesIO()
+        err = io.StringIO()
+        cwd_before = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {"LOCALAPPDATA": str(production_dir), "TEAMUP_SESSION_DIR": ""},
+                clear=False,
+            ):
+                code = main(
+                    ["--role", "kimiwork", "--session-dir", relative_name],
+                    stdin=io.BytesIO(raw_in),
+                    stdout=out,
+                    stderr=err,
+                )
+        finally:
+            os.chdir(cwd_before)
+        self.assertEqual(code, 0, err.getvalue())
+        responses = [
+            json.loads(line)
+            for line in out.getvalue().decode("utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(responses), 1)
+        self.assertFalse(responses[0]["result"]["isError"])
+        self.assertEqual(len(self.fake.requests), 1)
+        self.assertEqual(len(production.requests), 0)
+
     def test_module_invocation_via_python_m(self) -> None:
         env = os.environ.copy()
         source_path = str(REPO / "src")
@@ -1152,6 +1445,309 @@ class TestCliEntrypoint(unittest.TestCase):
         self.assertEqual(responses[0]["result"]["protocolVersion"], "2024-11-05")
         self.assertEqual(responses[1]["result"], {})
         self.assertEqual(completed.stderr.decode("utf-8").strip(), "")
+
+
+class _E2EQuota:
+    def provider_status(self) -> dict:
+        return {"name": "test", "available": True, "degraded": False}
+
+    def role_quota_score(self, role: str) -> float:
+        return 100.0
+
+    def get_quota_pools(self, *, force_refresh: bool = False) -> dict:
+        return {"ok": True, "bindings": {}, "pools": {}}
+
+
+class _E2EKimiRenewal:
+    def capability_status(self) -> dict:
+        return {"wired": True, "supported": False}
+
+    def peek_status(self):
+        return None
+
+    def stop(self) -> None:
+        return None
+
+
+def _e2e_git(cwd: Path, *args: str) -> str:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C.UTF-8"}
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}")
+    return proc.stdout.strip()
+
+
+def _init_e2e_repo(repo: Path) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    _e2e_git(repo, "init", "-q")
+    _e2e_git(repo, "config", "user.email", "test@localhost")
+    _e2e_git(repo, "config", "user.name", "Team Up Test")
+    _e2e_git(repo, "config", "core.autocrlf", "false")
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / "src" / "allowed.txt").write_text("init\n", encoding="utf-8")
+    (repo / "verify_ok.py").write_text(
+        "import pathlib, sys\n"
+        "p = pathlib.Path('src/allowed.txt')\n"
+        "txt = p.read_text(encoding='utf-8').strip() if p.exists() else ''\n"
+        "if txt != 'ok':\n"
+        "    print('verify failed')\n"
+        "    sys.exit(1)\n"
+        "print('verify passed')\n",
+        encoding="utf-8",
+    )
+    _e2e_git(repo, "add", "-A")
+    _e2e_git(repo, "commit", "-q", "-m", "init")
+    return _e2e_git(repo, "rev-parse", "HEAD")
+
+
+class _RealWorkbenchHarness:
+    """Real TeamUpHTTPServer + TeamUpApp + McpLeaseManager on an ephemeral loopback port."""
+
+    def __init__(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+        self.data_root = self.root / "data"
+        self.repo = self.root / "repo"
+        self.base_commit = _init_e2e_repo(self.repo)
+        self.runtime = LocalWorktreeRuntime()
+        self.diagnostics = DiagnosticsTracker(slow_op_thresholds={"http": 0.0})
+        self.store = TeamUpStore(self.data_root / "teamup.sqlite3", diagnostics=self.diagnostics)
+        self.scheduler = DispatchScheduler(
+            store=self.store,
+            runtime=self.runtime,
+            data_root=self.data_root,
+            quota_bridge=_E2EQuota(),
+            clis={},
+            worker_runner=lambda cli, **kwargs: None,
+            diagnostics=self.diagnostics,
+            sandbox_mode=False,
+        )
+        self.app = TeamUpApp(
+            store=self.store,
+            runtime=self.runtime,
+            scheduler=self.scheduler,
+            quota_bridge=_E2EQuota(),
+            static_dir=REPO / "window" / "kimi_vendor",
+            port=0,
+            cli_token=_token("real-e2e-workbench"),
+            enable_local_lead_cli=False,
+            kimi_renewal_manager=_E2EKimiRenewal(),
+            data_root=self.data_root,
+            repo_root=self.root,
+            diagnostics=self.diagnostics,
+            sandbox_mode=False,
+        )
+        self.httpd = TeamUpHTTPServer(("127.0.0.1", 0), self.app)
+        self.port = int(self.httpd.server_address[1])
+        self.app.port = self.port
+        self._thread = threading.Thread(
+            target=self.httpd.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
+        self.project = self.store.create_project(
+            name="v073-e2e",
+            workspace_path=str(self.repo),
+        )
+        self._started = False
+
+    def __enter__(self):
+        self._started = True
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._started:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self._thread.join(timeout=3)
+        try:
+            self.scheduler.stop()
+        finally:
+            self._temp.cleanup()
+
+    def create_run(
+        self,
+        *,
+        role: str = "kimiwork",
+        card_id: str = "card-1",
+        paths: list[str] | None = None,
+        verify_commands: list | None = None,
+    ) -> dict:
+        card: dict = {
+            "cardId": card_id,
+            "title": "MCP worker E2E card",
+            "summary": "真实端到端 MCP 卡片",
+            "paths": paths if paths is not None else ["src/allowed.txt"],
+            "maxAttempts": 1,
+            "eligibleRoles": [role],
+        }
+        if verify_commands:
+            card["verifyCommands"] = verify_commands
+        run = self.store.create_run(
+            project_id=self.project["project_id"],
+            title="v073 MCP worker E2E",
+            base_commit=self.base_commit,
+            cards=[card],
+            approval_mode="auto",
+        )
+        self.store.approve_run(run["taskRef"])
+        return run
+
+
+class TestRealWorkbenchEndToEnd(unittest.TestCase):
+    def test_mcp_worker_full_flow_option_a_retry_then_accept_against_real_daemon(self) -> None:
+        with _RealWorkbenchHarness() as harness:
+            self.assertIsInstance(harness.app.mcp_leases, McpLeaseManager)
+            run = harness.create_run(
+                role="kimiwork",
+                verify_commands=[["python", "verify_ok.py"]],
+            )
+            session_dir = harness.root / "session"
+            _write_session(session_dir, harness.port, harness.app.cli_token)
+            client = TeamUpSessionClient(
+                role="kimiwork",
+                session_dir=str(session_dir),
+                request_timeout=15.0,
+            )
+            log_stream = io.StringIO()
+            server = McpWorkerServer(role="kimiwork", client=client, log_stream=log_stream)
+
+            def call(request_id: int, method: str, params=None) -> dict:
+                message = {"jsonrpc": "2.0", "id": request_id, "method": method}
+                if params is not None:
+                    message["params"] = params
+                response = server.handle_message(message)
+                self.assertNotIn("error", response, response)
+                return response["result"]
+
+            def tool_payload(request_id: int, name: str, arguments: dict) -> dict:
+                result = call(request_id, "tools/call", {"name": name, "arguments": arguments})
+                self.assertFalse(result["isError"], result)
+                return json.loads(result["content"][0]["text"])
+
+            with mock.patch.object(
+                client,
+                "_prove_connection",
+                wraps=client._prove_connection,
+            ) as proof_spy:
+                init = call(
+                    1,
+                    "initialize",
+                    {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "real-e2e-host", "version": "1.0"},
+                    },
+                )
+                self.assertEqual(init["protocolVersion"], "2024-11-05")
+                self.assertEqual(init["capabilities"], {"tools": {}})
+                self.assertEqual(init["serverInfo"]["name"], "teamup-mcp-worker")
+                self.assertIsNone(
+                    server.handle_message(
+                        {"jsonrpc": "2.0", "method": "notifications/initialized"}
+                    )
+                )
+
+                tools = call(2, "tools/list")["tools"]
+                self.assertEqual([tool["name"] for tool in tools], list(mcp_worker.TOOL_NAMES))
+
+                listed = tool_payload(3, "teamup_list_cards", {})
+                self.assertTrue(listed["ok"])
+                self.assertEqual(listed["role"], "kimiwork")
+                self.assertEqual([card["cardId"] for card in listed["cards"]], ["card-1"])
+                self.assertEqual(listed["activeLeases"], [])
+
+                waited = tool_payload(
+                    4,
+                    "teamup_wait_for_card",
+                    {"timeout_sec": 10, "auto_claim": True},
+                )
+                self.assertTrue(waited["ok"])
+                self.assertTrue(waited["claimed"])
+                card = waited["card"]
+                self.assertEqual(card["cardId"], "card-1")
+                self.assertEqual(card["role"], "kimiwork")
+                dispatch_id = card["dispatchId"]
+                worktree = Path(card["worktreePath"])
+                self.assertTrue(worktree.is_dir())
+                self.assertIsNotNone(harness.app.mcp_leases._leases.get(dispatch_id))
+
+                heartbeat = tool_payload(
+                    5,
+                    "teamup_heartbeat",
+                    {"dispatch_id": dispatch_id, "message": "E2E 进度汇报"},
+                )
+                self.assertTrue(heartbeat["ok"])
+                self.assertFalse(heartbeat["cancelled"])
+                self.assertEqual(heartbeat["dispatchId"], dispatch_id)
+                self.assertEqual(heartbeat["role"], "kimiwork")
+                self.assertEqual(heartbeat["message"], "E2E 进度汇报")
+                self.assertTrue(heartbeat["leaseExpiresAt"])
+
+                outside = worktree / "outside" / "bad.txt"
+                outside.parent.mkdir(parents=True, exist_ok=True)
+                outside.write_text("out of scope\n", encoding="utf-8")
+                retry = tool_payload(
+                    6,
+                    "teamup_submit_card",
+                    {
+                        "dispatch_id": dispatch_id,
+                        "summary": "第一次提交含越界文件",
+                        "passed": True,
+                    },
+                )
+                self.assertTrue(retry["ok"])
+                self.assertFalse(retry["accepted"])
+                self.assertTrue(retry["retryInPlace"])
+                self.assertFalse(retry["settled"])
+                self.assertEqual(retry["submitAttempt"], 1)
+                self.assertEqual(retry["remainingSubmits"], 2)
+                self.assertIn("outside/bad.txt", retry["outOfScopePaths"])
+                self.assertEqual(retry["worktreePath"], str(worktree))
+                self.assertTrue(worktree.is_dir())
+
+                outside.unlink()
+                (worktree / "src" / "allowed.txt").write_text("ok\n", encoding="utf-8")
+                accepted = tool_payload(
+                    7,
+                    "teamup_submit_card",
+                    {
+                        "dispatch_id": dispatch_id,
+                        "summary": "原地修复后二次提交成功",
+                        "passed": True,
+                    },
+                )
+                self.assertTrue(accepted["ok"])
+                self.assertTrue(accepted["accepted"])
+                self.assertTrue(accepted["settled"])
+                self.assertEqual(len(accepted["commitSha"]), 40)
+                self.assertIn("src/allowed.txt", accepted["changedFiles"])
+                self.assertFalse(worktree.exists())
+                self.assertEqual(harness.app.mcp_leases.active_count(), 0)
+                self.assertGreaterEqual(proof_spy.call_count, 5)
+
+            detail = harness.store.get_run_detail(run["taskRef"])
+            self.assertEqual(detail["status"], "ready_to_accept")
+            self.assertEqual(detail["cards"][0]["status"], "passed")
+            self.assertEqual(detail["cards"][0]["commitSha"], accepted["commitSha"])
+            self.assertEqual(
+                detail["cards"][0]["delivery"]["deliverySummary"],
+                "原地修复后二次提交成功",
+            )
+            self.assertEqual(client.session.session_file, str(session_dir / "cli-session.json"))
+            self.assertEqual(client.session.port, harness.port)
+            self.assertEqual(client.session.token, harness.app.cli_token)
+            self.assertNotIn(harness.app.cli_token.lower(), log_stream.getvalue().lower())
 
 
 if __name__ == "__main__":

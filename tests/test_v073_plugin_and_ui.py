@@ -1,6 +1,7 @@
 """Tests for Team Up v0.7.3: Kimi Work plugin template, installer, and quota/Ops UI."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -42,6 +43,8 @@ class KimiWorkPluginTemplateTests(unittest.TestCase):
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "teamup-worker")
         self.assertEqual(manifest["version"], "0.7.3")
+        self.assertIsInstance(manifest.get("description"), str)
+        self.assertTrue(manifest["description"].strip())
         self.assertEqual(manifest["skills"], "./skills/")
         self.assertEqual(manifest["interface"], {
             "displayName": "Team Up 自动接单",
@@ -51,6 +54,7 @@ class KimiWorkPluginTemplateTests(unittest.TestCase):
         server = manifest["mcpServers"]["teamup"]
         self.assertEqual(server["command"], "<PYTHON_EXE>")
         self.assertEqual(server["args"], ["-B", "-m", "teamupd.mcp_worker", "--role", "kimiwork"])
+        self.assertEqual(server["toolTimeoutMs"], 660000)
         self.assertEqual(server["env"], {
             "PYTHONPATH": "<TEAMUP_SRC>",
             "PYTHONIOENCODING": "utf-8",
@@ -67,8 +71,14 @@ class KimiWorkPluginTemplateTests(unittest.TestCase):
             "kimiwork",
             "绝不抢占无头 CLI 默认池卡片",
             "teamup_wait_for_card(timeout_sec=300, auto_claim=True)",
+            "card.dispatchId",
+            "card.worktreePath",
+            "card.paths",
+            "card.summary",
+            "card.verifyCommands",
             "worktreePath",
             "paths",
+            "teamup_release_card",
             "teamup_heartbeat(dispatch_id, message)",
             "teamup_submit_card(dispatch_id, summary, passed=True)",
             "retryInPlace: true",
@@ -128,7 +138,9 @@ class InstallKimiWorkPluginTests(unittest.TestCase):
         self.assertEqual(server["env"]["PYTHONIOENCODING"], "utf-8")
         self.assertEqual(manifest["name"], "teamup-worker")
         self.assertEqual(manifest["version"], "0.7.3")
+        self.assertEqual(manifest["description"], "按端认领 Team Up 卡片、看门狗自动等待与原地热自修交付")
         self.assertEqual(manifest["interface"]["displayName"], "Team Up 自动接单")
+        self.assertEqual(server["toolTimeoutMs"], 660000)
 
         rendered_skill = (out_dir / "skills" / "teamup-watchdog" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("teamup_wait_for_card(timeout_sec=300, auto_claim=True)", rendered_skill)
@@ -236,6 +248,47 @@ class InstallKimiWorkPluginTests(unittest.TestCase):
         self.assertIn("not a directory", payload["error"])
         self.assertEqual(target_file.read_text(encoding="utf-8"), "x")
 
+    def test_installer_rejects_uppercase_role_kimiwork(self) -> None:
+        out_dir = self.tmp / "uppercase-role"
+        proc = _run_installer(["--role", "KimiWork", "--out-dir", str(out_dir)])
+        self.assertNotEqual(proc.returncode, 0)
+        payload = json.loads(proc.stderr.decode("utf-8"))
+        self.assertFalse(payload["ok"])
+        self.assertIn("invalid role", payload["error"])
+        self.assertFalse(out_dir.exists())
+
+
+class TeamUpCliRoleOptionsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "teamup_cli_v073_plugin_ui", ROOT / "scripts" / "teamup_cli.py",
+        )
+        assert spec and spec.loader
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+
+    def test_dispatch_help_allows_kimiwork_eligible_role(self) -> None:
+        with self.assertRaises(self.mod.HelpRequested) as raised:
+            self.mod.parser().parse_args(["dispatch", "--help"])
+        help_text = str(raised.exception)
+        self.assertIn("JSON Schema", help_text)
+        marker = "JSON Schema\n"
+        start = help_text.index(marker) + len(marker)
+        end = help_text.index("\n最小双端示例\n", start)
+        schema = json.loads(help_text[start:end])
+        eligible_roles = schema["properties"]["cards"]["items"]["properties"]["eligibleRoles"]["items"]["enum"]
+        self.assertIn("kimiwork", eligible_roles)
+
+    def test_retry_card_exclude_role_accepts_kimiwork(self) -> None:
+        args = self.mod.parser().parse_args([
+            "task", "retry-card",
+            "--task", "TASK-01234567",
+            "--card", "c1",
+            "--exclude-role", "kimiwork",
+        ])
+        self.assertEqual(args.exclude_role, "kimiwork")
+
 
 class WorkbenchQuotaAndOpsUiTests(unittest.TestCase):
     def test_kimiwork_quota_card_renders_official_subscription_link_regardless_of_provider_switch(self) -> None:
@@ -284,7 +337,11 @@ function makeElement(tag = "div", text = "", className = "") {
     hidden: false,
     open: false,
     setAttribute(key, value) { attributes.set(key, String(value)); },
-    getAttribute(key) { return attributes.has(key) ? attributes.get(key) : null; },
+    getAttribute(key) {
+      if (attributes.has(key)) return attributes.get(key);
+      const value = this[key];
+      return value == null ? null : String(value);
+    },
     addEventListener() {},
     append(...items) { this.children.push(...items.filter(Boolean)); },
     prepend(...items) { this.children.unshift(...items.filter(Boolean)); },

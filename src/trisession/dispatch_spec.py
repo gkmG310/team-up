@@ -76,7 +76,7 @@ def normalize_dispatch_pool(spec: Mapping) -> dict:
         if not isinstance(cid, str) or not CARD_ID.fullmatch(cid) or cid in seen_ids:
             raise DispatchSpecError("invalid_cli_card_id", cardIndex=idx, field="cardId")
         allowed_roles = _allowed_pool_roles()
-        if not isinstance(roles, list) or not 1 <= len(roles) <= 6 or any(
+        if not isinstance(roles, list) or not 1 <= len(roles) <= len(allowed_roles) or any(
                 not isinstance(role, str) or role not in allowed_roles for role in roles) or len(set(roles)) != len(roles):
             raise DispatchSpecError("invalid_cli_card_roles", cardId=cid, field="eligibleRoles", allowed=sorted(allowed_roles))
         if type(limit) is not int or not 1 <= limit <= 3:

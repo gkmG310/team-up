@@ -66,8 +66,8 @@ def dispatch_help():
                 "properties": {
                     "cardId": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{1,47}$"},
                     "title": {"type": "string", "minLength": 1, "maxLength": 160},
-                    "eligibleRoles": {"type": "array", "minItems": 1, "maxItems": 6, "uniqueItems": True,
-                                      "items": {"enum": [role for role in roles if role != "kimiwork"]}},
+                    "eligibleRoles": {"type": "array", "minItems": 1, "maxItems": len(roles), "uniqueItems": True,
+                                      "items": {"enum": roles}},
                     "paths": {"type": "array", "minItems": 1, "maxItems": 8,
                               "items": {"type": "string", "maxLength": 131}},
                     "summary": {"type": "string", "minLength": 1, "maxLength": 3000},
@@ -174,7 +174,7 @@ def parser():
     retry_card_p.add_argument("--task", required=True)
     retry_card_p.add_argument("--card", required=True, help="要止损切池的卡片 ID")
     retry_card_p.add_argument("--exclude-role", dest="exclude_role",
-                              choices=("codex", "antigravity", "kimicode", "dsh", "opencode", "zcode"),
+                              choices=("codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode"),
                               help="可选将该端加入此卡排除列表")
     retry_card_p.add_argument("--reason", default="", help="可选止损原因，最多 240 字")
     retry_card_p.add_argument("--timeout", type=int, default=15, help="同步等待旧执行端停写收口的秒数（0-30，默认 15）")

@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tempfile
 from typing import Any
@@ -25,7 +26,7 @@ SRC_ROOT = (REPO_ROOT / "src").resolve()
 PLUGIN_NAME = "kimiwork-teamup"
 PYTHON_PLACEHOLDER = "<PYTHON_EXE>"
 SRC_PLACEHOLDER = "<TEAMUP_SRC>"
-_ROLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 
 
 def _normalize_role(raw: str) -> str:
@@ -119,19 +120,39 @@ def _ensure_outside_template(target: Path, label: str) -> None:
         raise ValueError(f"{label} must not point inside the plugin template directory")
 
 
+def _reject_reparse_or_symlink(path: Path) -> None:
+    """Reject symlinks and Windows reparse points (including NTFS junctions)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"refusing to write through symlink: {path}")
+    if getattr(st, "st_file_attributes", 0) & 0x400:
+        raise ValueError(f"refusing to write through reparse point: {path}")
+
+
 def write_rendered_plugin(out_dir: Path, files: dict[str, bytes]) -> None:
+    _reject_reparse_or_symlink(out_dir)
     if out_dir.exists() and not out_dir.is_dir():
         raise ValueError(f"out dir is not a directory: {out_dir}")
     _ensure_outside_template(out_dir, "out dir")
     out_dir.mkdir(parents=True, exist_ok=True)
     for relative, payload in files.items():
         destination = out_dir / relative
+        current = out_dir
+        for part in Path(relative).parts:
+            current = current / part
+            _reject_reparse_or_symlink(current)
+        if destination.exists() and destination.is_dir():
+            raise ValueError(f"refusing to overwrite directory with file: {destination}")
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(payload)
 
 
 def sync_plugin_dir(install_dir: Path, files: dict[str, bytes]) -> list[str]:
     """Write only the rendered plugin-owned files into install_dir."""
+    _reject_reparse_or_symlink(install_dir)
     if install_dir.exists() and not install_dir.is_dir():
         raise ValueError(f"install dir is not a directory: {install_dir}")
     _ensure_outside_template(install_dir, "install dir")
@@ -142,8 +163,7 @@ def sync_plugin_dir(install_dir: Path, files: dict[str, bytes]) -> list[str]:
         current = install_dir
         for part in Path(relative).parts:
             current = current / part
-            if current.is_symlink():
-                raise ValueError(f"refusing to write through symlink: {current}")
+            _reject_reparse_or_symlink(current)
         if destination.exists() and destination.is_dir():
             raise ValueError(f"refusing to overwrite directory with file: {destination}")
         destination.parent.mkdir(parents=True, exist_ok=True)

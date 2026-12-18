@@ -1464,7 +1464,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         if not raw.strip():
             return {}
         try:
-            obj = json.loads(raw.decode("utf-8"))
+            obj = json.loads(
+                raw.decode("utf-8"),
+                parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non-finite JSON constant: {c}")),
+            )
         except ValueError as exc:
             raise StoreError("invalid_json", "请求体不是有效 JSON") from exc
         if not isinstance(obj, dict):
@@ -2241,6 +2244,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             scope = str(spec.get("scope") or body.get("scope") or "").strip()
             # Support legacy `spec.participants` and single-prompt fallback
             active_roles = self._active_roles()
+            allowed_explicit_roles = set(active_roles) | set(pull_worker_roles())
             default_card_paths = ["*"] if requires_git_workspace(cli_artifact_type) else []
             if not cards and isinstance(spec.get("participants"), list):
                 converted = []
@@ -2250,7 +2254,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     if str(p.get("writeScope") or p.get("write_scope") or "").lower() in ("readonly", "scope:readonly"):
                         continue
                     role_name = str(p.get("role") or p.get("participant") or "").strip().lower()
-                    if role_name and role_name not in active_roles:
+                    if role_name and role_name not in allowed_explicit_roles:
                         raise StoreError("invalid_eligible_roles", f"无效或已禁用的参与角色: {role_name}", status=400)
                     p_paths = p.get("paths") or p.get("exclusivePaths") or p.get("exclusive_paths") or default_card_paths
                     converted.append({
@@ -3328,6 +3332,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     details={"blueprintBaseCommit": stored_base, "currentHead": resolved_head},
                 )
             active_roles = self._active_roles()
+            allowed_worker_roles = set(active_roles) | set(pull_worker_roles())
             allowed_leads = self._allowed_leads()
             base_commit = stored_base
             lead_role = str(stored_bp.get("leadRole") or "").strip().lower()
@@ -3351,7 +3356,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     continue
                 if not _normalize_exclusive_paths(ep_raw):
                     continue
-                if wr not in active_roles:
+                if wr not in allowed_worker_roles:
                     unavailable_workers.append(wr)
             if unavailable_workers:
                 raise StoreError(
@@ -3414,6 +3419,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             }
         else:
             active_roles = self._active_roles()
+            allowed_plan_roles = set(active_roles) | set(pull_worker_roles())
             allowed_leads = self._allowed_leads()
             base_commit = str(body.get("baseCommit") or "").strip() or resolved_head
             raw_lead_prop = body.get("leadRole")
@@ -3460,7 +3466,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         explicit_paths = ex_map.get(r_norm) or list(ex_list)
                         is_implicit_wildcard = not explicit_paths and requires_git_workspace(artifact_type)
                         card_paths = explicit_paths if explicit_paths else (["*"] if requires_git_workspace(artifact_type) else [])
-                        if r_norm not in active_roles:
+                        if r_norm not in allowed_plan_roles:
                             err_code = "invalid_bakeoff_participants" if task_kind == "bakeoff" else "invalid_eligible_roles"
                             raise StoreError(err_code, f"无效或已禁用的执行角色: {r_norm}", status=400)
                         cid = f"card-{r_norm}"
@@ -3489,7 +3495,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         explicit_paths = _normalize_exclusive_paths(p.get("exclusive_paths")) or ex_map.get(part) or list(ex_list)
                         is_implicit_wildcard = not explicit_paths and requires_git_workspace(artifact_type)
                         p_paths = explicit_paths if explicit_paths else (["*"] if requires_git_workspace(artifact_type) else [])
-                        if part and part not in active_roles:
+                        if part and part not in allowed_plan_roles:
                             err_code = "invalid_bakeoff_participants" if task_kind == "bakeoff" else "invalid_eligible_roles"
                             raise StoreError(err_code, f"无效或已禁用的执行角色: {part}", status=400)
                         cid = f"card-{i + 1}"

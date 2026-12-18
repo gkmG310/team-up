@@ -304,6 +304,90 @@ def _is_link_or_reparse_path(path: Path) -> bool:
         return True
 
 
+def _has_link_or_reparse_in_tree(worktree_dir: Path, rel: str) -> bool:
+    """Reject symlinks / NTFS reparse points on every parent component and the leaf path."""
+    clean = _strip_dot_slash(str(rel or ""))
+    parts = [part for part in clean.split("/") if part and part != "."]
+    if not parts:
+        return False
+    if clean.startswith("/") or ".." in parts or (len(parts[0]) >= 2 and parts[0][1] == ":"):
+        return True
+    current = Path(worktree_dir)
+    for part in parts:
+        current = current / part
+        try:
+            st = current.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
+def _collect_committed_diff_paths(
+    worktree_dir: Path,
+    eff_base: str,
+    cur_head: str,
+) -> tuple[set[str], set[str]]:
+    """Read-only collection of local-commit paths relative to eff_base plus symlink (120000) modes."""
+    changed: set[str] = set()
+    symlink_paths: set[str] = set()
+
+    raw_proc = _run_git(worktree_dir, "diff", "--raw", "-z", eff_base, cur_head)
+    tokens = (raw_proc.stdout or "").split("\0")
+    idx = 0
+    while idx < len(tokens):
+        meta = tokens[idx]
+        idx += 1
+        if not meta or not meta.startswith(":"):
+            continue
+        fields = meta[1:].split(" ")
+        old_mode = fields[0] if len(fields) > 0 else ""
+        new_mode = fields[1] if len(fields) > 1 else ""
+        status = fields[-1] if fields else ""
+        entry_paths: list[str] = []
+        if idx < len(tokens):
+            p1 = _strip_dot_slash(tokens[idx])
+            idx += 1
+            if p1:
+                entry_paths.append(p1)
+        if status[:1] in ("R", "C") and idx < len(tokens):
+            p2 = _strip_dot_slash(tokens[idx])
+            idx += 1
+            if p2:
+                entry_paths.append(p2)
+        for rel in entry_paths:
+            changed.add(rel)
+        if old_mode == "120000" or new_mode == "120000":
+            for rel in entry_paths:
+                symlink_paths.add(rel)
+
+    status_proc = _run_git(worktree_dir, "diff", "--name-status", "-z", eff_base, cur_head)
+    tokens = (status_proc.stdout or "").split("\0")
+    idx = 0
+    while idx < len(tokens):
+        code = tokens[idx]
+        idx += 1
+        if not code:
+            continue
+        if idx >= len(tokens):
+            break
+        p1 = _strip_dot_slash(tokens[idx])
+        idx += 1
+        if p1:
+            changed.add(p1)
+        if code[:1] in ("R", "C"):
+            if idx >= len(tokens):
+                break
+            p2 = _strip_dot_slash(tokens[idx])
+            idx += 1
+            if p2:
+                changed.add(p2)
+    return changed, symlink_paths
+
+
 def safe_remove_tree_no_follow(path: Path) -> None:
     """Remove a directory tree without ever following/chmodding symlinks, NTFS junctions, or hardlinks."""
     if not os.path.lexists(path):
@@ -1165,17 +1249,23 @@ class LocalWorktreeRuntime:
         exclusive_paths: list[str],
     ) -> ScopedDiffResult:
         """Read-only exclusive_paths gate that never detaches mounts or creates commits."""
-        changed = self._collect_worktree_changes(handle)
+        eff_base = handle.effective_base or handle.base_commit
+        cur_head = _run_git(handle.worktree_dir, "rev-parse", "HEAD").stdout.strip()
+        changed_set = set(self._collect_worktree_changes(handle))
+        committed_symlinks: set[str] = set()
+        if eff_base and cur_head != eff_base:
+            committed_paths, committed_symlinks = _collect_committed_diff_paths(
+                handle.worktree_dir, eff_base, cur_head,
+            )
+            changed_set.update(committed_paths)
+        changed = sorted(changed_set)
         if not changed:
             return ScopedDiffResult(ok=False, reason_code="headless_no_project_changes")
         out_of_scope: list[str] = []
         for rel in changed:
-            full_p = handle.worktree_dir / rel
-            if os.path.lexists(full_p):
-                st = full_p.lstat()
-                if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
-                    out_of_scope.append(rel)
-                    continue
+            if rel in committed_symlinks or _has_link_or_reparse_in_tree(handle.worktree_dir, rel):
+                out_of_scope.append(rel)
+                continue
             if not _path_within_allowed(rel, exclusive_paths):
                 out_of_scope.append(rel)
         if out_of_scope:
@@ -1227,13 +1317,10 @@ class LocalWorktreeRuntime:
 
         out_of_scope: list[str] = []
         for rel in changed:
-            # Reject symlinks / NTFS reparse points inside changed files
-            full_p = handle.worktree_dir / rel
-            if os.path.lexists(full_p):
-                st = full_p.lstat()
-                if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
-                    out_of_scope.append(rel)
-                    continue
+            # Reject symlinks / NTFS reparse points on any ancestor component or the leaf itself
+            if _has_link_or_reparse_in_tree(handle.worktree_dir, rel):
+                out_of_scope.append(rel)
+                continue
             if not _path_within_allowed(rel, exclusive_paths):
                 out_of_scope.append(rel)
 

@@ -422,7 +422,11 @@ function renderPoolCards() {
   assert.deepStrictEqual(buttonTexts(cards.kimi).sort(), ["立即续期", "换号 / 重新登录"].sort());
   assert.deepStrictEqual(buttonTexts(cards.kimiwork), []);
   assert.deepStrictEqual(buttonTexts(cards.codex), []);
-  assert.ok(!textOf(cards.kimiwork).includes("查看官方订阅页"));
+  const unwiredKimiworkSubscription = walk(cards.kimiwork).find((item) => item.tagName === "A" && textOf(item) === "查看官方订阅页");
+  assert.ok(unwiredKimiworkSubscription, "kimiwork subscription link must render even when providerSwitch is not wired");
+  assert.strictEqual(unwiredKimiworkSubscription.href, "https://www.kimi.com/settings/subscription");
+  assert.strictEqual(unwiredKimiworkSubscription.target, "_blank");
+  assert.strictEqual(unwiredKimiworkSubscription.rel, "noopener noreferrer");
   assert.ok(!textOf(cards.codex).includes("重新登录授权"));
 
   poolLoginActivity.set(kimiPool.id, { label: "授权成功后将更换当前 Kimi Official 登录。", region, mode: "switch", confirmation });
@@ -484,7 +488,12 @@ function renderPoolCards() {
   latestOpsCard = capabilities(false, true);
   cards = renderPoolCards();
   assert.ok(buttonTexts(cards.kimi).includes("立即续期"));
-  assert.ok(buttonTexts(cards.kimiwork).includes("查看官方订阅页"));
+  const wiredKimiworkSubscription = walk(cards.kimiwork).find((item) => item.tagName === "A" && textOf(item) === "查看官方订阅页");
+  assert.ok(wiredKimiworkSubscription, "kimiwork subscription link must render when providerSwitch is wired");
+  assert.strictEqual(wiredKimiworkSubscription.href, "https://www.kimi.com/settings/subscription");
+  assert.strictEqual(wiredKimiworkSubscription.target, "_blank");
+  assert.strictEqual(wiredKimiworkSubscription.rel, "noopener noreferrer");
+  assert.ok(!buttonTexts(cards.kimiwork).includes("查看官方订阅页"));
   assert.ok(buttonTexts(cards.codex).includes("重新登录授权"));
 })();
 `;

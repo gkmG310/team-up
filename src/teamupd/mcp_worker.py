@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -43,6 +44,10 @@ CLI_PROOF_PREFIX = "teamup.cli_session.v1:"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _ERROR_CODE_PATTERN = re.compile(r"[a-z0-9_]{1,80}")
 _CONTENT_LENGTH_HEADER = re.compile(rb"^content-length\s*:\s*(\d+)\s*$", re.IGNORECASE)
+_FRAME_HEADER_PREFIX = re.compile(rb"^(?:content-length|content-type)\s*:", re.IGNORECASE)
+
+AUTH_INVALID_CODES = frozenset(("unauthorized", "cli_access_denied"))
+SUBMIT_TIMEOUT_SEC = 630.0
 
 ROUTE_PROOF = "/api/cli/proof"
 ROUTE_WAIT = "/api/mcp/worker/wait"
@@ -114,6 +119,8 @@ def session_dir_candidates(session_dir=None, *, environ=None, home=None) -> list
     explicit = str(session_dir or "").strip()
     if explicit:
         candidate = Path(explicit).expanduser()
+        if not candidate.is_absolute():
+            candidate = candidate.resolve()
         if candidate.is_absolute():
             return [candidate]
     override = str(env.get("TEAMUP_SESSION_DIR") or "").strip()
@@ -141,13 +148,22 @@ def session_dir_candidates(session_dir=None, *, environ=None, home=None) -> list
     if sys.platform == "darwin":
         add(home_dir / "Library" / "Application Support" / "TeamUp")
     xdg_data = env_absolute("XDG_DATA_HOME")
-    if xdg_data is not None:
-        add(xdg_data / "teamup")
-    add(home_dir / ".local" / "share" / "teamup")
     xdg_state = env_absolute("XDG_STATE_HOME")
+    data_candidates: list[Path] = []
+    if xdg_data is not None:
+        data_candidates.append(xdg_data / "teamup")
+    data_candidates.append(home_dir / ".local" / "share" / "teamup")
+    state_candidates: list[Path] = []
     if xdg_state is not None:
-        add(xdg_state / "teamup")
-    add(home_dir / ".local" / "state" / "teamup")
+        state_candidates.append(xdg_state / "teamup")
+    state_candidates.append(home_dir / ".local" / "state" / "teamup")
+    if os.name == "nt" or sys.platform == "darwin":
+        for path in (*data_candidates, *state_candidates):
+            add(path)
+    else:
+        # Linux: prefer XDG state dirs to match daemon.cli_session_dir().
+        for path in (*state_candidates, *data_candidates):
+            add(path)
     return candidates
 
 
@@ -308,6 +324,7 @@ class TeamUpSessionClient:
 
     def _request_once(self, session: SessionInfo, method: str, path: str, *, data, timeout: float) -> dict:
         method = method.upper()
+        safe_replay = method == "GET"
         headers = {"X-TeamUp-CLI-Token": session.token, "Accept": "application/json"}
         body = None
         if data is not None:
@@ -328,7 +345,8 @@ class TeamUpSessionClient:
                 raise TeamUpClientError(
                     "workbench_unavailable",
                     "Team Up workbench connection failed.",
-                    retryable=True,
+                    # Once a non-idempotent POST body has been sent, never replay it.
+                    retryable=safe_replay,
                 ) from None
             status = response.status
             if len(raw) > MAX_RESPONSE_BYTES:
@@ -344,14 +362,14 @@ class TeamUpSessionClient:
                     "invalid_workbench_response",
                     f"Team Up workbench returned non-JSON response (HTTP {status}).",
                     status=status,
-                    retryable=(status == 403),
+                    retryable=False,
                 ) from None
             if not isinstance(parsed, dict):
                 raise TeamUpClientError(
                     "invalid_workbench_response",
                     f"Team Up workbench returned non-object response (HTTP {status}).",
                     status=status,
-                    retryable=(status == 403),
+                    retryable=False,
                 )
             redacted = redact_token(parsed, session.token)
             if status >= 300:
@@ -365,7 +383,7 @@ class TeamUpSessionClient:
                     code,
                     redact_token(str(message)[:500], session.token),
                     status=status,
-                    retryable=(status == 403),
+                    retryable=(status == 403 and safe_replay and code in AUTH_INVALID_CODES),
                 )
             if redacted.get("ok") is False:
                 raw_code = redacted.get("code")
@@ -444,7 +462,7 @@ class TeamUpSessionClient:
             "passed": bool(passed),
             "reason": reason,
         }
-        return self.call("POST", ROUTE_SUBMIT, data=payload)
+        return self.call("POST", ROUTE_SUBMIT, data=payload, timeout=SUBMIT_TIMEOUT_SEC)
 
     def release_card(self, *, dispatch_id: str, reason: str) -> dict:
         payload = {
@@ -468,15 +486,19 @@ class FrameReader:
     """Read JSON payload frames, auto-detecting NDJSON vs Content-Length from the first frame."""
 
     def __init__(self, stream):
+        if isinstance(stream, io.TextIOBase):
+            raise TypeError("FrameReader requires a binary stream")
         self._stream = stream
         self.mode: str | None = None
 
     def _readline(self) -> bytes | None:
         raw = self._stream.readline(MAX_FRAME_BYTES + 1)
-        if raw is None or raw == b"" or raw == "":
+        if raw is None:
             return None
         if isinstance(raw, str):
-            raw = raw.encode("utf-8")
+            raise TypeError("FrameReader requires a binary stream")
+        if raw == b"":
+            return None
         if len(raw) > MAX_FRAME_BYTES:
             raise FrameError("frame line exceeds size limit")
         return raw
@@ -488,10 +510,12 @@ class FrameReader:
         remaining = count
         while remaining > 0:
             chunk = self._stream.read(remaining)
-            if chunk is None or chunk == b"" or chunk == "":
+            if chunk is None:
                 return None
             if isinstance(chunk, str):
-                chunk = chunk.encode("utf-8")
+                raise TypeError("FrameReader requires a binary stream")
+            if chunk == b"":
+                return None
             chunks.append(chunk)
             remaining -= len(chunk)
         return b"".join(chunks)
@@ -546,7 +570,7 @@ class FrameReader:
                 first = self._readline()
             if first is None:
                 return None
-            if first.lstrip().lower().startswith(b"content-length"):
+            if _FRAME_HEADER_PREFIX.match(first.lstrip()):
                 self.mode = FRAME_CONTENT_LENGTH
                 return self._decode(self._read_content_length(first))
             self.mode = FRAME_NDJSON

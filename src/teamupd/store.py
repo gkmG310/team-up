@@ -1381,6 +1381,7 @@ class TeamUpStore(StoreTelemetryMixin):
     ) -> dict[str, Any]:
         """Validate strict cross-role independence, non-overlapping paths, and zero dependencies for bakeoff runs."""
         eff_lead = str(lead_role or "codex").strip().lower()
+        allowed_roles = set(_active_roles()) | set(_pull_worker_roles())
         if len(norm_cards) < 2:
             raise StoreError("bakeoff_requires_at_least_two_participants", "多端比稿至少需要 2 个参与端", status=400)
         participants: list[str] = []
@@ -1398,9 +1399,8 @@ class TeamUpStore(StoreTelemetryMixin):
             c_roles = c.get("eligibleRoles") or []
             if len(c_roles) != 1:
                 raise StoreError("invalid_bakeoff_participants", "比稿任务每张卡必须对应唯一且受支持的执行端", status=400)
-            active_roles = _active_roles()
             r0 = str(c_roles[0]).strip().lower()
-            if r0 not in active_roles or r0 == eff_lead or r0 in participants:
+            if r0 not in allowed_roles or r0 == eff_lead or r0 in participants:
                 raise StoreError("invalid_bakeoff_participants", f"无效或重复的比稿参与端: {r0}", status=400)
             participants.append(r0)
             proposal_paths[r0] = list(c["paths"])
