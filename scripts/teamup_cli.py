@@ -557,7 +557,8 @@ class Workbench:
             raise CliError("cli_session_stale")
         return identity
 
-    def call(self, path, *, data=None, query=None, timeout=None, idempotency_key=None, _retried_stale=False):
+    def call(self, path, *, data=None, query=None, timeout=None, idempotency_key=None,
+             _retried_stale=False, allow_session_refresh=True):
         method = "GET" if data is None else "POST"
         uri = path + ("?" + urlencode(query) if query else "")
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -576,7 +577,8 @@ class Workbench:
                 identity = self._prove_connection(conn, deadline)
             except (CliError, ConnectionRefusedError) as exc:
                 is_stale = isinstance(exc, CliError) and exc.code == "cli_session_stale"
-                if method == "GET" and (is_stale or isinstance(exc, ConnectionRefusedError)) and not _retried_stale:
+                if (allow_session_refresh and method == "GET"
+                        and (is_stale or isinstance(exc, ConnectionRefusedError)) and not _retried_stale):
                     conn.close()
                     prev = (self.port, self.token)
                     try:
@@ -587,7 +589,8 @@ class Workbench:
                         raise
                     if (self.port, self.token) != prev or is_stale:
                         return self.call(path, data=data, query=query, timeout=timeout,
-                                         idempotency_key=idempotency_key, _retried_stale=True)
+                                         idempotency_key=idempotency_key, _retried_stale=True,
+                                         allow_session_refresh=allow_session_refresh)
                 raise
             self._limit_socket(identity, deadline)
             sent = True
@@ -876,6 +879,41 @@ def _changed_failed_upgrade(data_dir, baseline):
     return None
 
 
+def _session_identity(wb):
+    session = getattr(wb, "session", None)
+    if isinstance(session, dict):
+        return (session.get("pid"), session.get("port"), session.get("token"), session.get("dataDir"))
+    return (getattr(wb, "pid", None), getattr(wb, "port", None),
+            getattr(wb, "token", None), getattr(wb, "data_dir", None))
+
+
+def _same_data_dir(actual, expected):
+    if not expected:
+        return True
+    if not actual:
+        return False
+    try:
+        return (Path(str(actual)).expanduser().resolve()
+                == Path(str(expected)).expanduser().resolve())
+    except OSError:
+        return str(actual) == str(expected)
+
+
+def _pinned_upgrade_status_verified(wb, st, *, pid, port, token, expected_data_dir):
+    if not isinstance(st, dict) or st.get("pid") != pid:
+        return False
+    try:
+        wb._reload_session()
+    except CliError:
+        return False
+    cur_pid, cur_port, cur_token, cur_data_dir = _session_identity(wb)
+    if cur_pid != pid or cur_port != port or cur_token != token:
+        return False
+    if not cur_data_dir and isinstance(getattr(wb, "session", None), dict):
+        cur_data_dir = getattr(wb, "data_dir", None)
+    return _same_data_dir(cur_data_dir, expected_data_dir)
+
+
 def _wait_admin_request(req_id, args, wb):
     if args.until not in ("approved", "terminal"):
         raise CliError("invalid_wait_until", "策略/主控审批单仅支持 --until approved 或 terminal")
@@ -1060,21 +1098,30 @@ def run(args, wb):
             return response
         deadline = time.monotonic() + timeout_sec
         last_watch = time.monotonic()
+
+        def failed_upgrade_result():
+            failed = _changed_failed_upgrade(old_data_dir, baseline)
+            if failed is None:
+                return None
+            return {
+                "ok": False, "reloaded": False, "code": "reload_failed",
+                "reason": str(failed.get("reason") or ""), "oldPid": old_pid,
+            }
+
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
                 break
+            failed = failed_upgrade_result()
+            if failed is not None:
+                return failed
             advanced = False
             try:
                 wb._reload_session()
             except CliError:
                 pass
             else:
-                session = getattr(wb, "session", None)
-                if isinstance(session, dict):
-                    new_pid, new_port = session.get("pid"), session.get("port")
-                else:
-                    new_pid, new_port = getattr(wb, "pid", None), getattr(wb, "port", None)
+                new_pid, new_port, new_token, _ = _session_identity(wb)
                 if new_pid is not None and new_pid != old_pid:
                     advanced = True
                     if type(new_port) is int:
@@ -1086,41 +1133,57 @@ def run(args, wb):
                                 expected_data_dir=old_data_dir,
                             )
                             if probe == "ready":
+                                failed = failed_upgrade_result()
+                                if failed is not None:
+                                    return failed
                                 left = deadline - time.monotonic()
                                 if left <= 0:
                                     break
+                                st = None
                                 try:
                                     st = wb.call(
                                         "/api/ops/upgrade-status",
                                         timeout=min(5.0, max(0.5, left)),
+                                        allow_session_refresh=False,
                                     )
                                 except CliError as exc:
                                     if exc.code not in ("workbench_unavailable", "cli_session_stale"):
                                         raise
-                                else:
-                                    if st.get("state") == "rolled_back" or bool(st.get("rollbackActive")):
-                                        return {
-                                            "ok": False, "reloaded": False, "rolledBack": True,
-                                            "code": "reload_rolled_back", "oldPid": old_pid,
-                                            "pid": new_pid, "version": st.get("version"),
-                                            "deploymentId": st.get("deploymentId"),
-                                            "upgradeStatus": st,
-                                        }
-                                    return {
-                                        "ok": True, "reloaded": True, "oldPid": old_pid, "pid": new_pid,
-                                        "version": st.get("version"), "deploymentId": st.get("deploymentId"),
-                                        "upgradeStatus": st,
-                                    }
+                                if st is not None:
+                                    failed = failed_upgrade_result()
+                                    if failed is not None:
+                                        return failed
+                                    if _pinned_upgrade_status_verified(
+                                        wb, st,
+                                        pid=new_pid, port=new_port, token=new_token,
+                                        expected_data_dir=old_data_dir,
+                                    ):
+                                        state = st.get("state")
+                                        rollback_active = bool(st.get("rollbackActive"))
+                                        if state == "rolled_back" or rollback_active:
+                                            return {
+                                                "ok": False, "reloaded": False, "rolledBack": True,
+                                                "code": "reload_rolled_back", "oldPid": old_pid,
+                                                "pid": new_pid, "version": st.get("version"),
+                                                "deploymentId": st.get("deploymentId"),
+                                                "upgradeStatus": st,
+                                            }
+                                        if state == "failed":
+                                            return {
+                                                "ok": False, "reloaded": False, "code": "reload_failed",
+                                                "reason": str(st.get("reason") or ""), "oldPid": old_pid,
+                                            }
+                                        if state == "idle" and not rollback_active:
+                                            return {
+                                                "ok": True, "reloaded": True, "oldPid": old_pid,
+                                                "pid": new_pid, "version": st.get("version"),
+                                                "deploymentId": st.get("deploymentId"),
+                                                "upgradeStatus": st,
+                                            }
             if not advanced:
                 now = time.monotonic()
                 if now - last_watch >= 1.0:
                     last_watch = now
-                    failed = _changed_failed_upgrade(old_data_dir, baseline)
-                    if failed is not None:
-                        return {
-                            "ok": False, "reloaded": False, "code": "reload_failed",
-                            "reason": str(failed.get("reason") or ""), "oldPid": old_pid,
-                        }
                     left = deadline - time.monotonic()
                     if left > 0:
                         identity = (

@@ -13,8 +13,10 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable
+import urllib.request
 import uuid
 
 
@@ -22,18 +24,40 @@ RELEASE_STATE_FILE = "release-state.json"
 RELEASES_DIR_NAME = "releases"
 LAST_GOOD_DIR_NAME = "last-good"
 RUNTIME_SUBPATHS = ("src", "window/kimi_vendor", "scripts")
+REQUIRED_SNAPSHOT_FILES = (
+    Path("src/teamupd/__init__.py"),
+    Path("src/teamupd/__main__.py"),
+    Path("src/teamupd/daemon.py"),
+    Path("src/teamupd/reloader.py"),
+    Path("src/teamupd/server.py"),
+    Path("scripts/teamup_cli.py"),
+    Path("window/kimi_vendor/index.html"),
+    Path("window/kimi_vendor/workbench.js"),
+    Path("manifest.json"),
+)
 _RESET_UPGRADE_KEYS = (
     "rollbackActive",
     "rolledBackToVersion",
     "rolledBackToSha",
     "failedAttempts",
     "reason",
+    "pendingRollback",
 )
+_LOCK_STATE = threading.local()
+
+
+def _resolved_path(path: Path | str) -> Path:
+    return Path(path).expanduser().resolve()
 
 
 @contextmanager
 def _release_state_lock(data_root: Path):
-    data_root = Path(data_root)
+    data_root = _resolved_path(data_root)
+    held_roots = getattr(_LOCK_STATE, "roots", set())
+    lock_key = os.path.normcase(str(data_root))
+    if lock_key in held_roots:
+        yield
+        return
     data_root.mkdir(parents=True, exist_ok=True)
     handle = (data_root / ".release-state.lock").open("a+b")
     locked = False
@@ -64,8 +88,11 @@ def _release_state_lock(data_root: Path):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("timed out waiting for release state lock") from exc
                 time.sleep(0.05)
+        held_roots.add(lock_key)
+        _LOCK_STATE.roots = held_roots
         yield
     finally:
+        held_roots.discard(lock_key)
         if locked:
             try:
                 if windows:
@@ -97,9 +124,9 @@ def _default_release_state() -> dict[str, Any]:
     return {"lastGood": None, "upgrade": {"state": "idle"}}
 
 
-def read_release_state(data_root: Path) -> dict[str, Any]:
+def _read_release_state_unlocked(data_root: Path) -> dict[str, Any]:
     try:
-        payload = json.loads((Path(data_root) / RELEASE_STATE_FILE).read_text(encoding="utf-8"))
+        payload = json.loads((data_root / RELEASE_STATE_FILE).read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             return _default_release_state()
         if not isinstance(payload.get("upgrade"), dict):
@@ -110,8 +137,66 @@ def read_release_state(data_root: Path) -> dict[str, Any]:
         return _default_release_state()
 
 
-def write_release_state(data_root: Path, state: dict[str, Any]) -> Path:
-    data_root = Path(data_root)
+def _remove_snapshot_path(path: Path) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode) and not _is_reparse_point(path):
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def _recover_interrupted_snapshot_locked(data_root: Path) -> bool:
+    data_root = _resolved_path(data_root)
+    releases = data_root / RELEASES_DIR_NAME
+    last_good = releases / LAST_GOOD_DIR_NAME
+    if validate_snapshot_dir(data_root, last_good):
+        return False
+    try:
+        candidates = sorted(
+            (path for path in releases.iterdir() if path.name.startswith(".prev-")),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return False
+    candidates = [path for path in candidates if validate_snapshot_dir(data_root, path)]
+    if not candidates:
+        return False
+
+    displaced = releases / f".invalid-{uuid.uuid4().hex}"
+    had_invalid = True
+    try:
+        last_good.lstat()
+    except FileNotFoundError:
+        had_invalid = False
+    if had_invalid:
+        os.replace(last_good, displaced)
+    try:
+        for candidate in candidates:
+            try:
+                os.replace(candidate, last_good)
+                return True
+            except OSError:
+                continue
+        if had_invalid:
+            os.replace(displaced, last_good)
+        return False
+    finally:
+        if had_invalid and validate_snapshot_dir(data_root, last_good):
+            _remove_snapshot_path(displaced)
+
+
+def read_release_state(data_root: Path) -> dict[str, Any]:
+    data_root = _resolved_path(data_root)
+    with _release_state_lock(data_root):
+        _recover_interrupted_snapshot_locked(data_root)
+        return _read_release_state_unlocked(data_root)
+
+
+def _write_release_state_unlocked(data_root: Path, state: dict[str, Any]) -> Path:
     data_root.mkdir(parents=True, exist_ok=True)
     destination = data_root / RELEASE_STATE_FILE
     temporary = data_root / f".{RELEASE_STATE_FILE}.{uuid.uuid4().hex}.tmp"
@@ -128,6 +213,13 @@ def write_release_state(data_root: Path, state: dict[str, Any]) -> Path:
         except FileNotFoundError:
             pass
     return destination
+
+
+def write_release_state(data_root: Path, state: dict[str, Any]) -> Path:
+    data_root = _resolved_path(data_root)
+    with _release_state_lock(data_root):
+        _recover_interrupted_snapshot_locked(data_root)
+        return _write_release_state_unlocked(data_root, state)
 
 
 def resolve_git_head_sha(repo_root: Path) -> str:
@@ -162,21 +254,24 @@ def _is_reparse_point(path: Path) -> bool:
 
 def validate_snapshot_dir(data_root: Path, snapshot_dir: Path) -> bool:
     try:
-        data_root = Path(data_root)
+        data_root = _resolved_path(data_root)
         releases = data_root / RELEASES_DIR_NAME
-        snapshot_dir = Path(snapshot_dir)
+        snapshot_dir = Path(snapshot_dir).expanduser()
+        if not snapshot_dir.is_absolute():
+            snapshot_dir = Path.cwd() / snapshot_dir
+        snapshot_dir = Path(os.path.abspath(str(snapshot_dir)))
         snapshot_relative = snapshot_dir.relative_to(releases)
         if snapshot_relative == Path() or _has_reparse_point(releases, snapshot_relative):
             return False
         resolved_releases = releases.resolve(strict=True)
         resolved_snapshot = snapshot_dir.resolve(strict=True)
-        if resolved_snapshot == resolved_releases or resolved_releases not in resolved_snapshot.parents:
-            return False
-        for required in (
-            Path("src/teamupd/__init__.py"),
-            Path("manifest.json"),
-            Path("scripts/teamup_cli.py"),
+        if (
+            resolved_snapshot == resolved_releases
+            or resolved_releases not in resolved_snapshot.parents
+            or not resolved_snapshot.is_dir()
         ):
+            return False
+        for required in REQUIRED_SNAPSHOT_FILES:
             candidate = snapshot_dir / required
             if _has_reparse_point(snapshot_dir, required):
                 return False
@@ -227,8 +322,8 @@ def record_healthy_release(
     commit_sha: str = "",
     is_rollback: bool = False,
 ) -> dict[str, Any]:
-    data_root = Path(data_root)
-    repo_root = Path(repo_root)
+    data_root = _resolved_path(data_root)
+    repo_root = _resolved_path(repo_root)
     state = read_release_state(data_root)
     if is_rollback:
         return state
@@ -255,8 +350,8 @@ def record_healthy_release(
         staging.mkdir()
         for relative in RUNTIME_SUBPATHS:
             source = repo_root / relative
-            if _has_reparse_point(repo_root, Path(relative)) or not source.is_dir():
-                continue
+            if not source.is_dir() or _has_reparse_point(repo_root, Path(relative)):
+                raise RuntimeError("incomplete_runtime_source")
             shutil.copytree(source, staging / relative, ignore=_copy_ignore)
         manifest = {
             "version": version,
@@ -269,30 +364,37 @@ def record_healthy_release(
             json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        try:
-            last_good.lstat()
-        except FileNotFoundError:
-            had_previous = False
-        else:
-            if _is_reparse_point(last_good):
-                raise ValueError("last-good snapshot must not be a reparse point")
-            had_previous = True
-        if had_previous:
-            os.replace(last_good, previous)
-        try:
-            os.replace(staging, last_good)
-        except BaseException:
-            if had_previous and previous.exists() and not last_good.exists():
-                os.replace(previous, last_good)
-            raise
-        if previous.exists():
-            shutil.rmtree(previous)
-        return _finalize_healthy_release(data_root, {**manifest, "snapshotDir": str(last_good)})
+        if not validate_snapshot_dir(data_root, staging):
+            raise RuntimeError("incomplete_staging_snapshot")
+        with _release_state_lock(data_root):
+            _recover_interrupted_snapshot_locked(data_root)
+            if not validate_snapshot_dir(data_root, staging):
+                raise RuntimeError("incomplete_staging_snapshot")
+            try:
+                last_good.lstat()
+            except FileNotFoundError:
+                had_previous = False
+            else:
+                if _is_reparse_point(last_good):
+                    raise ValueError("last-good snapshot must not be a reparse point")
+                had_previous = True
+            if had_previous:
+                os.replace(last_good, previous)
+            try:
+                os.replace(staging, last_good)
+                state = _finalize_healthy_release(data_root, {**manifest, "snapshotDir": str(last_good)})
+            except BaseException:
+                if last_good.exists():
+                    os.replace(last_good, staging)
+                if had_previous and previous.exists() and not last_good.exists():
+                    os.replace(previous, last_good)
+                raise
+            if previous.exists():
+                shutil.rmtree(previous)
+            return state
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
-        if previous.exists() and last_good.exists():
-            shutil.rmtree(previous, ignore_errors=True)
 
 
 def probe_daemon_ready(
@@ -302,9 +404,11 @@ def probe_daemon_ready(
     repo_root: Path,
     timeout_sec: float = 1.0,
 ) -> str:
+    data_dir = _resolved_path(data_dir)
+    repo_root = _resolved_path(repo_root)
     module_name = f"_teamup_reloader_cli_{uuid.uuid4().hex}"
     try:
-        script = Path(repo_root) / "scripts" / "teamup_cli.py"
+        script = repo_root / "scripts" / "teamup_cli.py"
         spec = importlib.util.spec_from_file_location(module_name, script)
         if spec is None or spec.loader is None:
             return "not_ready"
@@ -319,6 +423,80 @@ def probe_daemon_ready(
         return result if isinstance(result, str) else "not_ready"
     except Exception:
         return "not_ready"
+
+
+def accept_daemon(
+    owner_pid: int,
+    port: int,
+    data_dir: Path,
+    active_root: Path,
+    timeout_sec: float = 5.0,
+) -> bool:
+    data_dir = _resolved_path(data_dir)
+    active_root = _resolved_path(active_root)
+    try:
+        session_dir = None
+        script = active_root / "scripts" / "teamup_cli.py"
+        try:
+            module_name = f"_teamup_reloader_cli_accept_{uuid.uuid4().hex}"
+            spec = importlib.util.spec_from_file_location(module_name, script)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                session_dir = module._cli_session_dir()
+        except Exception:
+            session_dir = None
+        if session_dir is None:
+            override = str(os.environ.get("TEAMUP_SESSION_DIR") or "").strip()
+            candidate = Path(override).expanduser() if override else None
+            if candidate is not None and candidate.is_absolute():
+                session_dir = candidate
+            elif os.name == "nt":
+                local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+                session_dir = local_app / "TeamUp"
+            elif sys.platform == "darwin":
+                session_dir = Path.home() / "Library" / "Application Support" / "TeamUp"
+            else:
+                xdg_state = str(os.environ.get("XDG_STATE_HOME") or "").strip()
+                xdg_path = Path(xdg_state).expanduser() if xdg_state else None
+                base = xdg_path if xdg_path is not None and xdg_path.is_absolute() else Path.home() / ".local" / "state"
+                session_dir = base / "teamup"
+        session = json.loads((_resolved_path(session_dir) / "cli-session.json").read_text(encoding="utf-8"))
+        if not isinstance(session, dict):
+            return False
+        if session.get("pid") != owner_pid or session.get("port") != port:
+            return False
+        session_data_dir = session.get("dataDir")
+        if not isinstance(session_data_dir, str) or not session_data_dir.strip():
+            return False
+        if _resolved_path(session_data_dir) != data_dir:
+            return False
+        token = session.get("token")
+        if not isinstance(token, str) or not token:
+            return False
+        body = json.dumps({"expectedPid": owner_pid}).encode("utf-8")
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/ops/reload-accept",
+            data=body,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=max(0.0, timeout_sec)) as response:
+            status = getattr(response, "status", None)
+            if status is None:
+                status = response.getcode()
+            raw = response.read(65537)
+        if status != 200 or len(raw) > 65536:
+            return False
+        payload = json.loads(raw.decode("utf-8"))
+        return (
+            isinstance(payload, dict)
+            and payload.get("ok") is True
+            and payload.get("accepted") is True
+            and payload.get("pid") == owner_pid
+        )
+    except Exception:
+        return False
 
 
 def _default_is_pid_alive(pid: int) -> bool:
@@ -436,11 +614,22 @@ def _process_pid(process: Any) -> int:
         return 0
 
 
-def _runtime_env(repo_root: Path, rollback_dir: Path | None = None) -> dict[str, str]:
+def _runtime_env(
+    repo_root: Path,
+    rollback_dir: Path | None = None,
+    *,
+    supervised: bool = True,
+) -> dict[str, str]:
+    repo_root = _resolved_path(repo_root)
+    rollback_dir = _resolved_path(rollback_dir) if rollback_dir is not None else None
     root = rollback_dir or repo_root
     env = dict(os.environ)
     env["PYTHONPATH"] = str(root / "src") + os.pathsep + str(root)
     env.pop("TEAMUP_ROLLBACK_ACTIVE", None)
+    if supervised:
+        env["TEAMUP_SUPERVISED_BOOT"] = "1"
+    else:
+        env.pop("TEAMUP_SUPERVISED_BOOT", None)
     if rollback_dir is not None:
         env["TEAMUP_ROLLBACK_ACTIVE"] = "1"
         env["TEAMUP_ORIGINAL_REPO_ROOT"] = str(repo_root)
@@ -543,9 +732,14 @@ def _cleanup_child(
     port_open: Callable[[int], bool] | None = None,
     timeout_sec: float = 5.0,
     sleep_fn: Callable[[float], None] = time.sleep,
-) -> None:
+) -> bool:
     if not pid:
-        return
+        if port is None or port_open is None:
+            return True
+        try:
+            return not port_open(port)
+        except Exception:
+            return False
 
     def child_alive() -> bool:
         poll = getattr(process, "poll", None)
@@ -599,25 +793,31 @@ def _cleanup_child(
             except Exception:
                 pass
 
+    try:
+        process_dead = not child_alive() and not bool(is_pid_alive(pid))
+    except Exception:
+        process_dead = False
     if port is None or port_open is None:
-        return
+        return process_dead
     port_deadline = time.monotonic() + min(1.0, max(0.0, timeout_sec))
     while True:
         try:
             if not port_open(port):
-                return
+                return process_dead
         except Exception:
-            return
+            return False
         remaining = port_deadline - time.monotonic()
         if remaining <= 0:
-            return
+            return False
         sleep_fn(min(0.05, remaining))
 
 
 def _rollback_metadata(data_dir: Path, rollback_dir: Path) -> dict[str, Any]:
+    data_dir = _resolved_path(data_dir)
+    rollback_dir = _resolved_path(rollback_dir)
     state = read_release_state(data_dir)
     last_good = state.get("lastGood")
-    if isinstance(last_good, dict) and Path(str(last_good.get("snapshotDir", ""))) == rollback_dir:
+    if isinstance(last_good, dict) and _resolved_path(str(last_good.get("snapshotDir", ""))) == rollback_dir:
         return last_good
     try:
         manifest = json.loads((rollback_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -642,15 +842,20 @@ def execute_reload(
     is_port_open: Callable[[int], bool] | None = None,
     spawn_daemon: Callable[..., Any] | None = None,
     probe_ready: Callable[..., str] | None = None,
+    accept_ready: Callable[..., bool] | None = None,
     terminate_pid: Callable[[int], None] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
 ) -> int:
-    data_dir = Path(data_dir)
-    repo_root = Path(repo_root)
+    data_dir = _resolved_path(data_dir)
+    repo_root = _resolved_path(repo_root)
+    rollback_dir = _resolved_path(rollback_dir) if rollback_dir is not None else None
     alive = is_pid_alive or _default_is_pid_alive
     port_open = is_port_open or _default_is_port_open
     spawn = spawn_daemon or _spawn_daemon
     probe = probe_ready or probe_daemon_ready
+    accept = accept_ready
+    if accept is None:
+        accept = accept_daemon if probe_ready is None else lambda *args: True
     terminate = terminate_pid or _default_terminate_pid
     sleep = sleep_fn or time.sleep
 
@@ -666,16 +871,17 @@ def execute_reload(
             break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            _update_upgrade(data_dir, state="failed", reason="old_daemon_exit_timeout")
+            _update_upgrade(data_dir, state="failed", reason="old_daemon_exit_timeout", pendingRollback=None)
             return 1
         sleep(min(0.05, remaining))
 
-    _update_upgrade(data_dir, state="reloading", reason=None)
+    _update_upgrade(data_dir, state="reloading", reason=None, pendingRollback=None)
     attempts = max(1, int(max_attempts))
     failure_reason = "candidate_start_failed"
-    for _attempt in range(1, attempts + 1):
+    for attempt in range(1, attempts + 1):
         process = None
         pid = 0
+        cleanup_failed = False
         try:
             process = spawn(
                 repo_root=repo_root,
@@ -701,6 +907,13 @@ def execute_reload(
                 process=process,
             )
             if outcome == "ready":
+                try:
+                    accepted = bool(accept(pid, port, data_dir, repo_root))
+                except Exception:
+                    accepted = False
+                if not accepted:
+                    outcome = "accept_failed"
+            if outcome == "ready":
                 failure_reason = "ready"
                 _update_upgrade(
                     data_dir,
@@ -711,6 +924,7 @@ def execute_reload(
                     rolledBackToVersion=None,
                     rolledBackToSha=None,
                     failedAttempts=None,
+                    pendingRollback=None,
                     clear_rollback_active=True,
                 )
                 return 0
@@ -719,15 +933,27 @@ def execute_reload(
             failure_reason = "candidate_start_failed"
         finally:
             if pid and failure_reason != "ready":
-                _cleanup_child(
-                    pid,
-                    alive,
-                    terminate,
-                    process=process,
-                    port=port,
-                    port_open=port_open,
-                    sleep_fn=sleep,
-                )
+                try:
+                    cleanup_failed = not _cleanup_child(
+                        pid,
+                        alive,
+                        terminate,
+                        process=process,
+                        port=port,
+                        port_open=port_open,
+                        sleep_fn=sleep,
+                    )
+                except Exception:
+                    cleanup_failed = True
+        if cleanup_failed:
+            _update_upgrade(
+                data_dir,
+                state="failed",
+                reason="child_cleanup_failed",
+                failedAttempts=attempt,
+                pendingRollback=None,
+            )
+            return 1
 
     selected_rollback = rollback_dir
     if selected_rollback is None:
@@ -736,32 +962,29 @@ def execute_reload(
             selected_rollback = Path(str(metadata["snapshotDir"]))
         else:
             selected_rollback = data_dir / RELEASES_DIR_NAME / LAST_GOOD_DIR_NAME
-    selected_rollback = Path(selected_rollback)
+    selected_rollback = _resolved_path(selected_rollback)
     if not validate_snapshot_dir(data_dir, selected_rollback):
         _update_upgrade(
             data_dir,
             state="failed",
             reason="rollback_snapshot_unavailable",
             failedAttempts=attempts,
+            pendingRollback=None,
         )
         return 1
 
     metadata = _rollback_metadata(data_dir, selected_rollback)
-    rollback_version = str(metadata.get("version", ""))
-    rollback_sha = str(metadata.get("commitSha", ""))
-    _update_upgrade(
-        data_dir,
-        rolledBackToVersion=rollback_version,
-        rolledBackToSha=rollback_sha,
-        reason=failure_reason,
-        last_rollback={
-            "version": rollback_version,
-            "commitSha": rollback_sha,
-            "reason": failure_reason,
-        },
-    )
+    pending_rollback = {
+        "version": str(metadata.get("version", "")),
+        "commitSha": str(metadata.get("commitSha", "")),
+        "reason": failure_reason,
+    }
+    _update_upgrade(data_dir, pendingRollback=pending_rollback, reason=failure_reason)
 
+    process = None
     pid = 0
+    rollback_succeeded = False
+    cleanup_failed = False
     try:
         process = spawn(
             repo_root=selected_rollback,
@@ -785,15 +1008,25 @@ def execute_reload(
                 process=process,
             )
             if outcome == "ready":
+                try:
+                    accepted = bool(accept(pid, port, data_dir, selected_rollback))
+                except Exception:
+                    accepted = False
+                if not accepted:
+                    outcome = "accept_failed"
+            if outcome == "ready":
                 _update_upgrade(
                     data_dir,
                     state="rolled_back",
-                    rolledBackToVersion=rollback_version,
-                    rolledBackToSha=rollback_sha,
+                    rolledBackToVersion=pending_rollback["version"],
+                    rolledBackToSha=pending_rollback["commitSha"],
                     failedAttempts=attempts,
                     reason=failure_reason,
                     rollbackActive=True,
+                    pendingRollback=None,
+                    last_rollback=pending_rollback,
                 )
+                rollback_succeeded = True
                 return 0
             failure_reason = "rollback_" + outcome
         else:
@@ -801,10 +1034,9 @@ def execute_reload(
     except Exception:
         failure_reason = "rollback_start_failed"
     finally:
-        if pid:
-            state = read_release_state(data_dir)
-            if state.get("upgrade", {}).get("state") != "rolled_back":
-                _cleanup_child(
+        if pid and not rollback_succeeded:
+            try:
+                cleanup_failed = not _cleanup_child(
                     pid,
                     alive,
                     terminate,
@@ -813,7 +1045,15 @@ def execute_reload(
                     port_open=port_open,
                     sleep_fn=sleep,
                 )
-    _update_upgrade(data_dir, state="failed", reason=failure_reason, failedAttempts=attempts)
+            except Exception:
+                cleanup_failed = True
+    _update_upgrade(
+        data_dir,
+        state="failed",
+        reason="child_cleanup_failed" if cleanup_failed else failure_reason,
+        failedAttempts=attempts,
+        pendingRollback=None,
+    )
     return 1
 
 
@@ -829,8 +1069,8 @@ def spawn_detached_reloader(
     boot_timeout: float = 20.0,
     exit_timeout: float = 30.0,
 ) -> int:
-    data_dir = Path(data_dir)
-    repo_root = Path(repo_root)
+    data_dir = _resolved_path(data_dir)
+    repo_root = _resolved_path(repo_root)
     logs = data_dir / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     executable = python_exe or sys.executable
@@ -901,17 +1141,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exit-timeout", type=float, default=30.0)
     parser.add_argument("--rollback-dir", type=Path)
     args = parser.parse_args(argv)
+    data_dir = _resolved_path(args.data_dir)
+    repo_root = _resolved_path(args.repo_root)
+    rollback_dir = _resolved_path(args.rollback_dir) if args.rollback_dir is not None else None
     return execute_reload(
         old_pid=args.old_pid,
         port=args.port,
-        data_dir=args.data_dir,
-        repo_root=args.repo_root,
+        data_dir=data_dir,
+        repo_root=repo_root,
         python_exe=args.python_exe,
         runtime_mode=args.runtime_mode,
         max_attempts=args.max_attempts,
         boot_timeout=args.boot_timeout,
         exit_timeout=args.exit_timeout,
-        rollback_dir=args.rollback_dir,
+        rollback_dir=rollback_dir,
     )
 
 

@@ -44,12 +44,10 @@ _CHIME_RELEASE_SEC = 0.015
 _CHIME_PEAK_LIMIT = 0.98
 
 
-@lru_cache(maxsize=4)
-def _synthesize_chime_wav(category: str) -> bytes:
+@lru_cache(maxsize=2)
+def _build_chime_wav(normalized_category: str) -> bytes:
     """Synthesize a soft xylophone/chime WAV cue in memory and cache it per process."""
-    if category not in SOUND_CATEGORIES:
-        return _synthesize_chime_wav("attention")
-    if category == "ready":
+    if normalized_category == "ready":
         # Bright ascending C-major arpeggio: C5 -> E5 -> G5, slight overlap.
         notes = ((523.25, 0.0), (659.25, 0.11), (783.99, 0.22))
         note_duration = 0.30
@@ -116,6 +114,11 @@ def _synthesize_chime_wav(category: str) -> bytes:
         wav.setframerate(_CHIME_SAMPLE_RATE)
         wav.writeframes(bytes(pcm))
     return buf.getvalue()
+
+
+def _synthesize_chime_wav(category: str) -> bytes:
+    """Normalize category before caching so unknown labels never evict valid chimes."""
+    return _build_chime_wav("ready" if category == "ready" else "attention")
 
 
 def _env_enabled(env: Mapping[str, str] | None) -> bool:

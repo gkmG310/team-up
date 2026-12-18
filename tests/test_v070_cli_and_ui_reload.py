@@ -29,6 +29,7 @@ class FakeWorkbench:
         self.data_dir = data_dir
         self.calls = []
         self.call_timeouts = []
+        self.refresh_flags = []
         self.drain_response = {"ok": True, "state": "draining"}
         self.upgrade_status = {
             "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
@@ -38,11 +39,13 @@ class FakeWorkbench:
         self.reload_count = 0
         self.on_drain = None
 
-    def call(self, path, *, data=None, query=None, timeout=None, idempotency_key=None, _retried_stale=False):
+    def call(self, path, *, data=None, query=None, timeout=None, idempotency_key=None,
+             _retried_stale=False, allow_session_refresh=True):
         self.calls.append({
             "path": path, "data": data, "pid": self.session.get("pid"), "port": self.session.get("port"),
         })
         self.call_timeouts.append((path, timeout))
+        self.refresh_flags.append((path, allow_session_refresh))
         if path == "/api/ops/drain":
             if data and data.get("action") == "start" and callable(self.on_drain):
                 self.on_drain(self)
@@ -74,6 +77,7 @@ class FlatWorkbench:
         self.data_dir = data_dir
         self.calls = []
         self.call_timeouts = []
+        self.refresh_flags = []
         self.drain_response = {"ok": True, "state": "draining"}
         self.upgrade_status = {
             "ok": True, "state": "draining", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
@@ -81,11 +85,13 @@ class FlatWorkbench:
         self.rotation = None
         self.rotated = False
 
-    def call(self, path, *, data=None, query=None, timeout=None, idempotency_key=None, _retried_stale=False):
+    def call(self, path, *, data=None, query=None, timeout=None, idempotency_key=None,
+             _retried_stale=False, allow_session_refresh=True):
         self.calls.append({
             "path": path, "data": data, "pid": self.pid, "port": self.port,
         })
         self.call_timeouts.append((path, timeout))
+        self.refresh_flags.append((path, allow_session_refresh))
         if path == "/api/ops/upgrade-status":
             return dict(self.upgrade_status)
         return dict(self.drain_response)
@@ -213,10 +219,15 @@ class TestCliReload(unittest.TestCase):
 
     def test_wait_success_tracks_new_pid_and_session_rotation(self):
         wb = FakeWorkbench(pid=1001, port=8766, data_dir="/nonexistent/teamup-data")
+        wb.upgrade_status = {
+            "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
+            "pid": 2042, "rollbackActive": False,
+        }
         old_session = dict(wb.session)
         new_session = {"pid": 2042, "port": 8767, "token": "b" * 64}
         wb.reload_steps = [
             lambda _wb: dict(old_session),
+            lambda _wb: dict(new_session),
             lambda _wb: dict(new_session),
             lambda _wb: dict(new_session),
         ]
@@ -244,13 +255,14 @@ class TestCliReload(unittest.TestCase):
             "deploymentId": "TEAMUP-V070-LOCAL",
             "upgradeStatus": {
                 "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
+                "pid": 2042, "rollbackActive": False,
             },
         })
         self.assertEqual(probe_calls, [
             (2042, 8767, 1.0, "/nonexistent/teamup-data"),
             (2042, 8767, 1.0, "/nonexistent/teamup-data"),
         ])
-        self.assertEqual(wb.reload_count, 3)
+        self.assertEqual(wb.reload_count, 4)
         self.assertEqual(wb.calls, [
             {"path": "/api/ops/drain",
              "data": {"action": "start", "reload": True, "reason": "upgrade", "timeoutSeconds": 5},
@@ -260,12 +272,20 @@ class TestCliReload(unittest.TestCase):
         self.assertEqual(wb.call_timeouts[0], ("/api/ops/drain", None))
         self.assertEqual(wb.call_timeouts[1][0], "/api/ops/upgrade-status")
         self.assertAlmostEqual(wb.call_timeouts[1][1], 4.5)
+        self.assertEqual(wb.refresh_flags, [
+            ("/api/ops/drain", True),
+            ("/api/ops/upgrade-status", False),
+        ])
 
     def test_wait_probe_uses_session_data_dir_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             wb = FakeWorkbench(pid=1001, port=8766, data_dir=None, session_data_dir=tmp)
+            wb.upgrade_status = {
+                "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
+                "pid": 2042, "rollbackActive": False,
+            }
             new_session = {"pid": 2042, "port": 8767, "token": "b" * 64, "dataDir": tmp}
-            wb.reload_steps = [dict(new_session)]
+            wb.reload_steps = [dict(new_session), dict(new_session)]
             with (
                 patch.object(self.mod, "probe_cli_ready", return_value="ready") as probe,
             ):
@@ -283,7 +303,7 @@ class TestCliReload(unittest.TestCase):
             wb.rotation = {"pid": 3003, "port": 8770, "token": "c" * 64, "data_dir": tmp}
             wb.upgrade_status = {
                 "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
-                "rollbackActive": False,
+                "pid": 3003, "rollbackActive": False,
             }
             probe_calls = []
 
@@ -313,13 +333,13 @@ class TestCliReload(unittest.TestCase):
         for status in (
             {
                 "ok": True, "state": "rolled_back", "version": "0.6.9", "deploymentId": "TEAMUP-V070-LOCAL",
-                "rollbackActive": True,
+                "pid": 2042, "rollbackActive": True,
                 "lastRollback": {"version": "0.6.9", "commitSha": "oldsha", "reason": "health_probe_failed"},
                 "reason": "health_probe_failed",
             },
             {
                 "ok": True, "state": "idle", "version": "0.6.9", "deploymentId": "TEAMUP-V070-LOCAL",
-                "rollbackActive": True,
+                "pid": 2042, "rollbackActive": True,
             },
         ):
             with self.subTest(state=status["state"], rollbackActive=status["rollbackActive"]):
@@ -465,6 +485,120 @@ class TestCliReload(unittest.TestCase):
         self.assertEqual(result, {"ok": False, "code": "reload_wait_timeout", "oldPid": 1001})
         probe.assert_not_called()
         self.assertGreater(wb.reload_count, 0)
+
+    def test_wait_fast_fails_when_candidate_dies_after_new_pid_and_rollback_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_release_state(tmp, {"upgrade": {"state": "idle"}})
+            old_session = {"pid": 1001, "port": 8766, "token": "a" * 64, "dataDir": tmp}
+            new_session = {"pid": 2042, "port": 8767, "token": "b" * 64, "dataDir": tmp}
+            wb = FakeWorkbench(pid=1001, port=8766, data_dir=tmp, session_data_dir=tmp)
+            wb.upgrade_status = {
+                "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
+                "pid": 2042, "rollbackActive": False,
+            }
+
+            def publish_and_die(_wb):
+                self._write_release_state(
+                    tmp, {"upgrade": {"state": "failed", "reason": "rollback_failed"}},
+                )
+                return dict(new_session)
+
+            wb.reload_steps = [dict(old_session), publish_and_die]
+            clock = [0.0]
+            monotonic_patch, sleep_patch = self._clock_patch(clock)
+            probe_calls = []
+
+            def fake_probe(pid, port, timeout_sec=1.0, expected_data_dir=None):
+                probe_calls.append((pid, port, timeout_sec, expected_data_dir))
+                return "not_ready"
+
+            with (
+                monotonic_patch,
+                sleep_patch,
+                patch.object(self.mod, "probe_cli_ready", side_effect=fake_probe),
+            ):
+                result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5"]), wb)
+
+            self.assertEqual(result, {
+                "ok": False, "reloaded": False, "code": "reload_failed",
+                "reason": "rollback_failed", "oldPid": 1001,
+            })
+            self.assertEqual(probe_calls[0][:2], (2042, 8767))
+            self.assertLess(clock[0], 2.0)
+            self.assertEqual([call["path"] for call in wb.calls], ["/api/ops/drain"])
+
+    def test_wait_pinned_status_rejects_session_drift_and_failed_state(self):
+        new_session = {"pid": 2042, "port": 8767, "token": "b" * 64}
+        # Session switches after the ready handshake before the pinned status GET returns.
+        wb = FakeWorkbench(pid=1001, port=8766)
+        wb.upgrade_status = {
+            "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
+            "pid": 2042, "rollbackActive": False,
+        }
+        wb.reload_steps = [dict(new_session)]
+        drift_session = {"pid": 3003, "port": 8770, "token": "c" * 64}
+        drift_mutated = []
+
+        def drifting_probe(pid, port, timeout_sec=1.0, expected_data_dir=None):
+            if not drift_mutated:
+                drift_mutated.append(True)
+                wb.session = dict(drift_session)
+            return "ready"
+
+        clock = [0.0]
+        monotonic_patch, sleep_patch = self._clock_patch(clock)
+        with (
+            monotonic_patch,
+            sleep_patch,
+            patch.object(self.mod, "probe_cli_ready", side_effect=drifting_probe),
+        ):
+            drift_result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5"]), wb)
+        self.assertEqual(drift_result, {
+            "ok": False, "code": "reload_wait_timeout", "oldPid": 1001,
+        })
+        self.assertTrue(drift_mutated)
+        status_flags = [flag for path, flag in wb.refresh_flags if path == "/api/ops/upgrade-status"]
+        self.assertTrue(status_flags)
+        self.assertTrue(all(flag is False for flag in status_flags))
+
+        # Status PID that does not match the handshake-verified PID never succeeds.
+        wb = FakeWorkbench(pid=1001, port=8766)
+        wb.upgrade_status = {
+            "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
+            "pid": 9999, "rollbackActive": False,
+        }
+        wb.reload_steps = [dict(new_session)]
+        clock = [0.0]
+        monotonic_patch, sleep_patch = self._clock_patch(clock)
+        with (
+            monotonic_patch,
+            sleep_patch,
+            patch.object(self.mod, "probe_cli_ready", return_value="ready"),
+        ):
+            mismatch_result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5"]), wb)
+        self.assertEqual(mismatch_result, {
+            "ok": False, "code": "reload_wait_timeout", "oldPid": 1001,
+        })
+
+        # An explicit failed terminal state is reported as failure, never success.
+        wb = FakeWorkbench(pid=1001, port=8766)
+        wb.upgrade_status = {
+            "ok": True, "state": "failed", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
+            "pid": 2042, "rollbackActive": False, "reason": "candidate_crashed",
+        }
+        wb.reload_steps = [dict(new_session)]
+        clock = [0.0]
+        monotonic_patch, sleep_patch = self._clock_patch(clock)
+        with (
+            monotonic_patch,
+            sleep_patch,
+            patch.object(self.mod, "probe_cli_ready", return_value="ready"),
+        ):
+            failed_result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5"]), wb)
+        self.assertEqual(failed_result, {
+            "ok": False, "reloaded": False, "code": "reload_failed",
+            "reason": "candidate_crashed", "oldPid": 1001,
+        })
 
 
 class TestWorkbenchOpsReloadUi(unittest.TestCase):
@@ -831,6 +965,167 @@ class TestWorkbenchOpsReloadUi(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
         self.assertIn("WORKBENCH_RELOAD_UI_OK", proc.stdout)
+
+    def test_ops_upgrade_poll_recovers_after_close_reopen_during_inflight_request(self):
+        node_script = textwrap.dedent(r"""
+            const fs = require("fs");
+            const vm = require("vm");
+            const assert = require("assert");
+            const workbench = fs.readFileSync(process.argv[1], "utf8");
+            const from = workbench.indexOf("  const OPS_UPGRADE_POLL_INTERVAL_MS = 1500;");
+            assert.ok(from >= 0, "missing upgrade poll section");
+            const to = workbench.indexOf("  let latestRewireStatus = null;", from);
+            assert.ok(to > from, "missing upgrade poll section end");
+            const pollSrc = workbench.slice(from, to);
+            const testSource = `
+              let opsStatusCard = {};
+              const opsDrawer = { hidden: false };
+              let activeDrawer = "ops";
+              let latestOpsCard = null;
+              let latestUpgradeStatus = null;
+              let opsLoadCalls = 0;
+              let renderCalls = 0;
+              function renderOpsCard(card) {
+                latestOpsCard = card;
+                renderCalls += 1;
+              }
+              async function loadOpsStatus() { opsLoadCalls += 1; }
+              let fakeNow = 100000;
+              Date.now = () => fakeNow;
+              let nextTimerId = 1;
+              const timers = new Map();
+              const window = {
+                setTimeout(fn, ms) {
+                  const id = nextTimerId++;
+                  timers.set(id, { fn, at: fakeNow + Number(ms || 0) });
+                  return id;
+                },
+                clearTimeout(id) { timers.delete(id); },
+              };
+              const apiCalls = [];
+              let apiHandler = async () => ({ ok: true, status: 200, data: { ok: true } });
+              async function apiJson(url, options = {}) {
+                apiCalls.push({ url, options });
+                return apiHandler(url, options);
+              }
+              async function flush() {
+                for (let i = 0; i < 64; i += 1) await Promise.resolve();
+              }
+              async function runNextTimer() {
+                const entries = [...timers.entries()].sort((a, b) => a[1].at - b[1].at);
+                if (!entries.length) return false;
+                const [id, entry] = entries[0];
+                timers.delete(id);
+                fakeNow = Math.max(fakeNow, entry.at);
+                entry.fn();
+                await flush();
+                return true;
+              }
+              function status(overrides = {}) {
+                return {
+                  ok: true, state: "reloading", version: "0.7.0",
+                  deploymentId: "TEAMUP-V070-LOCAL", pid: 4242, rollbackActive: false,
+                  ...overrides,
+                };
+              }
+              ${pollSrc}
+
+              (async () => {
+                // Scenario A: reopen schedules the new generation while the old fetch is still pending.
+                let pendingFirst = null;
+                let firstCall = 0;
+                apiHandler = async () => {
+                  firstCall += 1;
+                  if (firstCall === 1) {
+                    return new Promise((resolve) => { pendingFirst = resolve; });
+                  }
+                  return { ok: true, status: 200, data: status({ state: "idle" }) };
+                };
+                latestUpgradeStatus = status({ state: "reloading" });
+                latestOpsCard = { overallStatus: "healthy", hosts: {}, upgradeStatus: latestUpgradeStatus };
+                activeDrawer = "ops";
+                opsDrawer.hidden = false;
+                scheduleOpsUpgradePoll();
+                assert.strictEqual(timers.size, 1, "initial poll should be scheduled");
+                assert.strictEqual(await runNextTimer(), true);
+                assert.strictEqual(apiCalls.length, 1);
+                assert.ok(pendingFirst, "first status request should be pending");
+                activeDrawer = "review";
+                stopOpsUpgradePoll();
+                activeDrawer = "ops";
+                scheduleOpsUpgradePoll();
+                assert.strictEqual(timers.size, 1, "new generation must schedule while old request is in flight");
+                assert.strictEqual(await runNextTimer(), true);
+                assert.strictEqual(apiCalls.length, 2);
+                assert.strictEqual(opsLoadCalls, 1);
+                assert.strictEqual(latestUpgradeStatus.state, "idle");
+                assert.strictEqual(timers.size, 0, "terminal idle must stop polling");
+                pendingFirst({ ok: true, status: 200, data: status({ state: "reloading" }) });
+                await flush();
+                assert.strictEqual(latestUpgradeStatus.state, "idle");
+                assert.strictEqual(timers.size, 0, "stale response must not restart polling");
+
+                // Scenario B: reopen does not reschedule; the stale request's finally must resume the newest generation.
+                timers.clear();
+                apiCalls.length = 0;
+                opsLoadCalls = 0;
+                renderCalls = 0;
+                opsUpgradePollTimer = null;
+                opsUpgradePollStartedAt = 0;
+                opsUpgradePollGeneration = 1;
+                opsUpgradePollInFlightGen = 0;
+                latestUpgradeStatus = status({ state: "reloading" });
+                latestOpsCard = { overallStatus: "healthy", hosts: {}, upgradeStatus: latestUpgradeStatus };
+                activeDrawer = "ops";
+                opsDrawer.hidden = false;
+                let pendingSecond = null;
+                let secondCall = 0;
+                apiHandler = async () => {
+                  secondCall += 1;
+                  if (secondCall === 1) {
+                    return new Promise((resolve) => { pendingSecond = resolve; });
+                  }
+                  return {
+                    ok: true, status: 200,
+                    data: status({ state: "rolled_back", rollbackActive: true, reason: "health_probe_failed" }),
+                  };
+                };
+                scheduleOpsUpgradePoll();
+                assert.strictEqual(timers.size, 1);
+                assert.strictEqual(await runNextTimer(), true);
+                assert.strictEqual(apiCalls.length, 1);
+                assert.ok(pendingSecond);
+                activeDrawer = "review";
+                stopOpsUpgradePoll();
+                activeDrawer = "ops";
+                assert.strictEqual(timers.size, 0);
+                pendingSecond({ ok: true, status: 200, data: status({ state: "reloading" }) });
+                await flush();
+                assert.strictEqual(timers.size, 1, "stale request completion must reschedule the newest generation");
+                assert.strictEqual(await runNextTimer(), true);
+                assert.strictEqual(apiCalls.length, 2);
+                assert.strictEqual(opsLoadCalls, 1);
+                assert.strictEqual(timers.size, 0);
+                assert.strictEqual(latestUpgradeStatus.state, "rolled_back");
+                console.log("WORKBENCH_POLL_GEN_OK");
+              })().then(
+                () => console.log("WORKBENCH_POLL_GEN_DONE"),
+                (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); },
+              );
+            `;
+            const ctx = vm.createContext({ console, assert });
+            const result = vm.runInContext(testSource, ctx, { filename: "workbench-poll-generation-vm.js" });
+            Promise.resolve(result).then(
+              () => console.log("WORKBENCH_POLL_GEN_VM_DONE"),
+              (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); },
+            );
+        """)
+        proc = subprocess.run(
+            ["node", "-e", node_script, str(ROOT / "window" / "kimi_vendor" / "workbench.js")],
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("WORKBENCH_POLL_GEN_OK", proc.stdout)
 
     def test_sync_server_epoch_refreshes_ops_status_after_restart(self):
         node_script = textwrap.dedent(r"""

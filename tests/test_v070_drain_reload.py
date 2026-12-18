@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr
 import http.client
+import io
 import json
+import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -16,12 +20,62 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from teamupd import daemon as daemon_module
 from teamupd.quota_bridge import QuotaAndModelBridge
-from teamupd.reloader import write_release_state
+from teamupd.reloader import (
+    read_release_state,
+    record_healthy_release,
+    validate_snapshot_dir,
+    write_release_state,
+)
 from teamupd.scheduler import DispatchScheduler
 from teamupd.server import TeamUpApp, TeamUpHTTPServer, TeamUpRequestHandler
-from teamupd.store import TeamUpStore
+from teamupd.store import StoreError, TeamUpStore
 from teamupd.workers import HostCliInfo, WorkerRunOutcome
+
+
+REQUIRED_SNAPSHOT_FILES = (
+    "src/teamupd/__init__.py",
+    "manifest.json",
+    "scripts/teamup_cli.py",
+    "window/kimi_vendor/index.html",
+)
+
+
+def _write_repo_runtime(root: Path, *, version: str = "stable") -> Path:
+    package = root / "src" / "teamupd"
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "__init__.py").write_text(f"VERSION = '{version}'\n", encoding="utf-8")
+    (root / "scripts").mkdir(parents=True, exist_ok=True)
+    (root / "scripts" / "teamup_cli.py").write_text("# cli\n", encoding="utf-8")
+    vendor = root / "window" / "kimi_vendor"
+    vendor.mkdir(parents=True, exist_ok=True)
+    (vendor / "index.html").write_text("<!doctype html>\n", encoding="utf-8")
+    return root
+
+
+def _write_valid_snapshot(
+    data_root: Path,
+    *,
+    version: str = "stable",
+    commit_sha: str = "abc123",
+) -> Path:
+    snapshot = Path(data_root) / "releases" / "last-good"
+    for relative in REQUIRED_SNAPSHOT_FILES:
+        target = snapshot / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if relative == "src/teamupd/__init__.py":
+            target.write_text(f"VERSION = '{version}'\n", encoding="utf-8")
+        elif relative == "scripts/teamup_cli.py":
+            target.write_text("# cli\n", encoding="utf-8")
+        elif relative == "manifest.json":
+            target.write_text(
+                json.dumps({"version": version, "commitSha": commit_sha}, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        else:
+            target.write_text("<!doctype html>\n", encoding="utf-8")
+    return snapshot
 
 
 def _wait_for(predicate, timeout: float = 3.0) -> bool:
@@ -58,6 +112,40 @@ def _consult_cards(*card_ids: str) -> list[dict[str, object]]:
     ]
 
 
+def _ready_run_for_review(store: TeamUpStore, project_id: str, card_id: str = "card-1") -> dict:
+    run = store.create_run(
+        project_id=project_id,
+        title="review target",
+        cards=_consult_cards(card_id),
+        artifact_type="consult",
+    )
+    job = store.claim_next_dispatch(available_roles={"codex"})
+    assert job is not None
+    store.finish_dispatch(job["dispatchId"], passed=True, commit_sha="c" * 40)
+    detail = store.get_run_detail(run["taskRef"])
+    assert detail is not None and detail.get("diffFingerprint")
+    return detail
+
+
+def _review_pass(detail: dict) -> dict:
+    return {
+        "taskRef": detail["taskRef"],
+        "mode": "committee",
+        "verdict": "pass",
+        "blocksRelease": False,
+        "independentReview": True,
+        "advisoryOnly": False,
+        "reviewSource": "local_readonly_committee",
+        "triggeredBy": "manual",
+        "diffFingerprint": detail["diffFingerprint"],
+        "blockerCount": 0,
+        "concernCount": 0,
+        "summary": "manual pass",
+        "findings": [],
+        "reviewers": [{"role": "codex", "status": "completed", "verdict": "pass"}],
+    }
+
+
 class _Runtime:
     name = "local_worktree"
 
@@ -73,6 +161,10 @@ class _KimiRenewal:
         self._lock = threading.Lock()
         self._login: dict[str, object] = {}
         self._worker_thread = None
+        self.handle_post_calls: list[dict] = []
+        self.maybe_auto_calls: list[tuple[dict, dict]] = []
+        self.handle_post_hook = None
+        self.maybe_auto_hook = None
 
     def capability_status(self) -> dict[str, object]:
         return {"wired": True, "supported": True}
@@ -82,6 +174,18 @@ class _KimiRenewal:
             if self._login.get("state") in ("active", "refreshing"):
                 return {"state": "active"}
             return None
+
+    def handle_post(self, body, *, current_pool=None, rejected_401_digest=None):
+        self.handle_post_calls.append(body)
+        if self.handle_post_hook is not None:
+            return self.handle_post_hook(body, current_pool, rejected_401_digest)
+        return 200, {"ok": True, "state": "idle"}
+
+    def maybe_auto_renew(self, data, **kwargs):
+        self.maybe_auto_calls.append((data, kwargs))
+        if self.maybe_auto_hook is not None:
+            return self.maybe_auto_hook(data, **kwargs)
+        return None
 
     def stop(self, timeout: float = 5.0) -> None:
         return None
@@ -211,6 +315,18 @@ class SchedulerDrainTests(unittest.TestCase):
             self.assertEqual(self.scheduler._pending_dispatches, set())
             self.assertEqual(self.scheduler._cancel_events, {})
             self.assertEqual(self.scheduler._active_dispatch_roles, {})
+            self.assertEqual(self.scheduler._inflight_claims, 0)
+        conn = sqlite3.connect(str(self.store.db_path))
+        try:
+            rows = conn.execute(
+                "SELECT status, reason_code, summary FROM dispatches"
+            ).fetchall()
+        finally:
+            conn.close()
+        self.assertEqual(len(rows), 1)
+        self.assertNotEqual(rows[0][0], "running")
+        self.assertEqual(rows[0][1], "worker_thread_start_failed")
+        self.assertIn("Failed to start worker thread", rows[0][2])
         self.assertEqual(self.scheduler.active_work_counts()["workers"], 0)
         self.scheduler.begin_drain(reason="upgrade", reload=True)
         try:
@@ -218,6 +334,171 @@ class SchedulerDrainTests(unittest.TestCase):
         finally:
             self.scheduler.cancel_drain()
         self.assertIsNotNone(self.store.get_run_detail(run["taskRef"]))
+
+    def test_claim_reservation_blocks_drain_across_db_claim_to_pending_window(self) -> None:
+        run = self.store.create_run(
+            project_id=self.project["project_id"],
+            title="inflight reservation",
+            cards=_consult_cards("card-1"),
+            artifact_type="consult",
+        )
+        claim_entered = threading.Event()
+        claim_release = threading.Event()
+        original_claim = self.store.claim_next_dispatch
+        errors: list[Exception] = []
+
+        def blocking_claim(**kwargs):
+            job = original_claim(**kwargs)
+            if job is not None:
+                claim_entered.set()
+                claim_release.wait(timeout=3.0)
+            return job
+
+        def dispatch_thread() -> None:
+            try:
+                self.scheduler._dispatch_available()
+            except Exception as exc:
+                errors.append(exc)
+
+        self.store.claim_next_dispatch = blocking_claim  # type: ignore[method-assign]
+        th = threading.Thread(target=dispatch_thread, daemon=True)
+        try:
+            th.start()
+            self.assertTrue(claim_entered.wait(timeout=2.0))
+            # DB claim already inserted, but scheduler has not yet registered pending dispatch.
+            self.assertEqual(self.scheduler._pending_dispatches, set())
+            self.assertEqual(self.scheduler._inflight_claims, 1)
+            self.assertEqual(self.scheduler.active_work_counts()["workers"], 1)
+            self.scheduler.begin_drain(reason="upgrade", reload=True)
+            self.assertFalse(self.scheduler.wait_until_drained(timeout=0.05))
+            claim_release.set()
+            self.assertTrue(self.worker_entered.wait(timeout=2.0))
+            self.assertEqual(self.scheduler._inflight_claims, 0)
+            self.assertEqual(self.scheduler.active_work_counts()["workers"], 1)
+            self.assertFalse(self.scheduler.wait_until_drained(timeout=0.05))
+            self.worker_release.set()
+            self.assertTrue(self.scheduler.wait_until_drained(timeout=2.0))
+            th.join(timeout=2.0)
+            self.assertEqual(errors, [])
+            self.assertEqual(self.scheduler.active_work_counts()["workers"], 0)
+            self.assertIsNotNone(self.store.get_run_detail(run["taskRef"]))
+        finally:
+            claim_release.set()
+            self.worker_release.set()
+            self.scheduler.cancel_drain()
+            th.join(timeout=2.0)
+            self.store.claim_next_dispatch = original_claim  # type: ignore[method-assign]
+
+    def test_start_paused_blocks_claim_and_unclaimable_failure_until_resumed(self) -> None:
+        paused = DispatchScheduler(
+            store=self.store,
+            runtime=_Runtime(),
+            data_root=self.root / "data",
+            quota_bridge=QuotaAndModelBridge(),
+            clis={"codex": HostCliInfo(role="codex", configured=True, exe="fake", status="ready")},
+            worker_runner=lambda cli, **kwargs: _completed_outcome(),
+            max_concurrency=1,
+            start_paused=True,
+        )
+        self.addCleanup(paused.stop)
+        self.assertTrue(paused.is_admission_paused())
+        with patch.object(
+            self.store,
+            "fail_unclaimable_tasks",
+            side_effect=AssertionError("fail_unclaimable_tasks must not run while admission is paused"),
+        ), patch.object(
+            self.store,
+            "claim_next_dispatch",
+            side_effect=AssertionError("claim_next_dispatch must not run while admission is paused"),
+        ):
+            paused._dispatch_available()
+        self.assertTrue(paused.is_admission_paused())
+        paused.resume_admission()
+        self.assertFalse(paused.is_admission_paused())
+
+    def test_manual_and_cli_review_rejected_while_draining_but_turbo_auto_allowed(self) -> None:
+        detail = _ready_run_for_review(self.store, self.project["project_id"])
+        ref = detail["taskRef"]
+        self.scheduler._review_runner = lambda detail_arg, repo_path, clis, **kw: _review_pass(detail_arg)
+        self.scheduler.begin_drain(reason="upgrade", reload=True)
+        try:
+            for triggered_by in ("manual", "cli"):
+                with self.subTest(triggered_by=triggered_by):
+                    with self.assertRaises(StoreError) as ctx:
+                        self.scheduler.run_review_for_task(ref, mode="committee", triggered_by=triggered_by)
+                    self.assertEqual(ctx.exception.code, "daemon_draining")
+                    self.assertEqual(ctx.exception.status, 409)
+                    self.assertIn("暂不接受新的手动审查", ctx.exception.message)
+            result = self.scheduler.run_review_for_task(ref, mode="committee", triggered_by="turbo_auto_gate")
+            self.assertEqual(result.get("verdict"), "pass")
+        finally:
+            self.scheduler.cancel_drain()
+
+    def test_deferred_turbo_start_failure_requeues_retries_bounded_and_notifies_drain(self) -> None:
+        ref = "TASK-TURBO-RETRY"
+        with self.scheduler._review_locks_guard:
+            self.scheduler._turbo_resume_refs.add(ref)
+        original_thread = threading.Thread
+
+        class StartFailingThread(original_thread):
+            def start(self) -> None:
+                raise RuntimeError("cannot start turbo lane")
+
+        with patch("teamupd.scheduler.threading.Thread", StartFailingThread):
+            self.scheduler._drain_deferred_turbo_accepts()
+            with self.scheduler._review_locks_guard:
+                self.assertIn(ref, self.scheduler._turbo_resume_refs)
+                self.assertEqual(self.scheduler._turbo_resume_threads, {})
+                self.assertEqual(self.scheduler._turbo_resume_retry_counts.get(ref), 1)
+            self.scheduler._drain_deferred_turbo_accepts()
+            with self.scheduler._review_locks_guard:
+                self.assertIn(ref, self.scheduler._turbo_resume_refs)
+                self.assertEqual(self.scheduler._turbo_resume_retry_counts.get(ref), 2)
+            self.scheduler.begin_drain(reason="upgrade", reload=True)
+            waiter_out: list[bool] = []
+            waiter = original_thread(
+                target=lambda: waiter_out.append(self.scheduler.wait_until_drained(timeout=2.0)),
+                daemon=True,
+            )
+            waiter.start()
+            time.sleep(0.05)
+            self.assertEqual(waiter_out, [])
+            self.scheduler._drain_deferred_turbo_accepts()
+            waiter.join(timeout=2.0)
+            self.assertEqual(waiter_out, [True])
+            with self.scheduler._review_locks_guard:
+                self.assertNotIn(ref, self.scheduler._turbo_resume_refs)
+                self.assertEqual(self.scheduler._turbo_resume_threads, {})
+                self.assertNotIn(ref, self.scheduler._turbo_resume_retry_counts)
+            self.scheduler.cancel_drain()
+        self.assertEqual(self.scheduler.active_work_counts()["turboMerges"], 0)
+
+    def test_deferred_turbo_start_failure_then_success_runs_continuation(self) -> None:
+        ref = "TASK-TURBO-RESUME-OK"
+        with self.scheduler._review_locks_guard:
+            self.scheduler._turbo_resume_refs.add(ref)
+        original_thread = threading.Thread
+        fail_once = {"armed": True}
+
+        class FailFirstThread(original_thread):
+            def start(self) -> None:
+                if fail_once["armed"]:
+                    fail_once["armed"] = False
+                    raise RuntimeError("transient start failure")
+                super().start()
+
+        with patch("teamupd.scheduler.threading.Thread", FailFirstThread):
+            self.scheduler._drain_deferred_turbo_accepts()
+            with self.scheduler._review_locks_guard:
+                self.assertIn(ref, self.scheduler._turbo_resume_refs)
+            self.scheduler._drain_deferred_turbo_accepts()
+        self.assertTrue(
+            _wait_for(
+                lambda: not self.scheduler._turbo_resume_threads
+                and ref not in self.scheduler._turbo_resume_refs,
+                timeout=2.0,
+            )
+        )
 
 
 class DrainHttpTests(unittest.TestCase):
@@ -516,13 +797,10 @@ class DrainHttpTests(unittest.TestCase):
         caps = self.app.build_status_card()["capabilities"]["gracefulReload"]
         self.assertFalse(caps["rollbackSnapshot"])
 
-        snapshot = self.data_root / "releases" / "last-good"
-        package = snapshot / "src" / "teamupd"
-        package.mkdir(parents=True)
-        (package / "__init__.py").write_text("VERSION = 'stable'\n", encoding="utf-8")
-        (snapshot / "scripts").mkdir(parents=True)
-        (snapshot / "scripts" / "teamup_cli.py").write_text("# cli\n", encoding="utf-8")
-        (snapshot / "manifest.json").write_text("{}\n", encoding="utf-8")
+        snapshot = _write_valid_snapshot(self.data_root, version="stable", commit_sha="abc123")
+        for relative in REQUIRED_SNAPSHOT_FILES:
+            self.assertTrue((snapshot / relative).is_file())
+        self.assertTrue(validate_snapshot_dir(self.data_root, snapshot))
         write_release_state(
             self.data_root,
             {
@@ -545,13 +823,8 @@ class DrainHttpTests(unittest.TestCase):
         self.assertTrue(caps["rollbackSnapshot"])
 
     def test_rollback_status_snapshot_and_capabilities_are_exposed(self) -> None:
-        snapshot = self.data_root / "releases" / "last-good"
-        package = snapshot / "src" / "teamupd"
-        package.mkdir(parents=True)
-        (package / "__init__.py").write_text("VERSION = 'stable'\n", encoding="utf-8")
-        (snapshot / "scripts").mkdir(parents=True)
-        (snapshot / "scripts" / "teamup_cli.py").write_text("# cli\n", encoding="utf-8")
-        (snapshot / "manifest.json").write_text("{}\n", encoding="utf-8")
+        snapshot = _write_valid_snapshot(self.data_root, version="stable", commit_sha="abc123")
+        self.assertTrue(validate_snapshot_dir(self.data_root, snapshot))
         write_release_state(
             self.data_root,
             {
@@ -586,6 +859,721 @@ class DrainHttpTests(unittest.TestCase):
                 "pathSync": {"synced": True, "source": "login_shell", "addedCount": 2},
             },
         )
+
+    def test_cancel_a_then_immediate_start_b_old_coordinator_cannot_interfere(self) -> None:
+        blocker = threading.Event()
+        held = threading.Thread(target=blocker.wait, daemon=True)
+        held.start()
+        self.addCleanup(held.join, 1.0)
+        self.addCleanup(blocker.set)
+        self.scheduler._active_threads["held-a"] = held
+
+        old_entered = threading.Event()
+        old_release = threading.Event()
+        original_wait = self.scheduler.wait_until_drained
+        wait_calls = {"n": 0}
+
+        def gated_wait(timeout=None, *, extra_active_fn=None):
+            wait_calls["n"] += 1
+            if wait_calls["n"] == 1:
+                old_entered.set()
+                old_release.wait(timeout=5.0)
+                return False
+            return original_wait(timeout, extra_active_fn=extra_active_fn)
+
+        self.scheduler.wait_until_drained = gated_wait  # type: ignore[method-assign]
+        try:
+            status, first = self._request(
+                "POST", "/api/ops/drain", {"action": "start", "reload": True, "timeoutSeconds": 5}
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(first["state"], "draining")
+            self.assertTrue(old_entered.wait(timeout=2.0))
+            coord_a = self.app._drain_coordinator
+            gen_a = self.app._drain_gen
+            self.assertIsNotNone(coord_a)
+
+            status, cancelled = self._request("POST", "/api/ops/drain", {"action": "cancel"})
+            self.assertEqual(status, 200)
+            self.assertEqual(cancelled["state"], "idle")
+            self.assertGreater(self.app._drain_gen, gen_a)
+
+            status, second = self._request(
+                "POST", "/api/ops/drain", {"action": "start", "reload": True, "timeoutSeconds": 5}
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(second["state"], "draining")
+            self.assertTrue(_wait_for(lambda: wait_calls["n"] == 2, timeout=2.0))
+            coord_b = self.app._drain_coordinator
+            gen_b = self.app._drain_gen
+            self.assertIsNotNone(coord_b)
+            self.assertIsNot(coord_b, coord_a)
+            self.assertGreater(gen_b, gen_a)
+
+            old_release.set()
+            self.assertTrue(_wait_for(lambda: coord_a is not None and not coord_a.is_alive(), timeout=2.0))
+            self.assertEqual(self.app._drain_gen, gen_b)
+            self.assertIs(self.app._drain_coordinator, coord_b)
+            self.assertTrue(self.scheduler.is_draining())
+            self.assertEqual(self.app._upgrade_state, "idle")
+            self.assertEqual(self.reload_calls, [])
+
+            blocker.set()
+            self.assertTrue(self.reload_called.wait(timeout=3.0))
+            self.assertEqual(len(self.reload_calls), 1)
+            self.assertEqual(self.reload_calls[0]["state"], "reloading")
+            self.assertEqual(self.reload_calls[0]["active"]["total"], 0)
+        finally:
+            old_release.set()
+            self.scheduler.wait_until_drained = original_wait  # type: ignore[method-assign]
+            blocker.set()
+
+    def test_manual_review_and_kimi_renewal_rejected_during_drain_and_refresh_skips(self) -> None:
+        detail = _ready_run_for_review(self.store, self.project["project_id"])
+        ref = detail["taskRef"]
+        blocker = threading.Event()
+        held = threading.Thread(target=blocker.wait, daemon=True)
+        held.start()
+        self.addCleanup(held.join, 1.0)
+        self.addCleanup(blocker.set)
+        self.scheduler._active_threads["held-drain"] = held
+
+        status, _ = self._request(
+            "POST", "/api/ops/drain", {"action": "start", "reload": True, "timeoutSeconds": 5}
+        )
+        self.assertEqual(status, 200)
+        try:
+            with self.assertRaises(StoreError) as ctx:
+                self.scheduler.run_review_for_task(ref, mode="committee", triggered_by="manual")
+            self.assertEqual(ctx.exception.code, "daemon_draining")
+            self.assertEqual(ctx.exception.status, 409)
+
+            status, review_err = self._request(
+                "POST", "/api/reviews/run", {"task_ref": ref, "mode": "committee"}
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(review_err["code"], "daemon_draining")
+            self.assertIn("暂不接受新的手动审查", review_err["error"])
+
+            status, kimi_err = self._request(
+                "POST", "/api/ops/credential-dialog", {"role": "kimicode", "mode": "renew", "poolId": "pool-1"}
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(kimi_err["ok"], False)
+            self.assertEqual(kimi_err["code"], "daemon_draining")
+            self.assertEqual(kimi_err["error"], "守护进程正在排空换版，暂不接受新的凭据续期")
+            self.assertEqual(self.app.kimi_renewal.handle_post_calls, [])
+
+            with patch.object(
+                self.app.quota_bridge,
+                "get_quota_pools_with_meta",
+                return_value=({"ok": True, "pools": {}}, {}),
+            ):
+                status, refresh_body = self._request(
+                    "POST", "/api/quota-pools/refresh", {"roles": ["kimicode"]}
+                )
+            self.assertEqual(status, 200)
+            self.assertTrue(refresh_body["ok"])
+            self.assertEqual(self.app.kimi_renewal.maybe_auto_calls, [])
+            self.assertEqual(self.app._kimi_admitted_ops, 0)
+
+            status, cancelled = self._request("POST", "/api/ops/drain", {"action": "cancel"})
+            self.assertEqual(status, 200)
+            self.assertEqual(cancelled["state"], "idle")
+        finally:
+            self.scheduler.cancel_drain()
+            blocker.set()
+
+        observed: list[int] = []
+
+        def maybe_auto_hook(data, **kwargs):
+            observed.append(self.app._kimi_admitted_ops)
+            observed.append(self.app.kimi_active())
+            return None
+
+        self.app.kimi_renewal.maybe_auto_hook = maybe_auto_hook
+        try:
+            with patch.object(
+                self.app.quota_bridge,
+                "get_quota_pools_with_meta",
+                return_value=({"ok": True, "pools": {}}, {}),
+            ):
+                status, _ = self._request("POST", "/api/quota-pools/refresh", {"roles": ["kimicode"]})
+            self.assertEqual(status, 200)
+        finally:
+            self.app.kimi_renewal.maybe_auto_hook = None
+        self.assertEqual(observed, [1, 1])
+        self.assertEqual(self.app._kimi_admitted_ops, 0)
+
+    def test_kimi_admitted_operation_blocks_zero_active_reload_until_complete(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocking_post(body, current_pool, rejected_401_digest):
+            entered.set()
+            release.wait(timeout=5.0)
+            return 200, {"ok": True, "state": "idle"}
+
+        self.app.kimi_renewal.handle_post_hook = blocking_post
+        result: list[tuple[int, dict]] = []
+        post_thread = threading.Thread(
+            target=lambda: result.append(
+                self._request(
+                    "POST", "/api/ops/credential-dialog", {"role": "kimicode", "mode": "renew"}
+                )
+            ),
+            daemon=True,
+        )
+        try:
+            post_thread.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            self.assertEqual(self.app.kimi_active(), 1)
+            status, draining = self._request(
+                "POST", "/api/ops/drain", {"action": "start", "reload": True, "timeoutSeconds": 5}
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(draining["state"], "draining")
+            time.sleep(0.15)
+            self.assertEqual(self.reload_calls, [])
+            self.assertEqual(self.app.kimi_active(), 1)
+            release.set()
+            post_thread.join(timeout=3.0)
+            self.assertEqual(len(result), 1)
+            self.assertEqual(result[0][0], 200)
+            self.assertTrue(self.reload_called.wait(timeout=3.0))
+            self.assertEqual(len(self.reload_calls), 1)
+            self.assertEqual(self.reload_calls[0]["active"]["total"], 0)
+            self.assertEqual(self.app._kimi_admitted_ops, 0)
+        finally:
+            release.set()
+            self.app.kimi_renewal.handle_post_hook = None
+            post_thread.join(timeout=2.0)
+            self.scheduler.cancel_drain()
+
+    def test_inflight_manual_review_blocks_zero_active_reload_until_complete(self) -> None:
+        detail = _ready_run_for_review(self.store, self.project["project_id"])
+        ref = detail["taskRef"]
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocking_review(detail_arg, repo_path, clis, **kwargs):
+            entered.set()
+            release.wait(timeout=5.0)
+            return _review_pass(detail_arg)
+
+        original_runner = self.scheduler._review_runner
+        self.scheduler._review_runner = blocking_review
+        review_result: list[dict] = []
+        review_thread = threading.Thread(
+            target=lambda: review_result.append(
+                self.scheduler.run_review_for_task(ref, mode="committee", triggered_by="manual")
+            ),
+            daemon=True,
+        )
+        try:
+            review_thread.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            self.assertEqual(self.scheduler.active_work_counts()["reviews"], 1)
+            status, draining = self._request(
+                "POST", "/api/ops/drain", {"action": "start", "reload": True, "timeoutSeconds": 5}
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(draining["state"], "draining")
+            time.sleep(0.15)
+            self.assertEqual(self.reload_calls, [])
+            release.set()
+            review_thread.join(timeout=3.0)
+            self.assertEqual(len(review_result), 1)
+            self.assertEqual(review_result[0].get("verdict"), "pass")
+            self.assertTrue(self.reload_called.wait(timeout=3.0))
+            self.assertEqual(len(self.reload_calls), 1)
+            self.assertEqual(self.reload_calls[0]["active"]["total"], 0)
+        finally:
+            release.set()
+            self.scheduler._review_runner = original_runner
+            review_thread.join(timeout=2.0)
+            self.scheduler.cancel_drain()
+
+    def test_zero_active_reload_boundary_manual_review_race_is_registered_or_409(self) -> None:
+        original_runner = self.scheduler._review_runner
+        try:
+            for idx in range(3):
+                self.reload_calls.clear()
+                self.reload_called.clear()
+                detail = _ready_run_for_review(self.store, self.project["project_id"], card_id=f"card-race-{idx}")
+                ref = detail["taskRef"]
+                entered = threading.Event()
+                release = threading.Event()
+
+                def blocking_review(detail_arg, repo_path, clis, **kwargs):
+                    entered.set()
+                    release.wait(timeout=5.0)
+                    return _review_pass(detail_arg)
+
+                self.scheduler._review_runner = blocking_review
+                barrier = threading.Barrier(2)
+                review_out: list[tuple[str, object]] = []
+
+                def run_review():
+                    barrier.wait(timeout=3.0)
+                    try:
+                        review_out.append(
+                            ("ok", self.scheduler.run_review_for_task(ref, mode="committee", triggered_by="manual"))
+                        )
+                    except StoreError as exc:
+                        review_out.append(("store_error", exc))
+
+                drain_out: list[tuple[int, dict]] = []
+
+                def run_drain():
+                    barrier.wait(timeout=3.0)
+                    drain_out.append(
+                        self._request(
+                            "POST", "/api/ops/drain", {"action": "start", "reload": True, "timeoutSeconds": 5}
+                        )
+                    )
+
+                rt = threading.Thread(target=run_review, daemon=True)
+                dt = threading.Thread(target=run_drain, daemon=True)
+                rt.start()
+                dt.start()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not entered.is_set() and not review_out:
+                    time.sleep(0.01)
+                if entered.is_set():
+                    # Review was admitted first: drain must wait for it.
+                    time.sleep(0.1)
+                    self.assertEqual(self.reload_calls, [])
+                    release.set()
+                rt.join(timeout=3.0)
+                dt.join(timeout=3.0)
+                release.set()
+                self.assertEqual(len(drain_out), 1)
+                self.assertEqual(drain_out[0][0], 200)
+                self.assertEqual(len(review_out), 1)
+                kind, outcome = review_out[0]
+                if kind == "store_error":
+                    self.assertIsInstance(outcome, StoreError)
+                    self.assertEqual(outcome.code, "daemon_draining")
+                    self.assertEqual(outcome.status, 409)
+                else:
+                    self.assertEqual(kind, "ok")
+                    self.assertEqual(outcome.get("verdict"), "pass")
+                self.assertTrue(self.reload_called.wait(timeout=3.0))
+                self.assertEqual(len(self.reload_calls), 1)
+                self.assertEqual(self.reload_calls[0]["active"]["total"], 0)
+                with self.app._drain_reload_lock:
+                    self.app._upgrade_state = "idle"
+                    self.app._upgrade_reason = ""
+                self.scheduler.cancel_drain()
+        finally:
+            self.scheduler._review_runner = original_runner
+
+
+class SupervisedBootHttpTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.data_root = self.root / "data"
+        self.repo_root = _write_repo_runtime(self.root / "repo")
+        self.store = TeamUpStore(self.data_root / "teamup.sqlite3")
+        self.worker_entered = threading.Event()
+        self.worker_release = threading.Event()
+
+        def worker(cli, **kwargs):
+            self.worker_entered.set()
+            self.worker_release.wait(timeout=5.0)
+            return _completed_outcome()
+
+        self.scheduler = DispatchScheduler(
+            store=self.store,
+            runtime=_Runtime(),
+            data_root=self.data_root,
+            quota_bridge=QuotaAndModelBridge(),
+            clis={"codex": HostCliInfo(role="codex", configured=True, exe="fake", status="ready")},
+            worker_runner=worker,
+            max_concurrency=1,
+            start_paused=True,
+        )
+        self.addCleanup(self.scheduler.stop)
+        self.addCleanup(self.worker_release.set)
+        self.on_reload_calls: list[int] = []
+
+        def on_reload_accept() -> str | None:
+            self.on_reload_calls.append(1)
+            self.scheduler.resume_admission()
+            record_healthy_release(
+                self.data_root,
+                self.repo_root,
+                version="0.7.0",
+                deployment_id="dep-test",
+                commit_sha="abc123def456",
+            )
+            return None
+
+        self.app = TeamUpApp(
+            store=self.store,
+            runtime=_Runtime(),
+            scheduler=self.scheduler,
+            quota_bridge=QuotaAndModelBridge(),
+            static_dir=ROOT / "window" / "kimi_vendor",
+            port=0,
+            enable_local_lead_cli=False,
+            kimi_renewal_manager=_KimiRenewal(),
+            data_root=self.data_root,
+            repo_root=self.root,
+            supervised_boot=True,
+            on_reload_accept=on_reload_accept,
+        )
+        self.addCleanup(self.app.kimi_renewal.stop)
+        self.httpd = TeamUpHTTPServer(("127.0.0.1", 0), self.app)
+        self.port = int(self.httpd.server_address[1])
+        self.app.port = self.port
+        self.server_thread = threading.Thread(
+            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
+        self.server_thread.start()
+        self.addCleanup(self._stop_server)
+        self.project = self.store.create_project(name="supervised", workspace_path=str(self.root))
+
+    def _stop_server(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.server_thread.join(timeout=3.0)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        *,
+        origin: str | None = None,
+    ) -> tuple[int, dict]:
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5.0)
+        headers = {
+            "Content-Type": "application/json",
+            "Origin": origin or f"http://127.0.0.1:{self.port}",
+        }
+        try:
+            connection.request(
+                method,
+                path,
+                body=json.dumps(body).encode("utf-8") if body is not None else None,
+                headers=headers,
+            )
+            response = connection.getresponse()
+            raw = response.read()
+            return int(response.status), json.loads(raw.decode("utf-8")) if raw else {}
+        finally:
+            connection.close()
+
+    def test_supervised_boot_waits_for_reload_accept_then_claims_and_records_snapshot(self) -> None:
+        run = self.store.create_run(
+            project_id=self.project["project_id"],
+            title="supervised boot",
+            cards=_consult_cards("card-1"),
+            artifact_type="consult",
+        )
+        self.assertFalse(self.app._reload_accepted)
+        self.assertTrue(self.scheduler.is_admission_paused())
+        self.scheduler._dispatch_available()
+        self.assertFalse(self.worker_entered.is_set())
+        self.assertEqual(self.store.get_run_detail(run["taskRef"])["cards"][0]["status"], "queued")
+        self.assertIsNone(read_release_state(self.data_root).get("lastGood"))
+
+        status, upgrade = self._request("GET", "/api/ops/upgrade-status")
+        self.assertEqual(status, 200)
+        self.assertEqual(upgrade["state"], "idle")
+        self.assertFalse(upgrade["supervisedAccepted"])
+        self.assertEqual(upgrade["snapshotError"], "")
+
+        status, mismatch = self._request(
+            "POST", "/api/ops/reload-accept", {"expectedPid": os.getpid() + 1}
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(mismatch["code"], "pid_mismatch")
+        self.assertTrue(self.scheduler.is_admission_paused())
+        self.assertEqual(self.on_reload_calls, [])
+        self.assertIsNone(read_release_state(self.data_root).get("lastGood"))
+
+        status, accepted = self._request(
+            "POST", "/api/ops/reload-accept", {"expectedPid": os.getpid()}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(accepted["ok"])
+        self.assertTrue(accepted["accepted"])
+        self.assertEqual(accepted["pid"], os.getpid())
+        self.assertEqual(accepted["snapshotError"], "")
+        self.assertFalse(self.scheduler.is_admission_paused())
+        self.assertEqual(self.on_reload_calls, [1])
+        state = read_release_state(self.data_root)
+        self.assertIsNotNone(state.get("lastGood"))
+        snapshot_dir = Path(str(state["lastGood"]["snapshotDir"]))
+        self.assertTrue(validate_snapshot_dir(self.data_root, snapshot_dir))
+
+        status, after = self._request("GET", "/api/ops/upgrade-status")
+        self.assertEqual(status, 200)
+        self.assertTrue(after["supervisedAccepted"])
+        self.assertEqual(after["snapshotError"], "")
+
+        status, accepted_again = self._request("POST", "/api/ops/reload-accept", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(accepted_again["ok"])
+        self.assertTrue(accepted_again["accepted"])
+
+        self.scheduler._dispatch_available()
+        self.assertTrue(self.worker_entered.wait(timeout=2.0))
+        self.worker_release.set()
+        self.assertTrue(
+            _wait_for(
+                lambda: self.store.get_run_detail(run["taskRef"])["cards"][0]["status"] == "passed",
+                timeout=2.0,
+            )
+        )
+        self.assertTrue(_wait_for(lambda: self.scheduler.active_work_counts()["total"] == 0))
+
+    def test_reload_accept_reports_snapshot_error_and_clears_it(self) -> None:
+        self.app._on_reload_accept = lambda: "snapshot failed: disk full"
+        status, payload = self._request("POST", "/api/ops/reload-accept", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["snapshotError"], "snapshot failed: disk full")
+        status, upgrade = self._request("GET", "/api/ops/upgrade-status")
+        self.assertEqual(status, 200)
+        self.assertEqual(upgrade["snapshotError"], "snapshot failed: disk full")
+        self.assertTrue(upgrade["supervisedAccepted"])
+
+        self.app._on_reload_accept = lambda: ""
+        status, payload_ok = self._request("POST", "/api/ops/reload-accept", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload_ok["snapshotError"], "")
+        status, upgrade_ok = self._request("GET", "/api/ops/upgrade-status")
+        self.assertEqual(upgrade_ok["snapshotError"], "")
+
+
+class DaemonStartupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def test_run_daemon_normalizes_relative_data_dir_before_mutex_db_and_app(self) -> None:
+        captured: dict[str, object] = {}
+        original_cwd = os.getcwd()
+
+        class FakeScheduler:
+            def __init__(self, **kwargs):
+                captured["scheduler_kwargs"] = kwargs
+
+            def start(self) -> None:
+                captured["scheduler_started"] = True
+
+            def stop(self, timeout: float = 5.0) -> None:
+                return None
+
+            def wake(self) -> None:
+                return None
+
+        class FakeKimi:
+            def stop(self, timeout: float = 5.0) -> None:
+                return None
+
+        class FakeApp:
+            def __init__(self, **kwargs):
+                captured["app_kwargs"] = kwargs
+                self.kimi_renewal = FakeKimi()
+
+            def set_snapshot_error(self, err: str) -> None:
+                captured.setdefault("snapshot_errors", []).append(err)
+
+        class FakeServer:
+            def __init__(self, addr, app):
+                self.app = app
+
+            def serve_forever(self, *args, **kwargs) -> None:
+                return None
+
+            def shutdown(self) -> None:
+                return None
+
+            def server_close(self) -> None:
+                return None
+
+        class FakeSoundNotifier:
+            @classmethod
+            def from_env(cls):
+                return None
+
+        def fake_mutex(name: str = "Local", *, lock_dir=None):
+            captured["lock_dir"] = lock_dir
+            return None
+
+        os.chdir(self.root)
+        try:
+            with (
+                patch.dict(os.environ, {"TEAMUP_SUPERVISED_BOOT": "", "TEAMUP_ROLLBACK_ACTIVE": ""}),
+                patch.object(daemon_module, "DispatchScheduler", FakeScheduler),
+                patch.object(daemon_module, "TeamUpApp", FakeApp),
+                patch.object(daemon_module, "TeamUpHTTPServer", FakeServer),
+                patch.object(daemon_module, "_acquire_single_instance_mutex", side_effect=fake_mutex),
+                patch.object(daemon_module, "_find_latest_legacy_workbench_db", return_value=None),
+                patch.object(daemon_module, "sync_login_path", return_value={}),
+                patch.object(daemon_module, "SystemSoundNotifier", FakeSoundNotifier),
+                patch.object(daemon_module.signal, "signal", return_value=None),
+            ):
+                rc = daemon_module.run_daemon(
+                    data_root=Path("rel-data"),
+                    port=0,
+                    skip_mutex=False,
+                    skip_session_publish=True,
+                )
+        finally:
+            os.chdir(original_cwd)
+
+        expected = (self.root / "rel-data").resolve()
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["lock_dir"], expected)
+        app_kwargs = captured["app_kwargs"]
+        self.assertEqual(app_kwargs["data_root"], expected)
+        self.assertTrue(Path(app_kwargs["data_root"]).is_absolute())
+        self.assertEqual(captured["scheduler_kwargs"]["data_root"], expected)
+        self.assertTrue((expected / "teamup.sqlite3").is_file())
+        self.assertTrue((expected / "logs").is_dir())
+
+    def test_run_daemon_supervised_boot_pauses_and_reload_accept_records_snapshot(self) -> None:
+        captured: dict[str, object] = {}
+        scheduler_instances: list[object] = []
+        app_instances: list[object] = []
+
+        class FakeScheduler:
+            def __init__(self, **kwargs):
+                captured["scheduler_kwargs"] = kwargs
+                self.resume_calls = 0
+                scheduler_instances.append(self)
+
+            def start(self) -> None:
+                captured["scheduler_started"] = True
+
+            def stop(self, timeout: float = 5.0) -> None:
+                return None
+
+            def wake(self) -> None:
+                return None
+
+            def resume_admission(self) -> None:
+                self.resume_calls += 1
+
+        class FakeKimi:
+            def stop(self, timeout: float = 5.0) -> None:
+                return None
+
+        class FakeApp:
+            def __init__(self, **kwargs):
+                captured["app_kwargs"] = kwargs
+                self.snapshot_errors: list[str] = []
+                self.kimi_renewal = FakeKimi()
+                app_instances.append(self)
+
+            def set_snapshot_error(self, err: str) -> None:
+                self.snapshot_errors.append(err)
+
+        class FakeServer:
+            def __init__(self, addr, app):
+                self.app = app
+
+            def serve_forever(self, *args, **kwargs) -> None:
+                return None
+
+            def shutdown(self) -> None:
+                return None
+
+            def server_close(self) -> None:
+                return None
+
+        class FakeSoundNotifier:
+            @classmethod
+            def from_env(cls):
+                return None
+
+        release_calls: list[tuple[tuple, dict]] = []
+
+        def fake_record(*args, **kwargs):
+            release_calls.append((args, kwargs))
+            return {"lastGood": {"version": "0.7.0"}}
+
+        with (
+            patch.dict(os.environ, {"TEAMUP_SUPERVISED_BOOT": "true", "TEAMUP_ROLLBACK_ACTIVE": ""}),
+            patch.object(daemon_module, "DispatchScheduler", FakeScheduler),
+            patch.object(daemon_module, "TeamUpApp", FakeApp),
+            patch.object(daemon_module, "TeamUpHTTPServer", FakeServer),
+            patch.object(daemon_module, "_publish_cli_session_and_shim", return_value=None),
+            patch.object(daemon_module, "cli_session_dir", return_value=self.root / "session"),
+            patch.object(daemon_module, "_find_latest_legacy_workbench_db", return_value=None),
+            patch.object(daemon_module, "sync_login_path", return_value={}),
+            patch.object(daemon_module, "SystemSoundNotifier", FakeSoundNotifier),
+            patch.object(daemon_module, "record_healthy_release", side_effect=fake_record),
+            patch.object(daemon_module, "resolve_git_head_sha", return_value="abc123def456"),
+            patch.object(daemon_module.signal, "signal", return_value=None),
+        ):
+            rc = daemon_module.run_daemon(
+                data_root=self.root / "sup-data",
+                port=0,
+                skip_mutex=True,
+                skip_session_publish=False,
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(captured["scheduler_kwargs"]["start_paused"])
+        self.assertTrue(captured["app_kwargs"]["supervised_boot"])
+        callback = captured["app_kwargs"]["on_reload_accept"]
+        self.assertTrue(callable(callback))
+        time.sleep(0.05)
+        self.assertEqual(release_calls, [])
+
+        with (
+            patch.object(daemon_module, "record_healthy_release", side_effect=fake_record),
+            patch.object(daemon_module, "resolve_git_head_sha", return_value="abc123def456"),
+        ):
+            self.assertIsNone(callback())
+        self.assertEqual(scheduler_instances[0].resume_calls, 1)
+        self.assertEqual(len(release_calls), 1)
+        self.assertEqual(app_instances[0].snapshot_errors, [""])
+
+        stderr_buf = io.StringIO()
+        with (
+            patch.object(
+                daemon_module,
+                "record_healthy_release",
+                side_effect=RuntimeError("disk full"),
+            ),
+            redirect_stderr(stderr_buf),
+        ):
+            returned = callback()
+        self.assertEqual(returned, "disk full")
+        self.assertIn("[teamupd] release snapshot failed: disk full", stderr_buf.getvalue())
+        self.assertEqual(app_instances[0].snapshot_errors[-1], "disk full")
+
+    def test_sighup_pipe_dispatches_multiple_triggers_and_exits_cleanly(self) -> None:
+        calls: list[int] = []
+
+        def on_sighup() -> None:
+            calls.append(len(calls) + 1)
+
+        read_fd, write_fd, listener = daemon_module._start_sighup_pipe_listener(on_sighup)
+        try:
+            handler = daemon_module._make_sighup_signal_handler(write_fd)
+            with patch.object(
+                daemon_module.threading,
+                "Thread",
+                side_effect=AssertionError("signal handler must not create threads"),
+            ):
+                for _ in range(3):
+                    handler(None, None)
+            self.assertTrue(_wait_for(lambda: len(calls) == 3, timeout=2.0))
+            self.assertTrue(listener.is_alive())
+        finally:
+            daemon_module._stop_sighup_pipe(read_fd, write_fd, listener)
+        self.assertFalse(listener.is_alive())
 
 
 if __name__ == "__main__":

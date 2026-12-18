@@ -287,7 +287,7 @@ class EnvSyncTests(unittest.TestCase):
 class SnapshotTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
-        self.base = Path(self.temporary.name)
+        self.base = Path(self.temporary.name).resolve()
         self.data = self.base / "data"
         self.repo = self.base / "repo"
         for relative in reloader.RUNTIME_SUBPATHS:
@@ -298,6 +298,13 @@ class SnapshotTests(unittest.TestCase):
         package.mkdir(parents=True, exist_ok=True)
         (package / "__init__.py").write_text("VERSION = '1.2.3'\n", encoding="utf-8")
         (self.repo / "scripts" / "teamup_cli.py").write_text("# test cli\n", encoding="utf-8")
+        for relative in reloader.REQUIRED_SNAPSHOT_FILES:
+            if relative == Path("manifest.json"):
+                continue
+            path = self.repo / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                path.write_text("runtime\n", encoding="utf-8")
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -440,7 +447,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertNotIn("rollbackActive", returned["upgrade"])
         self.assertNotIn("reason", returned["upgrade"])
 
-    def test_intermediate_reparse_point_is_not_copied(self) -> None:
+    def test_intermediate_reparse_point_aborts_snapshot_creation(self) -> None:
         secret = self.repo / "window" / "kimi_vendor" / "secret.txt"
         secret.write_text("must not escape", encoding="utf-8")
         original = reloader._is_reparse_point
@@ -450,12 +457,11 @@ class SnapshotTests(unittest.TestCase):
             return True if Path(path) == blocked else original(path)
 
         with patch.object(reloader, "_is_reparse_point", side_effect=is_reparse):
-            state = reloader.record_healthy_release(
-                self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
-            )
-        snapshot = Path(state["lastGood"]["snapshotDir"])
-        self.assertFalse((snapshot / "window" / "kimi_vendor" / "secret.txt").exists())
-        self.assertTrue(reloader.validate_snapshot_dir(self.data, snapshot))
+            with self.assertRaisesRegex(RuntimeError, "incomplete_runtime_source"):
+                reloader.record_healthy_release(
+                    self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+                )
+        self.assertFalse((self.data / "releases" / "last-good").exists())
 
     def test_snapshot_rejects_reparse_point_in_required_intermediate_directory(self) -> None:
         state = reloader.record_healthy_release(
@@ -492,6 +498,125 @@ class SnapshotTests(unittest.TestCase):
                 )
         self.assertEqual(reloader.read_release_state(self.data)["lastGood"]["version"], "1")
 
+    def test_every_required_snapshot_file_is_enforced(self) -> None:
+        state = reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+        snapshot = Path(state["lastGood"]["snapshotDir"])
+        for relative in reloader.REQUIRED_SNAPSHOT_FILES:
+            with self.subTest(relative=str(relative)):
+                path = snapshot / relative
+                contents = path.read_bytes()
+                path.unlink()
+                self.assertFalse(reloader.validate_snapshot_dir(self.data, snapshot))
+                path.write_bytes(contents)
+                self.assertTrue(reloader.validate_snapshot_dir(self.data, snapshot))
+
+    def test_relative_data_and_repo_paths_resolve_to_one_release(self) -> None:
+        initial = reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+        previous_cwd = Path.cwd()
+        try:
+            os.chdir(self.base)
+            relative_data = Path("data")
+            relative_repo = Path("repo")
+            self.assertEqual(reloader.read_release_state(relative_data), initial)
+            self.assertEqual(
+                reloader.write_release_state(relative_data, initial),
+                self.data / reloader.RELEASE_STATE_FILE,
+            )
+            self.assertTrue(
+                reloader.validate_snapshot_dir(relative_data, relative_data / "releases" / "last-good")
+            )
+            updated = reloader.record_healthy_release(
+                relative_data, relative_repo, version="2", deployment_id="d2", commit_sha="def"
+            )
+        finally:
+            os.chdir(previous_cwd)
+        self.assertEqual(updated["lastGood"]["version"], "2")
+        self.assertEqual(Path(updated["lastGood"]["snapshotDir"]), self.data / "releases" / "last-good")
+
+    def test_incomplete_staging_aborts_promotion_and_preserves_last_good(self) -> None:
+        initial = reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+        snapshot = Path(initial["lastGood"]["snapshotDir"])
+        marker = snapshot / "marker"
+        marker.write_text("original", encoding="utf-8")
+        original_copytree = reloader.shutil.copytree
+
+        def copytree_and_drop_required(*args, **kwargs):
+            result = original_copytree(*args, **kwargs)
+            destination = Path(args[1])
+            required = destination / "teamupd" / "daemon.py"
+            if required.exists():
+                required.unlink()
+            return result
+
+        with patch.object(reloader.shutil, "copytree", side_effect=copytree_and_drop_required):
+            with self.assertRaisesRegex(RuntimeError, "incomplete_staging_snapshot"):
+                reloader.record_healthy_release(
+                    self.data, self.repo, version="2", deployment_id="d2", commit_sha="def"
+                )
+        self.assertEqual(reloader.read_release_state(self.data), initial)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "original")
+        self.assertTrue(reloader.validate_snapshot_dir(self.data, snapshot))
+        self.assertEqual(list((self.data / "releases").glob(".staging-*")), [])
+        self.assertEqual(list((self.data / "releases").glob(".prev-*")), [])
+
+    def test_missing_required_runtime_file_aborts_before_replacing_last_good(self) -> None:
+        initial = reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+        (self.repo / "src" / "teamupd" / "server.py").unlink()
+        with self.assertRaisesRegex(RuntimeError, "incomplete_staging_snapshot"):
+            reloader.record_healthy_release(
+                self.data, self.repo, version="2", deployment_id="d2", commit_sha="def"
+            )
+        self.assertEqual(reloader.read_release_state(self.data), initial)
+        self.assertTrue(reloader.validate_snapshot_dir(self.data, Path(initial["lastGood"]["snapshotDir"])))
+
+    def test_state_write_failure_restores_previous_snapshot_and_metadata(self) -> None:
+        initial = reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+        snapshot = Path(initial["lastGood"]["snapshotDir"])
+        marker = snapshot / "marker"
+        marker.write_text("original", encoding="utf-8")
+        original_write = reloader.write_release_state
+
+        def fail_new_metadata(data_root, state):
+            if state.get("lastGood", {}).get("version") == "2":
+                raise OSError("simulated metadata failure")
+            return original_write(data_root, state)
+
+        with patch.object(reloader, "write_release_state", side_effect=fail_new_metadata):
+            with self.assertRaisesRegex(OSError, "simulated metadata failure"):
+                reloader.record_healthy_release(
+                    self.data, self.repo, version="2", deployment_id="d2", commit_sha="def"
+                )
+        self.assertEqual(reloader.read_release_state(self.data), initial)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "original")
+        self.assertTrue(reloader.validate_snapshot_dir(self.data, snapshot))
+        self.assertEqual(list((self.data / "releases").glob(".prev-*")), [])
+
+    def test_interrupted_promotion_recovers_previous_snapshot_on_read_and_write(self) -> None:
+        initial = reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+        releases = self.data / "releases"
+        previous = releases / ".prev-interrupted"
+        os.replace(releases / "last-good", previous)
+        self.assertEqual(reloader.read_release_state(self.data), initial)
+        self.assertTrue(reloader.validate_snapshot_dir(self.data, releases / "last-good"))
+        self.assertFalse(previous.exists())
+
+        os.replace(releases / "last-good", previous)
+        self.assertEqual(reloader.write_release_state(self.data, initial), self.data / reloader.RELEASE_STATE_FILE)
+        self.assertTrue(reloader.validate_snapshot_dir(self.data, releases / "last-good"))
+        self.assertFalse(previous.exists())
+
     def test_git_head_resolution_failure_is_empty(self) -> None:
         self.assertEqual(reloader.resolve_git_head_sha(self.base / "not-a-repo"), "")
 
@@ -499,7 +624,7 @@ class SnapshotTests(unittest.TestCase):
 class ReloadTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
-        self.base = Path(self.temporary.name)
+        self.base = Path(self.temporary.name).resolve()
         self.data = self.base / "data"
         self.repo = self.base / "repo"
         package = self.repo / "src" / "teamupd"
@@ -508,6 +633,13 @@ class ReloadTests(unittest.TestCase):
         for relative in ("window/kimi_vendor", "scripts"):
             (self.repo / relative).mkdir(parents=True)
         (self.repo / "scripts" / "teamup_cli.py").write_text("# test cli\n", encoding="utf-8")
+        for relative in reloader.REQUIRED_SNAPSHOT_FILES:
+            if relative == Path("manifest.json"):
+                continue
+            path = self.repo / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                path.write_text("runtime\n", encoding="utf-8")
         (self.repo / "original-sentinel").write_text("unchanged", encoding="utf-8")
 
     def tearDown(self) -> None:
@@ -526,7 +658,9 @@ class ReloadTests(unittest.TestCase):
         (self.repo / "src" / "teamupd" / "__init__.py").write_text("VERSION = 'broken'\n", encoding="utf-8")
         return snapshot
 
-    def run_reload(self, *, probes, snapshot=True, rollback_ready=True, max_attempts=2, boot_timeout=0):
+    def run_reload(
+        self, *, probes, snapshot=True, rollback_ready=True, max_attempts=2, boot_timeout=0, accept_ready=None
+    ):
         rollback = self.make_last_good() if snapshot else None
         calls = []
         terminated = []
@@ -560,6 +694,7 @@ class ReloadTests(unittest.TestCase):
             is_port_open=lambda port: False,
             spawn_daemon=spawn_daemon,
             probe_ready=probe_ready,
+            accept_ready=accept_ready,
             terminate_pid=terminated.append,
             sleep_fn=lambda seconds: None,
         )
@@ -590,9 +725,195 @@ class ReloadTests(unittest.TestCase):
         expected_pythonpath = str(self.repo / "src") + os.pathsep + str(self.repo)
         self.assertEqual(calls[0]["env"]["PYTHONPATH"], expected_pythonpath)
         self.assertNotIn("TEAMUP_ROLLBACK_ACTIVE", calls[0]["env"])
+        self.assertEqual(calls[0]["env"]["TEAMUP_SUPERVISED_BOOT"], "1")
         state = reloader.read_release_state(self.data)["upgrade"]
         self.assertEqual(state["state"], "idle")
         self.assertIn("lastReloadAt", state)
+
+    def test_accept_failure_cleans_candidate_and_retries_before_success(self) -> None:
+        calls = []
+        terminated = []
+        accepted = []
+        outcomes = iter((False, True))
+
+        def spawn_daemon(**kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(pid=200 + len(calls))
+
+        def accept_ready(pid, port, data_dir, active_root):
+            accepted.append((pid, port, data_dir, active_root))
+            return next(outcomes)
+
+        result = reloader.execute_reload(
+            old_pid=100,
+            port=8766,
+            data_dir=self.data,
+            repo_root=self.repo,
+            python_exe="python-test",
+            max_attempts=2,
+            exit_timeout=0,
+            is_pid_alive=lambda pid: pid != 100 and pid not in terminated,
+            is_port_open=lambda port: False,
+            spawn_daemon=spawn_daemon,
+            probe_ready=lambda *args: "ready",
+            accept_ready=accept_ready,
+            terminate_pid=terminated.append,
+            sleep_fn=lambda seconds: None,
+        )
+        self.assertEqual(result, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(terminated, [201])
+        self.assertEqual([call[0] for call in accepted], [201, 202])
+        self.assertTrue(all(call[2] == self.data and call[3] == self.repo for call in accepted))
+        self.assertTrue(all(call["env"]["TEAMUP_SUPERVISED_BOOT"] == "1" for call in calls))
+
+    def test_rollback_accept_failure_preserves_last_good_and_last_rollback(self) -> None:
+        rollback = self.make_last_good()
+        marker = rollback / "marker"
+        marker.write_text("stable", encoding="utf-8")
+        historical = {"version": "older", "commitSha": "old-sha", "reason": "previous"}
+        state = reloader.read_release_state(self.data)
+        state["lastRollback"] = historical
+        reloader.write_release_state(self.data, state)
+        result, calls, terminated, _ = self.run_reload(
+            probes=[], max_attempts=1, accept_ready=lambda *args: False
+        )
+        self.assertEqual(result, 1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(terminated, [200, 201])
+        final = reloader.read_release_state(self.data)
+        self.assertEqual(final["upgrade"]["state"], "failed")
+        self.assertEqual(final["upgrade"]["reason"], "rollback_accept_failed")
+        self.assertNotIn("pendingRollback", final["upgrade"])
+        self.assertEqual(final["lastRollback"], historical)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "stable")
+        self.assertTrue(reloader.validate_snapshot_dir(self.data, rollback))
+
+    def test_rollback_history_is_promoted_only_after_acceptance(self) -> None:
+        rollback = self.make_last_good()
+        historical = {"version": "older", "commitSha": "old-sha", "reason": "previous"}
+        state = reloader.read_release_state(self.data)
+        state["lastRollback"] = historical
+        reloader.write_release_state(self.data, state)
+        observed = []
+        next_pid = iter((200, 201))
+        terminated = []
+
+        def probe_ready(pid, port, data_dir, active_root):
+            return "ready" if active_root == rollback else "not_ready"
+
+        def accept_ready(pid, port, data_dir, active_root):
+            current = reloader.read_release_state(self.data)
+            observed.append(current)
+            self.assertEqual(active_root, rollback)
+            return True
+
+        result = reloader.execute_reload(
+            old_pid=100,
+            port=8766,
+            data_dir=self.data,
+            repo_root=self.repo,
+            python_exe="python-test",
+            max_attempts=1,
+            boot_timeout=0,
+            exit_timeout=0,
+            rollback_dir=rollback,
+            is_pid_alive=lambda pid: pid != 100 and pid not in terminated,
+            is_port_open=lambda port: False,
+            spawn_daemon=lambda **kwargs: SimpleNamespace(pid=next(next_pid)),
+            probe_ready=probe_ready,
+            accept_ready=accept_ready,
+            terminate_pid=terminated.append,
+            sleep_fn=lambda seconds: None,
+        )
+        self.assertEqual(result, 0)
+        self.assertEqual(len(observed), 1)
+        pending = observed[0]["upgrade"]["pendingRollback"]
+        self.assertEqual(observed[0]["lastRollback"], historical)
+        self.assertEqual(observed[0]["upgrade"]["state"], "reloading")
+        final = reloader.read_release_state(self.data)
+        self.assertEqual(final["upgrade"]["state"], "rolled_back")
+        self.assertNotIn("pendingRollback", final["upgrade"])
+        self.assertEqual(final["lastRollback"], pending)
+        self.assertTrue(final["upgrade"]["rollbackActive"])
+
+    def test_candidate_cleanup_port_occupancy_aborts_retries_and_rollback(self) -> None:
+        self.make_last_good()
+        calls = []
+        terminated = []
+
+        def spawn_daemon(**kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(pid=200 + len(calls))
+
+        result = reloader.execute_reload(
+            old_pid=100,
+            port=8766,
+            data_dir=self.data,
+            repo_root=self.repo,
+            python_exe="python-test",
+            max_attempts=2,
+            boot_timeout=0,
+            exit_timeout=0,
+            is_pid_alive=lambda pid: pid != 100 and pid not in terminated,
+            is_port_open=lambda port: bool(terminated),
+            spawn_daemon=spawn_daemon,
+            probe_ready=lambda *args: "not_ready",
+            terminate_pid=terminated.append,
+            sleep_fn=lambda seconds: None,
+        )
+        self.assertEqual(result, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(terminated, [201])
+        state = reloader.read_release_state(self.data)["upgrade"]
+        self.assertEqual(state["state"], "failed")
+        self.assertEqual(state["reason"], "child_cleanup_failed")
+        self.assertEqual(state["failedAttempts"], 1)
+
+    def test_accept_daemon_validates_session_bearer_request_and_response(self) -> None:
+        session_dir = self.base / "session"
+        session_dir.mkdir()
+        (session_dir / "cli-session.json").write_text(
+            json.dumps(
+                {"pid": 200, "port": 8766, "dataDir": str(self.data), "token": "test-token"}
+            ),
+            encoding="utf-8",
+        )
+
+        class Response:
+            status = 200
+
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, limit):
+                return json.dumps(self.payload).encode("utf-8")
+
+        response = Response({"ok": True, "accepted": True, "pid": 200})
+        with patch.dict(os.environ, {"TEAMUP_SESSION_DIR": str(session_dir)}), patch.object(
+            reloader.urllib.request, "urlopen", return_value=response
+        ) as urlopen:
+            self.assertTrue(reloader.accept_daemon(200, 8766, self.data, self.repo))
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "http://127.0.0.1:8766/api/ops/reload-accept")
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
+        self.assertEqual(json.loads(request.data), {"expectedPid": 200})
+
+        with patch.dict(os.environ, {"TEAMUP_SESSION_DIR": str(session_dir)}), patch.object(
+            reloader.urllib.request,
+            "urlopen",
+            return_value=Response({"ok": True, "accepted": False, "pid": 200}),
+        ):
+            self.assertFalse(reloader.accept_daemon(200, 8766, self.data, self.repo))
+        with patch.dict(os.environ, {"TEAMUP_SESSION_DIR": str(session_dir)}):
+            self.assertFalse(reloader.accept_daemon(201, 8766, self.data, self.repo))
 
     def test_first_failure_second_attempt_succeeds(self) -> None:
         calls = []
@@ -637,6 +958,7 @@ class ReloadTests(unittest.TestCase):
         self.assertEqual(rollback_call["env"]["PYTHONPATH"], expected_pythonpath)
         self.assertEqual(rollback_call["env"]["TEAMUP_ROLLBACK_ACTIVE"], "1")
         self.assertEqual(rollback_call["env"]["TEAMUP_ORIGINAL_REPO_ROOT"], str(self.repo))
+        self.assertEqual(rollback_call["env"]["TEAMUP_SUPERVISED_BOOT"], "1")
         self.assertEqual((self.repo / "original-sentinel").read_text(encoding="utf-8"), "unchanged")
         state = reloader.read_release_state(self.data)["upgrade"]
         self.assertEqual(state["state"], "rolled_back")
@@ -710,6 +1032,60 @@ class ReloadTests(unittest.TestCase):
 
     def test_probe_loader_returns_not_ready_on_error(self) -> None:
         self.assertEqual(reloader.probe_daemon_ready(1, 2, self.data, self.repo), "not_ready")
+
+    def test_relative_paths_are_normalized_by_execute_main_and_detached_spawn(self) -> None:
+        previous_cwd = Path.cwd()
+        spawned = []
+        try:
+            os.chdir(self.base)
+            result = reloader.execute_reload(
+                old_pid=100,
+                port=8766,
+                data_dir=Path("data"),
+                repo_root=Path("repo"),
+                python_exe="python-test",
+                is_pid_alive=lambda pid: pid != 100,
+                is_port_open=lambda port: False,
+                spawn_daemon=lambda **kwargs: spawned.append(kwargs) or SimpleNamespace(pid=200),
+                probe_ready=lambda *args: "ready",
+                sleep_fn=lambda seconds: None,
+            )
+            self.assertEqual(result, 0)
+            self.assertEqual(spawned[0]["data_dir"], self.data)
+            self.assertEqual(spawned[0]["repo_root"], self.repo)
+
+            with patch.object(reloader, "execute_reload", return_value=0) as execute:
+                self.assertEqual(
+                    reloader.main(
+                        [
+                            "--old-pid", "100", "--port", "8766", "--data-dir", "data",
+                            "--repo-root", "repo", "--rollback-dir", "releases/last-good",
+                        ]
+                    ),
+                    0,
+                )
+            self.assertEqual(execute.call_args.kwargs["data_dir"], self.data)
+            self.assertEqual(execute.call_args.kwargs["repo_root"], self.repo)
+            self.assertEqual(
+                execute.call_args.kwargs["rollback_dir"], self.base / "releases" / "last-good"
+            )
+
+            with patch.object(reloader.subprocess, "Popen", return_value=SimpleNamespace(pid=4567)) as popen:
+                self.assertEqual(
+                    reloader.spawn_detached_reloader(
+                        old_pid=100,
+                        port=8766,
+                        data_dir=Path("data"),
+                        repo_root=Path("repo"),
+                        python_exe="python-test",
+                    ),
+                    4567,
+                )
+            command = popen.call_args.args[0]
+            self.assertEqual(command[command.index("--data-dir") + 1], str(self.data))
+            self.assertEqual(command[command.index("--repo-root") + 1], str(self.repo))
+        finally:
+            os.chdir(previous_cwd)
 
     def test_detached_reloader_logs_and_returns_pid(self) -> None:
         process = SimpleNamespace(pid=4567)
@@ -786,7 +1162,7 @@ class ReloadTests(unittest.TestCase):
         else:
             self.assertTrue(kwargs["start_new_session"])
 
-    def test_rollback_metadata_is_persisted_before_rollback_process_is_ready(self) -> None:
+    def test_pending_rollback_is_persisted_before_rollback_process_is_ready(self) -> None:
         rollback = self.make_last_good()
         terminated = []
         observed = []
@@ -822,13 +1198,17 @@ class ReloadTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(len(observed), 1)
         self.assertEqual(observed[0]["upgrade"]["state"], "reloading")
-        self.assertEqual(observed[0]["upgrade"]["rolledBackToVersion"], "stable")
-        self.assertEqual(observed[0]["upgrade"]["rolledBackToSha"], "123456789abc")
+        self.assertNotIn("rolledBackToVersion", observed[0]["upgrade"])
+        self.assertNotIn("rolledBackToSha", observed[0]["upgrade"])
         self.assertNotIn("rollbackActive", observed[0]["upgrade"])
         self.assertEqual(
-            observed[0]["lastRollback"],
+            observed[0]["upgrade"]["pendingRollback"],
             {"version": "stable", "commitSha": "123456789abc", "reason": "boot_timeout"},
         )
+        self.assertNotIn("lastRollback", observed[0])
+        final = reloader.read_release_state(self.data)
+        self.assertNotIn("pendingRollback", final["upgrade"])
+        self.assertEqual(final["lastRollback"], observed[0]["upgrade"]["pendingRollback"])
 
     def test_reparse_point_without_windows_file_attributes_is_safe(self) -> None:
         path = SimpleNamespace(lstat=lambda: SimpleNamespace(st_mode=0))

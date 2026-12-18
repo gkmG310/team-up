@@ -19,6 +19,7 @@ import signal
 import stat
 import sys
 import threading
+from typing import Any, Callable
 import uuid
 
 if os.name == "nt":
@@ -222,6 +223,76 @@ def _find_latest_legacy_workbench_db() -> Path | None:
     return candidates[0] if candidates else None
 
 
+def _make_sighup_signal_handler(write_fd: int) -> Callable[[Any, Any], None]:
+    def _on_sighup(_sig=None, _frame=None) -> None:
+        try:
+            os.write(write_fd, b"1")
+        except OSError:
+            pass
+    return _on_sighup
+
+
+def _start_sighup_pipe_listener(
+    on_sighup: Callable[[], None],
+) -> tuple[int, int, threading.Thread]:
+    read_fd, write_fd = os.pipe()
+    try:
+        os.set_blocking(write_fd, False)
+    except (AttributeError, OSError):
+        pass
+
+    def _listen() -> None:
+        while True:
+            try:
+                data = os.read(read_fd, 64)
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+            if not data or b"0" in data:
+                break
+            for _ in range(data.count(b"1")):
+                try:
+                    on_sighup()
+                except Exception:
+                    pass
+
+    thread = threading.Thread(target=_listen, name="teamupd-sighup-listener", daemon=True)
+    try:
+        thread.start()
+    except Exception:
+        for fd in (read_fd, write_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    return read_fd, write_fd, thread
+
+
+def _stop_sighup_pipe(
+    read_fd: int | None,
+    write_fd: int | None,
+    thread: threading.Thread | None,
+) -> None:
+    if write_fd is not None:
+        try:
+            os.write(write_fd, b"0")
+        except OSError:
+            pass
+    if thread is not None:
+        try:
+            thread.join(timeout=1.0)
+        except Exception:
+            pass
+    for fd in (read_fd, write_fd):
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def run_daemon(
     *,
     data_root: Path = DEFAULT_DATA_ROOT,
@@ -230,9 +301,9 @@ def run_daemon(
     skip_mutex: bool = False,
     skip_session_publish: bool = False,
 ) -> int:
+    data_root = Path(data_root).expanduser().resolve()
     repo_root = Path(__file__).resolve().parents[2]
     static_dir = repo_root / "window" / "kimi_vendor"
-    data_root = Path(data_root)
     data_root.mkdir(parents=True, exist_ok=True)
     (data_root / "logs").mkdir(parents=True, exist_ok=True)
 
@@ -242,6 +313,9 @@ def run_daemon(
     httpd: TeamUpHTTPServer | None = None
     sound_notifier: SystemSoundNotifier | None = None
     app: TeamUpApp | None = None
+    sighup_pipe: tuple[int, int, threading.Thread] | None = None
+    sighup_prev_handler: object = None
+    sighup_handler_installed = False
     try:
         incarnation_id = uuid.uuid4().hex
         cli_token = secrets.token_hex(32)
@@ -258,6 +332,7 @@ def run_daemon(
         runtime = MicroVMRuntime() if runtime_mode == "microvm_sbx" else LocalWorktreeRuntime(cache_dir=data_root / "cache")
         path_sync = sync_login_path()
         rollback_active = str(os.environ.get("TEAMUP_ROLLBACK_ACTIVE") or "").strip().lower() in ("1", "true", "yes")
+        supervised_boot = str(os.environ.get("TEAMUP_SUPERVISED_BOOT") or "").strip().lower() in ("1", "true", "yes")
         target_repo_root = repo_root
         original_repo_root = str(os.environ.get("TEAMUP_ORIGINAL_REPO_ROOT") or "").strip()
         if original_repo_root:
@@ -274,6 +349,7 @@ def run_daemon(
             data_root=data_root,
             quota_bridge=quota_bridge,
             incarnation_id=incarnation_id,
+            start_paused=supervised_boot,
         )
         sound_notifier = SystemSoundNotifier.from_env()
         shutting_down = threading.Event()
@@ -296,6 +372,32 @@ def run_daemon(
             )
             _shutdown()
 
+        def _record_release() -> str | None:
+            try:
+                record_healthy_release(
+                    data_root,
+                    repo_root,
+                    version=VERSION,
+                    deployment_id=DEPLOYMENT_ID,
+                    commit_sha=resolve_git_head_sha(repo_root),
+                    is_rollback=rollback_active,
+                )
+            except Exception as exc:
+                err_text = str(exc)
+                print(f"[teamupd] release snapshot failed: {exc}", file=sys.stderr)
+                if app is not None:
+                    app.set_snapshot_error(err_text)
+                return err_text
+            if app is not None:
+                app.set_snapshot_error("")
+            return None
+
+        def _on_reload_accept() -> str | None:
+            scheduler.resume_admission()
+            if not rollback_active:
+                return _record_release()
+            return None
+
         app = TeamUpApp(
             store=store,
             runtime=runtime,
@@ -310,6 +412,8 @@ def run_daemon(
             path_sync_info=path_sync,
             rollback_active=rollback_active,
             drain_reload_handler=_reload_after_drain,
+            supervised_boot=supervised_boot,
+            on_reload_accept=_on_reload_accept,
         )
         httpd = TeamUpHTTPServer(("127.0.0.1", int(port)), app)
 
@@ -317,37 +421,38 @@ def run_daemon(
             _publish_cli_session_and_shim(repo_root=repo_root, port=port, cli_token=cli_token, data_root=data_root)
 
         scheduler.start()
-        if not skip_session_publish:
-            def _record_release() -> None:
-                try:
-                    record_healthy_release(
-                        data_root,
-                        repo_root,
-                        version=VERSION,
-                        deployment_id=DEPLOYMENT_ID,
-                        commit_sha=resolve_git_head_sha(repo_root),
-                        is_rollback=rollback_active,
-                    )
-                except Exception:
-                    pass
-
+        if not skip_session_publish and not supervised_boot:
             threading.Thread(target=_record_release, name="teamupd-release-snapshot", daemon=True).start()
         print(f"teamupd v{VERSION} listening on http://127.0.0.1:{port} (data={data_root}, runtime={runtime.name})", flush=True)
 
         signal.signal(signal.SIGINT, _shutdown)
         signal.signal(signal.SIGTERM, _shutdown)
         if os.name != "nt" and hasattr(signal, "SIGHUP"):
-            def _on_sighup(_sig, _frame):
-                # Signal handlers must stay async-safe: never call locked app state synchronously.
-                threading.Thread(
-                    target=lambda: app.request_drain(action="start", reload=True, reason="sighup"),
-                    name="teamupd-sighup-drain",
-                    daemon=True,
-                ).start()
-
-            signal.signal(signal.SIGHUP, _on_sighup)
+            try:
+                r_fd, w_fd, listener = _start_sighup_pipe_listener(
+                    lambda: app.request_drain(action="start", reload=True, reason="sighup")
+                )
+                sighup_pipe = (r_fd, w_fd, listener)
+                try:
+                    sighup_prev_handler = signal.getsignal(signal.SIGHUP)
+                except Exception:
+                    sighup_prev_handler = None
+                signal.signal(signal.SIGHUP, _make_sighup_signal_handler(w_fd))
+                sighup_handler_installed = True
+            except Exception:
+                sighup_pipe = None
+                sighup_handler_installed = False
         httpd.serve_forever(poll_interval=0.5)
     finally:
+        if sighup_handler_installed and os.name != "nt" and hasattr(signal, "SIGHUP"):
+            try:
+                signal.signal(signal.SIGHUP, sighup_prev_handler)
+            except Exception:
+                pass
+            sighup_handler_installed = False
+        if sighup_pipe is not None:
+            _stop_sighup_pipe(*sighup_pipe)
+            sighup_pipe = None
         if app is not None:
             app.kimi_renewal.stop()
         if scheduler is not None:

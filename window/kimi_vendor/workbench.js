@@ -12961,8 +12961,8 @@
   const OPS_UPGRADE_POLL_WINDOW_MS = 120000;
   let opsUpgradePollTimer = null;
   let opsUpgradePollStartedAt = 0;
-  let opsUpgradePollGeneration = 0;
-  let opsUpgradePollInFlight = false;
+  let opsUpgradePollGeneration = 1;
+  let opsUpgradePollInFlightGen = 0;
 
   function formatUpgradeStatus(us) {
     if (!us || typeof us !== "object") return "";
@@ -13039,7 +13039,7 @@
       stopOpsUpgradePoll();
       return;
     }
-    if (opsUpgradePollTimer !== null || opsUpgradePollInFlight) return;
+    if (opsUpgradePollTimer !== null || opsUpgradePollInFlightGen === opsUpgradePollGeneration) return;
     const generation = opsUpgradePollGeneration;
     opsUpgradePollTimer = window.setTimeout(() => {
       opsUpgradePollTimer = null;
@@ -13078,12 +13078,17 @@
       stopOpsUpgradePoll();
       return;
     }
-    opsUpgradePollInFlight = true;
+    opsUpgradePollInFlightGen = generation;
     let res;
     try {
       res = await apiJson("/api/ops/upgrade-status");
+    } catch (_err) {
+      res = { ok: false, status: 0, unavailable: true, networkError: true, data: null };
     } finally {
-      opsUpgradePollInFlight = false;
+      if (opsUpgradePollInFlightGen === generation) {
+        opsUpgradePollInFlightGen = 0;
+        if (generation !== opsUpgradePollGeneration) scheduleOpsUpgradePoll();
+      }
     }
     if (generation !== opsUpgradePollGeneration) return;
     if (!opsUpgradeCardVisible()) {

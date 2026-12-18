@@ -176,6 +176,8 @@ class TeamUpApp:
         path_sync_info: dict | None = None,
         rollback_active: bool = False,
         drain_reload_handler: Callable[[dict], Any] | None = None,
+        supervised_boot: bool = False,
+        on_reload_accept: Callable[[], str | None] | None = None,
     ) -> None:
         self.store = store
         self.runtime = runtime
@@ -215,13 +217,62 @@ class TeamUpApp:
         self.path_sync_info = dict(path_sync_info or {})
         self.rollback_active = bool(rollback_active)
         self.drain_reload_handler = drain_reload_handler
+        self.supervised_boot = bool(supervised_boot)
+        self._on_reload_accept = on_reload_accept
+        self._reload_accepted = not bool(supervised_boot)
+        self._last_snapshot_error = ""
+        self._kimi_admitted_ops: int = 0
         self._drain_reload_lock = threading.RLock()
         self._drain_coordinator: threading.Thread | None = None
+        self._drain_coordinator_gen: int = 0
+        self._drain_gen: int = 0
         self._deferred_post_send: Callable[[], None] | None = None
         self._upgrade_state = "idle"
         self._upgrade_reason = ""
 
+    def set_snapshot_error(self, err: str) -> None:
+        with self._drain_reload_lock:
+            self._last_snapshot_error = str(err or "")
+
+    def handle_reload_accept(self, body: dict) -> tuple[int, dict[str, Any]]:
+        expected_pid = body.get("expectedPid") if isinstance(body, dict) else None
+        if expected_pid is not None and (
+            type(expected_pid) is not int or expected_pid != os.getpid()
+        ):
+            return 409, {
+                "ok": False,
+                "code": "pid_mismatch",
+                "error": "PID 与当前守护进程不一致，可能已换版重启",
+                "pid": os.getpid(),
+            }
+        result: str | None = None
+        if self._on_reload_accept is not None:
+            try:
+                result = self._on_reload_accept()
+            except Exception as exc:
+                result = str(exc)
+                try:
+                    self.scheduler.resume_admission()
+                except Exception:
+                    pass
+        else:
+            self.scheduler.resume_admission()
+        with self._drain_reload_lock:
+            if isinstance(result, str):
+                self._last_snapshot_error = result
+            self._reload_accepted = True
+            snapshot_error = self._last_snapshot_error
+        return 200, {
+            "ok": True,
+            "accepted": True,
+            "pid": os.getpid(),
+            "snapshotError": snapshot_error,
+        }
+
     def kimi_active(self) -> int:
+        with self._drain_reload_lock:
+            if self._kimi_admitted_ops > 0:
+                return 1
         manager = self.kimi_renewal
         lock = getattr(manager, "_lock", None)
         if lock is not None:
@@ -249,6 +300,8 @@ class TeamUpApp:
         with self._drain_reload_lock:
             local_state = self._upgrade_state
             local_reason = self._upgrade_reason
+            snapshot_error = self._last_snapshot_error
+            reload_accepted = bool(self._reload_accepted)
         persisted_state = str(upgrade.get("state") or "idle")
         if local_state == "reloading":
             state = "reloading"
@@ -274,8 +327,23 @@ class TeamUpApp:
         last_rollback_raw = release.get("lastRollback")
         last_rollback = dict(last_rollback_raw) if isinstance(last_rollback_raw, dict) else None
         if last_rollback is None and (persisted_state == "rolled_back" or self.rollback_active):
-            rolled_back_version = str(upgrade.get("rolledBackToVersion") or "")
-            rolled_back_sha = str(upgrade.get("rolledBackToSha") or "")
+            pending_rollback: dict[str, Any] = {}
+            if self.rollback_active:
+                raw_pending = upgrade.get("pendingRollback")
+                if isinstance(raw_pending, dict):
+                    pending_rollback = raw_pending
+            rolled_back_version = str(
+                upgrade.get("rolledBackToVersion")
+                or pending_rollback.get("version")
+                or pending_rollback.get("rolledBackToVersion")
+                or ""
+            )
+            rolled_back_sha = str(
+                upgrade.get("rolledBackToSha")
+                or pending_rollback.get("commitSha")
+                or pending_rollback.get("rolledBackToSha")
+                or ""
+            )
             if not rolled_back_version and last_good is not None:
                 rolled_back_version = str(last_good.get("version") or "")
             if not rolled_back_sha and last_good is not None:
@@ -283,7 +351,7 @@ class TeamUpApp:
             last_rollback = {
                 "version": rolled_back_version,
                 "commitSha": rolled_back_sha,
-                "reason": str(upgrade.get("reason") or ""),
+                "reason": str(upgrade.get("reason") or pending_rollback.get("reason") or ""),
             }
         rolled_back_to_version = (
             str(last_rollback.get("version") or "") if isinstance(last_rollback, dict) else ""
@@ -301,6 +369,8 @@ class TeamUpApp:
             "deploymentId": DEPLOYMENT_ID,
             "pid": os.getpid(),
             "rollbackActive": self.rollback_active,
+            "snapshotError": snapshot_error,
+            "supervisedAccepted": reload_accepted,
             "active": active,
             "drain": {
                 "reason": drain["reason"],
@@ -322,44 +392,67 @@ class TeamUpApp:
             "error": _DRAIN_ERROR_MESSAGES.get(code, "无效的排空请求"),
         }
 
-    def _coordinate_drain_reload(self, timeout: float | None) -> None:
-        try:
-            drained = self.scheduler.wait_until_drained(timeout, extra_active_fn=self.kimi_active)
-            if not drained:
-                with self._drain_reload_lock:
-                    drain = self.scheduler.drain_status()
-                    stop_ev = getattr(self.scheduler, "_stop", None)
-                    stopped = bool(
-                        stop_ev is not None
-                        and hasattr(stop_ev, "is_set")
-                        and stop_ev.is_set()
-                    )
-                    if drain.get("draining") and not stopped:
-                        self._upgrade_state = "failed"
-                        self._upgrade_reason = "drain_timeout"
-                        self.scheduler.cancel_drain()
+    def _mark_drain_timeout_if_current(self, gen: int) -> None:
+        with self._drain_reload_lock:
+            if gen != self._drain_gen:
                 return
-            with self._drain_reload_lock:
-                if self._upgrade_state == "reloading":
+            drain = self.scheduler.drain_status()
+            stop_ev = getattr(self.scheduler, "_stop", None)
+            stopped = bool(
+                stop_ev is not None
+                and hasattr(stop_ev, "is_set")
+                and stop_ev.is_set()
+            )
+            if drain.get("draining") and not stopped:
+                self._upgrade_state = "failed"
+                self._upgrade_reason = "drain_timeout"
+                self.scheduler.cancel_drain()
+
+    def _coordinate_drain_reload(self, gen: int, timeout: float | None) -> None:
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        try:
+            while True:
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                drained = self.scheduler.wait_until_drained(remaining, extra_active_fn=self.kimi_active)
+                if not drained:
+                    self._mark_drain_timeout_if_current(gen)
                     return
-                drain = self.scheduler.drain_status()
-                if not drain["draining"] or not drain["reload"]:
+                handler: Callable[[dict], Any] | None = None
+                reload_ready = False
+                with self._drain_reload_lock:
+                    if gen != self._drain_gen:
+                        return
+                    if self._upgrade_state == "reloading":
+                        return
+                    drain = self.scheduler.drain_status()
+                    if not drain["draining"] or not drain["reload"]:
+                        return
+                    counts = self.scheduler.active_work_counts()
+                    if int(counts.get("total", 0)) == 0 and self.kimi_active() == 0:
+                        self._upgrade_state = "reloading"
+                        self._upgrade_reason = str(drain["reason"] or "")
+                        handler = self.drain_reload_handler
+                        reload_ready = True
+                if reload_ready:
+                    if handler is not None:
+                        try:
+                            handler(self.get_upgrade_status())
+                        except Exception:
+                            with self._drain_reload_lock:
+                                if gen != self._drain_gen:
+                                    return
+                                self._upgrade_state = "failed"
+                                self._upgrade_reason = "reload_handler_failed"
+                                self.scheduler.cancel_drain()
                     return
-                self._upgrade_state = "reloading"
-                self._upgrade_reason = str(drain["reason"] or "")
-                handler = self.drain_reload_handler
-            if handler is not None:
-                try:
-                    handler(self.get_upgrade_status())
-                except Exception:
-                    with self._drain_reload_lock:
-                        self._upgrade_state = "failed"
-                        self._upgrade_reason = "reload_handler_failed"
-                        self.scheduler.cancel_drain()
+                if deadline is not None and time.monotonic() >= deadline:
+                    self._mark_drain_timeout_if_current(gen)
+                    return
         finally:
             with self._drain_reload_lock:
-                if self._drain_coordinator is threading.current_thread():
+                if gen == self._drain_gen and self._drain_coordinator is threading.current_thread():
                     self._drain_coordinator = None
+                    self._drain_coordinator_gen = 0
 
     def _prepare_drain_request(self, body: dict) -> tuple[int, dict, Callable[[], None] | None]:
         if not isinstance(body, dict):
@@ -396,6 +489,9 @@ class TeamUpApp:
                         "code": "reload_already_in_progress",
                         "error": _DRAIN_ERROR_MESSAGES["reload_already_in_progress"],
                     }, None
+                self._drain_gen += 1
+                self._drain_coordinator = None
+                self._drain_coordinator_gen = 0
                 self._upgrade_state = "idle"
                 self._upgrade_reason = ""
                 self.scheduler.cancel_drain()
@@ -410,15 +506,47 @@ class TeamUpApp:
             self.scheduler.begin_drain(reason=reason, reload=reload_requested)
             if reload_requested:
                 coordinator = self._drain_coordinator
-                if coordinator is None or not coordinator.is_alive():
+                coordinator_current = bool(
+                    coordinator is not None
+                    and coordinator.is_alive()
+                    and self._drain_coordinator_gen == self._drain_gen
+                )
+                if not coordinator_current:
+                    self._drain_gen += 1
+                    gen = self._drain_gen
                     coordinator = threading.Thread(
                         target=self._coordinate_drain_reload,
-                        args=(timeout,),
+                        args=(gen, timeout),
                         name="teamupd-drain-reload",
                         daemon=True,
                     )
                     self._drain_coordinator = coordinator
-                    post_send = coordinator.start
+                    self._drain_coordinator_gen = gen
+
+                    def _start_coordinator(
+                        bound_gen: int = gen,
+                        bound_coordinator: threading.Thread = coordinator,
+                    ) -> None:
+                        with self._drain_reload_lock:
+                            if bound_gen != self._drain_gen:
+                                return
+                            if self._drain_coordinator is not bound_coordinator:
+                                return
+                        try:
+                            bound_coordinator.start()
+                        except Exception:
+                            with self._drain_reload_lock:
+                                if (
+                                    bound_gen == self._drain_gen
+                                    and self._drain_coordinator is bound_coordinator
+                                ):
+                                    self._drain_coordinator = None
+                                    self._drain_coordinator_gen = 0
+                                    self._upgrade_state = "failed"
+                                    self._upgrade_reason = "reload_coordinator_start_failed"
+                                    self.scheduler.cancel_drain()
+
+                    post_send = _start_coordinator
         payload = self.get_upgrade_status()
         return 200, payload, post_send
 
@@ -1560,6 +1688,11 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     post_send()
             return
 
+        if path == "/api/ops/reload-accept":
+            status, payload = self.app.handle_reload_accept(body)
+            self._send_json(payload, status=status, close=is_cli or status in (400, 409, 413))
+            return
+
         if path == "/api/projects":
             proj = self.app.store.create_project(
                 name=body.get("name", ""),
@@ -1873,41 +2006,58 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/ops/credential-dialog":
-            pool = None
-            rejected_401_digest: str | None = None
-            if (
-                isinstance(body, dict)
-                and str(body.get("role") or "").strip().lower() == "kimicode"
-                and body.get("mode", "renew") == "renew"
-                and isinstance(body.get("poolId"), str)
-            ):
-                try:
-                    peek_snap_fn = getattr(self.app.quota_bridge, "peek_cached_quota_snapshot", None)
-                    if callable(peek_snap_fn):
-                        snap, snap_meta = peek_snap_fn()
-                    else:
-                        peek_fn = getattr(self.app.quota_bridge, "peek_cached_quota_pools", None)
-                        snap = peek_fn() if callable(peek_fn) else self.app.quota_bridge.get_quota_pools(force_refresh=False)
-                        snap_meta = {}
-                    cache_meta = snap.get("cache") if isinstance(snap, dict) and isinstance(snap.get("cache"), dict) else {}
-                    if not cache_meta.get("stale"):
-                        pools = snap.get("pools") if isinstance(snap, dict) else None
-                        candidate = pools.get(body.get("poolId")) if isinstance(pools, dict) else None
-                        if isinstance(candidate, dict):
-                            pool = candidate
-                            raw_digest = snap_meta.get("kimi_401_digest") if isinstance(snap_meta, dict) else None
-                            if isinstance(raw_digest, str):
-                                rejected_401_digest = raw_digest
-                except Exception:
-                    pool = None
-                    rejected_401_digest = None
-            status, payload = self.app.kimi_renewal.handle_post(
-                body,
-                current_pool=pool,
-                rejected_401_digest=rejected_401_digest,
-            )
-            self._send_json(payload, status=status, close=is_cli or status in (400, 413))
-            return
+            with self.app._drain_reload_lock:
+                if self.app.scheduler.is_draining() or self.app._upgrade_state == "reloading":
+                    self._send_json(
+                        {
+                            "ok": False,
+                            "code": "daemon_draining",
+                            "error": "守护进程正在排空换版，暂不接受新的凭据续期",
+                        },
+                        status=409,
+                        close=is_cli,
+                    )
+                    return
+                self.app._kimi_admitted_ops += 1
+            try:
+                pool = None
+                rejected_401_digest: str | None = None
+                if (
+                    isinstance(body, dict)
+                    and str(body.get("role") or "").strip().lower() == "kimicode"
+                    and body.get("mode", "renew") == "renew"
+                    and isinstance(body.get("poolId"), str)
+                ):
+                    try:
+                        peek_snap_fn = getattr(self.app.quota_bridge, "peek_cached_quota_snapshot", None)
+                        if callable(peek_snap_fn):
+                            snap, snap_meta = peek_snap_fn()
+                        else:
+                            peek_fn = getattr(self.app.quota_bridge, "peek_cached_quota_pools", None)
+                            snap = peek_fn() if callable(peek_fn) else self.app.quota_bridge.get_quota_pools(force_refresh=False)
+                            snap_meta = {}
+                        cache_meta = snap.get("cache") if isinstance(snap, dict) and isinstance(snap.get("cache"), dict) else {}
+                        if not cache_meta.get("stale"):
+                            pools = snap.get("pools") if isinstance(snap, dict) else None
+                            candidate = pools.get(body.get("poolId")) if isinstance(pools, dict) else None
+                            if isinstance(candidate, dict):
+                                pool = candidate
+                                raw_digest = snap_meta.get("kimi_401_digest") if isinstance(snap_meta, dict) else None
+                                if isinstance(raw_digest, str):
+                                    rejected_401_digest = raw_digest
+                    except Exception:
+                        pool = None
+                        rejected_401_digest = None
+                status, payload = self.app.kimi_renewal.handle_post(
+                    body,
+                    current_pool=pool,
+                    rejected_401_digest=rejected_401_digest,
+                )
+                self._send_json(payload, status=status, close=is_cli or status in (400, 413))
+                return
+            finally:
+                with self.app._drain_reload_lock:
+                    self.app._kimi_admitted_ops -= 1
 
         if path == "/api/quota-pools/refresh":
             roles = body.get("roles") if isinstance(body.get("roles"), list) else None
@@ -1933,15 +2083,28 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if not superseded and include_kimi:
                 maybe_auto = getattr(self.app.kimi_renewal, "maybe_auto_renew", None)
                 if callable(maybe_auto):
-                    raw_digest = refresh_meta.get("kimi_401_digest") if isinstance(refresh_meta, dict) else None
-                    renewal = maybe_auto(
-                        data,
-                        rejected_401_digest=raw_digest if isinstance(raw_digest, str) else None,
-                        observation_current=obs_check,
-                        observation_guard=obs_guard,
-                    )
-                    if renewal:
-                        data["kimiRenewal"] = renewal
+                    admitted_kimi = False
+                    with self.app._drain_reload_lock:
+                        if not (
+                            self.app.scheduler.is_draining()
+                            or self.app._upgrade_state == "reloading"
+                        ):
+                            self.app._kimi_admitted_ops += 1
+                            admitted_kimi = True
+                    if admitted_kimi:
+                        try:
+                            raw_digest = refresh_meta.get("kimi_401_digest") if isinstance(refresh_meta, dict) else None
+                            renewal = maybe_auto(
+                                data,
+                                rejected_401_digest=raw_digest if isinstance(raw_digest, str) else None,
+                                observation_current=obs_check,
+                                observation_guard=obs_guard,
+                            )
+                            if renewal:
+                                data["kimiRenewal"] = renewal
+                        finally:
+                            with self.app._drain_reload_lock:
+                                self.app._kimi_admitted_ops -= 1
             if callable(obs_check) and not obs_check():
                 peek_fn = getattr(self.app.quota_bridge, "peek_cached_quota_pools", None)
                 newer = peek_fn() if callable(peek_fn) else None

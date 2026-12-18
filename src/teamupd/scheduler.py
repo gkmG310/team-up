@@ -471,6 +471,7 @@ class DispatchScheduler:
         fast_crash_window_sec: float = 600.0,
         fast_crash_threshold: int = 2,
         cooldown_sec: float = 900.0,
+        start_paused: bool = False,
     ) -> None:
         self.store = store
         self.runtime = runtime
@@ -539,6 +540,7 @@ class DispatchScheduler:
         self._drain_reload = False
         self._active_threads: dict[str, threading.Thread] = {}
         self._pending_dispatches: set[str] = set()
+        self._inflight_claims: int = 0
         self._active_dispatch_roles: dict[str, str] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._role_fast_crashes: dict[str, list[float]] = {}
@@ -550,7 +552,9 @@ class DispatchScheduler:
         self._review_inflight: set[str] = set()
         self._turbo_resume_refs: set[str] = set()
         self._turbo_resume_threads: dict[str, threading.Thread] = {}
+        self._turbo_resume_retry_counts: dict[str, int] = {}
         self._loop_thread: threading.Thread | None = None
+        self._admission_paused = bool(start_paused)
 
     def clis_and_adapters_versioned(self) -> tuple[dict[str, HostCliInfo], dict[str, Any], tuple[int, int]]:
         now = time.monotonic()
@@ -961,6 +965,15 @@ class DispatchScheduler:
     def wake(self) -> None:
         self._wake.set()
 
+    def is_admission_paused(self) -> bool:
+        with self._lock:
+            return bool(self._admission_paused)
+
+    def resume_admission(self) -> None:
+        with self._lock:
+            self._admission_paused = False
+        self.wake()
+
     def _active_work_counts_locked(self) -> dict[str, int]:
         self._active_threads = {
             dispatch_id: thread
@@ -976,7 +989,7 @@ class DispatchScheduler:
                 if thread.is_alive()
             }
             turbo_merges = len(set(self._turbo_resume_threads) | set(self._turbo_resume_refs))
-        workers = len(live_active_threads | self._pending_dispatches)
+        workers = len(live_active_threads | self._pending_dispatches) + self._inflight_claims
         return {
             "workers": workers,
             "reviews": reviews,
@@ -1149,11 +1162,20 @@ class DispatchScheduler:
             more_pending = False
             with self._review_locks_guard:
                 self._turbo_resume_threads.pop(task_ref, None)
+                self._turbo_resume_retry_counts.pop(task_ref, None)
                 more_pending = bool(self._turbo_resume_refs)
             with self._drain_cond:
                 self._drain_cond.notify_all()
             if more_pending and not self._stop.is_set():
                 self.wake()
+
+    def _schedule_deferred_wake(self, delay: float = 0.25) -> None:
+        try:
+            timer = threading.Timer(delay, self.wake)
+            timer.daemon = True
+            timer.start()
+        except Exception:
+            self.wake()
 
     def _drain_deferred_turbo_accepts(self) -> None:
         """Spawn bounded, per-task-deduped background lanes for deferred turbo auto-accept gates.
@@ -1162,6 +1184,8 @@ class DispatchScheduler:
         """
         max_resume_lanes = max(2, self.max_concurrency)
         to_spawn: list[str] = []
+        abandoned_any = False
+        retry_wake_needed = False
         with self._review_locks_guard:
             # Prune any finished threads defensively
             for ref, th in list(self._turbo_resume_threads.items()):
@@ -1192,11 +1216,26 @@ class DispatchScheduler:
                     t.start()
                 except Exception:
                     self._turbo_resume_threads.pop(ref, None)
+                    attempts = int(self._turbo_resume_retry_counts.get(ref, 0)) + 1
+                    if attempts >= 3:
+                        self._turbo_resume_retry_counts.pop(ref, None)
+                        abandoned_any = True
+                    else:
+                        self._turbo_resume_retry_counts[ref] = attempts
+                        self._turbo_resume_refs.add(ref)
+                        retry_wake_needed = True
+                else:
+                    self._turbo_resume_retry_counts.pop(ref, None)
+        if abandoned_any:
+            with self._drain_cond:
+                self._drain_cond.notify_all()
+        if retry_wake_needed and not self._stop.is_set():
+            self._schedule_deferred_wake()
 
     def _dispatch_available(self) -> None:
         # Spawn non-blocking background resume lanes for any deferred turbo gates once their review settles
         self._drain_deferred_turbo_accepts()
-        if self.is_draining():
+        if self.is_draining() or self.is_admission_paused():
             return
         # Only fail cards permanently when NO configured CLI exists (temporary cooldown keeps cards queued),
         # fenced atomically against registry/refresh generation so a concurrent re-enable never fails a card.
@@ -1217,7 +1256,7 @@ class DispatchScheduler:
         priorities = {role: self._role_priority(role) for role in ready}
         while not self._stop.is_set():
             with self._lock:
-                if self._draining:
+                if self._draining or self._admission_paused:
                     return
                 self._active_threads = {k: t for k, t in self._active_threads.items() if t.is_alive()}
                 live_ids = set(self._active_threads)
@@ -1225,7 +1264,7 @@ class DispatchScheduler:
                 self._active_dispatch_roles = {
                     k: v for k, v in self._active_dispatch_roles.items() if k in counted_ids
                 }
-                if len(counted_ids) >= self.max_concurrency:
+                if len(counted_ids) + self._inflight_claims >= self.max_concurrency:
                     return
                 extra_active_dispatches = dict(self._active_dispatch_roles)
             # Revalidate discovery generation right before claiming and fence the SQLite write tx atomically.
@@ -1237,6 +1276,7 @@ class DispatchScheduler:
                     return
                 priorities = {role: self._role_priority(role) for role in ready}
             fenced_stale = {"stale": False}
+            claim_reserved = {"yes": False}
 
             @contextmanager
             def _claim_fence():
@@ -1247,21 +1287,38 @@ class DispatchScheduler:
                         and self._publish_rev == snap_gen[1]
                         and (self._custom_clis or reg_gen == snap_gen[0])
                         and not self._draining
+                        and not self._admission_paused
                     )
                     if not ok:
                         fenced_stale["stale"] = True
+                    else:
+                        self._inflight_claims += 1
+                        claim_reserved["yes"] = True
                     yield ok
 
-            job = self.store.claim_next_dispatch(
-                available_roles=ready,
-                role_priority=lambda r: priorities.get(r, (0.0, 90)),
-                incarnation_id=self.incarnation_id,
-                tx_fence=_claim_fence,
-                per_role_concurrency=self.per_role_concurrency,
-                max_concurrency=self.max_concurrency,
-                extra_active_dispatches=extra_active_dispatches,
-            )
+            try:
+                job = self.store.claim_next_dispatch(
+                    available_roles=ready,
+                    role_priority=lambda r: priorities.get(r, (0.0, 90)),
+                    incarnation_id=self.incarnation_id,
+                    tx_fence=_claim_fence,
+                    per_role_concurrency=self.per_role_concurrency,
+                    max_concurrency=self.max_concurrency,
+                    extra_active_dispatches=extra_active_dispatches,
+                )
+            except Exception:
+                if claim_reserved["yes"]:
+                    with self._drain_cond:
+                        if self._inflight_claims > 0:
+                            self._inflight_claims -= 1
+                        self._drain_cond.notify_all()
+                raise
             if not job:
+                if claim_reserved["yes"]:
+                    with self._drain_cond:
+                        if self._inflight_claims > 0:
+                            self._inflight_claims -= 1
+                        self._drain_cond.notify_all()
                 if fenced_stale["stale"]:
                     # Snapshot advanced during claim; restart selection cleanly on the new generation
                     if not self._custom_clis and get_registry().generation() != self._discovery_gen:
@@ -1279,14 +1336,26 @@ class DispatchScheduler:
                 daemon=True,
             )
             with self._drain_cond:
-                # Register before t.start() so a concurrent drain counts a claimed-but-not-yet-started
-                # worker instead of pruning the not-yet-alive thread as finished.
+                # Atomically hand off the inflight reservation to pending registration before t.start()
+                # so a concurrent drain counts a claimed-but-not-yet-started worker without a gap.
+                if claim_reserved["yes"] and self._inflight_claims > 0:
+                    self._inflight_claims -= 1
                 self._pending_dispatches.add(dispatch_id)
                 self._cancel_events[dispatch_id] = cancel_ev
                 self._active_dispatch_roles[dispatch_id] = job["role"]
             try:
                 t.start()
-            except Exception:
+            except Exception as exc:
+                try:
+                    self.store.finish_dispatch(
+                        dispatch_id,
+                        passed=False,
+                        reason_code="worker_thread_start_failed",
+                        summary=f"Failed to start worker thread: {exc}",
+                        is_infra_crash=True,
+                    )
+                except Exception:
+                    pass
                 with self._drain_cond:
                     self._pending_dispatches.discard(dispatch_id)
                     self._cancel_events.pop(dispatch_id, None)
@@ -2450,10 +2519,17 @@ class DispatchScheduler:
         if not initial.get("diffFingerprint"):
             raise StoreError("review_no_committed_changes", "当前任务尚无已提交的代码改动可供审查", status=409)
 
-        with self._review_locks_guard:
-            if task_ref in self._review_inflight:
-                raise StoreError("review_already_running", "该任务已有只读审查正在运行，请稍候", status=409)
-            self._review_inflight.add(task_ref)
+        with self._lock:
+            if triggered_by in ("manual", "cli") and self._draining:
+                raise StoreError(
+                    "daemon_draining",
+                    "守护进程正在排空换版，暂不接受新的手动审查",
+                    status=409,
+                )
+            with self._review_locks_guard:
+                if task_ref in self._review_inflight:
+                    raise StoreError("review_already_running", "该任务已有只读审查正在运行，请稍候", status=409)
+                self._review_inflight.add(task_ref)
 
         lk = self._get_review_lock(task_ref)
         try:
