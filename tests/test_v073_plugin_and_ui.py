@@ -85,9 +85,9 @@ class KimiWorkPluginTemplateTests(unittest.TestCase):
                 self.assertIn(token, text)
         self.assertIn("```text", text)
 
-    def test_root_skill_adds_kimiwork_routing_note_and_keeps_v072_header(self) -> None:
+    def test_root_skill_adds_kimiwork_routing_note_and_v073_header(self) -> None:
         text = (ROOT / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("对齐版本**：`v0.7.2`", text)
+        self.assertIn("对齐版本**：`v0.7.3`", text)
         self.assertIn(
             '如需派给 Kimi Work 等桌面端 MCP 接单，在 `eligibleRoles` 中显式写 `["kimiwork"]`'
             "（按端精确归属，默认池不包含 `kimiwork`）",
