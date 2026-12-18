@@ -15,6 +15,7 @@ Design invariants (Murphy's Law):
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 import ctypes as ct
 from dataclasses import dataclass, field
@@ -39,6 +40,7 @@ from trisession.headless_job import run_headless_process
 from trisession.lead_router import _is_safe_regular_file
 from trisession.readable_diff import _PEM_BASE64_LINE_RE, _REDACTED, _redact_document_checked, redact_secrets_only
 
+from .context_budget import extract_first_line_conclusion, render_bounded_block, summarize_handoff_context
 from .runtime import WorktreeHandle, _path_within_allowed, _run_git, _run_git_bytes, _strip_dot_slash, safe_remove_tree_no_follow
 from .workers import HostCliInfo, _child_env, _is_terminal_worker_event, parse_worker_output
 
@@ -158,12 +160,17 @@ def _scrub_host_paths(text: str, roots: tuple[Path, ...] = ()) -> str:
     return norm
 
 
-def _sanitize_text(text: str, max_chars: int, *, scrub_roots: tuple[Path, ...] = ()) -> str:
-    # Always redact FULL text BEFORE truncating so secrets straddling the boundary cannot leak.
+def _sanitize_full_text(text: str, *, scrub_roots: tuple[Path, ...] = ()) -> str:
+    # Always redact FULL text BEFORE any truncation so secrets straddling the boundary cannot leak.
     cleaned = _redact_full_text(str(text or ""))
     if scrub_roots:
         cleaned = _scrub_host_paths(cleaned, scrub_roots)
     cleaned = _CTRL_WS_RE.sub(" ", cleaned).replace("\r\n", "\n").replace("\r", "\n").strip()
+    return cleaned
+
+
+def _sanitize_text(text: str, max_chars: int, *, scrub_roots: tuple[Path, ...] = ()) -> str:
+    cleaned = _sanitize_full_text(text, scrub_roots=scrub_roots)
     if len(cleaned) <= max_chars:
         return cleaned
     return cleaned[: max(0, max_chars - 3)].rstrip() + "..."
@@ -1466,6 +1473,19 @@ def _read_safe_repo_map(worktree_dir: Path) -> str:
         return ""
 
 
+def _sanitize_handoff_mapping(handoff: Any, *, scrub_roots: tuple[Path, ...] = ()) -> Any:
+    if isinstance(handoff, Mapping):
+        return {
+            str(k): _sanitize_handoff_mapping(v, scrub_roots=scrub_roots)
+            for k, v in handoff.items()
+        }
+    if isinstance(handoff, (list, tuple)):
+        return [_sanitize_handoff_mapping(v, scrub_roots=scrub_roots) for v in handoff[:64]]
+    if isinstance(handoff, str):
+        return _sanitize_text(handoff, 20_000, scrub_roots=scrub_roots)
+    return handoff
+
+
 def build_advisor_brief(
     *,
     job: dict[str, Any],
@@ -1479,7 +1499,15 @@ def build_advisor_brief(
     check_name = _sanitize_text(str(fail.get("checkName") or "verify"), 100, scrub_roots=scrub_roots)
     exit_code = fail.get("exitCode")
     raw_preview = str(fail.get("outputPreview") or "")
-    preview = _sanitize_text(raw_preview, _MAX_VERIFY_CHARS, scrub_roots=scrub_roots)
+    full_preview = _sanitize_full_text(raw_preview, scrub_roots=scrub_roots)
+    task_ref_safe = _sanitize_text(str(job.get("taskRef") or ""), 80, scrub_roots=scrub_roots)
+    verify_ref = f"teamup task inspect --task {task_ref_safe} --full" if task_ref_safe else "完整验收输出"
+    verify_block = render_bounded_block(
+        full_preview,
+        max_chars=_MAX_VERIFY_CHARS,
+        full_ref=verify_ref,
+        header="首行结论",
+    )
     diff_txt = _collect_worktree_diff_for_advisor(
         handle,
         _MAX_DIFF_CHARS,
@@ -1503,8 +1531,23 @@ def build_advisor_brief(
         f"- Failing Worker Role: {_sanitize_text(str(job.get('role') or ''), 32)} (Stage 1 warm self-rework failed)",
         f"## Approved Write Paths\n{approved}",
         f"## Card Goal\n{_sanitize_text(str(job.get('cardSummary') or ''), 1500, scrub_roots=scrub_roots)}",
-        f"## Verification Failure\n- Check: `{check_name}` (exitCode={exit_code})\n```\n{preview}\n```",
+        f"## Verification Failure\n- Check: `{check_name}` (exitCode={exit_code})\n{verify_block}",
     ]
+    handoff_candidate = None
+    for source in (job, fail):
+        if isinstance(source, Mapping):
+            for key in ("handoffContext", "handoff", "priorHandoff", "warmHandoff"):
+                val = source.get(key)
+                if isinstance(val, Mapping) and val:
+                    handoff_candidate = val
+                    break
+        if handoff_candidate is not None:
+            break
+    if handoff_candidate is not None:
+        safe_handoff = _sanitize_handoff_mapping(handoff_candidate, scrub_roots=scrub_roots)
+        handoff_block = summarize_handoff_context(safe_handoff, max_chars=1200)
+        if handoff_block:
+            parts.append(f"## Cross-End Handoff Context\n{handoff_block}")
     if diff_txt:
         parts.append(f"## Current Worktree Unified Diff (Redacted)\n```diff\n{diff_txt}\n```")
     if slices:
@@ -1653,8 +1696,11 @@ def parse_advisor_verdict(
 
 def format_advisor_plan(verdict: AdvisorVerdict, *, advisor_role: str) -> str:
     """Format a bounded (<=2000 chars), redacted `[ADVISOR_TECHNICAL_PLAN]` block."""
+    root_cause_safe = _sanitize_text(verdict.root_cause, 400)
+    plan_conclusion = extract_first_line_conclusion(root_cause_safe or "未能定位根因")
     lines = [
         f"[ADVISOR_TECHNICAL_PLAN] (只读技术顾问 {advisor_role} 诊断；仅在批准路径内执行修复)",
+        f"[首行结论] {plan_conclusion}" if plan_conclusion else "[首行结论]",
         f"根因定位: {verdict.root_cause}",
         "精确修改步骤:",
     ]

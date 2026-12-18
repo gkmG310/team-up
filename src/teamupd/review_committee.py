@@ -41,6 +41,7 @@ from .advisor import (
     build_advisor_argv,
     verify_advisor_cli_contract,
 )
+from .context_budget import extract_first_line_conclusion, format_bounded_payload, render_bounded_block
 from .runtime import _path_within_allowed, _run_git, _run_git_bytes, _strip_dot_slash, safe_remove_tree_no_follow
 from .workers import HostCliInfo, _child_env, _is_terminal_worker_event, parse_worker_output
 
@@ -396,12 +397,21 @@ def build_review_brief(
     card_allowed_map: dict[str, list[str]] = {}
     all_out_of_scope: list[tuple[str, str]] = []
 
+    task_ref_safe = _sanitize_text(str(detail.get("taskRef") or ""), 80, scrub_roots=scrub_roots)
+
     for idx, c in enumerate(committed_cards):
         cid = str(c.get("cardId") or "").strip()
         sha = str(c.get("commitSha") or "").strip()
         role = str(c.get("assignedRole") or "").strip()
         title = _sanitize_text(str(c.get("title") or ""), 160, scrub_roots=scrub_roots)
-        summary = _sanitize_text(str(c.get("summary") or ""), 300, scrub_roots=scrub_roots)
+        raw_summary_clean = _sanitize_text(str(c.get("summary") or ""), 20_000, scrub_roots=scrub_roots)
+        summary_full_ref = f"teamup task inspect --task {task_ref_safe or '<REF>'} --card {cid} --full"
+        goal_block = render_bounded_block(
+            raw_summary_clean,
+            max_chars=300,
+            full_ref=summary_full_ref,
+            header="首行结论",
+        )
         paths = [str(p).strip() for p in (c.get("paths") or []) if str(p).strip()]
         card_allowed_map[cid] = paths
         delivery = c.get("delivery") if isinstance(c.get("delivery"), dict) else {}
@@ -439,7 +449,7 @@ def build_review_brief(
         sec_lines = [
             f"### Card `{cid}` ({role or 'worker'} | status={c.get('status')} | verifyPassed={ver_cnt} | salvaged={salvaged})",
             f"- Title: {title}",
-            f"- Goal: {summary}",
+            f"- Goal:\n{goal_block}",
             f"- Approved Paths: {', '.join(paths) if paths else '(unspecified)'}",
             f"- Commit: `{sha[:12]}`",
         ]
@@ -527,7 +537,8 @@ def build_reviewer_prompt(brief_filename: str, *, lens_key: str, lens_title: str
         "规则：\n"
         "1. 只有确认存在高危安全漏洞、数据损坏、必现逻辑崩溃、写域越界或确定回归时才标 blocker；\n"
         "2. 中等边界缺陷、可维护性或潜在风险标 concern；\n"
-        "3. 无真实问题时 verdict 填 pass 且 findings 为 []。"
+        "3. 无真实问题时 verdict 填 pass 且 findings 为 []；\n"
+        "4. summary 首行必须直接给出可执行的首行结论，细节保持精简并受预算约束。"
     )
 
 
@@ -709,6 +720,7 @@ def parse_reviewer_verdict(
     return {
         "verdict": verdict,
         "summary": summary,
+        "conclusion": extract_first_line_conclusion(summary),
         "findings": findings,
     }
 
@@ -985,6 +997,7 @@ def _run_single_reviewer(
             "verdict": verdict_obj["verdict"],
             "reasonCode": "ok",
             "summary": verdict_obj["summary"],
+            "conclusion": verdict_obj.get("conclusion") or extract_first_line_conclusion(verdict_obj["summary"]),
             "findings": verdict_obj["findings"],
             "actualModel": str(actual_model or ""),
             "elapsedSec": elapsed,
@@ -1079,20 +1092,29 @@ def aggregate_committee_verdict(
             names = " + ".join(str(r.get("role") or "") for r in completed)
             summary = f"只读对抗评审（{names}）全员通过，未发现阻断问题。"
 
-    reviewers_out = [
-        {
+    redacted_summary = redact_secrets_only(summary)
+    conclusion = extract_first_line_conclusion(redacted_summary)
+
+    reviewers_out = []
+    for r in reviewer_results:
+        raw_reviewer_summary = redact_secrets_only(str(r.get("summary") or ""))
+        reviewer_bounded = format_bounded_payload(
+            raw_reviewer_summary,
+            max_chars=600,
+            full_ref=f"teamup task inspect --task {task_ref} --full",
+        )
+        reviewers_out.append({
             "role": r.get("role", ""),
             "lens": r.get("lens", ""),
             "lensLabel": r.get("lensLabel", ""),
             "status": r.get("status", "error"),
             "verdict": r.get("verdict", "blocker"),
             "reasonCode": r.get("reasonCode", ""),
-            "summary": r.get("summary", ""),
+            "summary": reviewer_bounded["preview"],
+            "conclusion": str(r.get("conclusion") or extract_first_line_conclusion(raw_reviewer_summary)),
             "actualModel": r.get("actualModel", ""),
             "elapsedSec": r.get("elapsedSec", 0.0),
-        }
-        for r in reviewer_results
-    ]
+        })
 
     return {
         "taskRef": task_ref,
@@ -1108,7 +1130,8 @@ def aggregate_committee_verdict(
         "degradedSingleReviewer": degraded_single,
         "blockerCount": effective_blocker_cnt,
         "concernCount": concern_cnt,
-        "summary": redact_secrets_only(summary),
+        "summary": redacted_summary,
+        "conclusion": conclusion,
         "findings": all_findings,
         "reviewers": reviewers_out,
         "createdAt": _utcnow_iso(),
@@ -1252,17 +1275,40 @@ def build_rework_plan_from_review(
             target_ids = [str(c.get("cardId") or "") for c in cards if c.get("status") == "passed"]
 
     feedback_map: dict[str, str] = {}
+    safe_task_ref = _sanitize_text(str(detail.get("taskRef") or ""), 80)
     for cid in target_ids:
         items = list(by_card.get(cid, [])) + unassigned
+        full_ref = f"teamup task inspect --task {safe_task_ref or '<REF>'} --card {cid} --full"
         if not items:
-            summary_txt = _sanitize_text(str(review_result.get("summary") or "请根据评审意见复查并修复问题。"), 300)
-            feedback_map[cid] = f"[REVIEW_COMMITTEE_FEEDBACK]\n- {summary_txt}"
+            summary_txt = _sanitize_text(str(review_result.get("summary") or "请根据评审意见复查并修复问题。"), 1400)
+            block = render_bounded_block(
+                summary_txt,
+                max_chars=1300,
+                full_ref=full_ref,
+                header="首行结论",
+            )
+            feedback_map[cid] = _sanitize_text(f"[REVIEW_COMMITTEE_FEEDBACK]\n{block}", 1800)
             continue
-        lines = ["[REVIEW_COMMITTEE_FEEDBACK]（只读多端对抗评审会提出的必改项，请仅在批准写域内逐条修复并重新验证）"]
+        item_lines: list[str] = []
         for idx, f in enumerate(items[:8], 1):
             sev = str(f.get("severity") or "concern").upper()
             loc = f"{f.get('file')}:{f.get('line')}" if f.get("file") and f.get("line") else (str(f.get("file") or "") or "全局")
             sug = f" | 建议: {f['suggestion']}" if f.get("suggestion") else ""
-            lines.append(f"{idx}. [{sev}] ({loc}) {f.get('summary', '')}{sug}")
+            item_lines.append(f"{idx}. [{sev}] ({loc}) {f.get('summary', '')}{sug}")
+        conclusion_src = str(review_result.get("summary") or "").strip()
+        if not conclusion_src:
+            conclusion_src = str(items[0].get("summary") or "请根据评审意见修复问题。").strip()
+        conclusion_line = extract_first_line_conclusion(conclusion_src) or "请根据评审意见修复问题。"
+        block_source = "\n".join([conclusion_line, *item_lines])
+        block = render_bounded_block(
+            block_source,
+            max_chars=1300,
+            full_ref=full_ref,
+            header="首行结论",
+        )
+        lines = [
+            "[REVIEW_COMMITTEE_FEEDBACK]（只读多端对抗评审会提出的必改项，请仅在批准写域内逐条修复并重新验证）",
+            block,
+        ]
         feedback_map[cid] = _sanitize_text("\n".join(lines), 1800)
     return feedback_map
