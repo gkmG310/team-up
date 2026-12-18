@@ -2723,7 +2723,7 @@
       if (typeof sseGate !== "undefined" && sseGate && typeof sseGate.resetForEpochChange === "function") {
         sseGate.resetForEpochChange();
       }
-      if (isEventStreamAlive()) {
+      if (typeof isEventStreamAlive === "function" && isEventStreamAlive() && typeof connectEventStream === "function") {
         connectEventStream();
       }
       const active = findActiveTask();

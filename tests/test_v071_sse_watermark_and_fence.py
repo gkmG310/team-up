@@ -148,7 +148,7 @@ vm.runInContext(src, ctx, { filename: "workbench-sse.js" });
 const api = vm.runInContext("globalThis.TeamUpSseWatermark", ctx);
 assert.ok(api && typeof api.createSseWatermarkGate === "function", "globalThis.TeamUpSseWatermark exported");
 
-const gate = api.createSseWatermarkGate({ maxBuffer: 4 });
+const gate = api.createSseWatermarkGate({ maxBuffer: 5 });
 const delivered = [];
 gate.beginSync();
 assert.strictEqual(gate.syncing, true, "beginSync enters syncing state");
@@ -160,15 +160,29 @@ gate.onSseEvent({ seq: 103, id: "e103" }, (ev) => delivered.push(ev));
 gate.onSseEvent({ seq: 102, id: "e102" }, (ev) => delivered.push(ev));
 gate.onSseEvent({ seq: 104, id: "e104" }, (ev) => delivered.push(ev));
 assert.strictEqual(delivered.length, 0, "nothing may be delivered while syncing");
-assert.strictEqual(gate.overflow, true, "exceeding maxBuffer marks overflow");
+assert.strictEqual(gate.overflow, false, "within maxBuffer does not mark overflow");
 
 const res = gate.commitHistoryWatermark(101, (ev) => delivered.push(ev));
 assert.strictEqual(res.watermark, 105);
 assert.strictEqual(res.drainedCount, 4);
 assert.strictEqual(res.droppedCount, 1);
-assert.strictEqual(res.overflow, true);
+assert.strictEqual(res.overflow, false);
 assert.strictEqual(gate.syncing, false);
 assert.deepStrictEqual(delivered.map((ev) => ev.seq), [102, 103, 104, 105], "ordered zero-loss drain");
+
+// Hard cap overflow: exceeding maxBuffer stops buffering and signals overflow for resync.
+const capGate = api.createSseWatermarkGate({ maxBuffer: 2 });
+const capDelivered = [];
+capGate.beginSync();
+capGate.onSseEvent({ seq: 201, id: "c201" }, (ev) => capDelivered.push(ev));
+capGate.onSseEvent({ seq: 202, id: "c202" }, (ev) => capDelivered.push(ev));
+capGate.onSseEvent({ seq: 203, id: "c203" }, (ev) => capDelivered.push(ev));
+assert.strictEqual(capGate.buffer.length, 2, "maxBuffer is enforced as a hard cap");
+assert.strictEqual(capGate.overflow, true, "exceeding maxBuffer marks overflow");
+const capRes = capGate.commitHistoryWatermark(200, (ev) => capDelivered.push(ev));
+assert.strictEqual(capRes.overflow, true);
+assert.strictEqual(capRes.drainedCount, 2);
+assert.deepStrictEqual(capDelivered.map((ev) => ev.seq), [201, 202]);
 
 // Direct live path: monotonic watermark drops stale/duplicate seq and advances.
 gate.onSseEvent({ seq: 105, id: "dup105" }, (ev) => delivered.push(ev));
