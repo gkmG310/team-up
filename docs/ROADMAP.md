@@ -2,8 +2,8 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项、**合回 `main` 分支（确保 `main` 始终指向最新已发布稳定版）**、在 `main` 上打 tag 并推送；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.6.6`（tag `refs/tags/v0.6.6`，`main` / `release/v0.6.6`，最后同步日期：2026-12-18）
-> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）与稳定性/并发/超时/提醒/适配热修（`v0.6.2`–`v0.6.6`）均已收口发版**
+> **现网基线**：`v0.7.0`（tag `refs/tags/v0.7.0`，`main` / `release/v0.7.0`，最后同步日期：2026-12-18）
+> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）、热修（`v0.6.2`–`v0.6.6`）与 E1 优雅换版（`v0.7.0`）均已收口发版**
 
 ---
 
@@ -59,14 +59,13 @@
   - **双语开源主页刷新**：新增 `README.md` / `README.en.md` 与 `2x` HiDPI 脱敏工作台截图（默认欢迎页、多端并行看板、独立对抗审查），同步 `test_open_source_docs_refreshed` 版本锚点。
 - [x] **`v0.6.6`**（`refs/tags/v0.6.6` / `main`，Codex R4 APPROVED `c841dc1`）
   - **Kimi Official 凭据续期独立解耦并恢复工作台按钮**：新增 `src/teamupd/kimi_auth.py`（`KimiRenewalManager` + 防钓鱼 `LoginCapture`）与独立能力位 `capabilities.kimiRenewal`（保持 `providerSwitch.wired = false` 不复活历史弹窗），基于 `AdapterRegistry` 解析本机 Kimi CLI、最小安全环境变量白名单与 `kimi_renewal.py` NTFS 事务 CAS 原子提交，接入 `GET/POST /api/ops/credential-dialog`、纯只读 `GET /api/quota-pools` 状态透出与 `POST /api/quota-pools/refresh` 自动续期（支持 `credential_rejected_401` 强制刷新与 90s 冷却），恢复工作台 Kimi Official 卡片「立即续期」与「换号 / 重新登录」两步设备码授权闭环。
+- [x] **`v0.7.0`**（`refs/tags/v0.7.0` / `main`，Codex R5 APPROVED `9f966b2`）
+  - **E1. 守护进程无中断优雅换版、隔离快照崩溃自回滚与登录 `PATH` 同步**：新增 `src/teamupd/env_sync.py`（Windows 注册表 + POSIX 登录 shell 哨兵隔离 `PATH` 同步与安全消毒）与 `src/teamupd/reloader.py`（`data/releases/last-good/` 54 项完整运行时传递依赖 + 隔离可导入校验 + 跨进程锁原子晋升与中断对账 + 独立脱离监督器连续失败自动回滚不改动用户仓库）；打通 `scheduler.py` 受管准入挂起/原子认领预留/外部审查与 Kimi 续期准入关闭、`daemon.py` 受管启动验收握手与 POSIX `SIGHUP` 异步管道、`server.py` 单调代次排空状态机与 `GET /api/ops/upgrade-status` + `POST /api/ops/drain` + `POST /api/ops/reload-accept`、`teamup reload --wait` 钉死会话严格终态校验与工作台 Ops 换版状态/按钮/有界轮询。
+  - **Team Up 专属柔和和弦提示音**：改造 `src/teamupd/sound_notify.py`，以纯标准库内存合成 22050 Hz 16-bit PCM WAV（有界两槽缓存、后台线程 `SND_MEMORY | SND_NODEFAULT` 同步播放）替代 Windows 默认系统提示音（`ready` 轻快上行大三和弦 C5→E5→G5、`attention` 温暖双拍下行 D5→A4），一眼听出是 Team Up 任务事件。
 
 ---
 
 ## 二、下一阶段工程演进路线（`v0.7.x` 分版规划）
-
-### `v0.7.0` — 无中断换版与运行环境自同步（推进中）
-- [ ] **E1. 守护进程无中断优雅换版与失败自回滚（`drain-then-reload`）**
-  - 收到升级/重载信号后停止认领新卡片，等当前在跑卡片全部自然落盘再原地换版重启（沿用原端口与会话平滑重连）；新版启动连续失败自动退回上一稳定版隔离快照（不改动用户 Git 工作区）；开机自启时同步用户登录环境 `PATH`，根治自启后找不到 CLI 问题。
 
 ### `v0.7.1` — 工程底座、防污染门禁与通宵运行可靠性
 - [ ] **E2. 仓库防腐烂门禁、垂线架构地图、环境清洗与巨型单文件拆分**
