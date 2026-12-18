@@ -953,7 +953,9 @@ class McpLeaseManager:
                     self._settle_cancelled(lease)
                     continue
                 if time.time() >= float(popped.get("expires_at") or 0.0):
-                    self._settle_expired(lease)
+                    self._requeue_undelivered_claim(
+                        lease, summary="未交付待核实领单已过期，已原子撤回队列",
+                    )
                     continue
                 if self._is_draining_or_paused():
                     with self._lock:
@@ -1101,8 +1103,9 @@ class McpLeaseManager:
                     settled_fail = self._persist_settlement(
                         dispatch_id,
                         passed=False,
-                        reason_code="headless_cli_failed",
+                        reason_code="mcp_undelivered_requeued",
                         summary=err_text,
+                        undelivered_requeue=True,
                     )
                     self._notify_scheduler_state()
                     if settled_fail is not None:
@@ -1387,6 +1390,7 @@ class McpLeaseManager:
         delivery: dict[str, Any] | None = None,
         verify_failure: dict[str, Any] | None = None,
         auto_accept_turbo: bool = False,
+        undelivered_requeue: bool = False,
         lease: McpLease | None = None,
         clear_handoff: bool = False,
         cleanup_worktree: bool = True,
@@ -1400,6 +1404,7 @@ class McpLeaseManager:
             "delivery": dict(delivery) if isinstance(delivery, dict) else None,
             "verify_failure": dict(verify_failure) if isinstance(verify_failure, dict) else None,
             "auto_accept_turbo": bool(auto_accept_turbo),
+            "undelivered_requeue": bool(undelivered_requeue),
             "attempts": 0,
             "next_retry_at": 0.0,
         }
@@ -1417,15 +1422,21 @@ class McpLeaseManager:
                     self._clear_handoff(lease)
                 self._drop_lease(lease)
             try:
-                settled = self.scheduler._finish_dispatch(
-                    dispatch_id,
-                    passed=frozen["passed"],
-                    reason_code=frozen["reason_code"],
-                    commit_sha=frozen["commit_sha"],
-                    summary=frozen["summary"],
-                    delivery=frozen["delivery"],
-                    verify_failure=frozen["verify_failure"],
-                )
+                if frozen["undelivered_requeue"]:
+                    settled = self.store.requeue_undelivered_dispatch(
+                        dispatch_id,
+                        summary=frozen["summary"],
+                    )
+                else:
+                    settled = self.scheduler._finish_dispatch(
+                        dispatch_id,
+                        passed=frozen["passed"],
+                        reason_code=frozen["reason_code"],
+                        commit_sha=frozen["commit_sha"],
+                        summary=frozen["summary"],
+                        delivery=frozen["delivery"],
+                        verify_failure=frozen["verify_failure"],
+                    )
             except Exception:
                 settled = None
                 with self._lock:
@@ -1487,15 +1498,21 @@ class McpLeaseManager:
             made_progress = False
             try:
                 try:
-                    settled = self.scheduler._finish_dispatch(
-                        dispatch_id,
-                        passed=frozen.get("passed"),
-                        reason_code=frozen.get("reason_code", ""),
-                        commit_sha=frozen.get("commit_sha", ""),
-                        summary=frozen.get("summary", ""),
-                        delivery=frozen.get("delivery"),
-                        verify_failure=frozen.get("verify_failure"),
-                    )
+                    if frozen.get("undelivered_requeue"):
+                        settled = self.store.requeue_undelivered_dispatch(
+                            dispatch_id,
+                            summary=str(frozen.get("summary") or ""),
+                        )
+                    else:
+                        settled = self.scheduler._finish_dispatch(
+                            dispatch_id,
+                            passed=frozen.get("passed"),
+                            reason_code=frozen.get("reason_code", ""),
+                            commit_sha=frozen.get("commit_sha", ""),
+                            summary=frozen.get("summary", ""),
+                            delivery=frozen.get("delivery"),
+                            verify_failure=frozen.get("verify_failure"),
+                        )
                 except Exception:
                     with self._lock:
                         cur = self._pending_settlements.get(dispatch_id)
@@ -1530,6 +1547,23 @@ class McpLeaseManager:
                     self._notify_scheduler_state()
                     self._wake_scheduler()
         return flushed
+
+    def _requeue_undelivered_claim(
+        self,
+        lease: McpLease,
+        *,
+        summary: str = "未交付待核实领单已原子撤回队列",
+    ) -> dict[str, Any] | None:
+        return self._persist_settlement(
+            lease.dispatch_id,
+            passed=False,
+            reason_code="mcp_undelivered_requeued",
+            summary=_redact_bounded(summary, _SUMMARY_MAX_CHARS),
+            undelivered_requeue=True,
+            lease=lease,
+            clear_handoff=False,
+            cleanup_worktree=True,
+        )
 
     def _settle_cancelled(self, lease: McpLease) -> dict[str, Any]:
         self._persist_settlement(
@@ -2380,15 +2414,12 @@ class McpLeaseManager:
                     with self._lock:
                         popped = self._pending_claim_verifications.pop(did, None)
                     if popped is not None:
-                        if expired:
-                            self._settle_expired(popped["lease"])
-                        else:
-                            self._settle_failure(
-                                popped["lease"],
-                                reason_code="headless_runner_interrupted",
-                                summary="排空换版前未交付的待核实领单已退回队列",
-                                capture_handoff=False,
-                            )
+                        requeue_summary = (
+                            "未交付待核实领单已过期，已原子撤回队列"
+                            if expired
+                            else "排空换版前未交付的待核实领单已原子撤回队列"
+                        )
+                        self._requeue_undelivered_claim(popped["lease"], summary=requeue_summary)
                         reclaimed += 1
             finally:
                 with self._lock:
@@ -2447,11 +2478,9 @@ class McpLeaseManager:
             self._pending_claim_verifications.clear()
         for _did, entry in pending_claims:
             try:
-                self._settle_failure(
+                self._requeue_undelivered_claim(
                     entry["lease"],
-                    reason_code="headless_runner_interrupted",
-                    summary="守护进程停止，未交付的待核实领单已回收",
-                    capture_handoff=False,
+                    summary="守护进程停止，未交付的待核实领单已原子撤回队列",
                 )
             except Exception:
                 continue

@@ -2312,6 +2312,57 @@ class TeamUpStore(StoreTelemetryMixin):
             self._reliability_cache.clear()
             return self._project_run_detail_conn(conn, run["task_ref"])
 
+    def requeue_undelivered_dispatch(
+        self,
+        dispatch_id: str,
+        *,
+        summary: str = "",
+    ) -> dict[str, Any]:
+        """Atomically roll back a server-proven undelivered MCP claim without burning attempts or forcing controlled_op readback."""
+        self.clear_live_progress(dispatch_id)
+        now = utcnow()
+        with self._tx() as (conn, pending):
+            disp = conn.execute("SELECT * FROM dispatches WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+            if not disp:
+                raise StoreError("dispatch_not_found", f"未找到执行记录: {dispatch_id}", status=404)
+            run_id, card_id = disp["run_id"], disp["card_id"]
+            run = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            task = conn.execute("SELECT * FROM tasks WHERE run_id = ? AND card_id = ?", (run_id, card_id)).fetchone()
+            if not run or not task:
+                raise StoreError("task_not_found", "任务记录缺失", status=404)
+
+            if disp["status"] in ("passed", "failed", "cancelled"):
+                return self._project_run_detail_conn(conn, run["task_ref"])
+
+            if run["status"] == "cancelled" or task["status"] == "cancelled":
+                _, zh_cancel = reason_label("task_cancelled")
+                conn.execute(
+                    "UPDATE dispatches SET status = 'cancelled', reason_code = 'task_cancelled', "
+                    "reason_zh = ?, summary = ?, worktree_path = NULL, ended_at = ? WHERE dispatch_id = ?",
+                    (zh_cancel, summary or "任务已取消", now, dispatch_id),
+                )
+                return self._project_run_detail_conn(conn, run["task_ref"])
+
+            requeue_zh = "未交付待核实领单已原子撤回队列"
+            conn.execute(
+                "UPDATE dispatches SET status = 'cancelled', reason_code = 'mcp_undelivered_requeued', "
+                "reason_zh = ?, summary = ?, worktree_path = NULL, ended_at = ? WHERE dispatch_id = ?",
+                (requeue_zh, summary or requeue_zh, now, dispatch_id),
+            )
+            if task["active_dispatch_id"] == dispatch_id and task["status"] in ("running", "verifying"):
+                conn.execute(
+                    "UPDATE tasks SET status = 'queued', assigned_role = NULL, active_dispatch_id = NULL, "
+                    "branch_name = NULL, worktree_path = NULL, attempt = MAX(0, attempt - 1), "
+                    "reason_code = NULL, reason_zh = NULL, verify_failure_json = NULL, "
+                    "started_at = CASE WHEN attempt <= 1 THEN NULL ELSE started_at END, "
+                    "ended_at = NULL, updated_at = ? WHERE run_id = ? AND card_id = ?",
+                    (now, run_id, card_id),
+                )
+            self._recompute_run_status(conn, pending, run_id, now)
+            self._reliability_gen += 1
+            self._reliability_cache.clear()
+            return self._project_run_detail_conn(conn, run["task_ref"])
+
     def _cascade_upstream_failure(self, conn: sqlite3.Connection, run_id: str, now: str) -> None:
         while True:
             rows = conn.execute("SELECT card_id, status, depends_on_json FROM tasks WHERE run_id = ?", (run_id,)).fetchall()

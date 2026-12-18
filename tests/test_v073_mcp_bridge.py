@@ -2324,6 +2324,178 @@ class R2RegressionTests(unittest.TestCase):
                     self.assertNotEqual(detail["cards"][0]["status"], "executing")
                     harness.store.cancel_run(run["taskRef"], runtime=harness.runtime, prune=False)
 
+    def test_r3_p1_1_undelivered_claim_atomic_requeue_matrix_and_delivered_controls(self) -> None:
+        with _Harness() as harness:
+            clock = [100.0]
+            manager = harness.app.mcp_leases
+            manager._monotonic = lambda: clock[0]
+            manager.settlement_retry_interval_sec = 2.0
+            orig_is_cancelled = harness.store.is_dispatch_cancelled
+
+            def trigger_undelivered_503(run_ref: str, *, role: str = "kimiwork") -> str:
+                errored = {"done": False}
+
+                def fail_once(dispatch_id):
+                    if not errored["done"]:
+                        errored["done"] = True
+                        raise sqlite3.OperationalError("database is locked")
+                    return orig_is_cancelled(dispatch_id)
+
+                harness.store.is_dispatch_cancelled = fail_once
+                try:
+                    status, payload = harness.request("POST", "/api/mcp/worker/claim", {"role": role})
+                finally:
+                    harness.store.is_dispatch_cancelled = orig_is_cancelled
+                self.assertEqual(status, 503, payload)
+                self.assertEqual(payload.get("code"), "mcp_state_unavailable")
+                self.assertEqual(manager._leases, {})
+                self.assertEqual(manager.active_count(), 1)
+                self.assertEqual(len(manager._pending_claim_verifications), 1)
+                return next(iter(manager._pending_claim_verifications))
+
+            # 4-case matrix: (drain_sweep | expire_sweep) x (controlled_op | consult), max_attempts=1
+            for mode in ("drain_sweep", "expire_sweep"):
+                for atype in ("controlled_op", "consult"):
+                    run = harness.create_run(
+                        role="kimiwork",
+                        card_id=f"r3-{mode}-{atype}",
+                        paths=[],
+                        artifact_type=atype,
+                        max_attempts=1,
+                    )
+                    did = trigger_undelivered_503(run["taskRef"])
+                    if mode == "drain_sweep":
+                        harness.scheduler.begin_drain(reason="r3_matrix", reload=True)
+                        clock[0] += 40.0
+                        try:
+                            self.assertEqual(manager.sweep_expired_leases(), 1)
+                            self.assertTrue(harness.scheduler.wait_until_drained(timeout=0.1))
+                        finally:
+                            harness.scheduler.cancel_drain()
+                    else:
+                        manager._pending_claim_verifications[did]["expires_at"] = time.time() - 1.0
+                        clock[0] += 4000.0
+                        self.assertEqual(manager.sweep_expired_leases(), 1)
+
+                    self.assertEqual(manager._pending_claim_verifications, {})
+                    self.assertEqual(manager._pending_settlements, {})
+                    self.assertEqual(manager.active_count(), 0)
+                    detail = harness.store.get_run_detail(run["taskRef"])
+                    self.assertEqual(detail["status"], "running", (mode, atype, detail))
+                    card = detail["cards"][0]
+                    self.assertEqual(card["status"], "queued", (mode, atype, card))
+                    self.assertEqual(card["attempt"], 0, (mode, atype, card))
+                    self.assertIsNone(card["reasonCode"], (mode, atype, card))
+
+                    # Verify card can actually be claimed ONCE after recovery and delivered cleanly without duplicate delivery.
+                    status, claimed = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+                    self.assertEqual(status, 200, claimed)
+                    self.assertTrue(claimed.get("claimed"), claimed)
+                    new_did = claimed["card"]["dispatchId"]
+                    self.assertNotEqual(new_did, did)
+                    self.assertEqual(claimed["card"]["attempt"], 1)
+                    # Second claim while already active must NOT duplicate-deliver.
+                    status2, claimed2 = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+                    self.assertEqual(status2, 200, claimed2)
+                    self.assertFalse(claimed2.get("claimed"), claimed2)
+                    done = manager.submit(new_did, role="kimiwork", summary=f"ok {atype}", passed=True)
+                    self.assertTrue(done.get("accepted"), done)
+                    self.assertTrue(done.get("settled"), done)
+                    self.assertEqual(harness.store.get_run_detail(run["taskRef"])["cards"][0]["status"], "passed")
+
+            # Next-claim discovers expired undelivered controlled_op -> atomically requeues and immediately claims attempt 1.
+            run_next = harness.create_run(
+                role="kimiwork", card_id="r3-next-claim-exp", paths=[], artifact_type="controlled_op", max_attempts=1,
+            )
+            did_next = trigger_undelivered_503(run_next["taskRef"])
+            manager._pending_claim_verifications[did_next]["expires_at"] = time.time() - 1.0
+            status, claimed_next = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+            self.assertEqual(status, 200, claimed_next)
+            self.assertTrue(claimed_next.get("claimed"), claimed_next)
+            self.assertNotEqual(claimed_next["card"]["dispatchId"], did_next)
+            self.assertEqual(claimed_next["card"]["attempt"], 1)
+            done_next = manager.submit(claimed_next["card"]["dispatchId"], role="kimiwork", summary="ok next", passed=True)
+            self.assertTrue(done_next.get("accepted"), done_next)
+
+            # shutdown_all on undelivered controlled_op -> atomically requeues without readback lock.
+            run_shut = harness.create_run(
+                role="kimiwork", card_id="r3-shutdown-undelivered", paths=[], artifact_type="controlled_op", max_attempts=1,
+            )
+            trigger_undelivered_503(run_shut["taskRef"])
+            manager.shutdown_all()
+            detail_shut = harness.store.get_run_detail(run_shut["taskRef"])
+            self.assertEqual(detail_shut["cards"][0]["status"], "queued")
+            self.assertEqual(detail_shut["cards"][0]["attempt"], 0)
+            harness.store.cancel_run(run_shut["taskRef"], runtime=harness.runtime, prune=False)
+
+            # Requeue DB failure retains pending settlement + drain placeholder until recovered.
+            run_retry_db = harness.create_run(
+                role="kimiwork", card_id="r3-requeue-db-fail", paths=[], artifact_type="controlled_op", max_attempts=1,
+            )
+            did_db = trigger_undelivered_503(run_retry_db["taskRef"])
+            orig_requeue = harness.store.requeue_undelivered_dispatch
+
+            def fail_requeue(dispatch_id, **kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+            harness.store.requeue_undelivered_dispatch = fail_requeue
+            harness.scheduler.begin_drain(reason="r3_db_fail", reload=True)
+            try:
+                manager._pending_claim_verifications[did_db]["expires_at"] = time.time() - 1.0
+                clock[0] += 40.0
+                self.assertEqual(manager.sweep_expired_leases(), 1)
+                self.assertIn(did_db, manager._pending_settlements)
+                self.assertGreaterEqual(manager.active_count(), 1)
+                self.assertFalse(harness.scheduler.wait_until_drained(timeout=0.05))
+            finally:
+                harness.store.requeue_undelivered_dispatch = orig_requeue
+            clock[0] += 40.0
+            self.assertEqual(manager.flush_pending_settlements(), 1)
+            self.assertTrue(harness.scheduler.wait_until_drained(timeout=0.1))
+            harness.scheduler.cancel_drain()
+            detail_db = harness.store.get_run_detail(run_retry_db["taskRef"])
+            self.assertEqual(detail_db["cards"][0]["status"], "queued")
+            self.assertEqual(detail_db["cards"][0]["attempt"], 0)
+            harness.store.cancel_run(run_retry_db["taskRef"], runtime=harness.runtime, prune=False)
+
+            # Cancelled terminal state is preserved by requeue_undelivered_dispatch (never resurrects to queued).
+            run_canc = harness.create_run(
+                role="kimiwork", card_id="r3-requeue-cancel-preserve", paths=[], artifact_type="controlled_op", max_attempts=1,
+            )
+            did_canc = trigger_undelivered_503(run_canc["taskRef"])
+            harness.store.cancel_run(run_canc["taskRef"], runtime=harness.runtime, prune=False)
+            harness.store.requeue_undelivered_dispatch(did_canc, summary="late requeue")
+            manager._pending_claim_verifications.pop(did_canc, None)
+            self.assertEqual(harness.store.get_run_detail(run_canc["taskRef"])["status"], "cancelled")
+
+            # Reverse controls: DELIVERED controlled_op MUST retain readback_required_before_retry (even with magic reason string).
+            for ctrl_mode in ("expired_sweep", "external_magic_reason", "shutdown"):
+                run_ctrl = harness.create_run(
+                    role="kimiwork",
+                    card_id=f"r3-ctrl-{ctrl_mode}",
+                    paths=[],
+                    artifact_type="controlled_op",
+                    max_attempts=2,
+                )
+                status, claimed_ctrl = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+                self.assertEqual(status, 200, claimed_ctrl)
+                self.assertTrue(claimed_ctrl.get("claimed"), claimed_ctrl)
+                did_ctrl = claimed_ctrl["card"]["dispatchId"]
+                if ctrl_mode == "expired_sweep":
+                    manager._leases[did_ctrl].lease_expires_at = time.time() - 1.0
+                    self.assertEqual(manager.sweep_expired_leases(), 1)
+                elif ctrl_mode == "external_magic_reason":
+                    res_rel = manager.release(did_ctrl, role="kimiwork", reason="mcp_undelivered_requeued")
+                    self.assertTrue(res_rel.get("settled"), res_rel)
+                else:
+                    manager.shutdown_all()
+                detail_ctrl = harness.store.get_run_detail(run_ctrl["taskRef"])
+                card_ctrl = detail_ctrl["cards"][0]
+                self.assertEqual(card_ctrl["status"], "blocked_non_retryable", (ctrl_mode, card_ctrl))
+                self.assertEqual(card_ctrl["reasonCode"], "readback_required_before_retry", (ctrl_mode, card_ctrl))
+                self.assertEqual(card_ctrl["attempt"], 1, (ctrl_mode, card_ctrl))
+                harness.store.cancel_run(run_ctrl["taskRef"], runtime=harness.runtime, prune=False)
+
 def _wait_for(predicate, timeout: float = 2.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
