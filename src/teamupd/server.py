@@ -500,6 +500,9 @@ class TeamUpApp:
         post_send: Callable[[], None] | None = None
         started_drain = False
         upgraded_reload = False
+        owned_gen: int | None = None
+        owned_coordinator: threading.Thread | None = None
+        coordinator: threading.Thread | None = None
         with self._drain_reload_lock:
             if self._upgrade_state == "reloading":
                 return 200, self.get_upgrade_status(), None
@@ -509,6 +512,9 @@ class TeamUpApp:
             self._upgrade_state = "idle"
             self._upgrade_reason = ""
             self.scheduler.begin_drain(reason=reason, reload=reload_requested)
+            if started_drain or upgraded_reload:
+                self._drain_gen += 1
+                owned_gen = self._drain_gen
             if reload_requested:
                 coordinator = self._drain_coordinator
                 coordinator_current = bool(
@@ -517,7 +523,8 @@ class TeamUpApp:
                     and self._drain_coordinator_gen == self._drain_gen
                 )
                 if not coordinator_current:
-                    self._drain_gen += 1
+                    if owned_gen is None:
+                        self._drain_gen += 1
                     gen = self._drain_gen
                     coordinator = threading.Thread(
                         target=self._coordinate_drain_reload,
@@ -552,11 +559,20 @@ class TeamUpApp:
                                     self.scheduler.cancel_drain()
 
                     post_send = _start_coordinator
+            if owned_gen is not None:
+                owned_coordinator = coordinator
         try:
             payload = self.get_upgrade_status()
         except Exception:
-            if started_drain or upgraded_reload:
-                with self._drain_reload_lock:
+            with self._drain_reload_lock:
+                if (
+                    owned_gen is not None
+                    and self._drain_gen == owned_gen
+                    and (
+                        not reload_requested
+                        or self._drain_coordinator is owned_coordinator
+                    )
+                ):
                     self._drain_gen += 1
                     self._drain_coordinator = None
                     self._drain_coordinator_gen = 0

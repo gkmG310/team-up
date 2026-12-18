@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr
 import http.client
+import inspect
 import io
 import json
 import os
@@ -895,6 +896,103 @@ class DrainHttpTests(unittest.TestCase):
         self.scheduler._dispatch_available()
         self.assertTrue(self.worker_entered.wait(timeout=2.0))
         self.worker_release.set()
+
+    def test_status_failure_from_stale_request_does_not_roll_back_new_reload_generation(self) -> None:
+        blocker = threading.Event()
+        held = threading.Thread(target=blocker.wait, daemon=True)
+        held.start()
+        self.addCleanup(held.join, 1.0)
+        self.addCleanup(blocker.set)
+        self.scheduler._active_threads["held-generations"] = held
+
+        original_get_status = self.app.get_upgrade_status
+        status_entered = threading.Event()
+        status_release = threading.Event()
+        request_a_errors: list[Exception] = []
+
+        def gated_status():
+            if threading.current_thread().name == "drain-request-a":
+                status_entered.set()
+                status_release.wait(timeout=3.0)
+                raise TimeoutError("request A status failed")
+            return original_get_status()
+
+        def run_request_a() -> None:
+            try:
+                self.app.handle_drain_request({"action": "start", "reload": True})
+            except Exception as exc:
+                request_a_errors.append(exc)
+
+        self.app.get_upgrade_status = gated_status  # type: ignore[method-assign]
+        request_a = threading.Thread(target=run_request_a, name="drain-request-a", daemon=True)
+        try:
+            request_a.start()
+            self.assertTrue(status_entered.wait(timeout=2.0))
+            self.assertEqual(self.app._drain_gen, 1)
+            coordinator_a = self.app._drain_coordinator
+            self.assertIsNotNone(coordinator_a)
+
+            status, cancelled = self.app.handle_drain_request({"action": "cancel"})
+            self.assertEqual(status, 200)
+            self.assertEqual(cancelled["state"], "idle")
+            self.assertEqual(self.app._drain_gen, 2)
+
+            status, started_c = self.app.handle_drain_request({"action": "start", "reload": True})
+            self.assertEqual(status, 200)
+            self.assertEqual(started_c["state"], "draining")
+            self.assertEqual(self.app._drain_gen, 3)
+            coordinator_c = self.app._drain_coordinator
+            self.assertIsNotNone(coordinator_c)
+            self.assertIsNot(coordinator_c, coordinator_a)
+
+            status_release.set()
+            request_a.join(timeout=2.0)
+            self.assertFalse(request_a.is_alive())
+            self.assertEqual(len(request_a_errors), 1)
+            self.assertIsInstance(request_a_errors[0], TimeoutError)
+
+            self.assertEqual(self.app._drain_gen, 3)
+            self.assertIs(self.app._drain_coordinator, coordinator_c)
+            self.assertEqual(self.app._drain_coordinator_gen, 3)
+            drain = self.scheduler.drain_status()
+            self.assertTrue(drain["draining"])
+            self.assertTrue(drain["reload"])
+            self.assertEqual(self.reload_calls, [])
+        finally:
+            status_release.set()
+            request_a.join(timeout=2.0)
+            self.app.get_upgrade_status = original_get_status  # type: ignore[method-assign]
+            blocker.set()
+
+    def test_status_failure_after_drain_only_upgrade_rolls_back_reload_only(self) -> None:
+        status, draining = self.app.handle_drain_request(
+            {"action": "start", "reason": "drain-only"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(draining["state"], "draining")
+        previous_drain = self.scheduler.drain_status()
+        previous_gen = self.app._drain_gen
+
+        original_get_status = self.app.get_upgrade_status
+
+        def failing_status():
+            raise TimeoutError("upgrade status failed")
+
+        self.app.get_upgrade_status = failing_status  # type: ignore[method-assign]
+        try:
+            with self.assertRaises(TimeoutError):
+                self.app._prepare_drain_request({"action": "start", "reload": True})
+        finally:
+            self.app.get_upgrade_status = original_get_status  # type: ignore[method-assign]
+
+        current_drain = self.scheduler.drain_status()
+        self.assertTrue(current_drain["draining"])
+        self.assertFalse(current_drain["reload"])
+        self.assertEqual(current_drain["startedAt"], previous_drain["startedAt"])
+        self.assertEqual(current_drain["reason"], "drain-only")
+        self.assertIsNone(self.app._drain_coordinator)
+        self.assertEqual(self.app._drain_coordinator_gen, 0)
+        self.assertEqual(self.app._drain_gen, previous_gen + 2)
 
     def test_app_normalizes_data_and_repo_roots(self) -> None:
         app = TeamUpApp(
@@ -1814,6 +1912,170 @@ class DaemonStartupTests(unittest.TestCase):
         self.assertIsNone(returned)
         self.assertIn("[teamupd] release snapshot failed: disk full", stderr_buf.getvalue())
         self.assertEqual(app_instances[0].snapshot_errors[-1], "disk full")
+
+    def test_managed_snapshot_preserves_reloading_until_supervisor_commits_idle(self) -> None:
+        captured: dict[str, object] = {}
+
+        class FakeScheduler:
+            def __init__(self, **kwargs):
+                self.paused = bool(kwargs.get("start_paused"))
+
+            def start(self) -> None:
+                return None
+
+            def stop(self, timeout: float = 5.0) -> None:
+                return None
+
+            def wake(self) -> None:
+                return None
+
+            def resume_admission(self) -> None:
+                self.paused = False
+
+            def drain_status(self) -> dict:
+                return {
+                    "draining": False,
+                    "reload": False,
+                    "reason": "",
+                    "startedAt": None,
+                    "active": {"workers": 0, "reviews": 0, "turboMerges": 0, "total": 0},
+                }
+
+        class FakeServer:
+            def __init__(self, addr, app):
+                captured["app"] = app
+
+            def serve_forever(self, *args, **kwargs) -> None:
+                return None
+
+            def server_close(self) -> None:
+                return None
+
+        class FakeSoundNotifier:
+            @classmethod
+            def from_env(cls):
+                return None
+
+        data_root = self.root / "managed-snapshot-data"
+        write_release_state(data_root, {"upgrade": {"state": "reloading", "reason": "deploy"}})
+        real_record = daemon_module.record_healthy_release
+        real_finalize = reloader_module._finalize_healthy_release
+        snapshot_calls: list[dict] = []
+        snapshot_finished = threading.Event()
+
+        def recording_snapshot(*args, **kwargs):
+            snapshot_calls.append(kwargs)
+            try:
+                parameters = inspect.signature(real_record).parameters.values()
+                if any(
+                    parameter.name == "update_upgrade_state"
+                    or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in parameters
+                ):
+                    return real_record(*args, **kwargs)
+                record_kwargs = dict(kwargs)
+                update_upgrade_state = record_kwargs.pop("update_upgrade_state")
+
+                def compatible_finalize(data_root_arg, manifest):
+                    if update_upgrade_state:
+                        return real_finalize(data_root_arg, manifest)
+                    with reloader_module._release_state_lock(data_root_arg):
+                        state = read_release_state(data_root_arg)
+                        if manifest is not None:
+                            state["lastGood"] = manifest
+                        write_release_state(data_root_arg, state)
+                        return state
+
+                with patch.object(
+                    reloader_module,
+                    "_finalize_healthy_release",
+                    side_effect=compatible_finalize,
+                ):
+                    return real_record(*args, **record_kwargs)
+            finally:
+                snapshot_finished.set()
+
+        record_patcher = patch.object(
+            daemon_module, "record_healthy_release", side_effect=recording_snapshot
+        )
+        sha_patcher = patch.object(daemon_module, "resolve_git_head_sha", return_value="abc123def456")
+        record_patcher.start()
+        sha_patcher.start()
+        self.addCleanup(record_patcher.stop)
+        self.addCleanup(sha_patcher.stop)
+        with (
+            patch.dict(os.environ, {"TEAMUP_SUPERVISED_BOOT": "true", "TEAMUP_ROLLBACK_ACTIVE": ""}),
+            patch.object(daemon_module, "DispatchScheduler", FakeScheduler),
+            patch.object(daemon_module, "TeamUpHTTPServer", FakeServer),
+            patch.object(daemon_module, "_find_latest_legacy_workbench_db", return_value=None),
+            patch.object(daemon_module, "sync_login_path", return_value={}),
+            patch.object(daemon_module, "SystemSoundNotifier", FakeSoundNotifier),
+            patch.object(daemon_module.signal, "signal", return_value=None),
+            patch("teamupd.server.KimiRenewalManager", lambda **kwargs: _KimiRenewal()),
+        ):
+            self.assertEqual(
+                daemon_module.run_daemon(
+                    data_root=data_root,
+                    port=0,
+                    skip_mutex=True,
+                    skip_session_publish=True,
+                ),
+                0,
+            )
+
+        app = captured["app"]
+        self.assertIsInstance(app, TeamUpApp)
+        httpd = TeamUpHTTPServer(("127.0.0.1", 0), app)
+        port = int(httpd.server_address[1])
+        app.port = port
+        server_thread = threading.Thread(
+            target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
+        server_thread.start()
+        try:
+            def request(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                try:
+                    connection.request(
+                        method,
+                        path,
+                        body=json.dumps(body).encode("utf-8") if body is not None else None,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Origin": f"http://127.0.0.1:{port}",
+                        },
+                    )
+                    response = connection.getresponse()
+                    raw = response.read()
+                    return int(response.status), json.loads(raw.decode("utf-8")) if raw else {}
+                finally:
+                    connection.close()
+
+            status, accepted = request("POST", "/api/ops/reload-accept", {})
+            self.assertEqual(status, 200)
+            self.assertTrue(accepted["accepted"])
+            self.assertTrue(snapshot_finished.wait(timeout=3.0))
+            self.assertTrue(
+                _wait_for(lambda: read_release_state(data_root).get("lastGood") is not None)
+            )
+            self.assertEqual(len(snapshot_calls), 1)
+            self.assertIs(snapshot_calls[0]["update_upgrade_state"], False)
+
+            status, reloading = request("GET", "/api/ops/upgrade-status")
+            self.assertEqual(status, 200)
+            self.assertEqual(reloading["state"], "reloading")
+            self.assertIsNotNone(reloading["lastGood"])
+            self.assertTrue(reloading["lastGood"]["snapshotReady"])
+
+            write_release_state(data_root, {"upgrade": {"state": "idle"}})
+            status, idle = request("GET", "/api/ops/upgrade-status")
+            self.assertEqual(status, 200)
+            self.assertEqual(idle["state"], "idle")
+            self.assertEqual(idle["lastGood"], reloading["lastGood"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            server_thread.join(timeout=3.0)
 
     def test_real_http_reload_accept_returns_before_delayed_daemon_snapshot(self) -> None:
         captured: dict[str, object] = {}

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import errno
+import inspect
 import json
 import os
 from pathlib import Path
@@ -376,16 +377,27 @@ def run_daemon(
         release_snapshot_lock = threading.Lock()
         release_snapshot_thread: threading.Thread | None = None
 
-        def _record_release() -> str | None:
+        def _record_release(*, update_upgrade_state: bool = True) -> str | None:
             try:
-                record_healthy_release(
-                    data_root,
-                    repo_root,
-                    version=VERSION,
-                    deployment_id=DEPLOYMENT_ID,
-                    commit_sha=resolve_git_head_sha(repo_root),
-                    is_rollback=rollback_active,
-                )
+                record_kwargs = {
+                    "version": VERSION,
+                    "deployment_id": DEPLOYMENT_ID,
+                    "commit_sha": resolve_git_head_sha(repo_root),
+                    "is_rollback": rollback_active,
+                    "update_upgrade_state": update_upgrade_state,
+                }
+                try:
+                    parameters = inspect.signature(record_healthy_release).parameters.values()
+                    accepts_update_upgrade_state = any(
+                        parameter.name == "update_upgrade_state"
+                        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                        for parameter in parameters
+                    )
+                except (TypeError, ValueError):
+                    accepts_update_upgrade_state = True
+                if not accepts_update_upgrade_state:
+                    record_kwargs.pop("update_upgrade_state")
+                record_healthy_release(data_root, repo_root, **record_kwargs)
             except Exception as exc:
                 err_text = str(exc)
                 print(f"[teamupd] release snapshot failed: {exc}", file=sys.stderr)
@@ -398,7 +410,7 @@ def run_daemon(
 
         def _record_release_async() -> None:
             time.sleep(0.15)
-            _record_release()
+            _record_release(update_upgrade_state=False)
 
         def _on_reload_accept() -> str | None:
             nonlocal release_snapshot_thread
@@ -444,7 +456,12 @@ def run_daemon(
 
         scheduler.start()
         if not skip_session_publish and not supervised_boot:
-            threading.Thread(target=_record_release, name="teamupd-release-snapshot", daemon=True).start()
+            threading.Thread(
+                target=_record_release,
+                kwargs={"update_upgrade_state": True},
+                name="teamupd-release-snapshot",
+                daemon=True,
+            ).start()
         print(f"teamupd v{VERSION} listening on http://127.0.0.1:{port} (data={data_root}, runtime={runtime.name})", flush=True)
 
         signal.signal(signal.SIGINT, _shutdown)
