@@ -17,6 +17,16 @@ MAX_CARD_SUMMARY = 3000
 POOL_ROLES = frozenset(("codex", "antigravity", "dsh", "kimicode", "opencode", "zcode"))
 
 
+def _allowed_pool_roles() -> frozenset[str]:
+    roles = set(POOL_ROLES)
+    try:
+        from teamupd.mcp_bridge import pull_worker_roles
+        roles.update(pull_worker_roles())
+    except Exception:
+        roles.add("kimiwork")
+    return frozenset(roles)
+
+
 def normalize_exclusive_path(value: object) -> str:
     """Accept a file or directory prefix, including a single trailing / or /**."""
     if not isinstance(value, str):
@@ -65,9 +75,10 @@ def normalize_dispatch_pool(spec: Mapping) -> dict:
         limit = card.get("maxAttempts", 3)
         if not isinstance(cid, str) or not CARD_ID.fullmatch(cid) or cid in seen_ids:
             raise DispatchSpecError("invalid_cli_card_id", cardIndex=idx, field="cardId")
+        allowed_roles = _allowed_pool_roles()
         if not isinstance(roles, list) or not 1 <= len(roles) <= 6 or any(
-                not isinstance(role, str) or role not in POOL_ROLES for role in roles) or len(set(roles)) != len(roles):
-            raise DispatchSpecError("invalid_cli_card_roles", cardId=cid, field="eligibleRoles", allowed=sorted(POOL_ROLES))
+                not isinstance(role, str) or role not in allowed_roles for role in roles) or len(set(roles)) != len(roles):
+            raise DispatchSpecError("invalid_cli_card_roles", cardId=cid, field="eligibleRoles", allowed=sorted(allowed_roles))
         if type(limit) is not int or not 1 <= limit <= 3:
             raise DispatchSpecError("invalid_cli_card_max_attempts", cardId=cid, field="maxAttempts")
         if not isinstance(title, str) or not 1 <= len(title.strip()) <= 160 or any(ord(c) < 32 for c in title):

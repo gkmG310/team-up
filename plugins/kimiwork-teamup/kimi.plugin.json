@@ -1,0 +1,26 @@
+{
+  "name": "teamup-worker",
+  "version": "0.7.3",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Team Up 自动接单",
+    "shortDescription": "按端认领 Team Up 卡片、看门狗自动等待与原地热自修交付",
+    "category": "Productivity"
+  },
+  "mcpServers": {
+    "teamup": {
+      "command": "<PYTHON_EXE>",
+      "args": [
+        "-B",
+        "-m",
+        "teamupd.mcp_worker",
+        "--role",
+        "kimiwork"
+      ],
+      "env": {
+        "PYTHONPATH": "<TEAMUP_SRC>",
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}

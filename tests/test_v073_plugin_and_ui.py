@@ -1,0 +1,591 @@
+"""Tests for Team Up v0.7.3: Kimi Work plugin template, installer, and quota/Ops UI."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+PLUGIN_DIR = ROOT / "plugins" / "kimiwork-teamup"
+INSTALLER = ROOT / "scripts" / "install_kimiwork_plugin.py"
+WORKBENCH = ROOT / "window" / "kimi_vendor" / "workbench.js"
+SUBSCRIPTION_URL = "https://www.kimi.com/settings/subscription"
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
+def _run_installer(args: list[str], *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        [sys.executable, str(INSTALLER), *args],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        timeout=30,
+        check=False,
+        creationflags=_CREATE_NO_WINDOW,
+    )
+
+
+def _decode_json_stdout(proc: subprocess.CompletedProcess[bytes]) -> dict:
+    return json.loads(proc.stdout.decode("utf-8"))
+
+
+class KimiWorkPluginTemplateTests(unittest.TestCase):
+    def test_plugin_manifest_contract(self) -> None:
+        manifest_path = PLUGIN_DIR / "kimi.plugin.json"
+        self.assertTrue(manifest_path.is_file())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["name"], "teamup-worker")
+        self.assertEqual(manifest["version"], "0.7.3")
+        self.assertEqual(manifest["skills"], "./skills/")
+        self.assertEqual(manifest["interface"], {
+            "displayName": "Team Up 自动接单",
+            "shortDescription": "按端认领 Team Up 卡片、看门狗自动等待与原地热自修交付",
+            "category": "Productivity",
+        })
+        server = manifest["mcpServers"]["teamup"]
+        self.assertEqual(server["command"], "<PYTHON_EXE>")
+        self.assertEqual(server["args"], ["-B", "-m", "teamupd.mcp_worker", "--role", "kimiwork"])
+        self.assertEqual(server["env"], {
+            "PYTHONPATH": "<TEAMUP_SRC>",
+            "PYTHONIOENCODING": "utf-8",
+        })
+
+    def test_watchdog_skill_documents_required_protocol(self) -> None:
+        skill_path = PLUGIN_DIR / "skills" / "teamup-watchdog" / "SKILL.md"
+        self.assertTrue(skill_path.is_file())
+        text = skill_path.read_text(encoding="utf-8")
+        for token in (
+            "name: teamup-watchdog",
+            "description: 按端认领 Team Up 卡片、看门狗自动等待与原地热自修交付",
+            "eligibleRoles",
+            "kimiwork",
+            "绝不抢占无头 CLI 默认池卡片",
+            "teamup_wait_for_card(timeout_sec=300, auto_claim=True)",
+            "worktreePath",
+            "paths",
+            "teamup_heartbeat(dispatch_id, message)",
+            "teamup_submit_card(dispatch_id, summary, passed=True)",
+            "retryInPlace: true",
+            "outOfScopePaths",
+            "verifyFailure",
+            "最多 3 次提交",
+            "automation",
+            "5-10 分钟",
+            "teamup_wait_for_card(timeout_sec=60, auto_claim=True)",
+            "无单秒退不占上下文",
+            "当前积压",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, text)
+        self.assertIn("```text", text)
+
+    def test_root_skill_adds_kimiwork_routing_note_and_keeps_v072_header(self) -> None:
+        text = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("对齐版本**：`v0.7.2`", text)
+        self.assertIn(
+            '如需派给 Kimi Work 等桌面端 MCP 接单，在 `eligibleRoles` 中显式写 `["kimiwork"]`'
+            "（按端精确归属，默认池不包含 `kimiwork`）",
+            text,
+        )
+
+
+class InstallKimiWorkPluginTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def test_render_out_dir_replaces_placeholders_and_uses_real_paths(self) -> None:
+        out_dir = self.tmp / "rendered"
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "ascii"
+        proc = _run_installer(["--out-dir", str(out_dir)], env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        summary = _decode_json_stdout(proc)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["role"], "kimiwork")
+        self.assertEqual(summary["plugin"], "teamup-worker")
+        self.assertEqual(summary["version"], "0.7.3")
+        self.assertEqual(Path(summary["outDir"]), out_dir.resolve())
+        self.assertIn("kimi.plugin.json", summary["files"])
+        self.assertIn("skills/teamup-watchdog/SKILL.md", summary["files"])
+
+        manifest_text = (out_dir / "kimi.plugin.json").read_text(encoding="utf-8")
+        self.assertNotIn("<PYTHON_EXE>", manifest_text)
+        self.assertNotIn("<TEAMUP_SRC>", manifest_text)
+        manifest = json.loads(manifest_text)
+        server = manifest["mcpServers"]["teamup"]
+        self.assertEqual(server["command"], sys.executable)
+        self.assertEqual(server["args"], ["-B", "-m", "teamupd.mcp_worker", "--role", "kimiwork"])
+        self.assertEqual(server["env"]["PYTHONPATH"], str((ROOT / "src").resolve()))
+        self.assertTrue(Path(server["env"]["PYTHONPATH"]).is_absolute())
+        self.assertEqual(server["env"]["PYTHONIOENCODING"], "utf-8")
+        self.assertEqual(manifest["name"], "teamup-worker")
+        self.assertEqual(manifest["version"], "0.7.3")
+        self.assertEqual(manifest["interface"]["displayName"], "Team Up 自动接单")
+
+        rendered_skill = (out_dir / "skills" / "teamup-watchdog" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("teamup_wait_for_card(timeout_sec=300, auto_claim=True)", rendered_skill)
+
+    def test_role_override_reuses_template_for_other_desktop_hosts(self) -> None:
+        out_dir = self.tmp / "codex-out"
+        proc = _run_installer(["--out-dir", str(out_dir), "--role", "codex"])
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        summary = _decode_json_stdout(proc)
+        self.assertEqual(summary["role"], "codex")
+        manifest = json.loads((out_dir / "kimi.plugin.json").read_text(encoding="utf-8"))
+        args = manifest["mcpServers"]["teamup"]["args"]
+        self.assertEqual(args[args.index("--role") + 1], "codex")
+        self.assertEqual(args[:4], ["-B", "-m", "teamupd.mcp_worker", "--role"])
+
+    def test_default_out_dir_is_temporary_directory(self) -> None:
+        proc = _run_installer([])
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        summary = _decode_json_stdout(proc)
+        out_dir = Path(summary["outDir"])
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        self.assertTrue(out_dir.is_dir())
+        self.assertTrue((out_dir / "kimi.plugin.json").is_file())
+        self.assertTrue((out_dir / "skills" / "teamup-watchdog" / "SKILL.md").is_file())
+
+    def test_print_mcp_json_outputs_pasteable_fragment(self) -> None:
+        proc = _run_installer(["--print-mcp-json", "--role", "kimiwork"])
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        payload = _decode_json_stdout(proc)
+        self.assertEqual(list(payload), ["mcpServers"])
+        server = payload["mcpServers"]["teamup"]
+        self.assertEqual(server["command"], sys.executable)
+        self.assertEqual(server["args"], ["-B", "-m", "teamupd.mcp_worker", "--role", "kimiwork"])
+        self.assertEqual(server["env"], {
+            "PYTHONPATH": str((ROOT / "src").resolve()),
+            "PYTHONIOENCODING": "utf-8",
+        })
+
+    def test_install_dir_syncs_plugin_files_without_touching_unrelated_content(self) -> None:
+        out_dir = self.tmp / "rendered-sync"
+        install_dir = self.tmp / "kimi-plugins" / "teamup-worker"
+        install_dir.mkdir(parents=True)
+        credentials = install_dir / "credentials.json"
+        credentials.write_text('{"token":"keep-me"}', encoding="utf-8")
+        unrelated = install_dir / "user-notes.md"
+        unrelated.write_text("do not touch\n", encoding="utf-8")
+        nested = install_dir / "skills" / "other-skill" / "SKILL.md"
+        nested.parent.mkdir(parents=True)
+        nested.write_text("other skill\n", encoding="utf-8")
+
+        proc = _run_installer([
+            "--out-dir", str(out_dir),
+            "--install-kimiwork-dir", str(install_dir),
+        ])
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        summary = _decode_json_stdout(proc)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(Path(summary["installDir"]), install_dir.resolve())
+        self.assertEqual(
+            sorted(summary["installedFiles"]),
+            ["kimi.plugin.json", "skills/teamup-watchdog/SKILL.md"],
+        )
+        self.assertEqual(
+            (install_dir / "kimi.plugin.json").read_bytes(),
+            (out_dir / "kimi.plugin.json").read_bytes(),
+        )
+        self.assertEqual(
+            (install_dir / "skills" / "teamup-watchdog" / "SKILL.md").read_bytes(),
+            (out_dir / "skills" / "teamup-watchdog" / "SKILL.md").read_bytes(),
+        )
+        self.assertEqual(credentials.read_text(encoding="utf-8"), '{"token":"keep-me"}')
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "do not touch\n")
+        self.assertEqual(nested.read_text(encoding="utf-8"), "other skill\n")
+
+    def test_install_dir_without_out_dir_renders_to_temp_and_syncs(self) -> None:
+        install_dir = self.tmp / "direct-install"
+        proc = _run_installer(["--install-kimiwork-dir", str(install_dir), "--role", "claude"])
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        summary = _decode_json_stdout(proc)
+        out_dir = Path(summary["outDir"])
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        self.assertTrue(out_dir.is_dir())
+        manifest = json.loads((install_dir / "kimi.plugin.json").read_text(encoding="utf-8"))
+        args = manifest["mcpServers"]["teamup"]["args"]
+        self.assertEqual(args[args.index("--role") + 1], "claude")
+        self.assertTrue((install_dir / "skills" / "teamup-watchdog" / "SKILL.md").is_file())
+
+    def test_invalid_role_and_file_install_target_fail_with_json_error(self) -> None:
+        bad_role = _run_installer(["--role", "bad role", "--out-dir", str(self.tmp / "bad")])
+        self.assertNotEqual(bad_role.returncode, 0)
+        payload = json.loads(bad_role.stderr.decode("utf-8"))
+        self.assertFalse(payload["ok"])
+        self.assertIn("invalid role", payload["error"])
+        self.assertFalse((self.tmp / "bad").exists())
+
+        target_file = self.tmp / "not-a-dir.txt"
+        target_file.write_text("x", encoding="utf-8")
+        bad_target = _run_installer([
+            "--out-dir", str(self.tmp / "ok-out"),
+            "--install-kimiwork-dir", str(target_file),
+        ])
+        self.assertNotEqual(bad_target.returncode, 0)
+        payload = json.loads(bad_target.stderr.decode("utf-8"))
+        self.assertFalse(payload["ok"])
+        self.assertIn("not a directory", payload["error"])
+        self.assertEqual(target_file.read_text(encoding="utf-8"), "x")
+
+
+class WorkbenchQuotaAndOpsUiTests(unittest.TestCase):
+    def test_kimiwork_quota_card_renders_official_subscription_link_regardless_of_provider_switch(self) -> None:
+        script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const workbench = fs.readFileSync(process.argv[1], "utf8");
+function sourceBetween(start, end) {
+  const from = workbench.indexOf(start);
+  assert.ok(from >= 0, `missing source start: ${start}`);
+  const to = workbench.indexOf(end, from);
+  assert.ok(to > from, `missing source end: ${end}`);
+  return workbench.slice(from, to);
+}
+const renderSrc = sourceBetween("  function renderQuotaPoolView(poolsData) {", "  function renderQuotaDashboard() {");
+
+const testSource = `
+function makeClassList() {
+  const values = new Set();
+  return {
+    add(...items) { items.forEach((item) => values.add(item)); },
+    remove(...items) { items.forEach((item) => values.delete(item)); },
+    contains(item) { return values.has(item); },
+    toggle(item, force) {
+      const on = force === undefined ? !values.has(item) : Boolean(force);
+      if (on) values.add(item); else values.delete(item);
+      return on;
+    },
+  };
+}
+function makeElement(tag = "div", text = "", className = "") {
+  const classes = makeClassList();
+  String(className).split(/\\s+/).filter(Boolean).forEach((item) => classes.add(item));
+  const attributes = new Map();
+  return {
+    tag,
+    tagName: String(tag).toUpperCase(),
+    textContent: String(text),
+    className: String(className),
+    classList: classes,
+    children: [],
+    dataset: {},
+    disabled: false,
+    hidden: false,
+    open: false,
+    setAttribute(key, value) { attributes.set(key, String(value)); },
+    getAttribute(key) { return attributes.has(key) ? attributes.get(key) : null; },
+    addEventListener() {},
+    append(...items) { this.children.push(...items.filter(Boolean)); },
+    prepend(...items) { this.children.unshift(...items.filter(Boolean)); },
+    replaceChildren(...items) { this.children = items.filter(Boolean); },
+    querySelectorAll() { return []; },
+  };
+}
+function node(tag, text = "", className = "") { return makeElement(tag, text, className); }
+function walk(item, out = []) {
+  if (!item || typeof item !== "object") return out;
+  out.push(item);
+  for (const child of item.children || []) walk(child, out);
+  return out;
+}
+function textOf(item) {
+  return String(item?.textContent || "") + (item?.children || []).map(textOf).join(" ");
+}
+let latestOpsCard = {
+  capabilities: {
+    providerSwitch: { wired: false },
+    kimiRenewal: { wired: false, supported: false },
+  },
+};
+const openQuotaProviders = new Set();
+const quotaCardsGrid = makeElement();
+const quotaSyncNote = null;
+const sidebarQuotaPill = null;
+const quotaSummaryGrid = null;
+const quotaBindingsCard = null;
+const quotaBindingsList = null;
+const modelsCatalog = {};
+const liveProvidersByRole = {};
+const pendingProviderSwitches = [];
+const poolLoginActivity = new Map();
+const lastKimiSamples = new Map();
+const reauthRoles = new Set();
+function normalizeQuotaPoolsArray(value) { return Array.isArray(value) ? value : []; }
+function validPoolSubPools(pool) { return Array.isArray(pool?.subPools) ? pool.subPools : []; }
+function dynamicModeRoles() { return ["kimicode", "kimiwork", "codex"]; }
+function humanRoleName(role) { return role; }
+function minPoolPct() { return null; }
+function formatShortTime() { return ""; }
+function agentAvatar() { return makeElement("span"); }
+function quotaTrack() { return makeElement("progress"); }
+function validQuotaRatio() { return null; }
+function shortModelLabel() { return "默认"; }
+function quotaSwitchButton() { return makeElement("button"); }
+function selectPoolSubPoolsForModel() { return []; }
+function modelEffortText() { return ""; }
+function canUseKimiRenewal() { return false; }
+function kimiRenewalPending() { return false; }
+
+${renderSrc}
+
+function renderKimiWorkCard(providerSwitchWired) {
+  latestOpsCard = {
+    capabilities: {
+      providerSwitch: { wired: providerSwitchWired },
+      kimiRenewal: { wired: false, supported: false },
+    },
+  };
+  quotaCardsGrid.replaceChildren();
+  renderQuotaPoolView({
+    pools: [{
+      id: "pool-kimiwork",
+      provider: "kimiwork",
+      reauthRole: "kimiwork",
+      account: "KIMIWORK_ACCOUNT",
+      status: "ok",
+    }],
+    bindings: { kimiwork: "pool-kimiwork" },
+  });
+  const articles = walk(quotaCardsGrid).filter((item) => item.tagName === "ARTICLE");
+  return articles.find((item) => textOf(item).includes("KIMIWORK_ACCOUNT"));
+}
+
+for (const wired of [false, true]) {
+  const card = renderKimiWorkCard(wired);
+  assert.ok(card, "missing kimiwork quota card for wired=" + wired);
+  const links = walk(card).filter((item) => item.tagName === "A" && textOf(item) === "查看官方订阅页");
+  assert.strictEqual(links.length, 1, "expected one subscription link for wired=" + wired);
+  const link = links[0];
+  assert.strictEqual(link.href, "${SUBSCRIPTION_URL}");
+  assert.strictEqual(link.target, "_blank");
+  assert.strictEqual(link.rel, "noopener noreferrer");
+  assert.strictEqual(link.getAttribute("href"), "${SUBSCRIPTION_URL}");
+  assert.strictEqual(link.getAttribute("target"), "_blank");
+  assert.strictEqual(link.getAttribute("rel"), "noopener noreferrer");
+  const classes = String(link.className).split(/\\s+/);
+  assert.ok(classes.includes("button"), "missing button class");
+  assert.ok(classes.includes("button-secondary"), "missing button-secondary class");
+  assert.ok(!walk(card).some((item) => item.tagName === "BUTTON" && textOf(item) === "查看官方订阅页"));
+}
+console.log("V073_QUOTA_CARD_VM_OK");
+`;
+
+assert.ok(!workbench.includes("/api/ops/kimi-subscription"), "dead legacy subscription endpoint still referenced");
+vm.runInNewContext(testSource, { console, assert, Map, Set, JSON, Object, Array, String, Number, Boolean, RegExp, Promise, Error });
+""".replace("${SUBSCRIPTION_URL}", SUBSCRIPTION_URL)
+        result = subprocess.run(
+            ["node", "-e", script, str(WORKBENCH)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=25,
+            check=False,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        self.assertEqual(
+            result.returncode, 0,
+            f"Node VM quota card test failed:\nOUT:{result.stdout}\nERR:{result.stderr}",
+        )
+        self.assertIn("V073_QUOTA_CARD_VM_OK", result.stdout)
+
+    def test_render_ops_card_shows_kimiwork_mcp_watchdog_state(self) -> None:
+        script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const workbench = fs.readFileSync(process.argv[1], "utf8");
+function sourceBetween(start, end) {
+  const from = workbench.indexOf(start);
+  assert.ok(from >= 0, `missing source start: ${start}`);
+  const to = workbench.indexOf(end, from);
+  assert.ok(to > from, `missing source end: ${end}`);
+  return workbench.slice(from, to);
+}
+const renderSrc = sourceBetween("  function renderOpsCard(card) {", "  let latestRewireStatus = null;");
+
+const testSource = `
+function makeEl(tag, text, className) {
+  const attrs = new Map();
+  const classes = new Set(String(className || "").split(/\\s+/).filter(Boolean));
+  const el = {
+    tag,
+    tagName: String(tag).toUpperCase(),
+    textContent: text == null ? "" : String(text),
+    className: className || "",
+    children: [],
+    listeners: {},
+    dataset: {},
+    classList: {
+      add(...items) { items.forEach((item) => classes.add(item)); },
+      remove(...items) { items.forEach((item) => classes.delete(item)); },
+      contains(item) { return classes.has(item); },
+      toggle(item, force) {
+        const on = force === undefined ? !classes.has(item) : Boolean(force);
+        if (on) classes.add(item); else classes.delete(item);
+        return on;
+      },
+    },
+    disabled: false,
+    hidden: false,
+    type: "",
+    value: "",
+    open: false,
+    setAttribute(key, value) { attrs.set(key, String(value)); },
+    getAttribute(key) { return attrs.has(key) ? attrs.get(key) : null; },
+    append(...kids) { for (const kid of kids) if (kid != null) el.children.push(kid); },
+    prepend(...kids) { el.children.unshift(...kids.filter((kid) => kid != null)); },
+    replaceChildren(...kids) { el.children = kids.filter((kid) => kid != null); },
+    addEventListener(type, fn) { (el.listeners[type] || (el.listeners[type] = [])).push(fn); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+const node = (tag, text, className) => makeEl(tag, text, className);
+let opsStatusCard = makeEl("div", "", "ops-status-card");
+let opsRebindRequestBtn = null;
+let opsRebindRoleSelect = null;
+let opsRebindTargetInput = null;
+let opsAdminFeedback = null;
+let opsRefreshBtn = null;
+const opsStatusMsg = null;
+let sidebarOpsPill = null;
+const opsOverallLabels = {};
+const opsHostLabels = { ready: ["就绪", "ok"], missing: ["未配置", "danger"] };
+const cliRepinSending = new Map();
+let hostsCatalog = null;
+let reloadingHostsCatalog = false;
+let activeView = "ops";
+let activeDrawer = "ops";
+const opsDrawer = { hidden: false };
+let latestOpsCard = null;
+let latestUpgradeStatus = null;
+let latestRewireStatus = null;
+let apiHandler = async () => ({ ok: true, status: 200, data: { ok: true } });
+async function apiJson(url, options = {}) { return apiHandler(url, options); }
+function showToast() {}
+async function loadOpsStatus() {}
+async function loadHostsCatalog() { return null; }
+async function loadHostModes() {}
+async function loadModelsCatalog() {}
+function renderQuotaDashboard() {}
+function renderActiveWorkspace() {}
+function syncReviewRunButtonState() {}
+function syncOpsRebindZcodeOption() {}
+function svgIcon() { return makeEl("svg"); }
+function cliHealthLine() { return ""; }
+function requestCliRepin() {}
+function activeDisplayRoles(extraSources = []) {
+  const out = [];
+  const hosts = extraSources[0] || {};
+  for (const [id, info] of Object.entries(hosts)) {
+    out.push([id, String(info?.label || id)]);
+  }
+  return out;
+}
+function walk(el, out = []) {
+  if (!el || typeof el !== "object") return out;
+  out.push(el);
+  for (const child of el.children || []) walk(child, out);
+  return out;
+}
+function renderCardText(hosts) {
+  opsStatusCard.replaceChildren();
+  const card = {
+    overallStatus: "healthy",
+    servicesOk: true,
+    deploymentId: "TEAMUP-V073-LOCAL",
+    hosts,
+    capabilities: { providerSwitch: { wired: true } },
+  };
+  latestOpsCard = card;
+  renderOpsCard(card);
+  return walk(opsStatusCard).map((el) => el.textContent || "").join(" | ");
+}
+
+${renderSrc}
+
+let text = renderCardText({
+  kimiwork: {
+    status: "ready",
+    label: "Kimi Work",
+    reason: "",
+    suggestedAction: "none",
+    mcp: { mcpConnected: true, activeWatchers: 2, activeLeases: 3 },
+  },
+});
+assert.ok(text.includes("MCP 看门狗在线（监听 2 · 执行中 3）"), text);
+assert.ok(!text.includes("MCP 看门狗待连接"), text);
+
+text = renderCardText({
+  kimiwork: {
+    status: "ready",
+    label: "Kimi Work",
+    suggestedAction: "none",
+    mcp: { mcpConnected: false, activeWatchers: 5, activeLeases: 1 },
+  },
+});
+assert.ok(text.includes("MCP 看门狗待连接"), text);
+assert.ok(!text.includes("MCP 看门狗在线"), text);
+
+text = renderCardText({
+  kimiwork: {
+    status: "ready",
+    label: "Kimi Work",
+    suggestedAction: "none",
+    mcp: { mcpConnected: true },
+  },
+});
+assert.ok(text.includes("MCP 看门狗在线（监听 0 · 执行中 0）"), text);
+
+text = renderCardText({
+  kimiwork: { status: "ready", label: "Kimi Work", suggestedAction: "none" },
+});
+assert.ok(!text.includes("MCP 看门狗"), text);
+
+text = renderCardText({
+  codex: {
+    status: "ready",
+    label: "Codex",
+    suggestedAction: "none",
+    mcp: { mcpConnected: true, activeWatchers: 1, activeLeases: 1 },
+  },
+});
+assert.ok(!text.includes("MCP 看门狗"), text);
+
+console.log("V073_OPS_CARD_VM_OK");
+`;
+
+vm.runInNewContext(testSource, { console, assert, Map, Set, JSON, Object, Array, String, Number, Boolean, RegExp, Promise, Error, Date });
+"""
+        result = subprocess.run(
+            ["node", "-e", script, str(WORKBENCH)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=25,
+            check=False,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        self.assertEqual(
+            result.returncode, 0,
+            f"Node VM ops card test failed:\nOUT:{result.stdout}\nERR:{result.stderr}",
+        )
+        self.assertIn("V073_OPS_CARD_VM_OK", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

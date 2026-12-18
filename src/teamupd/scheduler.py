@@ -35,6 +35,7 @@ from .advisor import (
 from .cli_versions import evaluate_cli_version
 from .context_budget import summarize_handoff_context
 from .diagnostics import DiagnosticsTracker
+from .mcp_bridge import pull_worker_roles
 from .quota_bridge import QuotaAndModelBridge
 from .review_committee import run_review_committee, select_review_roles, should_auto_review_turbo
 from .runtime import RuntimeAdapter, WorktreeHandle, _run_git, _strip_dot_slash, safe_remove_tree_no_follow
@@ -590,6 +591,7 @@ class DispatchScheduler:
         self._keep_awake_active = False
         self._keep_awake_state_lock = threading.Lock()
         self._keep_awake_sync_lock = threading.Lock()
+        self._mcp_lease_manager: Any | None = None
 
     def clis_and_adapters_versioned(self) -> tuple[dict[str, HostCliInfo], dict[str, Any], tuple[int, int]]:
         now = time.monotonic()
@@ -1008,6 +1010,13 @@ class DispatchScheduler:
         self._wake.set()
         with self._drain_cond:
             self._drain_cond.notify_all()
+        mgr = getattr(self, "_mcp_lease_manager", None)
+        notify_waiters = getattr(mgr, "wake_waiters", None)
+        if callable(notify_waiters):
+            try:
+                notify_waiters()
+            except Exception:
+                pass
         with self._lock:
             for ev in self._cancel_events.values():
                 ev.set()
@@ -1023,6 +1032,12 @@ class DispatchScheduler:
                 break
             if t.is_alive():
                 t.join(timeout=rem)
+        mgr = getattr(self, "_mcp_lease_manager", None)
+        if mgr is not None:
+            try:
+                mgr.shutdown_all()
+            except Exception:
+                pass
         self._sync_keep_awake_from_state()
 
     def wake(self) -> None:
@@ -1085,19 +1100,30 @@ class DispatchScheduler:
                 if thread.is_alive()
             }
             turbo_merges = len(set(self._turbo_resume_threads) | set(self._turbo_resume_refs))
+        mcp_leases = 0
+        mgr = getattr(self, "_mcp_lease_manager", None)
+        if mgr is not None:
+            try:
+                mcp_leases = max(0, int(mgr.active_count() or 0))
+            except Exception:
+                mcp_leases = 0
         workers = len(
             live_active_threads | self._pending_dispatches | set(self._unsettled_dispatches)
-        ) + self._inflight_claims
+        ) + self._inflight_claims + mcp_leases
         return {
             "workers": workers,
             "reviews": reviews,
             "turboMerges": turbo_merges,
+            "mcpLeases": mcp_leases,
             "total": workers + reviews + turbo_merges,
         }
 
     def active_work_counts(self) -> dict[str, int]:
         with self._lock:
             return self._active_work_counts_locked()
+
+    def active_counts(self) -> dict[str, int]:
+        return self.active_work_counts()
 
     def is_draining(self) -> bool:
         with self._lock:
@@ -1126,6 +1152,13 @@ class DispatchScheduler:
             elif reason:
                 self._drain_reason = str(reason)
             self._drain_reload = self._drain_reload or bool(reload)
+        mgr = getattr(self, "_mcp_lease_manager", None)
+        notify_waiters = getattr(mgr, "wake_waiters", None)
+        if callable(notify_waiters):
+            try:
+                notify_waiters()
+            except Exception:
+                pass
         return self.drain_status()
 
     def cancel_drain(self) -> dict[str, Any]:
@@ -1136,6 +1169,13 @@ class DispatchScheduler:
             self._drain_started_at = None
             self._drain_cond.notify_all()
         self.wake()
+        mgr = getattr(self, "_mcp_lease_manager", None)
+        notify_waiters = getattr(mgr, "wake_waiters", None)
+        if callable(notify_waiters):
+            try:
+                notify_waiters()
+            except Exception:
+                pass
         return self.drain_status()
 
     def wait_until_drained(
@@ -1176,6 +1216,13 @@ class DispatchScheduler:
                     ev.set()
         self._cleanup_terminal_handoffs()
         self.wake()
+        mgr = getattr(self, "_mcp_lease_manager", None)
+        notify_waiters = getattr(mgr, "wake_waiters", None)
+        if callable(notify_waiters):
+            try:
+                notify_waiters()
+            except Exception:
+                pass
 
     @contextmanager
     def _discovery_fence(self, expected_token: tuple[int, int]):
@@ -1200,9 +1247,10 @@ class DispatchScheduler:
     @classmethod
     def _compatible_ready_roles(cls, clis: dict[str, HostCliInfo]) -> set[str]:
         outdated = cls._outdated_roles(clis)
+        pull_roles = pull_worker_roles()
         return {
             role for role, info in clis.items()
-            if info.configured and info.status == "ready" and role not in outdated
+            if info.configured and info.status == "ready" and role not in outdated and role not in pull_roles
         }
 
     def _configured_roles_versioned(self) -> tuple[set[str], tuple[int, int]]:
@@ -1409,6 +1457,12 @@ class DispatchScheduler:
     def _dispatch_available(self) -> None:
         if self.sandbox_mode:
             return
+        mgr = getattr(self, "_mcp_lease_manager", None)
+        if mgr is not None:
+            try:
+                mgr.sweep_expired_leases()
+            except Exception:
+                pass
         self._retry_unsettled_dispatches()
         # Spawn non-blocking background resume lanes for any deferred turbo gates once their review settles
         self._drain_deferred_turbo_accepts()
@@ -1423,7 +1477,7 @@ class DispatchScheduler:
             if cli.configured and cli.status in ("ready", "cooldown") and role not in outdated_roles
         }
         self.store.fail_unclaimable_tasks(
-            cfg_roles,
+            cfg_roles | set(pull_worker_roles()),
             tx_fence=lambda: self._discovery_fence(snap_gen),
             outdated_roles=outdated_roles,
         )

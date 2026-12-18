@@ -36,6 +36,7 @@ from .cli_versions import evaluate_all_cli_versions
 from .context_budget import compact_task_inspect_payload
 from .diagnostics import DiagnosticsTracker
 from .kimi_auth import KimiRenewalManager
+from .mcp_bridge import McpLeaseManager, pull_worker_roles
 from .quota_bridge import QuotaAndModelBridge
 from .reloader import read_release_state, validate_snapshot_dir
 from .review_committee import (
@@ -275,6 +276,18 @@ class TeamUpApp:
             if data_root is not None
             else Path(self.store.db_path).expanduser().resolve().parent
         )
+        self.mcp_leases = McpLeaseManager(
+            store,
+            runtime,
+            scheduler,
+            self.broadcaster,
+            self.data_root,
+            sandbox_mode=bool(self.sandbox_mode),
+        )
+        try:
+            setattr(scheduler, "_mcp_lease_manager", self.mcp_leases)
+        except Exception:
+            pass
         self.repo_root = (
             Path(repo_root).expanduser().resolve()
             if repo_root is not None
@@ -1024,7 +1037,14 @@ class TeamUpApp:
                 "verified": bool(is_cfg and st in ("ready", "cooldown")),
                 "desktopAvailable": st == "ready",
             })
-        hosts["kimiwork"] = {"status": "ready", "label": "Kimi Work", "builtin": True, "reason": "桌面协作端", "suggestedAction": "none"}
+        hosts["kimiwork"] = {
+            "status": "ready",
+            "label": "Kimi Work",
+            "builtin": True,
+            "reason": "桌面协作端",
+            "suggestedAction": "none",
+            "mcp": self.mcp_leases.role_status("kimiwork"),
+        }
 
         overall_status = "degraded" if (configured_count > 0 and ready_count == 0) else "healthy"
         lead_pins = self.lead_cli_pins() if self.enable_local_lead_cli else {}
@@ -1154,6 +1174,7 @@ class TeamUpApp:
                 "smartRouting": {"wired": True, "windowDays": 7, "bayesianPrior": [2, 3]},
                 "repoMapCache": {"wired": True, "mode": "worktree_readonly_file"},
                 "liveObservability": {"wired": True, "source": "jsonl_activity_stream"},
+                "mcpPullWorkers": {"wired": True, "roles": sorted(pull_worker_roles())},
                 "gracefulReload": {
                     "wired": True,
                     "drainSupported": True,
@@ -1759,6 +1780,13 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             }, close=is_cli)
             return
 
+        if path == "/api/mcp/worker/cards":
+            if not is_cli:
+                raise StoreError("cli_access_denied", "仅允许持有 CLI 会话令牌访问", status=403)
+            role = q1("role", "kimiwork") or "kimiwork"
+            self._send_json(self.app.mcp_leases.list_cards(role), close=is_cli)
+            return
+
         if path == "/api/cli/tasks":
             if not is_cli:
                 raise StoreError("cli_access_denied", "仅允许持有 CLI 会话令牌访问", status=403)
@@ -2069,6 +2097,70 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "code": "internal_error", "error": str(exc)[:300]}, status=500, close=True)
 
     def _dispatch_post(self, path: str, body: dict[str, Any], *, is_cli: bool) -> None:
+        if path in (
+            "/api/mcp/worker/wait",
+            "/api/mcp/worker/claim",
+            "/api/mcp/worker/heartbeat",
+            "/api/mcp/worker/submit",
+            "/api/mcp/worker/release",
+        ):
+            if not is_cli:
+                raise StoreError("cli_access_denied", "仅允许持有 CLI 会话令牌访问", status=403)
+            role = str(body.get("role") or body.get("workerRole") or "kimiwork").strip().lower()
+            if path == "/api/mcp/worker/wait":
+                timeout_raw = body.get("timeoutSec", body.get("timeoutSeconds", body.get("timeout", 300)))
+                auto_raw = body.get("autoClaim", body.get("auto_claim", True))
+                if isinstance(auto_raw, bool):
+                    auto_claim = auto_raw
+                else:
+                    auto_claim = str(auto_raw).strip().lower() not in ("0", "false", "no", "off", "")
+                self._teamup_is_stream = True
+                payload = self.app.mcp_leases.wait_for_card(
+                    role,
+                    timeout_sec=timeout_raw,
+                    auto_claim=auto_claim,
+                )
+                self._send_json(payload, close=is_cli)
+                return
+            if path == "/api/mcp/worker/claim":
+                lease_sec = body.get("leaseSec", body.get("lease_sec", body.get("leaseSeconds", 1800)))
+                payload = self.app.mcp_leases.claim_next(role, lease_sec=lease_sec)
+                self._send_json(payload, close=is_cli)
+                return
+            dispatch_id = str(body.get("dispatchId") or body.get("dispatch_id") or "").strip()
+            if path == "/api/mcp/worker/heartbeat":
+                extend_sec = body.get("extendSec", body.get("extend_sec", 600))
+                payload = self.app.mcp_leases.heartbeat(
+                    dispatch_id,
+                    role=role,
+                    message=str(body.get("message") or ""),
+                    extend_sec=extend_sec,
+                )
+                self._send_json(payload, close=is_cli)
+                return
+            if path == "/api/mcp/worker/submit":
+                passed_raw = body.get("passed", True)
+                if isinstance(passed_raw, bool):
+                    passed = passed_raw
+                else:
+                    passed = str(passed_raw).strip().lower() not in ("0", "false", "no", "off", "")
+                payload = self.app.mcp_leases.submit(
+                    dispatch_id,
+                    role=role,
+                    summary=str(body.get("summary") or ""),
+                    passed=passed,
+                    reason=str(body.get("reason") or ""),
+                )
+                self._send_json(payload, close=is_cli)
+                return
+            payload = self.app.mcp_leases.release(
+                dispatch_id,
+                role=role,
+                reason=str(body.get("reason") or ""),
+            )
+            self._send_json(payload, close=is_cli)
+            return
+
         if path == "/api/ops/drain":
             status, payload, post_send = self.app._prepare_drain_request(body)
             try:

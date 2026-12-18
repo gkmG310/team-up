@@ -1,0 +1,1605 @@
+"""Desktop MCP pull-worker lease bridge for Team Up v0.7.3.
+
+Provides exact per-role isolation (default `kimiwork`; optionally extended via
+`TEAMUP_MCP_PULL_ROLES`), long-poll card waiting without idle token burn, lease
+heartbeats, and Option A in-place hot self-repair (up to 3 submit attempts) that
+preserves readonly mounts and the repository worktree across retries.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any
+
+from trisession.readable_diff import redact_secrets_only
+
+from .artifacts import normalize_artifact_type
+from .context_budget import extract_first_line_conclusion
+from .runtime import VerifyResult
+from .store import StoreError
+
+
+_PULL_ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
+_RESERVED_PULL_ROLES = frozenset((
+    "user", "lead", "coordinator", "system", "all", "default", "none", "worker", "advisor",
+))
+_DEFAULT_PULL_ROLES = frozenset(("kimiwork",))
+_MAX_SUBMIT_ATTEMPTS = 3
+_LEASE_EXTEND_CAP_SEC = 5400.0
+_ROLE_CONNECT_WINDOW_SEC = 90.0
+_HANDOFF_MAX_CHARS = 1800
+_SUMMARY_MAX_CHARS = 600
+
+
+def pull_worker_roles() -> frozenset[str]:
+    """Return roles allowed to pull cards through the desktop MCP bridge."""
+    roles = set(_DEFAULT_PULL_ROLES)
+    raw = str(os.environ.get("TEAMUP_MCP_PULL_ROLES") or "")
+    for part in raw.split(","):
+        role = part.strip().lower()
+        if not role or not _PULL_ROLE_RE.fullmatch(role):
+            continue
+        if role in _RESERVED_PULL_ROLES:
+            continue
+        roles.add(role)
+    return frozenset(roles)
+
+
+def _utc_iso(ts: float | None) -> str | None:
+    if ts is None or ts <= 0:
+        return None
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+
+def _json_list(raw: Any, default: list[Any] | None = None) -> list[Any]:
+    if raw is None:
+        return list(default or [])
+    if isinstance(raw, list):
+        return list(raw)
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return list(default or [])
+        return parsed if isinstance(parsed, list) else list(default or [])
+    return list(default or [])
+
+
+def _redact_bounded(text: Any, limit: int = _SUMMARY_MAX_CHARS) -> str:
+    clean = redact_secrets_only(str(text or "")).strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(0, limit - 3)].rstrip() + "..."
+
+
+def _sanitize_verify_failure(raw: Any, *, fallback_reason: str = "") -> dict[str, Any]:
+    if isinstance(raw, dict):
+        out: dict[str, Any] = {}
+        for key, value in raw.items():
+            name = str(key)
+            if name == "checkName":
+                out[name] = _redact_bounded(value, 80)
+            elif name == "exitCode":
+                if isinstance(value, int) and not isinstance(value, bool):
+                    out[name] = value
+                elif value is None:
+                    out[name] = None
+                else:
+                    out[name] = None
+            elif isinstance(value, str):
+                out[name] = _redact_bounded(value, 1200)
+            elif isinstance(value, bool) or isinstance(value, (int, float)) or value is None:
+                out[name] = value
+            elif isinstance(value, list):
+                out[name] = [_redact_bounded(item, 300) for item in value[:20]]
+            elif isinstance(value, dict):
+                out[name] = _sanitize_verify_failure(value)
+            else:
+                out[name] = _redact_bounded(value, 300)
+        return out
+    if raw is None:
+        return {
+            "checkName": "verify",
+            "exitCode": None,
+            "outputPreview": _redact_bounded(fallback_reason or "verification failed", 1200),
+        }
+    return {
+        "checkName": "verify",
+        "exitCode": None,
+        "outputPreview": _redact_bounded(raw, 1200),
+    }
+
+
+def _clamp_lease_sec(lease_sec: Any) -> int:
+    try:
+        value = int(lease_sec)
+    except (TypeError, ValueError):
+        value = 1800
+    return max(60, min(3600, value))
+
+
+@dataclass
+class McpLease:
+    dispatch_id: str = ""
+    role: str = ""
+    card_id: str = ""
+    task_ref: str = ""
+    run_id: str = ""
+    attempt: int = 1
+    job: dict[str, Any] = field(default_factory=dict)
+    handle: Any = None
+    worktree_path: str = ""
+    branch_name: str = ""
+    artifact_type: str = "code"
+    created_at: float = 0.0
+    lease_expires_at: float = 0.0
+    submit_attempts: int = 0
+    max_submit_attempts: int = _MAX_SUBMIT_ATTEMPTS
+    last_heartbeat_at: float = 0.0
+    last_message: str = ""
+    phase: str = "thinking"
+    submit_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+
+class McpLeaseManager:
+    """Thread-safe lease manager for desktop MCP pull workers."""
+
+    def __init__(
+        self,
+        store: Any,
+        runtime: Any,
+        scheduler: Any,
+        broadcaster: Any,
+        data_root: Path | str,
+        sandbox_mode: bool = False,
+    ) -> None:
+        self.store = store
+        self.runtime = runtime
+        self.scheduler = scheduler
+        self.broadcaster = broadcaster
+        self.data_root = Path(data_root)
+        self.sandbox_mode = bool(sandbox_mode)
+        self._lock = threading.RLock()
+        self._leases: dict[str, McpLease] = {}
+        self._watchers: dict[str, int] = {}
+        self._last_seen: dict[str, float] = {}
+        try:
+            if getattr(scheduler, "_mcp_lease_manager", None) is None:
+                scheduler._mcp_lease_manager = self
+        except Exception:
+            pass
+
+    # ── Role / status helpers ────────────────────────────────────────────────
+
+    @staticmethod
+    def _normalize_role(role: Any) -> str:
+        return str(role or "").strip().lower()
+
+    def _require_pull_role(self, role: Any) -> str:
+        clean = self._normalize_role(role)
+        if clean not in pull_worker_roles():
+            raise StoreError(
+                "mcp_role_mismatch",
+                f"角色 {clean or '(empty)'} 未启用 MCP 拉单权限",
+                status=403,
+                details={"role": clean, "allowedRoles": sorted(pull_worker_roles())},
+            )
+        return clean
+
+    def _touch_role(self, role: str, *, ts: float | None = None) -> None:
+        now = time.time() if ts is None else float(ts)
+        with self._lock:
+            self._last_seen[role] = now
+
+    def active_count(self) -> int:
+        with self._lock:
+            return len(self._leases)
+
+    def role_status(self, role: str) -> dict[str, Any]:
+        clean = self._normalize_role(role)
+        now = time.time()
+        with self._lock:
+            watchers = int(self._watchers.get(clean, 0) or 0)
+            active_leases = sum(1 for lease in self._leases.values() if lease.role == clean)
+            last_seen = self._last_seen.get(clean)
+        connected = watchers > 0 or (
+            last_seen is not None and (now - float(last_seen)) <= _ROLE_CONNECT_WINDOW_SEC
+        )
+        return {
+            "mcpConnected": bool(connected),
+            "activeWatchers": watchers,
+            "activeLeases": active_leases,
+            "lastSeenAt": _utc_iso(float(last_seen)) if last_seen is not None else None,
+        }
+
+    def _is_draining_or_paused(self) -> bool:
+        sched = self.scheduler
+        try:
+            is_draining = getattr(sched, "is_draining", None)
+            if callable(is_draining) and bool(is_draining()):
+                return True
+        except Exception:
+            pass
+        try:
+            is_paused = getattr(sched, "is_admission_paused", None)
+            if callable(is_paused) and bool(is_paused()):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _is_scheduler_stopped(self) -> bool:
+        stop_ev = getattr(self.scheduler, "_stop", None)
+        if stop_ev is not None and hasattr(stop_ev, "is_set"):
+            try:
+                return bool(stop_ev.is_set())
+            except Exception:
+                return False
+        return False
+
+    def _is_dispatch_cancelled(self, dispatch_id: str) -> bool:
+        try:
+            return bool(self.store.is_dispatch_cancelled(dispatch_id))
+        except Exception:
+            return False
+
+    def _notify_scheduler_state(self) -> None:
+        sched = self.scheduler
+        cond = getattr(sched, "_drain_cond", None)
+        if cond is not None:
+            try:
+                with cond:
+                    cond.notify_all()
+            except Exception:
+                pass
+        sync = getattr(sched, "_sync_keep_awake_from_state", None)
+        if callable(sync):
+            try:
+                sync()
+            except Exception:
+                pass
+
+    def _wake_scheduler(self) -> None:
+        wake = getattr(self.scheduler, "wake", None)
+        if callable(wake):
+            try:
+                wake()
+            except Exception:
+                pass
+
+    def _broadcast_live(self) -> None:
+        notify = getattr(self.broadcaster, "notify_live_progress", None)
+        if callable(notify):
+            try:
+                notify()
+            except Exception:
+                pass
+
+    def wake_waiters(self) -> None:
+        """Wake long-polling wait_for_card callers on drain/stop/cancel transitions."""
+        self._broadcast_live()
+
+    # ── Card listing ─────────────────────────────────────────────────────────
+
+    def _queued_cards(self, role: str) -> list[dict[str, Any]]:
+        try:
+            with self.store._read() as conn:
+                rows = conn.execute(
+                    "SELECT r.task_ref, r.run_id, r.project_id, r.title AS run_title, r.scope AS run_scope, "
+                    "r.base_commit, r.artifact_type, r.approval_mode, "
+                    "t.card_id, t.title AS card_title, t.summary AS card_summary, t.paths_json, "
+                    "t.depends_on_json, t.eligible_roles_json, t.excluded_roles_json, "
+                    "t.verify_commands_json, t.verify_python_path_json, t.timeout_seconds, "
+                    "t.max_attempts, t.attempt "
+                    "FROM tasks t JOIN runs r ON r.run_id = t.run_id "
+                    "WHERE r.status = 'running' AND r.deleted = 0 AND t.status = 'queued' "
+                    "ORDER BY r.created_at ASC, t.ordinal ASC"
+                ).fetchall()
+        except Exception:
+            return self._queued_cards_fallback(role)
+        cards: list[dict[str, Any]] = []
+        for row in rows:
+            eligible = _json_list(row["eligible_roles_json"], [])
+            excluded = _json_list(row["excluded_roles_json"], [])
+            if role not in eligible or role in excluded:
+                continue
+            art_raw = row["artifact_type"] if "artifact_type" in row.keys() else "code"
+            artifact_type = normalize_artifact_type(art_raw)
+            cards.append({
+                "taskRef": str(row["task_ref"] or ""),
+                "runId": str(row["run_id"] or ""),
+                "projectId": str(row["project_id"] or ""),
+                "runTitle": str(row["run_title"] or ""),
+                "runScope": str(row["run_scope"] or ""),
+                "baseCommit": str(row["base_commit"] or ""),
+                "artifactType": artifact_type,
+                "approvalMode": str(row["approval_mode"] or ""),
+                "cardId": str(row["card_id"] or ""),
+                "title": str(row["card_title"] or ""),
+                "summary": str(row["card_summary"] or ""),
+                "paths": [str(p) for p in _json_list(row["paths_json"], [])],
+                "dependsOn": [str(d) for d in _json_list(row["depends_on_json"], [])],
+                "eligibleRoles": [str(item) for item in eligible],
+                "verifyCommands": _json_list(row["verify_commands_json"], []),
+                "verifyPythonPath": [str(p) for p in _json_list(row["verify_python_path_json"], [])],
+                "timeoutSeconds": int(row["timeout_seconds"] or 1200),
+                "maxAttempts": int(row["max_attempts"] or 2),
+                "attempt": int(row["attempt"] or 0),
+                "status": "queued",
+            })
+        return cards
+
+    def _queued_cards_fallback(self, role: str) -> list[dict[str, Any]]:
+        cards: list[dict[str, Any]] = []
+        try:
+            runs = self.store.list_runs()
+        except Exception:
+            return cards
+        for run_summary in runs or []:
+            if not isinstance(run_summary, dict):
+                continue
+            ref = str(run_summary.get("taskRef") or "")
+            if not ref:
+                continue
+            try:
+                detail = self.store.get_run_detail(ref)
+            except Exception:
+                continue
+            if not isinstance(detail, dict) or detail.get("status") != "running":
+                continue
+            for card in detail.get("cards") or []:
+                if not isinstance(card, dict) or card.get("status") != "queued":
+                    continue
+                eligible = [str(r) for r in (card.get("eligibleRoles") or [])]
+                if role not in eligible:
+                    continue
+                cards.append({
+                    "taskRef": ref,
+                    "runId": str(detail.get("runId") or ""),
+                    "projectId": str(detail.get("projectId") or ""),
+                    "runTitle": str(detail.get("title") or ""),
+                    "runScope": str(detail.get("scope") or ""),
+                    "baseCommit": str(detail.get("baseCommit") or ""),
+                    "artifactType": normalize_artifact_type(detail.get("artifactType") or "code"),
+                    "approvalMode": str(detail.get("approvalMode") or ""),
+                    "cardId": str(card.get("cardId") or ""),
+                    "title": str(card.get("title") or ""),
+                    "summary": str(card.get("summary") or ""),
+                    "paths": [str(p) for p in (card.get("paths") or [])],
+                    "dependsOn": [str(d) for d in (card.get("dependsOn") or [])],
+                    "eligibleRoles": eligible,
+                    "verifyCommands": card.get("verifyCommands") or [],
+                    "verifyPythonPath": card.get("verifyPythonPath") or [],
+                    "timeoutSeconds": int(card.get("timeoutSeconds") or 1200),
+                    "maxAttempts": int(card.get("maxAttempts") or 2),
+                    "attempt": int(card.get("attempt") or 0),
+                    "status": "queued",
+                })
+        return cards
+
+    @staticmethod
+    def _lease_public(lease: McpLease) -> dict[str, Any]:
+        return {
+            "dispatchId": lease.dispatch_id,
+            "taskRef": lease.task_ref,
+            "cardId": lease.card_id,
+            "role": lease.role,
+            "attempt": int(lease.attempt),
+            "artifactType": lease.artifact_type,
+            "submitAttempts": int(lease.submit_attempts),
+            "maxSubmitAttempts": int(lease.max_submit_attempts),
+            "leaseExpiresAt": _utc_iso(lease.lease_expires_at),
+            "worktreePath": lease.worktree_path,
+        }
+
+    def list_cards(self, role: str) -> dict[str, Any]:
+        clean = self._require_pull_role(role)
+        self._touch_role(clean)
+        cards = self._queued_cards(clean)
+        with self._lock:
+            leases = [self._lease_public(lease) for lease in self._leases.values() if lease.role == clean]
+        return {
+            "ok": True,
+            "role": clean,
+            "cards": cards,
+            "count": len(cards),
+            "activeLeases": leases,
+        }
+
+    # ── Handoff / worktree helpers ───────────────────────────────────────────
+
+    def _handoff_text(self, job: dict[str, Any]) -> str:
+        ctx = getattr(self.scheduler, "_handoff_context", None)
+        if not isinstance(ctx, dict):
+            return ""
+        key = (str(job.get("runId") or ""), str(job.get("cardId") or ""))
+        raw: Any = None
+        lock = getattr(self.scheduler, "_lock", None)
+        try:
+            if lock is not None:
+                with lock:
+                    raw = ctx.get(key)
+            else:
+                raw = ctx.get(key)
+        except Exception:
+            raw = None
+        if not raw:
+            return ""
+        fmt = getattr(self.scheduler, "_format_handoff", None)
+        text = ""
+        if callable(fmt):
+            try:
+                text = str(fmt(dict(raw) if isinstance(raw, dict) else raw) or "")
+            except Exception:
+                text = ""
+        if not text:
+            if isinstance(raw, str):
+                text = raw
+            else:
+                try:
+                    text = json.dumps(raw, ensure_ascii=False, sort_keys=True)
+                except (TypeError, ValueError):
+                    text = str(raw)
+        text = redact_secrets_only(text)
+        if len(text) > _HANDOFF_MAX_CHARS:
+            text = text[: max(0, _HANDOFF_MAX_CHARS - 3)].rstrip() + "..."
+        return text
+
+    def _cleanup_lease_worktree(self, lease: McpLease) -> None:
+        handle = lease.handle
+        if handle is None:
+            return
+        detach = getattr(self.runtime, "detach_mounts", None)
+        if callable(detach):
+            try:
+                detach(handle)
+            except Exception:
+                pass
+        cleanup = getattr(self.runtime, "cleanup_worktree", None)
+        if callable(cleanup):
+            try:
+                cleanup(handle)
+            except Exception:
+                pass
+
+    def _maybe_capture_handoff(
+        self,
+        lease: McpLease,
+        *,
+        reason_code: str,
+        verify_failure: dict[str, Any] | None = None,
+    ) -> None:
+        handle = lease.handle
+        if handle is None:
+            return
+        cap = getattr(self.scheduler, "_capture_handoff", None)
+        if not callable(cap):
+            return
+        try:
+            if hasattr(self.runtime, "has_worktree_changes") and not self.runtime.has_worktree_changes(handle):
+                return
+        except Exception:
+            return
+        job = dict(lease.job or {})
+        job.setdefault("taskRef", lease.task_ref)
+        job.setdefault("attempt", lease.attempt)
+        job.setdefault("role", lease.role)
+        job.setdefault("runId", lease.run_id)
+        job.setdefault("cardId", lease.card_id)
+        job.setdefault("paths", list((lease.job or {}).get("paths") or []))
+        try:
+            cap(job, handle, reason_code=reason_code, verify_failure=verify_failure)
+        except Exception:
+            pass
+
+    def _clear_handoff(self, lease: McpLease) -> None:
+        clear = getattr(self.scheduler, "_clear_handoff", None)
+        if callable(clear):
+            try:
+                clear(lease.run_id, lease.card_id)
+            except Exception:
+                pass
+
+    def _reattach_repo_map(self, handle: Any, paths: list[str]) -> None:
+        if handle is None:
+            return
+        ensure = getattr(self.runtime, "ensure_repo_map_file", None)
+        if callable(ensure):
+            try:
+                ensure(handle, paths)
+            except Exception:
+                pass
+
+    def _write_live_progress(
+        self,
+        lease: McpLease,
+        *,
+        message: str = "",
+        phase: str | None = None,
+        current_action: str = "",
+        notify: bool = True,
+    ) -> None:
+        now = time.time()
+        text = _redact_bounded(message, 240)
+        cur_phase = phase or lease.phase or "thinking"
+        progress: dict[str, Any] = {
+            "turn": int(lease.submit_attempts),
+            "phase": cur_phase,
+            "currentAction": _redact_bounded(current_action or text or "MCP 桌面端执行中", 240),
+            "message": text,
+            "elapsedSec": round(max(0.0, now - lease.created_at), 1),
+            "mcpRole": lease.role,
+            "submitAttempts": int(lease.submit_attempts),
+            "maxSubmitAttempts": int(lease.max_submit_attempts),
+            "leaseExpiresAt": _utc_iso(lease.lease_expires_at),
+        }
+        if lease.handle is not None:
+            metrics_fn = getattr(self.runtime, "live_diff_metrics", None)
+            if callable(metrics_fn):
+                try:
+                    metrics = metrics_fn(
+                        lease.handle.worktree_dir,
+                        list(getattr(lease.handle, "linked_mounts", []) or []),
+                    )
+                    progress["diffStats"] = {
+                        "files": int(metrics.get("files", 0) or 0),
+                        "insertions": int(metrics.get("insertions", 0) or 0),
+                        "deletions": int(metrics.get("deletions", 0) or 0),
+                    }
+                    progress["changedFiles"] = int(metrics.get("files", 0) or 0)
+                    progress["insertions"] = int(metrics.get("insertions", 0) or 0)
+                    progress["deletions"] = int(metrics.get("deletions", 0) or 0)
+                    progress["changedPaths"] = list(metrics.get("changedPaths") or [])
+                except Exception:
+                    pass
+        updater = getattr(self.store, "update_dispatch_live_progress", None)
+        if not callable(updater):
+            updater = getattr(self.store, "update_live_progress", None)
+        if not callable(updater):
+            return
+        try:
+            updater(lease.dispatch_id, progress, notify=notify)
+        except TypeError:
+            try:
+                updater(lease.dispatch_id, progress)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    # ── Claim ────────────────────────────────────────────────────────────────
+
+    def _claim_card_payload(
+        self,
+        job: dict[str, Any],
+        lease: McpLease,
+        *,
+        workspace_path: str,
+        worktree_path: str,
+        handoff: str,
+    ) -> dict[str, Any]:
+        card: dict[str, Any] = {
+            "dispatchId": lease.dispatch_id,
+            "taskRef": lease.task_ref,
+            "runId": lease.run_id,
+            "projectId": str(job.get("projectId") or ""),
+            "runTitle": str(job.get("runTitle") or ""),
+            "runScope": str(job.get("runScope") or ""),
+            "cardId": lease.card_id,
+            "title": str(job.get("cardTitle") or ""),
+            "summary": str(job.get("cardSummary") or ""),
+            "paths": [str(p) for p in (job.get("paths") or [])],
+            "dependsOn": [str(d) for d in (job.get("dependsOn") or [])],
+            "eligibleRoles": [str(r) for r in (job.get("eligibleRoles") or [lease.role])],
+            "verifyCommands": job.get("verifyCommands") or [],
+            "verifyPythonPath": [str(p) for p in (job.get("verifyPythonPath") or [])],
+            "timeoutSeconds": int(job.get("timeoutSeconds") or 1200),
+            "maxAttempts": int(job.get("maxAttempts") or 2),
+            "attempt": int(lease.attempt),
+            "role": lease.role,
+            "branchName": lease.branch_name,
+            "artifactType": lease.artifact_type,
+            "baseCommit": str(job.get("baseCommit") or ""),
+            "reviewFeedback": str(job.get("reviewFeedback") or ""),
+            "workspacePath": workspace_path,
+            "worktreePath": worktree_path,
+            "submitAttempt": 0,
+            "maxSubmitAttempts": int(lease.max_submit_attempts),
+            "leaseExpiresAt": _utc_iso(lease.lease_expires_at),
+        }
+        if handoff:
+            card["handoff"] = handoff
+        return card
+
+    def claim_next(self, role: str, *, lease_sec: int = 1800) -> dict[str, Any]:
+        clean = self._require_pull_role(role)
+        if self.sandbox_mode:
+            raise StoreError(
+                "sandbox_read_only",
+                "当前处于只读沙箱预览模式（TEAMUP_SANDBOX=1），已禁止 MCP 领单与写操作",
+                status=403,
+            )
+        if self._is_draining_or_paused():
+            raise StoreError(
+                "draining_or_paused",
+                "守护进程正在排空换版或准入暂停，暂不接受新的 MCP 领单",
+                status=409,
+            )
+        self._touch_role(clean)
+        job = self.store.claim_next_dispatch(
+            available_roles={clean},
+            role_priority=lambda _r: (0.0, 0),
+            incarnation_id=str(getattr(self.scheduler, "incarnation_id", "") or ""),
+            per_role_concurrency=1,
+            max_concurrency=int(getattr(self.scheduler, "max_concurrency", 12) or 12),
+        )
+        if not job:
+            return {"ok": True, "claimed": False, "card": None}
+
+        dispatch_id = str(job.get("dispatchId") or "")
+        task_ref = str(job.get("taskRef") or "")
+        card_id = str(job.get("cardId") or "")
+        attempt = int(job.get("attempt") or 1)
+        paths = [str(p) for p in (job.get("paths") or [])]
+        artifact_type = normalize_artifact_type(job.get("artifactType") or "code")
+        handle: Any = None
+        worktree_path = ""
+        workspace_path = str((job.get("project") or {}).get("workspace_path") or "")
+
+        if artifact_type == "code":
+            repo_path = Path(workspace_path)
+            try:
+                base_commit = str(job.get("baseCommit") or "") or self.runtime.resolve_head_commit(repo_path)
+                worktree_dir = (
+                    self.data_root / "worktrees" / task_ref / card_id / f"a{attempt}-{dispatch_id[-6:]}"
+                )
+                shared_dirs = (job.get("project") or {}).get("readonlyMounts") or []
+                handle = self.runtime.prepare_worktree(
+                    repo_path=repo_path,
+                    base_commit=base_commit,
+                    worktree_dir=worktree_dir,
+                    branch_name=str(job.get("branchName") or ""),
+                    shared_dirs=shared_dirs,
+                    upstream_commits=job.get("upstreamCommits") or [],
+                )
+                ensure = getattr(self.runtime, "ensure_repo_map_file", None)
+                if callable(ensure):
+                    try:
+                        ensure(handle, paths)
+                    except Exception:
+                        pass
+                self.store.mark_dispatch_runtime(
+                    dispatch_id, worktree_path=str(handle.worktree_dir), status="running",
+                )
+                worktree_path = str(handle.worktree_dir)
+                workspace_path = worktree_path
+            except Exception as exc:
+                if handle is not None:
+                    self._cleanup_lease_worktree(
+                        McpLease(dispatch_id=dispatch_id, role=clean, handle=handle)
+                    )
+                err_text = _redact_bounded(str(exc) or "worktree_prepare_failed", 400)
+                try:
+                    self.scheduler._finish_dispatch(
+                        dispatch_id,
+                        passed=False,
+                        reason_code="worktree_prepare_failed",
+                        summary=err_text,
+                    )
+                except Exception:
+                    pass
+                self._notify_scheduler_state()
+                self._wake_scheduler()
+                return {
+                    "ok": False,
+                    "claimed": False,
+                    "code": "worktree_prepare_failed",
+                    "error": err_text,
+                }
+        else:
+            try:
+                self.store.mark_dispatch_runtime(dispatch_id, worktree_path="", status="running")
+            except Exception as exc:
+                err_text = _redact_bounded(str(exc), 400)
+                try:
+                    self.scheduler._finish_dispatch(
+                        dispatch_id, passed=False, reason_code="headless_cli_failed", summary=err_text,
+                    )
+                except Exception:
+                    pass
+                self._notify_scheduler_state()
+                self._wake_scheduler()
+                return {"ok": False, "claimed": False, "code": "headless_cli_failed", "error": err_text}
+
+        handoff = self._handoff_text(job)
+        now = time.time()
+        lease = McpLease(
+            dispatch_id=dispatch_id,
+            role=clean,
+            card_id=card_id,
+            task_ref=task_ref,
+            run_id=str(job.get("runId") or ""),
+            attempt=attempt,
+            job=dict(job),
+            handle=handle,
+            worktree_path=worktree_path,
+            branch_name=str(job.get("branchName") or ""),
+            artifact_type=artifact_type,
+            created_at=now,
+            lease_expires_at=now + _clamp_lease_sec(lease_sec),
+            submit_attempts=0,
+            max_submit_attempts=_MAX_SUBMIT_ATTEMPTS,
+            last_heartbeat_at=now,
+            last_message="",
+            phase="thinking",
+        )
+        with self._lock:
+            self._leases[dispatch_id] = lease
+            self._last_seen[clean] = now
+        self._notify_scheduler_state()
+        self._write_live_progress(lease, current_action="MCP 桌面端已领单", phase="thinking", notify=True)
+        card = self._claim_card_payload(
+            job,
+            lease,
+            workspace_path=workspace_path,
+            worktree_path=worktree_path,
+            handoff=handoff,
+        )
+        return {"ok": True, "claimed": True, "card": card}
+
+    # ── Long-poll wait ───────────────────────────────────────────────────────
+
+    def _wait_after(self, seq: int, tick: int, timeout: float) -> tuple[int, int]:
+        waiter = getattr(self.broadcaster, "wait_after", None)
+        if not callable(waiter):
+            time.sleep(min(max(0.0, timeout), 0.2))
+            return seq, tick
+        try:
+            result = waiter(seq, tick, timeout=timeout)
+        except TypeError:
+            result = waiter(seq, timeout=timeout)
+        try:
+            new_seq, new_tick = result
+            return int(new_seq), int(new_tick)
+        except (TypeError, ValueError):
+            return seq, tick
+
+    def wait_for_card(
+        self,
+        role: str,
+        *,
+        timeout_sec: int = 300,
+        auto_claim: bool = True,
+    ) -> dict[str, Any]:
+        clean = self._require_pull_role(role)
+        try:
+            timeout = int(timeout_sec)
+        except (TypeError, ValueError):
+            timeout = 300
+        timeout = max(1, min(300, timeout))
+        self._touch_role(clean)
+        with self._lock:
+            self._watchers[clean] = int(self._watchers.get(clean, 0) or 0) + 1
+        try:
+            deadline = time.monotonic() + float(timeout)
+            seq = int(getattr(self.broadcaster, "_seq", 0) or 0)
+            tick = int(getattr(self.broadcaster, "_live_tick", 0) or 0)
+            while True:
+                self._touch_role(clean)
+                if self._is_scheduler_stopped():
+                    return {
+                        "ok": True,
+                        "claimed": False,
+                        "timeout": False,
+                        "stopped": True,
+                        "role": clean,
+                    }
+                if self._is_draining_or_paused():
+                    return {
+                        "ok": True,
+                        "claimed": False,
+                        "timeout": False,
+                        "draining": True,
+                        "role": clean,
+                    }
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {"ok": True, "claimed": False, "timeout": True, "role": clean}
+                cards = self._queued_cards(clean)
+                if cards:
+                    if not auto_claim:
+                        return {
+                            "ok": True,
+                            "claimed": False,
+                            "available": True,
+                            "card": cards[0],
+                            "cards": cards,
+                            "role": clean,
+                        }
+                    try:
+                        res = self.claim_next(clean)
+                    except StoreError as exc:
+                        if exc.code == "draining_or_paused":
+                            return {
+                                "ok": True,
+                                "claimed": False,
+                                "timeout": False,
+                                "draining": True,
+                                "role": clean,
+                            }
+                        raise
+                    if res.get("claimed"):
+                        return res
+                wait_timeout = min(5.0, max(0.0, deadline - time.monotonic()))
+                if wait_timeout <= 0:
+                    continue
+                seq, tick = self._wait_after(seq, tick, wait_timeout)
+        finally:
+            with self._lock:
+                cur = int(self._watchers.get(clean, 1) or 1)
+                if cur <= 1:
+                    self._watchers.pop(clean, None)
+                else:
+                    self._watchers[clean] = cur - 1
+            self._touch_role(clean)
+
+    # ── Lease lookup / lifecycle ─────────────────────────────────────────────
+
+    def _require_lease(self, dispatch_id: str, role: str) -> McpLease:
+        clean = self._require_pull_role(role)
+        did = str(dispatch_id or "").strip()
+        with self._lock:
+            lease = self._leases.get(did)
+        if lease is None:
+            raise StoreError(
+                "mcp_lease_not_found",
+                f"未找到 MCP 领单租约: {did or '(empty)'}",
+                status=404,
+                details={"dispatchId": did},
+            )
+        if lease.role != clean:
+            raise StoreError(
+                "mcp_role_mismatch",
+                f"租约归属角色 {lease.role} 与当前角色 {clean} 不一致，无权操作",
+                status=403,
+                details={"dispatchId": did, "leaseRole": lease.role, "role": clean},
+            )
+        return lease
+
+    def _drop_lease(self, lease: McpLease) -> bool:
+        with self._lock:
+            current = self._leases.get(lease.dispatch_id)
+            if current is not lease:
+                return False
+            self._leases.pop(lease.dispatch_id, None)
+        self._broadcast_live()
+        self._notify_scheduler_state()
+        return True
+
+    def _extend_lease(self, lease: McpLease, extend_sec: int) -> float:
+        now = time.time()
+        try:
+            delta = max(0, int(extend_sec))
+        except (TypeError, ValueError):
+            delta = 600
+        with self._lock:
+            base_created = lease.created_at if lease.created_at > 0 else now
+            cap = base_created + _LEASE_EXTEND_CAP_SEC
+            lease.lease_expires_at = min(cap, max(float(lease.lease_expires_at), now + delta))
+            lease.last_heartbeat_at = now
+            return lease.lease_expires_at
+
+    def _mark_status(self, lease: McpLease, status: str) -> None:
+        try:
+            self.store.mark_dispatch_runtime(lease.dispatch_id, status=status)
+        except Exception:
+            pass
+
+    def _settle_cancelled(self, lease: McpLease) -> dict[str, Any]:
+        self._cleanup_lease_worktree(lease)
+        self._clear_handoff(lease)
+        self._drop_lease(lease)
+        try:
+            self.scheduler._finish_dispatch(
+                lease.dispatch_id,
+                passed=False,
+                reason_code="task_cancelled",
+                summary="MCP 桌面端卡片已取消",
+            )
+        except Exception:
+            pass
+        self._notify_scheduler_state()
+        self._wake_scheduler()
+        return {"ok": False, "code": "dispatch_cancelled", "cancelled": True}
+
+    def _settle_failure(
+        self,
+        lease: McpLease,
+        *,
+        reason_code: str,
+        summary: str,
+        verify_failure: dict[str, Any] | None = None,
+        capture_handoff: bool = True,
+        clear_handoff: bool = False,
+    ) -> None:
+        rc = redact_secrets_only(str(reason_code or "").strip())[:120] or "headless_cli_failed"
+        summary_text = _redact_bounded(summary or rc, _SUMMARY_MAX_CHARS)
+        if capture_handoff:
+            self._maybe_capture_handoff(lease, reason_code=rc, verify_failure=verify_failure)
+        self._cleanup_lease_worktree(lease)
+        if clear_handoff:
+            self._clear_handoff(lease)
+        try:
+            self.scheduler._finish_dispatch(
+                lease.dispatch_id,
+                passed=False,
+                reason_code=rc,
+                summary=summary_text,
+                verify_failure=verify_failure,
+            )
+        finally:
+            self._drop_lease(lease)
+            self._notify_scheduler_state()
+            self._wake_scheduler()
+
+    def _finish_success(
+        self,
+        lease: McpLease,
+        *,
+        summary: str,
+        commit_sha: str,
+        delivery: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        settled: dict[str, Any] | None = None
+        try:
+            settled = self.scheduler._finish_dispatch(
+                lease.dispatch_id,
+                passed=True,
+                reason_code="completed",
+                commit_sha=commit_sha,
+                summary=summary,
+                delivery=delivery,
+            )
+        finally:
+            self._clear_handoff(lease)
+            self._drop_lease(lease)
+            self._notify_scheduler_state()
+            self._wake_scheduler()
+        if isinstance(settled, dict):
+            auto = getattr(self.scheduler, "_maybe_auto_accept_turbo", None)
+            if callable(auto):
+                try:
+                    auto(settled, dispatch_id=lease.dispatch_id)
+                except Exception:
+                    pass
+        return settled
+
+    # ── Heartbeat ────────────────────────────────────────────────────────────
+
+    def heartbeat(
+        self,
+        dispatch_id: str,
+        *,
+        role: str,
+        message: str = "",
+        extend_sec: int = 600,
+    ) -> dict[str, Any]:
+        lease = self._require_lease(dispatch_id, role)
+        if self._is_dispatch_cancelled(lease.dispatch_id):
+            return self._settle_cancelled(lease)
+        text = _redact_bounded(message, 240)
+        try:
+            delta = int(extend_sec)
+        except (TypeError, ValueError):
+            delta = 600
+        now = time.time()
+        with self._lock:
+            if self._leases.get(lease.dispatch_id) is not lease:
+                raise StoreError(
+                    "mcp_lease_not_found",
+                    f"未找到 MCP 领单租约: {lease.dispatch_id}",
+                    status=404,
+                )
+            base_created = lease.created_at if lease.created_at > 0 else now
+            cap = base_created + _LEASE_EXTEND_CAP_SEC
+            lease.lease_expires_at = min(cap, max(float(lease.lease_expires_at), now + max(0, delta)))
+            lease.last_heartbeat_at = now
+            lease.last_message = text
+            self._last_seen[lease.role] = now
+            expires_at = lease.lease_expires_at
+            submit_attempt = lease.submit_attempts
+            max_submit = lease.max_submit_attempts
+        self._write_live_progress(
+            lease,
+            message=text,
+            phase=lease.phase or "thinking",
+            current_action=text or "MCP 桌面端执行中",
+            notify=True,
+        )
+        return {
+            "ok": True,
+            "cancelled": False,
+            "dispatchId": lease.dispatch_id,
+            "role": lease.role,
+            "leaseExpiresAt": _utc_iso(expires_at),
+            "submitAttempt": submit_attempt,
+            "maxSubmitAttempts": max_submit,
+            "message": text,
+        }
+
+    # ── Submit (Option A in-place hot self-repair) ───────────────────────────
+
+    @staticmethod
+    def _scope_conclusion(scope_res: Any) -> str:
+        out_paths = [str(p) for p in (getattr(scope_res, "out_of_scope_paths", None) or [])]
+        reason_code = str(getattr(scope_res, "reason_code", "") or "headless_write_scope_mismatch")
+        if out_paths:
+            shown = ", ".join(out_paths[:10])
+            if len(out_paths) > 10:
+                shown += f" (+{len(out_paths) - 10})"
+            return extract_first_line_conclusion(
+                f"改动超出批准路径（越界文件：{shown}）；请撤回越界改动并在批准 paths 内重新提交",
+                max_chars=240,
+            )
+        if reason_code == "headless_no_project_changes":
+            return "未检测到有效代码改动；请在批准路径内完成修改后重新提交"
+        return extract_first_line_conclusion(
+            f"写域校验未通过（{reason_code}）；请仅在批准路径内修改后重新提交",
+            max_chars=240,
+        )
+
+    @staticmethod
+    def _verify_conclusion(reason_code: str, verify_failure: dict[str, Any] | None) -> str:
+        fail = verify_failure if isinstance(verify_failure, dict) else {}
+        check = str(fail.get("checkName") or "verify")
+        exit_code = fail.get("exitCode")
+        preview = str(fail.get("outputPreview") or "")
+        first = extract_first_line_conclusion(preview, max_chars=180)
+        base = f"验收命令 {check} 未通过"
+        if exit_code is not None:
+            base += f" (exitCode={exit_code})"
+        if first:
+            base += f"：{first}"
+        elif reason_code:
+            base += f"：{reason_code}"
+        return extract_first_line_conclusion(base, max_chars=240)
+
+    @staticmethod
+    def _retry_in_place_response(
+        *,
+        submit_attempt: int,
+        max_submit_attempts: int,
+        reason_code: str,
+        conclusion: str,
+        out_of_scope_paths: list[str] | None = None,
+        verify_failure: dict[str, Any] | None = None,
+        worktree_path: str = "",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "ok": True,
+            "accepted": False,
+            "retryInPlace": True,
+            "settled": False,
+            "submitAttempt": int(submit_attempt),
+            "maxSubmitAttempts": int(max_submit_attempts),
+            "remainingSubmits": max(0, int(max_submit_attempts) - int(submit_attempt)),
+            "reasonCode": str(reason_code or ""),
+            "conclusion": str(conclusion or "")[:300],
+            "outOfScopePaths": list(out_of_scope_paths or []),
+            "worktreePath": str(worktree_path or ""),
+        }
+        if verify_failure is not None:
+            payload["verifyFailure"] = verify_failure
+        return payload
+
+    @staticmethod
+    def _settled_failure_response(
+        *,
+        submit_attempt: int,
+        max_submit_attempts: int,
+        reason_code: str,
+        conclusion: str,
+        out_of_scope_paths: list[str] | None = None,
+        verify_failure: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "ok": True,
+            "accepted": False,
+            "retryInPlace": False,
+            "settled": True,
+            "submitAttempt": int(submit_attempt),
+            "maxSubmitAttempts": int(max_submit_attempts),
+            "remainingSubmits": max(0, int(max_submit_attempts) - int(submit_attempt)),
+            "reasonCode": str(reason_code or ""),
+            "conclusion": str(conclusion or "")[:300],
+            "outOfScopePaths": list(out_of_scope_paths or []),
+        }
+        if verify_failure is not None:
+            payload["verifyFailure"] = verify_failure
+        return payload
+
+    def _run_verify(
+        self,
+        handle: Any,
+        commands: list[Any],
+        python_paths: list[str],
+    ) -> Any:
+        runner = getattr(self.runtime, "run_verify", None)
+        if callable(runner):
+            try:
+                return runner(handle, commands, extra_pythonpath=python_paths)
+            except TypeError:
+                try:
+                    return runner(handle, commands, python_paths)
+                except TypeError:
+                    return runner(handle, commands)
+        verify_fn = getattr(self.runtime, "run_verification", None)
+        if callable(verify_fn):
+            return verify_fn(handle, commands, python_paths)
+        raise RuntimeError("runtime_missing_verify_entrypoint")
+
+    def _submit_code(
+        self,
+        lease: McpLease,
+        *,
+        role: str,
+        summary: str,
+        attempt_no: int,
+        max_attempts: int,
+    ) -> dict[str, Any]:
+        handle = lease.handle
+        paths = [str(p) for p in ((lease.job or {}).get("paths") or [])]
+        worktree_path = str(getattr(handle, "worktree_dir", "") or lease.worktree_path or "")
+        if handle is None:
+            conclusion = "代码卡片缺少隔离工作树，无法验收提交"
+            self._settle_failure(
+                lease,
+                reason_code="worktree_prepare_failed",
+                summary=conclusion,
+                capture_handoff=True,
+            )
+            return self._settled_failure_response(
+                submit_attempt=attempt_no,
+                max_submit_attempts=max_attempts,
+                reason_code="worktree_prepare_failed",
+                conclusion=conclusion,
+            )
+
+        detach = getattr(self.runtime, "detach_repo_map", None)
+        if callable(detach):
+            detached = False
+            try:
+                detached = bool(detach(handle))
+                if not detached:
+                    time.sleep(0.05)
+                    detached = bool(detach(handle))
+            except Exception:
+                detached = False
+            if not detached:
+                conclusion = "无法在验收前清理临时 .teamup/repo-map.md"
+                self._settle_failure(
+                    lease,
+                    reason_code="worktree_prepare_failed",
+                    summary=conclusion,
+                    capture_handoff=False,
+                )
+                return self._settled_failure_response(
+                    submit_attempt=attempt_no,
+                    max_submit_attempts=max_attempts,
+                    reason_code="worktree_prepare_failed",
+                    conclusion=conclusion,
+                )
+
+        if self._is_dispatch_cancelled(lease.dispatch_id):
+            return self._settle_cancelled(lease)
+
+        try:
+            scope_res = self.runtime.check_scoped_changes(handle, paths)
+        except Exception as exc:
+            conclusion = _redact_bounded(f"写域校验异常：{exc}", 240)
+            self._settle_failure(
+                lease,
+                reason_code="worktree_prepare_failed",
+                summary=conclusion,
+                capture_handoff=True,
+            )
+            return self._settled_failure_response(
+                submit_attempt=attempt_no,
+                max_submit_attempts=max_attempts,
+                reason_code="worktree_prepare_failed",
+                conclusion=conclusion,
+            )
+
+        if not getattr(scope_res, "ok", False):
+            scope_rc = str(getattr(scope_res, "reason_code", "") or "headless_write_scope_mismatch")
+            out_of_scope = [str(p) for p in (getattr(scope_res, "out_of_scope_paths", None) or [])]
+            conclusion = self._scope_conclusion(scope_res)
+            if attempt_no < max_attempts:
+                self._mark_status(lease, "running")
+                lease.phase = "thinking"
+                self._reattach_repo_map(handle, paths)
+                self._extend_lease(lease, 600)
+                self._write_live_progress(
+                    lease,
+                    phase="thinking",
+                    current_action=conclusion,
+                    message=conclusion,
+                    notify=True,
+                )
+                return self._retry_in_place_response(
+                    submit_attempt=attempt_no,
+                    max_submit_attempts=max_attempts,
+                    reason_code=scope_rc,
+                    conclusion=conclusion,
+                    out_of_scope_paths=out_of_scope,
+                    worktree_path=worktree_path,
+                )
+            self._settle_failure(
+                lease,
+                reason_code=scope_rc,
+                summary=conclusion,
+                capture_handoff=True,
+            )
+            return self._settled_failure_response(
+                submit_attempt=attempt_no,
+                max_submit_attempts=max_attempts,
+                reason_code=scope_rc,
+                conclusion=conclusion,
+                out_of_scope_paths=out_of_scope,
+            )
+
+        verify_commands = list((lease.job or {}).get("verifyCommands") or [])
+        verify_python_path = [str(p) for p in ((lease.job or {}).get("verifyPythonPath") or [])]
+        verified_count = 0
+        if verify_commands:
+            self._mark_status(lease, "verifying")
+            lease.phase = "verifying"
+            self._write_live_progress(
+                lease,
+                phase="verifying",
+                current_action="运行门禁验收命令",
+                notify=True,
+            )
+            try:
+                verify_res = self._run_verify(handle, verify_commands, verify_python_path)
+            except Exception as exc:
+                verify_res = VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=len(verify_commands),
+                    reason_code="verify_hook_failed",
+                    failure={
+                        "checkName": "verify",
+                        "exitCode": -1,
+                        "outputPreview": _redact_bounded(str(exc), 1200),
+                    },
+                )
+            if self._is_dispatch_cancelled(lease.dispatch_id) or str(
+                getattr(verify_res, "reason_code", "") or ""
+            ) == "task_cancelled":
+                return self._settle_cancelled(lease)
+            if getattr(verify_res, "ok", False):
+                verified_count = int(getattr(verify_res, "passed_count", 0) or 0)
+            else:
+                verify_rc = str(getattr(verify_res, "reason_code", "") or "verify_hook_failed")
+                sanitized_failure = _sanitize_verify_failure(
+                    getattr(verify_res, "failure", None),
+                    fallback_reason=verify_rc,
+                )
+                conclusion = self._verify_conclusion(verify_rc, sanitized_failure)
+                if attempt_no < max_attempts:
+                    self._mark_status(lease, "running")
+                    lease.phase = "thinking"
+                    self._reattach_repo_map(handle, paths)
+                    self._extend_lease(lease, 600)
+                    self._write_live_progress(
+                        lease,
+                        phase="thinking",
+                        current_action=conclusion,
+                        message=conclusion,
+                        notify=True,
+                    )
+                    return self._retry_in_place_response(
+                        submit_attempt=attempt_no,
+                        max_submit_attempts=max_attempts,
+                        reason_code=verify_rc,
+                        conclusion=conclusion,
+                        verify_failure=sanitized_failure,
+                        worktree_path=worktree_path,
+                    )
+                self._settle_failure(
+                    lease,
+                    reason_code=verify_rc,
+                    summary=conclusion,
+                    verify_failure=sanitized_failure,
+                    capture_handoff=True,
+                )
+                return self._settled_failure_response(
+                    submit_attempt=attempt_no,
+                    max_submit_attempts=max_attempts,
+                    reason_code=verify_rc,
+                    conclusion=conclusion,
+                    verify_failure=sanitized_failure,
+                )
+
+        if self._is_dispatch_cancelled(lease.dispatch_id):
+            return self._settle_cancelled(lease)
+
+        card_title = str((lease.job or {}).get("cardTitle") or lease.card_id or "")
+        commit_msg = f"teamup({lease.task_ref}/{lease.card_id}): {card_title[:80]}"
+        try:
+            commit_res = self.runtime.commit_scoped_changes(handle, paths, commit_msg)
+        except Exception as exc:
+            conclusion = _redact_bounded(f"写入提交失败：{exc}", 240)
+            self._settle_failure(
+                lease,
+                reason_code="headless_cli_failed",
+                summary=conclusion,
+                capture_handoff=True,
+            )
+            return self._settled_failure_response(
+                submit_attempt=attempt_no,
+                max_submit_attempts=max_attempts,
+                reason_code="headless_cli_failed",
+                conclusion=conclusion,
+            )
+        if not getattr(commit_res, "ok", False):
+            commit_rc = str(getattr(commit_res, "reason_code", "") or "headless_write_scope_mismatch")
+            out_of_scope = [str(p) for p in (getattr(commit_res, "out_of_scope_paths", None) or [])]
+            conclusion = self._scope_conclusion(commit_res)
+            self._settle_failure(
+                lease,
+                reason_code=commit_rc,
+                summary=conclusion,
+                capture_handoff=True,
+            )
+            return self._settled_failure_response(
+                submit_attempt=attempt_no,
+                max_submit_attempts=max_attempts,
+                reason_code=commit_rc,
+                conclusion=conclusion,
+                out_of_scope_paths=out_of_scope,
+            )
+
+        changed_files = [str(p) for p in (getattr(commit_res, "changed_paths", None) or [])]
+        commit_sha = str(getattr(commit_res, "commit_sha", "") or "")
+        final_summary = summary or "已完成代码改动并通过验收"
+        self._cleanup_lease_worktree(lease)
+        delivery = {
+            "changedPaths": changed_files,
+            "changedFiles": changed_files,
+            "changedCount": len(changed_files),
+            "changedFileCount": len(changed_files),
+            "diffStats": dict(getattr(commit_res, "diff_stats", None) or {}),
+            "verifiedCount": verified_count,
+            "verifyPassedCount": verified_count,
+            "deliverySummary": final_summary,
+            "salvaged": False,
+            "source": "mcp_bridge",
+            "mcpRole": role,
+            "submitAttempts": int(attempt_no),
+        }
+        self._finish_success(
+            lease,
+            summary=final_summary,
+            commit_sha=commit_sha,
+            delivery=delivery,
+        )
+        return {
+            "ok": True,
+            "accepted": True,
+            "settled": True,
+            "commitSha": commit_sha,
+            "changedFiles": changed_files,
+        }
+
+    def _submit_non_code(
+        self,
+        lease: McpLease,
+        *,
+        role: str,
+        summary: str,
+        attempt_no: int,
+        max_attempts: int,
+    ) -> dict[str, Any]:
+        if self._is_dispatch_cancelled(lease.dispatch_id):
+            return self._settle_cancelled(lease)
+        artifact_type = lease.artifact_type
+        if artifact_type in ("consult", "research") and not summary:
+            conclusion = "consult/research 卡片交付需要非空结论摘要 summary"
+            if attempt_no < max_attempts:
+                lease.phase = "thinking"
+                self._extend_lease(lease, 600)
+                self._write_live_progress(
+                    lease,
+                    phase="thinking",
+                    current_action=conclusion,
+                    message=conclusion,
+                    notify=True,
+                )
+                return self._retry_in_place_response(
+                    submit_attempt=attempt_no,
+                    max_submit_attempts=max_attempts,
+                    reason_code="mcp_summary_required",
+                    conclusion=conclusion,
+                    worktree_path="",
+                )
+            self._settle_failure(
+                lease,
+                reason_code="mcp_summary_required",
+                summary=conclusion,
+                capture_handoff=False,
+            )
+            return self._settled_failure_response(
+                submit_attempt=attempt_no,
+                max_submit_attempts=max_attempts,
+                reason_code="mcp_summary_required",
+                conclusion=conclusion,
+            )
+        final_summary = summary or "已完成非代码任务交回"
+        delivery = {
+            "deliverySummary": final_summary,
+            "artifactType": artifact_type,
+            "actualModel": "",
+            "changedFiles": [],
+            "changedPaths": [],
+            "changedCount": 0,
+            "changedFileCount": 0,
+            "diffStats": {"files": 0, "added": 0, "deleted": 0},
+            "verifiedCount": 0,
+            "verifyPassedCount": 0,
+            "salvaged": False,
+            "source": "mcp_bridge",
+            "mcpRole": role,
+            "submitAttempts": int(attempt_no),
+        }
+        self._finish_success(lease, summary=final_summary, commit_sha="", delivery=delivery)
+        return {
+            "ok": True,
+            "accepted": True,
+            "settled": True,
+            "commitSha": "",
+            "changedFiles": [],
+        }
+
+    def submit(
+        self,
+        dispatch_id: str,
+        *,
+        role: str,
+        summary: str = "",
+        passed: bool = True,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        lease = self._require_lease(dispatch_id, role)
+        with lease.submit_lock:
+            if self._is_dispatch_cancelled(lease.dispatch_id):
+                return self._settle_cancelled(lease)
+            summary_clean = _redact_bounded(summary, _SUMMARY_MAX_CHARS)
+            reason_text = _redact_bounded(reason, 240)
+            if not bool(passed):
+                rc = _redact_bounded(reason_text, 120) or "headless_cli_failed"
+                conclusion = extract_first_line_conclusion(summary_clean or reason_text, max_chars=220) or "执行失败"
+                self._settle_failure(
+                    lease,
+                    reason_code=rc,
+                    summary=summary_clean or reason_text or conclusion,
+                    capture_handoff=True,
+                )
+                return self._settled_failure_response(
+                    submit_attempt=int(lease.submit_attempts),
+                    max_submit_attempts=int(lease.max_submit_attempts),
+                    reason_code=rc,
+                    conclusion=conclusion,
+                )
+            with self._lock:
+                lease.submit_attempts += 1
+                attempt_no = int(lease.submit_attempts)
+                max_attempts = int(lease.max_submit_attempts)
+            lease.phase = "thinking"
+            if lease.artifact_type == "code":
+                return self._submit_code(
+                    lease,
+                    role=lease.role,
+                    summary=summary_clean,
+                    attempt_no=attempt_no,
+                    max_attempts=max_attempts,
+                )
+            return self._submit_non_code(
+                lease,
+                role=lease.role,
+                summary=summary_clean,
+                attempt_no=attempt_no,
+                max_attempts=max_attempts,
+            )
+
+    # ── Release / sweep / shutdown ───────────────────────────────────────────
+
+    def release(self, dispatch_id: str, *, role: str, reason: str = "") -> dict[str, Any]:
+        lease = self._require_lease(dispatch_id, role)
+        with lease.submit_lock:
+            rc = _redact_bounded(reason, 120) or "mcp_worker_released"
+            summary = _redact_bounded(reason, _SUMMARY_MAX_CHARS) or "桌面端 MCP 主动释放卡片"
+            self._settle_failure(
+                lease,
+                reason_code=rc,
+                summary=summary,
+                capture_handoff=True,
+                clear_handoff=False,
+            )
+            return {
+                "ok": True,
+                "accepted": False,
+                "retryInPlace": False,
+                "released": True,
+                "settled": True,
+                "dispatchId": lease.dispatch_id,
+                "role": lease.role,
+                "reasonCode": rc,
+            }
+
+    def sweep_expired_leases(self) -> int:
+        now = time.time()
+        with self._lock:
+            snapshot = list(self._leases.values())
+        reclaimed = 0
+        for lease in snapshot:
+            cancelled = self._is_dispatch_cancelled(lease.dispatch_id)
+            expired = now >= float(lease.lease_expires_at or 0.0)
+            if not cancelled and not expired:
+                continue
+            if not lease.submit_lock.acquire(blocking=False):
+                continue
+            try:
+                with self._lock:
+                    if self._leases.get(lease.dispatch_id) is not lease:
+                        continue
+                if cancelled or self._is_dispatch_cancelled(lease.dispatch_id):
+                    self._settle_cancelled(lease)
+                    reclaimed += 1
+                    continue
+                if time.time() < float(lease.lease_expires_at or 0.0):
+                    continue
+                conclusion = "MCP 租约超时未续约，已回收隔离工作树"
+                self._settle_failure(
+                    lease,
+                    reason_code="headless_timed_out",
+                    summary=conclusion,
+                    capture_handoff=True,
+                )
+                reclaimed += 1
+            except Exception:
+                continue
+            finally:
+                lease.submit_lock.release()
+        return reclaimed
+
+    def shutdown_all(self) -> None:
+        with self._lock:
+            snapshot = list(self._leases.values())
+        for lease in snapshot:
+            acquired = False
+            try:
+                acquired = lease.submit_lock.acquire(blocking=False)
+                if not acquired:
+                    continue
+                with self._lock:
+                    if self._leases.get(lease.dispatch_id) is not lease:
+                        continue
+                self._settle_failure(
+                    lease,
+                    reason_code="headless_runner_interrupted",
+                    summary="守护进程停止，MCP 领单租约已回收",
+                    capture_handoff=True,
+                )
+            except Exception:
+                continue
+            finally:
+                if acquired:
+                    lease.submit_lock.release()

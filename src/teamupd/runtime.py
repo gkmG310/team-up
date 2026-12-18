@@ -272,6 +272,11 @@ class RuntimeAdapter(Protocol):
         exclusive_paths: list[str],
         message: str,
     ) -> ScopedDiffResult: ...
+    def check_scoped_changes(
+        self,
+        handle: WorktreeHandle,
+        exclusive_paths: list[str],
+    ) -> ScopedDiffResult: ...
     def read_diff(
         self,
         repo_path: Path,
@@ -1153,6 +1158,50 @@ class LocalWorktreeRuntime:
                     lock.unlink(missing_ok=True)
         except OSError:
             pass
+
+    def check_scoped_changes(
+        self,
+        handle: WorktreeHandle,
+        exclusive_paths: list[str],
+    ) -> ScopedDiffResult:
+        """Read-only exclusive_paths gate that never detaches mounts or creates commits."""
+        changed = self._collect_worktree_changes(handle)
+        if not changed:
+            return ScopedDiffResult(ok=False, reason_code="headless_no_project_changes")
+        out_of_scope: list[str] = []
+        for rel in changed:
+            full_p = handle.worktree_dir / rel
+            if os.path.lexists(full_p):
+                st = full_p.lstat()
+                if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
+                    out_of_scope.append(rel)
+                    continue
+            if not _path_within_allowed(rel, exclusive_paths):
+                out_of_scope.append(rel)
+        if out_of_scope:
+            return ScopedDiffResult(
+                ok=False,
+                changed_paths=changed,
+                out_of_scope_paths=out_of_scope,
+                reason_code="headless_write_scope_mismatch",
+            )
+        return ScopedDiffResult(ok=True, changed_paths=changed)
+
+    def run_verify(
+        self,
+        handle: WorktreeHandle,
+        commands: list[Any],
+        *,
+        extra_pythonpath: list[str] | None = None,
+        **kwargs: Any,
+    ) -> VerifyResult:
+        """Convenience alias used by MCP pull-worker submit verification."""
+        return self.run_verification(
+            handle,
+            commands,
+            list(extra_pythonpath or []),
+            **kwargs,
+        )
 
     def commit_scoped_changes(
         self,

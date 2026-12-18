@@ -38,6 +38,14 @@ def _active_roles() -> tuple[str, ...]:
     return get_registry().valid_roles(include_disabled=False)
 
 
+def _pull_worker_roles() -> frozenset[str]:
+    try:
+        from .mcp_bridge import pull_worker_roles
+        return frozenset(pull_worker_roles())
+    except Exception:
+        return frozenset(("kimiwork",))
+
+
 def _known_roles() -> tuple[str, ...]:
     return tuple(dict.fromkeys((*SUPPORTED_ROLES, *get_registry().valid_roles(include_disabled=True))))
 
@@ -82,6 +90,8 @@ REASON_ZH: dict[str, str] = {
     "task_cancelled": "已取消",
     "merge_conflict": "合入主仓冲突",
     "worktree_prepare_failed": "工作树创建失败",
+    "mcp_worker_released": "桌面端 MCP 主动释放卡片",
+    "mcp_summary_required": "MCP 交付缺少结论摘要",
 }
 
 
@@ -557,6 +567,15 @@ class TeamUpStore(StoreTelemetryMixin):
                 self._on_live_progress()
             except Exception:
                 pass
+
+    def update_dispatch_live_progress(
+        self,
+        dispatch_id: str,
+        progress: dict[str, Any],
+        *,
+        notify: bool = False,
+    ) -> None:
+        self.update_live_progress(dispatch_id, progress, notify=notify)
 
     def clear_live_progress(self, dispatch_id: str) -> None:
         with self._lock:
@@ -1262,7 +1281,8 @@ class TeamUpStore(StoreTelemetryMixin):
                             details={"cardId": cid},
                         )
                     parsed_req.append(item.strip().lower())
-                invalid_req = [r for r in parsed_req if r not in active_roles]
+                allowed_explicit_roles = set(active_roles) | set(_pull_worker_roles())
+                invalid_req = [r for r in parsed_req if r not in allowed_explicit_roles]
                 if invalid_req:
                     err_code = "invalid_bakeoff_participants" if is_bakeoff else "invalid_eligible_roles"
                     raise StoreError(
@@ -3204,8 +3224,9 @@ class TeamUpStore(StoreTelemetryMixin):
                 elif task["assigned_role"]:
                     excluded.add(str(task["assigned_role"]).lower())
                 eligible = _json_loads(task["eligible_roles_json"], list(_active_roles()))
-                if not ((set(eligible) & set(_active_roles())) - excluded):
-                    excluded = set()  # reset exclusions if all active roles exhausted
+                valid_targets = set(_active_roles()) | set(_pull_worker_roles())
+                if not ((set(eligible) & valid_targets) - excluded):
+                    excluded = set()  # reset exclusions if all valid roles exhausted
                 new_max = max(int(task["max_attempts"]), int(task["attempt"]) + 1)
                 conn.execute(
                     "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, commit_sha = NULL, "
@@ -3465,7 +3486,8 @@ class TeamUpStore(StoreTelemetryMixin):
                     if exclude_previous_role and t["assigned_role"]:
                         excluded.add(str(t["assigned_role"]).lower())
                         eligible = _json_loads(t["eligible_roles_json"], list(_active_roles()))
-                        if not ((set(eligible) & set(_active_roles())) - excluded):
+                        valid_targets = set(_active_roles()) | set(_pull_worker_roles())
+                        if not ((set(eligible) & valid_targets) - excluded):
                             excluded = set()
                     new_max = max(int(t["max_attempts"]), int(t["attempt"]) + 1)
                     conn.execute(

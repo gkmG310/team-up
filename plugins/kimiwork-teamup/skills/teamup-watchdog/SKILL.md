@@ -1,0 +1,46 @@
+---
+name: teamup-watchdog
+description: 按端认领 Team Up 卡片、看门狗自动等待与原地热自修交付
+---
+
+# Team Up Kimi Work 接单与看门狗协议
+
+本协议随 `plugins/kimiwork-teamup/kimi.plugin.json` 提供，供 Kimi Work 加载插件后开箱即用：通过内置 `teamup` MCP 服务等待、认领、交付并原地热自修 Team Up 卡片。
+
+## 1. 按端归属原则
+
+- 本插件仅处理 `eligibleRoles` 显式指派给 `kimiwork` 的卡片；绝不抢占无头 CLI 默认池卡片。
+- 默认池不包含 `kimiwork`。只认领 `teamup_wait_for_card(auto_claim=True)` 返回的卡片；若拿到的卡片未显式包含 `kimiwork`，立即停止且不要修改任何文件。
+- 不要使用 CLI、手工命令或其他端身份代领、抢单或改写不属于 `kimiwork` 的卡片。
+
+## 2. 全自动看门狗循环（零空转 Token）
+
+```text
+teamup_wait_for_card(timeout_sec=300, auto_claim=True)
+```
+
+- 阻塞等待由 MCP 看门狗服务端完成，不轮询、不空转 Token。
+- 有单：立即读取返回的 `dispatch_id`、`worktreePath`、`paths`、`summary` 与验收要求，进入 `worktreePath` 开发。
+- 无单：长会话按需续等（再次调用 `teamup_wait_for_card(timeout_sec=300, auto_claim=True)`），否则直接退出，不做无意义探测。
+
+## 3. 严格写域与进度心跳
+
+- 只修改 `paths` 批准路径下的文件；越界写入会被写域门禁拦截。
+- 全部改动都在返回的 `worktreePath` 内完成，不要在 worktree 外修改主仓，不要切换分支、重置仓库或触碰 `.git` 内部文件。
+- 长耗时步骤（安装依赖、长测试、批量修改等）调用 `teamup_heartbeat(dispatch_id, message)` 刷新看板进度并续约；`message` 写清当前步骤与下一步。
+
+## 4. Option A 原地热自修（最多 3 次提交）
+
+1. 在 `worktreePath` 内按卡片要求完成修改。
+2. 先做本地自测：运行验收命令确认通过，并核对所有改动都落在 `paths` 批准写域内。
+3. 调用 `teamup_submit_card(dispatch_id, summary, passed=True)` 提交；`summary` 简洁写明改动与自测结果。
+4. 检查返回：若返回 `retryInPlace: true`，严格按 `outOfScopePaths` 或 `verifyFailure` 在同一个 `worktreePath` 内原地修复后重新提交——`outOfScopePaths` 指出越界路径，需还原或移除越界改动；`verifyFailure` 指出失败检查项，需针对失败原因修复并重新自测。
+5. 原地热自修最多 3 次提交；仍失败时停止并按返回失败信息上报，不要丢弃当前 `worktreePath` 或重新认领其他卡片。
+
+## 5. 搭配 Kimi Work `automation` 定时接力
+
+在 Kimi Work 的 `automation` 中新建定时任务，每 5-10 分钟触发一次，用于彻底解决长会话上下文膨胀与重启断线。任务指令直接复制：
+
+```text
+Team Up Kimi Work 定时接力：每次触发先调用一次 teamup_wait_for_card(timeout_sec=60, auto_claim=True)。无单立即结束本次任务（无单秒退不占上下文），不解释、不等待、不轮询。有单则按 teamup-watchdog 协议进入返回的 worktreePath，仅修改 paths 批准路径下的文件；长耗时步骤调用 teamup_heartbeat(dispatch_id, message) 刷新进度并续约；本地自测通过后调用 teamup_submit_card(dispatch_id, summary, passed=True)，若返回 retryInPlace: true 则按 outOfScopePaths 或 verifyFailure 在同一 worktreePath 内原地热自修并重新提交（最多 3 次提交）。交付后继续调用 teamup_wait_for_card(timeout_sec=60, auto_claim=True) 自动做完并交回当前积压卡片，直到无单立即退出。
+```

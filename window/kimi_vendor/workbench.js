@@ -8293,21 +8293,14 @@
       const canShowKimiRenewal = canUseKimiRenewal() || canUseLegacyOpsDialogs;
       if (pool.provider === "kimiwork") {
         card.append(node("p", "月度总额度（Kimi / Code 拆分）无官方公开 API。", "chat-msg-meta"));
-        if (canUseLegacyOpsDialogs) {
-          const subscription = node("button", "查看官方订阅页", "button button-secondary");
-          subscription.type = "button";
-          subscription.addEventListener("click", async () => {
-            subscription.disabled = true;
-            try {
-              const result = await apiJson("/api/ops/kimi-subscription", { method: "POST", body: {} });
-              showToast(result.ok ? "已请求打开 Kimi 官方订阅页" : "无法打开 Kimi 官方订阅页",
-                result.ok ? "ok" : "warn");
-            } finally {
-              subscription.disabled = false;
-            }
-          });
-          choices.append(subscription);
-        }
+        const subscription = node("a", "查看官方订阅页", "button button-secondary");
+        subscription.href = "https://www.kimi.com/settings/subscription";
+        subscription.target = "_blank";
+        subscription.rel = "noopener noreferrer";
+        subscription.setAttribute("href", "https://www.kimi.com/settings/subscription");
+        subscription.setAttribute("target", "_blank");
+        subscription.setAttribute("rel", "noopener noreferrer");
+        choices.append(subscription);
       }
       if (reauthRoles.has(pool.reauthRole) && (kimiLogin ? canShowKimiRenewal : canUseLegacyOpsDialogs)) {
         if (kimiLogin) {
@@ -12941,6 +12934,17 @@
       hHead.append(node("strong", roleName), node("span", hLabel, "kanban-chip is-" + hTone));
       row.append(hHead);
       if (info.reason) row.append(node("span", info.reason, "ops-host-reason"));
+      if (roleId === "kimiwork" && info.mcp && typeof info.mcp === "object") {
+        const activeWatchers = Number(info.mcp.activeWatchers ?? 0);
+        const activeLeases = Number(info.mcp.activeLeases ?? 0);
+        row.append(node(
+          "span",
+          info.mcp.mcpConnected
+            ? `MCP 看门狗在线（监听 ${activeWatchers} · 执行中 ${activeLeases}）`
+            : "MCP 看门狗待连接",
+          "ops-host-reason",
+        ));
+      }
       if (roleId !== "kimiwork" && (info.status !== "missing" || cliRoles?.[roleId])) {
         row.append(node("span", cliHealthLine(cliRoles?.[roleId]), "ops-host-reason"));
       }
