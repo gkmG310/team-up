@@ -520,6 +520,8 @@ class DrainHttpTests(unittest.TestCase):
         package = snapshot / "src" / "teamupd"
         package.mkdir(parents=True)
         (package / "__init__.py").write_text("VERSION = 'stable'\n", encoding="utf-8")
+        (snapshot / "scripts").mkdir(parents=True)
+        (snapshot / "scripts" / "teamup_cli.py").write_text("# cli\n", encoding="utf-8")
         (snapshot / "manifest.json").write_text("{}\n", encoding="utf-8")
         write_release_state(
             self.data_root,
@@ -547,6 +549,8 @@ class DrainHttpTests(unittest.TestCase):
         package = snapshot / "src" / "teamupd"
         package.mkdir(parents=True)
         (package / "__init__.py").write_text("VERSION = 'stable'\n", encoding="utf-8")
+        (snapshot / "scripts").mkdir(parents=True)
+        (snapshot / "scripts" / "teamup_cli.py").write_text("# cli\n", encoding="utf-8")
         (snapshot / "manifest.json").write_text("{}\n", encoding="utf-8")
         write_release_state(
             self.data_root,
