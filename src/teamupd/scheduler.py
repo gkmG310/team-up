@@ -538,6 +538,7 @@ class DispatchScheduler:
         self._drain_started_at: float | None = None
         self._drain_reload = False
         self._active_threads: dict[str, threading.Thread] = {}
+        self._pending_dispatches: set[str] = set()
         self._active_dispatch_roles: dict[str, str] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._role_fast_crashes: dict[str, list[float]] = {}
@@ -966,6 +967,7 @@ class DispatchScheduler:
             for dispatch_id, thread in self._active_threads.items()
             if thread.is_alive()
         }
+        live_active_threads = set(self._active_threads)
         with self._review_locks_guard:
             reviews = len(self._review_inflight)
             self._turbo_resume_threads = {
@@ -973,8 +975,8 @@ class DispatchScheduler:
                 for task_ref, thread in self._turbo_resume_threads.items()
                 if thread.is_alive()
             }
-            turbo_merges = len(self._turbo_resume_threads)
-        workers = len(self._active_threads)
+            turbo_merges = len(set(self._turbo_resume_threads) | set(self._turbo_resume_refs))
+        workers = len(live_active_threads | self._pending_dispatches)
         return {
             "workers": workers,
             "reviews": reviews,
@@ -1182,9 +1184,14 @@ class DispatchScheduler:
                 )
                 self._turbo_resume_threads[ref] = t
                 to_spawn.append(ref)
-            threads_to_start = [self._turbo_resume_threads[ref] for ref in to_spawn]
-        for t in threads_to_start:
-            t.start()
+            threads_to_start = [(ref, self._turbo_resume_threads[ref]) for ref in to_spawn]
+            # Start while holding the guard so _active_work_counts_locked can never observe a
+            # discarded ref paired with a not-yet-alive (unstarted) turbo thread.
+            for ref, t in threads_to_start:
+                try:
+                    t.start()
+                except Exception:
+                    self._turbo_resume_threads.pop(ref, None)
 
     def _dispatch_available(self) -> None:
         # Spawn non-blocking background resume lanes for any deferred turbo gates once their review settles
@@ -1214,10 +1221,11 @@ class DispatchScheduler:
                     return
                 self._active_threads = {k: t for k, t in self._active_threads.items() if t.is_alive()}
                 live_ids = set(self._active_threads)
+                counted_ids = live_ids | self._pending_dispatches
                 self._active_dispatch_roles = {
-                    k: v for k, v in self._active_dispatch_roles.items() if k in live_ids
+                    k: v for k, v in self._active_dispatch_roles.items() if k in counted_ids
                 }
-                if len(self._active_threads) >= self.max_concurrency:
+                if len(counted_ids) >= self.max_concurrency:
                     return
                 extra_active_dispatches = dict(self._active_dispatch_roles)
             # Revalidate discovery generation right before claiming and fence the SQLite write tx atomically.
@@ -1232,8 +1240,14 @@ class DispatchScheduler:
 
             @contextmanager
             def _claim_fence():
-                with self._discovery_fence(snap_gen) as ok:
-                    ok = ok and not self._draining
+                with self._lock:
+                    reg_gen = get_registry().generation()
+                    ok = (
+                        self._discovery_gen == snap_gen[0]
+                        and self._publish_rev == snap_gen[1]
+                        and (self._custom_clis or reg_gen == snap_gen[0])
+                        and not self._draining
+                    )
                     if not ok:
                         fenced_stale["stale"] = True
                     yield ok
@@ -1254,6 +1268,7 @@ class DispatchScheduler:
                         self.refresh_clis()
                     continue
                 return
+            dispatch_id = job["dispatchId"]
             cancel_ev = threading.Event()
             cli_for_job = clis_snap.get(job["role"])
             adapter_for_job = adapters_snap.get(job["role"])
@@ -1263,11 +1278,25 @@ class DispatchScheduler:
                 name=f"teamupd-worker-{job['role']}-{job['cardId']}",
                 daemon=True,
             )
-            with self._lock:
-                self._cancel_events[job["dispatchId"]] = cancel_ev
-                self._active_threads[job["dispatchId"]] = t
-                self._active_dispatch_roles[job["dispatchId"]] = job["role"]
-            t.start()
+            with self._drain_cond:
+                # Register before t.start() so a concurrent drain counts a claimed-but-not-yet-started
+                # worker instead of pruning the not-yet-alive thread as finished.
+                self._pending_dispatches.add(dispatch_id)
+                self._cancel_events[dispatch_id] = cancel_ev
+                self._active_dispatch_roles[dispatch_id] = job["role"]
+            try:
+                t.start()
+            except Exception:
+                with self._drain_cond:
+                    self._pending_dispatches.discard(dispatch_id)
+                    self._cancel_events.pop(dispatch_id, None)
+                    self._active_dispatch_roles.pop(dispatch_id, None)
+                    self._drain_cond.notify_all()
+                return
+            with self._drain_cond:
+                self._pending_dispatches.discard(dispatch_id)
+                self._active_threads[dispatch_id] = t
+                self._drain_cond.notify_all()
 
     def _is_cancelled(self, dispatch_id: str, cancel_ev: threading.Event) -> bool:
         if self._stop.is_set() or cancel_ev.is_set():
@@ -2388,6 +2417,7 @@ class DispatchScheduler:
             with self._drain_cond:
                 self._cancel_events.pop(dispatch_id, None)
                 self._active_threads.pop(dispatch_id, None)
+                self._pending_dispatches.discard(dispatch_id)
                 self._active_dispatch_roles.pop(dispatch_id, None)
                 self._drain_cond.notify_all()
             self.wake()

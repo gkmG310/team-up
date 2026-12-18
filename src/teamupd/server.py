@@ -66,6 +66,14 @@ _BLUEPRINT_REVISE_KEYS = frozenset({
     "strategyId", "strategy_id", "leadRole", "lead_role",
     "inlineComments", "inline_comments", "mutations",
 })
+_DRAIN_ERROR_MESSAGES = {
+    "invalid_drain_request": "无效的排空请求",
+    "unknown_field": "包含不支持的字段",
+    "invalid_drain_action": "无效的排空操作",
+    "invalid_drain_timeout": "无效的排空超时时间",
+    "reload_already_in_progress": "正在原地换版重启，无法取消排空",
+}
+_MAX_DRAIN_REASON_CHARS = 160
 
 
 def _parse_client_discussion_state(raw: object) -> dict[str, Any] | None:
@@ -209,6 +217,7 @@ class TeamUpApp:
         self.drain_reload_handler = drain_reload_handler
         self._drain_reload_lock = threading.RLock()
         self._drain_coordinator: threading.Thread | None = None
+        self._deferred_post_send: Callable[[], None] | None = None
         self._upgrade_state = "idle"
         self._upgrade_reason = ""
 
@@ -264,12 +273,21 @@ class TeamUpApp:
             )
         last_rollback_raw = release.get("lastRollback")
         last_rollback = dict(last_rollback_raw) if isinstance(last_rollback_raw, dict) else None
-        if last_rollback is None and persisted_state == "rolled_back":
+        if last_rollback is None and (persisted_state == "rolled_back" or self.rollback_active):
+            rolled_back_version = str(upgrade.get("rolledBackToVersion") or "")
+            rolled_back_sha = str(upgrade.get("rolledBackToSha") or "")
+            if not rolled_back_version and last_good is not None:
+                rolled_back_version = str(last_good.get("version") or "")
+            if not rolled_back_sha and last_good is not None:
+                rolled_back_sha = str(last_good.get("commitSha") or "")
             last_rollback = {
-                "version": str(upgrade.get("rolledBackToVersion") or ""),
-                "commitSha": str(upgrade.get("rolledBackToSha") or ""),
+                "version": rolled_back_version,
+                "commitSha": rolled_back_sha,
                 "reason": str(upgrade.get("reason") or ""),
             }
+        rolled_back_to_version = (
+            str(last_rollback.get("version") or "") if isinstance(last_rollback, dict) else ""
+        )
         if state == "draining":
             reason = str(drain.get("reason") or "")
         elif local_state in ("reloading", "failed"):
@@ -291,18 +309,35 @@ class TeamUpApp:
             },
             "lastGood": last_good,
             "lastRollback": last_rollback,
+            "rolledBackToVersion": rolled_back_to_version,
             "reason": reason,
             "pathSync": dict(self.path_sync_info),
         }
 
     @staticmethod
     def _bad_drain_request(code: str = "invalid_drain_request") -> tuple[int, dict[str, Any]]:
-        return 400, {"ok": False, "code": code}
+        return 400, {
+            "ok": False,
+            "code": code,
+            "error": _DRAIN_ERROR_MESSAGES.get(code, "无效的排空请求"),
+        }
 
     def _coordinate_drain_reload(self, timeout: float | None) -> None:
         try:
             drained = self.scheduler.wait_until_drained(timeout, extra_active_fn=self.kimi_active)
             if not drained:
+                with self._drain_reload_lock:
+                    drain = self.scheduler.drain_status()
+                    stop_ev = getattr(self.scheduler, "_stop", None)
+                    stopped = bool(
+                        stop_ev is not None
+                        and hasattr(stop_ev, "is_set")
+                        and stop_ev.is_set()
+                    )
+                    if drain.get("draining") and not stopped:
+                        self._upgrade_state = "failed"
+                        self._upgrade_reason = "drain_timeout"
+                        self.scheduler.cancel_drain()
                 return
             with self._drain_reload_lock:
                 if self._upgrade_state == "reloading":
@@ -320,44 +355,56 @@ class TeamUpApp:
                     with self._drain_reload_lock:
                         self._upgrade_state = "failed"
                         self._upgrade_reason = "reload_handler_failed"
-                    self.scheduler.cancel_drain()
+                        self.scheduler.cancel_drain()
         finally:
             with self._drain_reload_lock:
                 if self._drain_coordinator is threading.current_thread():
                     self._drain_coordinator = None
 
-    def handle_drain_request(self, body: dict) -> tuple[int, dict]:
+    def _prepare_drain_request(self, body: dict) -> tuple[int, dict, Callable[[], None] | None]:
         if not isinstance(body, dict):
-            return self._bad_drain_request()
+            status, payload = self._bad_drain_request()
+            return status, payload, None
         allowed = {"action", "reload", "reason", "timeoutSeconds"}
         if set(body) - allowed:
-            return self._bad_drain_request("unknown_field")
+            status, payload = self._bad_drain_request("unknown_field")
+            return status, payload, None
         action = body.get("action")
         if action not in ("start", "cancel"):
-            return self._bad_drain_request("invalid_drain_action")
+            status, payload = self._bad_drain_request("invalid_drain_action")
+            return status, payload, None
         reload_requested = body.get("reload", False)
         reason = body.get("reason", "")
         timeout = body.get("timeoutSeconds")
         if type(reload_requested) is not bool or not isinstance(reason, str):
-            return self._bad_drain_request()
+            status, payload = self._bad_drain_request()
+            return status, payload, None
+        reason = reason[:_MAX_DRAIN_REASON_CHARS]
         if timeout is not None:
             if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-                return self._bad_drain_request("invalid_drain_timeout")
+                status, payload = self._bad_drain_request("invalid_drain_timeout")
+                return status, payload, None
             timeout = float(timeout)
             if timeout < 0 or timeout != timeout or timeout in (float("inf"), float("-inf")):
-                return self._bad_drain_request("invalid_drain_timeout")
+                status, payload = self._bad_drain_request("invalid_drain_timeout")
+                return status, payload, None
         if action == "cancel":
             with self._drain_reload_lock:
                 if self._upgrade_state == "reloading":
-                    return 409, {"ok": False, "code": "reload_already_in_progress"}
+                    return 409, {
+                        "ok": False,
+                        "code": "reload_already_in_progress",
+                        "error": _DRAIN_ERROR_MESSAGES["reload_already_in_progress"],
+                    }, None
                 self._upgrade_state = "idle"
                 self._upgrade_reason = ""
-            self.scheduler.cancel_drain()
-            return 200, self.get_upgrade_status()
+                self.scheduler.cancel_drain()
+            return 200, self.get_upgrade_status(), None
 
+        post_send: Callable[[], None] | None = None
         with self._drain_reload_lock:
             if self._upgrade_state == "reloading":
-                return 200, self.get_upgrade_status()
+                return 200, self.get_upgrade_status(), None
             self._upgrade_state = "idle"
             self._upgrade_reason = ""
             self.scheduler.begin_drain(reason=reason, reload=reload_requested)
@@ -371,8 +418,26 @@ class TeamUpApp:
                         daemon=True,
                     )
                     self._drain_coordinator = coordinator
-                    coordinator.start()
-        return 200, self.get_upgrade_status()
+                    post_send = coordinator.start
+        payload = self.get_upgrade_status()
+        return 200, payload, post_send
+
+    def handle_drain_request(self, body: dict, *, defer_start: bool = False) -> tuple[int, dict]:
+        status, payload, post_send = self._prepare_drain_request(body)
+        if post_send is not None:
+            if defer_start:
+                with self._drain_reload_lock:
+                    self._deferred_post_send = post_send
+            else:
+                post_send()
+        return status, payload
+
+    def run_deferred_post_send(self) -> None:
+        with self._drain_reload_lock:
+            post_send = self._deferred_post_send
+            self._deferred_post_send = None
+        if post_send is not None:
+            post_send()
 
     def request_drain(
         self,
@@ -572,6 +637,16 @@ class TeamUpApp:
             trigger_refresh=True,
             refresh_clis_fn=refresh_fn,
         )
+        release = read_release_state(self.data_root)
+        last_good_raw = release.get("lastGood")
+        last_good_snapshot_dir = (
+            str(last_good_raw.get("snapshotDir") or "").strip()
+            if isinstance(last_good_raw, dict)
+            else ""
+        )
+        rollback_snapshot = bool(last_good_snapshot_dir) and validate_snapshot_dir(
+            self.data_root, Path(last_good_snapshot_dir)
+        )
         card: dict[str, Any] = {
             "deploymentId": DEPLOYMENT_ID,
             "version": VERSION,
@@ -680,7 +755,7 @@ class TeamUpApp:
                 "gracefulReload": {
                     "wired": True,
                     "drainSupported": True,
-                    "rollbackSnapshot": True,
+                    "rollbackSnapshot": bool(rollback_snapshot),
                     "rollbackActive": bool(self.rollback_active),
                     "pathSync": dict(self.path_sync_info),
                 },
@@ -897,6 +972,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
         self.end_headers()
         self.wfile.write(raw)
+        try:
+            self.wfile.flush()
+        except (AttributeError, OSError):
+            pass
 
     def _read_json_body(self) -> dict[str, Any]:
         if (self.headers.get("Transfer-Encoding") or "").strip():
@@ -1473,8 +1552,12 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
     def _dispatch_post(self, path: str, body: dict[str, Any], *, is_cli: bool) -> None:
         if path == "/api/ops/drain":
-            status, payload = self.app.handle_drain_request(body)
-            self._send_json(payload, status=status, close=is_cli or status in (400, 409, 413))
+            status, payload, post_send = self.app._prepare_drain_request(body)
+            try:
+                self._send_json(payload, status=status, close=is_cli or status in (400, 409, 413))
+            finally:
+                if post_send is not None:
+                    post_send()
             return
 
         if path == "/api/projects":

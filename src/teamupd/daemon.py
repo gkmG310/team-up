@@ -338,7 +338,12 @@ def run_daemon(
         signal.signal(signal.SIGTERM, _shutdown)
         if os.name != "nt" and hasattr(signal, "SIGHUP"):
             def _on_sighup(_sig, _frame):
-                app.request_drain(action="start", reload=True, reason="sighup")
+                # Signal handlers must stay async-safe: never call locked app state synchronously.
+                threading.Thread(
+                    target=lambda: app.request_drain(action="start", reload=True, reason="sighup"),
+                    name="teamupd-sighup-drain",
+                    daemon=True,
+                ).start()
 
             signal.signal(signal.SIGHUP, _on_sighup)
         httpd.serve_forever(poll_interval=0.5)

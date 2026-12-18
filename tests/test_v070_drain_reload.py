@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,7 +19,7 @@ if str(SRC) not in sys.path:
 from teamupd.quota_bridge import QuotaAndModelBridge
 from teamupd.reloader import write_release_state
 from teamupd.scheduler import DispatchScheduler
-from teamupd.server import TeamUpApp, TeamUpHTTPServer
+from teamupd.server import TeamUpApp, TeamUpHTTPServer, TeamUpRequestHandler
 from teamupd.store import TeamUpStore
 from teamupd.workers import HostCliInfo, WorkerRunOutcome
 
@@ -160,6 +161,64 @@ class SchedulerDrainTests(unittest.TestCase):
         self.scheduler.stop()
         self.assertFalse(self.scheduler.wait_until_drained(timeout=None))
 
+    def test_pending_dispatches_and_deferred_turbo_refs_count_toward_drain(self) -> None:
+        self.scheduler.begin_drain(reason="upgrade", reload=True)
+        try:
+            with self.scheduler._lock:
+                self.scheduler._pending_dispatches.add("dsp-pending")
+            self.assertEqual(self.scheduler.active_work_counts()["workers"], 1)
+            self.assertEqual(self.scheduler.active_work_counts()["total"], 1)
+            self.assertFalse(self.scheduler.wait_until_drained(timeout=0.03))
+
+            with self.scheduler._drain_cond:
+                self.scheduler._pending_dispatches.discard("dsp-pending")
+                self.scheduler._drain_cond.notify_all()
+            self.assertTrue(self.scheduler.wait_until_drained(timeout=0.5))
+
+            dead = threading.Thread(target=lambda: None)
+            dead.start()
+            dead.join(timeout=2.0)
+            with self.scheduler._review_locks_guard:
+                self.scheduler._turbo_resume_threads["stale-ref"] = dead
+                self.scheduler._turbo_resume_refs.add("TASK-PENDING-MERGE")
+            counts = self.scheduler.active_work_counts()
+            self.assertEqual(counts["turboMerges"], 1)
+            self.assertEqual(counts["total"], 1)
+            self.assertFalse(self.scheduler.wait_until_drained(timeout=0.03))
+
+            with self.scheduler._review_locks_guard:
+                self.scheduler._turbo_resume_refs.discard("TASK-PENDING-MERGE")
+            self.assertTrue(self.scheduler.wait_until_drained(timeout=0.5))
+        finally:
+            self.scheduler.cancel_drain()
+
+    def test_thread_start_failure_clears_pending_dispatch_and_notifies_drain(self) -> None:
+        run = self.store.create_run(
+            project_id=self.project["project_id"],
+            title="start failure",
+            cards=_consult_cards("card-1"),
+            artifact_type="consult",
+        )
+        original_thread = threading.Thread
+
+        class StartFailingThread(original_thread):
+            def start(self) -> None:
+                raise RuntimeError("cannot start worker thread")
+
+        with patch("teamupd.scheduler.threading.Thread", StartFailingThread):
+            self.scheduler._dispatch_available()
+        with self.scheduler._lock:
+            self.assertEqual(self.scheduler._pending_dispatches, set())
+            self.assertEqual(self.scheduler._cancel_events, {})
+            self.assertEqual(self.scheduler._active_dispatch_roles, {})
+        self.assertEqual(self.scheduler.active_work_counts()["workers"], 0)
+        self.scheduler.begin_drain(reason="upgrade", reload=True)
+        try:
+            self.assertTrue(self.scheduler.wait_until_drained(timeout=0.5))
+        finally:
+            self.scheduler.cancel_drain()
+        self.assertIsNotNone(self.store.get_run_detail(run["taskRef"]))
+
 
 class DrainHttpTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -287,6 +346,10 @@ class DrainHttpTests(unittest.TestCase):
         status, conflict = self._request("POST", "/api/ops/drain", {"action": "cancel"})
         self.assertEqual(status, 409)
         self.assertEqual(conflict["code"], "reload_already_in_progress")
+        self.assertEqual(conflict["error"], "正在原地换版重启，无法取消排空")
+        status, still_reloading = self._request("GET", "/api/ops/upgrade-status")
+        self.assertEqual(status, 200)
+        self.assertEqual(still_reloading["state"], "reloading")
 
     def test_cancel_aborts_pending_reload_and_resumes(self) -> None:
         blocker = threading.Event()
@@ -319,6 +382,8 @@ class DrainHttpTests(unittest.TestCase):
                 status, response = self._request("POST", "/api/ops/drain", body)
                 self.assertEqual(status, 400)
                 self.assertFalse(response["ok"])
+                self.assertTrue(response.get("code"))
+                self.assertTrue(response.get("error"))
         status, _ = self._request(
             "POST", "/api/ops/drain", {"action": "start"}, origin="https://evil.example"
         )
@@ -347,6 +412,136 @@ class DrainHttpTests(unittest.TestCase):
         self.assertEqual(detail["cards"][0]["status"], "passed")
         self.assertEqual(self.reload_calls[0]["active"]["total"], 0)
 
+    def test_http_reload_zero_active_replies_before_reload_handler(self) -> None:
+        response_sent = threading.Event()
+        handler_saw_response_sent: list[bool] = []
+        original_send_json = TeamUpRequestHandler._send_json
+
+        def wrapped_send_json(handler_self, payload, *, status=200, close=False):
+            try:
+                original_send_json(handler_self, payload, status=status, close=close)
+            finally:
+                response_sent.set()
+
+        def reload_handler(status: dict) -> None:
+            handler_saw_response_sent.append(response_sent.is_set())
+            self.reload_calls.append(status)
+            self.reload_called.set()
+            # Simulate daemon _reload_after_drain -> _shutdown() racing the HTTP response.
+            self.httpd.shutdown()
+
+        self.app.drain_reload_handler = reload_handler
+        with patch.object(TeamUpRequestHandler, "_send_json", wrapped_send_json):
+            status, payload = self._request(
+                "POST", "/api/ops/drain", {"action": "start", "reload": True}
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["state"], "draining")
+        self.assertEqual(payload["active"]["total"], 0)
+        self.assertTrue(self.reload_called.wait(timeout=2.0))
+        self.assertEqual(handler_saw_response_sent, [True])
+        self.assertEqual(self.reload_calls[0]["state"], "reloading")
+
+    def test_http_drain_timeout_exits_draining_marks_failed_and_resumes_claiming(self) -> None:
+        run = self.store.create_run(
+            project_id=self.project["project_id"],
+            title="timeout drain",
+            cards=_consult_cards("card-1", "card-2"),
+            artifact_type="consult",
+        )
+        ref = run["taskRef"]
+
+        def statuses() -> dict[str, str]:
+            detail = self.store.get_run_detail(ref)
+            return {card["cardId"]: card["status"] for card in detail["cards"]}
+
+        cancel_lock_held: list[bool] = []
+        original_cancel = self.scheduler.cancel_drain
+
+        def cancel_spy() -> dict:
+            cancel_lock_held.append(bool(self.app._drain_reload_lock._is_owned()))
+            return original_cancel()
+
+        self.scheduler.cancel_drain = cancel_spy
+        self.scheduler._dispatch_available()
+        self.assertTrue(self.worker_entered.wait(timeout=2.0))
+        status, payload = self._request(
+            "POST",
+            "/api/ops/drain",
+            {"action": "start", "reload": True, "timeoutSeconds": 0.05},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["state"], "draining")
+        self.assertTrue(_wait_for(lambda: not self.scheduler.is_draining(), timeout=2.0))
+        self.assertEqual(cancel_lock_held, [True])
+        self.assertEqual(self.reload_calls, [])
+        status, upgrade = self._request("GET", "/api/ops/upgrade-status")
+        self.assertEqual(status, 200)
+        self.assertEqual(upgrade["state"], "failed")
+        self.assertEqual(upgrade["reason"], "drain_timeout")
+        self.assertFalse(upgrade["drain"]["reload"])
+
+        self.worker_release.set()
+        self.assertTrue(_wait_for(lambda: statuses()["card-1"] == "passed", timeout=2.0))
+        self.assertTrue(
+            _wait_for(lambda: self.scheduler.active_work_counts()["total"] == 0, timeout=2.0)
+        )
+        self.scheduler._dispatch_available()
+        self.assertTrue(
+            _wait_for(lambda: all(v == "passed" for v in statuses().values()), timeout=2.0)
+        )
+
+    def test_cancel_calls_scheduler_cancel_drain_under_drain_reload_lock(self) -> None:
+        observed: list[bool] = []
+        original_cancel = self.scheduler.cancel_drain
+
+        def cancel_spy() -> dict:
+            observed.append(bool(self.app._drain_reload_lock._is_owned()))
+            return original_cancel()
+
+        self.scheduler.cancel_drain = cancel_spy
+        status, payload = self._request("POST", "/api/ops/drain", {"action": "cancel"})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["state"], "idle")
+        self.assertEqual(observed, [True])
+
+    def test_long_reason_is_truncated_to_160_chars(self) -> None:
+        status, payload = self._request(
+            "POST", "/api/ops/drain", {"action": "start", "reason": "r" * 200}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["drain"]["reason"], "r" * 160)
+
+    def test_rollback_active_backfills_and_snapshot_flag_requires_valid_snapshot(self) -> None:
+        caps = self.app.build_status_card()["capabilities"]["gracefulReload"]
+        self.assertFalse(caps["rollbackSnapshot"])
+
+        snapshot = self.data_root / "releases" / "last-good"
+        package = snapshot / "src" / "teamupd"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("VERSION = 'stable'\n", encoding="utf-8")
+        (snapshot / "manifest.json").write_text("{}\n", encoding="utf-8")
+        write_release_state(
+            self.data_root,
+            {
+                "lastGood": {
+                    "version": "stable",
+                    "commitSha": "abc123",
+                    "snapshotDir": str(snapshot),
+                },
+            },
+        )
+        self.app.rollback_active = True
+        status, rolled_back = self._request("GET", "/api/ops/upgrade-status")
+        self.assertEqual(status, 200)
+        self.assertEqual(rolled_back["state"], "rolled_back")
+        self.assertIsNotNone(rolled_back["lastRollback"])
+        self.assertEqual(rolled_back["lastRollback"]["version"], "stable")
+        self.assertEqual(rolled_back["lastRollback"]["commitSha"], "abc123")
+        self.assertEqual(rolled_back["rolledBackToVersion"], "stable")
+        caps = self.app.build_status_card()["capabilities"]["gracefulReload"]
+        self.assertTrue(caps["rollbackSnapshot"])
+
     def test_rollback_status_snapshot_and_capabilities_are_exposed(self) -> None:
         snapshot = self.data_root / "releases" / "last-good"
         package = snapshot / "src" / "teamupd"
@@ -372,6 +567,7 @@ class DrainHttpTests(unittest.TestCase):
         self.assertTrue(rolled_back["rollbackActive"])
         self.assertTrue(rolled_back["lastGood"]["snapshotReady"])
         self.assertEqual(rolled_back["lastRollback"]["version"], "stable")
+        self.assertEqual(rolled_back["rolledBackToVersion"], "stable")
         self.assertEqual(rolled_back["reason"], "boot_timeout")
 
         capabilities = self.app.build_status_card()["capabilities"]
