@@ -532,6 +532,11 @@ class DispatchScheduler:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._lock = threading.Lock()
+        self._drain_cond = threading.Condition(self._lock)
+        self._draining = False
+        self._drain_reason = ""
+        self._drain_started_at: float | None = None
+        self._drain_reload = False
         self._active_threads: dict[str, threading.Thread] = {}
         self._active_dispatch_roles: dict[str, str] = {}
         self._cancel_events: dict[str, threading.Event] = {}
@@ -934,6 +939,8 @@ class DispatchScheduler:
     def stop(self, timeout: float = 5.0) -> None:
         self._stop.set()
         self._wake.set()
+        with self._drain_cond:
+            self._drain_cond.notify_all()
         with self._lock:
             for ev in self._cancel_events.values():
                 ev.set()
@@ -952,6 +959,98 @@ class DispatchScheduler:
 
     def wake(self) -> None:
         self._wake.set()
+
+    def _active_work_counts_locked(self) -> dict[str, int]:
+        self._active_threads = {
+            dispatch_id: thread
+            for dispatch_id, thread in self._active_threads.items()
+            if thread.is_alive()
+        }
+        with self._review_locks_guard:
+            reviews = len(self._review_inflight)
+            self._turbo_resume_threads = {
+                task_ref: thread
+                for task_ref, thread in self._turbo_resume_threads.items()
+                if thread.is_alive()
+            }
+            turbo_merges = len(self._turbo_resume_threads)
+        workers = len(self._active_threads)
+        return {
+            "workers": workers,
+            "reviews": reviews,
+            "turboMerges": turbo_merges,
+            "total": workers + reviews + turbo_merges,
+        }
+
+    def active_work_counts(self) -> dict[str, int]:
+        with self._lock:
+            return self._active_work_counts_locked()
+
+    def is_draining(self) -> bool:
+        with self._lock:
+            return self._draining
+
+    def drain_status(self) -> dict[str, Any]:
+        with self._lock:
+            draining = self._draining
+            reload_requested = self._drain_reload
+            reason = self._drain_reason
+            started_at = self._drain_started_at
+        return {
+            "draining": draining,
+            "reload": reload_requested,
+            "reason": reason,
+            "startedAt": started_at,
+            "active": self.active_work_counts(),
+        }
+
+    def begin_drain(self, *, reason: str = "", reload: bool = False) -> dict[str, Any]:
+        with self._drain_cond:
+            if not self._draining:
+                self._draining = True
+                self._drain_started_at = time.time()
+                self._drain_reason = str(reason or "")
+            elif reason:
+                self._drain_reason = str(reason)
+            self._drain_reload = self._drain_reload or bool(reload)
+        return self.drain_status()
+
+    def cancel_drain(self) -> dict[str, Any]:
+        with self._drain_cond:
+            self._draining = False
+            self._drain_reload = False
+            self._drain_reason = ""
+            self._drain_started_at = None
+            self._drain_cond.notify_all()
+        self.wake()
+        return self.drain_status()
+
+    def wait_until_drained(
+        self,
+        timeout: float | None = None,
+        *,
+        extra_active_fn: Callable[[], int] | None = None,
+    ) -> bool:
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        while not self._stop.is_set():
+            try:
+                extra = max(0, int(extra_active_fn() or 0)) if extra_active_fn is not None else 0
+            except Exception:
+                return False
+            with self._drain_cond:
+                if not self._draining or self._stop.is_set():
+                    return False
+                active = self._active_work_counts_locked()["total"] + extra
+                if active == 0:
+                    return True
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    return False
+                wait_for = remaining
+                if extra_active_fn is not None:
+                    wait_for = 0.1 if wait_for is None else min(wait_for, 0.1)
+                self._drain_cond.wait(timeout=wait_for)
+        return False
 
     def mark_cancelled(self, dispatch_ids: list[str] | None = None) -> None:
         if dispatch_ids:
@@ -1049,6 +1148,8 @@ class DispatchScheduler:
             with self._review_locks_guard:
                 self._turbo_resume_threads.pop(task_ref, None)
                 more_pending = bool(self._turbo_resume_refs)
+            with self._drain_cond:
+                self._drain_cond.notify_all()
             if more_pending and not self._stop.is_set():
                 self.wake()
 
@@ -1088,6 +1189,8 @@ class DispatchScheduler:
     def _dispatch_available(self) -> None:
         # Spawn non-blocking background resume lanes for any deferred turbo gates once their review settles
         self._drain_deferred_turbo_accepts()
+        if self.is_draining():
+            return
         # Only fail cards permanently when NO configured CLI exists (temporary cooldown keeps cards queued),
         # fenced atomically against registry/refresh generation so a concurrent re-enable never fails a card.
         cfg_roles, cfg_gen = self._configured_roles_versioned()
@@ -1107,6 +1210,8 @@ class DispatchScheduler:
         priorities = {role: self._role_priority(role) for role in ready}
         while not self._stop.is_set():
             with self._lock:
+                if self._draining:
+                    return
                 self._active_threads = {k: t for k, t in self._active_threads.items() if t.is_alive()}
                 live_ids = set(self._active_threads)
                 self._active_dispatch_roles = {
@@ -1128,6 +1233,7 @@ class DispatchScheduler:
             @contextmanager
             def _claim_fence():
                 with self._discovery_fence(snap_gen) as ok:
+                    ok = ok and not self._draining
                     if not ok:
                         fenced_stale["stale"] = True
                     yield ok
@@ -2279,10 +2385,11 @@ class DispatchScheduler:
                             self.runtime.cleanup_worktree(handle)
                 except Exception:
                     pass
-            with self._lock:
+            with self._drain_cond:
                 self._cancel_events.pop(dispatch_id, None)
                 self._active_threads.pop(dispatch_id, None)
                 self._active_dispatch_roles.pop(dispatch_id, None)
+                self._drain_cond.notify_all()
             self.wake()
 
     def _get_review_lock(self, task_ref: str) -> threading.Lock:
@@ -2387,6 +2494,8 @@ class DispatchScheduler:
             with self._review_locks_guard:
                 self._review_inflight.discard(task_ref)
                 should_wake = task_ref in self._turbo_resume_refs
+            with self._drain_cond:
+                self._drain_cond.notify_all()
             if should_wake:
                 self.wake()
 

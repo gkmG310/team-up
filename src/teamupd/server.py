@@ -23,7 +23,7 @@ import socket
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 import uuid
 
@@ -33,6 +33,7 @@ from .advisor import get_cached_advisor_readiness
 from .artifacts import normalize_artifact_type, requires_git_workspace
 from .kimi_auth import KimiRenewalManager
 from .quota_bridge import QuotaAndModelBridge
+from .reloader import read_release_state, validate_snapshot_dir
 from .review_committee import (
     AUTO_REVIEW_MIN_CARDS,
     AUTO_REVIEW_MIN_FILES,
@@ -162,6 +163,11 @@ class TeamUpApp:
         lead_request_budget_sec: float = 110.0,
         sound_notifier: SystemSoundNotifier | None = None,
         kimi_renewal_manager: KimiRenewalManager | None = None,
+        data_root: Path | None = None,
+        repo_root: Path | None = None,
+        path_sync_info: dict | None = None,
+        rollback_active: bool = False,
+        drain_reload_handler: Callable[[dict], Any] | None = None,
     ) -> None:
         self.store = store
         self.runtime = runtime
@@ -196,6 +202,190 @@ class TeamUpApp:
         self._lead_cli_pins_cache: dict[str, tuple[str, int, int, str]] = {}
         self._inflight_propose_lock = threading.Lock()
         self._inflight_propose: dict[str, set[object]] = {}
+        self.data_root = Path(data_root) if data_root is not None else Path(self.store.db_path).parent
+        self.repo_root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+        self.path_sync_info = dict(path_sync_info or {})
+        self.rollback_active = bool(rollback_active)
+        self.drain_reload_handler = drain_reload_handler
+        self._drain_reload_lock = threading.RLock()
+        self._drain_coordinator: threading.Thread | None = None
+        self._upgrade_state = "idle"
+        self._upgrade_reason = ""
+
+    def kimi_active(self) -> int:
+        manager = self.kimi_renewal
+        lock = getattr(manager, "_lock", None)
+        if lock is not None:
+            with lock:
+                login = getattr(manager, "_login", {})
+                worker = getattr(manager, "_worker_thread", None)
+                if (
+                    isinstance(login, dict) and login.get("state") in ("active", "refreshing")
+                ) or (worker is not None and worker.is_alive()):
+                    return 1
+        peek = getattr(manager, "peek_status", None)
+        if callable(peek):
+            try:
+                status = peek()
+            except Exception:
+                return 1
+            if isinstance(status, dict) and status.get("state") in ("active", "refreshing"):
+                return 1
+        return 0
+
+    def get_upgrade_status(self) -> dict[str, Any]:
+        release = read_release_state(self.data_root)
+        upgrade = release.get("upgrade") if isinstance(release.get("upgrade"), dict) else {}
+        drain = self.scheduler.drain_status()
+        with self._drain_reload_lock:
+            local_state = self._upgrade_state
+            local_reason = self._upgrade_reason
+        persisted_state = str(upgrade.get("state") or "idle")
+        if local_state == "reloading":
+            state = "reloading"
+        elif drain["draining"]:
+            state = "draining"
+        elif self.rollback_active or persisted_state == "rolled_back":
+            state = "rolled_back"
+        elif local_state == "failed" or persisted_state == "failed":
+            state = "failed"
+        else:
+            state = "idle"
+        active = {
+            **drain["active"],
+            "kimiRenewal": self.kimi_active(),
+        }
+        active["total"] = sum(int(active.get(key, 0)) for key in ("workers", "reviews", "turboMerges", "kimiRenewal"))
+        last_good_raw = release.get("lastGood")
+        last_good = dict(last_good_raw) if isinstance(last_good_raw, dict) else None
+        if last_good is not None:
+            last_good["snapshotReady"] = validate_snapshot_dir(
+                self.data_root, Path(str(last_good.get("snapshotDir") or ""))
+            )
+        last_rollback_raw = release.get("lastRollback")
+        last_rollback = dict(last_rollback_raw) if isinstance(last_rollback_raw, dict) else None
+        if last_rollback is None and persisted_state == "rolled_back":
+            last_rollback = {
+                "version": str(upgrade.get("rolledBackToVersion") or ""),
+                "commitSha": str(upgrade.get("rolledBackToSha") or ""),
+                "reason": str(upgrade.get("reason") or ""),
+            }
+        if state == "draining":
+            reason = str(drain.get("reason") or "")
+        elif local_state in ("reloading", "failed"):
+            reason = local_reason
+        else:
+            reason = str(upgrade.get("reason") or "")
+        return {
+            "ok": True,
+            "state": state,
+            "version": VERSION,
+            "deploymentId": DEPLOYMENT_ID,
+            "pid": os.getpid(),
+            "rollbackActive": self.rollback_active,
+            "active": active,
+            "drain": {
+                "reason": drain["reason"],
+                "startedAt": drain["startedAt"],
+                "reload": drain["reload"],
+            },
+            "lastGood": last_good,
+            "lastRollback": last_rollback,
+            "reason": reason,
+            "pathSync": dict(self.path_sync_info),
+        }
+
+    @staticmethod
+    def _bad_drain_request(code: str = "invalid_drain_request") -> tuple[int, dict[str, Any]]:
+        return 400, {"ok": False, "code": code}
+
+    def _coordinate_drain_reload(self, timeout: float | None) -> None:
+        try:
+            drained = self.scheduler.wait_until_drained(timeout, extra_active_fn=self.kimi_active)
+            if not drained:
+                return
+            with self._drain_reload_lock:
+                if self._upgrade_state == "reloading":
+                    return
+                drain = self.scheduler.drain_status()
+                if not drain["draining"] or not drain["reload"]:
+                    return
+                self._upgrade_state = "reloading"
+                self._upgrade_reason = str(drain["reason"] or "")
+                handler = self.drain_reload_handler
+            if handler is not None:
+                try:
+                    handler(self.get_upgrade_status())
+                except Exception:
+                    with self._drain_reload_lock:
+                        self._upgrade_state = "failed"
+                        self._upgrade_reason = "reload_handler_failed"
+                    self.scheduler.cancel_drain()
+        finally:
+            with self._drain_reload_lock:
+                if self._drain_coordinator is threading.current_thread():
+                    self._drain_coordinator = None
+
+    def handle_drain_request(self, body: dict) -> tuple[int, dict]:
+        if not isinstance(body, dict):
+            return self._bad_drain_request()
+        allowed = {"action", "reload", "reason", "timeoutSeconds"}
+        if set(body) - allowed:
+            return self._bad_drain_request("unknown_field")
+        action = body.get("action")
+        if action not in ("start", "cancel"):
+            return self._bad_drain_request("invalid_drain_action")
+        reload_requested = body.get("reload", False)
+        reason = body.get("reason", "")
+        timeout = body.get("timeoutSeconds")
+        if type(reload_requested) is not bool or not isinstance(reason, str):
+            return self._bad_drain_request()
+        if timeout is not None:
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+                return self._bad_drain_request("invalid_drain_timeout")
+            timeout = float(timeout)
+            if timeout < 0 or timeout != timeout or timeout in (float("inf"), float("-inf")):
+                return self._bad_drain_request("invalid_drain_timeout")
+        if action == "cancel":
+            with self._drain_reload_lock:
+                if self._upgrade_state == "reloading":
+                    return 409, {"ok": False, "code": "reload_already_in_progress"}
+                self._upgrade_state = "idle"
+                self._upgrade_reason = ""
+            self.scheduler.cancel_drain()
+            return 200, self.get_upgrade_status()
+
+        with self._drain_reload_lock:
+            if self._upgrade_state == "reloading":
+                return 200, self.get_upgrade_status()
+            self._upgrade_state = "idle"
+            self._upgrade_reason = ""
+            self.scheduler.begin_drain(reason=reason, reload=reload_requested)
+            if reload_requested:
+                coordinator = self._drain_coordinator
+                if coordinator is None or not coordinator.is_alive():
+                    coordinator = threading.Thread(
+                        target=self._coordinate_drain_reload,
+                        args=(timeout,),
+                        name="teamupd-drain-reload",
+                        daemon=True,
+                    )
+                    self._drain_coordinator = coordinator
+                    coordinator.start()
+        return 200, self.get_upgrade_status()
+
+    def request_drain(
+        self,
+        *,
+        action: str = "start",
+        reload: bool = False,
+        reason: str = "",
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"action": action, "reload": reload, "reason": reason}
+        if timeout_seconds is not None:
+            body["timeoutSeconds"] = timeout_seconds
+        return self.handle_drain_request(body)[1]
 
     def _on_store_event(self, ev: dict[str, Any]) -> None:
         self.broadcaster.notify(ev)
@@ -487,6 +677,13 @@ class TeamUpApp:
                 "smartRouting": {"wired": True, "windowDays": 7, "bayesianPrior": [2, 3]},
                 "repoMapCache": {"wired": True, "mode": "worktree_readonly_file"},
                 "liveObservability": {"wired": True, "source": "jsonl_activity_stream"},
+                "gracefulReload": {
+                    "wired": True,
+                    "drainSupported": True,
+                    "rollbackSnapshot": True,
+                    "rollbackActive": bool(self.rollback_active),
+                    "pathSync": dict(self.path_sync_info),
+                },
             },
             "lockHolders": [],
             "activeTasks": active_tasks,
@@ -948,7 +1145,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/ops/upgrade-status":
-            self._send_json({"ok": True, "state": "idle", "version": VERSION}, close=is_cli)
+            self._send_json(self.app.get_upgrade_status(), close=is_cli)
             return
 
         if path == "/api/snapshot":
@@ -1275,6 +1472,11 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "code": "internal_error", "error": str(exc)[:300]}, status=500, close=True)
 
     def _dispatch_post(self, path: str, body: dict[str, Any], *, is_cli: bool) -> None:
+        if path == "/api/ops/drain":
+            status, payload = self.app.handle_drain_request(body)
+            self._send_json(payload, status=status, close=is_cli or status in (400, 409, 413))
+            return
+
         if path == "/api/projects":
             proj = self.app.store.create_project(
                 name=body.get("name", ""),

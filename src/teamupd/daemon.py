@@ -31,7 +31,9 @@ else:
         fcntl = None
 
 from . import DEFAULT_DATA_ROOT, DEFAULT_PORT, DEPLOYMENT_ID, VERSION
+from .env_sync import sync_login_path
 from .quota_bridge import QuotaAndModelBridge
+from .reloader import record_healthy_release, resolve_git_head_sha, spawn_detached_reloader
 from .runtime import LocalWorktreeRuntime, MicroVMRuntime
 from .scheduler import DispatchScheduler
 from .server import TeamUpApp, TeamUpHTTPServer
@@ -254,6 +256,17 @@ def run_daemon(
                 except Exception:
                     pass
         runtime = MicroVMRuntime() if runtime_mode == "microvm_sbx" else LocalWorktreeRuntime(cache_dir=data_root / "cache")
+        path_sync = sync_login_path()
+        rollback_active = str(os.environ.get("TEAMUP_ROLLBACK_ACTIVE") or "").strip().lower() in ("1", "true", "yes")
+        target_repo_root = repo_root
+        original_repo_root = str(os.environ.get("TEAMUP_ORIGINAL_REPO_ROOT") or "").strip()
+        if original_repo_root:
+            try:
+                candidate = Path(original_repo_root).expanduser()
+                if candidate.is_dir():
+                    target_repo_root = candidate
+            except OSError:
+                pass
         quota_bridge = QuotaAndModelBridge()
         scheduler = DispatchScheduler(
             store=store,
@@ -263,6 +276,26 @@ def run_daemon(
             incarnation_id=incarnation_id,
         )
         sound_notifier = SystemSoundNotifier.from_env()
+        shutting_down = threading.Event()
+
+        def _shutdown(_sig=None, _frame=None):
+            if shutting_down.is_set():
+                return
+            shutting_down.set()
+            if httpd is not None:
+                # Must call httpd.shutdown() from a helper thread to avoid deadlocking serve_forever() on main thread
+                threading.Thread(target=httpd.shutdown, name="teamupd-shutdown", daemon=True).start()
+
+        def _reload_after_drain(_status: dict) -> None:
+            spawn_detached_reloader(
+                old_pid=os.getpid(),
+                port=port,
+                data_dir=data_root,
+                repo_root=target_repo_root,
+                runtime_mode=runtime_mode,
+            )
+            _shutdown()
+
         app = TeamUpApp(
             store=store,
             runtime=runtime,
@@ -272,6 +305,11 @@ def run_daemon(
             port=port,
             cli_token=cli_token,
             sound_notifier=sound_notifier,
+            data_root=data_root,
+            repo_root=target_repo_root,
+            path_sync_info=path_sync,
+            rollback_active=rollback_active,
+            drain_reload_handler=_reload_after_drain,
         )
         httpd = TeamUpHTTPServer(("127.0.0.1", int(port)), app)
 
@@ -279,19 +317,30 @@ def run_daemon(
             _publish_cli_session_and_shim(repo_root=repo_root, port=port, cli_token=cli_token, data_root=data_root)
 
         scheduler.start()
+        if not skip_session_publish:
+            def _record_release() -> None:
+                try:
+                    record_healthy_release(
+                        data_root,
+                        repo_root,
+                        version=VERSION,
+                        deployment_id=DEPLOYMENT_ID,
+                        commit_sha=resolve_git_head_sha(repo_root),
+                        is_rollback=rollback_active,
+                    )
+                except Exception:
+                    pass
+
+            threading.Thread(target=_record_release, name="teamupd-release-snapshot", daemon=True).start()
         print(f"teamupd v{VERSION} listening on http://127.0.0.1:{port} (data={data_root}, runtime={runtime.name})", flush=True)
-
-        shutting_down = threading.Event()
-
-        def _shutdown(_sig=None, _frame=None):
-            if shutting_down.is_set():
-                return
-            shutting_down.set()
-            # Must call httpd.shutdown() from a helper thread to avoid deadlocking serve_forever() on main thread
-            threading.Thread(target=httpd.shutdown, name="teamupd-shutdown", daemon=True).start()
 
         signal.signal(signal.SIGINT, _shutdown)
         signal.signal(signal.SIGTERM, _shutdown)
+        if os.name != "nt" and hasattr(signal, "SIGHUP"):
+            def _on_sighup(_sig, _frame):
+                app.request_drain(action="start", reload=True, reason="sighup")
+
+            signal.signal(signal.SIGHUP, _on_sighup)
         httpd.serve_forever(poll_interval=0.5)
     finally:
         if app is not None:
