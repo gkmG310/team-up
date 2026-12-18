@@ -50,7 +50,8 @@ class KimiWorkPluginTemplateTests(unittest.TestCase):
         self.assertTrue(manifest_path.is_file())
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "teamup-worker")
-        self.assertEqual(manifest["version"], "0.7.3")
+        self.assertEqual(manifest["version"], "0.7.4")
+        self.assertEqual(manifest["license"], "MIT")
         self.assertIsInstance(manifest.get("description"), str)
         self.assertTrue(manifest["description"].strip())
         self.assertEqual(manifest["skills"], "./skills/")
@@ -78,6 +79,8 @@ class KimiWorkPluginTemplateTests(unittest.TestCase):
             "eligibleRoles",
             "<WORKER_ROLE>",
             "绝不抢占无头 CLI 默认池卡片",
+            "select_tools",
+            "<tools_added>",
             "teamup_wait_for_card(timeout_sec=300, auto_claim=True)",
             "card.dispatchId",
             "card.worktreePath",
@@ -109,6 +112,7 @@ class KimiWorkPluginTemplateTests(unittest.TestCase):
         ):
             with self.subTest(token=token):
                 self.assertIn(token, text)
+        self.assertNotIn("mcp__", text)
         self.assertIn("```text", text)
 
     def test_root_skill_adds_kimiwork_routing_note_and_v073_header(self) -> None:
@@ -155,7 +159,8 @@ class InstallKimiWorkPluginTests(unittest.TestCase):
         self.assertEqual(args[args.index("--role") + 1], role)
         self.assertEqual(args, ["-B", "-m", "teamupd.mcp_worker", "--role", role])
         self.assertEqual(manifest["name"], "teamup-worker")
-        self.assertEqual(manifest["version"], "0.7.3")
+        self.assertEqual(manifest["version"], "0.7.4")
+        self.assertEqual(manifest["license"], "MIT")
         self.assertEqual(server["toolTimeoutMs"], 660000)
         rendered_skill = (out_dir / "skills" / "teamup-watchdog" / "SKILL.md").read_text(encoding="utf-8")
         self._assert_skill_role_binding(rendered_skill, role)
@@ -227,7 +232,7 @@ class InstallKimiWorkPluginTests(unittest.TestCase):
         self.assertTrue(summary["ok"])
         self.assertEqual(summary["role"], "kimiwork")
         self.assertEqual(summary["plugin"], "teamup-worker")
-        self.assertEqual(summary["version"], "0.7.3")
+        self.assertEqual(summary["version"], "0.7.4")
         self.assertEqual(Path(summary["outDir"]), out_dir.resolve())
         self.assertIn("kimi.plugin.json", summary["files"])
         self.assertIn("skills/teamup-watchdog/SKILL.md", summary["files"])
@@ -237,13 +242,18 @@ class InstallKimiWorkPluginTests(unittest.TestCase):
         self.assertNotIn("<TEAMUP_SRC>", manifest_text)
         manifest = json.loads(manifest_text)
         server = manifest["mcpServers"]["teamup"]
-        self.assertEqual(server["command"], sys.executable)
+        expected_python = "python" if os.name == "nt" else ("python3" if shutil.which("python3") else "python")
+        self.assertEqual(server["command"], expected_python)
+        self.assertFalse(Path(server["command"]).is_absolute())
+        self.assertNotIn("/", server["command"])
+        self.assertNotIn("\\", server["command"])
         self.assertEqual(server["args"], ["-B", "-m", "teamupd.mcp_worker", "--role", "kimiwork"])
         self.assertEqual(server["env"]["PYTHONPATH"], str((ROOT / "src").resolve()))
         self.assertTrue(Path(server["env"]["PYTHONPATH"]).is_absolute())
         self.assertEqual(server["env"]["PYTHONIOENCODING"], "utf-8")
         self.assertEqual(manifest["name"], "teamup-worker")
-        self.assertEqual(manifest["version"], "0.7.3")
+        self.assertEqual(manifest["version"], "0.7.4")
+        self.assertEqual(manifest["license"], "MIT")
         self.assertEqual(manifest["description"], "按端认领 Team Up 卡片、看门狗自动等待与原地热自修交付")
         self.assertEqual(manifest["interface"]["displayName"], "Team Up 自动接单")
         self.assertEqual(server["toolTimeoutMs"], 660000)
@@ -278,7 +288,9 @@ class InstallKimiWorkPluginTests(unittest.TestCase):
         payload = _decode_json_stdout(proc)
         self.assertEqual(list(payload), ["mcpServers"])
         server = payload["mcpServers"]["teamup"]
-        self.assertEqual(server["command"], sys.executable)
+        expected_python = "python" if os.name == "nt" else ("python3" if shutil.which("python3") else "python")
+        self.assertEqual(server["command"], expected_python)
+        self.assertFalse(Path(server["command"]).is_absolute())
         self.assertEqual(server["args"], ["-B", "-m", "teamupd.mcp_worker", "--role", "kimiwork"])
         self.assertEqual(server["env"], {
             "PYTHONPATH": str((ROOT / "src").resolve()),
@@ -362,6 +374,21 @@ class InstallKimiWorkPluginTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertIn("invalid role", payload["error"])
         self.assertFalse(out_dir.exists())
+
+    def test_resolve_python_command_is_bare_path_command_on_windows_and_posix(self) -> None:
+        from unittest import mock
+
+        module = _load_installer_module()
+        with mock.patch.object(module.os, "name", "nt"):
+            self.assertEqual(module._resolve_python_command(), "python")
+        with mock.patch.object(module.os, "name", "posix"), mock.patch.object(
+            module.shutil, "which", return_value="/usr/bin/python3"
+        ):
+            self.assertEqual(module._resolve_python_command(), "python3")
+        with mock.patch.object(module.os, "name", "posix"), mock.patch.object(
+            module.shutil, "which", return_value=None
+        ):
+            self.assertEqual(module._resolve_python_command(), "python")
 
 
 class TeamUpCliRoleOptionsTests(unittest.TestCase):

@@ -1,7 +1,8 @@
 {
   "name": "teamup-worker",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "按端认领 Team Up 卡片、看门狗自动等待与原地热自修交付",
+  "license": "MIT",
   "skills": "./skills/",
   "interface": {
     "displayName": "Team Up 自动接单",

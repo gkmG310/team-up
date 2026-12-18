@@ -3,10 +3,12 @@
 
 The source template under ``plugins/kimiwork-teamup`` uses ``<PYTHON_EXE>``,
 ``<TEAMUP_SRC>``, and ``<WORKER_ROLE>`` placeholders. This script renders them
-with the current ``sys.executable``, the absolute repository ``src`` path, and
-the selected worker role, can emit a standard ``mcpServers`` JSON fragment, and
-can sync only the plugin-owned files into a target directory without touching
-unrelated files.
+with a bare PATH Python command (``python`` on Windows, ``python3``/``python``
+on POSIX — required by Kimi Work's ``normalizePluginMcpServer``, which drops
+absolute paths in ``mcpServers.<name>.command``), the absolute repository
+``src`` path, and the selected worker role, can emit a standard ``mcpServers``
+JSON fragment, and can sync only the plugin-owned files into a target directory
+without touching unrelated files.
 """
 from __future__ import annotations
 
@@ -36,6 +38,19 @@ def _normalize_role(raw: str) -> str:
     if not _ROLE_RE.fullmatch(role):
         raise ValueError(f"invalid role: {raw!r}")
     return role
+
+
+def _resolve_python_command() -> str:
+    """Return a bare PATH Python command accepted by Kimi Work's plugin loader.
+
+    Kimi Work's ``normalizePluginMcpServer`` silently drops stdio MCP servers
+    whose ``command`` is an absolute path or contains ``/`` (unless ``./``).
+    On Windows, ``python3`` often resolves to the Microsoft Store alias stub,
+    so prefer ``python``; on POSIX, prefer ``python3`` when available on PATH.
+    """
+    if os.name == "nt":
+        return "python"
+    return "python3" if shutil.which("python3") else "python"
 
 
 def _replace_placeholders(value: Any, replacements: dict[str, str]) -> Any:
@@ -89,7 +104,7 @@ def render_plugin(role: str = "kimiwork") -> tuple[dict[str, Any], dict[str, byt
     role = _normalize_role(role)
     if not TEMPLATE_DIR.is_dir():
         raise FileNotFoundError(f"plugin template directory not found: {TEMPLATE_DIR}")
-    python_exe = sys.executable or shutil.which("python") or "python"
+    python_exe = _resolve_python_command()
     src_path = str(SRC_ROOT)
     manifest = _render_manifest(role, python_exe, src_path)
     replacements = {
