@@ -28,19 +28,50 @@ RUNTIME_SUBPATHS = ("src", "window/kimi_vendor", "scripts")
 REQUIRED_SNAPSHOT_FILES = (
     Path("src/teamupd/__init__.py"),
     Path("src/teamupd/__main__.py"),
-    Path("src/teamupd/daemon.py"),
-    Path("src/teamupd/reloader.py"),
-    Path("src/teamupd/server.py"),
-    Path("src/teamupd/scheduler.py"),
-    Path("src/teamupd/store.py"),
-    Path("src/teamupd/runtime.py"),
-    Path("src/teamupd/env_sync.py"),
-    Path("src/teamupd/quota_bridge.py"),
-    Path("src/teamupd/sound_notify.py"),
-    Path("src/teamupd/workers.py"),
-    Path("src/teamupd/kimi_auth.py"),
     Path("src/teamupd/adapters/__init__.py"),
+    Path("src/teamupd/adapters/antigravity.py"),
+    Path("src/teamupd/adapters/base.py"),
+    Path("src/teamupd/adapters/claude_code.py"),
+    Path("src/teamupd/adapters/codex.py"),
+    Path("src/teamupd/adapters/custom.py"),
+    Path("src/teamupd/adapters/dsh.py"),
+    Path("src/teamupd/adapters/gemini_cli.py"),
+    Path("src/teamupd/adapters/kimicode.py"),
+    Path("src/teamupd/adapters/opencode.py"),
+    Path("src/teamupd/adapters/registry.py"),
+    Path("src/teamupd/adapters/zcode.py"),
+    Path("src/teamupd/advisor.py"),
+    Path("src/teamupd/artifacts.py"),
+    Path("src/teamupd/daemon.py"),
+    Path("src/teamupd/env_sync.py"),
+    Path("src/teamupd/kimi_auth.py"),
+    Path("src/teamupd/quota_bridge.py"),
+    Path("src/teamupd/reloader.py"),
+    Path("src/teamupd/review_committee.py"),
+    Path("src/teamupd/runtime.py"),
+    Path("src/teamupd/scheduler.py"),
+    Path("src/teamupd/server.py"),
+    Path("src/teamupd/sound_notify.py"),
+    Path("src/teamupd/store.py"),
+    Path("src/teamupd/telemetry.py"),
+    Path("src/teamupd/workers.py"),
+    Path("src/trisession/__init__.py"),
+    Path("src/trisession/attempt_worktree.py"),
+    Path("src/trisession/cc_switch_engine.py"),
+    Path("src/trisession/cli_authenticode.py"),
+    Path("src/trisession/cli_contract.py"),
+    Path("src/trisession/dispatch_spec.py"),
     Path("src/trisession/headless_job.py"),
+    Path("src/trisession/kimi_renewal.py"),
+    Path("src/trisession/lead_router.py"),
+    Path("src/trisession/model_probe.py"),
+    Path("src/trisession/ops_engine.py"),
+    Path("src/trisession/orchestration_primitives.py"),
+    Path("src/trisession/quota_pool.py"),
+    Path("src/trisession/quota_telemetry.py"),
+    Path("src/trisession/readable_diff.py"),
+    Path("src/trisession/repo_map.py"),
+    Path("src/trisession/verify_hooks.py"),
     Path("scripts/teamup_cli.py"),
     Path("window/kimi_vendor/index.html"),
     Path("window/kimi_vendor/workbench.js"),
@@ -180,13 +211,22 @@ def _read_snapshot_manifest(snapshot_dir: Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _last_good_metadata_matches(metadata: Any, manifest: dict[str, Any]) -> bool:
+def _last_good_metadata_matches(
+    metadata: Any,
+    manifest: dict[str, Any],
+    expected_snapshot_dir: Path | str | None = None,
+) -> bool:
     if not isinstance(metadata, dict):
         return False
-    return all(
+    if not all(
         str(metadata.get(key) or "") == str(manifest.get(key) or "")
         for key in _RECONCILE_LAST_GOOD_FIELDS
-    )
+    ):
+        return False
+    if expected_snapshot_dir is not None:
+        if str(metadata.get("snapshotDir") or "") != str(expected_snapshot_dir):
+            return False
+    return True
 
 
 def _reconcile_last_good_metadata_locked(data_root: Path, last_good: Path) -> bool:
@@ -194,7 +234,7 @@ def _reconcile_last_good_metadata_locked(data_root: Path, last_good: Path) -> bo
     if manifest is None:
         return False
     state = _read_release_state_unlocked(data_root)
-    if _last_good_metadata_matches(state.get("lastGood"), manifest):
+    if _last_good_metadata_matches(state.get("lastGood"), manifest, expected_snapshot_dir=str(last_good)):
         return False
     state["lastGood"] = {**manifest, "snapshotDir": str(last_good)}
     _write_release_state_unlocked(data_root, state)
@@ -448,17 +488,25 @@ def _replace_with_retry(
             time.sleep(delay)
 
 
-def _finalize_healthy_release(data_root: Path, manifest: dict[str, Any] | None) -> dict[str, Any]:
+def _finalize_healthy_release(
+    data_root: Path,
+    manifest: dict[str, Any] | None,
+    *,
+    update_upgrade_state: bool = True,
+) -> dict[str, Any]:
     with _release_state_lock(data_root):
         state = read_release_state(data_root)
         if manifest is not None:
             state["lastGood"] = manifest
-        upgrade = state.setdefault("upgrade", {})
-        if upgrade.get("state") in {"rolled_back", "failed", "reloading"}:
-            upgrade["state"] = "idle"
-            for key in _RESET_UPGRADE_KEYS:
-                upgrade.pop(key, None)
-            state.pop("rollbackActive", None)
+        if update_upgrade_state:
+            upgrade = state.setdefault("upgrade", {})
+            if upgrade.get("state") in {"rolled_back", "failed", "reloading"}:
+                upgrade["state"] = "idle"
+                for key in _RESET_UPGRADE_KEYS:
+                    upgrade.pop(key, None)
+                state.pop("rollbackActive", None)
+        elif manifest is None:
+            return state
         write_release_state(data_root, state)
         return state
 
@@ -472,6 +520,7 @@ def record_healthy_release(
     commit_sha: str = "",
     is_rollback: bool = False,
     verify_staging: Callable[[Path], Any] | None = None,
+    update_upgrade_state: bool = True,
 ) -> dict[str, Any]:
     data_root = _resolved_path(data_root)
     repo_root = _resolved_path(repo_root)
@@ -488,7 +537,9 @@ def record_healthy_release(
             and metadata.get("commitSha", "") == commit_sha
             and metadata.get("repoRoot") == str(repo_root)
         ):
-            return _finalize_healthy_release(data_root, None)
+            return _finalize_healthy_release(
+                data_root, None, update_upgrade_state=update_upgrade_state
+            )
 
     releases = data_root / RELEASES_DIR_NAME
     releases.mkdir(parents=True, exist_ok=True)
@@ -547,7 +598,11 @@ def record_healthy_release(
                     _replace_with_retry(last_good, previous)
                 try:
                     _replace_with_retry(staging, last_good)
-                    state = _finalize_healthy_release(data_root, {**manifest, "snapshotDir": str(last_good)})
+                    state = _finalize_healthy_release(
+                        data_root,
+                        {**manifest, "snapshotDir": str(last_good)},
+                        update_upgrade_state=update_upgrade_state,
+                    )
                 except BaseException:
                     if last_good.exists():
                         _replace_with_retry(last_good, staging)
@@ -1042,6 +1097,7 @@ def execute_reload(
     is_pid_alive: Callable[[int], bool] | None = None,
     is_port_open: Callable[[int], bool] | None = None,
     spawn_daemon: Callable[..., Any] | None = None,
+    verify_staging: Callable[[Path], Any] | None = None,
     probe_ready: Callable[..., str] | None = None,
     accept_ready: Callable[..., bool] | None = None,
     terminate_pid: Callable[[int], None] | None = None,
@@ -1049,7 +1105,7 @@ def execute_reload(
 ) -> int:
     data_dir = _resolved_path(data_dir)
     repo_root = _resolved_path(repo_root)
-    rollback_dir = _resolved_path(rollback_dir) if rollback_dir is not None else None
+    raw_rollback_dir = Path(rollback_dir).expanduser() if rollback_dir is not None else None
     alive = is_pid_alive or _default_is_pid_alive
     port_open = is_port_open or _default_is_port_open
     spawn = spawn_daemon or _spawn_daemon
@@ -1156,15 +1212,15 @@ def execute_reload(
             )
             return 1
 
-    selected_rollback = rollback_dir
+    selected_rollback = raw_rollback_dir
     if selected_rollback is None:
         metadata = read_release_state(data_dir).get("lastGood")
         if isinstance(metadata, dict) and metadata.get("snapshotDir"):
-            selected_rollback = Path(str(metadata["snapshotDir"]))
+            selected_rollback = Path(str(metadata["snapshotDir"])).expanduser()
         else:
             selected_rollback = data_dir / RELEASES_DIR_NAME / LAST_GOOD_DIR_NAME
-    selected_rollback = _resolved_path(selected_rollback)
-    if not validate_snapshot_dir(data_dir, selected_rollback):
+    raw_selected = Path(selected_rollback).expanduser()
+    if not validate_snapshot_dir(data_dir, raw_selected):
         _update_upgrade(
             data_dir,
             state="failed",
@@ -1173,6 +1229,32 @@ def execute_reload(
             pendingRollback=None,
         )
         return 1
+    try:
+        selected_rollback = raw_selected.resolve(strict=True)
+    except (OSError, RuntimeError):
+        _update_upgrade(
+            data_dir,
+            state="failed",
+            reason="rollback_snapshot_unavailable",
+            failedAttempts=attempts,
+            pendingRollback=None,
+        )
+        return 1
+    if spawn_daemon is None or verify_staging is not None:
+        verifier = verify_staging if verify_staging is not None else _verify_staging_importable
+        try:
+            verified = verifier(selected_rollback)
+        except Exception:
+            verified = False
+        if verified is False:
+            _update_upgrade(
+                data_dir,
+                state="failed",
+                reason="rollback_snapshot_unimportable",
+                failedAttempts=attempts,
+                pendingRollback=None,
+            )
+            return 1
 
     metadata = _rollback_metadata(data_dir, selected_rollback)
     pending_rollback = {
@@ -1344,7 +1426,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     data_dir = _resolved_path(args.data_dir)
     repo_root = _resolved_path(args.repo_root)
-    rollback_dir = _resolved_path(args.rollback_dir) if args.rollback_dir is not None else None
+    rollback_dir = (
+        Path(os.path.abspath(str(Path(args.rollback_dir).expanduser())))
+        if args.rollback_dir is not None
+        else None
+    )
     return execute_reload(
         old_pid=args.old_pid,
         port=args.port,

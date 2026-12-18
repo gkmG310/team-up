@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -553,6 +554,124 @@ class SnapshotTests(unittest.TestCase):
                 self.assertFalse(reloader.validate_snapshot_dir(self.data, snapshot))
                 path.write_bytes(contents)
                 self.assertTrue(reloader.validate_snapshot_dir(self.data, snapshot))
+
+    def test_required_snapshot_files_match_real_repository(self) -> None:
+        repo = Path(__file__).resolve().parents[1]
+        required = [
+            relative
+            for relative in reloader.REQUIRED_SNAPSHOT_FILES
+            if relative != Path("manifest.json")
+        ]
+        self.assertEqual(len(reloader.REQUIRED_SNAPSHOT_FILES), 50)
+        self.assertEqual(len(required), 49)
+        missing = [relative.as_posix() for relative in required if not (repo / relative).is_file()]
+        self.assertEqual(missing, [])
+
+    def test_promoted_snapshot_rejects_missing_transitive_dependencies(self) -> None:
+        state = reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+        snapshot = Path(state["lastGood"]["snapshotDir"])
+        for relative in (
+            "src/teamupd/advisor.py",
+            "src/trisession/readable_diff.py",
+            "src/teamupd/adapters/codex.py",
+        ):
+            with self.subTest(relative=relative):
+                path = snapshot / relative
+                contents = path.read_bytes()
+                path.unlink()
+                self.assertFalse(reloader.validate_snapshot_dir(self.data, snapshot))
+                path.write_bytes(contents)
+        self.assertTrue(reloader.validate_snapshot_dir(self.data, snapshot))
+
+    def test_background_snapshot_recording_never_changes_upgrade_state(self) -> None:
+        reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+        state = reloader.read_release_state(self.data)
+        expected_upgrade = {
+            "state": "reloading",
+            "reason": "candidate_start_failed",
+            "pendingRollback": {
+                "version": "0",
+                "commitSha": "old",
+                "reason": "boot_timeout",
+            },
+            "rollbackActive": True,
+            "failedAttempts": 1,
+        }
+        state["upgrade"] = json.loads(json.dumps(expected_upgrade))
+        state["rollbackActive"] = True
+        reloader.write_release_state(self.data, state)
+
+        fast = reloader.record_healthy_release(
+            self.data,
+            self.repo,
+            version="1",
+            deployment_id="d",
+            commit_sha="abc",
+            update_upgrade_state=False,
+        )
+        self.assertEqual(fast["upgrade"], expected_upgrade)
+        self.assertTrue(fast["rollbackActive"])
+        self.assertEqual(reloader.read_release_state(self.data), state)
+
+        full = reloader.record_healthy_release(
+            self.data,
+            self.repo,
+            version="2",
+            deployment_id="d2",
+            commit_sha="def",
+            update_upgrade_state=False,
+        )
+        self.assertEqual(full["lastGood"]["version"], "2")
+        self.assertEqual(full["upgrade"], expected_upgrade)
+        self.assertTrue(full["rollbackActive"])
+        persisted = reloader.read_release_state(self.data)
+        self.assertEqual(persisted["lastGood"]["version"], "2")
+        self.assertEqual(persisted["upgrade"], expected_upgrade)
+        self.assertTrue(persisted["rollbackActive"])
+
+    def test_read_release_state_repairs_stale_snapshot_dir_when_manifest_fields_match(self) -> None:
+        initial = reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+        snapshot = Path(initial["lastGood"]["snapshotDir"])
+        manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(
+            reloader._last_good_metadata_matches(
+                initial["lastGood"], manifest, expected_snapshot_dir=str(snapshot)
+            )
+        )
+        for stale in (None, "", str(self.base / "migrated-away" / "last-good")):
+            with self.subTest(stale=stale):
+                stale_last_good = dict(initial["lastGood"])
+                if stale is None:
+                    stale_last_good.pop("snapshotDir", None)
+                else:
+                    stale_last_good["snapshotDir"] = stale
+                self.assertFalse(
+                    reloader._last_good_metadata_matches(
+                        stale_last_good, manifest, expected_snapshot_dir=str(snapshot)
+                    )
+                )
+                stale_state = dict(initial)
+                stale_state["lastGood"] = stale_last_good
+                (self.data / reloader.RELEASE_STATE_FILE).write_text(
+                    json.dumps(stale_state), encoding="utf-8"
+                )
+                repaired = reloader.read_release_state(self.data)
+                self.assertEqual(repaired["lastGood"]["snapshotDir"], str(snapshot))
+                for key in reloader._RECONCILE_LAST_GOOD_FIELDS:
+                    self.assertEqual(
+                        str(repaired["lastGood"].get(key) or ""),
+                        str(manifest.get(key) or ""),
+                    )
+                on_disk = json.loads(
+                    (self.data / reloader.RELEASE_STATE_FILE).read_text(encoding="utf-8")
+                )
+                self.assertEqual(on_disk["lastGood"]["snapshotDir"], str(snapshot))
 
     def test_relative_data_and_repo_paths_resolve_to_one_release(self) -> None:
         initial = reloader.record_healthy_release(
@@ -1341,6 +1460,138 @@ class ReloadTests(unittest.TestCase):
         state = reloader.read_release_state(self.data)["upgrade"]
         self.assertEqual(state["state"], "failed")
         self.assertEqual(state["reason"], "rollback_boot_timeout")
+
+    def test_rollback_rejects_snapshot_missing_transitive_dependency(self) -> None:
+        rollback = self.make_last_good()
+        for relative in (
+            "src/teamupd/advisor.py",
+            "src/trisession/readable_diff.py",
+            "src/teamupd/adapters/codex.py",
+        ):
+            with self.subTest(relative=relative):
+                path = rollback / relative
+                contents = path.read_bytes()
+                path.unlink()
+                calls = []
+                terminated = []
+                try:
+                    result = reloader.execute_reload(
+                        old_pid=100,
+                        port=8766,
+                        data_dir=self.data,
+                        repo_root=self.repo,
+                        python_exe="python-test",
+                        max_attempts=1,
+                        boot_timeout=0,
+                        exit_timeout=0,
+                        rollback_dir=rollback,
+                        is_pid_alive=lambda pid: pid != 100 and pid not in terminated,
+                        is_port_open=lambda port: False,
+                        spawn_daemon=lambda **kwargs: calls.append(kwargs) or SimpleNamespace(pid=200),
+                        probe_ready=lambda *args: "not_ready",
+                        terminate_pid=terminated.append,
+                        sleep_fn=lambda seconds: None,
+                    )
+                finally:
+                    path.write_bytes(contents)
+                self.assertEqual(result, 1)
+                self.assertEqual(len(calls), 1)
+                state = reloader.read_release_state(self.data)["upgrade"]
+                self.assertEqual(state["state"], "failed")
+                self.assertEqual(state["reason"], "rollback_snapshot_unavailable")
+
+    def test_rollback_rejects_reparse_alias_inside_releases_before_resolving(self) -> None:
+        rollback = self.make_last_good()
+        releases = self.data / reloader.RELEASES_DIR_NAME
+        other = releases / "other-valid"
+        shutil.copytree(rollback, other)
+        alias = releases / "alias"
+        created = False
+        try:
+            try:
+                alias.symlink_to(releases, target_is_directory=True)
+                created = True
+            except (OSError, NotImplementedError):
+                if os.name == "nt":
+                    proc = subprocess.run(
+                        ["cmd.exe", "/c", "mklink", "/J", str(alias), str(releases)],
+                        capture_output=True,
+                    )
+                    created = proc.returncode == 0
+            if not created:
+                self.skipTest("directory symlink or junction unavailable")
+            selected_alias = alias / "other-valid"
+            self.assertFalse(reloader.validate_snapshot_dir(self.data, selected_alias))
+            self.assertTrue(reloader.validate_snapshot_dir(self.data, other))
+            calls = []
+            terminated = []
+            result = reloader.execute_reload(
+                old_pid=100,
+                port=8766,
+                data_dir=self.data,
+                repo_root=self.repo,
+                python_exe="python-test",
+                max_attempts=1,
+                boot_timeout=0,
+                exit_timeout=0,
+                rollback_dir=selected_alias,
+                is_pid_alive=lambda pid: pid != 100 and pid not in terminated,
+                is_port_open=lambda port: False,
+                spawn_daemon=lambda **kwargs: calls.append(kwargs) or SimpleNamespace(pid=200),
+                probe_ready=lambda *args: "not_ready",
+                terminate_pid=terminated.append,
+                sleep_fn=lambda seconds: None,
+            )
+            self.assertEqual(result, 1)
+            self.assertEqual(len(calls), 1)
+            state = reloader.read_release_state(self.data)["upgrade"]
+            self.assertEqual(state["state"], "failed")
+            self.assertEqual(state["reason"], "rollback_snapshot_unavailable")
+        finally:
+            if created:
+                try:
+                    os.rmdir(alias)
+                except OSError:
+                    try:
+                        alias.unlink()
+                    except OSError:
+                        pass
+
+    def test_rollback_snapshot_failing_import_verification_is_not_spawned(self) -> None:
+        rollback = self.make_last_good()
+        calls = []
+        terminated = []
+        verified = []
+
+        def verify(path):
+            verified.append(path)
+            return False
+
+        result = reloader.execute_reload(
+            old_pid=100,
+            port=8766,
+            data_dir=self.data,
+            repo_root=self.repo,
+            python_exe="python-test",
+            max_attempts=1,
+            boot_timeout=0,
+            exit_timeout=0,
+            rollback_dir=rollback,
+            is_pid_alive=lambda pid: pid != 100 and pid not in terminated,
+            is_port_open=lambda port: False,
+            spawn_daemon=lambda **kwargs: calls.append(kwargs) or SimpleNamespace(pid=200),
+            verify_staging=verify,
+            probe_ready=lambda *args: "not_ready",
+            terminate_pid=terminated.append,
+            sleep_fn=lambda seconds: None,
+        )
+        self.assertEqual(result, 1)
+        self.assertEqual(verified, [rollback.resolve()])
+        self.assertEqual(len(calls), 1)
+        state = reloader.read_release_state(self.data)["upgrade"]
+        self.assertEqual(state["state"], "failed")
+        self.assertEqual(state["reason"], "rollback_snapshot_unimportable")
+        self.assertNotIn("pendingRollback", state)
 
     def test_old_daemon_timeout_never_terminates_old_process(self) -> None:
         spawned = []

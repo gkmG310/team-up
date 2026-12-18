@@ -224,7 +224,7 @@ class TestCliReload(unittest.TestCase):
         wb = FakeWorkbench(pid=1001, port=8766, data_dir="/nonexistent/teamup-data")
         wb.upgrade_status = {
             "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
-            "pid": 2042, "rollbackActive": False,
+            "pid": 2042, "rollbackActive": False, "supervisedAccepted": True,
         }
         old_session = dict(wb.session)
         new_session = {"pid": 2042, "port": 8767, "token": "b" * 64}
@@ -258,7 +258,7 @@ class TestCliReload(unittest.TestCase):
             "deploymentId": "TEAMUP-V070-LOCAL",
             "upgradeStatus": {
                 "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
-                "pid": 2042, "rollbackActive": False,
+                "pid": 2042, "rollbackActive": False, "supervisedAccepted": True,
             },
         })
         self.assertEqual(probe_calls, [
@@ -285,7 +285,7 @@ class TestCliReload(unittest.TestCase):
             wb = FakeWorkbench(pid=1001, port=8766, data_dir=None, session_data_dir=tmp)
             wb.upgrade_status = {
                 "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
-                "pid": 2042, "rollbackActive": False,
+                "pid": 2042, "rollbackActive": False, "supervisedAccepted": True,
             }
             new_session = {"pid": 2042, "port": 8767, "token": "b" * 64, "dataDir": tmp}
             wb.reload_steps = [dict(new_session), dict(new_session)]
@@ -306,7 +306,7 @@ class TestCliReload(unittest.TestCase):
             wb.rotation = {"pid": 3003, "port": 8770, "token": "c" * 64, "data_dir": tmp}
             wb.upgrade_status = {
                 "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
-                "pid": 3003, "rollbackActive": False,
+                "pid": 3003, "rollbackActive": False, "supervisedAccepted": True,
             }
             probe_calls = []
 
@@ -623,6 +623,34 @@ class TestCliReload(unittest.TestCase):
         status_calls = [call for call in wb.calls if call["path"] == "/api/ops/upgrade-status"]
         self.assertGreaterEqual(len(status_calls), 2)
         self.assertGreaterEqual(clock[0], 5.0)
+
+    def test_wait_idle_requires_strict_supervised_accepted_flag(self):
+        new_session = {"pid": 2042, "port": 8767, "token": "b" * 64}
+        cases = (
+            ("missing", {}),
+            ("none", {"supervisedAccepted": None}),
+            ("int_one", {"supervisedAccepted": 1}),
+            ("string_true", {"supervisedAccepted": "true"}),
+        )
+        for label, extra in cases:
+            with self.subTest(label=label):
+                wb = FakeWorkbench(pid=1001, port=8766)
+                wb.upgrade_status = {
+                    "ok": True, "state": "idle", "version": "0.7.0",
+                    "deploymentId": "TEAMUP-V070-LOCAL", "pid": 2042,
+                    "rollbackActive": False, **extra,
+                }
+                wb.reload_steps = [dict(new_session)]
+                clock = [0.0]
+                monotonic_patch, sleep_patch = self._clock_patch(clock)
+                with (
+                    monotonic_patch,
+                    sleep_patch,
+                    patch.object(self.mod, "probe_cli_ready", return_value="ready"),
+                ):
+                    result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5"]), wb)
+                self.assertEqual(result, {"ok": False, "code": "reload_wait_timeout", "oldPid": 1001})
+                self.assertGreaterEqual(clock[0], 5.0)
 
     def test_wait_pending_rollback_stays_reloading_until_rolled_back_terminal(self):
         new_session = {"pid": 2042, "port": 8767, "token": "b" * 64}

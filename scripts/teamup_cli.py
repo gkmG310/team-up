@@ -1178,7 +1178,7 @@ def run(args, wb):
                                         elif (
                                             state == "idle"
                                             and not rollback_active
-                                            and st.get("supervisedAccepted", True) is True
+                                            and st.get("supervisedAccepted") is True
                                         ):
                                             return {
                                                 "ok": True, "reloaded": True, "oldPid": old_pid,
