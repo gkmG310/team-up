@@ -619,21 +619,57 @@ def _handler_matches_exc_name(handler: ast.ExceptHandler, exc_name: str) -> bool
     return False
 
 
+_MULTI_ARG_BUILTIN_EXCS = (UnicodeEncodeError, UnicodeDecodeError, UnicodeTranslateError)
+
+
 def _is_pure_raise(stmt: ast.Raise) -> bool:
     if stmt.cause is not None:
         return False
-    if stmt.exc is None or isinstance(stmt.exc, ast.Name):
+    if stmt.exc is None:
         return True
+    if isinstance(stmt.exc, ast.Name):
+        return _builtin_exc_type(stmt.exc.id) is not None
     if isinstance(stmt.exc, ast.Call) and isinstance(stmt.exc.func, ast.Name):
-        return all(isinstance(a, ast.Constant) for a in stmt.exc.args) and all(
-            isinstance(kw.value, ast.Constant) for kw in stmt.exc.keywords
-        )
+        exc_cls = _builtin_exc_type(stmt.exc.func.id)
+        if exc_cls is None or issubclass(exc_cls, _MULTI_ARG_BUILTIN_EXCS):
+            return False
+        if stmt.exc.keywords or len(stmt.exc.args) > 1:
+            return False
+        return all(isinstance(a, ast.Constant) for a in stmt.exc.args)
     return False
+
+
+def _def_header_may_raise(stmt: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    if stmt.decorator_list or getattr(stmt, "type_params", ()):
+        return True
+    exprs: list[ast.expr | None] = [
+        stmt.returns,
+        *stmt.args.defaults,
+        *stmt.args.kw_defaults,
+    ]
+    for arg in (
+        *stmt.args.posonlyargs,
+        *stmt.args.args,
+        *stmt.args.kwonlyargs,
+        *(a for a in (stmt.args.vararg, stmt.args.kwarg) if a is not None),
+    ):
+        exprs.append(arg.annotation)
+    return any(expr is not None and not isinstance(expr, ast.Constant) for expr in exprs)
 
 
 def _stmts_may_raise_implicitly(stmts: list[ast.stmt]) -> bool:
     for stmt in stmts:
         if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if _def_header_may_raise(stmt):
+                return True
+            continue
+        if isinstance(stmt, ast.ClassDef):
+            if stmt.decorator_list or stmt.bases or stmt.keywords or getattr(stmt, "type_params", ()):
+                return True
+            if _stmts_may_raise_implicitly(stmt.body):
+                return True
             continue
         if isinstance(stmt, ast.Raise) and _is_pure_raise(stmt):
             continue

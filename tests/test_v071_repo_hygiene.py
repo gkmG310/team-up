@@ -723,6 +723,48 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertIn("unresolved local import: teamupd.r9_def_default", joined)
             self.assertIn("unresolved local import: teamupd.r9_class_body", joined)
 
+    def test_snapshot_dependencies_handles_inert_def_and_invalid_exc_kwargs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "src/teamupd/__init__.py", 'VERSION = "0.7.1"\n')
+            write(
+                root,
+                "src/teamupd/__main__.py",
+                "try:\n"
+                "    import teamupd.r10_inert_def\n"
+                "except ImportError:\n"
+                "    try:\n"
+                "        def f():\n"
+                "            raise ValueError\n"
+                "    except ValueError:\n"
+                "        raise\n\n"
+                "try:\n"
+                "    import teamupd.r10_bad_exc_kwarg\n"
+                "except ImportError:\n"
+                "    try:\n"
+                "        raise ValueError(bad=True)\n"
+                "    except ValueError:\n"
+                "        pass\n"
+                "    except TypeError:\n"
+                "        raise\n",
+            )
+            write(
+                root,
+                "src/teamupd/reloader.py",
+                "from pathlib import Path\n"
+                "REQUIRED_SNAPSHOT_FILES = (\n"
+                '    Path("src/teamupd/__init__.py"),\n'
+                '    Path("src/teamupd/__main__.py"),\n'
+                '    Path("src/teamupd/reloader.py"),\n'
+                '    Path("window/kimi_vendor/index.html"),\n'
+                ")\n",
+            )
+            write(root, "window/kimi_vendor/index.html", "<!doctype html><html></html>\n")
+            violations = hygiene.check_snapshot_dependencies(root)
+            joined = "\n".join(violations)
+            self.assertNotIn("r10_inert_def", joined)
+            self.assertIn("unresolved local import: teamupd.r10_bad_exc_kwarg", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
