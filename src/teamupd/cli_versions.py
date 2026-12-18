@@ -148,7 +148,7 @@ def evaluate_cli_version(
 
 
 _VERSION_CACHE_MAX = 64
-_VERSION_CACHE: OrderedDict[tuple[tuple[str, ...], int, int], str] = OrderedDict()
+_VERSION_CACHE: OrderedDict[tuple[tuple[str, ...], tuple[tuple[str, int, int], ...]], str] = OrderedDict()
 _VERSION_CACHE_LOCK = threading.Lock()
 _TRUE_ENV_VALUES = frozenset(("1", "true", "yes"))
 
@@ -157,6 +157,29 @@ def _env_flag_truthy(env: Mapping[str, str] | None, key: str) -> bool:
     if not isinstance(env, Mapping):
         return False
     return str(env.get(key) or "").strip().lower() in _TRUE_ENV_VALUES
+
+
+def _stat_file_or_asar(raw_path: str) -> tuple[str, int, int] | None:
+    text = str(raw_path or "").strip()
+    if not text or text.startswith("-"):
+        return None
+    candidate = Path(text)
+    try:
+        st = os.stat(candidate)
+        if stat.S_ISREG(st.st_mode):
+            return (text, int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        pass
+    for parent in candidate.parents:
+        if parent.name.lower().endswith(".asar"):
+            try:
+                st = os.stat(parent)
+                if stat.S_ISREG(st.st_mode):
+                    return (str(parent), int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                break
+            break
+    return None
 
 
 def detect_cli_version(
@@ -182,7 +205,12 @@ def detect_cli_version(
         return ""
     if not stat.S_ISREG(st.st_mode):
         return ""
-    cache_key = (tuple(args), int(st.st_mtime_ns), int(st.st_size))
+    stat_entries: list[tuple[str, int, int]] = [(args[0], int(st.st_mtime_ns), int(st.st_size))]
+    for extra_arg in args[1:]:
+        fp = _stat_file_or_asar(extra_arg)
+        if fp is not None:
+            stat_entries.append(fp)
+    cache_key = (tuple(args), tuple(stat_entries))
     with _VERSION_CACHE_LOCK:
         cached = _VERSION_CACHE.get(cache_key)
         if cached is not None:
@@ -190,6 +218,7 @@ def detect_cli_version(
             return cached
     probe_env = dict(env) if env is not None else None
     version = ""
+    ok = False
     try:
         proc = subprocess.run(
             args,
@@ -201,19 +230,23 @@ def detect_cli_version(
             timeout=timeout,
             **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
         )
-        raw = (proc.stdout or "").strip() or (proc.stderr or "").strip()
-        for raw_line in raw.splitlines():
-            line = raw_line.strip()
-            if line:
-                version = line[:120]
-                break
+        if proc.returncode == 0:
+            raw = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+            for raw_line in raw.splitlines():
+                line = raw_line.strip()
+                if line:
+                    version = line[:120]
+                    ok = True
+                    break
     except Exception:
         version = ""
-    with _VERSION_CACHE_LOCK:
-        _VERSION_CACHE[cache_key] = version
-        _VERSION_CACHE.move_to_end(cache_key)
-        while len(_VERSION_CACHE) > _VERSION_CACHE_MAX:
-            _VERSION_CACHE.popitem(last=False)
+        ok = False
+    if ok and version:
+        with _VERSION_CACHE_LOCK:
+            _VERSION_CACHE[cache_key] = version
+            _VERSION_CACHE.move_to_end(cache_key)
+            while len(_VERSION_CACHE) > _VERSION_CACHE_MAX:
+                _VERSION_CACHE.popitem(last=False)
     return version
 
 

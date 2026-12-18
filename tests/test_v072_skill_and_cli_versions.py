@@ -194,7 +194,7 @@ class DetectCliVersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "fake-cli.exe"
             exe.write_text("stub", encoding="utf-8")
-            completed = SimpleNamespace(stdout="\ncodex-cli 0.179.0\nsecond line\n", stderr="")
+            completed = SimpleNamespace(returncode=0, stdout="\ncodex-cli 0.179.0\nsecond line\n", stderr="")
             clean_env = {"PATH": "", "TEAMUP_SANDBOX": "", "TEAMUP_SKIP_CLI_VERSION_PROBE": ""}
             with patch.dict(os.environ, {"TEAMUP_SANDBOX": "", "TEAMUP_SKIP_CLI_VERSION_PROBE": ""}, clear=False), \
                     patch("teamupd.cli_versions.subprocess.run", return_value=completed) as run_mock:
@@ -203,6 +203,72 @@ class DetectCliVersionTests(unittest.TestCase):
             self.assertEqual(first, "codex-cli 0.179.0")
             self.assertEqual(second, "codex-cli 0.179.0")
             self.assertEqual(run_mock.call_count, 1)
+
+    def test_nonzero_exit_stderr_version_is_ignored_and_recovers_on_fix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "probe_cli.py"
+            script.write_text(
+                "import sys\nsys.exit('startup failed - bad component 0.0.1')\n",
+                encoding="utf-8",
+            )
+            argv = [sys.executable, str(script), "--version"]
+            with patch.dict(os.environ, {"TEAMUP_SANDBOX": "", "TEAMUP_SKIP_CLI_VERSION_PROBE": ""}, clear=False):
+                failed_ver = cli_versions.detect_cli_version(argv)
+                self.assertEqual(failed_ver, "")
+                ev_failed = cli_versions.evaluate_cli_version("codex", failed_ver)
+                self.assertEqual(ev_failed["status"], "unverified")
+                self.assertFalse(ev_failed["blocked"])
+
+                # Same path fixed to exit 0 with valid version must recover immediately
+                script.write_text("print('codex-cli 9.0.0')\n", encoding="utf-8")
+                fixed_ver = cli_versions.detect_cli_version(argv)
+                self.assertEqual(fixed_ver, "codex-cli 9.0.0")
+                self.assertEqual(cli_versions.evaluate_cli_version("codex", fixed_ver)["status"], "ok")
+
+                # Real exit 0 with genuinely outdated version must still be blocked
+                script.write_text("print('0.0.1-outdated')\n", encoding="utf-8")
+                outdated_ver = cli_versions.detect_cli_version(argv)
+                self.assertEqual(outdated_ver, "0.0.1-outdated")
+                ev_outdated = cli_versions.evaluate_cli_version("codex", outdated_ver)
+                self.assertEqual(ev_outdated["status"], "outdated")
+                self.assertTrue(ev_outdated["blocked"])
+
+    def test_script_inplace_upgrade_downgrade_cache_and_timeout_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "entry.py"
+            counter = Path(tmp) / "runs.txt"
+            script.write_text(
+                f"from pathlib import Path\n"
+                f"Path({str(counter)!r}).open('a', encoding='utf-8').write('1\\n')\n"
+                f"print('v9.0.0')\n",
+                encoding="utf-8",
+            )
+            argv = [sys.executable, str(script), "--version"]
+            with patch.dict(os.environ, {"TEAMUP_SANDBOX": "", "TEAMUP_SKIP_CLI_VERSION_PROBE": ""}, clear=False):
+                self.assertEqual(cli_versions.detect_cli_version(argv), "v9.0.0")
+                # Unchanged script hits cache (no second subprocess spawn)
+                self.assertEqual(cli_versions.detect_cli_version(argv), "v9.0.0")
+                self.assertEqual(len(counter.read_text(encoding="utf-8").splitlines()), 1)
+
+                # In-place downgrade (host exe unchanged, script changed) invalidates cache
+                script.write_text("print('v0.0.1-downgraded')\n", encoding="utf-8")
+                downgraded = cli_versions.detect_cli_version(argv)
+                self.assertEqual(downgraded, "v0.0.1-downgraded")
+                self.assertTrue(cli_versions.evaluate_cli_version("dsh", downgraded)["blocked"])
+
+                # In-place upgrade back invalidates cache
+                script.write_text("print('v9.1.0-upgraded-ok')\n", encoding="utf-8")
+                upgraded = cli_versions.detect_cli_version(argv)
+                self.assertEqual(upgraded, "v9.1.0-upgraded-ok")
+                self.assertFalse(cli_versions.evaluate_cli_version("dsh", upgraded)["blocked"])
+
+            # Timeout on first probe must NOT permanently cache empty string
+            slow_script = Path(tmp) / "slow_entry.py"
+            slow_script.write_text("import time\ntime.sleep(0.35)\nprint('0.0.1')\n", encoding="utf-8")
+            slow_argv = [sys.executable, str(slow_script), "--version"]
+            with patch.dict(os.environ, {"TEAMUP_SANDBOX": "", "TEAMUP_SKIP_CLI_VERSION_PROBE": ""}, clear=False):
+                self.assertEqual(cli_versions.detect_cli_version(slow_argv, timeout=0.1), "")
+                self.assertEqual(cli_versions.detect_cli_version(slow_argv, timeout=2.5), "0.0.1")
 
 
 class BuildVersionArgvTests(unittest.TestCase):

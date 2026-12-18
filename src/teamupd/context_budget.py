@@ -507,6 +507,7 @@ def compact_task_inspect_payload(
                 top_truncated = True
                 total_omitted += card_omitted
 
+    _failed_statuses = ("blocked_failed", "failed", "failed_exhausted", "blocked", "blocked_non_retryable")
     failed_card_bits: list[str] = []
     if isinstance(cards, list):
         for card in cards:
@@ -514,7 +515,7 @@ def compact_task_inspect_payload(
                 continue
             status_val = str(card.get("status") or "")
             db_status_val = str(card.get("dbStatus") or "")
-            if status_val not in ("blocked_failed", "failed", "blocked", "blocked_non_retryable") and db_status_val not in ("blocked_failed", "failed"):
+            if status_val not in _failed_statuses and db_status_val not in _failed_statuses:
                 continue
             conclusion_val = card.get("conclusion")
             if not isinstance(conclusion_val, str) or not conclusion_val.strip():

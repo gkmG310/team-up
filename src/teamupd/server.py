@@ -2026,7 +2026,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             "ok": False,
             "code": "sandbox_read_only",
             "error": "当前处于只读沙箱预览模式（TEAMUP_SANDBOX=1），已禁止写操作与启动真实 CLI",
-        }, status=403, close=is_cli)
+        }, status=403, close=True)
         return True
 
     def _do_other_write(self) -> None:

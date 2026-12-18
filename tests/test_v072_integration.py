@@ -472,6 +472,91 @@ class SandboxVersionAndDiagnosticsIntegrationTests(unittest.TestCase):
             self.assertFalse(payload["ok"])
             self.assertEqual(payload["code"], "skill_unavailable")
 
+    def test_failed_exhausted_natural_lifecycle_surfaces_root_cause_in_compact_and_full(self) -> None:
+        with _Harness() as harness:
+            run = harness.create_run()
+            ref = run["taskRef"]
+            while True:
+                job = harness.store.claim_next_dispatch(
+                    available_roles={"codex"},
+                    role_priority=lambda _r: (0.0, 0),
+                    incarnation_id="test-inc",
+                )
+                if not job:
+                    break
+                harness.store.finish_dispatch(
+                    job["dispatchId"],
+                    passed=False,
+                    reason_code="verify_hook_failed",
+                    exit_code=1,
+                    summary="Tests failed",
+                    verify_failure={
+                        "checkName": "pytest",
+                        "exitCode": 1,
+                        "outputPreview": "AssertionError: boom\n" + ("trace " * 200),
+                    },
+                )
+            wb = harness.workbench()
+            for extra_args in ([], ["--full"]):
+                with self.subTest(args=extra_args):
+                    res = teamup_cli.run(
+                        teamup_cli.parser().parse_args(["task", "inspect", "--task", ref, *extra_args]),
+                        wb,
+                    )
+                    self.assertTrue(res["ok"])
+                    self.assertEqual(res["status"], "failed")
+                    self.assertEqual(res["cards"][0]["status"], "failed_exhausted")
+                    self.assertIn("card-1", res["conclusion"])
+                    self.assertIn("pytest", res["conclusion"])
+                    self.assertIn("AssertionError: boom", res["conclusion"])
+
+    def test_sandbox_rejected_write_with_body_closes_connection_so_next_get_succeeds(self) -> None:
+        with _Harness(sandbox=True) as harness:
+            origin = f"http://127.0.0.1:{harness.port}"
+            for method in ("POST", "PUT", "DELETE", "PATCH"):
+                with self.subTest(method=method):
+                    conn = http.client.HTTPConnection("127.0.0.1", harness.port, timeout=5)
+                    try:
+                        conn.request(
+                            method,
+                            "/api/projects",
+                            body=b'{"name":"demo"}',
+                            headers={"Origin": origin, "Content-Type": "application/json"},
+                        )
+                        with conn.getresponse() as r1:
+                            self.assertEqual(r1.status, 403)
+                            self.assertTrue(r1.will_close)
+                            payload1 = json.loads(r1.read().decode("utf-8"))
+                            self.assertEqual(payload1["code"], "sandbox_read_only")
+                        # Same HTTPConnection auto-reconnects cleanly and gets 200 (never 501 '{}GET')
+                        conn.request("GET", "/api/projects")
+                        with conn.getresponse() as r2:
+                            self.assertEqual(r2.status, 200)
+                            payload2 = json.loads(r2.read().decode("utf-8"))
+                            self.assertTrue(payload2["ok"])
+                    finally:
+                        conn.close()
+            self.assertEqual(harness.diagnostics.snapshot()["internalCount"], 0)
+
+    def test_nonzero_probe_error_with_version_does_not_block_card_dispatch(self) -> None:
+        from teamupd.cli_versions import detect_cli_version
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "broken_cli.py"
+            script.write_text(
+                "import sys\nsys.exit('startup failed - bad component 0.0.1')\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"TEAMUP_SANDBOX": "", "TEAMUP_SKIP_CLI_VERSION_PROBE": ""}, clear=False):
+                detected = detect_cli_version([sys.executable, str(script), "--version"])
+            self.assertEqual(detected, "")
+        with _Harness(versions={"codex": detected}) as harness:
+            run = harness.create_run()
+            with patch.object(harness.store, "claim_next_dispatch", return_value=None) as claim:
+                harness.scheduler._dispatch_available()
+            self.assertIn("codex", claim.call_args.kwargs["available_roles"])
+            card = harness.store.get_run_detail(run["taskRef"])["cards"][0]
+            self.assertEqual(card["status"], "queued")
+
 
 class OpsUiIntegrationTests(unittest.TestCase):
     def test_node_vm_renders_outdated_versions_and_read_only_diagnostics(self) -> None:
