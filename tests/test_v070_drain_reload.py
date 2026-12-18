@@ -21,6 +21,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from teamupd import daemon as daemon_module
+from teamupd import reloader as reloader_module
 from teamupd.quota_bridge import QuotaAndModelBridge
 from teamupd.reloader import (
     REQUIRED_SNAPSHOT_FILES,
@@ -324,6 +325,84 @@ class SchedulerDrainTests(unittest.TestCase):
         finally:
             self.scheduler.cancel_drain()
         self.assertIsNotNone(self.store.get_run_detail(run["taskRef"]))
+
+    def test_thread_start_settlement_retries_without_losing_active_accounting(self) -> None:
+        self.store.create_run(
+            project_id=self.project["project_id"],
+            title="transient settlement failure",
+            cards=_consult_cards("card-1"),
+            artifact_type="consult",
+        )
+        original_thread = threading.Thread
+        original_finish = self.store.finish_dispatch
+        finish_calls: list[str] = []
+        counts_during_failure: list[int] = []
+
+        class StartFailingThread(original_thread):
+            def start(self) -> None:
+                raise RuntimeError("cannot start worker thread")
+
+        def fail_first_finish(dispatch_id, **kwargs):
+            finish_calls.append(dispatch_id)
+            counts_during_failure.append(self.scheduler.active_work_counts()["workers"])
+            if len(finish_calls) == 1:
+                raise RuntimeError("transient settlement failure")
+            return original_finish(dispatch_id, **kwargs)
+
+        self.store.finish_dispatch = fail_first_finish  # type: ignore[method-assign]
+        try:
+            with patch("teamupd.scheduler.threading.Thread", StartFailingThread):
+                self.scheduler._dispatch_available()
+        finally:
+            self.store.finish_dispatch = original_finish  # type: ignore[method-assign]
+        self.assertEqual(len(finish_calls), 2)
+        self.assertEqual(counts_during_failure, [1, 1])
+        self.assertEqual(self.scheduler._unsettled_dispatches, {})
+        self.assertEqual(self.scheduler._last_settlement_error, "")
+        self.assertEqual(self.scheduler.active_work_counts()["workers"], 0)
+
+    def test_thread_start_settlement_stays_unsettled_then_recovers_next_cycle(self) -> None:
+        self.store.create_run(
+            project_id=self.project["project_id"],
+            title="persistent settlement failure",
+            cards=_consult_cards("card-1"),
+            artifact_type="consult",
+        )
+        original_thread = threading.Thread
+        original_finish = self.store.finish_dispatch
+        finish_calls: list[str] = []
+
+        class StartFailingThread(original_thread):
+            def start(self) -> None:
+                raise RuntimeError("cannot start worker thread")
+
+        def failing_finish(dispatch_id, **kwargs):
+            finish_calls.append(dispatch_id)
+            raise RuntimeError("database unavailable")
+
+        self.store.finish_dispatch = failing_finish  # type: ignore[method-assign]
+        stderr = io.StringIO()
+        try:
+            with patch("teamupd.scheduler.threading.Thread", StartFailingThread), redirect_stderr(stderr):
+                self.scheduler._dispatch_available()
+        finally:
+            self.store.finish_dispatch = original_finish  # type: ignore[method-assign]
+        self.assertEqual(len(finish_calls), 5)
+        dispatch_id = finish_calls[0]
+        self.assertIn(dispatch_id, self.scheduler._unsettled_dispatches)
+        self.assertEqual(self.scheduler.active_work_counts()["workers"], 1)
+        self.assertIn("database unavailable", self.scheduler._last_settlement_error)
+        self.assertIn("worker start settlement failed", stderr.getvalue())
+
+        self.scheduler.begin_drain(reason="upgrade", reload=True)
+        try:
+            self.assertFalse(self.scheduler.wait_until_drained(timeout=0.03))
+            self.scheduler._dispatch_available()
+            self.assertTrue(self.scheduler.wait_until_drained(timeout=0.5))
+        finally:
+            self.scheduler.cancel_drain()
+        self.assertEqual(self.scheduler._unsettled_dispatches, {})
+        self.assertEqual(self.scheduler.active_work_counts()["workers"], 0)
 
     def test_claim_reservation_blocks_drain_across_db_claim_to_pending_window(self) -> None:
         run = self.store.create_run(
@@ -776,6 +855,64 @@ class DrainHttpTests(unittest.TestCase):
         self.assertEqual(payload["state"], "idle")
         self.assertEqual(observed, [True])
 
+    def test_drain_status_timeout_rolls_back_new_drain_generation(self) -> None:
+        original_get_status = self.app.get_upgrade_status
+        original_cancel = self.scheduler.cancel_drain
+        cancel_calls: list[bool] = []
+        status_calls = {"count": 0}
+
+        def failing_status():
+            status_calls["count"] += 1
+            if status_calls["count"] == 1:
+                raise TimeoutError("release state lock timeout")
+            return original_get_status()
+
+        def cancel_spy() -> dict:
+            cancel_calls.append(bool(self.app._drain_reload_lock._is_owned()))
+            return original_cancel()
+
+        self.app.get_upgrade_status = failing_status  # type: ignore[method-assign]
+        self.scheduler.cancel_drain = cancel_spy  # type: ignore[method-assign]
+        previous_gen = self.app._drain_gen
+        try:
+            with self.assertRaises(TimeoutError):
+                self.app._prepare_drain_request({"action": "start", "reload": True})
+        finally:
+            self.app.get_upgrade_status = original_get_status  # type: ignore[method-assign]
+            self.scheduler.cancel_drain = original_cancel  # type: ignore[method-assign]
+        self.assertFalse(self.scheduler.is_draining())
+        self.assertIsNone(self.app._drain_coordinator)
+        self.assertEqual(self.app._drain_coordinator_gen, 0)
+        self.assertGreater(self.app._drain_gen, previous_gen)
+        self.assertEqual(cancel_calls, [True])
+
+        self.store.create_run(
+            project_id=self.project["project_id"],
+            title="scheduler survives status failure",
+            cards=_consult_cards("card-after-rollback"),
+            artifact_type="consult",
+        )
+        self.scheduler._dispatch_available()
+        self.assertTrue(self.worker_entered.wait(timeout=2.0))
+        self.worker_release.set()
+
+    def test_app_normalizes_data_and_repo_roots(self) -> None:
+        app = TeamUpApp(
+            store=self.store,
+            runtime=_Runtime(),
+            scheduler=self.scheduler,
+            quota_bridge=QuotaAndModelBridge(),
+            static_dir=ROOT / "window" / "kimi_vendor",
+            port=0,
+            enable_local_lead_cli=False,
+            kimi_renewal_manager=_KimiRenewal(),
+            data_root=self.data_root / "nested" / "..",
+            repo_root=self.root / "repo" / "..",
+        )
+        self.addCleanup(app.kimi_renewal.stop)
+        self.assertEqual(app.data_root, self.data_root.resolve())
+        self.assertEqual(app.repo_root, self.root.resolve())
+
     def test_long_reason_is_truncated_to_160_chars(self) -> None:
         status, payload = self._request(
             "POST", "/api/ops/drain", {"action": "start", "reason": "r" * 200}
@@ -798,6 +935,11 @@ class DrainHttpTests(unittest.TestCase):
                     "version": "stable",
                     "commitSha": "abc123",
                     "snapshotDir": str(snapshot),
+                },
+                "upgrade": {
+                    "state": "rolled_back",
+                    "rolledBackToVersion": "stable",
+                    "rolledBackToSha": "abc123",
                 },
             },
         )
@@ -1258,6 +1400,109 @@ class SupervisedBootHttpTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def _write_cli_session(self) -> Path:
+        session_dir = self.root / "cli-session"
+        session_dir.mkdir(parents=True, exist_ok=True)
+        (session_dir / "cli-session.json").write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "port": self.port,
+                    "dataDir": str(self.data_root.resolve()),
+                    "token": self.app.cli_token,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return session_dir
+
+    def test_candidate_accept_integration_waits_for_persisted_idle(self) -> None:
+        write_release_state(self.data_root, {"upgrade": {"state": "reloading", "reason": "deploy"}})
+        accept_calls: list[int] = []
+
+        def accept_without_snapshot() -> None:
+            accept_calls.append(1)
+            self.scheduler.resume_admission()
+
+        self.app._on_reload_accept = accept_without_snapshot
+        status, before = self._request("GET", "/api/ops/upgrade-status")
+        self.assertEqual(status, 200)
+        self.assertEqual(before["state"], "reloading")
+        self.assertIsNone(before["lastRollback"])
+        self.assertIsNone(before["pendingRollback"])
+
+        session_dir = self._write_cli_session()
+        with patch.dict(os.environ, {"TEAMUP_SESSION_DIR": str(session_dir)}):
+            accepted = reloader_module.accept_daemon(
+                os.getpid(), self.port, self.data_root, ROOT, timeout_sec=1.0
+            )
+        self.assertTrue(accepted)
+        self.assertEqual(accept_calls, [1])
+        status, accepted_not_persisted = self._request("GET", "/api/ops/upgrade-status")
+        self.assertEqual(status, 200)
+        self.assertTrue(accepted_not_persisted["supervisedAccepted"])
+        self.assertEqual(accepted_not_persisted["state"], "reloading")
+
+        write_release_state(self.data_root, {"upgrade": {"state": "idle"}})
+        status, completed = self._request("GET", "/api/ops/upgrade-status")
+        self.assertEqual(status, 200)
+        self.assertEqual(completed["state"], "idle")
+        with patch.dict(os.environ, {"TEAMUP_SESSION_DIR": str(session_dir)}):
+            self.assertTrue(
+                reloader_module.accept_daemon(
+                    os.getpid(), self.port, self.data_root, ROOT, timeout_sec=1.0
+                )
+            )
+        self.assertEqual(accept_calls, [1])
+
+    def test_rollback_accept_integration_isolates_pending_rollback(self) -> None:
+        pending = {"version": "stable", "commitSha": "abc123", "reason": "boot_timeout"}
+        write_release_state(
+            self.data_root,
+            {"upgrade": {"state": "reloading", "reason": "boot_timeout", "pendingRollback": pending}},
+        )
+        self.app.rollback_active = True
+        self.app._on_reload_accept = lambda: self.scheduler.resume_admission()
+
+        status, before = self._request("GET", "/api/ops/upgrade-status")
+        self.assertEqual(status, 200)
+        self.assertEqual(before["state"], "reloading")
+        self.assertEqual(before["pendingRollback"], pending)
+        self.assertIsNone(before["lastRollback"])
+
+        session_dir = self._write_cli_session()
+        with patch.dict(os.environ, {"TEAMUP_SESSION_DIR": str(session_dir)}):
+            self.assertTrue(
+                reloader_module.accept_daemon(
+                    os.getpid(), self.port, self.data_root, ROOT, timeout_sec=1.0
+                )
+            )
+        status, accepted_not_persisted = self._request("GET", "/api/ops/upgrade-status")
+        self.assertEqual(status, 200)
+        self.assertTrue(accepted_not_persisted["supervisedAccepted"])
+        self.assertEqual(accepted_not_persisted["state"], "reloading")
+        self.assertEqual(accepted_not_persisted["pendingRollback"], pending)
+        self.assertIsNone(accepted_not_persisted["lastRollback"])
+
+        write_release_state(
+            self.data_root,
+            {
+                "lastRollback": pending,
+                "upgrade": {
+                    "state": "rolled_back",
+                    "reason": "boot_timeout",
+                    "rolledBackToVersion": "stable",
+                    "rolledBackToSha": "abc123",
+                },
+            },
+        )
+        status, completed = self._request("GET", "/api/ops/upgrade-status")
+        self.assertEqual(status, 200)
+        self.assertEqual(completed["state"], "rolled_back")
+        self.assertEqual(completed["lastRollback"], pending)
+        self.assertIsNone(completed["pendingRollback"])
+        self.assertEqual(completed["rolledBackToVersion"], "stable")
+
     def test_supervised_boot_waits_for_reload_accept_then_claims_and_records_snapshot(self) -> None:
         run = self.store.create_run(
             project_id=self.project["project_id"],
@@ -1274,7 +1519,7 @@ class SupervisedBootHttpTests(unittest.TestCase):
 
         status, upgrade = self._request("GET", "/api/ops/upgrade-status")
         self.assertEqual(status, 200)
-        self.assertEqual(upgrade["state"], "idle")
+        self.assertEqual(upgrade["state"], "reloading")
         self.assertFalse(upgrade["supervisedAccepted"])
         self.assertEqual(upgrade["snapshotError"], "")
 
@@ -1323,8 +1568,14 @@ class SupervisedBootHttpTests(unittest.TestCase):
         )
         self.assertTrue(_wait_for(lambda: self.scheduler.active_work_counts()["total"] == 0))
 
-    def test_reload_accept_reports_snapshot_error_and_clears_it(self) -> None:
-        self.app._on_reload_accept = lambda: "snapshot failed: disk full"
+    def test_reload_accept_is_idempotent_and_exposes_snapshot_error(self) -> None:
+        calls: list[int] = []
+
+        def fail_snapshot() -> str:
+            calls.append(1)
+            return "snapshot failed: disk full"
+
+        self.app._on_reload_accept = fail_snapshot
         status, payload = self._request("POST", "/api/ops/reload-accept", {})
         self.assertEqual(status, 200)
         self.assertEqual(payload["snapshotError"], "snapshot failed: disk full")
@@ -1334,9 +1585,12 @@ class SupervisedBootHttpTests(unittest.TestCase):
         self.assertTrue(upgrade["supervisedAccepted"])
 
         self.app._on_reload_accept = lambda: ""
-        status, payload_ok = self._request("POST", "/api/ops/reload-accept", {})
+        status, repeated = self._request("POST", "/api/ops/reload-accept", {})
         self.assertEqual(status, 200)
-        self.assertEqual(payload_ok["snapshotError"], "")
+        self.assertEqual(repeated["snapshotError"], "snapshot failed: disk full")
+        self.assertEqual(calls, [1])
+
+        self.app.set_snapshot_error("")
         status, upgrade_ok = self._request("GET", "/api/ops/upgrade-status")
         self.assertEqual(upgrade_ok["snapshotError"], "")
 
@@ -1398,10 +1652,18 @@ class DaemonStartupTests(unittest.TestCase):
             captured["lock_dir"] = lock_dir
             return None
 
+        (self.root / "rel-repo").mkdir()
         os.chdir(self.root)
         try:
             with (
-                patch.dict(os.environ, {"TEAMUP_SUPERVISED_BOOT": "", "TEAMUP_ROLLBACK_ACTIVE": ""}),
+                patch.dict(
+                    os.environ,
+                    {
+                        "TEAMUP_SUPERVISED_BOOT": "",
+                        "TEAMUP_ROLLBACK_ACTIVE": "",
+                        "TEAMUP_ORIGINAL_REPO_ROOT": "rel-repo",
+                    },
+                ),
                 patch.object(daemon_module, "DispatchScheduler", FakeScheduler),
                 patch.object(daemon_module, "TeamUpApp", FakeApp),
                 patch.object(daemon_module, "TeamUpHTTPServer", FakeServer),
@@ -1425,6 +1687,7 @@ class DaemonStartupTests(unittest.TestCase):
         self.assertEqual(captured["lock_dir"], expected)
         app_kwargs = captured["app_kwargs"]
         self.assertEqual(app_kwargs["data_root"], expected)
+        self.assertEqual(app_kwargs["repo_root"], (self.root / "rel-repo").resolve())
         self.assertTrue(Path(app_kwargs["data_root"]).is_absolute())
         self.assertEqual(captured["scheduler_kwargs"]["data_root"], expected)
         self.assertTrue((expected / "teamup.sqlite3").is_file())
@@ -1524,7 +1787,10 @@ class DaemonStartupTests(unittest.TestCase):
             patch.object(daemon_module, "record_healthy_release", side_effect=fake_record),
             patch.object(daemon_module, "resolve_git_head_sha", return_value="abc123def456"),
         ):
+            started_at = time.monotonic()
             self.assertIsNone(callback())
+            self.assertLess(time.monotonic() - started_at, 0.5)
+            self.assertTrue(_wait_for(lambda: len(release_calls) == 1, timeout=2.0))
         self.assertEqual(scheduler_instances[0].resume_calls, 1)
         self.assertEqual(len(release_calls), 1)
         self.assertEqual(app_instances[0].snapshot_errors, [""])
@@ -1539,9 +1805,236 @@ class DaemonStartupTests(unittest.TestCase):
             redirect_stderr(stderr_buf),
         ):
             returned = callback()
-        self.assertEqual(returned, "disk full")
+            self.assertTrue(
+                _wait_for(
+                    lambda: app_instances[0].snapshot_errors[-1] == "disk full",
+                    timeout=2.0,
+                )
+            )
+        self.assertIsNone(returned)
         self.assertIn("[teamupd] release snapshot failed: disk full", stderr_buf.getvalue())
         self.assertEqual(app_instances[0].snapshot_errors[-1], "disk full")
+
+    def test_real_http_reload_accept_returns_before_delayed_daemon_snapshot(self) -> None:
+        captured: dict[str, object] = {}
+        scheduler_instances: list[object] = []
+
+        class FakeScheduler:
+            def __init__(self, **kwargs):
+                self.paused = bool(kwargs.get("start_paused"))
+                self.resume_calls = 0
+                scheduler_instances.append(self)
+
+            def start(self) -> None:
+                return None
+
+            def stop(self, timeout: float = 5.0) -> None:
+                return None
+
+            def wake(self) -> None:
+                return None
+
+            def resume_admission(self) -> None:
+                self.resume_calls += 1
+                self.paused = False
+
+            def drain_status(self) -> dict:
+                return {
+                    "draining": False,
+                    "reload": False,
+                    "reason": "",
+                    "startedAt": None,
+                    "active": {"workers": 0, "reviews": 0, "turboMerges": 0, "total": 0},
+                }
+
+        class FakeServer:
+            def __init__(self, addr, app):
+                captured["app"] = app
+
+            def serve_forever(self, *args, **kwargs) -> None:
+                return None
+
+            def server_close(self) -> None:
+                return None
+
+        class FakeSoundNotifier:
+            @classmethod
+            def from_env(cls):
+                return None
+
+        snapshot_started = threading.Event()
+        snapshot_finished = threading.Event()
+        snapshot_calls: list[int] = []
+
+        def slow_snapshot(*args, **kwargs):
+            snapshot_calls.append(1)
+            snapshot_started.set()
+            time.sleep(2.0)
+            snapshot_finished.set()
+            return {"lastGood": {"version": "0.7.0"}}
+
+        data_root = self.root / "async-http-data"
+        with (
+            patch.dict(os.environ, {"TEAMUP_SUPERVISED_BOOT": "true", "TEAMUP_ROLLBACK_ACTIVE": ""}),
+            patch.object(daemon_module, "DispatchScheduler", FakeScheduler),
+            patch.object(daemon_module, "TeamUpHTTPServer", FakeServer),
+            patch.object(daemon_module, "_find_latest_legacy_workbench_db", return_value=None),
+            patch.object(daemon_module, "sync_login_path", return_value={}),
+            patch.object(daemon_module, "SystemSoundNotifier", FakeSoundNotifier),
+            patch.object(daemon_module, "record_healthy_release", side_effect=slow_snapshot),
+            patch.object(daemon_module, "resolve_git_head_sha", return_value="abc123def456"),
+            patch.object(daemon_module.signal, "signal", return_value=None),
+            patch("teamupd.server.KimiRenewalManager", lambda **kwargs: _KimiRenewal()),
+        ):
+            self.assertEqual(
+                daemon_module.run_daemon(
+                    data_root=data_root,
+                    port=0,
+                    skip_mutex=True,
+                    skip_session_publish=True,
+                ),
+                0,
+            )
+            app = captured["app"]
+            self.assertIsInstance(app, TeamUpApp)
+            httpd = TeamUpHTTPServer(("127.0.0.1", 0), app)
+            port = int(httpd.server_address[1])
+            app.port = port
+            server_thread = threading.Thread(
+                target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+            )
+            server_thread.start()
+            try:
+                def post_accept() -> tuple[float, int, dict]:
+                    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                    started_at = time.monotonic()
+                    try:
+                        connection.request(
+                            "POST",
+                            "/api/ops/reload-accept",
+                            body=b"{}",
+                            headers={
+                                "Content-Type": "application/json",
+                                "Origin": f"http://127.0.0.1:{port}",
+                            },
+                        )
+                        response = connection.getresponse()
+                        payload = json.loads(response.read().decode("utf-8"))
+                        return time.monotonic() - started_at, int(response.status), payload
+                    finally:
+                        connection.close()
+
+                elapsed, status, payload = post_accept()
+                self.assertEqual(status, 200)
+                self.assertTrue(payload["accepted"])
+                self.assertLess(elapsed, 0.5)
+                self.assertEqual(scheduler_instances[0].resume_calls, 1)
+                self.assertFalse(scheduler_instances[0].paused)
+                repeated_elapsed, repeated_status, _ = post_accept()
+                self.assertEqual(repeated_status, 200)
+                self.assertLess(repeated_elapsed, 0.5)
+                self.assertTrue(snapshot_started.wait(timeout=1.0))
+                self.assertFalse(snapshot_finished.is_set())
+                self.assertTrue(snapshot_finished.wait(timeout=3.0))
+                self.assertEqual(snapshot_calls, [1])
+                self.assertEqual(scheduler_instances[0].resume_calls, 1)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                server_thread.join(timeout=3.0)
+
+    def test_sighup_install_failure_closes_pipe_and_listener(self) -> None:
+        class FakeScheduler:
+            def __init__(self, **kwargs):
+                pass
+
+            def start(self) -> None:
+                return None
+
+            def stop(self, timeout: float = 5.0) -> None:
+                return None
+
+            def wake(self) -> None:
+                return None
+
+        class FakeApp:
+            def __init__(self, **kwargs):
+                self.kimi_renewal = _KimiRenewal()
+
+            def set_snapshot_error(self, err: str) -> None:
+                return None
+
+        class FakeServer:
+            def __init__(self, addr, app):
+                self.app = app
+
+            def serve_forever(self, *args, **kwargs) -> None:
+                return None
+
+            def server_close(self) -> None:
+                return None
+
+        class FakeSoundNotifier:
+            @classmethod
+            def from_env(cls):
+                return None
+
+        original_start = daemon_module._start_sighup_pipe_listener
+        original_stop = daemon_module._stop_sighup_pipe
+        real_os = daemon_module.os
+
+        class PosixOsProxy:
+            name = "posix"
+
+            def __getattr__(self, name):
+                return getattr(real_os, name)
+
+        pipes: list[tuple[int, int, threading.Thread]] = []
+        stop_calls: list[tuple[int, int, threading.Thread]] = []
+        fake_sighup = object()
+
+        def start_spy(on_sighup):
+            pipe = original_start(on_sighup)
+            pipes.append(pipe)
+            return pipe
+
+        def stop_spy(read_fd, write_fd, thread):
+            stop_calls.append((read_fd, write_fd, thread))
+            original_stop(read_fd, write_fd, thread)
+
+        def failing_signal(sig, handler):
+            if sig is fake_sighup:
+                raise RuntimeError("SIGHUP install failed")
+            return None
+
+        with (
+            patch.dict(os.environ, {"TEAMUP_SUPERVISED_BOOT": "", "TEAMUP_ROLLBACK_ACTIVE": ""}),
+            patch.object(daemon_module, "os", PosixOsProxy()),
+            patch.object(daemon_module.signal, "SIGHUP", fake_sighup, create=True),
+            patch.object(daemon_module.signal, "getsignal", return_value=None),
+            patch.object(daemon_module.signal, "signal", side_effect=failing_signal),
+            patch.object(daemon_module, "_start_sighup_pipe_listener", side_effect=start_spy),
+            patch.object(daemon_module, "_stop_sighup_pipe", side_effect=stop_spy),
+            patch.object(daemon_module, "DispatchScheduler", FakeScheduler),
+            patch.object(daemon_module, "TeamUpApp", FakeApp),
+            patch.object(daemon_module, "TeamUpHTTPServer", FakeServer),
+            patch.object(daemon_module, "_find_latest_legacy_workbench_db", return_value=None),
+            patch.object(daemon_module, "sync_login_path", return_value={}),
+            patch.object(daemon_module, "SystemSoundNotifier", FakeSoundNotifier),
+        ):
+            rc = daemon_module.run_daemon(
+                data_root=self.root / "sighup-failure-data",
+                port=0,
+                skip_mutex=True,
+                skip_session_publish=True,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(pipes), 1)
+        self.assertEqual(stop_calls, [pipes[0]])
+        self.assertFalse(pipes[0][2].is_alive())
+        for fd in pipes[0][:2]:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
 
     def test_sighup_pipe_dispatches_multiple_triggers_and_exits_cleanly(self) -> None:
         calls: list[int] = []

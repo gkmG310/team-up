@@ -19,6 +19,7 @@ import signal
 import stat
 import sys
 import threading
+import time
 from typing import Any, Callable
 import uuid
 
@@ -337,7 +338,7 @@ def run_daemon(
         original_repo_root = str(os.environ.get("TEAMUP_ORIGINAL_REPO_ROOT") or "").strip()
         if original_repo_root:
             try:
-                candidate = Path(original_repo_root).expanduser()
+                candidate = Path(original_repo_root).expanduser().resolve()
                 if candidate.is_dir():
                     target_repo_root = candidate
             except OSError:
@@ -372,6 +373,9 @@ def run_daemon(
             )
             _shutdown()
 
+        release_snapshot_lock = threading.Lock()
+        release_snapshot_thread: threading.Thread | None = None
+
         def _record_release() -> str | None:
             try:
                 record_healthy_release(
@@ -392,10 +396,28 @@ def run_daemon(
                 app.set_snapshot_error("")
             return None
 
+        def _record_release_async() -> None:
+            time.sleep(0.15)
+            _record_release()
+
         def _on_reload_accept() -> str | None:
+            nonlocal release_snapshot_thread
             scheduler.resume_admission()
-            if not rollback_active:
-                return _record_release()
+            if rollback_active:
+                return None
+            with release_snapshot_lock:
+                if release_snapshot_thread is not None and release_snapshot_thread.is_alive():
+                    return None
+                release_snapshot_thread = threading.Thread(
+                    target=_record_release_async,
+                    name="teamupd-release-snapshot",
+                    daemon=True,
+                )
+                try:
+                    release_snapshot_thread.start()
+                except Exception:
+                    release_snapshot_thread = None
+                    raise
             return None
 
         app = TeamUpApp(
@@ -440,7 +462,9 @@ def run_daemon(
                 signal.signal(signal.SIGHUP, _make_sighup_signal_handler(w_fd))
                 sighup_handler_installed = True
             except Exception:
-                sighup_pipe = None
+                if sighup_pipe is not None:
+                    _stop_sighup_pipe(*sighup_pipe)
+                    sighup_pipe = None
                 sighup_handler_installed = False
         httpd.serve_forever(poll_interval=0.5)
     finally:

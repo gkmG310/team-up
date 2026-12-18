@@ -212,8 +212,19 @@ class TeamUpApp:
         self._lead_cli_pins_cache: dict[str, tuple[str, int, int, str]] = {}
         self._inflight_propose_lock = threading.Lock()
         self._inflight_propose: dict[str, set[object]] = {}
-        self.data_root = Path(data_root) if data_root is not None else Path(self.store.db_path).parent
-        self.repo_root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+        self._telemetry_cond = threading.Condition()
+        self._telemetry_pending: list[dict[str, Any]] = []
+        self._telemetry_worker: threading.Thread | None = None
+        self.data_root = (
+            Path(data_root).expanduser().resolve()
+            if data_root is not None
+            else Path(self.store.db_path).expanduser().resolve().parent
+        )
+        self.repo_root = (
+            Path(repo_root).expanduser().resolve()
+            if repo_root is not None
+            else Path(__file__).resolve().parents[2]
+        )
         self.path_sync_info = dict(path_sync_info or {})
         self.rollback_active = bool(rollback_active)
         self.drain_reload_handler = drain_reload_handler
@@ -230,6 +241,52 @@ class TeamUpApp:
         self._upgrade_state = "idle"
         self._upgrade_reason = ""
 
+    def _ensure_telemetry_worker_locked(self) -> None:
+        if not self._telemetry_pending or (
+            self._telemetry_worker is not None and self._telemetry_worker.is_alive()
+        ):
+            return
+        self._telemetry_worker = threading.Thread(
+            target=self._record_queued_telemetry,
+            name="teamupd-lead-telemetry",
+            daemon=True,
+        )
+        self._telemetry_worker.start()
+
+    def queue_telemetry_event(self, payload: dict[str, Any]) -> None:
+        with self._telemetry_cond:
+            self._telemetry_pending.append(dict(payload))
+            self._ensure_telemetry_worker_locked()
+            self._telemetry_cond.notify_all()
+
+    def _record_queued_telemetry(self) -> None:
+        while True:
+            with self._telemetry_cond:
+                if not self._telemetry_pending:
+                    self._telemetry_worker = None
+                    self._telemetry_cond.notify_all()
+                    return
+                batch = self._telemetry_pending
+                self._telemetry_pending = []
+            for payload in batch:
+                try:
+                    record_telemetry_event(self.store.db_path, payload)
+                except Exception:
+                    pass
+
+    def flush_telemetry_events(self, timeout: float = 10.0) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._telemetry_cond:
+            while self._telemetry_pending or (
+                self._telemetry_worker is not None and self._telemetry_worker.is_alive()
+            ):
+                self._ensure_telemetry_worker_locked()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._telemetry_cond.wait(timeout=remaining)
+            return True
+
     def set_snapshot_error(self, err: str) -> None:
         with self._drain_reload_lock:
             self._last_snapshot_error = str(err or "")
@@ -245,22 +302,23 @@ class TeamUpApp:
                 "error": "PID 与当前守护进程不一致，可能已换版重启",
                 "pid": os.getpid(),
             }
-        result: str | None = None
-        if self._on_reload_accept is not None:
-            try:
-                result = self._on_reload_accept()
-            except Exception as exc:
-                result = str(exc)
-                try:
-                    self.scheduler.resume_admission()
-                except Exception:
-                    pass
-        else:
-            self.scheduler.resume_admission()
         with self._drain_reload_lock:
-            if isinstance(result, str):
-                self._last_snapshot_error = result
-            self._reload_accepted = True
+            if not self._reload_accepted:
+                self._reload_accepted = True
+                result: str | None = None
+                try:
+                    if self._on_reload_accept is not None:
+                        result = self._on_reload_accept()
+                    else:
+                        self.scheduler.resume_admission()
+                except Exception as exc:
+                    result = str(exc)
+                    try:
+                        self.scheduler.resume_admission()
+                    except Exception:
+                        pass
+                if isinstance(result, str):
+                    self._last_snapshot_error = result
             snapshot_error = self._last_snapshot_error
         return 200, {
             "ok": True,
@@ -303,12 +361,14 @@ class TeamUpApp:
             snapshot_error = self._last_snapshot_error
             reload_accepted = bool(self._reload_accepted)
         persisted_state = str(upgrade.get("state") or "idle")
-        if local_state == "reloading":
+        if not reload_accepted or local_state == "reloading":
+            state = "reloading"
+        elif self.rollback_active:
+            state = "rolled_back" if persisted_state == "rolled_back" else "reloading"
+        elif persisted_state == "reloading":
             state = "reloading"
         elif drain["draining"]:
             state = "draining"
-        elif self.rollback_active or persisted_state == "rolled_back":
-            state = "rolled_back"
         elif local_state == "failed" or persisted_state == "failed":
             state = "failed"
         else:
@@ -322,28 +382,16 @@ class TeamUpApp:
         last_good = dict(last_good_raw) if isinstance(last_good_raw, dict) else None
         if last_good is not None:
             last_good["snapshotReady"] = validate_snapshot_dir(
-                self.data_root, Path(str(last_good.get("snapshotDir") or ""))
+                self.data_root,
+                Path(str(last_good.get("snapshotDir") or "")).expanduser().resolve(),
             )
         last_rollback_raw = release.get("lastRollback")
         last_rollback = dict(last_rollback_raw) if isinstance(last_rollback_raw, dict) else None
-        if last_rollback is None and (persisted_state == "rolled_back" or self.rollback_active):
-            pending_rollback: dict[str, Any] = {}
-            if self.rollback_active:
-                raw_pending = upgrade.get("pendingRollback")
-                if isinstance(raw_pending, dict):
-                    pending_rollback = raw_pending
-            rolled_back_version = str(
-                upgrade.get("rolledBackToVersion")
-                or pending_rollback.get("version")
-                or pending_rollback.get("rolledBackToVersion")
-                or ""
-            )
-            rolled_back_sha = str(
-                upgrade.get("rolledBackToSha")
-                or pending_rollback.get("commitSha")
-                or pending_rollback.get("rolledBackToSha")
-                or ""
-            )
+        pending_rollback_raw = upgrade.get("pendingRollback")
+        pending_rollback = dict(pending_rollback_raw) if isinstance(pending_rollback_raw, dict) else None
+        if last_rollback is None and persisted_state == "rolled_back":
+            rolled_back_version = str(upgrade.get("rolledBackToVersion") or "")
+            rolled_back_sha = str(upgrade.get("rolledBackToSha") or "")
             if not rolled_back_version and last_good is not None:
                 rolled_back_version = str(last_good.get("version") or "")
             if not rolled_back_sha and last_good is not None:
@@ -351,7 +399,7 @@ class TeamUpApp:
             last_rollback = {
                 "version": rolled_back_version,
                 "commitSha": rolled_back_sha,
-                "reason": str(upgrade.get("reason") or pending_rollback.get("reason") or ""),
+                "reason": str(upgrade.get("reason") or ""),
             }
         rolled_back_to_version = (
             str(last_rollback.get("version") or "") if isinstance(last_rollback, dict) else ""
@@ -379,6 +427,7 @@ class TeamUpApp:
             },
             "lastGood": last_good,
             "lastRollback": last_rollback,
+            "pendingRollback": pending_rollback,
             "rolledBackToVersion": rolled_back_to_version,
             "reason": reason,
             "pathSync": dict(self.path_sync_info),
@@ -498,9 +547,14 @@ class TeamUpApp:
             return 200, self.get_upgrade_status(), None
 
         post_send: Callable[[], None] | None = None
+        started_drain = False
+        upgraded_reload = False
         with self._drain_reload_lock:
             if self._upgrade_state == "reloading":
                 return 200, self.get_upgrade_status(), None
+            previous_drain = self.scheduler.drain_status()
+            started_drain = not bool(previous_drain.get("draining"))
+            upgraded_reload = bool(reload_requested and not previous_drain.get("reload"))
             self._upgrade_state = "idle"
             self._upgrade_reason = ""
             self.scheduler.begin_drain(reason=reason, reload=reload_requested)
@@ -547,7 +601,17 @@ class TeamUpApp:
                                     self.scheduler.cancel_drain()
 
                     post_send = _start_coordinator
-        payload = self.get_upgrade_status()
+        try:
+            payload = self.get_upgrade_status()
+        except Exception:
+            if started_drain or upgraded_reload:
+                with self._drain_reload_lock:
+                    self._drain_gen += 1
+                    self._drain_coordinator = None
+                    self._drain_coordinator_gen = 0
+                    if started_drain:
+                        self.scheduler.cancel_drain()
+            raise
         return 200, payload, post_send
 
     def handle_drain_request(self, body: dict, *, defer_start: bool = False) -> tuple[int, dict]:
@@ -773,7 +837,7 @@ class TeamUpApp:
             else ""
         )
         rollback_snapshot = bool(last_good_snapshot_dir) and validate_snapshot_dir(
-            self.data_root, Path(last_good_snapshot_dir)
+            self.data_root, Path(last_good_snapshot_dir).expanduser().resolve()
         )
         card: dict[str, Any] = {
             "deploymentId": DEPLOYMENT_ID,
@@ -1019,6 +1083,10 @@ class TeamUpHTTPServer(ThreadingHTTPServer):
         self.app = app
         super().__init__(server_address, TeamUpRequestHandler)
 
+    def server_close(self) -> None:
+        self.app.flush_telemetry_events()
+        super().server_close()
+
     def handle_error(self, request: Any, client_address: Any) -> None:
         exc = sys.exc_info()[1]
         if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
@@ -1046,11 +1114,18 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
     def _is_cli_request(self) -> bool:
         tokens = self.headers.get_all("X-TeamUp-CLI-Token") or []
-        if len(tokens) != 1:
+        authorizations = self.headers.get_all("Authorization") or []
+        if len(tokens) + len(authorizations) != 1:
             return False
         if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
             return False
-        tok = tokens[0].strip()
+        if tokens:
+            tok = tokens[0].strip()
+        else:
+            match = re.fullmatch(r"Bearer\s+([0-9a-fA-F]{64})", authorizations[0].strip())
+            if match is None:
+                return False
+            tok = match.group(1)
         return bool(_HEX64.fullmatch(tok) and hmac.compare_digest(tok.lower(), self.app.cli_token.lower()))
 
     def _browser_origin_ok(self, *, write: bool) -> bool:
@@ -1576,6 +1651,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/telemetry/summary":
+            self.app.flush_telemetry_events()
             window_hours = self._parse_int_param(q1("window_hours", "168"), 168, min_val=1, max_val=2160)
             ignore_baseline = q1("ignore_baseline", "0") in ("1", "true", "yes")
             baseline_at = "" if ignore_baseline else str(self.app.store.get_setting("telemetry_baseline_at", "") or "")
@@ -1593,6 +1669,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/telemetry/usage":
+            self.app.flush_telemetry_events()
             window_hours = self._parse_int_param(q1("window_hours", "168"), 168, min_val=1, max_val=2160)
             ignore_baseline = q1("ignore_baseline", "0") in ("1", "true", "yes")
             baseline_at = "" if ignore_baseline else str(self.app.store.get_setting("telemetry_baseline_at", "") or "")
@@ -1607,6 +1684,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/telemetry/report":
+            self.app.flush_telemetry_events()
             window_hours = self._parse_int_param(q1("window_hours", "168"), 168, min_val=1, max_val=2160)
             ignore_baseline = q1("ignore_baseline", "0") in ("1", "true", "yes")
             baseline_at = "" if ignore_baseline else str(self.app.store.get_setting("telemetry_baseline_at", "") or "")
@@ -3396,7 +3474,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
             elapsed_ms = int((time.monotonic() - started_mono) * 1000)
             try:
-                record_telemetry_event(self.app.store.db_path, {
+                self.app.queue_telemetry_event({
                     "category": "lead",
                     "action": "discuss",
                     "outcome": "reused" if cache_hints.get("sessionReused") else "ok",

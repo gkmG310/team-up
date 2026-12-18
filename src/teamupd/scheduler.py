@@ -14,6 +14,7 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -540,6 +541,9 @@ class DispatchScheduler:
         self._drain_reload = False
         self._active_threads: dict[str, threading.Thread] = {}
         self._pending_dispatches: set[str] = set()
+        self._unsettled_dispatches: dict[str, str] = {}
+        self._settlement_retries_inflight: set[str] = set()
+        self._last_settlement_error: str = ""
         self._inflight_claims: int = 0
         self._active_dispatch_roles: dict[str, str] = {}
         self._cancel_events: dict[str, threading.Event] = {}
@@ -989,7 +993,9 @@ class DispatchScheduler:
                 if thread.is_alive()
             }
             turbo_merges = len(set(self._turbo_resume_threads) | set(self._turbo_resume_refs))
-        workers = len(live_active_threads | self._pending_dispatches) + self._inflight_claims
+        workers = len(
+            live_active_threads | self._pending_dispatches | set(self._unsettled_dispatches)
+        ) + self._inflight_claims
         return {
             "workers": workers,
             "reviews": reviews,
@@ -1232,7 +1238,62 @@ class DispatchScheduler:
         if retry_wake_needed and not self._stop.is_set():
             self._schedule_deferred_wake()
 
+    def _settle_worker_start_failure(self, dispatch_id: str, summary: str) -> bool:
+        with self._drain_cond:
+            if dispatch_id in self._settlement_retries_inflight:
+                return False
+            self._settlement_retries_inflight.add(dispatch_id)
+            self._pending_dispatches.discard(dispatch_id)
+            self._unsettled_dispatches[dispatch_id] = summary
+            self._drain_cond.notify_all()
+        last_error: Exception | None = None
+        try:
+            for attempt in range(5):
+                try:
+                    self.store.finish_dispatch(
+                        dispatch_id,
+                        passed=False,
+                        reason_code="worker_thread_start_failed",
+                        summary=summary,
+                        is_infra_crash=True,
+                    )
+                except Exception as exc:
+                    last_error = exc
+                    if attempt < 4:
+                        time.sleep(0.05)
+                    continue
+                with self._drain_cond:
+                    self._unsettled_dispatches.pop(dispatch_id, None)
+                    self._cancel_events.pop(dispatch_id, None)
+                    self._active_dispatch_roles.pop(dispatch_id, None)
+                    if not self._unsettled_dispatches:
+                        self._last_settlement_error = ""
+                    self._drain_cond.notify_all()
+                self.wake()
+                return True
+            error_text = str(last_error or "unknown settlement error")
+            with self._drain_cond:
+                if dispatch_id in self._unsettled_dispatches:
+                    self._last_settlement_error = error_text
+                self._drain_cond.notify_all()
+            print(
+                f"[teamupd] worker start settlement failed for {dispatch_id}: {error_text}",
+                file=sys.stderr,
+            )
+            return False
+        finally:
+            with self._drain_cond:
+                self._settlement_retries_inflight.discard(dispatch_id)
+                self._drain_cond.notify_all()
+
+    def _retry_unsettled_dispatches(self) -> None:
+        with self._lock:
+            pending = list(self._unsettled_dispatches.items())
+        for dispatch_id, summary in pending:
+            self._settle_worker_start_failure(dispatch_id, summary)
+
     def _dispatch_available(self) -> None:
+        self._retry_unsettled_dispatches()
         # Spawn non-blocking background resume lanes for any deferred turbo gates once their review settles
         self._drain_deferred_turbo_accepts()
         if self.is_draining() or self.is_admission_paused():
@@ -1260,7 +1321,7 @@ class DispatchScheduler:
                     return
                 self._active_threads = {k: t for k, t in self._active_threads.items() if t.is_alive()}
                 live_ids = set(self._active_threads)
-                counted_ids = live_ids | self._pending_dispatches
+                counted_ids = live_ids | self._pending_dispatches | set(self._unsettled_dispatches)
                 self._active_dispatch_roles = {
                     k: v for k, v in self._active_dispatch_roles.items() if k in counted_ids
                 }
@@ -1346,21 +1407,10 @@ class DispatchScheduler:
             try:
                 t.start()
             except Exception as exc:
-                try:
-                    self.store.finish_dispatch(
-                        dispatch_id,
-                        passed=False,
-                        reason_code="worker_thread_start_failed",
-                        summary=f"Failed to start worker thread: {exc}",
-                        is_infra_crash=True,
-                    )
-                except Exception:
-                    pass
-                with self._drain_cond:
-                    self._pending_dispatches.discard(dispatch_id)
-                    self._cancel_events.pop(dispatch_id, None)
-                    self._active_dispatch_roles.pop(dispatch_id, None)
-                    self._drain_cond.notify_all()
+                self._settle_worker_start_failure(
+                    dispatch_id,
+                    f"Failed to start worker thread: {exc}",
+                )
                 return
             with self._drain_cond:
                 self._pending_dispatches.discard(dispatch_id)
