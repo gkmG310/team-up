@@ -642,7 +642,7 @@ def _is_pure_raise(stmt: ast.Raise) -> bool:
         inst = exc_cls(*const_args)
     except BaseException:
         return False
-    return isinstance(inst, exc_cls)
+    return type(inst) is exc_cls
 
 
 def _def_header_may_raise(stmt: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:

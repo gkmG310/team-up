@@ -818,6 +818,39 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertIn("unresolved local import: teamupd.r11_exc_group_one_arg", joined)
             self.assertIn("unresolved local import: teamupd.r11_base_exc_group_zero_arg", joined)
 
+    def test_snapshot_dependencies_rejects_subclass_returning_oserror_constructor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "src/teamupd/__init__.py", 'VERSION = "0.7.1"\n')
+            write(
+                root,
+                "src/teamupd/__main__.py",
+                "try:\n"
+                "    import teamupd.r12_oserror_subclass\n"
+                "except ImportError:\n"
+                "    try:\n"
+                "        raise OSError(2, 'x')\n"
+                "    except FileNotFoundError:\n"
+                "        raise\n"
+                "    except OSError:\n"
+                "        pass\n",
+            )
+            write(
+                root,
+                "src/teamupd/reloader.py",
+                "from pathlib import Path\n"
+                "REQUIRED_SNAPSHOT_FILES = (\n"
+                '    Path("src/teamupd/__init__.py"),\n'
+                '    Path("src/teamupd/__main__.py"),\n'
+                '    Path("src/teamupd/reloader.py"),\n'
+                '    Path("window/kimi_vendor/index.html"),\n'
+                ")\n",
+            )
+            write(root, "window/kimi_vendor/index.html", "<!doctype html><html></html>\n")
+            violations = hygiene.check_snapshot_dependencies(root)
+            joined = "\n".join(violations)
+            self.assertIn("unresolved local import: teamupd.r12_oserror_subclass", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
