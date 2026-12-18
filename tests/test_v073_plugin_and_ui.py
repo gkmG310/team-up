@@ -80,8 +80,12 @@ class KimiWorkPluginTemplateTests(unittest.TestCase):
             "eligibleRoles",
             "<WORKER_ROLE>",
             "绝不抢占无头 CLI 默认池卡片",
+            "按完整名称直接调用",
             "select_tools",
             "<tools_added>",
+            "不重复选择",
+            "Already available",
+            "不猜名",
             "teamup_wait_for_card(timeout_sec=300, auto_claim=True)",
             "card.dispatchId",
             "card.worktreePath",
@@ -114,6 +118,7 @@ class KimiWorkPluginTemplateTests(unittest.TestCase):
             with self.subTest(token=token):
                 self.assertIn(token, text)
         self.assertNotIn("mcp__", text)
+        self.assertNotIn("若当前会话启用了 `select_tools`", text)
         self.assertIn("```text", text)
 
     def test_root_skill_adds_kimiwork_routing_note_and_v073_header(self) -> None:

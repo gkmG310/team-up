@@ -15,7 +15,7 @@ description: 按端认领 Team Up 卡片、看门狗自动等待与原地热自�
 
 ## 2. 全自动看门狗循环（零空转 Token）
 
-若当前会话启用了 `select_tools` 动态工具加载，请先从 `<tools_added>` 公告中找到 `teamup` MCP 对应的完整工具名，按公告原名通过 `select_tools` 加载后再调用。
+目标工具已在当前可调用列表时，按完整名称直接调用。仅当目标尚不可调用且列在有效 `<tools_added>` 公告中时，才用 `select_tools` 加载一次；收到 `Loaded` 或 `Already available` 后直接调用，不重复选择。两处均没有则报告未就绪，不猜名。
 
 ```text
 teamup_wait_for_card(timeout_sec=300, auto_claim=True)
