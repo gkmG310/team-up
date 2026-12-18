@@ -548,6 +548,51 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertIn("unresolved local import: teamupd.r5_missing_pkg_attr", joined)
             self.assertNotIn("teamupd.r5_missing_submod", joined)
 
+    def test_snapshot_dependencies_handles_locally_caught_vs_escaping_raises_in_handler(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "src/teamupd/__init__.py", 'VERSION = "0.7.1"\n')
+            write(
+                root,
+                "src/teamupd/__main__.py",
+                "try:\n"
+                "    from . import r6_locally_caught\n"
+                "except ImportError:\n"
+                "    try:\n"
+                "        raise ValueError('invalid fallback')\n"
+                "    except ValueError:\n"
+                "        r6_locally_caught = None\n\n"
+                "try:\n"
+                "    from . import r6_conditional_escape\n"
+                "except ImportError:\n"
+                "    if True:\n"
+                "        raise\n\n"
+                "try:\n"
+                "    from . import r6_uncaught_inner_raise\n"
+                "except ImportError:\n"
+                "    try:\n"
+                "        raise ValueError('boom')\n"
+                "    except KeyError:\n"
+                "        pass\n",
+            )
+            write(
+                root,
+                "src/teamupd/reloader.py",
+                "from pathlib import Path\n"
+                "REQUIRED_SNAPSHOT_FILES = (\n"
+                '    Path("src/teamupd/__init__.py"),\n'
+                '    Path("src/teamupd/__main__.py"),\n'
+                '    Path("src/teamupd/reloader.py"),\n'
+                '    Path("window/kimi_vendor/index.html"),\n'
+                ")\n",
+            )
+            write(root, "window/kimi_vendor/index.html", "<!doctype html><html></html>\n")
+            violations = hygiene.check_snapshot_dependencies(root)
+            joined = "\n".join(violations)
+            self.assertNotIn("r6_locally_caught", joined)
+            self.assertIn("unresolved local import: teamupd.r6_conditional_escape", joined)
+            self.assertIn("unresolved local import: teamupd.r6_uncaught_inner_raise", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

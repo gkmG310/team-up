@@ -575,16 +575,73 @@ def _package_defined_names(root: Path, package: str) -> set[str]:
     return names
 
 
-def _handler_can_raise(body: list[ast.stmt]) -> bool:
-    stack: list[ast.AST] = list(body)
-    while stack:
-        node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
-            continue
-        if isinstance(node, ast.Raise):
-            return True
-        stack.extend(ast.iter_child_nodes(node))
+_NON_EXCEPTION_BASES = frozenset({"BaseException", "SystemExit", "KeyboardInterrupt", "GeneratorExit"})
+
+
+def _raise_type_name(node: ast.Raise) -> str:
+    if node.exc is None:
+        return ""
+    target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+    name = _expression_name(target)
+    return name.rpartition(".")[-1] if name else ""
+
+
+def _handler_matches_exc_name(handler: ast.ExceptHandler, exc_name: str) -> bool:
+    if handler.type is None:
+        return True
+    names = (
+        [_expression_name(elt).rpartition(".")[-1] for elt in handler.type.elts]
+        if isinstance(handler.type, ast.Tuple)
+        else [_expression_name(handler.type).rpartition(".")[-1]]
+    )
+    if "BaseException" in names:
+        return True
+    if "Exception" in names and exc_name not in _NON_EXCEPTION_BASES:
+        return True
+    if not exc_name:
+        return False
+    if exc_name in names:
+        return True
+    if exc_name == "ModuleNotFoundError" and "ImportError" in names:
+        return True
     return False
+
+
+def _escaping_raises(stmts: list[ast.stmt]) -> list[ast.Raise]:
+    escaping: list[ast.Raise] = []
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, ast.Raise):
+            escaping.append(stmt)
+            continue
+        if isinstance(stmt, ast.Try):
+            body_raises = _escaping_raises(stmt.body)
+            for raised in body_raises:
+                exc_name = _raise_type_name(raised)
+                handled = False
+                for handler in stmt.handlers:
+                    if _handler_matches_exc_name(handler, exc_name):
+                        handled = True
+                        escaping.extend(_escaping_raises(handler.body))
+                        break
+                if not handled:
+                    escaping.append(raised)
+            escaping.extend(_escaping_raises(stmt.orelse))
+            escaping.extend(_escaping_raises(stmt.finalbody))
+            continue
+        for field in ("body", "orelse", "finalbody"):
+            sub = getattr(stmt, field, None)
+            if isinstance(sub, list) and sub and isinstance(sub[0], ast.stmt):
+                escaping.extend(_escaping_raises(sub))
+        if hasattr(stmt, "cases"):
+            for case in getattr(stmt, "cases", ()):
+                escaping.extend(_escaping_raises(getattr(case, "body", [])))
+    return escaping
+
+
+def _handler_can_raise(body: list[ast.stmt]) -> bool:
+    return bool(_escaping_raises(body))
 
 
 def _handler_suppresses(handlers: list[ast.ExceptHandler], exc_types: frozenset[str]) -> bool:
