@@ -1090,6 +1090,39 @@ class DrainHttpTests(unittest.TestCase):
             },
         )
 
+    def test_duplicate_reload_while_pending_start_does_not_strand_scheduler(self) -> None:
+        # Request A prepares reload gen 1 and holds its post-send callback.
+        status_a, payload_a, post_send_a = self.app._prepare_drain_request(
+            {"action": "start", "reload": True, "reason": "req_a"}
+        )
+        self.assertEqual(status_a, 200)
+        self.assertEqual(payload_a["state"], "draining")
+        self.assertIsNotNone(post_send_a)
+        gen_a = self.app._drain_gen
+        coord_a = self.app._drain_coordinator
+        self.assertIsNotNone(coord_a)
+        self.assertTrue(self.app._drain_coordinator_pending)
+
+        # Duplicate request B arrives BEFORE A's post-send runs, and fails get_upgrade_status().
+        with patch.object(self.app, "get_upgrade_status", side_effect=TimeoutError("lock timeout")):
+            with self.assertRaises(TimeoutError):
+                self.app._prepare_drain_request(
+                    {"action": "start", "reload": True, "reason": "req_b"}
+                )
+
+        # B must NOT replace A's pending coordinator or bump generation.
+        self.assertEqual(self.app._drain_gen, gen_a)
+        self.assertIs(self.app._drain_coordinator, coord_a)
+        self.assertTrue(self.app._drain_coordinator_pending)
+        self.assertTrue(self.scheduler.drain_status()["draining"])
+
+        # A now executes its post-send callback; coordinator starts and invokes reload handler cleanly.
+        assert post_send_a is not None
+        post_send_a()
+        self.assertTrue(self.reload_called.wait(timeout=3.0))
+        self.assertEqual(len(self.reload_calls), 1)
+        self.assertFalse(self.app._drain_coordinator_pending)
+
     def test_cancel_a_then_immediate_start_b_old_coordinator_cannot_interfere(self) -> None:
         blocker = threading.Event()
         held = threading.Thread(target=blocker.wait, daemon=True)

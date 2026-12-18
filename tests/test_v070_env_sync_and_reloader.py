@@ -556,16 +556,36 @@ class SnapshotTests(unittest.TestCase):
                 self.assertTrue(reloader.validate_snapshot_dir(self.data, snapshot))
 
     def test_required_snapshot_files_match_real_repository(self) -> None:
+        import re
+
         repo = Path(__file__).resolve().parents[1]
         required = [
             relative
             for relative in reloader.REQUIRED_SNAPSHOT_FILES
             if relative != Path("manifest.json")
         ]
-        self.assertEqual(len(reloader.REQUIRED_SNAPSHOT_FILES), 50)
-        self.assertEqual(len(required), 49)
         missing = [relative.as_posix() for relative in required if not (repo / relative).is_file()]
         self.assertEqual(missing, [])
+
+        # Independently verify every live Workbench HTML asset (with server-side window-status.js -> workbench.js)
+        vendor_dir = repo / "window" / "kimi_vendor"
+        html = (vendor_dir / "index.html").read_text(encoding="utf-8").replace(
+            '<script defer src="window-status.js"></script>',
+            '<script defer src="workbench.js"></script>',
+        )
+        referenced_assets: set[Path] = {Path("window/kimi_vendor/index.html")}
+        for match in re.finditer(r'(?:href|src)="([^"]+)"', html):
+            ref = match.group(1).strip()
+            if not ref or ref.startswith(("data:", "http://", "https://", "#")):
+                continue
+            candidate = vendor_dir / ref
+            if candidate.is_file():
+                referenced_assets.add(Path("window/kimi_vendor") / ref)
+        declared = set(reloader.REQUIRED_SNAPSHOT_FILES)
+        self.assertTrue(
+            referenced_assets.issubset(declared),
+            f"Missing live Workbench assets in REQUIRED_SNAPSHOT_FILES: {sorted(p.as_posix() for p in referenced_assets - declared)}",
+        )
 
     def test_promoted_snapshot_rejects_missing_transitive_dependencies(self) -> None:
         state = reloader.record_healthy_release(
@@ -576,6 +596,10 @@ class SnapshotTests(unittest.TestCase):
             "src/teamupd/advisor.py",
             "src/trisession/readable_diff.py",
             "src/teamupd/adapters/codex.py",
+            "window/kimi_vendor/styles.css",
+            "window/kimi_vendor/public-projection.js",
+            "window/kimi_vendor/dsh-adapter.js",
+            "window/kimi_vendor/app.js",
         ):
             with self.subTest(relative=relative):
                 path = snapshot / relative

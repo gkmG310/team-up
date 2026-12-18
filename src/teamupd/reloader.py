@@ -74,6 +74,10 @@ REQUIRED_SNAPSHOT_FILES = (
     Path("src/trisession/verify_hooks.py"),
     Path("scripts/teamup_cli.py"),
     Path("window/kimi_vendor/index.html"),
+    Path("window/kimi_vendor/styles.css"),
+    Path("window/kimi_vendor/public-projection.js"),
+    Path("window/kimi_vendor/dsh-adapter.js"),
+    Path("window/kimi_vendor/app.js"),
     Path("window/kimi_vendor/workbench.js"),
     Path("manifest.json"),
 )

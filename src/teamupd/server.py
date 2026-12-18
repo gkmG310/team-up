@@ -233,6 +233,7 @@ class TeamUpApp:
         self._drain_reload_lock = threading.RLock()
         self._drain_coordinator: threading.Thread | None = None
         self._drain_coordinator_gen: int = 0
+        self._drain_coordinator_pending: bool = False
         self._drain_gen: int = 0
         self._deferred_post_send: Callable[[], None] | None = None
         self._upgrade_state = "idle"
@@ -453,6 +454,7 @@ class TeamUpApp:
                 if gen == self._drain_gen and self._drain_coordinator is threading.current_thread():
                     self._drain_coordinator = None
                     self._drain_coordinator_gen = 0
+                    self._drain_coordinator_pending = False
 
     def _prepare_drain_request(self, body: dict) -> tuple[int, dict, Callable[[], None] | None]:
         if not isinstance(body, dict):
@@ -492,6 +494,7 @@ class TeamUpApp:
                 self._drain_gen += 1
                 self._drain_coordinator = None
                 self._drain_coordinator_gen = 0
+                self._drain_coordinator_pending = False
                 self._upgrade_state = "idle"
                 self._upgrade_reason = ""
                 self.scheduler.cancel_drain()
@@ -519,12 +522,13 @@ class TeamUpApp:
                 coordinator = self._drain_coordinator
                 coordinator_current = bool(
                     coordinator is not None
-                    and coordinator.is_alive()
                     and self._drain_coordinator_gen == self._drain_gen
+                    and (coordinator.is_alive() or self._drain_coordinator_pending)
                 )
                 if not coordinator_current:
                     if owned_gen is None:
                         self._drain_gen += 1
+                        owned_gen = self._drain_gen
                     gen = self._drain_gen
                     coordinator = threading.Thread(
                         target=self._coordinate_drain_reload,
@@ -534,6 +538,7 @@ class TeamUpApp:
                     )
                     self._drain_coordinator = coordinator
                     self._drain_coordinator_gen = gen
+                    self._drain_coordinator_pending = True
 
                     def _start_coordinator(
                         bound_gen: int = gen,
@@ -544,19 +549,15 @@ class TeamUpApp:
                                 return
                             if self._drain_coordinator is not bound_coordinator:
                                 return
-                        try:
-                            bound_coordinator.start()
-                        except Exception:
-                            with self._drain_reload_lock:
-                                if (
-                                    bound_gen == self._drain_gen
-                                    and self._drain_coordinator is bound_coordinator
-                                ):
-                                    self._drain_coordinator = None
-                                    self._drain_coordinator_gen = 0
-                                    self._upgrade_state = "failed"
-                                    self._upgrade_reason = "reload_coordinator_start_failed"
-                                    self.scheduler.cancel_drain()
+                            self._drain_coordinator_pending = False
+                            try:
+                                bound_coordinator.start()
+                            except Exception:
+                                self._drain_coordinator = None
+                                self._drain_coordinator_gen = 0
+                                self._upgrade_state = "failed"
+                                self._upgrade_reason = "reload_coordinator_start_failed"
+                                self.scheduler.cancel_drain()
 
                     post_send = _start_coordinator
             if owned_gen is not None:
@@ -576,6 +577,7 @@ class TeamUpApp:
                     self._drain_gen += 1
                     self._drain_coordinator = None
                     self._drain_coordinator_gen = 0
+                    self._drain_coordinator_pending = False
                     if started_drain:
                         self.scheduler.cancel_drain()
                     elif upgraded_reload:
