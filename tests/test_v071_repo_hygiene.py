@@ -682,6 +682,47 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertIn("unresolved local import: teamupd.r8_inner_bare_reraise", joined)
             self.assertNotIn("r8_unreachable_handler", joined)
 
+    def test_snapshot_dependencies_catches_definition_time_implicit_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "src/teamupd/__init__.py", 'VERSION = "0.7.1"\n')
+            write(
+                root,
+                "src/teamupd/__main__.py",
+                "try:\n"
+                "    import teamupd.r9_def_default\n"
+                "except ImportError:\n"
+                "    try:\n"
+                "        def f(x=int('x')):\n"
+                "            pass\n"
+                "    except ValueError:\n"
+                "        raise\n\n"
+                "try:\n"
+                "    import teamupd.r9_class_body\n"
+                "except ImportError:\n"
+                "    try:\n"
+                "        class C:\n"
+                "            int('x')\n"
+                "    except ValueError:\n"
+                "        raise\n",
+            )
+            write(
+                root,
+                "src/teamupd/reloader.py",
+                "from pathlib import Path\n"
+                "REQUIRED_SNAPSHOT_FILES = (\n"
+                '    Path("src/teamupd/__init__.py"),\n'
+                '    Path("src/teamupd/__main__.py"),\n'
+                '    Path("src/teamupd/reloader.py"),\n'
+                '    Path("window/kimi_vendor/index.html"),\n'
+                ")\n",
+            )
+            write(root, "window/kimi_vendor/index.html", "<!doctype html><html></html>\n")
+            violations = hygiene.check_snapshot_dependencies(root)
+            joined = "\n".join(violations)
+            self.assertIn("unresolved local import: teamupd.r9_def_default", joined)
+            self.assertIn("unresolved local import: teamupd.r9_class_body", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

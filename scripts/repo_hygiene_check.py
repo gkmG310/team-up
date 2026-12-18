@@ -619,9 +619,23 @@ def _handler_matches_exc_name(handler: ast.ExceptHandler, exc_name: str) -> bool
     return False
 
 
+def _is_pure_raise(stmt: ast.Raise) -> bool:
+    if stmt.cause is not None:
+        return False
+    if stmt.exc is None or isinstance(stmt.exc, ast.Name):
+        return True
+    if isinstance(stmt.exc, ast.Call) and isinstance(stmt.exc.func, ast.Name):
+        return all(isinstance(a, ast.Constant) for a in stmt.exc.args) and all(
+            isinstance(kw.value, ast.Constant) for kw in stmt.exc.keywords
+        )
+    return False
+
+
 def _stmts_may_raise_implicitly(stmts: list[ast.stmt]) -> bool:
     for stmt in stmts:
-        if isinstance(stmt, (ast.Pass, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Raise)):
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Raise) and _is_pure_raise(stmt):
             continue
         if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
             continue
@@ -636,7 +650,7 @@ def _stmts_may_raise_implicitly(stmts: list[ast.stmt]) -> bool:
 def _escaping_raises(stmts: list[ast.stmt], active_exc: str = "") -> list[tuple[ast.Raise, str]]:
     escaping: list[tuple[ast.Raise, str]] = []
     for stmt in stmts:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if isinstance(stmt, ast.Raise):
             escaping.append((stmt, _raise_type_name(stmt, active_exc)))
