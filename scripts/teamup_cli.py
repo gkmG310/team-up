@@ -221,6 +221,13 @@ def parser():
     ctrl_set.add_argument("--role", required=True, type=lambda s: s.strip().lower(), choices=["codex", "antigravity"])
     ctrl_set.add_argument("--project", default="proj-default")
     ctrl_set.add_argument("--idempotency-key")
+    reload_cmd = cmd.add_parser("reload", help="优雅换版：查看状态、排空、取消排空或等待新进程就绪")
+    reload_cmd.add_argument("--status", action="store_true", help="只读查看换版状态")
+    reload_cmd.add_argument("--drain-only", action="store_true", help="仅排空停止认领新卡，不触发重启")
+    reload_cmd.add_argument("--cancel", action="store_true", help="取消排空，恢复认领")
+    reload_cmd.add_argument("--wait", action="store_true", help="等待换版完成并通过握手就绪")
+    reload_cmd.add_argument("--timeout", type=int, default=1800, help="等待秒数，5 至 7200，默认 1800")
+    reload_cmd.add_argument("--reason", default="", help="可选原因，最多 160 字符")
     return root
 
 
@@ -991,6 +998,54 @@ def quota_summary(pools):
 def run(args, wb):
     if args.command == "wait":
         return wait_task(args, wb)
+    if args.command == "reload":
+        if sum(bool(flag) for flag in (args.status, args.drain_only, args.cancel)) > 1:
+            raise CliError("invalid_arguments")
+        timeout_sec = getattr(args, "timeout", 1800)
+        if type(timeout_sec) is not int or not 5 <= timeout_sec <= 7200:
+            raise CliError("invalid_arguments", "timeout 须为 5 至 7200 秒")
+        reason = str(getattr(args, "reason", "") or "").strip()[:160]
+        if args.status:
+            return wb.call("/api/ops/upgrade-status")
+        if args.cancel:
+            return wb.call("/api/ops/drain", data={"action": "cancel"})
+        if args.drain_only:
+            return wb.call("/api/ops/drain", data={"action": "start", "reload": False, "reason": reason})
+        session = getattr(wb, "session", None)
+        old_pid = session.get("pid") if isinstance(session, dict) else getattr(wb, "pid", None)
+        response = wb.call("/api/ops/drain", data={"action": "start", "reload": True, "reason": reason})
+        if not args.wait:
+            return response
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            try:
+                wb._reload_session()
+            except CliError:
+                pass
+            else:
+                session = getattr(wb, "session", None)
+                if isinstance(session, dict):
+                    new_pid, new_port = session.get("pid"), session.get("port")
+                else:
+                    new_pid, new_port = getattr(wb, "pid", None), getattr(wb, "port", None)
+                if (new_pid is not None and new_pid != old_pid and type(new_port) is int
+                        and probe_cli_ready(new_pid, new_port, 1.0) == "ready"):
+                    try:
+                        st = wb.call("/api/ops/upgrade-status")
+                    except CliError as exc:
+                        if exc.code not in ("workbench_unavailable", "cli_session_stale"):
+                            raise
+                    else:
+                        return {
+                            "ok": True, "reloaded": True, "oldPid": old_pid, "pid": new_pid,
+                            "version": st.get("version"), "deploymentId": st.get("deploymentId"),
+                            "upgradeStatus": st,
+                        }
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(0.25, left))
+        return {"ok": False, "code": "reload_wait_timeout", "oldPid": old_pid}
     if args.command == "status":
         card = wb.call("/api/ops/status").get("statusCard", {})
         pending = wb.call("/api/drafts/pending")

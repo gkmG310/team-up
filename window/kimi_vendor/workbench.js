@@ -12882,8 +12882,47 @@
       }
       if (card.upgradeStatus) {
         const us = card.upgradeStatus;
+        let usText;
+        if (us.state === "idle") {
+          usText = `运行正常（v${us.version || ""}）${us.lastGood?.snapshotReady ? " · 回滚快照就绪" : ""}`;
+        } else if (us.state === "draining") {
+          usText = `排空中（等待 ${us.active?.total ?? 0} 项在跑任务落盘）`;
+        } else if (us.state === "reloading") {
+          usText = "正在原地换版重启…";
+        } else if (us.state === "rolled_back") {
+          const rbReason = String(us.reason || "").trim();
+          usText = `已自动回滚至稳定版 ${us.rolledBackToVersion || us.lastGood?.version || ""}${rbReason ? `（${rbReason}）` : ""}`;
+        } else if (us.state === "failed") {
+          usText = `换版失败：${us.reason || "请检查日志"}`;
+        } else {
+          usText = `${us.state || "idle"}${us.targetTag ? " · " + us.targetTag : ""}`;
+        }
         const uItem = node("div", "", "ops-lock-item");
-        uItem.append(node("strong", "版本升级状态"), node("span", `${us.state || "idle"}${us.targetTag ? " · " + us.targetTag : ""}`, "ops-host-reason"));
+        const uHead = node("div", "", "ops-host-head");
+        uHead.append(node("strong", "版本升级状态"));
+        if (card?.capabilities?.gracefulReload?.wired === true && us.state !== "reloading") {
+          const isDrainCancel = us.state === "draining";
+          const actionBtn = node("button", isDrainCancel ? "取消排空" : "优雅换版重启", "button button-secondary");
+          actionBtn.type = "button";
+          actionBtn.addEventListener("click", async () => {
+            actionBtn.disabled = true;
+            const out = await apiJson("/api/ops/drain", {
+              method: "POST",
+              body: isDrainCancel
+                ? { action: "cancel" }
+                : { action: "start", reload: true, reason: "workbench_ops" },
+            });
+            if (out.ok && out.data?.ok !== false) {
+              showToast(isDrainCancel ? "已取消排空，恢复认领新任务" : "已发起优雅换版重启", "ok");
+              await loadOpsStatus();
+            } else {
+              actionBtn.disabled = false;
+              showToast(out.data?.error || "操作失败", "warn");
+            }
+          });
+          uHead.append(actionBtn);
+        }
+        uItem.append(uHead, node("span", usText, "ops-host-reason"));
         p3List.append(uItem);
       }
       blocks.push(p3List);
