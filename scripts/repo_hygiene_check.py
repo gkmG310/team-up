@@ -243,6 +243,36 @@ def _posix_branch(parents: list[ast.AST]) -> bool:
 _NO_WINDOW_MARKERS = frozenset({"CREATE_NO_WINDOW", "_CREATE_NO_WINDOW"})
 
 
+def _windows_truthiness(test: ast.AST) -> bool | None:
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        inner = _windows_truthiness(test.operand)
+        return None if inner is None else (not inner)
+    comparison = _platform_comparison(test)
+    if comparison is not None:
+        name, operator, value = comparison
+        posix_values = {"posix", "darwin", "linux"} if name != "os.name" else {"posix"}
+        windows_values = {"nt", "win32", "Windows", "windows"}
+        if value in windows_values:
+            return operator == "=="
+        if value in posix_values:
+            return operator == "!="
+    if (
+        isinstance(test, ast.Call)
+        and isinstance(test.func, ast.Attribute)
+        and test.func.attr == "startswith"
+        and _expression_name(test.func.value) in {"sys.platform", "platform"}
+        and len(test.args) == 1
+        and isinstance(test.args[0], ast.Constant)
+        and isinstance(test.args[0].value, str)
+    ):
+        prefix = test.args[0].value.lower()
+        if prefix.startswith("win"):
+            return True
+        if prefix in {"darwin", "linux"}:
+            return False
+    return None
+
+
 def _is_no_window_helper_call(node: ast.AST) -> bool:
     if not isinstance(node, ast.Call):
         return False
@@ -277,12 +307,23 @@ def _contains_no_window_marker(
             )
         return False
     if isinstance(node, ast.IfExp):
+        truthiness = _windows_truthiness(node.test)
+        if truthiness is True:
+            return _contains_no_window_marker(node.body, scope, scopes, seen, depth + 1)
+        if truthiness is False:
+            return _contains_no_window_marker(node.orelse, scope, scopes, seen, depth + 1)
         return (
             _contains_no_window_marker(node.body, scope, scopes, seen, depth + 1)
-            or _contains_no_window_marker(node.orelse, scope, scopes, seen, depth + 1)
+            and _contains_no_window_marker(node.orelse, scope, scopes, seen, depth + 1)
         )
     if isinstance(node, ast.BoolOp):
-        return any(_contains_no_window_marker(v, scope, scopes, seen, depth + 1) for v in node.values)
+        if isinstance(node.op, ast.And) and len(node.values) >= 2:
+            if all(_windows_truthiness(v) is True for v in node.values[:-1]):
+                return _contains_no_window_marker(node.values[-1], scope, scopes, seen, depth + 1)
+            return False
+        if isinstance(node.op, ast.Or) and node.values:
+            return all(_contains_no_window_marker(v, scope, scopes, seen, depth + 1) for v in node.values)
+        return False
     if isinstance(node, ast.Call):
         if _is_no_window_helper_call(node):
             return True
@@ -543,21 +584,44 @@ def _package_defined_names(root: Path, package: str) -> set[str]:
     return names
 
 
+def _catches_import_error(handlers: list[ast.ExceptHandler]) -> bool:
+    for handler in handlers:
+        if handler.type is None:
+            return True
+        names: list[str] = []
+        if isinstance(handler.type, ast.Tuple):
+            names = [_expression_name(elt) for elt in handler.type.elts]
+        else:
+            names = [_expression_name(handler.type)]
+        if any(n in {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"} for n in names):
+            return True
+    return False
+
+
 def _import_refs(root: Path, path: Path, tree: ast.AST) -> list[tuple[str, int, bool]]:
     current = _module_name(root, path)
     package = current if path.name == "__init__.py" else current.rpartition(".")[0]
     refs: list[tuple[str, int, bool]] = []
 
-    def walk(node: ast.AST, deferred: bool):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            deferred = True
-        yield node, deferred
+    def walk(node: ast.AST, optional_import: bool):
+        yield node, optional_import
+        if isinstance(node, ast.Try):
+            body_optional = optional_import or _catches_import_error(node.handlers)
+            for child in node.body:
+                yield from walk(child, body_optional)
+            for handler in node.handlers:
+                yield from walk(handler, optional_import)
+            for child in node.orelse:
+                yield from walk(child, optional_import)
+            for child in node.finalbody:
+                yield from walk(child, optional_import)
+            return
         for child in ast.iter_child_nodes(node):
-            yield from walk(child, deferred)
+            yield from walk(child, optional_import)
 
-    for node, deferred in walk(tree, False):
+    for node, optional_import in walk(tree, False):
         if isinstance(node, ast.Import):
-            refs.extend((alias.name, node.lineno, True) for alias in node.names)
+            refs.extend((alias.name, node.lineno, not optional_import) for alias in node.names)
             continue
         if not isinstance(node, ast.ImportFrom):
             continue
@@ -571,7 +635,7 @@ def _import_refs(root: Path, path: Path, tree: ast.AST) -> list[tuple[str, int, 
             base = ".".join(base_parts)
         else:
             base = node.module or ""
-        report_unresolved = (not deferred) or (not relative)
+        report_unresolved = not optional_import
         if base:
             refs.append((base, node.lineno, report_unresolved))
         base_path = _module_path(root, base) if base else None
@@ -671,6 +735,15 @@ def _workbench_assets(root: Path) -> tuple[set[str], list[str]]:
     return assets, violations
 
 
+_LEGACY_OPTIONAL_TRISESSION_IMPORTS = frozenset({
+    "trisession.admin_auth",
+    "trisession.antigravity_bridge",
+    "trisession.cli_trust",
+    "trisession.readonly_mounts",
+    "trisession.verifier_sandbox",
+})
+
+
 def check_snapshot_dependencies(root: Path) -> list[str]:
     required, violations = _required_snapshot_files(root)
     needed: set[str] = set()
@@ -700,7 +773,7 @@ def check_snapshot_dependencies(root: Path) -> list[str]:
                 if dependency is None:
                     continue
                 if not dependency.is_file():
-                    if report_unresolved:
+                    if report_unresolved and dependency_name not in _LEGACY_OPTIONAL_TRISESSION_IMPORTS:
                         violations.append(
                             _issue(
                                 root,

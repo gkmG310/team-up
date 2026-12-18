@@ -341,6 +341,58 @@ class RepoHygieneTests(unittest.TestCase):
                 violations_after,
             )
 
+    def test_windows_no_window_rejects_inverted_ifexp_and_zero_boolop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(
+                root,
+                "src/teamupd/tricky.py",
+                "import os\n"
+                "import subprocess\n\n"
+                "def bad_ifexp():\n"
+                "    return subprocess.run(['cmd'], creationflags=subprocess.CREATE_NO_WINDOW if os.name != 'nt' else 0)\n\n"
+                "def bad_boolop():\n"
+                "    return subprocess.run(['cmd'], creationflags=0 and subprocess.CREATE_NO_WINDOW)\n\n"
+                "def bad_helper_suffix():\n"
+                "    return subprocess.run(['cmd'], **unrelated_windows_no_window_kwargs())\n\n"
+                "def good_ifexp():\n"
+                "    return subprocess.run(['cmd'], creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)\n",
+            )
+            violations = hygiene.check_windows_subprocess(root)
+            self.assertEqual(len(violations), 3, violations)
+            joined = "\n".join(violations)
+            self.assertIn(":5:", joined)
+            self.assertIn(":8:", joined)
+            self.assertIn(":11:", joined)
+            self.assertNotIn(":14:", joined)
+
+    def test_snapshot_dependencies_reports_unresolved_deferred_relative_import(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "src/teamupd/__init__.py", 'VERSION = "0.7.1"\n')
+            write(
+                root,
+                "src/teamupd/__main__.py",
+                "def lazy():\n    from .missing_r2 import foo\n    return foo\n",
+            )
+            write(
+                root,
+                "src/teamupd/reloader.py",
+                "from pathlib import Path\n"
+                "REQUIRED_SNAPSHOT_FILES = (\n"
+                '    Path("src/teamupd/__init__.py"),\n'
+                '    Path("src/teamupd/__main__.py"),\n'
+                '    Path("src/teamupd/reloader.py"),\n'
+                '    Path("window/kimi_vendor/index.html"),\n'
+                ")\n",
+            )
+            write(root, "window/kimi_vendor/index.html", "<!doctype html><html></html>\n")
+            violations = hygiene.check_snapshot_dependencies(root)
+            self.assertTrue(
+                any("unresolved local import: teamupd.missing_r2" in item for item in violations),
+                violations,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

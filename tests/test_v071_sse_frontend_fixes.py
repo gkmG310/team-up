@@ -792,6 +792,137 @@ class SseFrontendFixesNodeTests(unittest.TestCase):
             "V071_SSE_OVERLAP_OK",
         )
 
+    def test_overflow_recovery_buffers_live_sse_and_delivers_all_706_events(self) -> None:
+        _run_node(
+            self,
+            r"""
+(async () => {
+  const seenUrls = [];
+  let releaseInitialHistory = null;
+  const initialHistoryPromise = new Promise((resolve) => { releaseInitialHistory = resolve; });
+  let releaseRecoveryPage1 = null;
+  const recoveryPage1Promise = new Promise((resolve) => { releaseRecoveryPage1 = resolve; });
+  let recoveryPage1StartedResolve = null;
+  const recoveryPage1Started = new Promise((resolve) => { recoveryPage1StartedResolve = resolve; });
+  let firstHistoryStartedResolve = null;
+  const firstHistoryStarted = new Promise((resolve) => { firstHistoryStartedResolve = resolve; });
+
+  const makeEvents = (fromSeq, toSeq) => {
+    const out = [];
+    for (let s = fromSeq; s <= toSeq; s += 1) {
+      out.push({ seq: s, id: "ov-" + s, kind: "worker_progress", taskId: "TASK-OV", text: "e" + s });
+    }
+    return out;
+  };
+
+  let eventsFetchCount = 0;
+  const { win, api } = await bootWorkbench({
+    fetchImpl: async (url) => {
+      const target = String(url || "");
+      if (target.startsWith("/api/events?since=")) {
+        seenUrls.push(target);
+        eventsFetchCount += 1;
+        if (eventsFetchCount === 1) {
+          firstHistoryStartedResolve();
+          return await initialHistoryPromise;
+        }
+        if (eventsFetchCount === 2) {
+          recoveryPage1StartedResolve();
+          return await recoveryPage1Promise;
+        }
+        if (target.includes("since=700")) {
+          return makeResp({
+            ok: true,
+            serverEpoch: "ep-ov",
+            events: makeEvents(701, 706),
+            cursor: 706,
+            latestSeq: 706,
+            hasMore: false,
+            discussionStates: [],
+            fellBehind: false,
+          });
+        }
+        return makeResp({
+          ok: true,
+          serverEpoch: "ep-ov",
+          events: [],
+          cursor: 706,
+          latestSeq: 706,
+          hasMore: false,
+          discussionStates: [],
+          fellBehind: false,
+        });
+      }
+      if (target.includes("/api/projects")) return makeResp({ ok: true, projects: [], taskStates: {} });
+      return makeResp({ ok: true, messages: [], events: [], hosts: [], models: {}, drafts: [] });
+    },
+  });
+
+  const FakeEventSource = makeFakeEventSource();
+  win.EventSource = FakeEventSource;
+  win.__v071Events.length = 0;
+  api.connectEventStream();
+  await firstHistoryStarted;
+  const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+  es.emit("open", {});
+
+  // While initial history (1..2) is in flight, SSE delivers 1..705 -> overflows 500-event buffer.
+  for (let s = 1; s <= 705; s += 1) {
+    es.emit("worker_progress", { seq: s, id: "ov-" + s, kind: "worker_progress", taskId: "TASK-OV", text: "e" + s });
+  }
+  assert.strictEqual(api.sseGate.buffer.length, 500);
+  assert.strictEqual(api.sseGate.overflow, true);
+
+  // Initial history returns 1..2 -> commits (drains 3..500) + starts overflow recovery from since=500.
+  releaseInitialHistory(makeResp({
+    ok: true,
+    serverEpoch: "ep-ov",
+    events: makeEvents(1, 2),
+    cursor: 2,
+    latestSeq: 2,
+    hasMore: false,
+    discussionStates: [],
+    fellBehind: false,
+  }));
+  await recoveryPage1Started;
+
+  // Live SSE event 706 arrives BEFORE recovery page 1 resolves!
+  // Gate MUST still be syncing so 706 is buffered and cannot jump lastEventSeq to 706.
+  assert.strictEqual(api.sseGate.syncing, true, "sseGate must stay in syncing mode during overflow recovery");
+  es.emit("worker_progress", { seq: 706, id: "ov-706", kind: "worker_progress", taskId: "TASK-OV", text: "e706" });
+
+  // Recovery page 1 returns 501..700 (hasMore=true, latestSeq=706).
+  releaseRecoveryPage1(makeResp({
+    ok: true,
+    serverEpoch: "ep-ov",
+    events: makeEvents(501, 700),
+    cursor: 700,
+    latestSeq: 706,
+    hasMore: true,
+    discussionStates: [],
+    fellBehind: false,
+  }));
+  await flushTicks(80);
+
+  const deliveredSeqs = win.__v071Events
+    .filter((ev) => String(ev?.id || "").startsWith("ov-"))
+    .map((ev) => ev.seq);
+  const missing = [];
+  for (let s = 1; s <= 706; s += 1) {
+    if (!deliveredSeqs.includes(s)) missing.push(s);
+  }
+  assert.deepStrictEqual(missing, [], "no events may be missing across overflow recovery: " + JSON.stringify({ missing, seenUrls }));
+  assert.strictEqual(new Set(deliveredSeqs).size, 706);
+  assert.strictEqual(deliveredSeqs.length, 706, "no duplicate deliveries across overflow recovery");
+  assert.strictEqual(api.getLastEventSeq(), 706);
+  assert.strictEqual(api.sseGate.watermark, 706);
+  assert.strictEqual(api.sseGate.syncing, false, "sseGate exits syncing once overflow recovery finishes");
+  console.log("V071_SSE_OVERFLOW_706_OK");
+})().then(() => console.log("DONE"), (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+""",
+            "V071_SSE_OVERFLOW_706_OK",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
