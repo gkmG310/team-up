@@ -11,7 +11,7 @@ from urllib.parse import unquote, urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
-_MARKDOWN_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+_MARKDOWN_LINK_RE = re.compile(r"!?\[(?:[^\[\]]|\[[^\]]*\])*\]\(([^)]+)\)")
 _REFERENCE_LINK_RE = re.compile(r"^\s*\[[^\]]+\]:\s*(\S+)")
 _HTML_LINK_RE = re.compile(r"\b(?:href|src)\s*=\s*([\"'])(.*?)\1", re.IGNORECASE)
 _VERSION_RE = r"(\d+\.\d+\.\d+)"
@@ -110,12 +110,14 @@ def _version_from_init(root: Path) -> tuple[str, list[str]]:
         tree = ast.parse(_read_text(path), filename=str(path))
     except (OSError, UnicodeError, SyntaxError) as exc:
         return "", [_issue(root, path, getattr(exc, "lineno", 1), "readme-version", f"cannot read VERSION: {exc}")]
+    version_line = 1
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "VERSION" for target in node.targets):
+            version_line = getattr(node, "lineno", 1)
             if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                 return node.value.value, []
             break
-    return "", [_issue(root, path, getattr(node, "lineno", 1), "readme-version", "VERSION must be a string constant")]
+    return "", [_issue(root, path, version_line, "readme-version", "VERSION must be a string constant")]
 
 
 def check_readme_versions(root: Path) -> list[str]:
@@ -238,7 +240,11 @@ def _posix_branch(parents: list[ast.AST]) -> bool:
     return False
 
 
-def _has_no_window_options(call: ast.Call) -> bool:
+def _has_no_window_options(
+    call: ast.Call,
+    scope: ast.AST | None = None,
+    scopes: dict[ast.AST, ast.AST] | None = None,
+) -> bool:
     for keyword in call.keywords:
         if keyword.arg == "creationflags":
             return True
@@ -247,9 +253,103 @@ def _has_no_window_options(call: ast.Call) -> bool:
         value = keyword.value
         if isinstance(value, ast.Call) and _expression_name(value.func).endswith("windows_no_window_kwargs"):
             return True
-        if isinstance(value, ast.Name) and (value.id == "options" or value.id.endswith("_options")):
+        if _contains_no_window_marker(value):
+            return True
+        if isinstance(value, ast.Name) and scope is not None and scopes is not None:
+            if _scope_assigns_no_window(scope, value.id, scopes):
+                return True
+    return False
+
+
+_SUBPROCESS_NO_WINDOW_CALLS = frozenset({"Popen", "run", "call", "check_call", "check_output"})
+
+
+def _contains_no_window_marker(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Constant) and child.value == "creationflags":
+            return True
+        if isinstance(child, ast.Call) and _expression_name(child.func).endswith("windows_no_window_kwargs"):
+            return True
+        if isinstance(child, ast.keyword) and child.arg == "creationflags":
             return True
     return False
+
+
+def _target_sets_no_window(target: ast.AST, variable: str, value: ast.AST) -> bool:
+    if isinstance(target, ast.Name):
+        return target.id == variable and _contains_no_window_marker(value)
+    if isinstance(target, ast.Subscript):
+        if _expression_name(target.value) == variable:
+            index = target.slice
+            if isinstance(index, ast.Constant) and index.value == "creationflags":
+                return True
+        return False
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return any(_target_sets_no_window(item, variable, value) for item in target.elts)
+    return False
+
+
+def _scope_assigns_no_window(scope: ast.AST, variable: str, scopes: dict[ast.AST, ast.AST]) -> bool:
+    for node in ast.walk(scope):
+        if scopes.get(node) is not scope:
+            continue
+        if isinstance(node, ast.Assign):
+            if any(_target_sets_no_window(target, variable, node.value) for target in node.targets):
+                return True
+            continue
+        if isinstance(node, ast.AnnAssign):
+            if node.value is not None and _target_sets_no_window(node.target, variable, node.value):
+                return True
+            continue
+        if isinstance(node, ast.AugAssign):
+            if _target_sets_no_window(node.target, variable, node.value):
+                return True
+            continue
+        if isinstance(node, ast.Call):
+            function = node.func
+            if (
+                isinstance(function, ast.Attribute)
+                and isinstance(function.value, ast.Name)
+                and function.value.id == variable
+                and function.attr in {"update", "setdefault"}
+            ):
+                if any(keyword.arg == "creationflags" for keyword in node.keywords):
+                    return True
+                if any(_contains_no_window_marker(argument) for argument in node.args):
+                    return True
+                if any(keyword.arg is None and _contains_no_window_marker(keyword.value) for keyword in node.keywords):
+                    return True
+    return False
+
+
+def _subprocess_aliases(tree: ast.AST) -> tuple[dict[str, str], dict[str, str]]:
+    modules: dict[str, str] = {}
+    functions: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "subprocess":
+                    modules[alias.asname or alias.name] = "subprocess"
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "subprocess":
+            for alias in node.names:
+                if alias.name in _SUBPROCESS_NO_WINDOW_CALLS:
+                    functions[alias.asname or alias.name] = alias.name
+    return modules, functions
+
+
+def _subprocess_callee(call: ast.Call, modules: dict[str, str], functions: dict[str, str]) -> str:
+    function = call.func
+    if isinstance(function, ast.Name):
+        return functions.get(function.id, "")
+    if isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name):
+        if modules.get(function.value.id) == "subprocess" and function.attr in _SUBPROCESS_NO_WINDOW_CALLS:
+            return function.attr
+    name = _expression_name(function)
+    if name.startswith("subprocess."):
+        candidate = name[len("subprocess."):]
+        if candidate in _SUBPROCESS_NO_WINDOW_CALLS:
+            return candidate
+    return ""
 
 
 def check_windows_subprocess(root: Path) -> list[str]:
@@ -264,20 +364,30 @@ def check_windows_subprocess(root: Path) -> list[str]:
             continue
         parents: dict[ast.AST, ast.AST] = {}
         functions: dict[ast.AST, str] = {}
+        scopes: dict[ast.AST, ast.AST] = {}
 
-        def index(node: ast.AST, function: str = "") -> None:
-            current = node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else function
+        def index(node: ast.AST, function: str = "", scope: ast.AST | None = None) -> None:
+            current_scope = scope if scope is not None else node
+            current = function
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                current = node.name
+                current_scope = node
+            elif isinstance(node, ast.Lambda):
+                current_scope = node
             functions[node] = current
+            scopes[node] = current_scope
             for child in ast.iter_child_nodes(node):
                 parents[child] = node
-                index(child, current)
+                index(child, current, current_scope)
 
         index(tree)
+        modules, function_aliases = _subprocess_aliases(tree)
         relative = _relative(root, path)
         for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
-            if _expression_name(call.func) not in {"subprocess.Popen", "subprocess.run"}:
+            if not _subprocess_callee(call, modules, function_aliases):
                 continue
-            if _has_no_window_options(call):
+            scope = scopes.get(call, tree)
+            if _has_no_window_options(call, scope, scopes):
                 continue
             lineage: list[ast.AST] = []
             current: ast.AST = call
@@ -394,14 +504,22 @@ def _workbench_assets(root: Path) -> tuple[set[str], list[str]]:
     except (OSError, UnicodeError) as exc:
         return assets, [_issue(root, index, 1, "snapshot-dependencies", f"cannot parse Workbench HTML: {exc}")]
     for raw, line in parser.assets:
-        if raw == "window-status.js":
-            raw = "workbench.js"
         parsed = urlsplit(raw)
-        if parsed.path == "snapshot.js":
+        if parsed.scheme or parsed.netloc or not parsed.path:
             continue
-        if parsed.scheme or parsed.netloc or not parsed.path or parsed.path.startswith(("/", "#")):
+        path = parsed.path
+        if path.startswith("#"):
             continue
-        relative = (Path("window/kimi_vendor") / unquote(parsed.path)).as_posix()
+        if path in {"snapshot.js", "/snapshot.js"} or path.startswith("/api/"):
+            continue
+        if path == "window-status.js":
+            path = "workbench.js"
+        elif path == "/window-status.js":
+            path = "/workbench.js"
+        if path.startswith("/"):
+            relative = (Path("window/kimi_vendor") / unquote(path).lstrip("/")).as_posix()
+        else:
+            relative = (Path("window/kimi_vendor") / unquote(path)).as_posix()
         assets.add(relative)
         if not (root / relative).is_file():
             violations.append(_issue(root, index, line, "snapshot-dependencies", f"missing Workbench asset: {relative}"))

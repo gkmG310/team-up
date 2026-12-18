@@ -69,6 +69,32 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertEqual(len(violations), 1)
             self.assertIn("README.en.md:2: readme-version: expected 1.2.3, found 1.2.2", violations[0])
 
+    def test_badge_wrapped_link_target_is_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "README.md", "[English](README.en.md)\n")
+            write(root, "README.en.md", "[中文](README.md)\n")
+            write(
+                root,
+                "docs/guide.md",
+                "[![Version](https://img.shields.io/badge/version-v1.2.3-6366f1)](../README.md)\n"
+                "[![Version](https://img.shields.io/badge/version-v1.2.3-6366f1)](missing.md)\n",
+            )
+            violations = hygiene.check_document_links(root)
+            self.assertEqual(len(violations), 1, violations)
+            self.assertIn("docs/guide.md:2: document-links: missing target: missing.md", violations[0])
+
+    def test_readme_versions_handles_empty_init(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "src/teamupd/__init__.py", "")
+            violations = hygiene.check_readme_versions(root)
+            self.assertEqual(len(violations), 1, violations)
+            self.assertIn(
+                "src/teamupd/__init__.py:1: readme-version: VERSION must be a string constant",
+                violations[0],
+            )
+
     def test_unowned_process_documents_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -120,6 +146,46 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertEqual(len(violations), 1)
             self.assertIn("src/example.py:3: windows-subprocess", violations[0])
 
+    def test_subprocess_aliases_and_unverified_options_unpack_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(
+                root,
+                "src/example.py",
+                "import subprocess as sp\n"
+                "from subprocess import Popen as P, run as launch, call, check_call, check_output\n"
+                "sp.run(['bad-alias'], check=False)\n"
+                "sp.Popen(['bad-popen'])\n"
+                "sp.call(['bad-call'])\n"
+                "sp.check_call(['bad-alias-check-call'])\n"
+                "sp.check_output(['bad-alias-check-output'])\n"
+                "P(['bad-from-popen'])\n"
+                "launch(['bad-from-run'])\n"
+                "call(['bad-direct-call'])\n"
+                "check_call(['bad-check-call'])\n"
+                "check_output(['bad-check-output'])\n"
+                "def good():\n"
+                "    options = {'creationflags': 0}\n"
+                "    return sp.run(['ok'], **options)\n"
+                "def kw_options():\n"
+                "    options = windows_no_window_kwargs()\n"
+                "    return launch(['ok'], **options)\n"
+                "def updated():\n"
+                "    options = {}\n"
+                "    options['creationflags'] = 0\n"
+                "    return sp.run(['ok'], **options)\n"
+                "def bad_options():\n"
+                "    options = {'close_fds': True}\n"
+                "    return sp.run(['bad-options'], **options)\n",
+            )
+            violations = hygiene.check_windows_subprocess(root)
+            self.assertEqual(len(violations), 11, violations)
+            for line in (*range(3, 13), 25):
+                self.assertTrue(
+                    any(f"src/example.py:{line}: windows-subprocess" in item for item in violations),
+                    (line, violations),
+                )
+
     def test_missing_transitive_snapshot_declaration_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -143,6 +209,39 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertIn(
                 "src/teamupd/daemon.py:1: snapshot-dependencies: missing REQUIRED_SNAPSHOT_FILES declaration",
                 violations[0],
+            )
+
+    def test_snapshot_assets_handle_query_window_status_and_root_relative_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "window/kimi_vendor/workbench.js", "window.__workbench = true;\n")
+            write(root, "window/kimi_vendor/styles.css", "")
+            write(
+                root,
+                "window/kimi_vendor/index.html",
+                '<link rel="stylesheet" href="/styles.css?v=2">\n'
+                '<script defer src="window-status.js?v=1"></script>\n'
+                '<script defer src="/snapshot.js?refresh=1"></script>\n'
+                '<script src="/api/events?stream=1"></script>\n'
+                '<script src="/foo.js"></script>\n',
+            )
+            assets, violations = hygiene._workbench_assets(root)
+            self.assertIn("window/kimi_vendor/workbench.js", assets)
+            self.assertIn("window/kimi_vendor/styles.css", assets)
+            self.assertNotIn("window/kimi_vendor/window-status.js?v=1", assets)
+            self.assertEqual(len(violations), 1, violations)
+            self.assertIn(
+                "window/kimi_vendor/index.html:5: snapshot-dependencies: missing Workbench asset: window/kimi_vendor/foo.js",
+                violations[0],
+            )
+
+            (root / "window/kimi_vendor/workbench.js").unlink()
+            assets_after, violations_after = hygiene._workbench_assets(root)
+            self.assertIn("window/kimi_vendor/workbench.js", assets_after)
+            self.assertFalse(any("window-status.js" in item for item in violations_after), violations_after)
+            self.assertTrue(
+                any("missing Workbench asset: window/kimi_vendor/workbench.js" in item for item in violations_after),
+                violations_after,
             )
 
 

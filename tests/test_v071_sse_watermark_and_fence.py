@@ -24,7 +24,7 @@ from teamupd import daemon as daemon_module
 from teamupd.quota_bridge import QuotaAndModelBridge
 from teamupd.scheduler import DispatchScheduler
 from teamupd.server import TeamUpApp, TeamUpHTTPServer
-from teamupd.store import TeamUpStore
+from teamupd.store import StoreError, TeamUpStore
 from teamupd.workers import HostCliInfo, WorkerRunOutcome
 
 
@@ -111,6 +111,7 @@ class _FakeKeepAwake:
         }
 
     def close(self) -> None:
+        self.active = False
         self.closed = True
 
 
@@ -669,6 +670,61 @@ class SchedulerCancelFenceTests(unittest.TestCase):
         self.assertEqual(task_row["status"], "cancelled")
         self.assertEqual(row["status"], "cancelled")
 
+    def test_cancelled_code_worker_skips_fast_crash_verify_and_commit(self) -> None:
+        cancel_ev = threading.Event()
+
+        def worker(cli, **kwargs):
+            cancel_ev.set()
+            self.store.cancel_run(run["taskRef"], runtime=self.runtime, prune=False)
+            return WorkerRunOutcome(
+                completed=False,
+                reason_code="headless_cli_exit_1",
+                exit_code=1,
+                elapsed_sec=0.01,
+                fs_changes=0,
+                summary="fast crash after cancellation",
+            )
+
+        scheduler = self._make_scheduler(worker_runner=worker)
+
+        class Handle:
+            def __init__(self, worktree_dir: Path) -> None:
+                self.worktree_dir = worktree_dir
+                self.linked_mounts: list[object] = []
+
+        handle = Handle(self.root / "cancelled-worktree")
+        verify_calls: list[object] = []
+        commit_calls: list[object] = []
+        self.runtime.prepare_worktree = lambda **kwargs: handle  # type: ignore[method-assign]
+        self.runtime.run_verification = lambda *args, **kwargs: verify_calls.append((args, kwargs))  # type: ignore[method-assign]
+        self.runtime.commit_scoped_changes = lambda *args, **kwargs: commit_calls.append((args, kwargs))  # type: ignore[method-assign]
+        self.runtime.detach_mounts = lambda *args, **kwargs: None  # type: ignore[method-assign]
+        run = self.store.create_run(
+            project_id=self.project["project_id"],
+            title="cancel before outcome",
+            base_commit="a" * 40,
+            cards=[
+                {
+                    "cardId": "c-code",
+                    "title": "c-code",
+                    "summary": "code",
+                    "paths": ["a.py"],
+                    "eligibleRoles": ["codex"],
+                }
+            ],
+        )
+        job = self.store.claim_next_dispatch(available_roles={"codex"})
+        assert job is not None
+        with patch.object(scheduler, "_record_role_outcome", wraps=scheduler._record_role_outcome) as record:
+            scheduler._execute_job(job, cancel_ev, self.clis["codex"], None)
+        self.assertEqual(record.call_count, 0)
+        self.assertEqual(scheduler._role_fast_crashes.get("codex", []), [])
+        self.assertNotIn("codex", scheduler._role_cooldown_until)
+        self.assertEqual(verify_calls, [])
+        self.assertEqual(commit_calls, [])
+        detail = self.store.get_run_detail(run["taskRef"])
+        self.assertEqual(detail["status"], "cancelled")
+
     def test_turbo_auto_merge_fence_blocks_cancelled_or_missing_dispatch(self) -> None:
         scheduler = self._make_scheduler()
         run = self.store.create_run(
@@ -708,6 +764,77 @@ class SchedulerCancelFenceTests(unittest.TestCase):
             self.assertEqual(accept_calls, [], "missing/re-dispatched old id must fail-closed")
         finally:
             self.store.accept_run_safely = original_accept  # type: ignore[method-assign]
+
+    def test_turbo_cancelled_review_error_does_not_emit_review_blocked(self) -> None:
+        scheduler = self._make_scheduler()
+        scheduler._custom_review_runner = lambda *args, **kwargs: {}
+        run = self.store.create_run(
+            project_id=self.project["project_id"],
+            title="turbo cancelled review",
+            base_commit="a" * 40,
+            approval_mode="turbo",
+            cards=[
+                {**card, "paths": [f"{card['cardId']}.py"]}
+                for card in _consult_cards("c1", "c2")
+            ],
+        )
+        jobs = []
+        for _ in range(2):
+            job = self.store.claim_next_dispatch(available_roles={"codex"})
+            assert job is not None
+            jobs.append(job)
+            self.store.finish_dispatch(job["dispatchId"], passed=True, commit_sha="b" * 40)
+        detail = self.store.get_run_detail(run["taskRef"])
+        cancel_ev = threading.Event()
+
+        def fail_review(*args, **kwargs):
+            cancel_ev.set()
+            raise StoreError("review_failed", "review failed after cancellation", status=409)
+
+        with (
+            patch.object(scheduler, "run_review_for_task", side_effect=fail_review),
+            patch.object(self.store, "emit_event", wraps=self.store.emit_event) as emit,
+        ):
+            scheduler._maybe_auto_accept_turbo(
+                detail, dispatch_id=jobs[0]["dispatchId"], cancel_ev=cancel_ev
+            )
+        self.assertEqual(emit.call_count, 0)
+
+    def test_turbo_cancelled_accept_error_does_not_emit_auto_accept_error(self) -> None:
+        scheduler = self._make_scheduler()
+        run = self.store.create_run(
+            project_id=self.project["project_id"],
+            title="turbo cancelled accept",
+            base_commit="a" * 40,
+            approval_mode="turbo",
+            cards=[{**_consult_cards("c1")[0], "paths": ["c1.py"]}],
+        )
+        job = self.store.claim_next_dispatch(available_roles={"codex"})
+        assert job is not None
+        self.store.finish_dispatch(
+            job["dispatchId"],
+            passed=True,
+            commit_sha="b" * 40,
+            delivery={
+                "changedPaths": ["c1.py"],
+                "diffStats": {"files": 1, "insertions": 1, "deletions": 0, "changedPaths": ["c1.py"]},
+            },
+        )
+        detail = self.store.get_run_detail(run["taskRef"])
+        cancel_ev = threading.Event()
+
+        def fail_accept(*args, **kwargs):
+            cancel_ev.set()
+            raise RuntimeError("accept failed after cancellation")
+
+        with (
+            patch.object(self.store, "accept_run_safely", side_effect=fail_accept),
+            patch.object(self.store, "emit_event", wraps=self.store.emit_event) as emit,
+        ):
+            scheduler._maybe_auto_accept_turbo(
+                detail, dispatch_id=job["dispatchId"], cancel_ev=cancel_ev
+            )
+        self.assertEqual(emit.call_count, 0)
 
 
 class WriteIdempotencyHttpTests(unittest.TestCase):
@@ -756,6 +883,38 @@ class WriteIdempotencyHttpTests(unittest.TestCase):
         self.httpd.server_close()
         self.server_thread.join(timeout=3.0)
 
+    def test_retry_without_token_reexecutes_within_sixty_seconds(self) -> None:
+        run = self.store.create_run(
+            project_id=self.project["project_id"],
+            title="retry without token",
+            cards=_consult_cards("c1"),
+            artifact_type="consult",
+        )
+        job = self.store.claim_next_dispatch(available_roles={"codex"})
+        assert job is not None
+        self.store.finish_dispatch(job["dispatchId"], passed=True, commit_sha="c" * 40)
+        original_retry = self.store.retry_card
+        retry_calls: list[int] = []
+
+        def counting_retry(*args, **kwargs):
+            retry_calls.append(1)
+            return original_retry(*args, **kwargs)
+
+        self.store.retry_card = counting_retry  # type: ignore[method-assign]
+        body = {
+            "action": "retry_card",
+            "cardId": "c1",
+            "projectId": self.project["project_id"],
+        }
+        status_one, payload_one = _http_json(
+            self.port, "POST", f"/api/tasks/{run['taskRef']}/manage", body
+        )
+        status_two, payload_two = _http_json(
+            self.port, "POST", f"/api/tasks/{run['taskRef']}/manage", body
+        )
+        self.assertEqual((status_one, status_two), (200, 200), (payload_one, payload_two))
+        self.assertEqual(len(retry_calls), 2, "completed untokenized retries must read authoritative state again")
+
     def test_cancel_duplicate_fingerprint_reuses_first_result(self) -> None:
         run = self.store.create_run(
             project_id=self.project["project_id"],
@@ -790,7 +949,7 @@ class WriteIdempotencyHttpTests(unittest.TestCase):
         self.assertEqual(payload_two.get("taskRef"), run["taskRef"])
         self.assertEqual(len(cancel_calls), 1, "duplicate cancel must reuse first result")
 
-    def test_retry_concurrent_and_short_window_fingerprint_dedupes(self) -> None:
+    def test_retry_with_client_token_dedupes_and_project_id_separates_fingerprints(self) -> None:
         run = self.store.create_run(
             project_id=self.project["project_id"],
             title="retry idem",
@@ -815,6 +974,7 @@ class WriteIdempotencyHttpTests(unittest.TestCase):
         body = {
             "action": "retry_card",
             "cardId": "c1",
+            "projectId": self.project["project_id"],
             "expected_dispatch_id": job["dispatchId"],
             "clientRequestId": "retry-req-001",
         }
@@ -853,6 +1013,72 @@ class WriteIdempotencyHttpTests(unittest.TestCase):
         self.assertEqual(status_three, 200, payload_three)
         self.assertEqual(payload_three.get("state"), "queued")
         self.assertEqual(len(retry_calls), 1, "short-window duplicate retry must reuse cached result")
+
+        other_project = dict(body, projectId="proj-other")
+        status_four, payload_four = _http_json(
+            self.port, "POST", f"/api/tasks/{run['taskRef']}/manage", other_project
+        )
+        self.assertEqual(status_four, 200, payload_four)
+        self.assertEqual(len(retry_calls), 2, "project_id must participate in the idempotency fingerprint")
+
+    def test_concurrent_slow_write_coalesces_and_wait_timeout_returns_409(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        calls: list[int] = []
+
+        def slow_operation():
+            calls.append(1)
+            entered.set()
+            release.wait(timeout=6.0)
+            return 200, {"ok": True}
+
+        results: list[tuple[int, dict, bool]] = []
+
+        def run_slow():
+            results.append(self.app.execute_idempotent_write("slow-write", slow_operation))
+
+        first = threading.Thread(target=run_slow, daemon=True)
+        second = threading.Thread(target=run_slow, daemon=True)
+        first.start()
+        self.assertTrue(entered.wait(timeout=2.0))
+        second.start()
+        time.sleep(2.6)
+        self.assertTrue(second.is_alive(), "waiter must still coalesce after the old two-second timeout")
+        self.assertEqual(len(calls), 1)
+        release.set()
+        first.join(timeout=3.0)
+        second.join(timeout=3.0)
+        self.assertFalse(first.is_alive() or second.is_alive())
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([result[2] for result in results].count(True), 1)
+
+        timeout_entered = threading.Event()
+        timeout_release = threading.Event()
+        timeout_calls: list[int] = []
+
+        def blocked_operation():
+            timeout_calls.append(1)
+            timeout_entered.set()
+            timeout_release.wait(timeout=2.0)
+            return 200, {"ok": True}
+
+        owner = threading.Thread(
+            target=lambda: self.app.execute_idempotent_write("timeout-write", blocked_operation),
+            daemon=True,
+        )
+        owner.start()
+        self.assertTrue(timeout_entered.wait(timeout=2.0))
+        try:
+            with patch("teamupd.server._IDEMPOTENCY_WAIT_TIMEOUT_SEC", 0.05):
+                with self.assertRaises(StoreError) as raised:
+                    self.app.execute_idempotent_write("timeout-write", blocked_operation)
+        finally:
+            timeout_release.set()
+            owner.join(timeout=3.0)
+        self.assertEqual(raised.exception.code, "write_in_progress")
+        self.assertEqual(raised.exception.status, 409)
+        self.assertEqual(len(timeout_calls), 1, "timed-out waiter must never execute the write again")
 
 
 class KeepAwakeWiringTests(unittest.TestCase):
@@ -946,6 +1172,21 @@ class KeepAwakeWiringTests(unittest.TestCase):
         status, payload = _http_json(self.port, "GET", "/api/ops/status")
         self.assertEqual(status, 200)
         self.assertFalse(payload["statusCard"]["capabilities"]["keepAwake"]["active"])
+
+    def test_active_work_counts_does_not_revive_closed_keep_awake(self) -> None:
+        self.keep_awake.set_active(True)
+        self.keep_awake.close()
+        calls_before = list(self.keep_awake.calls)
+        with patch.object(
+            self.scheduler,
+            "_active_work_counts_locked",
+            return_value={"workers": 1, "reviews": 0, "turboMerges": 0, "total": 1},
+        ):
+            counts = self.scheduler.active_work_counts()
+        self.assertEqual(counts["total"], 1)
+        self.assertTrue(self.keep_awake.closed)
+        self.assertFalse(self.keep_awake.active)
+        self.assertEqual(self.keep_awake.calls, calls_before)
 
     def test_run_daemon_sanitizes_env_wires_keep_awake_and_closes_it(self) -> None:
         captured: dict[str, object] = {}

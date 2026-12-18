@@ -634,6 +634,7 @@
   let lastServerEpoch = "";
   let eventsMode = "init"; // init | sse | polling | disabled
   let pendingOpsStatusRefresh = false;
+  let sseOverflowResyncInFlight = false;
   let eventStreamSyncGen = 0;
 
   function createInlineSseWatermarkGate(options) {
@@ -684,8 +685,11 @@
       onSseEvent(ev, deliver) {
         if (!ev || typeof ev !== "object") return;
         if (syncing) {
+          if (buffer.length >= maxBuffer) {
+            overflow = true;
+            return;
+          }
           buffer.push(ev);
-          if (buffer.length > maxBuffer) overflow = true;
           return;
         }
         deliverDirect(ev, deliver);
@@ -693,11 +697,14 @@
       commitHistoryWatermark(historySeq, deliver) {
         if (Number.isInteger(historySeq) && historySeq > watermark) watermark = historySeq;
         syncing = false;
+        const overflowed = overflow;
+        overflow = false;
         const buffered = buffer;
         buffer = [];
         let droppedCount = 0;
         let drainedCount = 0;
-        const candidates = [];
+        const sequenced = [];
+        const unsequenced = [];
         for (const ev of buffered) {
           if (!ev || typeof ev !== "object") {
             droppedCount += 1;
@@ -708,7 +715,7 @@
               droppedCount += 1;
               continue;
             }
-            candidates.push(ev);
+            sequenced.push(ev);
             continue;
           }
           const key = eventIdOf(ev);
@@ -716,23 +723,20 @@
             droppedCount += 1;
             continue;
           }
-          candidates.push(ev);
+          unsequenced.push(ev);
         }
-        if (candidates.length > 0 && candidates.every(hasSeq)) {
-          candidates.sort((a, b) => a.seq - b.seq);
-        }
-        for (const ev of candidates) {
-          if (hasSeq(ev)) {
-            if (ev.seq <= watermark) {
-              droppedCount += 1;
-              continue;
-            }
-            watermark = ev.seq;
-            markSeen(eventIdOf(ev));
-            drainedCount += 1;
-            if (typeof deliver === "function") deliver(ev);
+        sequenced.sort((a, b) => a.seq - b.seq);
+        for (const ev of sequenced) {
+          if (ev.seq <= watermark) {
+            droppedCount += 1;
             continue;
           }
+          watermark = ev.seq;
+          markSeen(eventIdOf(ev));
+          drainedCount += 1;
+          if (typeof deliver === "function") deliver(ev);
+        }
+        for (const ev of unsequenced) {
           const key = eventIdOf(ev);
           if (key && seenIds.has(key)) {
             droppedCount += 1;
@@ -742,7 +746,7 @@
           drainedCount += 1;
           if (typeof deliver === "function") deliver(ev);
         }
-        return { watermark, drainedCount, droppedCount, overflow };
+        return { watermark, drainedCount, droppedCount, overflow: overflowed };
       },
       resetForEpochChange() {
         watermark = 0;
@@ -2698,6 +2702,12 @@
     return raw === "antigravity" ? "antigravity" : "codex";
   }
 
+  function isEventStreamAlive() {
+    if (!eventSource) return false;
+    if (typeof eventSource.readyState === "number") return eventSource.readyState !== 2;
+    return eventsMode === "sse";
+  }
+
   function syncServerEpoch(nextEpoch) {
     if (typeof nextEpoch !== "string") return false;
     const ep = nextEpoch.trim();
@@ -2712,6 +2722,9 @@
       seenPostEventIds.clear();
       if (typeof sseGate !== "undefined" && sseGate && typeof sseGate.resetForEpochChange === "function") {
         sseGate.resetForEpochChange();
+      }
+      if (isEventStreamAlive()) {
+        connectEventStream();
       }
       const active = findActiveTask();
       if (active && active.kind === "live") {
@@ -15774,6 +15787,17 @@
     if (result && Number.isInteger(result.watermark) && result.watermark > lastEventSeq) {
       lastEventSeq = result.watermark;
     }
+    if (result?.overflow === true && eventsMode !== "disabled" && !sseOverflowResyncInFlight) {
+      sseOverflowResyncInFlight = true;
+      try {
+        void pollEventsOnce()
+          .catch(() => {})
+          .finally(() => { sseOverflowResyncInFlight = false; });
+        void syncWorkbench();
+      } catch (_) {
+        sseOverflowResyncInFlight = false;
+      }
+    }
     return result;
   }
 
@@ -15799,7 +15823,6 @@
   async function pollEventsOnce() {
     if (eventsMode === "disabled") return;
     let pages = 0;
-    pendingOpsStatusRefresh = false;
     try {
       while (pages < 20 && eventsMode !== "disabled") {
         pages += 1;
@@ -15813,6 +15836,11 @@
         }
         if (!res.ok || !res.data) break;
         if (res.data.serverEpoch && syncServerEpoch(res.data.serverEpoch)) {
+          if (isEventStreamAlive()) return;
+          if (eventSource) {
+            connectEventStream();
+            return;
+          }
           continue;
         }
         const latestSeqRaw = res.data.latestSeq ?? res.data.latest_seq;
@@ -15824,6 +15852,10 @@
           }
           const active = findActiveTask();
           if (active && active.kind === "live") void loadTaskMessages(active);
+          if (isEventStreamAlive()) {
+            connectEventStream();
+            return;
+          }
           continue;
         }
         const list = Array.isArray(res.data.events) ? res.data.events : Array.isArray(res.data) ? res.data : [];
@@ -15911,9 +15943,7 @@
       es.addEventListener("server_epoch", (msgEvent) => {
         try {
           const parsed = JSON.parse(msgEvent.data);
-          if (parsed?.serverEpoch && syncServerEpoch(parsed.serverEpoch)) {
-            connectEventStream();
-          }
+          if (parsed?.serverEpoch) syncServerEpoch(parsed.serverEpoch);
         } catch (_) {}
       });
       es.addEventListener("discussion_states", (msgEvent) => {

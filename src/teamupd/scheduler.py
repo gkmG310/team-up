@@ -1050,9 +1050,7 @@ class DispatchScheduler:
 
     def active_work_counts(self) -> dict[str, int]:
         with self._lock:
-            counts = self._active_work_counts_locked()
-        self._sync_keep_awake(int(counts.get("total") or 0))
-        return counts
+            return self._active_work_counts_locked()
 
     def is_draining(self) -> bool:
         with self._lock:
@@ -2064,6 +2062,17 @@ class DispatchScheduler:
                     runner_kwargs["read_only"] = False
                 outcome = self._worker_runner(cli, **runner_kwargs)
                 last_outcome = outcome
+                if self._is_dispatch_fenced(dispatch_id, cancel_ev):
+                    stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                    if stop_reason == "task_cancelled":
+                        self._clear_handoff(*handoff_key)
+                    self.store.finish_dispatch(
+                        dispatch_id,
+                        passed=False,
+                        reason_code=stop_reason,
+                        stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                    )
+                    return
                 if outcome.reason_code not in ("headless_launch_failed", "prompt_budget_exceeded") and not self._is_cancelled(dispatch_id, cancel_ev):
                     out_tx_c = getattr(outcome, "transmitted_prompt", None)
                     out_tx_ids_c = getattr(outcome, "transmitted_mention_ids", None)
@@ -2567,6 +2576,17 @@ class DispatchScheduler:
 
             # Strict exclusive_paths diff gate + clean commit
             commit_msg = f"teamup({job['taskRef']}/{job['cardId']}): {job['cardTitle'][:80]}"
+            if self._is_dispatch_fenced(dispatch_id, cancel_ev):
+                stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                if stop_reason == "task_cancelled":
+                    self._clear_handoff(*handoff_key)
+                self.store.finish_dispatch(
+                    dispatch_id,
+                    passed=False,
+                    reason_code=stop_reason,
+                    stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                )
+                return
             diff_res = self.runtime.commit_scoped_changes(handle, job["paths"], commit_msg)
             keep_worktree_mounts_detached = True
             if self._is_dispatch_fenced(dispatch_id, cancel_ev):
@@ -2915,12 +2935,20 @@ class DispatchScheduler:
                         if exc.code == "review_already_running":
                             # Concurrent manual review is already in flight: register a continuation so the
                             # scheduler resumes the turbo gate as soon as the in-flight review settles!
+                            if _turbo_dispatch_fenced():
+                                return
                             with self._review_locks_guard:
                                 self._turbo_resume_refs.add(task_ref)
                                 still_inflight = task_ref in self._review_inflight
                             if not still_inflight:
+                                if _turbo_dispatch_fenced():
+                                    with self._review_locks_guard:
+                                        self._turbo_resume_refs.discard(task_ref)
+                                    return
                                 self.wake()
                             self._sync_keep_awake_from_state()
+                            return
+                        if _turbo_dispatch_fenced():
                             return
                         try:
                             self.store.emit_event(
@@ -2934,6 +2962,8 @@ class DispatchScheduler:
                             pass
                         return
                     except Exception as exc:
+                        if _turbo_dispatch_fenced():
+                            return
                         try:
                             self.store.emit_event(
                                 kind="review_blocked",
@@ -2958,6 +2988,8 @@ class DispatchScheduler:
                         if any_configured
                         else "未配置可用的只读评审端（Codex 或 Antigravity），已暂停 turbo 自动合入，请人工复核或配置评审端。"
                     )
+                    if _turbo_dispatch_fenced():
+                        return
                     try:
                         self.store.emit_event(
                             kind="review_blocked",
@@ -2979,6 +3011,8 @@ class DispatchScheduler:
                 expected_fingerprint=expected_fp,
             )
         except Exception as exc:
+            if _turbo_dispatch_fenced():
+                return
             try:
                 self.store.emit_event(
                     kind="workbench_sync",

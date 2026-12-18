@@ -77,7 +77,7 @@ _DRAIN_ERROR_MESSAGES = {
 _MAX_DRAIN_REASON_CHARS = 160
 _IDEMPOTENCY_TTL_SEC = 60.0
 _IDEMPOTENCY_MAX_ENTRIES = 256
-_IDEMPOTENCY_WAIT_TIMEOUT_SEC = 2.0
+_IDEMPOTENCY_WAIT_TIMEOUT_SEC = 25.0
 
 
 def _idempotency_token(body: dict[str, Any], *keys: str) -> str:
@@ -332,6 +332,7 @@ class TeamUpApp:
         self,
         fingerprint: str,
         operation: Callable[[], tuple[int, dict[str, Any]]],
+        persist_after_complete: bool = True,
     ) -> tuple[int, dict[str, Any], bool]:
         """Coalesce concurrent/short-window duplicate write actions by canonical input fingerprint."""
         now = time.monotonic()
@@ -350,6 +351,7 @@ class TeamUpApp:
                 entry = {
                     "created": now,
                     "createdWall": time.time(),
+                    "ownerThread": threading.get_ident(),
                     "done": False,
                     "event": threading.Event(),
                     "status": 0,
@@ -375,34 +377,32 @@ class TeamUpApp:
                 entry["status"] = status_int
                 entry["payload"] = copy.deepcopy(result_payload)
                 entry["done"] = True
-                if not (status_int == 200 and result_payload.get("ok") is not False):
+                if not persist_after_complete or not (status_int == 200 and result_payload.get("ok") is not False):
                     if self._idempotency_entries.get(fingerprint) is entry:
                         self._idempotency_entries.pop(fingerprint, None)
             entry["event"].set()
             return status_int, result_payload, False
 
+        if entry.get("ownerThread") == threading.get_ident():
+            status, payload = operation()
+            status_int = int(status)
+            result_payload = payload if isinstance(payload, dict) else {"ok": False, "result": payload}
+            return status_int, result_payload, False
         entry["event"].wait(timeout=_IDEMPOTENCY_WAIT_TIMEOUT_SEC)
         with self._idempotency_lock:
-            if entry.get("done"):
-                stored_error = entry.get("error")
-                if stored_error is None:
-                    return int(entry.get("status") or 200), copy.deepcopy(entry.get("payload") or {}), True
-            else:
-                stored_error = None
-        if stored_error is not None:
-            if isinstance(stored_error, StoreError):
-                raise StoreError(
-                    stored_error.code,
-                    stored_error.message,
-                    status=stored_error.status,
-                    details=dict(stored_error.details or {}),
-                )
-            raise stored_error
-        # Fallback for nested/blocked duplicates: execute directly rather than deadlocking the caller.
-        status, payload = operation()
-        status_int = int(status)
-        result_payload = payload if isinstance(payload, dict) else {"ok": False, "result": payload}
-        return status_int, result_payload, False
+            if not entry.get("done"):
+                raise StoreError("write_in_progress", "相同写操作正在执行中，请稍候", status=409)
+            stored_error = entry.get("error")
+            if stored_error is None:
+                return int(entry.get("status") or 200), copy.deepcopy(entry.get("payload") or {}), True
+        if isinstance(stored_error, StoreError):
+            raise StoreError(
+                stored_error.code,
+                stored_error.message,
+                status=stored_error.status,
+                details=dict(stored_error.details or {}),
+            )
+        raise stored_error
 
     def set_snapshot_error(self, err: str) -> None:
         with self._drain_reload_lock:
@@ -2535,15 +2535,18 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         parsed_cids.append(cid_s)
                 req_cids = parsed_cids
             exclude_prev = (body.get("exclude_previous_role") is True) or (body.get("excludePreviousRole") is True)
+            rework_dispatch_id = _idempotency_token(
+                body, "expected_dispatch_id", "expectedDispatchId", "dispatch_id", "dispatchId"
+            )
+            rework_client_request_id = _idempotency_token(body, "clientRequestId", "client_request_id")
             rework_fp = self.app.build_idempotency_fingerprint(
                 action="rework",
                 task_ref=task_ref,
                 card_id=",".join(sorted(req_cids)) if req_cids else _idempotency_token(body, "card_id", "cardId"),
-                expected_dispatch_id=_idempotency_token(
-                    body, "expected_dispatch_id", "expectedDispatchId", "dispatch_id", "dispatchId"
-                ),
-                client_request_id=_idempotency_token(body, "clientRequestId", "client_request_id"),
+                expected_dispatch_id=rework_dispatch_id,
+                client_request_id=rework_client_request_id,
                 extra={
+                    "project_id": _idempotency_token(body, "project_id", "projectId"),
                     "expected_review_id": exp_review_id,
                     "expected_diff_fingerprint": exp_fp,
                     "exclude_previous_role": exclude_prev,
@@ -2580,7 +2583,13 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     "task": updated,
                 }
 
-            rework_status, rework_payload, _ = self.app.execute_idempotent_write(rework_fp, _do_rework)
+            rework_status, rework_payload, _ = self.app.execute_idempotent_write(
+                rework_fp,
+                _do_rework,
+                persist_after_complete=bool(
+                    rework_client_request_id or rework_dispatch_id or (exp_review_id and exp_fp)
+                ),
+            )
             self._send_json(rework_payload, status=rework_status, close=is_cli)
             return
 
@@ -2600,14 +2609,17 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if is_cli and action in ("delete", "move"):
                 raise StoreError("cli_access_denied", "CLI 不允许执行删除/移动操作", status=403)
             if action == "cancel":
+                cancel_dispatch_id = _idempotency_token(
+                    body, "expected_dispatch_id", "expectedDispatchId", "dispatch_id", "dispatchId"
+                )
+                cancel_client_request_id = _idempotency_token(body, "clientRequestId", "client_request_id")
                 cancel_fp = self.app.build_idempotency_fingerprint(
                     action="cancel",
                     task_ref=ref,
                     card_id=_idempotency_token(body, "card_id", "cardId"),
-                    expected_dispatch_id=_idempotency_token(
-                        body, "expected_dispatch_id", "expectedDispatchId", "dispatch_id", "dispatchId"
-                    ),
-                    client_request_id=_idempotency_token(body, "clientRequestId", "client_request_id"),
+                    expected_dispatch_id=cancel_dispatch_id,
+                    client_request_id=cancel_client_request_id,
+                    extra={"project_id": _idempotency_token(body, "project_id", "projectId")},
                 )
 
                 def _do_cancel() -> tuple[int, dict[str, Any]]:
@@ -2628,7 +2640,11 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         resp["requestId"] = ref
                     return 200, resp
 
-                cancel_status, cancel_payload, _ = self.app.execute_idempotent_write(cancel_fp, _do_cancel)
+                cancel_status, cancel_payload, _ = self.app.execute_idempotent_write(
+                    cancel_fp,
+                    _do_cancel,
+                    persist_after_complete=bool(cancel_client_request_id or cancel_dispatch_id),
+                )
                 self._send_json(cancel_payload, status=cancel_status, close=is_cli)
                 return
             if action == "approve":
@@ -2638,15 +2654,20 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 return
             if action == "retry_card":
                 cid = str(body.get("card_id") or body.get("cardId") or "")
+                retry_dispatch_id = _idempotency_token(
+                    body, "expected_dispatch_id", "expectedDispatchId", "dispatch_id", "dispatchId"
+                )
+                retry_client_request_id = _idempotency_token(body, "clientRequestId", "client_request_id")
                 retry_fp = self.app.build_idempotency_fingerprint(
                     action="retry",
                     task_ref=ref,
                     card_id=cid,
-                    expected_dispatch_id=_idempotency_token(
-                        body, "expected_dispatch_id", "expectedDispatchId", "dispatch_id", "dispatchId"
-                    ),
-                    client_request_id=_idempotency_token(body, "clientRequestId", "client_request_id"),
-                    extra={"exclude_role": str(body.get("exclude_role") or "")},
+                    expected_dispatch_id=retry_dispatch_id,
+                    client_request_id=retry_client_request_id,
+                    extra={
+                        "project_id": _idempotency_token(body, "project_id", "projectId"),
+                        "exclude_role": str(body.get("exclude_role") or ""),
+                    },
                 )
 
                 def _do_retry() -> tuple[int, dict[str, Any]]:
@@ -2670,7 +2691,11 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     self.app.scheduler.wake()
                     return 200, {"ok": True, "state": "queued", "taskRef": detail["taskRef"], "cardId": cid}
 
-                retry_status, retry_payload, _ = self.app.execute_idempotent_write(retry_fp, _do_retry)
+                retry_status, retry_payload, _ = self.app.execute_idempotent_write(
+                    retry_fp,
+                    _do_retry,
+                    persist_after_complete=bool(retry_client_request_id or retry_dispatch_id),
+                )
                 self._send_json(retry_payload, status=retry_status, close=is_cli)
                 return
             if action == "accept":

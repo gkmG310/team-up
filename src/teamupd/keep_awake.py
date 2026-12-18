@@ -95,8 +95,7 @@ def _default_windows_set_state(flags: int) -> bool:
         set_state = kernel32.SetThreadExecutionState
         set_state.argtypes = [ctypes.c_uint32]
         set_state.restype = ctypes.c_uint32
-        set_state(int(flags))
-        return True
+        return bool(set_state(int(flags)))
     except Exception:
         return False
 
@@ -318,6 +317,13 @@ class KeepAwakeController:
                         holding = False
                     effective = holding
                 elif self._platform == "darwin":
+                    if (
+                        caffeinate is not None
+                        and callable(getattr(caffeinate, "poll", None))
+                        and caffeinate.poll() is not None
+                    ):
+                        _terminate_process(caffeinate)
+                        caffeinate = None
                     if desired and caffeinate is None:
                         caffeinate = self._start_caffeinate()
                     elif not desired and caffeinate is not None:
@@ -427,12 +433,15 @@ class WakeJumpDetector:
         mono_fn: Callable[[], float] | None = None,
         jump_threshold_sec: float = DEFAULT_WAKE_JUMP_THRESHOLD_SEC,
         grace_sec: float = WAKE_GRACE_SEC,
+        max_total_grace_sec: float = WAKE_GRACE_SEC * 2,
     ) -> None:
         # Resolve the clock functions lazily so tests can patch time.time/time.monotonic.
         self._wall_fn = wall_fn if wall_fn is not None else (lambda: time.time())
         self._mono_fn = mono_fn if mono_fn is not None else (lambda: time.monotonic())
         self._jump_threshold_sec = float(jump_threshold_sec)
         self._grace_sec = float(grace_sec)
+        self.max_total_grace_sec = max(0.0, float(max_total_grace_sec))
+        self.total_grace_granted = 0.0
         self._last_wall: float | None = None
         self._last_mono: float | None = None
         self._grace_until = float("-inf")
@@ -458,7 +467,13 @@ class WakeJumpDetector:
             if wall_delta >= threshold:
                 jumped = True
         if jumped:
-            self._grace_until = now_mono + self._grace_sec
+            base = max(now_mono, self._grace_until)
+            requested = max(0.0, now_mono + self._grace_sec - base)
+            remaining_budget = max(0.0, self.max_total_grace_sec - self.total_grace_granted)
+            granted = min(requested, remaining_budget)
+            if granted > 0.0:
+                self._grace_until = base + granted
+                self.total_grace_granted += granted
         return jumped
 
     def in_wake_grace(self, now_mono: float | None = None) -> bool:

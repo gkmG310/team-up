@@ -1,0 +1,613 @@
+"""Regression tests for v0.7.1 SSE watermark, overflow resync, epoch reconnect and overlap fixes."""
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKBENCH = ROOT / "window" / "kimi_vendor" / "workbench.js"
+SSE_GATE = ROOT / "window" / "kimi_vendor" / "workbench-sse.js"
+
+
+HARNESS = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const workbenchPath = process.argv[1];
+const ssePath = process.argv[2];
+const workbenchSrcRaw = fs.readFileSync(workbenchPath, "utf8");
+const sseSrc = fs.readFileSync(ssePath, "utf8");
+
+function makeClassList() {
+  const values = new Set();
+  return {
+    add(...items) { items.forEach((item) => values.add(item)); },
+    remove(...items) { items.forEach((item) => values.delete(item)); },
+    contains(item) { return values.has(item); },
+    toggle(item, force) {
+      if (force === undefined) force = !values.has(item);
+      if (force) values.add(item); else values.delete(item);
+      return Boolean(force);
+    },
+    _values: values,
+  };
+}
+
+function makeEl(id = "", tag = "div") {
+  const attrs = new Map();
+  const listeners = new Map();
+  const styleProps = new Map();
+  const classList = makeClassList();
+  const el = {
+    id,
+    tagName: tag.toUpperCase(),
+    classList,
+    get className() { return [...classList._values].join(" "); },
+    set className(value) {
+      classList._values.clear();
+      String(value || "").split(/\s+/).filter(Boolean).forEach((item) => classList.add(item));
+    },
+    dataset: {},
+    style: {
+      setProperty(key, value) { styleProps.set(key, String(value)); },
+      getPropertyValue(key) { return styleProps.get(key) || ""; },
+      removeProperty(key) { styleProps.delete(key); },
+    },
+    hidden: false,
+    disabled: false,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    children: [],
+    options: [],
+    scrollTop: 0,
+    scrollHeight: 400,
+    clientHeight: 300,
+    offsetWidth: 0,
+    setAttribute(key, value) { attrs.set(key, String(value)); },
+    getAttribute(key) { return attrs.has(key) ? attrs.get(key) : null; },
+    removeAttribute(key) { attrs.delete(key); },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener() {},
+    dispatch(type, event = {}) {
+      for (const fn of (listeners.get(type) || [])) {
+        fn({ type, target: el, currentTarget: el, preventDefault() {}, stopPropagation() {}, ...event });
+      }
+    },
+    querySelector(selector) { return el.querySelectorAll(selector)[0] || null; },
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = (item) => {
+        if (!item || typeof item !== "object") return;
+        if (selector.startsWith(".") && item.classList?.contains(selector.slice(1))) out.push(item);
+        else if (!selector.startsWith(".") && String(item.tagName || "").toLowerCase() === selector.toLowerCase()) out.push(item);
+        for (const child of (item.children || [])) walk(child);
+      };
+      for (const child of el.children) walk(child);
+      return out;
+    },
+    closest() { return null; },
+    contains(other) { return other === el; },
+    append(...nodes) {
+      for (const item of nodes) {
+        if (!item) continue;
+        el.children.push(item);
+        if (tag === "select" && item.tagName === "OPTION") el.options.push(item);
+      }
+    },
+    appendChild(item) { el.append(item); return item; },
+    replaceChildren(...nodes) { el.children = []; el.options = []; el.append(...nodes); },
+    remove() {},
+    focus() {},
+    blur() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 1200, height: 800, right: 1200, bottom: 800 }; },
+    setPointerCapture() {},
+    releasePointerCapture() {},
+  };
+  return el;
+}
+
+function makeFakeEventSource() {
+  const instances = [];
+  class FakeEventSource {
+    constructor(url) {
+      this.url = url;
+      this.listeners = new Map();
+      this.onmessage = null;
+      this.onerror = null;
+      this.onopen = null;
+      this.readyState = 0;
+      this.closed = false;
+      instances.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(kind, payload) {
+      const data = typeof payload === "string" ? payload : JSON.stringify(payload);
+      if (kind === "message" && this.onmessage) this.onmessage({ data });
+      if (kind === "open") {
+        this.readyState = 1;
+        if (this.onopen) this.onopen({});
+      }
+      for (const fn of (this.listeners.get(kind) || [])) fn({ data });
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 2;
+    }
+  }
+  FakeEventSource.instances = instances;
+  return FakeEventSource;
+}
+
+function makeResp(payload, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => payload,
+  };
+}
+
+function tick() { return new Promise((resolve) => setImmediate(resolve)); }
+async function flushTicks(count = 30) {
+  for (let i = 0; i < count; i += 1) await tick();
+}
+
+async function bootWorkbench({ fetchImpl, maxBufferOverride } = {}) {
+  const elements = new Map();
+  function getEl(id, tag = "div") {
+    if (!elements.has(id)) elements.set(id, makeEl(id, tag));
+    return elements.get(id);
+  }
+  const body = makeEl("body", "body");
+  const storage = new Map();
+  const win = {
+    innerWidth: 1440,
+    innerHeight: 900,
+    localStorage: {
+      getItem(key) { return storage.has(key) ? storage.get(key) : null; },
+      setItem(key, value) { storage.set(key, String(value)); },
+      removeItem(key) { storage.delete(key); },
+    },
+    sessionStorage: {
+      getItem() { return null; },
+      setItem() {},
+      removeItem() {},
+    },
+    matchMedia() { return { matches: false, addEventListener() {} }; },
+    addEventListener() {},
+    dispatchEvent() {},
+    setTimeout() { return 1; },
+    clearTimeout() {},
+    requestAnimationFrame(fn) { fn(); return 1; },
+    EventSource: undefined,
+    location: { href: "http://127.0.0.1:8766/", origin: "http://127.0.0.1:8766", protocol: "http:" },
+    navigator: { clipboard: { writeText: async () => {} } },
+    Notification: undefined,
+    crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000000" },
+    __v071Events: [],
+    __v071SyncWorkbenchCalls: 0,
+  };
+  win.window = win;
+  const doc = {
+    body,
+    documentElement: makeEl("html", "html"),
+    head: makeEl("head", "head"),
+    activeElement: null,
+    getElementById(id) { return getEl(id); },
+    querySelector(selector) {
+      if (selector === ".workbench-v3") return body;
+      if (selector === ".v4-shell") return getEl("teamup-workbench");
+      if (selector === ".todos-split") return getEl("todos-split");
+      return null;
+    },
+    querySelectorAll() { return []; },
+    createElement(tag) { return makeEl("", tag); },
+    createElementNS(_namespace, tag) { return makeEl("", tag); },
+    createTextNode(text) { return { textContent: String(text) }; },
+    addEventListener() {},
+  };
+  const ctx = vm.createContext({
+    window: win,
+    document: doc,
+    localStorage: win.localStorage,
+    navigator: win.navigator,
+    location: win.location,
+    fetch: (...args) => fetchImpl(...args),
+    setTimeout: win.setTimeout,
+    clearTimeout: win.clearTimeout,
+    requestAnimationFrame: win.requestAnimationFrame,
+    Event: class Event { constructor(type) { this.type = type; } },
+    AbortSignal: globalThis.AbortSignal,
+    AbortController: globalThis.AbortController,
+    URLSearchParams,
+    console, Map, Set, Date, Math, JSON, Array, Object, Number, String, Boolean, RegExp, Promise, Error,
+    encodeURIComponent, decodeURIComponent,
+  });
+
+  vm.runInContext(sseSrc, ctx, { filename: "workbench-sse.js" });
+  if (maxBufferOverride !== undefined) {
+    const sseApi = vm.runInContext("globalThis.TeamUpSseWatermark", ctx);
+    const originalFactory = sseApi.createSseWatermarkGate;
+    sseApi.createSseWatermarkGate = (opts) => originalFactory({ ...(opts || {}), maxBuffer: maxBufferOverride });
+  }
+
+  const handleHook = "  function handleLiveChatEvent(ev, { advanceCursor = false, batchOpsStatus = false } = {}) {\n";
+  assert.ok(workbenchSrcRaw.includes(handleHook), "handleLiveChatEvent signature present");
+  let src = workbenchSrcRaw.replace(
+    handleHook,
+    handleHook + "    if (window.__v071Events) window.__v071Events.push(ev);\n",
+  );
+  const syncHook = "  async function syncWorkbench() {\n";
+  assert.ok(src.includes(syncHook), "syncWorkbench signature present");
+  src = src.replace(
+    syncHook,
+    syncHook + "    window.__v071SyncWorkbenchCalls = (window.__v071SyncWorkbenchCalls || 0) + 1;\n",
+  );
+  const closure = "\n})();";
+  const closureAt = src.lastIndexOf(closure);
+  assert.ok(closureAt > 0, "workbench IIFE closure found");
+  const exposeApi = `
+  window.__v071 = {
+    sseGate,
+    pollEventsOnce,
+    connectEventStream,
+    handleLiveChatEvent,
+    syncServerEpoch,
+    flushSseWatermark,
+    getLastEventSeq: () => lastEventSeq,
+    setLastEventSeq: (value) => { lastEventSeq = value; },
+    getLastServerEpoch: () => lastServerEpoch,
+    getEventsMode: () => eventsMode,
+    getEventSource: () => eventSource,
+    clearSeen: () => seenPostEventIds.clear(),
+    getSseFactoryName: () => sseGateFactory === createInlineSseWatermarkGate ? "inline" : "module",
+  };
+`;
+  src = src.slice(0, closureAt) + exposeApi + src.slice(closureAt);
+
+  vm.runInContext(src, ctx, { filename: "workbench.js" });
+  await flushTicks(20);
+  assert.ok(win.__v071, "workbench exposed test hook");
+  assert.strictEqual(win.__v071.getSseFactoryName(), "module");
+  return { ctx, win, api: win.__v071 };
+}
+"""
+
+
+def _run_node(test: unittest.TestCase, body: str, marker: str) -> None:
+    script = HARNESS + "\n" + body
+    proc = subprocess.run(
+        ["node", "-e", script, str(WORKBENCH), str(SSE_GATE)],
+        capture_output=True,
+        text=True,
+        timeout=40,
+    )
+    test.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+    test.assertIn(marker, proc.stdout)
+
+
+class SseFrontendFixesNodeTests(unittest.TestCase):
+    def test_mixed_workbench_sync_and_out_of_order_seq_no_loss(self) -> None:
+        _run_node(
+            self,
+            r"""
+(async () => {
+  let resolveHistory = null;
+  const historyGate = new Promise((resolve) => {
+    resolveHistory = () => resolve(makeResp({
+      ok: true,
+      serverEpoch: "ep-a",
+      events: [
+        { seq: 1, id: "hist-1", kind: "worker_progress", taskId: "TASK-NOPE", text: "h1" },
+        { seq: 2, id: "hist-2", kind: "worker_progress", taskId: "TASK-NOPE", text: "h2" },
+      ],
+      cursor: 2,
+      latestSeq: 2,
+      discussionStates: [],
+      fellBehind: false,
+    }));
+  });
+  const { win, api } = await bootWorkbench({
+    fetchImpl: async (url) => {
+      const target = String(url || "");
+      if (target.startsWith("/api/events?since=")) return await historyGate;
+      if (target.includes("/api/projects")) return makeResp({ ok: true, projects: [], taskStates: {} });
+      return makeResp({ ok: true, messages: [], events: [], hosts: [], models: {}, drafts: [] });
+    },
+  });
+  const FakeEventSource = makeFakeEventSource();
+  win.EventSource = FakeEventSource;
+  win.__v071Events.length = 0;
+  win.__v071SyncWorkbenchCalls = 0;
+
+  api.connectEventStream();
+  assert.strictEqual(FakeEventSource.instances.length, 1, "one SSE connection");
+  const es = FakeEventSource.instances[0];
+  assert.strictEqual(api.sseGate.syncing, true, "history sync buffers live events");
+
+  es.emit("worker_progress", { seq: 5, id: "sse-5", kind: "worker_progress", taskId: "TASK-NOPE", text: "live 5" });
+  es.emit("workbench_sync", { id: "sync-1", kind: "workbench_sync" });
+  es.emit("worker_progress", { seq: 2, id: "sse-2", kind: "worker_progress", taskId: "TASK-NOPE", text: "dup 2" });
+  es.emit("worker_progress", { seq: 4, id: "sse-4", kind: "worker_progress", taskId: "TASK-NOPE", text: "live 4" });
+  es.emit("worker_progress", { seq: 3, id: "sse-3", kind: "worker_progress", taskId: "TASK-NOPE", text: "live 3" });
+  es.emit("workbench_sync", { id: "sync-1", kind: "workbench_sync" });
+  es.emit("workbench_sync", { id: "sync-2", kind: "workbench_sync" });
+  assert.strictEqual(win.__v071Events.length, 0, "mixed buffer holds all live frames");
+
+  resolveHistory();
+  await flushTicks(50);
+
+  const seqs = win.__v071Events.filter((ev) => Number.isInteger(ev.seq)).map((ev) => ev.seq);
+  assert.deepStrictEqual(seqs, [1, 2, 3, 4, 5], "sequenced frames delivered in order without loss");
+  const syncIds = win.__v071Events.filter((ev) => ev.kind === "workbench_sync").map((ev) => ev.id);
+  assert.deepStrictEqual(syncIds, ["sync-1", "sync-2"], "unsequenced frames deduped by id in arrival order");
+  assert.strictEqual(api.getLastEventSeq(), 5);
+  assert.strictEqual(api.sseGate.watermark, 5);
+  assert.strictEqual(api.sseGate.syncing, false);
+  console.log("V071_SSE_MIXED_OK");
+})().then(() => console.log("DONE"), (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+""",
+            "V071_SSE_MIXED_OK",
+        )
+
+    def test_max_buffer_cap_and_overflow_triggers_bounded_resync(self) -> None:
+        _run_node(
+            self,
+            r"""
+(async () => {
+  let resolveHistory = null;
+  const historyGate = new Promise((resolve) => {
+    resolveHistory = () => resolve(makeResp({
+      ok: true,
+      serverEpoch: "ep-a",
+      events: [
+        { seq: 1, id: "hist-1", kind: "worker_progress", taskId: "TASK-NOPE", text: "h1" },
+        { seq: 2, id: "hist-2", kind: "worker_progress", taskId: "TASK-NOPE", text: "h2" },
+      ],
+      cursor: 2,
+      latestSeq: 2,
+      discussionStates: [],
+      fellBehind: false,
+    }));
+  });
+  const eventUrls = [];
+  const { win, api } = await bootWorkbench({
+    maxBufferOverride: 3,
+    fetchImpl: async (url) => {
+      const target = String(url || "");
+      if (target.startsWith("/api/events?since=")) {
+        eventUrls.push(target);
+        if (eventUrls.length === 1) return await historyGate;
+        return makeResp({
+          ok: true,
+          serverEpoch: "ep-a",
+          events: [
+            { seq: 13, id: "replay-13", kind: "worker_progress", taskId: "TASK-NOPE", text: "r13" },
+            { seq: 14, id: "replay-14", kind: "worker_progress", taskId: "TASK-NOPE", text: "r14" },
+          ],
+          cursor: 14,
+          latestSeq: 14,
+          discussionStates: [],
+          fellBehind: false,
+        });
+      }
+      if (target.includes("/api/projects")) return makeResp({ ok: true, projects: [], taskStates: {} });
+      return makeResp({ ok: true, messages: [], events: [], hosts: [], models: {}, drafts: [] });
+    },
+  });
+  const FakeEventSource = makeFakeEventSource();
+  win.EventSource = FakeEventSource;
+  win.__v071Events.length = 0;
+  win.__v071SyncWorkbenchCalls = 0;
+
+  api.connectEventStream();
+  const es = FakeEventSource.instances[0];
+  es.emit("open", {});
+  for (const seq of [10, 11, 12, 13, 14]) {
+    es.emit("worker_progress", { seq, id: `sse-${seq}`, kind: "worker_progress", taskId: "TASK-NOPE", text: `live ${seq}` });
+  }
+  assert.strictEqual(api.sseGate.buffer.length, 3, "maxBuffer is a hard cap");
+  assert.strictEqual(api.sseGate.overflow, true, "exceeding maxBuffer marks overflow");
+
+  resolveHistory();
+  await flushTicks(80);
+
+  const seqs = win.__v071Events.filter((ev) => Number.isInteger(ev.seq)).map((ev) => ev.seq);
+  assert.deepStrictEqual(seqs, [1, 2, 10, 11, 12, 13, 14], "overflow resync recovers dropped frames");
+  assert.ok(win.__v071SyncWorkbenchCalls >= 1, "overflow triggers syncWorkbench");
+  assert.ok(eventUrls.length >= 2, "overflow triggers fallback pollEventsOnce");
+  assert.ok(eventUrls.length <= 3, `overflow resync must be bounded: ${eventUrls.join(",")}`);
+  assert.strictEqual(api.sseGate.syncing, false);
+  console.log("V071_SSE_OVERFLOW_OK");
+})().then(() => console.log("DONE"), (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+""",
+            "V071_SSE_OVERFLOW_OK",
+        )
+
+    def test_http_epoch_switch_reconnects_event_source_at_zero_cursor(self) -> None:
+        _run_node(
+            self,
+            r"""
+(async () => {
+  let initialHistoryServed = false;
+  let switchResponseServed = false;
+  const { win, api } = await bootWorkbench({
+    fetchImpl: async (url) => {
+      const target = String(url || "");
+      if (target.startsWith("/api/events?since=")) {
+        if (!initialHistoryServed) {
+          initialHistoryServed = true;
+          return makeResp({
+            ok: true,
+            serverEpoch: "ep-a",
+            events: [
+              { seq: 4, id: "a4", kind: "worker_progress", taskId: "TASK-NOPE", text: "a4" },
+              { seq: 5, id: "a5", kind: "worker_progress", taskId: "TASK-NOPE", text: "a5" },
+            ],
+            cursor: 5,
+            latestSeq: 5,
+            discussionStates: [],
+            fellBehind: false,
+          });
+        }
+        if (!switchResponseServed && target === "/api/events?since=5") {
+          switchResponseServed = true;
+          return makeResp({
+            ok: true,
+            serverEpoch: "ep-b",
+            events: [],
+            cursor: 0,
+            latestSeq: 0,
+            discussionStates: [],
+            fellBehind: false,
+          });
+        }
+        return makeResp({
+          ok: true,
+          serverEpoch: "ep-b",
+          events: [
+            { seq: 1, id: "b1", kind: "worker_progress", taskId: "TASK-NOPE", text: "b1" },
+            { seq: 2, id: "b2", kind: "worker_progress", taskId: "TASK-NOPE", text: "b2" },
+          ],
+          cursor: 2,
+          latestSeq: 2,
+          discussionStates: [],
+          fellBehind: false,
+        });
+      }
+      if (target.includes("/api/projects")) return makeResp({ ok: true, projects: [], taskStates: {} });
+      return makeResp({ ok: true, messages: [], events: [], hosts: [], models: {}, drafts: [] });
+    },
+  });
+  const FakeEventSource = makeFakeEventSource();
+  win.EventSource = FakeEventSource;
+  win.__v071Events.length = 0;
+
+  api.connectEventStream();
+  const es0 = FakeEventSource.instances[0];
+  es0.emit("open", {});
+  await flushTicks(20);
+  assert.strictEqual(api.getLastEventSeq(), 5);
+  assert.strictEqual(api.sseGate.watermark, 5);
+
+  await api.pollEventsOnce();
+  await flushTicks(60);
+
+  assert.strictEqual(FakeEventSource.instances.length, 2, "epoch change must establish a fresh EventSource");
+  const es1 = FakeEventSource.instances[1];
+  assert.strictEqual(es0.closed, true, "old EventSource with stale since cursor is closed");
+  assert.strictEqual(es1.url, "/api/events?stream=1", "reconnected stream resets since cursor");
+  const seqs = win.__v071Events.filter((ev) => Number.isInteger(ev.seq)).map((ev) => ev.seq);
+  assert.deepStrictEqual(seqs, [4, 5, 1, 2], "new epoch history is delivered after reconnect");
+  assert.strictEqual(api.getLastEventSeq(), 2);
+  assert.strictEqual(api.sseGate.watermark, 2);
+  assert.strictEqual(api.sseGate.syncing, false);
+  console.log("V071_SSE_EPOCH_OK");
+})().then(() => console.log("DONE"), (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+""",
+            "V071_SSE_EPOCH_OK",
+        )
+
+    def test_overlapping_polls_do_not_lose_pending_ops_refresh(self) -> None:
+        _run_node(
+            self,
+            r"""
+(async () => {
+  let opsStatusCalls = 0;
+  let eventCall = 0;
+  let resolveB2 = null;
+  let resolveA = null;
+  let b2StartedResolve = null;
+  const b2Started = new Promise((resolve) => { b2StartedResolve = resolve; });
+  const { api } = await bootWorkbench({
+    fetchImpl: async (url) => {
+      const target = String(url || "");
+      if (target === "/api/ops/status") {
+        opsStatusCalls += 1;
+        return makeResp({ ok: true });
+      }
+      if (target.startsWith("/api/events?since=")) {
+        eventCall += 1;
+        if (eventCall === 1) {
+          return makeResp({
+            ok: true,
+            serverEpoch: "ep-a",
+            events: [
+              { seq: 1, id: "approval-1", kind: "approval_decided", meta: { outcome: "approved" }, text: "approve" },
+            ],
+            cursor: 1,
+            latestSeq: 2,
+            discussionStates: [],
+            fellBehind: false,
+          });
+        }
+        if (eventCall === 2) {
+          b2StartedResolve();
+          return await new Promise((resolve) => { resolveB2 = resolve; });
+        }
+        if (eventCall === 3) {
+          return await new Promise((resolve) => { resolveA = resolve; });
+        }
+        return makeResp({
+          ok: true,
+          serverEpoch: "ep-a",
+          events: [],
+          cursor: 1,
+          latestSeq: 2,
+          discussionStates: [],
+          fellBehind: false,
+        });
+      }
+      if (target.includes("/api/projects")) return makeResp({ ok: true, projects: [], taskStates: {} });
+      return makeResp({ ok: true, messages: [], events: [], hosts: [], models: {}, drafts: [] });
+    },
+  });
+  opsStatusCalls = 0;
+
+  const pollB = api.pollEventsOnce();
+  await b2Started;
+  const pollA = api.pollEventsOnce();
+  await flushTicks(5);
+  resolveB2(makeResp({
+    ok: true,
+    serverEpoch: "ep-a",
+    events: [],
+    cursor: 1,
+    latestSeq: 2,
+    discussionStates: [],
+    fellBehind: false,
+  }));
+  await pollB;
+  await flushTicks(15);
+  assert.strictEqual(opsStatusCalls, 1, "overlapping poll must not clear pending loadOpsStatus refresh");
+  resolveA(makeResp({
+    ok: true,
+    serverEpoch: "ep-a",
+    events: [],
+    cursor: 1,
+    latestSeq: 2,
+    discussionStates: [],
+    fellBehind: false,
+  }));
+  await pollA;
+  await flushTicks(10);
+  assert.strictEqual(opsStatusCalls, 1, "ops status refresh stays single-shot");
+  console.log("V071_SSE_OVERLAP_OK");
+})().then(() => console.log("DONE"), (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+""",
+            "V071_SSE_OVERLAP_OK",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

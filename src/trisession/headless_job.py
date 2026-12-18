@@ -44,11 +44,14 @@ except Exception:  # pragma: no cover - trisession stays importable standalone w
             mono_fn=None,
             jump_threshold_sec=DEFAULT_WAKE_JUMP_THRESHOLD_SEC,
             grace_sec=WAKE_GRACE_SEC,
+            max_total_grace_sec=WAKE_GRACE_SEC * 2,
         ):
             self._wall_fn = wall_fn if wall_fn is not None else (lambda: time.time())
             self._mono_fn = mono_fn if mono_fn is not None else (lambda: time.monotonic())
             self._jump_threshold_sec = float(jump_threshold_sec)
             self._grace_sec = float(grace_sec)
+            self.max_total_grace_sec = max(0.0, float(max_total_grace_sec))
+            self.total_grace_granted = 0.0
             self._last_wall: float | None = None
             self._last_mono: float | None = None
             self._grace_until = float("-inf")
@@ -73,7 +76,13 @@ except Exception:  # pragma: no cover - trisession stays importable standalone w
                 if wall_delta >= threshold:
                     jumped = True
             if jumped:
-                self._grace_until = now_mono + self._grace_sec
+                base = max(now_mono, self._grace_until)
+                requested = max(0.0, now_mono + self._grace_sec - base)
+                remaining_budget = max(0.0, self.max_total_grace_sec - self.total_grace_granted)
+                granted = min(requested, remaining_budget)
+                if granted > 0.0:
+                    self._grace_until = base + granted
+                    self.total_grace_granted += granted
             return jumped
 
         def in_wake_grace(self, now_mono=None) -> bool:
@@ -113,6 +122,36 @@ def _in_wake_grace(detector, now_mono: float | None = None) -> bool:
             return bool(detector.in_wake_grace())
     except Exception:
         return False
+
+
+def _wake_total_grace_granted(detector) -> float:
+    if detector is None:
+        return 0.0
+    try:
+        raw = getattr(detector, "total_grace_granted", None)
+    except Exception:
+        raw = None
+    if raw is not None:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(value) or value < 0.0:
+            return 0.0
+        return value
+    try:
+        return WAKE_GRACE_SEC if _in_wake_grace(detector) else 0.0
+    except Exception:
+        return 0.0
+
+
+def _wake_hard_deadline_reached(
+    now: float,
+    hard_deadline: float,
+    effective_hard_deadline: float,
+    in_wake_grace: bool,
+) -> bool:
+    return now >= effective_hard_deadline or (now >= hard_deadline and not in_wake_grace)
 
 
 class JobLaunchUnstarted(OSError):
@@ -930,15 +969,31 @@ def _run_headless_process_posix(
         waiting_bg_since: float | None = None
         poll_interval = 0.1
         wake_detector = _make_wake_detector()
+        effective_hard_deadline = hard_deadline
 
         while True:
             now_top = time.monotonic()
+            wake_jump_top = _wake_observe(
+                wake_detector, max_expected_interval_sec=max(5.0, poll_interval * 5)
+            )
+            wake_total_grace = _wake_total_grace_granted(wake_detector)
+            effective_hard_deadline = hard_deadline + min(WAKE_GRACE_SEC, wake_total_grace)
             in_wake_grace = _in_wake_grace(wake_detector, now_top)
+            if wake_jump_top and in_wake_grace:
+                last_io_activity = now_top
+                last_fs_poll = now_top
+                waiting_bg_since = None
             remaining_sec = hard_deadline - now_top
-            if remaining_sec <= 0 and not in_wake_grace:
+            if _wake_hard_deadline_reached(
+                now_top, hard_deadline, effective_hard_deadline, in_wake_grace
+            ):
                 status = "timeout"
                 break
-            select_timeout = min(poll_interval, remaining_sec) if remaining_sec > 0 else poll_interval
+            if in_wake_grace:
+                select_bound = effective_hard_deadline - now_top
+            else:
+                select_bound = remaining_sec
+            select_timeout = min(poll_interval, select_bound) if select_bound > 0 else poll_interval
             events = sel.select(timeout=select_timeout)
             limit_hit = False
             for key, _ in events:
@@ -983,8 +1038,10 @@ def _run_headless_process_posix(
             wake_jump = _wake_observe(
                 wake_detector, max_expected_interval_sec=max(5.0, poll_interval * 5)
             )
-            in_wake_grace = bool(wake_jump or _in_wake_grace(wake_detector, now))
-            if wake_jump:
+            wake_total_grace = _wake_total_grace_granted(wake_detector)
+            effective_hard_deadline = hard_deadline + min(WAKE_GRACE_SEC, wake_total_grace)
+            in_wake_grace = _in_wake_grace(wake_detector, now)
+            if wake_jump and in_wake_grace:
                 last_io_activity = now
                 last_fs_poll = now
                 waiting_bg_since = None
@@ -1013,7 +1070,9 @@ def _run_headless_process_posix(
                 last_io_activity=last_io_activity,
                 is_waiting_background=is_waiting_background,
             )
-            if timed_out and not in_wake_grace:
+            if _wake_hard_deadline_reached(
+                now, hard_deadline, effective_hard_deadline, in_wake_grace
+            ) or (timed_out and not in_wake_grace):
                 status = "timeout"
                 break
             if proc.poll() is not None:
@@ -1040,8 +1099,10 @@ def _run_headless_process_posix(
                     is_waiting_background=is_waiting_background,
                 )
                 entered_grace = entered_grace or entered
-                in_wake_grace = bool(wake_jump or _in_wake_grace(wake_detector, now))
-                if timed_out and not in_wake_grace:
+                in_wake_grace = _in_wake_grace(wake_detector, now)
+                if _wake_hard_deadline_reached(
+                    now, hard_deadline, effective_hard_deadline, in_wake_grace
+                ) or (timed_out and not in_wake_grace):
                     status = "timeout"
                     break
 
@@ -1076,7 +1137,12 @@ def _run_headless_process_posix(
                 elif cancelled is not None and cancelled():
                     status = "cancelled"
                     break
-                elif time.monotonic() >= hard_deadline:
+                elif _wake_hard_deadline_reached(
+                    time.monotonic(),
+                    hard_deadline,
+                    effective_hard_deadline,
+                    _in_wake_grace(wake_detector),
+                ):
                     status = "timeout"
                     break
                 elif sweep_done:
@@ -1134,7 +1200,12 @@ def _run_headless_process_posix(
                     elif cancelled is not None and cancelled():
                         status = "cancelled"
                         break
-                    elif time.monotonic() >= hard_deadline and not _in_wake_grace(wake_detector):
+                    elif _wake_hard_deadline_reached(
+                        time.monotonic(),
+                        hard_deadline,
+                        effective_hard_deadline,
+                        _in_wake_grace(wake_detector),
+                    ):
                         status = "timeout"
                         break
                     elif sweep_done:
@@ -1281,6 +1352,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             waiting_bg_since: float | None = None
             poll_interval = 0.1
             wake_detector = _make_wake_detector()
+            effective_hard_deadline = hard_deadline
             while True:
                 wait = api.WaitForSingleObject(process.process, 100)
                 if readers:
@@ -1307,8 +1379,10 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                 wake_jump = _wake_observe(
                     wake_detector, max_expected_interval_sec=max(5.0, poll_interval * 5)
                 )
-                in_wake_grace = bool(wake_jump or _in_wake_grace(wake_detector, now))
-                if wake_jump:
+                wake_total_grace = _wake_total_grace_granted(wake_detector)
+                effective_hard_deadline = hard_deadline + min(WAKE_GRACE_SEC, wake_total_grace)
+                in_wake_grace = _in_wake_grace(wake_detector, now)
+                if wake_jump and in_wake_grace:
                     last_io_activity = now
                     last_cpu_activity = now
                     waiting_bg_since = None
@@ -1344,7 +1418,9 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                     last_cpu_activity=last_cpu_activity,
                     last_cpu_seconds=last_cpu_seconds,
                 )
-                if timed_out and not in_wake_grace:
+                if _wake_hard_deadline_reached(
+                    now, hard_deadline, effective_hard_deadline, in_wake_grace
+                ) or (timed_out and not in_wake_grace):
                     status = "timeout"
                     break
                 if change_watch and not prepolled_change:

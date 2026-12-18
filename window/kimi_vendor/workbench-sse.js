@@ -67,8 +67,11 @@
     function onSseEvent(ev, deliver) {
       if (!ev || typeof ev !== "object") return;
       if (syncing) {
+        if (buffer.length >= maxBuffer) {
+          overflow = true;
+          return;
+        }
         buffer.push(ev);
-        if (buffer.length > maxBuffer) overflow = true;
         return;
       }
       deliverDirect(ev, deliver);
@@ -79,12 +82,15 @@
         watermark = historySeq;
       }
       syncing = false;
+      const overflowed = overflow;
+      overflow = false;
       const buffered = buffer;
       buffer = [];
       let droppedCount = 0;
       let drainedCount = 0;
 
-      const candidates = [];
+      const sequenced = [];
+      const unsequenced = [];
       for (const ev of buffered) {
         if (!ev || typeof ev !== "object") {
           droppedCount += 1;
@@ -95,7 +101,7 @@
             droppedCount += 1;
             continue;
           }
-          candidates.push(ev);
+          sequenced.push(ev);
           continue;
         }
         const key = eventIdOf(ev);
@@ -103,26 +109,22 @@
           droppedCount += 1;
           continue;
         }
-        candidates.push(ev);
+        unsequenced.push(ev);
       }
 
-      const allSequenced = candidates.length > 0 && candidates.every(hasIntegerSeq);
-      if (allSequenced) {
-        candidates.sort((a, b) => a.seq - b.seq);
-      }
-
-      for (const ev of candidates) {
-        if (hasIntegerSeq(ev)) {
-          if (ev.seq <= watermark) {
-            droppedCount += 1;
-            continue;
-          }
-          watermark = ev.seq;
-          markSeen(eventIdOf(ev));
-          drainedCount += 1;
-          if (typeof deliver === "function") deliver(ev);
+      sequenced.sort((a, b) => a.seq - b.seq);
+      for (const ev of sequenced) {
+        if (ev.seq <= watermark) {
+          droppedCount += 1;
           continue;
         }
+        watermark = ev.seq;
+        markSeen(eventIdOf(ev));
+        drainedCount += 1;
+        if (typeof deliver === "function") deliver(ev);
+      }
+
+      for (const ev of unsequenced) {
         const key = eventIdOf(ev);
         if (key && seenIds.has(key)) {
           droppedCount += 1;
@@ -133,7 +135,7 @@
         if (typeof deliver === "function") deliver(ev);
       }
 
-      return { watermark, drainedCount, droppedCount, overflow };
+      return { watermark, drainedCount, droppedCount, overflow: overflowed };
     }
 
     function resetForEpochChange() {

@@ -1,6 +1,7 @@
 """Tests for v0.7.1 E5: KeepAwakeController and WakeJumpDetector wake grace."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import subprocess
@@ -79,13 +80,17 @@ class _FakeCaffeinate:
         self.terminated = 0
         self.waited = 0
         self.killed = 0
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
 
     def terminate(self):
         self.terminated += 1
 
     def wait(self, timeout=None):
         self.waited += 1
-        return 0
+        return 0 if self.returncode is None else self.returncode
 
     def kill(self):
         self.killed += 1
@@ -332,6 +337,51 @@ class KeepAwakeWindowsTests(unittest.TestCase):
         idle.close()
         self.assertFalse(idle.status()["active"])
 
+    def test_default_windows_set_state_propagates_zero_return(self):
+        class _FakeSetState:
+            def __init__(self, result):
+                self.result = result
+                self.calls = []
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, flags):
+                self.calls.append(flags)
+                return self.result
+
+        class _FakeKernel32:
+            def __init__(self, result):
+                self.SetThreadExecutionState = _FakeSetState(result)
+
+        for result, expected in ((0, False), (1, True), (0x80000000, True)):
+            with self.subTest(result=result):
+                fake_kernel = _FakeKernel32(result)
+                with patch.object(
+                    keep_awake_mod.ctypes, "WinDLL", create=True, return_value=fake_kernel
+                ):
+                    self.assertIs(keep_awake_mod._default_windows_set_state(0x80000001), expected)
+                self.assertEqual(fake_kernel.SetThreadExecutionState.calls, [0x80000001])
+
+    def test_windows_zero_set_state_does_not_mark_active(self):
+        recorder = _StateRecorder(result=0)
+        ctrl = KeepAwakeController(
+            platform_name="nt",
+            ac_power_fn=lambda: True,
+            windows_set_state_fn=recorder,
+            poll_interval_sec=0.02,
+        )
+        self.addCleanup(ctrl.close)
+        self.assertFalse(ctrl.set_active(True))
+        self.assertFalse(ctrl.status()["active"])
+        self.assertTrue(_wait_until(lambda: len(recorder.snapshot()) >= 1))
+        self.assertEqual(recorder.snapshot()[0][0], _ES_CONTINUOUS | _ES_SYSTEM_REQUIRED)
+        self.assertEqual([c[0] for c in recorder.snapshot()], [_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED])
+
+        recorder.result = 1
+        self.assertTrue(_wait_until(lambda: ctrl.status()["active"]))
+        self.assertTrue(_wait_until(lambda: len(recorder.snapshot()) >= 2))
+        self.assertEqual(recorder.snapshot()[-1][0], _ES_CONTINUOUS | _ES_SYSTEM_REQUIRED)
+
     def test_disabled_or_unsupported_set_active_is_noop(self):
         recorder = _StateRecorder()
         ctrl = KeepAwakeController(
@@ -396,6 +446,32 @@ class KeepAwakeMacTests(unittest.TestCase):
         self.assertEqual(len(spawner.calls), 2)
         self.assertFalse(ctrl.status()["active"])
         self.assertFalse(ctrl.set_active(True))
+
+    def test_caffeinate_unexpected_exit_is_reaped_and_respawned(self):
+        spawner = _CaffeinateSpawner()
+        ctrl = KeepAwakeController(
+            platform_name="darwin",
+            ac_power_fn=lambda: True,
+            caffeinate_spawner=spawner,
+            poll_interval_sec=0.02,
+        )
+        self.addCleanup(ctrl.close)
+        self.assertTrue(ctrl.set_active(True))
+        self.assertEqual(len(spawner.procs), 1)
+        first = spawner.procs[0]
+
+        first.returncode = 0
+        self.assertTrue(_wait_until(lambda: len(spawner.procs) == 2))
+        self.assertGreaterEqual(first.terminated, 1)
+        self.assertGreaterEqual(first.waited, 1)
+        self.assertTrue(ctrl.status()["active"])
+        second = spawner.procs[1]
+        self.assertEqual(second.terminated, 0)
+
+        second.returncode = -9
+        self.assertTrue(_wait_until(lambda: len(spawner.procs) == 3))
+        self.assertGreaterEqual(second.terminated, 1)
+        self.assertTrue(ctrl.status()["active"])
 
     def test_caffeinate_battery_gate_and_spawn_failure(self):
         spawner = _CaffeinateSpawner()
@@ -541,6 +617,52 @@ class WakeJumpDetectorTests(unittest.TestCase):
         clocks2.mono += 25.0
         self.assertTrue(detector2.observe(max_expected_interval_sec=10.0))
 
+    def test_total_grace_budget_caps_repeated_jumps(self):
+        default_detector = WakeJumpDetector()
+        self.assertEqual(default_detector.max_total_grace_sec, WAKE_GRACE_SEC * 2)
+
+        clocks = _FakeClocks(wall=1000.0, mono=0.0)
+        detector = WakeJumpDetector(
+            wall_fn=clocks.wall_fn,
+            mono_fn=clocks.mono_fn,
+            jump_threshold_sec=15.0,
+            grace_sec=120.0,
+            max_total_grace_sec=200.0,
+        )
+        detector.observe()
+
+        clocks.wall += 300.0
+        self.assertTrue(detector.observe())
+        self.assertAlmostEqual(detector.total_grace_granted, 120.0)
+        self.assertEqual(detector.grace_remaining(), 120.0)
+
+        clocks.mono += 50.0
+        clocks.wall += 70.0
+        self.assertTrue(detector.observe())
+        self.assertAlmostEqual(detector.total_grace_granted, 170.0)
+        self.assertEqual(detector.grace_remaining(), 120.0)
+
+        clocks.mono += 50.0
+        clocks.wall += 70.0
+        self.assertTrue(detector.observe())
+        self.assertAlmostEqual(detector.total_grace_granted, 200.0)
+        self.assertAlmostEqual(detector.grace_remaining(), 100.0)
+
+        # Budget exhausted: further jumps must not extend _grace_until.
+        clocks.mono += 50.0
+        clocks.wall += 70.0
+        self.assertTrue(detector.observe())
+        self.assertAlmostEqual(detector.total_grace_granted, 200.0)
+        self.assertAlmostEqual(detector.grace_remaining(), 50.0)
+
+        for _ in range(5):
+            clocks.mono += 50.0
+            clocks.wall += 70.0
+            self.assertTrue(detector.observe())
+            self.assertAlmostEqual(detector.total_grace_granted, 200.0)
+        self.assertFalse(detector.in_wake_grace())
+        self.assertEqual(detector.grace_remaining(), 0.0)
+
 
 class _FakeHarnessWakeDetector:
     trigger_on_observe = 2
@@ -551,6 +673,7 @@ class _FakeHarnessWakeDetector:
         self.observed_intervals = []
         self.observe_count = 0
         self.triggered = False
+        self.total_grace_granted = 0.0
         _FakeHarnessWakeDetector.instances.append(self)
 
     def observe(self, *, max_expected_interval_sec=None):
@@ -559,6 +682,7 @@ class _FakeHarnessWakeDetector:
         if not self.triggered and self.observe_count >= _FakeHarnessWakeDetector.trigger_on_observe:
             self.triggered = True
             self.grace_until = time.monotonic() + 120.0
+            self.total_grace_granted += 120.0
             return True
         return False
 
@@ -613,6 +737,162 @@ class HeadlessWakeGraceIntegrationTests(unittest.TestCase):
             self.assertGreaterEqual(elapsed, 0.8)
             self.assertTrue(_FakeHarnessWakeDetector.instances)
             self.assertTrue(_FakeHarnessWakeDetector.instances[0].triggered)
+
+
+class _SleepSelector:
+    def register(self, fileobj, events, data=None):
+        pass
+
+    def unregister(self, fileobj):
+        pass
+
+    def select(self, timeout=None):
+        if timeout is not None and timeout > 0:
+            time.sleep(min(float(timeout), 0.02))
+        return []
+
+    def close(self):
+        pass
+
+
+class _ScriptedPollProc:
+    def __init__(self, pid, exit_after=None):
+        self.pid = pid
+        self.stdout = None
+        self.stderr = None
+        self.returncode = None
+        self.terminated = 0
+        self.killed = 0
+        self.waited = 0
+        self._exit_at = None if exit_after is None else time.monotonic() + exit_after
+
+    def poll(self):
+        if (
+            self.returncode is None
+            and self._exit_at is not None
+            and time.monotonic() >= self._exit_at
+        ):
+            self.returncode = 0
+        return self.returncode
+
+    def terminate(self):
+        self.terminated += 1
+        if self.returncode is None:
+            self.returncode = 1
+
+    def kill(self):
+        self.killed += 1
+        if self.returncode is None:
+            self.returncode = 1
+
+    def wait(self, timeout=None):
+        self.waited += 1
+        return self.returncode if self.returncode is not None else 1
+
+
+class _TopObserveWakeDetector:
+    def __init__(self):
+        self.observe_calls = 0
+        self.total_grace_granted = 0.0
+        self._active = False
+
+    def observe(self, *, max_expected_interval_sec=None):
+        self.observe_calls += 1
+        self.total_grace_granted = 120.0
+        self._active = True
+        return True
+
+    def in_wake_grace(self, now_mono=None):
+        return self._active
+
+    def grace_remaining(self, now_mono=None):
+        return 120.0 if self._active else 0.0
+
+
+class _AlwaysGraceWakeDetector:
+    def __init__(self, total_grace_granted):
+        self.total_grace_granted = float(total_grace_granted)
+        self.observe_calls = 0
+
+    def observe(self, *, max_expected_interval_sec=None):
+        self.observe_calls += 1
+        return True
+
+    def in_wake_grace(self, now_mono=None):
+        return True
+
+    def grace_remaining(self, now_mono=None):
+        return 120.0
+
+
+class HeadlessPosixWakeGraceTests(unittest.TestCase):
+    def _run_posix_fake(self, detector, *, timeout, proc_exit_after, patches=()):
+        with tempfile.TemporaryDirectory() as path:
+            proc = _ScriptedPollProc(pid=2_000_000_000, exit_after=proc_exit_after)
+
+            def _fake_stop(process, pgid):
+                if process.returncode is None:
+                    process.returncode = 1
+
+            stack = ExitStack()
+            try:
+                stack.enter_context(
+                    patch.object(headless_job.selectors, "DefaultSelector", return_value=_SleepSelector())
+                )
+                stack.enter_context(
+                    patch.object(headless_job.subprocess, "Popen", return_value=proc)
+                )
+                stack.enter_context(
+                    patch.object(headless_job, "_make_wake_detector", return_value=detector)
+                )
+                stack.enter_context(
+                    patch.object(headless_job, "_stop_posix_process_group", side_effect=_fake_stop)
+                )
+                for target, name, value in patches:
+                    stack.enter_context(patch.object(target, name, value))
+                result = headless_job._run_headless_process_posix(
+                    ["fake-posix-child"], Path(path), timeout=timeout, active_grace_seconds=0.0
+                )
+            finally:
+                stack.close()
+            return result
+
+    def test_posix_loop_top_observes_wake_before_hard_deadline_check(self):
+        detector = _TopObserveWakeDetector()
+        past = time.monotonic() - 0.05
+        result = self._run_posix_fake(
+            detector,
+            timeout=5.0,
+            proc_exit_after=0.05,
+            patches=(
+                (
+                    headless_job,
+                    "_compute_grace_deadlines",
+                    lambda loop_started, timeout, active_grace_seconds: (past, past),
+                ),
+            ),
+        )
+        self.assertGreaterEqual(detector.observe_calls, 1)
+        self.assertEqual(result.status, "exited", result)
+
+    def test_posix_effective_hard_deadline_bounded_cap_cannot_be_bypassed(self):
+        for total_grace, patched_wake_grace in ((9999.0, 0.25), (0.05, 120.0)):
+            with self.subTest(total_grace=total_grace, patched_wake_grace=patched_wake_grace):
+                detector = _AlwaysGraceWakeDetector(total_grace)
+                started = time.monotonic()
+                result = self._run_posix_fake(
+                    detector,
+                    timeout=0.15,
+                    proc_exit_after=2.0,
+                    patches=(
+                        (headless_job, "WAKE_GRACE_SEC", patched_wake_grace),
+                    ),
+                )
+                elapsed = time.monotonic() - started
+                self.assertEqual(result.status, "timeout", result)
+                self.assertGreaterEqual(elapsed, 0.12)
+                self.assertLess(elapsed, 1.5)
+                self.assertGreaterEqual(detector.observe_calls, 2)
 
 
 if __name__ == "__main__":
