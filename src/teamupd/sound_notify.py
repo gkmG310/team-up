@@ -5,16 +5,25 @@ Two semantic cues only:
 - ``attention``: human intervention required (run failed, strict approval pending,
   review blocked, turbo auto-accept conflict).
 
+On Windows the built-in system aliases are replaced by soft Team Up chord chimes
+synthesized in memory (pure stdlib, cached for the process lifetime) and played
+via ``PlaySound(SND_MEMORY)`` inside the notifier worker thread.
+
 Playback is strictly asynchronous: ``on_event`` only classifies, debounces, and
 signals a single daemon worker thread holding one latest-pending slot, so the
 SQLite event callback thread is never blocked and playback errors never escape.
 """
 from __future__ import annotations
 
+from functools import lru_cache
+import io
+import math
 import os
+import struct
 import threading
 import time
 from typing import Any, Callable, Mapping
+import wave
 
 try:  # pragma: no cover - only importable on Windows
     import winsound  # type: ignore[import-not-found]
@@ -26,6 +35,87 @@ SOUND_CATEGORIES = ("ready", "attention")
 _ENV_VAR = "TEAMUP_SOUND_NOTIFY"
 _DISABLED_VALUES = frozenset({"0", "false", "off", "no"})
 _DUE_EPSILON_SEC = 1e-9
+
+_CHIME_SAMPLE_RATE = 22050
+_CHIME_SAMPLE_WIDTH = 2
+_CHIME_CHANNELS = 1
+_CHIME_ATTACK_SEC = 0.008
+_CHIME_RELEASE_SEC = 0.015
+_CHIME_PEAK_LIMIT = 0.98
+
+
+@lru_cache(maxsize=4)
+def _synthesize_chime_wav(category: str) -> bytes:
+    """Synthesize a soft xylophone/chime WAV cue in memory and cache it per process."""
+    if category not in SOUND_CATEGORIES:
+        return _synthesize_chime_wav("attention")
+    if category == "ready":
+        # Bright ascending C-major arpeggio: C5 -> E5 -> G5, slight overlap.
+        notes = ((523.25, 0.0), (659.25, 0.11), (783.99, 0.22))
+        note_duration = 0.30
+        total_duration = 0.52
+        decay_tau = 0.10
+        target_peak = 0.28
+    else:
+        # Warm two-beat descending reminder: D5 -> A4 with a clear separation.
+        notes = ((587.33, 0.0), (440.00, 0.26))
+        note_duration = 0.22
+        total_duration = 0.48
+        decay_tau = 0.085
+        target_peak = 0.32
+    frame_count = int(round(total_duration * _CHIME_SAMPLE_RATE))
+    raw: list[float] = [0.0] * frame_count
+    for freq, start in notes:
+        start_idx = int(round(start * _CHIME_SAMPLE_RATE))
+        note_frames = int(round(note_duration * _CHIME_SAMPLE_RATE))
+        attack_frames = max(1, int(round(_CHIME_ATTACK_SEC * _CHIME_SAMPLE_RATE)))
+        release_frames = max(1, int(round(_CHIME_RELEASE_SEC * _CHIME_SAMPLE_RATE)))
+        for offset in range(note_frames):
+            idx = start_idx + offset
+            if idx >= frame_count:
+                break
+            t = offset / _CHIME_SAMPLE_RATE
+            if offset < attack_frames:
+                attack = 0.5 - 0.5 * math.cos(math.pi * offset / attack_frames)
+            else:
+                attack = 1.0
+            decay = math.exp(-t / decay_tau)
+            remaining = note_frames - offset
+            if remaining < release_frames:
+                release = 0.5 - 0.5 * math.cos(math.pi * remaining / release_frames)
+            else:
+                release = 1.0
+            phase = 2.0 * math.pi * freq * t
+            # Fundamental plus soft 2nd/3rd overtones: xylophone-like chime timbre.
+            tone = (
+                math.sin(phase)
+                + 0.22 * math.sin(2.0 * phase)
+                + 0.06 * math.sin(3.0 * phase)
+            )
+            raw[idx] += tone * attack * decay * release
+    peak = max((abs(v) for v in raw), default=0.0)
+    scale = (target_peak / peak) if peak > 0.0 else 0.0
+    pcm = bytearray()
+    for value in raw:
+        sample = value * scale
+        # Hard-limit before quantization so the waveform can never clip.
+        if sample > _CHIME_PEAK_LIMIT:
+            sample = _CHIME_PEAK_LIMIT
+        elif sample < -_CHIME_PEAK_LIMIT:
+            sample = -_CHIME_PEAK_LIMIT
+        int_sample = int(round(sample * 32767.0))
+        if int_sample > 32767:
+            int_sample = 32767
+        elif int_sample < -32768:
+            int_sample = -32768
+        pcm.extend(struct.pack("<h", int_sample))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(_CHIME_CHANNELS)
+        wav.setsampwidth(_CHIME_SAMPLE_WIDTH)
+        wav.setframerate(_CHIME_SAMPLE_RATE)
+        wav.writeframes(bytes(pcm))
+    return buf.getvalue()
 
 
 def _env_enabled(env: Mapping[str, str] | None) -> bool:
@@ -74,7 +164,7 @@ def _event_task_key(ev: dict[str, Any]) -> str:
 
 
 def _play_windows(category: str) -> None:
-    """Play a built-in Windows system sound asynchronously; fall back to MessageBeep."""
+    """Play the cached Team Up chime from memory; fall back to MessageBeep."""
     mod = winsound
     if mod is None:
         try:  # pragma: no cover - defensive fallback
@@ -84,12 +174,15 @@ def _play_windows(category: str) -> None:
         except Exception:
             return
     if category == "ready":
-        alias, fallback_attr = "SystemAsterisk", "MB_ICONASTERISK"
+        fallback_attr = "MB_ICONASTERISK"
     else:
-        alias, fallback_attr = "SystemExclamation", "MB_ICONEXCLAMATION"
+        fallback_attr = "MB_ICONEXCLAMATION"
     try:
-        flags = int(mod.SND_ALIAS) | int(mod.SND_ASYNC) | int(mod.SND_NODEFAULT)
-        mod.PlaySound(alias, flags)
+        wav_bytes = _synthesize_chime_wav(category)
+        # Synchronous memory playback runs inside the notifier worker thread; never pass
+        # SND_ASYNC so the Win32 buffer pointer cannot dangle or truncate overlapping notes.
+        flags = int(mod.SND_MEMORY) | int(mod.SND_NODEFAULT)
+        mod.PlaySound(wav_bytes, flags)
     except Exception:
         try:
             fallback = getattr(mod, fallback_attr, getattr(mod, "MB_OK", 0))

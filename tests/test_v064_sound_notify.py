@@ -12,6 +12,7 @@ Covers:
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+import wave
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
@@ -807,6 +809,7 @@ class StoreAppWiringTests(unittest.TestCase):
 
 class _FakeWinsound:
     SND_ALIAS = 0x00010000
+    SND_MEMORY = 0x0004
     SND_ASYNC = 0x0001
     SND_NODEFAULT = 0x0002
     MB_ICONASTERISK = 0x00000040
@@ -815,11 +818,11 @@ class _FakeWinsound:
 
     def __init__(self, *, fail_play: bool = False) -> None:
         self.fail_play = fail_play
-        self.play_calls: list[tuple[str, int]] = []
+        self.play_calls: list[tuple[bytes, int]] = []
         self.beeps: list[int] = []
 
-    def PlaySound(self, alias: str, flags: int) -> None:
-        self.play_calls.append((alias, flags))
+    def PlaySound(self, payload: bytes, flags: int) -> None:
+        self.play_calls.append((payload, flags))
         if self.fail_play:
             raise RuntimeError("PlaySound failed")
 
@@ -828,15 +831,49 @@ class _FakeWinsound:
 
 
 class WindowsWinsoundTests(unittest.TestCase):
-    def test_play_sound_flags_and_aliases(self) -> None:
+    def _assert_valid_chime(self, payload: bytes, *, min_sec: float, max_sec: float) -> None:
+        self.assertIsInstance(payload, bytes)
+        with wave.open(io.BytesIO(payload), "rb") as wav:
+            self.assertEqual(wav.getnchannels(), 1)
+            self.assertEqual(wav.getsampwidth(), 2)
+            self.assertEqual(wav.getframerate(), 22050)
+            duration = wav.getnframes() / wav.getframerate()
+        self.assertGreaterEqual(duration, min_sec)
+        self.assertLessEqual(duration, max_sec)
+
+    def test_play_sound_memory_flags_and_chime_payloads(self) -> None:
         fake = _FakeWinsound()
         with patch.object(sound_notify_mod, "winsound", fake):
             sound_notify_mod._play_windows("ready")
             sound_notify_mod._play_windows("attention")
-        expected_flags = fake.SND_ALIAS | fake.SND_ASYNC | fake.SND_NODEFAULT
+            sound_notify_mod._play_windows("ready")
+        expected_flags = fake.SND_MEMORY | fake.SND_NODEFAULT
+        self.assertEqual(len(fake.play_calls), 3)
+        ready_payload, ready_flags = fake.play_calls[0]
+        attention_payload, attention_flags = fake.play_calls[1]
+        cached_ready_payload, cached_ready_flags = fake.play_calls[2]
+        for flags in (ready_flags, attention_flags, cached_ready_flags):
+            self.assertEqual(flags, expected_flags)
+            self.assertFalse(flags & fake.SND_ALIAS)
+            self.assertFalse(flags & fake.SND_ASYNC)
+        self._assert_valid_chime(ready_payload, min_sec=0.4, max_sec=0.7)
+        self._assert_valid_chime(attention_payload, min_sec=0.35, max_sec=0.65)
+        self.assertNotEqual(ready_payload, attention_payload)
+        # Repeated playback reuses the exact cached bytes object (stable memory pointer).
+        self.assertIs(cached_ready_payload, ready_payload)
+        self.assertEqual(fake.beeps, [])
+
+    def test_unknown_category_falls_back_to_attention_chime(self) -> None:
+        fake = _FakeWinsound()
+        with patch.object(sound_notify_mod, "winsound", fake):
+            sound_notify_mod._play_windows("attention")
+            sound_notify_mod._play_windows("unknown-category")
+        self.assertEqual(len(fake.play_calls), 2)
+        self.assertEqual(fake.play_calls[0][0], fake.play_calls[1][0])
+        self.assertIs(fake.play_calls[0][0], fake.play_calls[1][0])
         self.assertEqual(
-            fake.play_calls,
-            [("SystemAsterisk", expected_flags), ("SystemExclamation", expected_flags)],
+            fake.play_calls[1][1],
+            fake.SND_MEMORY | fake.SND_NODEFAULT,
         )
         self.assertEqual(fake.beeps, [])
 
@@ -846,6 +883,9 @@ class WindowsWinsoundTests(unittest.TestCase):
             sound_notify_mod._play_windows("ready")
             sound_notify_mod._play_windows("attention")
         self.assertEqual(len(fake.play_calls), 2)
+        for payload, flags in fake.play_calls:
+            self.assertIsInstance(payload, bytes)
+            self.assertEqual(flags, fake.SND_MEMORY | fake.SND_NODEFAULT)
         self.assertEqual(fake.beeps, [fake.MB_ICONASTERISK, fake.MB_ICONEXCLAMATION])
 
     def test_notifier_dispatch_through_winsound_player(self) -> None:
@@ -861,7 +901,9 @@ class WindowsWinsoundTests(unittest.TestCase):
             self.addCleanup(notifier.close)
             notifier.on_event({"kind": "workbench_sync", "taskId": "TASK-W", "meta": {"status": "ready_to_accept"}})
             self.assertTrue(_wait_until(lambda: len(fake.play_calls) == 1, timeout=2.0))
-        self.assertEqual(fake.play_calls[0][0], "SystemAsterisk")
+        payload, flags = fake.play_calls[0]
+        self.assertIs(payload, sound_notify_mod._synthesize_chime_wav("ready"))
+        self.assertEqual(flags, fake.SND_MEMORY | fake.SND_NODEFAULT)
 
     def test_default_windows_player_is_native(self) -> None:
         if os.name != "nt":
