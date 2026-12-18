@@ -1160,7 +1160,9 @@ def run(args, wb):
                                     ):
                                         state = st.get("state")
                                         rollback_active = bool(st.get("rollbackActive"))
-                                        if state == "rolled_back" or rollback_active:
+                                        if state == "reloading":
+                                            pass
+                                        elif state == "rolled_back" or rollback_active:
                                             return {
                                                 "ok": False, "reloaded": False, "rolledBack": True,
                                                 "code": "reload_rolled_back", "oldPid": old_pid,
@@ -1168,12 +1170,16 @@ def run(args, wb):
                                                 "deploymentId": st.get("deploymentId"),
                                                 "upgradeStatus": st,
                                             }
-                                        if state == "failed":
+                                        elif state == "failed":
                                             return {
                                                 "ok": False, "reloaded": False, "code": "reload_failed",
                                                 "reason": str(st.get("reason") or ""), "oldPid": old_pid,
                                             }
-                                        if state == "idle" and not rollback_active:
+                                        elif (
+                                            state == "idle"
+                                            and not rollback_active
+                                            and st.get("supervisedAccepted", True) is True
+                                        ):
                                             return {
                                                 "ok": True, "reloaded": True, "oldPid": old_pid,
                                                 "pid": new_pid, "version": st.get("version"),

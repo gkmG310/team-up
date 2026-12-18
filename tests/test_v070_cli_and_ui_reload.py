@@ -38,6 +38,7 @@ class FakeWorkbench:
         self.reload_error = None
         self.reload_count = 0
         self.on_drain = None
+        self.upgrade_status_steps = []
 
     def call(self, path, *, data=None, query=None, timeout=None, idempotency_key=None,
              _retried_stale=False, allow_session_refresh=True):
@@ -51,6 +52,8 @@ class FakeWorkbench:
                 self.on_drain(self)
             return dict(self.drain_response)
         if path == "/api/ops/upgrade-status":
+            if self.upgrade_status_steps:
+                return dict(self.upgrade_status_steps.pop(0))
             return dict(self.upgrade_status)
         return dict(self.drain_response)
 
@@ -599,6 +602,75 @@ class TestCliReload(unittest.TestCase):
             "ok": False, "reloaded": False, "code": "reload_failed",
             "reason": "candidate_crashed", "oldPid": 1001,
         })
+
+    def test_wait_idle_with_supervised_accepted_false_is_not_success(self):
+        new_session = {"pid": 2042, "port": 8767, "token": "b" * 64}
+        wb = FakeWorkbench(pid=1001, port=8766)
+        wb.upgrade_status = {
+            "ok": True, "state": "idle", "version": "0.7.0", "deploymentId": "TEAMUP-V070-LOCAL",
+            "pid": 2042, "rollbackActive": False, "supervisedAccepted": False,
+        }
+        wb.reload_steps = [dict(new_session)]
+        clock = [0.0]
+        monotonic_patch, sleep_patch = self._clock_patch(clock)
+        with (
+            monotonic_patch,
+            sleep_patch,
+            patch.object(self.mod, "probe_cli_ready", return_value="ready"),
+        ):
+            result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5"]), wb)
+        self.assertEqual(result, {"ok": False, "code": "reload_wait_timeout", "oldPid": 1001})
+        status_calls = [call for call in wb.calls if call["path"] == "/api/ops/upgrade-status"]
+        self.assertGreaterEqual(len(status_calls), 2)
+        self.assertGreaterEqual(clock[0], 5.0)
+
+    def test_wait_pending_rollback_stays_reloading_until_rolled_back_terminal(self):
+        new_session = {"pid": 2042, "port": 8767, "token": "b" * 64}
+        pending_status = {
+            "ok": True, "state": "reloading", "version": "0.7.0",
+            "deploymentId": "TEAMUP-V070-LOCAL", "pid": 2042, "rollbackActive": True,
+            "supervisedAccepted": False,
+            "pendingRollback": {"version": "0.6.9", "commitSha": "oldsha", "reason": "boot_timeout"},
+        }
+        candidate_status = {
+            "ok": True, "state": "reloading", "version": "0.7.0",
+            "deploymentId": "TEAMUP-V070-LOCAL", "pid": 2042, "rollbackActive": False,
+            "supervisedAccepted": False,
+        }
+        rolled_back_status = {
+            "ok": True, "state": "rolled_back", "version": "0.6.9",
+            "deploymentId": "TEAMUP-V070-LOCAL", "pid": 2042, "rollbackActive": True,
+            "supervisedAccepted": True,
+            "lastRollback": {"version": "0.6.9", "commitSha": "oldsha", "reason": "boot_timeout"},
+            "reason": "boot_timeout",
+        }
+        wb = FakeWorkbench(pid=1001, port=8766)
+        wb.upgrade_status_steps = [
+            dict(pending_status), dict(candidate_status), dict(rolled_back_status),
+        ]
+        wb.reload_steps = [dict(new_session)]
+        clock = [0.0]
+        monotonic_patch, sleep_patch = self._clock_patch(clock)
+        with (
+            monotonic_patch,
+            sleep_patch,
+            patch.object(self.mod, "probe_cli_ready", return_value="ready"),
+        ):
+            result = self.mod.run(self.parse(["reload", "--wait", "--timeout", "5"]), wb)
+        self.assertEqual(result, {
+            "ok": False,
+            "reloaded": False,
+            "rolledBack": True,
+            "code": "reload_rolled_back",
+            "oldPid": 1001,
+            "pid": 2042,
+            "version": "0.6.9",
+            "deploymentId": "TEAMUP-V070-LOCAL",
+            "upgradeStatus": rolled_back_status,
+        })
+        status_calls = [call for call in wb.calls if call["path"] == "/api/ops/upgrade-status"]
+        self.assertEqual(len(status_calls), 3)
+        self.assertLess(clock[0], 5.0)
 
 
 class TestWorkbenchOpsReloadUi(unittest.TestCase):

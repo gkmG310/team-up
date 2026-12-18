@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from types import SimpleNamespace
@@ -304,7 +305,7 @@ class SnapshotTests(unittest.TestCase):
             path = self.repo / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             if not path.exists():
-                path.write_text("runtime\n", encoding="utf-8")
+                path.write_text("# runtime stub\n", encoding="utf-8")
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -321,18 +322,12 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(reloader.read_release_state(self.data), state)
         self.assertEqual(list(self.data.glob("*.tmp")), [])
 
-    def test_snapshot_copy_excludes_caches_junk_and_symlinks(self) -> None:
+    def test_snapshot_copy_excludes_caches_and_junk(self) -> None:
         cache = self.repo / "src" / "teamupd" / "__pycache__"
         cache.mkdir()
         (cache / "cached.pyc").write_bytes(b"cache")
         (self.repo / "src" / "teamupd" / "compiled.pyo").write_bytes(b"compiled")
         (self.repo / "scripts" / ".DS_Store").write_text("junk", encoding="utf-8")
-        link_created = False
-        try:
-            (self.repo / "scripts" / "secret-link").symlink_to(self.repo / "scripts" / "scripts.txt")
-            link_created = True
-        except (OSError, NotImplementedError):
-            pass
 
         state = reloader.record_healthy_release(
             self.data,
@@ -347,11 +342,58 @@ class SnapshotTests(unittest.TestCase):
         self.assertFalse((snapshot / "src" / "teamupd" / "__pycache__").exists())
         self.assertFalse((snapshot / "src" / "teamupd" / "compiled.pyo").exists())
         self.assertFalse((snapshot / "scripts" / ".DS_Store").exists())
-        if link_created:
-            self.assertFalse((snapshot / "scripts" / "secret-link").exists())
         manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["version"], "1.2.3")
         self.assertEqual(manifest["commitSha"], "abc123def456")
+
+    def test_nested_symlink_or_reparse_point_aborts_copy_and_preserves_last_good(self) -> None:
+        initial = reloader.record_healthy_release(
+            self.data,
+            self.repo,
+            version="1.0.0",
+            deployment_id="deploy-1",
+            commit_sha="abc123",
+        )
+        snapshot = Path(initial["lastGood"]["snapshotDir"])
+        marker = snapshot / "marker"
+        marker.write_text("original", encoding="utf-8")
+        link_created = False
+        try:
+            (self.repo / "scripts" / "secret-link").symlink_to(self.repo / "scripts" / "scripts.txt")
+            link_created = True
+        except (OSError, NotImplementedError):
+            pass
+        if link_created:
+            with self.assertRaisesRegex(RuntimeError, "unsafe_runtime_source"):
+                reloader.record_healthy_release(
+                    self.data,
+                    self.repo,
+                    version="2.0.0",
+                    deployment_id="deploy-2",
+                    commit_sha="def456",
+                )
+        else:
+            original = reloader._is_unsafe_copy_entry
+            blocked = self.repo / "src" / "teamupd" / "server.py"
+
+            def unsafe(path):
+                if Path(path) == blocked:
+                    return True
+                return original(path)
+
+            with patch.object(reloader, "_is_unsafe_copy_entry", side_effect=unsafe):
+                with self.assertRaisesRegex(RuntimeError, "unsafe_runtime_source"):
+                    reloader.record_healthy_release(
+                        self.data,
+                        self.repo,
+                        version="2.0.0",
+                        deployment_id="deploy-2",
+                        commit_sha="def456",
+                    )
+        self.assertEqual(reloader.read_release_state(self.data), initial)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "original")
+        self.assertTrue(reloader.validate_snapshot_dir(self.data, snapshot))
+        self.assertEqual(list((self.data / "releases").glob(".staging-*")), [])
 
     def test_identical_healthy_release_skips_copy(self) -> None:
         state = reloader.record_healthy_release(
@@ -569,13 +611,126 @@ class SnapshotTests(unittest.TestCase):
         initial = reloader.record_healthy_release(
             self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
         )
-        (self.repo / "src" / "teamupd" / "server.py").unlink()
-        with self.assertRaisesRegex(RuntimeError, "incomplete_staging_snapshot"):
+        for relative in (
+            "src/teamupd/server.py",
+            "src/teamupd/scheduler.py",
+            "src/teamupd/store.py",
+            "src/teamupd/runtime.py",
+            "src/teamupd/env_sync.py",
+            "src/teamupd/quota_bridge.py",
+            "src/teamupd/sound_notify.py",
+            "src/teamupd/workers.py",
+            "src/teamupd/kimi_auth.py",
+            "src/teamupd/adapters/__init__.py",
+            "src/trisession/headless_job.py",
+        ):
+            with self.subTest(relative=relative):
+                original = (self.repo / relative).read_bytes()
+                (self.repo / relative).unlink()
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "incomplete_staging_snapshot"):
+                        reloader.record_healthy_release(
+                            self.data, self.repo, version="2", deployment_id="d2", commit_sha="def"
+                        )
+                finally:
+                    (self.repo / relative).write_bytes(original)
+                self.assertEqual(reloader.read_release_state(self.data), initial)
+                self.assertTrue(
+                    reloader.validate_snapshot_dir(self.data, Path(initial["lastGood"]["snapshotDir"]))
+                )
+
+    def test_unimportable_staging_snapshot_aborts_and_preserves_last_good(self) -> None:
+        initial = reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+        snapshot = Path(initial["lastGood"]["snapshotDir"])
+        marker = snapshot / "marker"
+        marker.write_text("original", encoding="utf-8")
+        scheduler = self.repo / "src" / "teamupd" / "scheduler.py"
+        original = scheduler.read_text(encoding="utf-8")
+        scheduler.write_text("def broken(:\n", encoding="utf-8")
+        try:
+            with self.assertRaisesRegex(RuntimeError, "unimportable_staging_snapshot"):
+                reloader.record_healthy_release(
+                    self.data, self.repo, version="2", deployment_id="d2", commit_sha="def"
+                )
+        finally:
+            scheduler.write_text(original, encoding="utf-8")
+        self.assertEqual(reloader.read_release_state(self.data), initial)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "original")
+        self.assertTrue(reloader.validate_snapshot_dir(self.data, snapshot))
+        self.assertEqual(list((self.data / "releases").glob(".staging-*")), [])
+
+    def test_injected_staging_verifier_failure_aborts_promotion(self) -> None:
+        initial = reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+
+        def fail_verify(staging):
+            raise ValueError("simulated import failure")
+
+        with self.assertRaisesRegex(RuntimeError, "unimportable_staging_snapshot"):
             reloader.record_healthy_release(
-                self.data, self.repo, version="2", deployment_id="d2", commit_sha="def"
+                self.data,
+                self.repo,
+                version="2",
+                deployment_id="d2",
+                commit_sha="def",
+                verify_staging=fail_verify,
             )
         self.assertEqual(reloader.read_release_state(self.data), initial)
-        self.assertTrue(reloader.validate_snapshot_dir(self.data, Path(initial["lastGood"]["snapshotDir"])))
+        self.assertEqual(list((self.data / "releases").glob(".staging-*")), [])
+        self.assertEqual(list((self.data / "releases").glob(".prev-*")), [])
+
+    def test_interrupted_promotion_reconciles_manifest_metadata_on_read(self) -> None:
+        initial = reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d1", commit_sha="abc"
+        )
+        snapshot = Path(initial["lastGood"]["snapshotDir"])
+        manifest_path = snapshot / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest.update(
+            {
+                "version": "2",
+                "deploymentId": "d2",
+                "commitSha": "def",
+                "repoRoot": str(self.repo.resolve()),
+                "verifiedAt": "2026-12-18T00:00:00Z",
+            }
+        )
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        previous = self.data / "releases" / ".prev-crash"
+        previous.mkdir()
+
+        reconciled = reloader.read_release_state(self.data)
+        self.assertEqual(reconciled["lastGood"]["version"], "2")
+        self.assertEqual(reconciled["lastGood"]["deploymentId"], "d2")
+        self.assertEqual(reconciled["lastGood"]["commitSha"], "def")
+        self.assertEqual(reconciled["lastGood"]["repoRoot"], str(self.repo.resolve()))
+        self.assertEqual(reconciled["lastGood"]["verifiedAt"], "2026-12-18T00:00:00Z")
+        self.assertEqual(reconciled["lastGood"]["snapshotDir"], str(snapshot))
+        self.assertFalse(previous.exists())
+        on_disk = json.loads((self.data / reloader.RELEASE_STATE_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["lastGood"]["version"], "2")
+        self.assertFalse(previous.exists())
+
+    def test_rollback_metadata_prefers_authoritative_manifest(self) -> None:
+        initial = reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+        rollback_dir = Path(initial["lastGood"]["snapshotDir"])
+        manifest_path = rollback_dir / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["version"] = "authoritative"
+        manifest["commitSha"] = "manifest-sha"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        metadata = reloader._rollback_metadata(self.data, rollback_dir)
+        self.assertEqual(metadata["version"], "authoritative")
+        self.assertEqual(metadata["commitSha"], "manifest-sha")
+        manifest_path.unlink()
+        fallback = reloader._rollback_metadata(self.data, rollback_dir)
+        self.assertEqual(fallback["version"], "1")
+        self.assertEqual(fallback["commitSha"], "abc")
 
     def test_state_write_failure_restores_previous_snapshot_and_metadata(self) -> None:
         initial = reloader.record_healthy_release(
@@ -639,10 +794,11 @@ class ReloadTests(unittest.TestCase):
             path = self.repo / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             if not path.exists():
-                path.write_text("runtime\n", encoding="utf-8")
+                path.write_text("# runtime stub\n", encoding="utf-8")
         (self.repo / "original-sentinel").write_text("unchanged", encoding="utf-8")
 
     def tearDown(self) -> None:
+        self.doCleanups()
         self.temporary.cleanup()
 
     def make_last_good(self) -> Path:
@@ -903,7 +1059,8 @@ class ReloadTests(unittest.TestCase):
         request = urlopen.call_args.args[0]
         self.assertEqual(request.full_url, "http://127.0.0.1:8766/api/ops/reload-accept")
         self.assertEqual(request.get_method(), "POST")
-        self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
+        self.assertEqual(request.get_header("X-teamup-cli-token"), "test-token")
+        self.assertIsNone(request.get_header("Authorization"))
         self.assertEqual(json.loads(request.data), {"expectedPid": 200})
 
         with patch.dict(os.environ, {"TEAMUP_SESSION_DIR": str(session_dir)}), patch.object(
@@ -914,6 +1071,205 @@ class ReloadTests(unittest.TestCase):
             self.assertFalse(reloader.accept_daemon(200, 8766, self.data, self.repo))
         with patch.dict(os.environ, {"TEAMUP_SESSION_DIR": str(session_dir)}):
             self.assertFalse(reloader.accept_daemon(201, 8766, self.data, self.repo))
+
+    def _start_supervised_http_server(self, data_dir, *, token, on_accept=None):
+        from teamupd.quota_bridge import QuotaAndModelBridge
+        from teamupd.runtime import LocalWorktreeRuntime
+        from teamupd.scheduler import DispatchScheduler
+        from teamupd.server import TeamUpApp, TeamUpHTTPServer
+        from teamupd.store import TeamUpStore
+        from teamupd.workers import HostCliInfo
+
+        class _Renewal:
+            _lock = threading.Lock()
+            _login: dict[str, object] = {}
+            _worker_thread = None
+
+            def peek_status(self):
+                return None
+
+            def stop(self, timeout: float = 5.0) -> None:
+                return None
+
+        data_dir.mkdir(parents=True, exist_ok=True)
+        store = TeamUpStore(data_dir / "teamup.sqlite3")
+        runtime = LocalWorktreeRuntime()
+        scheduler = DispatchScheduler(
+            store=store,
+            runtime=runtime,
+            data_root=data_dir,
+            quota_bridge=QuotaAndModelBridge(),
+            clis={"codex": HostCliInfo(role="codex", configured=True, exe="fake", status="ready")},
+            start_paused=True,
+        )
+        app = TeamUpApp(
+            store=store,
+            runtime=runtime,
+            scheduler=scheduler,
+            quota_bridge=QuotaAndModelBridge(),
+            static_dir=ROOT / "window" / "kimi_vendor",
+            port=0,
+            cli_token=token,
+            enable_local_lead_cli=False,
+            kimi_renewal_manager=_Renewal(),
+            data_root=data_dir,
+            repo_root=self.repo,
+            supervised_boot=True,
+            on_reload_accept=on_accept,
+        )
+        httpd = TeamUpHTTPServer(("127.0.0.1", 0), app)
+        port = int(httpd.server_address[1])
+        app.port = port
+        thread = threading.Thread(
+            target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
+        thread.start()
+
+        def stop() -> None:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=3.0)
+
+        self.addCleanup(stop)
+        return app, scheduler, httpd, port
+
+    def _write_cli_session(self, session_dir: Path, *, port: int, data_dir: Path, token: str) -> None:
+        session_dir.mkdir(parents=True, exist_ok=True)
+        (session_dir / "cli-session.json").write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "port": port,
+                    "dataDir": str(data_dir),
+                    "token": token,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def test_accept_daemon_round_trips_real_server_for_candidate_and_rollback(self) -> None:
+        token = "a" * 64
+        snapshot = self.make_last_good()
+        for label, active_root in (("candidate", self.repo), ("rollback", snapshot)):
+            with self.subTest(label=label):
+                data_dir = self.base / f"data-{label}"
+                accepted_calls: list[str] = []
+                holder: dict[str, object] = {}
+
+                def on_accept(accepted_calls=accepted_calls, holder=holder):
+                    scheduler_ref = holder.get("scheduler")
+                    if scheduler_ref is not None:
+                        scheduler_ref.resume_admission()
+                    accepted_calls.append(label)
+                    return None
+
+                app, scheduler, _httpd, port = self._start_supervised_http_server(
+                    data_dir, token=token, on_accept=on_accept
+                )
+                holder["scheduler"] = scheduler
+                self.assertTrue(scheduler.is_admission_paused())
+                self.assertFalse(app._reload_accepted)
+                session_dir = self.base / f"session-{label}"
+                self._write_cli_session(
+                    session_dir, port=port, data_dir=data_dir, token=token
+                )
+                with patch.dict(os.environ, {"TEAMUP_SESSION_DIR": str(session_dir)}):
+                    result = reloader.accept_daemon(
+                        os.getpid(), port, data_dir, active_root, timeout_sec=2.0
+                    )
+                self.assertTrue(result)
+                self.assertEqual(accepted_calls, [label])
+                self.assertFalse(scheduler.is_admission_paused())
+                self.assertTrue(app._reload_accepted)
+
+    def test_accept_daemon_rejects_wrong_token_against_real_server(self) -> None:
+        token = "a" * 64
+        data_dir = self.base / "data-wrong-token"
+        app, scheduler, _httpd, port = self._start_supervised_http_server(data_dir, token=token)
+        session_dir = self.base / "session-wrong-token"
+        self._write_cli_session(
+            session_dir, port=port, data_dir=data_dir, token="b" * 64
+        )
+        with patch.dict(os.environ, {"TEAMUP_SESSION_DIR": str(session_dir)}):
+            self.assertFalse(
+                reloader.accept_daemon(
+                    os.getpid(), port, data_dir, self.repo, timeout_sec=2.0
+                )
+            )
+        self.assertTrue(scheduler.is_admission_paused())
+        self.assertFalse(app._reload_accepted)
+
+    def test_accept_daemon_reconciles_upgrade_status_after_post_timeout(self) -> None:
+        token = "a" * 64
+        data_dir = self.base / "data-reconcile"
+        holder: dict[str, object] = {}
+
+        def on_accept():
+            scheduler_ref = holder.get("scheduler")
+            if scheduler_ref is not None:
+                scheduler_ref.resume_admission()
+            return None
+
+        app, scheduler, _httpd, port = self._start_supervised_http_server(
+            data_dir, token=token, on_accept=on_accept
+        )
+        holder["scheduler"] = scheduler
+        session_dir = self.base / "session-reconcile"
+        self._write_cli_session(session_dir, port=port, data_dir=data_dir, token=token)
+        real_urlopen = reloader.urllib.request.urlopen
+        requests = []
+
+        def flaky_urlopen(request, timeout=None):
+            requests.append(request)
+            if request.full_url.endswith("/api/ops/reload-accept"):
+                with real_urlopen(request, timeout=timeout) as response:
+                    response.read()
+                raise TimeoutError("simulated response loss after delivery")
+            return real_urlopen(request, timeout=timeout)
+
+        with patch.dict(os.environ, {"TEAMUP_SESSION_DIR": str(session_dir)}), patch.object(
+            reloader.urllib.request, "urlopen", side_effect=flaky_urlopen
+        ):
+            result = reloader.accept_daemon(
+                os.getpid(), port, data_dir, self.repo, timeout_sec=2.0
+            )
+        self.assertTrue(result)
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(requests[0].full_url.endswith("/api/ops/reload-accept"))
+        self.assertEqual(requests[0].get_method(), "POST")
+        self.assertTrue(requests[1].full_url.endswith("/api/ops/upgrade-status"))
+        self.assertEqual(requests[1].get_method(), "GET")
+        for request in requests:
+            self.assertEqual(request.get_header("X-teamup-cli-token"), token)
+        self.assertFalse(scheduler.is_admission_paused())
+        self.assertTrue(app._reload_accepted)
+
+    def test_accept_daemon_timeout_reconcile_requires_supervised_accepted(self) -> None:
+        token = "a" * 64
+        data_dir = self.base / "data-reconcile-pending"
+        app, scheduler, _httpd, port = self._start_supervised_http_server(data_dir, token=token)
+        session_dir = self.base / "session-reconcile-pending"
+        self._write_cli_session(session_dir, port=port, data_dir=data_dir, token=token)
+        real_urlopen = reloader.urllib.request.urlopen
+        requests = []
+
+        def drop_post(request, timeout=None):
+            requests.append(request)
+            if request.full_url.endswith("/api/ops/reload-accept"):
+                raise TimeoutError("simulated connect timeout")
+            return real_urlopen(request, timeout=timeout)
+
+        with patch.dict(os.environ, {"TEAMUP_SESSION_DIR": str(session_dir)}), patch.object(
+            reloader.urllib.request, "urlopen", side_effect=drop_post
+        ):
+            result = reloader.accept_daemon(
+                os.getpid(), port, data_dir, self.repo, timeout_sec=2.0
+            )
+        self.assertFalse(result)
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(requests[1].full_url.endswith("/api/ops/upgrade-status"))
+        self.assertTrue(scheduler.is_admission_paused())
+        self.assertFalse(app._reload_accepted)
 
     def test_first_failure_second_attempt_succeeds(self) -> None:
         calls = []
@@ -1106,7 +1462,8 @@ class ReloadTests(unittest.TestCase):
         self.assertIs(kwargs["stderr"], subprocess.STDOUT)
         runtime_root = Path(reloader.__file__).resolve().parents[2]
         self.assertEqual(kwargs["env"]["PYTHONPATH"], str(runtime_root / "src") + os.pathsep + str(runtime_root))
-        self.assertEqual(kwargs["cwd"], str(runtime_root))
+        self.assertEqual(kwargs["cwd"], str(self.data))
+        self.assertNotIn(str(self.data / "releases"), kwargs["cwd"])
         self.assertEqual(command[0][command[0].index("--repo-root") + 1], str(self.repo))
         if os.name == "nt":
             self.assertTrue(kwargs["creationflags"] & 0x00000008)
@@ -1129,12 +1486,13 @@ class ReloadTests(unittest.TestCase):
             )
         self.assertEqual(pid, 5678)
         command, kwargs = popen.call_args
-        self.assertEqual(kwargs["cwd"], str(snapshot))
+        self.assertEqual(kwargs["cwd"], str(self.data))
+        self.assertNotEqual(kwargs["cwd"], str(snapshot))
+        self.assertNotEqual(kwargs["cwd"], str(self.repo))
         self.assertEqual(
             kwargs["env"]["PYTHONPATH"], str(snapshot / "src") + os.pathsep + str(snapshot)
         )
         self.assertEqual(command[0][command[0].index("--repo-root") + 1], str(self.repo))
-        self.assertNotEqual(kwargs["cwd"], str(self.repo))
 
     def test_spawn_daemon_uses_log_files_and_detached_process_options(self) -> None:
         with patch.object(reloader.subprocess, "Popen", return_value=SimpleNamespace(pid=2222)) as popen:

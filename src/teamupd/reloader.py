@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable
+import urllib.error
 import urllib.request
 import uuid
 
@@ -30,10 +31,33 @@ REQUIRED_SNAPSHOT_FILES = (
     Path("src/teamupd/daemon.py"),
     Path("src/teamupd/reloader.py"),
     Path("src/teamupd/server.py"),
+    Path("src/teamupd/scheduler.py"),
+    Path("src/teamupd/store.py"),
+    Path("src/teamupd/runtime.py"),
+    Path("src/teamupd/env_sync.py"),
+    Path("src/teamupd/quota_bridge.py"),
+    Path("src/teamupd/sound_notify.py"),
+    Path("src/teamupd/workers.py"),
+    Path("src/teamupd/kimi_auth.py"),
+    Path("src/teamupd/adapters/__init__.py"),
+    Path("src/trisession/headless_job.py"),
     Path("scripts/teamup_cli.py"),
     Path("window/kimi_vendor/index.html"),
     Path("window/kimi_vendor/workbench.js"),
     Path("manifest.json"),
+)
+_RECONCILE_LAST_GOOD_FIELDS = ("version", "deploymentId", "commitSha", "repoRoot", "verifiedAt")
+_STAGING_IMPORT_MODULES = (
+    "teamupd",
+    "teamupd.daemon",
+    "teamupd.reloader",
+    "teamupd.server",
+    "teamupd.scheduler",
+    "teamupd.store",
+    "teamupd.runtime",
+    "teamupd.env_sync",
+    "teamupd.quota_bridge",
+    "teamupd.sound_notify",
 )
 _RESET_UPGRADE_KEYS = (
     "rollbackActive",
@@ -148,12 +172,63 @@ def _remove_snapshot_path(path: Path) -> None:
         path.unlink()
 
 
+def _read_snapshot_manifest(snapshot_dir: Path) -> dict[str, Any] | None:
+    try:
+        payload = json.loads((snapshot_dir / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _last_good_metadata_matches(metadata: Any, manifest: dict[str, Any]) -> bool:
+    if not isinstance(metadata, dict):
+        return False
+    return all(
+        str(metadata.get(key) or "") == str(manifest.get(key) or "")
+        for key in _RECONCILE_LAST_GOOD_FIELDS
+    )
+
+
+def _reconcile_last_good_metadata_locked(data_root: Path, last_good: Path) -> bool:
+    manifest = _read_snapshot_manifest(last_good)
+    if manifest is None:
+        return False
+    state = _read_release_state_unlocked(data_root)
+    if _last_good_metadata_matches(state.get("lastGood"), manifest):
+        return False
+    state["lastGood"] = {**manifest, "snapshotDir": str(last_good)}
+    _write_release_state_unlocked(data_root, state)
+    return True
+
+
+def _cleanup_previous_snapshots(releases: Path) -> None:
+    try:
+        entries = list(releases.iterdir())
+    except OSError:
+        return
+    for path in entries:
+        if path.name.startswith(".prev-"):
+            try:
+                _remove_snapshot_path(path)
+            except OSError:
+                pass
+
+
+def _promotion_active(data_root: Path) -> bool:
+    roots = getattr(_LOCK_STATE, "promoting", None)
+    return bool(roots and os.path.normcase(str(data_root)) in roots)
+
+
 def _recover_interrupted_snapshot_locked(data_root: Path) -> bool:
     data_root = _resolved_path(data_root)
+    if _promotion_active(data_root):
+        return False
     releases = data_root / RELEASES_DIR_NAME
     last_good = releases / LAST_GOOD_DIR_NAME
     if validate_snapshot_dir(data_root, last_good):
-        return False
+        reconciled = _reconcile_last_good_metadata_locked(data_root, last_good)
+        _cleanup_previous_snapshots(releases)
+        return reconciled
     try:
         candidates = sorted(
             (path for path in releases.iterdir() if path.name.startswith(".prev-")),
@@ -178,9 +253,13 @@ def _recover_interrupted_snapshot_locked(data_root: Path) -> bool:
         for candidate in candidates:
             try:
                 os.replace(candidate, last_good)
-                return True
             except OSError:
                 continue
+            try:
+                _reconcile_last_good_metadata_locked(data_root, last_good)
+            except OSError:
+                pass
+            return True
         if had_invalid:
             os.replace(displaced, last_good)
         return False
@@ -291,6 +370,17 @@ def validate_snapshot_dir(data_root: Path, snapshot_dir: Path) -> bool:
         return False
 
 
+def _is_unsafe_copy_entry(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise RuntimeError("unsafe_runtime_source") from exc
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_flag and getattr(info, "st_file_attributes", 0) & reparse_flag)
+
+
 def _copy_ignore(directory: str, names: list[str]) -> set[str]:
     ignored: set[str] = set()
     for name in names:
@@ -298,12 +388,51 @@ def _copy_ignore(directory: str, names: list[str]) -> set[str]:
         if name in {"__pycache__", ".DS_Store"} or path.suffix.lower() in {".pyc", ".pyo"}:
             ignored.add(name)
             continue
-        try:
-            if _is_reparse_point(path):
-                ignored.add(name)
-        except OSError:
-            ignored.add(name)
+        if _is_unsafe_copy_entry(path):
+            raise RuntimeError("unsafe_runtime_source")
     return ignored
+
+
+def _verify_staging_importable(staging: Path) -> None:
+    staging = _resolved_path(staging)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(staging / "src") + os.pathsep + str(staging)
+    command = [sys.executable, "-B", "-c", "import " + ", ".join(_STAGING_IMPORT_MODULES)]
+    options: dict[str, Any] = {
+        "cwd": str(staging),
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": True,
+        "timeout": 8.0,
+        "check": False,
+    }
+    if os.name == "nt":
+        options["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        result = subprocess.run(command, **options)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("unimportable_staging_snapshot") from exc
+    if result.returncode != 0:
+        raise RuntimeError("unimportable_staging_snapshot")
+
+
+def _replace_with_retry(
+    source: Path,
+    destination: Path,
+    *,
+    attempts: int = 8,
+    delay: float = 0.15,
+) -> None:
+    total = max(1, int(attempts))
+    for attempt in range(total):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError:
+            if attempt + 1 >= total:
+                raise
+            time.sleep(delay)
 
 
 def _finalize_healthy_release(data_root: Path, manifest: dict[str, Any] | None) -> dict[str, Any]:
@@ -329,6 +458,7 @@ def record_healthy_release(
     deployment_id: str,
     commit_sha: str = "",
     is_rollback: bool = False,
+    verify_staging: Callable[[Path], Any] | None = None,
 ) -> dict[str, Any]:
     data_root = _resolved_path(data_root)
     repo_root = _resolved_path(repo_root)
@@ -374,6 +504,15 @@ def record_healthy_release(
         )
         if not validate_snapshot_dir(data_root, staging):
             raise RuntimeError("incomplete_staging_snapshot")
+        verifier = verify_staging if verify_staging is not None else _verify_staging_importable
+        try:
+            verified = verifier(staging)
+        except Exception as exc:
+            if isinstance(exc, RuntimeError) and str(exc) == "unimportable_staging_snapshot":
+                raise
+            raise RuntimeError("unimportable_staging_snapshot") from exc
+        if verified is False:
+            raise RuntimeError("unimportable_staging_snapshot")
         with _release_state_lock(data_root):
             _recover_interrupted_snapshot_locked(data_root)
             if not validate_snapshot_dir(data_root, staging):
@@ -386,20 +525,27 @@ def record_healthy_release(
                 if _is_reparse_point(last_good):
                     raise ValueError("last-good snapshot must not be a reparse point")
                 had_previous = True
-            if had_previous:
-                os.replace(last_good, previous)
+            promotion_key = os.path.normcase(str(data_root))
+            promotion_roots = getattr(_LOCK_STATE, "promoting", set())
+            promotion_roots.add(promotion_key)
+            _LOCK_STATE.promoting = promotion_roots
             try:
-                os.replace(staging, last_good)
-                state = _finalize_healthy_release(data_root, {**manifest, "snapshotDir": str(last_good)})
-            except BaseException:
-                if last_good.exists():
-                    os.replace(last_good, staging)
-                if had_previous and previous.exists() and not last_good.exists():
-                    os.replace(previous, last_good)
-                raise
-            if previous.exists():
-                shutil.rmtree(previous)
-            return state
+                if had_previous:
+                    _replace_with_retry(last_good, previous)
+                try:
+                    _replace_with_retry(staging, last_good)
+                    state = _finalize_healthy_release(data_root, {**manifest, "snapshotDir": str(last_good)})
+                except BaseException:
+                    if last_good.exists():
+                        _replace_with_retry(last_good, staging)
+                    if had_previous and previous.exists() and not last_good.exists():
+                        _replace_with_retry(previous, last_good)
+                    raise
+                if previous.exists():
+                    shutil.rmtree(previous)
+                return state
+            finally:
+                promotion_roots.discard(promotion_key)
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
@@ -483,17 +629,23 @@ def accept_daemon(
         if not isinstance(token, str) or not token:
             return False
         body = json.dumps({"expectedPid": owner_pid}).encode("utf-8")
+        request_timeout = max(0.0, timeout_sec)
         request = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/ops/reload-accept",
             data=body,
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            headers={"X-TeamUp-CLI-Token": token, "Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=max(0.0, timeout_sec)) as response:
-            status = getattr(response, "status", None)
-            if status is None:
-                status = response.getcode()
-            raw = response.read(65537)
+        try:
+            with urllib.request.urlopen(request, timeout=request_timeout) as response:
+                status = getattr(response, "status", None)
+                if status is None:
+                    status = response.getcode()
+                raw = response.read(65537)
+        except urllib.error.HTTPError:
+            return False
+        except Exception:
+            return _reconcile_accept_status(owner_pid, port, token, request_timeout)
         if status != 200 or len(raw) > 65536:
             return False
         payload = json.loads(raw.decode("utf-8"))
@@ -505,6 +657,35 @@ def accept_daemon(
         )
     except Exception:
         return False
+
+
+def _reconcile_accept_status(
+    owner_pid: int,
+    port: int,
+    token: str,
+    timeout_sec: float,
+) -> bool:
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/ops/upgrade-status",
+        headers={"X-TeamUp-CLI-Token": token},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=max(0.0, timeout_sec)) as response:
+            status = getattr(response, "status", None)
+            if status is None:
+                status = response.getcode()
+            raw = response.read(65537)
+        if status != 200 or len(raw) > 65536:
+            return False
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False
+    return (
+        isinstance(payload, dict)
+        and payload.get("pid") == owner_pid
+        and payload.get("supervisedAccepted") is True
+    )
 
 
 def _default_is_pid_alive(pid: int) -> bool:
@@ -823,15 +1004,14 @@ def _cleanup_child(
 def _rollback_metadata(data_dir: Path, rollback_dir: Path) -> dict[str, Any]:
     data_dir = _resolved_path(data_dir)
     rollback_dir = _resolved_path(rollback_dir)
+    manifest = _read_snapshot_manifest(rollback_dir)
+    if manifest is not None:
+        return manifest
     state = read_release_state(data_dir)
     last_good = state.get("lastGood")
     if isinstance(last_good, dict) and _resolved_path(str(last_good.get("snapshotDir", ""))) == rollback_dir:
         return last_good
-    try:
-        manifest = json.loads((rollback_dir / "manifest.json").read_text(encoding="utf-8"))
-        return manifest if isinstance(manifest, dict) else {}
-    except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
-        return {}
+    return {}
 
 
 def execute_reload(
@@ -1125,7 +1305,7 @@ def spawn_detached_reloader(
     with (logs / "reloader.log").open("ab", buffering=0) as log:
         process = subprocess.Popen(
             command,
-            cwd=str(runtime_root),
+            cwd=str(data_dir),
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=log,
