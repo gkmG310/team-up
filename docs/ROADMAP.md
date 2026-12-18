@@ -2,8 +2,8 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项、**合回 `main` 分支（确保 `main` 始终指向最新已发布稳定版）**、在 `main` 上打 tag 并推送；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.7.2`（tag `refs/tags/v0.7.2`，`main` / `release/v0.7.2`，最后同步日期：2026-12-18）
-> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）、热修（`v0.6.2`–`v0.6.6`）、E1 优雅换版（`v0.7.0`）、E2/E3/E5 工程底座（`v0.7.1`）与 E4/E6/E7/E8 协作效率/沙箱验收/可观测诊断（`v0.7.2`）均已收口发版**
+> **现网基线**：`v0.7.3`（tag `refs/tags/v0.7.3`，`main` / `release/v0.7.3`，最后同步日期：2026-12-18）
+> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）、热修（`v0.6.2`–`v0.6.6`）、E1 优雅换版（`v0.7.0`）、E2/E3/E5 工程底座（`v0.7.1`）、E4/E6/E7/E8 协作效率/沙箱验收/可观测诊断（`v0.7.2`）与桌面端 MCP 看门狗/Kimi Work 原生插件（`v0.7.3`）均已收口发版**
 
 ---
 
@@ -71,16 +71,16 @@
   - **E6. `teamup --skill` 版本绑定派单规范与 CLI 最低版本门禁**：仓库根目录单一真相源 `SKILL.md`（同步随 `reloader.py` 打入 `releases/last-good/` 回滚快照），`teamup --skill` 离线零守护进程直出并结构化报错；新增 `src/teamupd/cli_versions.py` 内置 `CLI_MIN_VERSIONS` 与安全缓存真实版本探测（严格核验退出码 0、脚本与 `.asar` stat 纳入缓存键、失败/超时不缓存、`ZCode`/`DSH` 走 `ELECTRON_RUN_AS_NODE=1` 绝不误拉 GUI），`local`/`unverified` 不误伤，过旧 CLI 在 `teamup status`、调度认领（`cli_version_outdated`）与 Ops 面板标红拦截并给升级命令。
   - **E7. 一键隔离沙箱预览与标准化 UI 验收截图**：新增 `scripts/preview_sandbox.py`（只读 `VACUUM INTO` + 无 `-shm` WAL 副本回退 + 单事务精确脱敏与 `VACUUM` + 随机端口）与 `TEAMUP_SANDBOX=1` 硬隔离（跳过 Windows 单实例互斥锁/实机 CLI 会话发布/旧库导入/外部配额探测/宿主机 `git` 与写操作，所有写入与 `/api/diff`、`/api/cli/export` 返回 HTTP 403 `sandbox_read_only` 且关闭连接）；新增 `scripts/ui_snapshot.py`（白名单主题校验、安全路径编码、`networkidle` 回退与失败退出码、XSS 安全改前改后拼图）与 `docs/UI_CHECKLIST.md`。
   - **E8. 只读内外部故障指纹归并与慢操作观测**：新增 `src/teamupd/diagnostics.py`（纯内存有界 128 指纹 LRU + 最近 5 次脱敏现场 + 64 条慢操作环形缓冲与 p95，零自动改代码自修），接入 `store.py`、`scheduler.py`、`server.py`（`GET /api/ops/diagnostics` 与 `/api/ops/status`，`parse_request()` 计时排除 Keep-Alive 空闲与 SSE 流、`request_queue_size = 64`）及工作台 Ops 只读诊断展示。
+- [x] **`v0.7.3`**（`refs/tags/v0.7.3` / `main`，Codex Desktop R6 APPROVED `bbf9f81`）
+  - **严格按端显式路由的桌面端 MCP 拉单桥（`src/teamupd/mcp_bridge.py` + `store.requeue_undelivered_dispatch`）**：仅认领 `eligibleRoles` 显式指派给绑定角色（默认 `kimiwork`，可选 `TEAMUP_MCP_PULL_ROLES` 严禁覆盖内建/已注册无头端）的卡片，默认池绝不含 `kimiwork`；支持 Option A 原地热自修（保留 worktree/挂载/续约，最多 3 次提交）、多条顺序 `verifyCommands` 共享总预算（540s < 客户端 630s < 插件 660s）、三态取消查询防误删、未交付待核实领单原子撤回（保留已取消终态、清理受阻时保留旧 `dispatches.worktree_path` 供终态/重启 GC 补偿、不破坏已交付 `controlled_op` 回读硬门禁）、指数退避持久化待结算队列、Turbo 合入与取消落账排空占位、持锁准入过期门禁与 HTTP 严格布尔参数校验。
+  - **纯标准库零依赖 Stdio MCP 看门狗服务端（`src/teamupd/mcp_worker.py`）**：支持 NDJSON / `Content-Length` 双帧自适应、`/api/cli/proof` HMAC 挑战握手与热重载前自动重连（已发非幂等 POST 禁重放），内置 `teamup_wait_for_card`（无单零 Token 空转）、`teamup_list_cards`、`teamup_heartbeat`、`teamup_submit_card`、`teamup_release_card`，随 `reloader.py` 一并纳入 `releases/last-good/` 回滚快照。
+  - **Kimi Work 原生插件包、一键渲染安装器与 Allegretto 订阅入口恢复**：新增 `plugins/kimiwork-teamup/kimi.plugin.json`（含 `toolTimeoutMs: 660000`）、`plugins/kimiwork-teamup/skills/teamup-watchdog/SKILL.md`（支持 `<WORKER_ROLE>` 同步渲染、按 `artifactType` 区分工作目录、遵守 `confirmedDecisions`/`issueVersion`/`artifactSpec` 及 `automation` 5–10 分钟接力提示词）与 `scripts/install_kimiwork_plugin.py`（防 symlink/NTFS 重解析点写入）；恢复工作台 Kimi Work 额度卡无条件安全外链「查看官方订阅页」（`https://www.kimi.com/settings/subscription`）并在 Ops 面板展示 `hosts.kimiwork.mcp` 实时看门狗状态。
 
 ---
 
 ## 二、下一阶段工程演进路线（`v0.7.x` 分版规划）
 
-### `v0.7.3` — Kimi Work 新版 MCP 看门狗接单与 Allegretto 额度观测
-- [ ] **Kimi Work 现网 `teamupd` 原生 MCP 领单/交回桥与插件包（`kimi.plugin.json`）**
-  - 对接现行 `teamupd`（`127.0.0.1:8766`），提供受鉴权与独立 worktree 隔离保护的卡片查询、长轮询看门狗等待（`teamup_wait_for_card`，无单零 Token 空转）、领单、交付与验测闭环，将看门狗与 `automation` 接力协议直接写入插件自带 `SKILL.md`。
-- [ ] **Kimi Work Allegretto 会员总使用量（黑色 `Kimi` 额度）观测恢复**
-  - 在配额看板与状态查询中补充 Allegretto 总使用量剩余展示，与 `Code` 5h/7d 桶清晰区隔，支持按真实剩余额度路由至 Kimi Work。
+- 当前 `v0.7.3` 已收口发版；下一阶段规划待按实际使用反馈立项。
 
 ---
 
