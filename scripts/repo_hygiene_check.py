@@ -217,32 +217,6 @@ def _platform_comparison(test: ast.AST) -> tuple[str, str, str] | None:
     return left, operator, right_node.value
 
 
-def _posix_branch(parents: list[ast.AST]) -> bool:
-    for child, parent in zip(parents, parents[1:]):
-        if not isinstance(parent, ast.If):
-            continue
-        comparison = _platform_comparison(parent.test)
-        if comparison is None:
-            continue
-        name, operator, value = comparison
-        in_body = any(child is item for item in parent.body)
-        in_else = any(child is item for item in parent.orelse)
-        if not in_body and not in_else:
-            continue
-        posix_values = {"posix", "darwin", "linux"} if name != "os.name" else {"posix"}
-        windows_values = {"nt", "win32", "Windows", "windows"}
-        if value in windows_values:
-            if (operator == "!=" and in_body) or (operator == "==" and in_else):
-                return True
-        if value in posix_values:
-            if (operator == "==" and in_body) or (operator == "!=" and in_else):
-                return True
-    return False
-
-
-_NO_WINDOW_MARKERS = frozenset({"CREATE_NO_WINDOW", "_CREATE_NO_WINDOW"})
-
-
 def _windows_truthiness(test: ast.AST) -> bool | None:
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
         inner = _windows_truthiness(test.operand)
@@ -271,6 +245,23 @@ def _windows_truthiness(test: ast.AST) -> bool | None:
         prefix = test.args[0].value
         return "win32".startswith(prefix)
     return None
+
+
+def _posix_branch(parents: list[ast.AST]) -> bool:
+    for child, parent in zip(parents, parents[1:]):
+        if not isinstance(parent, ast.If):
+            continue
+        truthiness = _windows_truthiness(parent.test)
+        if truthiness is None:
+            continue
+        in_body = any(child is item for item in parent.body)
+        in_else = any(child is item for item in parent.orelse)
+        if (truthiness is False and in_body) or (truthiness is True and in_else):
+            return True
+    return False
+
+
+_NO_WINDOW_MARKERS = frozenset({"CREATE_NO_WINDOW", "_CREATE_NO_WINDOW"})
 
 
 def _is_no_window_helper_call(node: ast.AST) -> bool:
@@ -586,17 +577,17 @@ def _package_defined_names(root: Path, package: str) -> set[str]:
 
 def _catches_import_error(handlers: list[ast.ExceptHandler]) -> bool:
     for handler in handlers:
-        if any(isinstance(stmt, ast.Raise) for stmt in handler.body):
-            continue
         if handler.type is None:
-            return True
-        names: list[str] = []
-        if isinstance(handler.type, ast.Tuple):
-            names = [_expression_name(elt) for elt in handler.type.elts]
+            matches = True
         else:
-            names = [_expression_name(handler.type)]
-        if any(n in {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"} for n in names):
-            return True
+            names = (
+                [_expression_name(elt) for elt in handler.type.elts]
+                if isinstance(handler.type, ast.Tuple)
+                else [_expression_name(handler.type)]
+            )
+            matches = any(n in {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"} for n in names)
+        if matches:
+            return not any(isinstance(stmt, ast.Raise) for stmt in handler.body)
     return False
 
 
