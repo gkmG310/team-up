@@ -640,6 +640,48 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertNotIn("r7_subclass_caught", joined)
             self.assertNotIn("r7_bare_reraise_caught", joined)
 
+    def test_snapshot_dependencies_preserves_inner_active_exc_and_skips_unreachable_pass_handler(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "src/teamupd/__init__.py", 'VERSION = "0.7.1"\n')
+            write(
+                root,
+                "src/teamupd/__main__.py",
+                "try:\n"
+                "    import teamupd.r8_inner_bare_reraise\n"
+                "except ImportError:\n"
+                "    try:\n"
+                "        try:\n"
+                "            raise ValueError()\n"
+                "        except:\n"
+                "            raise\n"
+                "    except ImportError:\n"
+                "        pass\n\n"
+                "try:\n"
+                "    import teamupd.r8_unreachable_handler\n"
+                "except ImportError:\n"
+                "    try:\n"
+                "        pass\n"
+                "    except ValueError:\n"
+                "        raise\n",
+            )
+            write(
+                root,
+                "src/teamupd/reloader.py",
+                "from pathlib import Path\n"
+                "REQUIRED_SNAPSHOT_FILES = (\n"
+                '    Path("src/teamupd/__init__.py"),\n'
+                '    Path("src/teamupd/__main__.py"),\n'
+                '    Path("src/teamupd/reloader.py"),\n'
+                '    Path("window/kimi_vendor/index.html"),\n'
+                ")\n",
+            )
+            write(root, "window/kimi_vendor/index.html", "<!doctype html><html></html>\n")
+            violations = hygiene.check_snapshot_dependencies(root)
+            joined = "\n".join(violations)
+            self.assertIn("unresolved local import: teamupd.r8_inner_bare_reraise", joined)
+            self.assertNotIn("r8_unreachable_handler", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

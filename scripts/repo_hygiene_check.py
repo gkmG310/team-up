@@ -619,6 +619,20 @@ def _handler_matches_exc_name(handler: ast.ExceptHandler, exc_name: str) -> bool
     return False
 
 
+def _stmts_may_raise_implicitly(stmts: list[ast.stmt]) -> bool:
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Pass, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Raise)):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant) and all(
+            isinstance(t, ast.Name) for t in stmt.targets
+        ):
+            continue
+        return True
+    return False
+
+
 def _escaping_raises(stmts: list[ast.stmt], active_exc: str = "") -> list[tuple[ast.Raise, str]]:
     escaping: list[tuple[ast.Raise, str]] = []
     for stmt in stmts:
@@ -630,15 +644,22 @@ def _escaping_raises(stmts: list[ast.stmt], active_exc: str = "") -> list[tuple[
         if isinstance(stmt, ast.Try):
             body_raises = _escaping_raises(stmt.body, active_exc)
             for raised, exc_name in body_raises:
-                handled = any(_handler_matches_exc_name(h, exc_name) for h in stmt.handlers)
+                handled = False
+                for handler in stmt.handlers:
+                    if _handler_matches_exc_name(handler, exc_name):
+                        handled = True
+                        escaping.extend(_escaping_raises(handler.body, exc_name))
+                        break
                 if not handled:
                     escaping.append((raised, exc_name))
-            # Any handler may also be entered by an implicit runtime exception (e.g. int("x")).
-            for handler in stmt.handlers:
-                h_exc = ""
-                if handler.type is not None and not isinstance(handler.type, ast.Tuple):
-                    h_exc = _expression_name(handler.type).rpartition(".")[-1]
-                escaping.extend(_escaping_raises(handler.body, h_exc or active_exc))
+            # Only inspect handlers for implicit exceptions when stmt.body can raise implicitly,
+            # and never inherit an unrelated enclosing exception type.
+            if _stmts_may_raise_implicitly(stmt.body):
+                for handler in stmt.handlers:
+                    h_exc = ""
+                    if handler.type is not None and not isinstance(handler.type, ast.Tuple):
+                        h_exc = _expression_name(handler.type).rpartition(".")[-1]
+                    escaping.extend(_escaping_raises(handler.body, h_exc))
             escaping.extend(_escaping_raises(stmt.orelse, active_exc))
             escaping.extend(_escaping_raises(stmt.finalbody, active_exc))
             continue
