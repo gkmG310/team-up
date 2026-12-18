@@ -2,8 +2,8 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项、**合回 `main` 分支（确保 `main` 始终指向最新已发布稳定版）**、在 `main` 上打 tag 并推送；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.7.1`（tag `refs/tags/v0.7.1`，`main` / `release/v0.7.1`，最后同步日期：2026-12-18）
-> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）、热修（`v0.6.2`–`v0.6.6`）、E1 优雅换版（`v0.7.0`）与 E2/E3/E5 工程底座及通宵可靠性（`v0.7.1`）均已收口发版**
+> **现网基线**：`v0.7.2`（tag `refs/tags/v0.7.2`，`main` / `release/v0.7.2`，最后同步日期：2026-12-18）
+> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）、热修（`v0.6.2`–`v0.6.6`）、E1 优雅换版（`v0.7.0`）、E2/E3/E5 工程底座（`v0.7.1`）与 E4/E6/E7/E8 协作效率/沙箱验收/可观测诊断（`v0.7.2`）均已收口发版**
 
 ---
 
@@ -66,20 +66,21 @@
   - **E2. 仓库防腐烂门禁、垂线架构地图、环境清洗与模块化拆分**：新增 `scripts/repo_hygiene_check.py` 六项静态门禁（文档死链含嵌套徽章、中英文 README 版本一致、无主文档、AI 波次噪音注释、Windows `CREATE_NO_WINDOW` 严格 AST 校验、`reloader.REQUIRED_SNAPSHOT_FILES` 传递依赖与未解析本地导入校验）、`docs/architecture.md` 与 `docs/DESLOP_CHECKLIST.md`；在守护进程启动、`adapters/base.py` 与 `workers.py` 全路径统一剥离父级 Agent 会话环境变量与 `TEAMUP_CLI_TOKEN`；完成 `store.py`→`store_telemetry.py`、`workers.py`→`worker_stream.py` 零破坏拆分与兼容重导出。
   - **E3. SSE 零丢帧水位接缝、取消双事实围栏与写操作幂等**：新增 `window/kimi_vendor/workbench-sse.js` 并接入 `workbench.js`（先订阅缓冲→独立分页游标拉历史→仅在完整分页后提交 `seq > H` 水位、硬上限溢出恢复期间保持同步缓冲、服务端世代切换重置轮询游标、历史 `approval_decided` 合并刷新）；后端 `/api/events` 返回精确 `page_cursor` + `hasMore`；`scheduler.py` 补齐 `dispatchId` 取消围栏覆盖进度、落盘、验证、提交、熔断记账与 Turbo 自动合入；`server.py`/`store.py` 实现带令牌写操作输入指纹去重（在途项免驱逐、满载 503 背压、等待超时 409）与 `retry_card` 事务内 `expected_dispatch_id` 409 校验。
   - **E5. 守护进程防休眠与睡醒看门狗宽限（`Keep Awake` + `Wake Grace`）**：新增 `src/teamupd/keep_awake.py`（Windows 专用线程 `SetThreadExecutionState` 接电防休眠且释放失败自动重试、macOS `caffeinate -i` 意外退出自动回收重建、Linux 优雅降级，支持 Ops 状态透出与无丢唤醒请求序号校验）及 `WakeJumpDetector`（墙钟与单调时钟跳变检测 + 有界总宽限预算），接入 `src/trisession/headless_job.py`（120s 睡醒宽限与有界硬上限封顶）。
+- [x] **`v0.7.2`**（`refs/tags/v0.7.2` / `main`，Codex Desktop R2 APPROVED `434f1af`）
+  - **E4. 跨端交接与评审「首行结论 + 按需展开」上下文预算协议**：新增 `src/teamupd/context_budget.py` 并接入 `review_committee.py`、`advisor.py`、`scheduler.py`、`server.py` 与 `teamup task inspect [--full]`；真实 `get_run_inspect()` 默认有界压缩（保留最新 dispatch 裁剪日志尾与 `verifyFailure`，顶层/单卡首行提取失败根因含 `failed_exhausted`）且 `--full` 完整展开，走 `/api/cli/tasks?inspect=1` 保持 CLI 鉴权与跨版滚动兼容；`scheduler.py` 热交接 diff 采用换行与 PEM 边界安全的预脱敏上限截断（防大 diff 脱敏卡死与跨边界密钥半截泄漏）。
+  - **E6. `teamup --skill` 版本绑定派单规范与 CLI 最低版本门禁**：仓库根目录单一真相源 `SKILL.md`（同步随 `reloader.py` 打入 `releases/last-good/` 回滚快照），`teamup --skill` 离线零守护进程直出并结构化报错；新增 `src/teamupd/cli_versions.py` 内置 `CLI_MIN_VERSIONS` 与安全缓存真实版本探测（严格核验退出码 0、脚本与 `.asar` stat 纳入缓存键、失败/超时不缓存、`ZCode`/`DSH` 走 `ELECTRON_RUN_AS_NODE=1` 绝不误拉 GUI），`local`/`unverified` 不误伤，过旧 CLI 在 `teamup status`、调度认领（`cli_version_outdated`）与 Ops 面板标红拦截并给升级命令。
+  - **E7. 一键隔离沙箱预览与标准化 UI 验收截图**：新增 `scripts/preview_sandbox.py`（只读 `VACUUM INTO` + 无 `-shm` WAL 副本回退 + 单事务精确脱敏与 `VACUUM` + 随机端口）与 `TEAMUP_SANDBOX=1` 硬隔离（跳过 Windows 单实例互斥锁/实机 CLI 会话发布/旧库导入/外部配额探测/宿主机 `git` 与写操作，所有写入与 `/api/diff`、`/api/cli/export` 返回 HTTP 403 `sandbox_read_only` 且关闭连接）；新增 `scripts/ui_snapshot.py`（白名单主题校验、安全路径编码、`networkidle` 回退与失败退出码、XSS 安全改前改后拼图）与 `docs/UI_CHECKLIST.md`。
+  - **E8. 只读内外部故障指纹归并与慢操作观测**：新增 `src/teamupd/diagnostics.py`（纯内存有界 128 指纹 LRU + 最近 5 次脱敏现场 + 64 条慢操作环形缓冲与 p95，零自动改代码自修），接入 `store.py`、`scheduler.py`、`server.py`（`GET /api/ops/diagnostics` 与 `/api/ops/status`，`parse_request()` 计时排除 Keep-Alive 空闲与 SSE 流、`request_queue_size = 64`）及工作台 Ops 只读诊断展示。
 
 ---
 
 ## 二、下一阶段工程演进路线（`v0.7.x` 分版规划）
 
-### `v0.7.2` — 协作效率、标准化 UI 沙箱验收与可观测诊断
-- [ ] **E4. 跨端交接与评审「首行结论 + 按需展开」上下文预算协议**
-  - 在热交接（`handoff`）、`reviewCommittee` 复审上下文与 `task inspect` 回包中统一「首行写结论 + 超长按预算截断 + 按需取全文」契约，降低多轮返工与跨端协作的 Token 消耗与上下文膨胀。
-- [ ] **E6. `teamup --skill` 版本绑定派单规范与 CLI 最低版本门禁**
-  - 随版本维护单一真相源 `SKILL.md` 并提供 `teamup --skill` 命令直接输出当前版本最新派单/协作规范（供外部主控一键拉取对齐，不再手工维护口口相传提示词）；内置各端 CLI 最低兼容版本表（`cli_min_versions`），版本过旧在 Ops 面板标红拦截并给出升级命令。
-- [ ] **E7. 一键隔离沙箱预览与标准化 UI 验收截图（`preview_sandbox` + `ui_snapshot`）**
-  - 提供只读 `VACUUM INTO` 脱敏快照 + `TEAMUP_SANDBOX=1` 硬开关（禁拉真实 CLI、禁动真实 worktree、随机空闲端口）的一键沙箱预览脚本，配套无头 Chrome 标准化截图脚本（明/暗双主题、窄屏、改前改后对比拼图）与 UI 交互自查清单，彻底替代临时手搓验证脚本。
-- [ ] **E8. 内外部故障指纹归并与慢操作观测（`Incidents` & `Slow Ops`）**
-  - 在现有断点统计基础上严格区分 `external`（上游限流/断网/CLI 崩溃）与 `internal`（daemon 自身 5xx/状态机卡死/协议校验失败），按错误与栈帧指纹聚合计数并保留最近 5 次脱敏现场；新增内存态慢操作追踪（SQLite 锁、git 命令、HTTP 慢请求及并发上下文）接入 Ops 诊断视图（不引入自动改代码自修）。
+### `v0.7.3` — Kimi Work 新版 MCP 看门狗接单与 Allegretto 额度观测
+- [ ] **Kimi Work 现网 `teamupd` 原生 MCP 领单/交回桥与插件包（`kimi.plugin.json`）**
+  - 对接现行 `teamupd`（`127.0.0.1:8766`），提供受鉴权与独立 worktree 隔离保护的卡片查询、长轮询看门狗等待（`teamup_wait_for_card`，无单零 Token 空转）、领单、交付与验测闭环，将看门狗与 `automation` 接力协议直接写入插件自带 `SKILL.md`。
+- [ ] **Kimi Work Allegretto 会员总使用量（黑色 `Kimi` 额度）观测恢复**
+  - 在配额看板与状态查询中补充 Allegretto 总使用量剩余展示，与 `Code` 5h/7d 桶清晰区隔，支持按真实剩余额度路由至 Kimi Work。
 
 ---
 
