@@ -1,6 +1,6 @@
 {
   "name": "teamup-worker",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "description": "按端认领 Team Up 卡片、看门狗自动等待与原地热自修交付",
   "license": "MIT",
   "skills": "./skills/",
@@ -19,6 +19,7 @@
         "--role",
         "kimiwork"
       ],
+      "deferred": false,
       "toolTimeoutMs": 660000,
       "env": {
         "PYTHONPATH": "<TEAMUP_SRC>",
