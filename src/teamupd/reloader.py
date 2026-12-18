@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import importlib.util
 import json
@@ -21,6 +22,71 @@ RELEASE_STATE_FILE = "release-state.json"
 RELEASES_DIR_NAME = "releases"
 LAST_GOOD_DIR_NAME = "last-good"
 RUNTIME_SUBPATHS = ("src", "window/kimi_vendor", "scripts")
+_RESET_UPGRADE_KEYS = (
+    "rollbackActive",
+    "rolledBackToVersion",
+    "rolledBackToSha",
+    "failedAttempts",
+    "reason",
+)
+
+
+@contextmanager
+def _release_state_lock(data_root: Path):
+    data_root = Path(data_root)
+    data_root.mkdir(parents=True, exist_ok=True)
+    handle = (data_root / ".release-state.lock").open("a+b")
+    locked = False
+    try:
+        windows = os.name == "nt"
+        if windows:
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+        else:
+            import fcntl
+
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                if windows:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("timed out waiting for release state lock") from exc
+                time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            try:
+                if windows:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+def _has_reparse_point(root: Path, relative: Path = Path()) -> bool:
+    current = Path(root)
+    if _is_reparse_point(current):
+        return True
+    for part in Path(relative).parts:
+        current = current / part
+        if _is_reparse_point(current):
+            return True
+    return False
 
 
 def _utcnow() -> str:
@@ -91,7 +157,7 @@ def _is_reparse_point(path: Path) -> bool:
     if stat.S_ISLNK(info.st_mode):
         return True
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    return bool(reparse_flag and info.st_file_attributes & reparse_flag)
+    return bool(reparse_flag and getattr(info, "st_file_attributes", 0) & reparse_flag)
 
 
 def validate_snapshot_dir(data_root: Path, snapshot_dir: Path) -> bool:
@@ -99,15 +165,23 @@ def validate_snapshot_dir(data_root: Path, snapshot_dir: Path) -> bool:
         data_root = Path(data_root)
         releases = data_root / RELEASES_DIR_NAME
         snapshot_dir = Path(snapshot_dir)
-        if _is_reparse_point(releases) or _is_reparse_point(snapshot_dir):
+        snapshot_relative = snapshot_dir.relative_to(releases)
+        if snapshot_relative == Path() or _has_reparse_point(releases, snapshot_relative):
             return False
         resolved_releases = releases.resolve(strict=True)
         resolved_snapshot = snapshot_dir.resolve(strict=True)
         if resolved_snapshot == resolved_releases or resolved_releases not in resolved_snapshot.parents:
             return False
-        for required in (Path("src/teamupd/__init__.py"), Path("manifest.json")):
-            candidate = resolved_snapshot / required
-            if _is_reparse_point(candidate) or not candidate.is_file():
+        for required in (
+            Path("src/teamupd/__init__.py"),
+            Path("manifest.json"),
+            Path("scripts/teamup_cli.py"),
+        ):
+            candidate = snapshot_dir / required
+            if _has_reparse_point(snapshot_dir, required):
+                return False
+            resolved_candidate = candidate.resolve(strict=True)
+            if resolved_snapshot not in resolved_candidate.parents or not resolved_candidate.is_file():
                 return False
         return True
     except (OSError, RuntimeError, ValueError):
@@ -122,11 +196,26 @@ def _copy_ignore(directory: str, names: list[str]) -> set[str]:
             ignored.add(name)
             continue
         try:
-            if path.is_symlink():
+            if _is_reparse_point(path):
                 ignored.add(name)
         except OSError:
             ignored.add(name)
     return ignored
+
+
+def _finalize_healthy_release(data_root: Path, manifest: dict[str, Any] | None) -> dict[str, Any]:
+    with _release_state_lock(data_root):
+        state = read_release_state(data_root)
+        if manifest is not None:
+            state["lastGood"] = manifest
+        upgrade = state.setdefault("upgrade", {})
+        if upgrade.get("state") in {"rolled_back", "failed", "reloading"}:
+            upgrade["state"] = "idle"
+            for key in _RESET_UPGRADE_KEYS:
+                upgrade.pop(key, None)
+            state.pop("rollbackActive", None)
+        write_release_state(data_root, state)
+        return state
 
 
 def record_healthy_release(
@@ -153,10 +242,12 @@ def record_healthy_release(
             and metadata.get("commitSha", "") == commit_sha
             and metadata.get("repoRoot") == str(repo_root)
         ):
-            return state
+            return _finalize_healthy_release(data_root, None)
 
     releases = data_root / RELEASES_DIR_NAME
     releases.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_point(releases):
+        raise ValueError("releases directory must not be a reparse point")
     staging = releases / f".staging-{uuid.uuid4().hex}"
     previous = releases / f".prev-{uuid.uuid4().hex}"
     verified_at = _utcnow()
@@ -164,9 +255,7 @@ def record_healthy_release(
         staging.mkdir()
         for relative in RUNTIME_SUBPATHS:
             source = repo_root / relative
-            if not source.exists():
-                continue
-            if source.is_symlink() or not source.is_dir():
+            if _has_reparse_point(repo_root, Path(relative)) or not source.is_dir():
                 continue
             shutil.copytree(source, staging / relative, ignore=_copy_ignore)
         manifest = {
@@ -180,7 +269,14 @@ def record_healthy_release(
             json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        had_previous = last_good.exists()
+        try:
+            last_good.lstat()
+        except FileNotFoundError:
+            had_previous = False
+        else:
+            if _is_reparse_point(last_good):
+                raise ValueError("last-good snapshot must not be a reparse point")
+            had_previous = True
         if had_previous:
             os.replace(last_good, previous)
         try:
@@ -191,9 +287,7 @@ def record_healthy_release(
             raise
         if previous.exists():
             shutil.rmtree(previous)
-        state["lastGood"] = {**manifest, "snapshotDir": str(last_good)}
-        write_release_state(data_root, state)
-        return state
+        return _finalize_healthy_release(data_root, {**manifest, "snapshotDir": str(last_good)})
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
@@ -230,6 +324,39 @@ def probe_daemon_ready(
 def _default_is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        open_process.restype = wintypes.HANDLE
+        get_exit_code = kernel32.GetExitCodeProcess
+        get_exit_code.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        get_exit_code.restype = wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = (wintypes.HANDLE,)
+        close_handle.restype = wintypes.BOOL
+        handle = open_process(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            exit_code = wintypes.DWORD()
+            if not get_exit_code(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259
+        finally:
+            close_handle(handle)
+    if sys.platform.startswith("linux"):
+        try:
+            contents = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            closing = contents.rfind(")")
+            fields = contents[closing + 1 :].strip().split(maxsplit=1)
+            if closing >= 0 and fields:
+                return fields[0] != "Z"
+        except (OSError, UnicodeError, ValueError, IndexError):
+            pass
     try:
         os.kill(pid, 0)
         return True
@@ -257,25 +384,40 @@ def _spawn_daemon(
     runtime_mode: str,
     env: dict[str, str],
 ) -> subprocess.Popen[Any]:
-    return subprocess.Popen(
-        [
-            python_exe,
-            "-B",
-            "-m",
-            "teamupd",
-            "--data-dir",
-            str(data_dir),
-            "--port",
-            str(port),
-            "--runtime",
-            runtime_mode,
-        ],
-        cwd=str(repo_root),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    logs = Path(data_dir) / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    options: dict[str, Any] = {"close_fds": True}
+    if os.name == "nt":
+        options["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+    else:
+        options["start_new_session"] = True
+    with (logs / "teamupd-stdout.log").open("ab", buffering=0) as stdout, (
+        logs / "teamupd-stderr.log"
+    ).open("ab", buffering=0) as stderr:
+        return subprocess.Popen(
+            [
+                python_exe,
+                "-B",
+                "-m",
+                "teamupd",
+                "--data-dir",
+                str(data_dir),
+                "--port",
+                str(port),
+                "--runtime",
+                runtime_mode,
+            ],
+            cwd=str(repo_root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+            **options,
+        )
 
 
 def _default_terminate_pid(pid: int) -> None:
@@ -307,16 +449,27 @@ def _runtime_env(repo_root: Path, rollback_dir: Path | None = None) -> dict[str,
     return env
 
 
-def _update_upgrade(data_dir: Path, **updates: Any) -> dict[str, Any]:
-    state = read_release_state(data_dir)
-    upgrade = state.setdefault("upgrade", {})
-    for key, value in updates.items():
-        if value is None:
-            upgrade.pop(key, None)
-        else:
-            upgrade[key] = value
-    write_release_state(data_dir, state)
-    return state
+def _update_upgrade(
+    data_dir: Path,
+    *,
+    clear_rollback_active: bool = False,
+    last_rollback: dict[str, Any] | None = None,
+    **updates: Any,
+) -> dict[str, Any]:
+    with _release_state_lock(data_dir):
+        state = read_release_state(data_dir)
+        upgrade = state.setdefault("upgrade", {})
+        for key, value in updates.items():
+            if value is None:
+                upgrade.pop(key, None)
+            else:
+                upgrade[key] = value
+        if last_rollback is not None:
+            state["lastRollback"] = last_rollback
+        if clear_rollback_active:
+            state.pop("rollbackActive", None)
+        write_release_state(data_dir, state)
+        return state
 
 
 def _wait_ready(
@@ -329,9 +482,17 @@ def _wait_ready(
     is_pid_alive: Callable[[int], bool],
     probe_ready: Callable[[int, int, Path, Path], str],
     sleep_fn: Callable[[float], None],
+    process: Any = None,
 ) -> str:
     deadline = time.monotonic() + max(0.0, timeout_sec)
     while True:
+        poll = getattr(process, "poll", None)
+        if callable(poll):
+            try:
+                if poll() is not None:
+                    return "daemon_exited"
+            except Exception:
+                pass
         if not is_pid_alive(pid):
             return "daemon_exited"
         try:
@@ -345,14 +506,112 @@ def _wait_ready(
         sleep_fn(min(0.05, remaining))
 
 
-def _cleanup_child(pid: int, is_pid_alive: Callable[[int], bool], terminate_pid: Callable[[int], None]) -> None:
-    if not pid:
+def _default_kill_pid(pid: int) -> None:
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        open_process.restype = wintypes.HANDLE
+        terminate_process = kernel32.TerminateProcess
+        terminate_process.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        terminate_process.restype = wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = (wintypes.HANDLE,)
+        close_handle.restype = wintypes.BOOL
+        handle = open_process(0x0001, False, pid)
+        if handle:
+            try:
+                terminate_process(handle, 1)
+            finally:
+                close_handle(handle)
         return
     try:
-        if is_pid_alive(pid):
-            terminate_pid(pid)
+        os.kill(pid, signal.SIGKILL)
+    except (OSError, ValueError):
+        pass
+
+
+def _cleanup_child(
+    pid: int,
+    is_pid_alive: Callable[[int], bool],
+    terminate_pid: Callable[[int], None],
+    process: Any = None,
+    port: int | None = None,
+    port_open: Callable[[int], bool] | None = None,
+    timeout_sec: float = 5.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    if not pid:
+        return
+
+    def child_alive() -> bool:
+        poll = getattr(process, "poll", None)
+        if callable(poll):
+            try:
+                return poll() is None
+            except Exception:
+                pass
+        try:
+            return bool(is_pid_alive(pid))
+        except Exception:
+            return True
+
+    try:
+        if child_alive():
+            terminate = getattr(process, "terminate", None)
+            if callable(terminate):
+                terminate()
+            else:
+                terminate_pid(pid)
     except Exception:
         pass
+
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    while child_alive():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            try:
+                kill = getattr(process, "kill", None)
+                if callable(kill):
+                    kill()
+                else:
+                    _default_kill_pid(pid)
+            except Exception:
+                pass
+            break
+        sleep_fn(min(0.05, remaining))
+
+    wait = getattr(process, "wait", None)
+    if callable(wait):
+        try:
+            wait(timeout=1.0)
+        except Exception:
+            pass
+    for stream_name in ("stdin", "stdout", "stderr"):
+        stream = getattr(process, stream_name, None)
+        close = getattr(stream, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+    if port is None or port_open is None:
+        return
+    port_deadline = time.monotonic() + min(1.0, max(0.0, timeout_sec))
+    while True:
+        try:
+            if not port_open(port):
+                return
+        except Exception:
+            return
+        remaining = port_deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        sleep_fn(min(0.05, remaining))
 
 
 def _rollback_metadata(data_dir: Path, rollback_dir: Path) -> dict[str, Any]:
@@ -439,6 +698,7 @@ def execute_reload(
                 is_pid_alive=alive,
                 probe_ready=probe,
                 sleep_fn=sleep,
+                process=process,
             )
             if outcome == "ready":
                 failure_reason = "ready"
@@ -451,17 +711,23 @@ def execute_reload(
                     rolledBackToVersion=None,
                     rolledBackToSha=None,
                     failedAttempts=None,
+                    clear_rollback_active=True,
                 )
-                state = read_release_state(data_dir)
-                state.pop("rollbackActive", None)
-                write_release_state(data_dir, state)
                 return 0
             failure_reason = outcome
         except Exception:
             failure_reason = "candidate_start_failed"
         finally:
             if pid and failure_reason != "ready":
-                _cleanup_child(pid, alive, terminate)
+                _cleanup_child(
+                    pid,
+                    alive,
+                    terminate,
+                    process=process,
+                    port=port,
+                    port_open=port_open,
+                    sleep_fn=sleep,
+                )
 
     selected_rollback = rollback_dir
     if selected_rollback is None:
@@ -479,6 +745,21 @@ def execute_reload(
             failedAttempts=attempts,
         )
         return 1
+
+    metadata = _rollback_metadata(data_dir, selected_rollback)
+    rollback_version = str(metadata.get("version", ""))
+    rollback_sha = str(metadata.get("commitSha", ""))
+    _update_upgrade(
+        data_dir,
+        rolledBackToVersion=rollback_version,
+        rolledBackToSha=rollback_sha,
+        reason=failure_reason,
+        last_rollback={
+            "version": rollback_version,
+            "commitSha": rollback_sha,
+            "reason": failure_reason,
+        },
+    )
 
     pid = 0
     try:
@@ -501,14 +782,14 @@ def execute_reload(
                 is_pid_alive=alive,
                 probe_ready=probe,
                 sleep_fn=sleep,
+                process=process,
             )
             if outcome == "ready":
-                metadata = _rollback_metadata(data_dir, selected_rollback)
                 _update_upgrade(
                     data_dir,
                     state="rolled_back",
-                    rolledBackToVersion=str(metadata.get("version", "")),
-                    rolledBackToSha=str(metadata.get("commitSha", "")),
+                    rolledBackToVersion=rollback_version,
+                    rolledBackToSha=rollback_sha,
                     failedAttempts=attempts,
                     reason=failure_reason,
                     rollbackActive=True,
@@ -523,7 +804,15 @@ def execute_reload(
         if pid:
             state = read_release_state(data_dir)
             if state.get("upgrade", {}).get("state") != "rolled_back":
-                _cleanup_child(pid, alive, terminate)
+                _cleanup_child(
+                    pid,
+                    alive,
+                    terminate,
+                    process=process,
+                    port=port,
+                    port_open=port_open,
+                    sleep_fn=sleep,
+                )
     _update_upgrade(data_dir, state="failed", reason=failure_reason, failedAttempts=attempts)
     return 1
 
@@ -570,7 +859,12 @@ def spawn_detached_reloader(
         str(exit_timeout),
     ]
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + str(repo_root)
+    last_good = data_dir / RELEASES_DIR_NAME / LAST_GOOD_DIR_NAME
+    if validate_snapshot_dir(data_dir, last_good):
+        runtime_root = last_good
+    else:
+        runtime_root = Path(__file__).resolve().parents[2]
+    env["PYTHONPATH"] = str(runtime_root / "src") + os.pathsep + str(runtime_root)
     options: dict[str, Any] = {}
     if os.name == "nt":
         options["creationflags"] = (
@@ -583,7 +877,7 @@ def spawn_detached_reloader(
     with (logs / "reloader.log").open("ab", buffering=0) as log:
         process = subprocess.Popen(
             command,
-            cwd=str(repo_root),
+            cwd=str(runtime_root),
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=log,

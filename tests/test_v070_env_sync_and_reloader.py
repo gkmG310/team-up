@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -108,7 +108,11 @@ class EnvSyncTests(unittest.TestCase):
             calls.append((command, kwargs))
             return SimpleNamespace(
                 returncode=0,
-                stdout="/bin:/usr/bin:/bin:relative://server/share:/bad" + chr(7) + ":/opt/custom",
+                stdout=(
+                    "MOTD\n__TEAMUP_PATH_BEGIN__/bin:/usr/bin:/bin:relative://server/share:/bad"
+                    + chr(7)
+                    + ":/opt/custom__TEAMUP_PATH_END__\ntrailing noise"
+                ),
             )
 
         result = env_sync.sync_login_path(
@@ -123,7 +127,10 @@ class EnvSyncTests(unittest.TestCase):
             {"synced": True, "source": "login_shell", "addedCount": 2, "existingCount": 2, "error": ""},
         )
         command, kwargs = calls[0]
-        self.assertEqual(command, ["/bin/zsh", "-l", "-c", 'printf "%s" "$PATH"'])
+        self.assertEqual(
+            command,
+            ["/bin/zsh", "-l", "-c", 'printf "__TEAMUP_PATH_BEGIN__%s__TEAMUP_PATH_END__" "$PATH"'],
+        )
         self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
         self.assertEqual(kwargs["timeout"], 3.0)
         self.assertNotIn("TEAMUP_CLI_TOKEN", kwargs["env"])
@@ -183,11 +190,98 @@ class EnvSyncTests(unittest.TestCase):
         result = env_sync.sync_login_path(
             env=env,
             platform_name="linux",
-            shell_runner=lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="/Tools:/tools:/TOOLS"),
+            shell_runner=lambda *args, **kwargs: SimpleNamespace(
+                returncode=0,
+                stdout="__TEAMUP_PATH_BEGIN__/Tools:/tools:/TOOLS__TEAMUP_PATH_END__",
+            ),
             home_dir=Path("unused"),
         )
         self.assertEqual(env["PATH"], "/Tools:/tools:/TOOLS")
         self.assertEqual(result["addedCount"], 2)
+
+    def test_posix_missing_sentinel_uses_fallback_instead_of_marking_synced(self) -> None:
+        env = {"PATH": "/custom"}
+        with patch.object(env_sync, "_existing_directories", return_value=["/fallback/bin"]):
+            result = env_sync.sync_login_path(
+                env=env,
+                platform_name="linux",
+                shell_runner=lambda *args, **kwargs: SimpleNamespace(
+                    returncode=0, stdout="MOTD without a path sentinel"
+                ),
+                home_dir=Path("unused"),
+            )
+        self.assertFalse(result["synced"])
+        self.assertEqual(result["source"], "fallback")
+        self.assertEqual(result["error"], "shell_invalid")
+        self.assertEqual(env["PATH"], "/custom:/fallback/bin")
+
+    def test_posix_rejects_fish_and_accepts_allowlisted_shell(self) -> None:
+        with patch.object(env_sync.os.path, "isfile", return_value=True), patch.object(
+            env_sync.os, "access", return_value=True
+        ):
+            self.assertEqual(
+                env_sync._select_login_shell({"SHELL": "/usr/local/bin/fish"}, "darwin"),
+                "/bin/zsh",
+            )
+            self.assertEqual(
+                env_sync._select_login_shell({"SHELL": "/usr/local/bin/bash"}, "darwin"),
+                "/usr/local/bin/bash",
+            )
+            self.assertEqual(
+                env_sync._select_login_shell({"SHELL": "bash"}, "darwin"),
+                "/bin/zsh",
+            )
+
+    def test_posix_fish_shell_falls_back_during_sync(self) -> None:
+        calls = []
+        env = {"PATH": "/custom", "SHELL": "/usr/local/bin/fish"}
+
+        def run_shell(command, **kwargs):
+            calls.append(command)
+            return SimpleNamespace(
+                returncode=0,
+                stdout="__TEAMUP_PATH_BEGIN__/bin:/opt/tools__TEAMUP_PATH_END__",
+            )
+
+        result = env_sync.sync_login_path(
+            env=env,
+            platform_name="darwin",
+            shell_runner=run_shell,
+            home_dir=Path("unused"),
+        )
+        self.assertTrue(result["synced"])
+        self.assertEqual(calls[0][0], "/bin/zsh")
+        self.assertEqual(env["PATH"], "/custom:/bin:/opt/tools")
+
+    def test_windows_rejects_unc_mixed_slashes_and_drive_relative_paths(self) -> None:
+        valid = {
+            r'"C:\Tools"': r"C:\Tools",
+            r'"C:/Tools"': "C:/Tools",
+            " D:\\Spaced Tools ": r"D:\Spaced Tools",
+        }
+        for raw, expected in valid.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(env_sync._valid_path_entry(raw, windows=True), expected)
+        for raw in (r"\/host/share", r"/\host\share", r"\foo", r"C:foo", r"\\host\share"):
+            with self.subTest(raw=raw):
+                self.assertEqual(env_sync._valid_path_entry(raw, windows=True), "")
+
+    def test_windows_reg_sz_expands_variables_and_unquotes_entries(self) -> None:
+        env = {"PATH": r"C:\Existing", "EXTRA": r"C:\Expanded"}
+
+        def read_registry(root, subkey):
+            if root == "HKLM":
+                return (r'%EXTRA%;"D:\Quoted Tools"', 1)
+            return None
+
+        result = env_sync.sync_login_path(
+            env=env,
+            platform_name="nt",
+            registry_reader=read_registry,
+            home_dir=Path("unused"),
+        )
+        self.assertTrue(result["synced"])
+        self.assertEqual(env["PATH"], r"C:\Existing;C:\Expanded;D:\Quoted Tools")
 
 
 class SnapshotTests(unittest.TestCase):
@@ -203,6 +297,7 @@ class SnapshotTests(unittest.TestCase):
         package = self.repo / "src" / "teamupd"
         package.mkdir(parents=True, exist_ok=True)
         (package / "__init__.py").write_text("VERSION = '1.2.3'\n", encoding="utf-8")
+        (self.repo / "scripts" / "teamup_cli.py").write_text("# test cli\n", encoding="utf-8")
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -294,6 +389,109 @@ class SnapshotTests(unittest.TestCase):
         self.assertFalse(reloader.validate_snapshot_dir(self.data, outside))
         self.assertFalse(reloader.validate_snapshot_dir(self.data, self.data / "releases" / "missing"))
 
+    def test_identical_release_clears_stale_states_and_preserves_last_reload(self) -> None:
+        initial = reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+        for stale_state in ("rolled_back", "failed", "reloading"):
+            with self.subTest(stale_state=stale_state):
+                state = json.loads(json.dumps(initial))
+                state["upgrade"] = {
+                    "state": stale_state,
+                    "lastReloadAt": "2026-01-02T03:04:05Z",
+                    "rollbackActive": True,
+                    "rolledBackToVersion": "old",
+                    "rolledBackToSha": "old-sha",
+                    "failedAttempts": 2,
+                    "reason": "boot_timeout",
+                }
+                state["rollbackActive"] = True
+                reloader.write_release_state(self.data, state)
+                returned = reloader.record_healthy_release(
+                    self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+                )
+                self.assertEqual(returned["upgrade"]["state"], "idle")
+                self.assertEqual(returned["upgrade"]["lastReloadAt"], "2026-01-02T03:04:05Z")
+                for key in reloader._RESET_UPGRADE_KEYS:
+                    self.assertNotIn(key, returned["upgrade"])
+                self.assertNotIn("rollbackActive", returned)
+
+    def test_recording_rereads_state_after_copy_and_preserves_concurrent_reload_time(self) -> None:
+        reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+        state = reloader.read_release_state(self.data)
+        state["upgrade"] = {"state": "rolled_back", "rollbackActive": True, "reason": "stale"}
+        reloader.write_release_state(self.data, state)
+        original_copytree = reloader.shutil.copytree
+
+        def copytree_and_update(*args, **kwargs):
+            result = original_copytree(*args, **kwargs)
+            reloader._update_upgrade(self.data, lastReloadAt="concurrent-reload-time")
+            return result
+
+        with patch.object(reloader.shutil, "copytree", side_effect=copytree_and_update):
+            returned = reloader.record_healthy_release(
+                self.data, self.repo, version="2", deployment_id="d2", commit_sha="def"
+            )
+        self.assertEqual(returned["lastGood"]["version"], "2")
+        self.assertEqual(returned["upgrade"]["state"], "idle")
+        self.assertEqual(returned["upgrade"]["lastReloadAt"], "concurrent-reload-time")
+        self.assertNotIn("rollbackActive", returned["upgrade"])
+        self.assertNotIn("reason", returned["upgrade"])
+
+    def test_intermediate_reparse_point_is_not_copied(self) -> None:
+        secret = self.repo / "window" / "kimi_vendor" / "secret.txt"
+        secret.write_text("must not escape", encoding="utf-8")
+        original = reloader._is_reparse_point
+        blocked = self.repo / "window"
+
+        def is_reparse(path):
+            return True if Path(path) == blocked else original(path)
+
+        with patch.object(reloader, "_is_reparse_point", side_effect=is_reparse):
+            state = reloader.record_healthy_release(
+                self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+            )
+        snapshot = Path(state["lastGood"]["snapshotDir"])
+        self.assertFalse((snapshot / "window" / "kimi_vendor" / "secret.txt").exists())
+        self.assertTrue(reloader.validate_snapshot_dir(self.data, snapshot))
+
+    def test_snapshot_rejects_reparse_point_in_required_intermediate_directory(self) -> None:
+        state = reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+        snapshot = Path(state["lastGood"]["snapshotDir"])
+        original = reloader._is_reparse_point
+        blocked = snapshot / "src" / "teamupd"
+
+        def is_reparse(path):
+            return True if Path(path) == blocked else original(path)
+
+        with patch.object(reloader, "_is_reparse_point", side_effect=is_reparse):
+            self.assertFalse(reloader.validate_snapshot_dir(self.data, snapshot))
+
+    def test_snapshot_requires_cli_and_rejects_reparse_last_good_replacement(self) -> None:
+        state = reloader.record_healthy_release(
+            self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"
+        )
+        snapshot = Path(state["lastGood"]["snapshotDir"])
+        (snapshot / "scripts" / "teamup_cli.py").unlink()
+        self.assertFalse(reloader.validate_snapshot_dir(self.data, snapshot))
+        (snapshot / "scripts" / "teamup_cli.py").write_text("# restored\n", encoding="utf-8")
+
+        original = reloader._is_reparse_point
+
+        def is_reparse(path):
+            return True if Path(path) == snapshot else original(path)
+
+        with patch.object(reloader, "_is_reparse_point", side_effect=is_reparse):
+            with self.assertRaises(ValueError):
+                reloader.record_healthy_release(
+                    self.data, self.repo, version="2", deployment_id="d2", commit_sha="def"
+                )
+        self.assertEqual(reloader.read_release_state(self.data)["lastGood"]["version"], "1")
+
     def test_git_head_resolution_failure_is_empty(self) -> None:
         self.assertEqual(reloader.resolve_git_head_sha(self.base / "not-a-repo"), "")
 
@@ -309,6 +507,7 @@ class ReloadTests(unittest.TestCase):
         (package / "__init__.py").write_text("VERSION = 'candidate'\n", encoding="utf-8")
         for relative in ("window/kimi_vendor", "scripts"):
             (self.repo / relative).mkdir(parents=True)
+        (self.repo / "scripts" / "teamup_cli.py").write_text("# test cli\n", encoding="utf-8")
         (self.repo / "original-sentinel").write_text("unchanged", encoding="utf-8")
 
     def tearDown(self) -> None:
@@ -339,7 +538,7 @@ class ReloadTests(unittest.TestCase):
             return SimpleNamespace(pid=pid)
 
         def is_pid_alive(pid):
-            return False if pid == 100 else True
+            return False if pid == 100 or pid in terminated else True
 
         def probe_ready(pid, port, data_dir, active_root):
             probes.append(active_root)
@@ -415,7 +614,7 @@ class ReloadTests(unittest.TestCase):
             max_attempts=2,
             boot_timeout=0,
             exit_timeout=0,
-            is_pid_alive=lambda pid: pid != 100,
+            is_pid_alive=lambda pid: pid != 100 and pid not in terminated,
             is_port_open=lambda port: False,
             spawn_daemon=spawn_daemon,
             probe_ready=probe_ready,
@@ -529,13 +728,227 @@ class ReloadTests(unittest.TestCase):
         self.assertIn("teamupd.reloader", command[0])
         self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
         self.assertIs(kwargs["stderr"], subprocess.STDOUT)
-        self.assertEqual(kwargs["env"]["PYTHONPATH"], str(self.repo / "src") + os.pathsep + str(self.repo))
+        runtime_root = Path(reloader.__file__).resolve().parents[2]
+        self.assertEqual(kwargs["env"]["PYTHONPATH"], str(runtime_root / "src") + os.pathsep + str(runtime_root))
+        self.assertEqual(kwargs["cwd"], str(runtime_root))
+        self.assertEqual(command[0][command[0].index("--repo-root") + 1], str(self.repo))
         if os.name == "nt":
             self.assertTrue(kwargs["creationflags"] & 0x00000008)
             self.assertTrue(kwargs["creationflags"] & 0x00000200)
             self.assertTrue(kwargs["creationflags"] & 0x08000000)
         else:
             self.assertTrue(kwargs["start_new_session"])
+    def test_detached_reloader_uses_trusted_snapshot_when_candidate_is_broken(self) -> None:
+        snapshot = self.make_last_good()
+        (self.repo / "src" / "teamupd" / "__init__.py").write_text(
+            "this is not valid python !!!\n", encoding="utf-8"
+        )
+        with patch.object(reloader.subprocess, "Popen", return_value=SimpleNamespace(pid=5678)) as popen:
+            pid = reloader.spawn_detached_reloader(
+                old_pid=100,
+                port=8766,
+                data_dir=self.data,
+                repo_root=self.repo,
+                python_exe="python-test",
+            )
+        self.assertEqual(pid, 5678)
+        command, kwargs = popen.call_args
+        self.assertEqual(kwargs["cwd"], str(snapshot))
+        self.assertEqual(
+            kwargs["env"]["PYTHONPATH"], str(snapshot / "src") + os.pathsep + str(snapshot)
+        )
+        self.assertEqual(command[0][command[0].index("--repo-root") + 1], str(self.repo))
+        self.assertNotEqual(kwargs["cwd"], str(self.repo))
+
+    def test_spawn_daemon_uses_log_files_and_detached_process_options(self) -> None:
+        with patch.object(reloader.subprocess, "Popen", return_value=SimpleNamespace(pid=2222)) as popen:
+            process = reloader._spawn_daemon(
+                repo_root=self.repo,
+                port=8766,
+                data_dir=self.data,
+                python_exe="python-test",
+                runtime_mode="local_worktree",
+                env={},
+            )
+        self.assertEqual(process.pid, 2222)
+        kwargs = popen.call_args.kwargs
+        self.assertTrue(kwargs["close_fds"])
+        self.assertIsNot(kwargs["stdout"], subprocess.DEVNULL)
+        self.assertIsNot(kwargs["stderr"], subprocess.DEVNULL)
+        self.assertTrue(kwargs["stdout"].closed)
+        self.assertTrue(kwargs["stderr"].closed)
+        self.assertEqual(Path(kwargs["stdout"].name).name, "teamupd-stdout.log")
+        self.assertEqual(Path(kwargs["stderr"].name).name, "teamupd-stderr.log")
+        if os.name == "nt":
+            self.assertTrue(kwargs["creationflags"] & 0x00000008)
+            self.assertTrue(kwargs["creationflags"] & 0x00000200)
+            self.assertTrue(kwargs["creationflags"] & 0x08000000)
+        else:
+            self.assertTrue(kwargs["start_new_session"])
+
+    def test_rollback_metadata_is_persisted_before_rollback_process_is_ready(self) -> None:
+        rollback = self.make_last_good()
+        terminated = []
+        observed = []
+        next_pid = iter((200, 201))
+
+        def spawn_daemon(**kwargs):
+            return SimpleNamespace(pid=next(next_pid))
+
+        def probe_ready(pid, port, data_dir, active_root):
+            if active_root != rollback:
+                return "not_ready"
+            state = reloader.read_release_state(self.data)
+            observed.append(state)
+            return "ready"
+
+        result = reloader.execute_reload(
+            old_pid=100,
+            port=8766,
+            data_dir=self.data,
+            repo_root=self.repo,
+            python_exe="python-test",
+            max_attempts=1,
+            boot_timeout=0,
+            exit_timeout=0,
+            rollback_dir=rollback,
+            is_pid_alive=lambda pid: pid != 100 and pid not in terminated,
+            is_port_open=lambda port: False,
+            spawn_daemon=spawn_daemon,
+            probe_ready=probe_ready,
+            terminate_pid=terminated.append,
+            sleep_fn=lambda seconds: None,
+        )
+        self.assertEqual(result, 0)
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(observed[0]["upgrade"]["state"], "reloading")
+        self.assertEqual(observed[0]["upgrade"]["rolledBackToVersion"], "stable")
+        self.assertEqual(observed[0]["upgrade"]["rolledBackToSha"], "123456789abc")
+        self.assertNotIn("rollbackActive", observed[0]["upgrade"])
+        self.assertEqual(
+            observed[0]["lastRollback"],
+            {"version": "stable", "commitSha": "123456789abc", "reason": "boot_timeout"},
+        )
+
+    def test_reparse_point_without_windows_file_attributes_is_safe(self) -> None:
+        path = SimpleNamespace(lstat=lambda: SimpleNamespace(st_mode=0))
+        with patch.object(reloader.stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400, create=True):
+            self.assertFalse(reloader._is_reparse_point(path))
+
+    def test_windows_pid_alive_uses_exit_code_and_access_denied(self) -> None:
+        exit_status = 259
+
+        def get_exit_code(handle, pointer):
+            pointer._obj.value = exit_status
+            return True
+
+        kernel32 = SimpleNamespace(
+            OpenProcess=Mock(return_value=123),
+            GetExitCodeProcess=Mock(side_effect=get_exit_code),
+            CloseHandle=Mock(return_value=True),
+        )
+        with patch.object(reloader.os, "name", "nt"), patch(
+            "ctypes.WinDLL", return_value=kernel32
+        ), patch.object(reloader.os, "kill") as kill:
+            self.assertTrue(reloader._default_is_pid_alive(321))
+            exit_status = 0
+            self.assertFalse(reloader._default_is_pid_alive(321))
+            kernel32.OpenProcess.return_value = None
+            with patch("ctypes.get_last_error", return_value=5):
+                self.assertTrue(reloader._default_is_pid_alive(321))
+            with patch("ctypes.get_last_error", return_value=87):
+                self.assertFalse(reloader._default_is_pid_alive(321))
+        kill.assert_not_called()
+
+    def test_linux_zombie_is_dead_without_kill_fallback(self) -> None:
+        with patch.object(reloader.os, "name", "posix"), patch.object(
+            reloader.sys, "platform", "linux"
+        ), patch.object(reloader.Path, "read_text", return_value="321 (team upd) Z 1 2 3"), patch.object(
+            reloader.os, "kill"
+        ) as kill:
+            self.assertFalse(reloader._default_is_pid_alive(321))
+        kill.assert_not_called()
+
+    def test_wait_ready_detects_popen_exit_before_probing_or_sleeping(self) -> None:
+        process = SimpleNamespace(poll=Mock(return_value=1))
+        probe = Mock()
+        alive = Mock()
+        outcome = reloader._wait_ready(
+            pid=200,
+            port=8766,
+            data_dir=self.data,
+            active_root=self.repo,
+            timeout_sec=20,
+            is_pid_alive=alive,
+            probe_ready=probe,
+            sleep_fn=lambda seconds: self.fail("must not sleep after process exit"),
+            process=process,
+        )
+        self.assertEqual(outcome, "daemon_exited")
+        alive.assert_not_called()
+        probe.assert_not_called()
+
+    def test_cleanup_child_terminates_reaps_and_waits_for_port_release(self) -> None:
+        class Child:
+            def __init__(self):
+                self.returncode = None
+                self.terminate = Mock(side_effect=self.mark_stopped)
+                self.kill = Mock()
+                self.wait = Mock()
+
+            def mark_stopped(self):
+                self.returncode = 0
+
+            def poll(self):
+                return self.returncode
+
+        child = Child()
+        port_open = Mock(side_effect=(True, False))
+        sleeps = []
+        reloader._cleanup_child(
+            200,
+            lambda pid: True,
+            lambda pid: self.fail("Popen.terminate should be used"),
+            process=child,
+            port=8766,
+            port_open=port_open,
+            timeout_sec=0.2,
+            sleep_fn=sleeps.append,
+        )
+        child.terminate.assert_called_once_with()
+        child.kill.assert_not_called()
+        child.wait.assert_called_once_with(timeout=1.0)
+        self.assertEqual(port_open.call_count, 2)
+        self.assertTrue(sleeps)
+
+    def test_cleanup_child_escalates_to_kill_after_timeout(self) -> None:
+        class Child:
+            def __init__(self):
+                self.returncode = None
+                self.terminate = Mock()
+                self.kill = Mock(side_effect=self.mark_killed)
+                self.wait = Mock()
+
+            def mark_killed(self):
+                self.returncode = -9
+
+            def poll(self):
+                return self.returncode
+
+        child = Child()
+        with patch.object(reloader, "_default_kill_pid") as kill_pid:
+            reloader._cleanup_child(
+                200,
+                lambda pid: True,
+                lambda pid: None,
+                process=child,
+                timeout_sec=0,
+                sleep_fn=lambda seconds: None,
+            )
+        child.terminate.assert_called_once_with()
+        child.kill.assert_called_once_with()
+        child.wait.assert_called_once_with(timeout=1.0)
+        kill_pid.assert_not_called()
 
 
 if __name__ == "__main__":

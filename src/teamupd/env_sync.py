@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ntpath
 import os
 from pathlib import Path
 import posixpath
@@ -21,6 +20,10 @@ _WINDOWS_COMMON_RELATIVE = (".local/bin", ".opencode/bin", ".kimi-code/bin")
 _POSIX_COMMON_ABSOLUTE = ("/opt/homebrew/bin", "/usr/local/bin")
 _POSIX_COMMON_RELATIVE = (".local/bin", ".cargo/bin", ".opencode/bin", ".kimi-code/bin")
 _EXPAND_VARIABLE = re.compile(r"%([^%]+)%")
+_WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\/]")
+_POSIX_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+_PATH_BEGIN = "__TEAMUP_PATH_BEGIN__"
+_PATH_END = "__TEAMUP_PATH_END__"
 
 
 def _default_registry_reader(root: str, subkey: str) -> tuple[str, int]:
@@ -43,12 +46,16 @@ def _expand_windows_value(value: str, env: MutableMapping[str, str]) -> str:
 def _valid_path_entry(value: Any, *, windows: bool) -> str:
     if not isinstance(value, str):
         return ""
-    if not value.strip() or value.startswith(("\\\\", "//")):
+    value = value.strip()
+    if windows and len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        value = value[1:-1].strip()
+    if not value or value.startswith(("\\\\", "//")):
         return ""
     if any(ord(char) < 32 or ord(char) == 127 for char in value):
         return ""
-    is_absolute = ntpath.isabs(value) if windows else posixpath.isabs(value)
-    return value if is_absolute else ""
+    if windows:
+        return value if _WINDOWS_ABSOLUTE.match(value) else ""
+    return value if posixpath.isabs(value) else ""
 
 
 def _path_key(env: MutableMapping[str, str], windows: bool) -> str:
@@ -94,13 +101,12 @@ def _windows_path_candidates(
     for root, subkey in _WINDOWS_ENVIRONMENT_KEYS:
         try:
             raw = registry_reader(root, subkey)
-            value_type = None
             if isinstance(raw, tuple):
-                raw, value_type = raw
+                raw, _value_type = raw
             if raw is None:
                 continue
             value = str(raw)
-            if value_type == 2:
+            if "%" in value:
                 value = _expand_windows_value(value, env)
             values.extend(value.split(";"))
         except (OSError, ValueError, TypeError):
@@ -121,7 +127,12 @@ def _windows_path_candidates(
 
 def _select_login_shell(env: MutableMapping[str, str], platform_name: str) -> str:
     configured = str(env.get("SHELL") or "")
-    if posixpath.isabs(configured) and os.path.isfile(configured) and os.access(configured, os.X_OK):
+    if (
+        posixpath.basename(configured) in _POSIX_SHELLS
+        and posixpath.isabs(configured)
+        and os.path.isfile(configured)
+        and os.access(configured, os.X_OK)
+    ):
         return configured
     if platform_name == "darwin":
         return "/bin/zsh"
@@ -142,7 +153,7 @@ def _run_login_shell(
         if key not in {"TEAMUP_CLI_TOKEN", "NODE_OPTIONS"}
     }
     return shell_runner(
-        [shell, "-l", "-c", 'printf "%s" "$PATH"'],
+        [shell, "-l", "-c", 'printf "__TEAMUP_PATH_BEGIN__%s__TEAMUP_PATH_END__" "$PATH"'],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -200,9 +211,20 @@ def sync_login_path(
                 if not isinstance(output, str) or not output:
                     errors.append("shell_empty")
                 else:
-                    shell_candidates = output.split(":")
-                    synced = True
-                    source = "login_shell"
+                    begin = output.find(_PATH_BEGIN)
+                    end = output.find(_PATH_END, begin + len(_PATH_BEGIN)) if begin >= 0 else -1
+                    if begin < 0 or end < 0:
+                        errors.append("shell_invalid")
+                        output = ""
+                    else:
+                        output = output[begin + len(_PATH_BEGIN) : end]
+                    if begin >= 0 and end >= 0:
+                        if not output:
+                            errors.append("shell_empty")
+                        else:
+                            shell_candidates = output.split(":")
+                            synced = True
+                            source = "login_shell"
         except subprocess.TimeoutExpired:
             errors.append("shell_timeout")
         except (OSError, ValueError, TypeError):
