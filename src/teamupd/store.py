@@ -2333,6 +2333,14 @@ class TeamUpStore(StoreTelemetryMixin):
                 raise StoreError("task_not_found", "任务记录缺失", status=404)
 
             if disp["status"] in ("passed", "failed", "cancelled"):
+                if disp["status"] == "cancelled" and worktree_path is not None:
+                    clean_wt = str(worktree_path or "").strip()
+                    if clean_wt:
+                        conn.execute(
+                            "UPDATE dispatches SET worktree_path = ? WHERE dispatch_id = ? "
+                            "AND status = 'cancelled' AND COALESCE(worktree_path, '') = ''",
+                            (clean_wt, dispatch_id),
+                        )
                 return self._project_run_detail_conn(conn, run["task_ref"])
 
             if worktree_path is None:

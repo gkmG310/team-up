@@ -2721,6 +2721,101 @@ class R2RegressionTests(unittest.TestCase):
             self.assertIsNone(d3_row["worktree_path"])
             harness.store.cancel_run(run3["taskRef"], runtime=harness.runtime, prune=False)
 
+            # Scenario 3 (R5 P2-1 immediate): cancel happens BEFORE pre-write mark_dispatch_runtime failure + locked file.
+            run4 = harness.create_run(
+                role="kimiwork", card_id="r5-cancel-before-mark", paths=["src/allowed.txt"], max_attempts=1,
+            )
+            cap4: dict[str, Any] = {}
+
+            def cancel_then_fail_mark(dispatch_id, **kwargs):
+                wt_p = Path(str(kwargs.get("worktree_path") or ""))
+                cap4["did"] = dispatch_id
+                cap4["wt"] = wt_p
+                cap4["fh"] = (wt_p / "src" / "allowed.txt").open("rb")
+                if os.name != "nt":
+                    harness.runtime.cleanup_worktree = lambda _h: (_ for _ in ()).throw(OSError("busy"))
+                harness.store.cancel_run(run4["taskRef"], runtime=harness.runtime, prune=False)
+                raise sqlite3.OperationalError("database is locked")
+
+            harness.store.mark_dispatch_runtime = cancel_then_fail_mark
+            try:
+                status4, resp4 = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+            finally:
+                harness.store.mark_dispatch_runtime = orig_mark
+                harness.runtime.cleanup_worktree = orig_cleanup
+                if cap4.get("fh") is not None:
+                    cap4["fh"].close()
+            self.assertEqual(status4, 200, resp4)
+            self.assertEqual(resp4.get("code"), "mcp_state_unavailable")
+            self.assertEqual(manager.active_count(), 0)
+            wt4 = cap4["wt"]
+            # Idempotent second replay must preserve cancelled/task_cancelled and original path without requeuing.
+            harness.store.requeue_undelivered_dispatch(cap4["did"], summary="replay", worktree_path=str(wt4))
+            with harness.store._read() as conn:
+                d4_row = conn.execute(
+                    "SELECT status, reason_code, worktree_path FROM dispatches WHERE dispatch_id = ?", (cap4["did"],),
+                ).fetchone()
+                t4_row = conn.execute(
+                    "SELECT status, worktree_path FROM tasks WHERE card_id = ?", ("r5-cancel-before-mark",),
+                ).fetchone()
+            self.assertEqual(d4_row["status"], "cancelled")
+            self.assertEqual(d4_row["reason_code"], "task_cancelled")
+            self.assertEqual(d4_row["worktree_path"], str(wt4))
+            self.assertEqual(t4_row["status"], "cancelled")
+            self.assertIsNone(t4_row["worktree_path"])
+            harness.store.prune_terminal_worktrees(harness.runtime, run4["taskRef"], existing_only=True)
+            harness.store.recover_orphaned_dispatches(runtime=harness.runtime)
+            self.assertFalse(wt4.exists())
+
+            # Scenario 4 (R5 P2-1 delayed flush): both mark & initial requeue fail -> cancel -> recover flush -> GC cleans up.
+            run5 = harness.create_run(
+                role="kimiwork", card_id="r5-delayed-cancel-flush", paths=["src/allowed.txt"], max_attempts=1,
+            )
+            cap5: dict[str, Any] = {}
+            orig_requeue = harness.store.requeue_undelivered_dispatch
+
+            def lock_and_fail_mark5(dispatch_id, **kwargs):
+                wt_p = Path(str(kwargs.get("worktree_path") or ""))
+                cap5["did"] = dispatch_id
+                cap5["wt"] = wt_p
+                cap5["fh"] = (wt_p / "src" / "allowed.txt").open("rb")
+                if os.name != "nt":
+                    harness.runtime.cleanup_worktree = lambda _h: (_ for _ in ()).throw(OSError("busy"))
+                raise sqlite3.OperationalError("database is locked")
+
+            def fail_requeue_once(dispatch_id, **kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+            harness.store.mark_dispatch_runtime = lock_and_fail_mark5
+            harness.store.requeue_undelivered_dispatch = fail_requeue_once
+            try:
+                status5, resp5 = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+            finally:
+                harness.store.mark_dispatch_runtime = orig_mark
+                harness.store.requeue_undelivered_dispatch = orig_requeue
+                harness.runtime.cleanup_worktree = orig_cleanup
+                if cap5.get("fh") is not None:
+                    cap5["fh"].close()
+            self.assertEqual(status5, 200, resp5)
+            wt5 = cap5["wt"]
+            self.assertEqual(
+                manager._pending_settlements[cap5["did"]]["retained_worktree_path"], str(wt5),
+            )
+            harness.store.cancel_run(run5["taskRef"], runtime=harness.runtime, prune=False)
+            clock[0] += 40.0
+            self.assertEqual(manager.flush_pending_settlements(), 1)
+            self.assertEqual(manager.active_count(), 0)
+            with harness.store._read() as conn:
+                d5_row = conn.execute(
+                    "SELECT status, reason_code, worktree_path FROM dispatches WHERE dispatch_id = ?", (cap5["did"],),
+                ).fetchone()
+            self.assertEqual(d5_row["status"], "cancelled")
+            self.assertEqual(d5_row["reason_code"], "task_cancelled")
+            self.assertEqual(d5_row["worktree_path"], str(wt5))
+            harness.store.prune_terminal_worktrees(harness.runtime, run5["taskRef"], existing_only=True)
+            harness.store.recover_orphaned_dispatches(runtime=harness.runtime)
+            self.assertFalse(wt5.exists())
+
 def _wait_for(predicate, timeout: float = 2.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
