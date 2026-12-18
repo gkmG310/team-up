@@ -511,6 +511,43 @@ class RepoHygieneTests(unittest.TestCase):
                 violations,
             )
 
+    def test_snapshot_dependencies_distinguishes_module_not_found_and_import_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "src/teamupd/__init__.py", 'VERSION = "0.7.1"\n')
+            write(
+                root,
+                "src/teamupd/__main__.py",
+                "try:\n"
+                "    from . import r5_missing_pkg_attr\n"
+                "except ModuleNotFoundError:\n"
+                "    pass\n"
+                "except ImportError:\n"
+                "    raise\n\n"
+                "try:\n"
+                "    from .r5_missing_submod import x\n"
+                "except ModuleNotFoundError:\n"
+                "    pass\n"
+                "except ImportError:\n"
+                "    raise\n",
+            )
+            write(
+                root,
+                "src/teamupd/reloader.py",
+                "from pathlib import Path\n"
+                "REQUIRED_SNAPSHOT_FILES = (\n"
+                '    Path("src/teamupd/__init__.py"),\n'
+                '    Path("src/teamupd/__main__.py"),\n'
+                '    Path("src/teamupd/reloader.py"),\n'
+                '    Path("window/kimi_vendor/index.html"),\n'
+                ")\n",
+            )
+            write(root, "window/kimi_vendor/index.html", "<!doctype html><html></html>\n")
+            violations = hygiene.check_snapshot_dependencies(root)
+            joined = "\n".join(violations)
+            self.assertIn("unresolved local import: teamupd.r5_missing_pkg_attr", joined)
+            self.assertNotIn("teamupd.r5_missing_submod", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

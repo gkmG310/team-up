@@ -575,7 +575,19 @@ def _package_defined_names(root: Path, package: str) -> set[str]:
     return names
 
 
-def _catches_import_error(handlers: list[ast.ExceptHandler]) -> bool:
+def _handler_can_raise(body: list[ast.stmt]) -> bool:
+    stack: list[ast.AST] = list(body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Raise):
+            return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _handler_suppresses(handlers: list[ast.ExceptHandler], exc_types: frozenset[str]) -> bool:
     for handler in handlers:
         if handler.type is None:
             matches = True
@@ -585,10 +597,20 @@ def _catches_import_error(handlers: list[ast.ExceptHandler]) -> bool:
                 if isinstance(handler.type, ast.Tuple)
                 else [_expression_name(handler.type)]
             )
-            matches = any(n in {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"} for n in names)
+            matches = any(n in exc_types for n in names)
         if matches:
-            return not any(isinstance(stmt, ast.Raise) for stmt in handler.body)
+            return not _handler_can_raise(handler.body)
     return False
+
+
+def _suppressed_import_exceptions(handlers: list[ast.ExceptHandler]) -> tuple[bool, bool]:
+    suppresses_mnf = _handler_suppresses(
+        handlers, frozenset({"ModuleNotFoundError", "ImportError", "Exception", "BaseException"})
+    )
+    suppresses_imp = _handler_suppresses(
+        handlers, frozenset({"ImportError", "Exception", "BaseException"})
+    )
+    return suppresses_mnf, suppresses_imp
 
 
 def _import_refs(root: Path, path: Path, tree: ast.AST) -> list[tuple[str, int, bool]]:
@@ -596,29 +618,29 @@ def _import_refs(root: Path, path: Path, tree: ast.AST) -> list[tuple[str, int, 
     package = current if path.name == "__init__.py" else current.rpartition(".")[0]
     refs: list[tuple[str, int, bool]] = []
 
-    def walk(node: ast.AST, optional_import: bool):
-        yield node, optional_import
+    def walk(node: ast.AST, suppressed_mnf: bool, suppressed_imp: bool):
+        yield node, suppressed_mnf, suppressed_imp
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             for child in ast.iter_child_nodes(node):
-                yield from walk(child, False)
+                yield from walk(child, False, False)
             return
         if isinstance(node, ast.Try):
-            body_optional = optional_import or _catches_import_error(node.handlers)
+            h_mnf, h_imp = _suppressed_import_exceptions(node.handlers)
             for child in node.body:
-                yield from walk(child, body_optional)
+                yield from walk(child, suppressed_mnf or h_mnf, suppressed_imp or h_imp)
             for handler in node.handlers:
-                yield from walk(handler, optional_import)
+                yield from walk(handler, suppressed_mnf, suppressed_imp)
             for child in node.orelse:
-                yield from walk(child, optional_import)
+                yield from walk(child, suppressed_mnf, suppressed_imp)
             for child in node.finalbody:
-                yield from walk(child, optional_import)
+                yield from walk(child, suppressed_mnf, suppressed_imp)
             return
         for child in ast.iter_child_nodes(node):
-            yield from walk(child, optional_import)
+            yield from walk(child, suppressed_mnf, suppressed_imp)
 
-    for node, optional_import in walk(tree, False):
+    for node, suppressed_mnf, suppressed_imp in walk(tree, False, False):
         if isinstance(node, ast.Import):
-            refs.extend((alias.name, node.lineno, not optional_import) for alias in node.names)
+            refs.extend((alias.name, node.lineno, not suppressed_mnf) for alias in node.names)
             continue
         if not isinstance(node, ast.ImportFrom):
             continue
@@ -632,9 +654,8 @@ def _import_refs(root: Path, path: Path, tree: ast.AST) -> list[tuple[str, int, 
             base = ".".join(base_parts)
         else:
             base = node.module or ""
-        report_unresolved = not optional_import
         if base:
-            refs.append((base, node.lineno, report_unresolved))
+            refs.append((base, node.lineno, not suppressed_mnf))
         base_path = _module_path(root, base) if base else None
         base_is_package = bool(base_path and base_path.name == "__init__.py" and base_path.is_file())
         package_names = (
@@ -648,7 +669,8 @@ def _import_refs(root: Path, path: Path, tree: ast.AST) -> list[tuple[str, int, 
             if candidate_path is not None and candidate_path.is_file():
                 refs.append((candidate, node.lineno, True))
             elif base_is_package and base.startswith(("teamupd", "trisession")) and alias.name not in package_names:
-                refs.append((candidate, node.lineno, report_unresolved))
+                # `from pkg import missing` raises ImportError (not ModuleNotFoundError).
+                refs.append((candidate, node.lineno, not suppressed_imp))
     return refs
 
 
