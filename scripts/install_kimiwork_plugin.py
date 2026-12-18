@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Render and optionally install the Kimi Work Team Up plugin package.
 
-The source template under ``plugins/kimiwork-teamup`` uses ``<PYTHON_EXE>``
-and ``<TEAMUP_SRC>`` placeholders. This script renders them with the current
-``sys.executable`` and the absolute repository ``src`` path, can emit a
-standard ``mcpServers`` JSON fragment, and can sync only the plugin-owned
-files into a target directory without touching unrelated files.
+The source template under ``plugins/kimiwork-teamup`` uses ``<PYTHON_EXE>``,
+``<TEAMUP_SRC>``, and ``<WORKER_ROLE>`` placeholders. This script renders them
+with the current ``sys.executable``, the absolute repository ``src`` path, and
+the selected worker role, can emit a standard ``mcpServers`` JSON fragment, and
+can sync only the plugin-owned files into a target directory without touching
+unrelated files.
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ SRC_ROOT = (REPO_ROOT / "src").resolve()
 PLUGIN_NAME = "kimiwork-teamup"
 PYTHON_PLACEHOLDER = "<PYTHON_EXE>"
 SRC_PLACEHOLDER = "<TEAMUP_SRC>"
+ROLE_PLACEHOLDER = "<WORKER_ROLE>"
 _ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 
 
@@ -93,6 +95,7 @@ def render_plugin(role: str = "kimiwork") -> tuple[dict[str, Any], dict[str, byt
     replacements = {
         PYTHON_PLACEHOLDER: python_exe,
         SRC_PLACEHOLDER: src_path,
+        ROLE_PLACEHOLDER: role,
     }
     files: dict[str, bytes] = {}
     for source in sorted(TEMPLATE_DIR.rglob("*")):

@@ -36,6 +36,14 @@ def _decode_json_stdout(proc: subprocess.CompletedProcess[bytes]) -> dict:
     return json.loads(proc.stdout.decode("utf-8"))
 
 
+def _load_installer_module():
+    spec = importlib.util.spec_from_file_location("teamup_install_kimiwork_plugin_v073", INSTALLER)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class KimiWorkPluginTemplateTests(unittest.TestCase):
     def test_plugin_manifest_contract(self) -> None:
         manifest_path = PLUGIN_DIR / "kimi.plugin.json"
@@ -68,7 +76,7 @@ class KimiWorkPluginTemplateTests(unittest.TestCase):
             "name: teamup-watchdog",
             "description: 按端认领 Team Up 卡片、看门狗自动等待与原地热自修交付",
             "eligibleRoles",
-            "kimiwork",
+            "<WORKER_ROLE>",
             "绝不抢占无头 CLI 默认池卡片",
             "teamup_wait_for_card(timeout_sec=300, auto_claim=True)",
             "card.dispatchId",
@@ -76,6 +84,14 @@ class KimiWorkPluginTemplateTests(unittest.TestCase):
             "card.paths",
             "card.summary",
             "card.verifyCommands",
+            "card.artifactType",
+            "card.issueVersion",
+            "card.confirmedDecisions",
+            "card.artifactSpec",
+            "card.workspacePath",
+            "`code` 卡片",
+            "`file` / `controlled_op` 卡片",
+            "`consult` / `research` 非代码只读卡片",
             "worktreePath",
             "paths",
             "teamup_release_card",
@@ -110,6 +126,96 @@ class InstallKimiWorkPluginTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
+
+    def _assert_skill_role_binding(self, skill_text: str, role: str) -> None:
+        self.assertNotIn("<WORKER_ROLE>", skill_text)
+        self.assertIn(f"`eligibleRoles` 显式指派给 `{role}` 的卡片", skill_text)
+        self.assertIn(f"默认池不包含 `{role}`", skill_text)
+        self.assertIn(f"若拿到的卡片未显式包含 `{role}`", skill_text)
+        self.assertIn(f"不属于 `{role}` 的卡片", skill_text)
+        self.assertIn("Kimi Work", skill_text)
+        self.assertIn("kimi.plugin.json", skill_text)
+        self.assertIn("automation", skill_text)
+        other = "desktopqa" if role == "kimiwork" else "kimiwork"
+        for contradiction in (
+            f"显式指派给 `{other}`",
+            f"默认池不包含 `{other}`",
+            f"未显式包含 `{other}`",
+            f"不属于 `{other}`",
+        ):
+            with self.subTest(contradiction=contradiction):
+                self.assertNotIn(contradiction, skill_text)
+
+    def _assert_rendered_role_files(self, out_dir: Path, role: str) -> None:
+        manifest_text = (out_dir / "kimi.plugin.json").read_text(encoding="utf-8")
+        self.assertIn('"--role"', manifest_text)
+        manifest = json.loads(manifest_text)
+        server = manifest["mcpServers"]["teamup"]
+        args = server["args"]
+        self.assertEqual(args[args.index("--role") + 1], role)
+        self.assertEqual(args, ["-B", "-m", "teamupd.mcp_worker", "--role", role])
+        self.assertEqual(manifest["name"], "teamup-worker")
+        self.assertEqual(manifest["version"], "0.7.3")
+        self.assertEqual(server["toolTimeoutMs"], 660000)
+        rendered_skill = (out_dir / "skills" / "teamup-watchdog" / "SKILL.md").read_text(encoding="utf-8")
+        self._assert_skill_role_binding(rendered_skill, role)
+
+    def test_default_render_plugin_binds_kimiwork_role_in_manifest_and_skill(self) -> None:
+        module = _load_installer_module()
+        manifest, files = module.render_plugin("kimiwork")
+        self.assertEqual(
+            manifest["mcpServers"]["teamup"]["args"],
+            ["-B", "-m", "teamupd.mcp_worker", "--role", "kimiwork"],
+        )
+        self.assertEqual(set(files), {"kimi.plugin.json", "skills/teamup-watchdog/SKILL.md"})
+        skill = files["skills/teamup-watchdog/SKILL.md"].decode("utf-8")
+        self._assert_skill_role_binding(skill, "kimiwork")
+        default_manifest, default_files = module.render_plugin()
+        self.assertEqual(
+            default_manifest["mcpServers"]["teamup"]["args"],
+            manifest["mcpServers"]["teamup"]["args"],
+        )
+        self.assertEqual(default_files, files)
+
+        out_dir = self.tmp / "default-role-render"
+        proc = _run_installer(["--out-dir", str(out_dir)])
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        summary = _decode_json_stdout(proc)
+        self.assertEqual(summary["role"], "kimiwork")
+        self._assert_rendered_role_files(out_dir, "kimiwork")
+
+    def test_custom_render_plugin_desktopqa_binds_skill_without_kimiwork_contradictions(self) -> None:
+        module = _load_installer_module()
+        manifest, files = module.render_plugin("desktopqa")
+        self.assertEqual(
+            manifest["mcpServers"]["teamup"]["args"],
+            ["-B", "-m", "teamupd.mcp_worker", "--role", "desktopqa"],
+        )
+        self.assertEqual(set(files), {"kimi.plugin.json", "skills/teamup-watchdog/SKILL.md"})
+        skill = files["skills/teamup-watchdog/SKILL.md"].decode("utf-8")
+        self._assert_skill_role_binding(skill, "desktopqa")
+        self.assertIn("desktopqa", skill)
+        self.assertNotIn("kimiwork", skill)
+        for contradiction in (
+            "显式指派给 `kimiwork`",
+            "默认池不包含 `kimiwork`",
+            "未显式包含 `kimiwork`",
+            "不属于 `kimiwork`",
+        ):
+            with self.subTest(contradiction=contradiction):
+                self.assertNotIn(contradiction, skill)
+
+        out_dir = self.tmp / "desktopqa-role-render"
+        proc = _run_installer(["--out-dir", str(out_dir), "--role", "desktopqa"])
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        summary = _decode_json_stdout(proc)
+        self.assertEqual(summary["role"], "desktopqa")
+        self._assert_rendered_role_files(out_dir, "desktopqa")
+        self.assertEqual(
+            sorted(f.name for f in out_dir.rglob("*") if f.is_file()),
+            ["SKILL.md", "kimi.plugin.json"],
+        )
+        self.assertTrue((out_dir / "skills" / "teamup-watchdog" / "SKILL.md").is_file())
 
     def test_render_out_dir_replaces_placeholders_and_uses_real_paths(self) -> None:
         out_dir = self.tmp / "rendered"

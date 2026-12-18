@@ -40,6 +40,7 @@ _LEASE_EXTEND_CAP_SEC = 5400.0
 _ROLE_CONNECT_WINDOW_SEC = 90.0
 _HANDOFF_MAX_CHARS = 1800
 _SUMMARY_MAX_CHARS = 600
+_MCP_VERIFY_TOTAL_TIMEOUT_SEC = 540.0
 
 
 def pull_worker_roles() -> frozenset[str]:
@@ -196,6 +197,7 @@ class McpLeaseManager:
         broadcaster: Any,
         data_root: Path | str,
         sandbox_mode: bool = False,
+        verify_total_timeout_sec: float = _MCP_VERIFY_TOTAL_TIMEOUT_SEC,
     ) -> None:
         self.store = store
         self.runtime = runtime
@@ -203,9 +205,16 @@ class McpLeaseManager:
         self.broadcaster = broadcaster
         self.data_root = Path(data_root)
         self.sandbox_mode = bool(sandbox_mode)
+        if verify_total_timeout_sec is None:
+            self.verify_total_timeout_sec = _MCP_VERIFY_TOTAL_TIMEOUT_SEC
+        else:
+            self.verify_total_timeout_sec = float(verify_total_timeout_sec)
         self._lock = threading.RLock()
         self._leases: dict[str, McpLease] = {}
         self._inflight_claims: int = 0
+        self._pending_settlements: dict[str, dict[str, Any]] = {}
+        self._flushing_settlements: set[str] = set()
+        self._inflight_settlements: int = 0
         self._watchers: dict[str, int] = {}
         self._last_seen: dict[str, float] = {}
         try:
@@ -238,7 +247,12 @@ class McpLeaseManager:
 
     def active_count(self) -> int:
         with self._lock:
-            return len(self._leases) + int(self._inflight_claims or 0)
+            return (
+                len(self._leases)
+                + int(self._inflight_claims or 0)
+                + len(self._pending_settlements)
+                + int(self._inflight_settlements or 0)
+            )
 
     def role_status(self, role: str) -> dict[str, Any]:
         clean = self._normalize_role(role)
@@ -282,11 +296,18 @@ class McpLeaseManager:
                 return False
         return False
 
-    def _is_dispatch_cancelled(self, dispatch_id: str) -> bool:
+    def _query_dispatch_cancelled(self, dispatch_id: str) -> bool | None:
+        """Tri-state cancel query: True=cancelled, False=active, None=unknown (store read failed)."""
         try:
             return bool(self.store.is_dispatch_cancelled(dispatch_id))
         except Exception:
-            return True
+            return None
+
+    def _require_dispatch_cancel_state(self, lease: McpLease) -> bool:
+        state = self._query_dispatch_cancelled(lease.dispatch_id)
+        if state is None:
+            raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
+        return state
 
     def _notify_scheduler_state(self) -> None:
         sched = self.scheduler
@@ -826,6 +847,11 @@ class McpLeaseManager:
             "branchName": lease.branch_name,
             "artifactType": lease.artifact_type,
             "baseCommit": str(job.get("baseCommit") or ""),
+            "issueVersion": int(job.get("issueVersion") or 1),
+            "confirmedDecisions": [
+                dict(item) if isinstance(item, dict) else item
+                for item in list(job.get("confirmedDecisions") or [])
+            ],
             "reviewFeedback": str(job.get("reviewFeedback") or ""),
             "workspacePath": workspace_path,
             "worktreePath": worktree_path,
@@ -833,6 +859,8 @@ class McpLeaseManager:
             "maxSubmitAttempts": int(lease.max_submit_attempts),
             "leaseExpiresAt": _utc_iso(lease.lease_expires_at),
         }
+        if isinstance(job.get("artifactSpec"), dict):
+            card["artifactSpec"] = dict(job.get("artifactSpec") or {})
         if handoff:
             card["handoff"] = handoff
         return card
@@ -935,15 +963,12 @@ class McpLeaseManager:
                             McpLease(dispatch_id=dispatch_id, role=clean, handle=handle)
                         )
                     err_text = _redact_bounded(str(exc) or "worktree_prepare_failed", 400)
-                    try:
-                        self.scheduler._finish_dispatch(
-                            dispatch_id,
-                            passed=False,
-                            reason_code="worktree_prepare_failed",
-                            summary=err_text,
-                        )
-                    except Exception:
-                        pass
+                    self._persist_settlement(
+                        dispatch_id,
+                        passed=False,
+                        reason_code="worktree_prepare_failed",
+                        summary=err_text,
+                    )
                     self._notify_scheduler_state()
                     self._wake_scheduler()
                     return {
@@ -957,17 +982,17 @@ class McpLeaseManager:
                     self.store.mark_dispatch_runtime(dispatch_id, worktree_path="", status="running")
                 except Exception as exc:
                     err_text = _redact_bounded(str(exc), 400)
-                    try:
-                        self.scheduler._finish_dispatch(
-                            dispatch_id, passed=False, reason_code="headless_cli_failed", summary=err_text,
-                        )
-                    except Exception:
-                        pass
+                    self._persist_settlement(
+                        dispatch_id,
+                        passed=False,
+                        reason_code="headless_cli_failed",
+                        summary=err_text,
+                    )
                     self._notify_scheduler_state()
                     self._wake_scheduler()
                     return {"ok": False, "claimed": False, "code": "headless_cli_failed", "error": err_text}
 
-            if self._is_dispatch_cancelled(dispatch_id):
+            if self._query_dispatch_cancelled(dispatch_id) is True:
                 self._settle_cancelled(
                     McpLease(
                         dispatch_id=dispatch_id,
@@ -1172,21 +1197,138 @@ class McpLeaseManager:
         except Exception:
             pass
 
-    def _settle_cancelled(self, lease: McpLease) -> dict[str, Any]:
-        self._cleanup_lease_worktree(lease)
-        self._clear_handoff(lease)
-        self._drop_lease(lease)
+    def _persist_settlement(
+        self,
+        dispatch_id: str,
+        *,
+        passed: bool,
+        reason_code: str = "",
+        summary: str = "",
+        commit_sha: str = "",
+        delivery: dict[str, Any] | None = None,
+        verify_failure: dict[str, Any] | None = None,
+        auto_accept_turbo: bool = False,
+        lease: McpLease | None = None,
+        clear_handoff: bool = False,
+        cleanup_worktree: bool = True,
+    ) -> dict[str, Any] | None:
+        """Persist terminal state; retain a durable retry entry + drain placeholder on store failure."""
+        frozen: dict[str, Any] = {
+            "passed": bool(passed),
+            "reason_code": str(reason_code or ""),
+            "commit_sha": str(commit_sha or ""),
+            "summary": str(summary or ""),
+            "delivery": dict(delivery) if isinstance(delivery, dict) else None,
+            "verify_failure": dict(verify_failure) if isinstance(verify_failure, dict) else None,
+            "auto_accept_turbo": bool(auto_accept_turbo),
+        }
+        with self._lock:
+            self._pending_settlements[dispatch_id] = frozen
+            self._flushing_settlements.add(dispatch_id)
+            self._inflight_settlements = int(self._inflight_settlements or 0) + 1
+        settled: dict[str, Any] | None = None
         try:
-            self.scheduler._finish_dispatch(
-                lease.dispatch_id,
-                passed=False,
-                reason_code="task_cancelled",
-                summary="MCP 桌面端卡片已取消",
-            )
-        except Exception:
-            pass
-        self._notify_scheduler_state()
-        self._wake_scheduler()
+            if lease is not None:
+                if cleanup_worktree:
+                    self._cleanup_lease_worktree(lease)
+                if clear_handoff:
+                    self._clear_handoff(lease)
+                self._drop_lease(lease)
+            try:
+                settled = self.scheduler._finish_dispatch(
+                    dispatch_id,
+                    passed=frozen["passed"],
+                    reason_code=frozen["reason_code"],
+                    commit_sha=frozen["commit_sha"],
+                    summary=frozen["summary"],
+                    delivery=frozen["delivery"],
+                    verify_failure=frozen["verify_failure"],
+                )
+            except Exception:
+                settled = None
+            else:
+                with self._lock:
+                    self._pending_settlements.pop(dispatch_id, None)
+                if (
+                    frozen["auto_accept_turbo"]
+                    and isinstance(settled, dict)
+                    and settled.get("status") != "accepted"
+                ):
+                    auto = getattr(self.scheduler, "_maybe_auto_accept_turbo", None)
+                    if callable(auto):
+                        try:
+                            auto(settled, dispatch_id=dispatch_id)
+                        except Exception:
+                            pass
+            return settled
+        finally:
+            with self._lock:
+                self._flushing_settlements.discard(dispatch_id)
+                self._inflight_settlements = max(0, int(self._inflight_settlements or 0) - 1)
+            self._notify_scheduler_state()
+            self._wake_scheduler()
+
+    def flush_pending_settlements(self) -> int:
+        """Idempotently retry pending terminal settlements left behind by store failures."""
+        with self._lock:
+            pending_ids = [
+                did for did in self._pending_settlements
+                if did not in self._flushing_settlements
+            ]
+        flushed = 0
+        for dispatch_id in pending_ids:
+            with self._lock:
+                entry = self._pending_settlements.get(dispatch_id)
+                if entry is None or dispatch_id in self._flushing_settlements:
+                    continue
+                self._flushing_settlements.add(dispatch_id)
+                self._inflight_settlements = int(self._inflight_settlements or 0) + 1
+                frozen = dict(entry)
+            try:
+                try:
+                    settled = self.scheduler._finish_dispatch(
+                        dispatch_id,
+                        passed=frozen.get("passed"),
+                        reason_code=frozen.get("reason_code", ""),
+                        commit_sha=frozen.get("commit_sha", ""),
+                        summary=frozen.get("summary", ""),
+                        delivery=frozen.get("delivery"),
+                        verify_failure=frozen.get("verify_failure"),
+                    )
+                except Exception:
+                    continue
+                with self._lock:
+                    self._pending_settlements.pop(dispatch_id, None)
+                if (
+                    frozen.get("auto_accept_turbo")
+                    and isinstance(settled, dict)
+                    and settled.get("status") != "accepted"
+                ):
+                    auto = getattr(self.scheduler, "_maybe_auto_accept_turbo", None)
+                    if callable(auto):
+                        try:
+                            auto(settled, dispatch_id=dispatch_id)
+                        except Exception:
+                            pass
+                flushed += 1
+            finally:
+                with self._lock:
+                    self._flushing_settlements.discard(dispatch_id)
+                    self._inflight_settlements = max(0, int(self._inflight_settlements or 0) - 1)
+                self._notify_scheduler_state()
+                self._wake_scheduler()
+        return flushed
+
+    def _settle_cancelled(self, lease: McpLease) -> dict[str, Any]:
+        self._persist_settlement(
+            lease.dispatch_id,
+            passed=False,
+            reason_code="task_cancelled",
+            summary="MCP 桌面端卡片已取消",
+            lease=lease,
+            clear_handoff=True,
+            cleanup_worktree=True,
+        )
         return {"ok": False, "code": "dispatch_cancelled", "cancelled": True}
 
     def _settle_failure(
@@ -1203,21 +1345,24 @@ class McpLeaseManager:
         summary_text = _redact_bounded(summary or rc, _SUMMARY_MAX_CHARS)
         if capture_handoff:
             self._maybe_capture_handoff(lease, reason_code=rc, verify_failure=verify_failure)
-        self._cleanup_lease_worktree(lease)
-        if clear_handoff:
-            self._clear_handoff(lease)
-        try:
-            self.scheduler._finish_dispatch(
-                lease.dispatch_id,
-                passed=False,
-                reason_code=rc,
-                summary=summary_text,
-                verify_failure=verify_failure,
-            )
-        finally:
-            self._drop_lease(lease)
-            self._notify_scheduler_state()
-            self._wake_scheduler()
+        self._persist_settlement(
+            lease.dispatch_id,
+            passed=False,
+            reason_code=rc,
+            summary=summary_text,
+            verify_failure=verify_failure,
+            lease=lease,
+            clear_handoff=clear_handoff,
+            cleanup_worktree=True,
+        )
+
+    def _settle_expired(self, lease: McpLease) -> None:
+        self._settle_failure(
+            lease,
+            reason_code="headless_timed_out",
+            summary="MCP 租约超时未续约，已回收隔离工作树",
+            capture_handoff=True,
+        )
 
     def _finish_success(
         self,
@@ -1227,29 +1372,18 @@ class McpLeaseManager:
         commit_sha: str,
         delivery: dict[str, Any],
     ) -> dict[str, Any] | None:
-        settled: dict[str, Any] | None = None
-        try:
-            settled = self.scheduler._finish_dispatch(
-                lease.dispatch_id,
-                passed=True,
-                reason_code="completed",
-                commit_sha=commit_sha,
-                summary=summary,
-                delivery=delivery,
-            )
-        finally:
-            self._clear_handoff(lease)
-            self._drop_lease(lease)
-            self._notify_scheduler_state()
-            self._wake_scheduler()
-        if isinstance(settled, dict):
-            auto = getattr(self.scheduler, "_maybe_auto_accept_turbo", None)
-            if callable(auto):
-                try:
-                    auto(settled, dispatch_id=lease.dispatch_id)
-                except Exception:
-                    pass
-        return settled
+        return self._persist_settlement(
+            lease.dispatch_id,
+            passed=True,
+            reason_code="completed",
+            commit_sha=commit_sha,
+            summary=summary,
+            delivery=delivery,
+            auto_accept_turbo=True,
+            lease=lease,
+            clear_handoff=True,
+            cleanup_worktree=False,
+        )
 
     # ── Heartbeat ────────────────────────────────────────────────────────────
 
@@ -1262,7 +1396,8 @@ class McpLeaseManager:
         extend_sec: int = 600,
     ) -> dict[str, Any]:
         lease = self._require_lease(dispatch_id, role)
-        if self._is_dispatch_cancelled(lease.dispatch_id):
+        cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
+        if cancel_state is True:
             acquired = lease.submit_lock.acquire(blocking=False)
             if acquired:
                 try:
@@ -1273,11 +1408,14 @@ class McpLeaseManager:
                 finally:
                     lease.submit_lock.release()
             return {"ok": False, "code": "dispatch_cancelled", "cancelled": True}
+        if cancel_state is None:
+            raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
         text = _redact_bounded(message, 240)
         delta = max(0, min(
             int(_LEASE_EXTEND_CAP_SEC),
             _finite_int(extend_sec, 600, code="invalid_extend_sec", label="extendSec"),
         ))
+        expired_now = False
         now = time.time()
         with self._lock:
             if self._leases.get(lease.dispatch_id) is not lease:
@@ -1286,15 +1424,32 @@ class McpLeaseManager:
                     f"未找到 MCP 领单租约: {lease.dispatch_id}",
                     status=404,
                 )
-            base_created = lease.created_at if lease.created_at > 0 else now
-            cap = base_created + _LEASE_EXTEND_CAP_SEC
-            lease.lease_expires_at = min(cap, max(float(lease.lease_expires_at), now + max(0, delta)))
-            lease.last_heartbeat_at = now
-            lease.last_message = text
-            self._last_seen[lease.role] = now
-            expires_at = lease.lease_expires_at
-            submit_attempt = lease.submit_attempts
-            max_submit = lease.max_submit_attempts
+            if now >= float(lease.lease_expires_at or 0.0):
+                expired_now = True
+            else:
+                base_created = lease.created_at if lease.created_at > 0 else now
+                cap = base_created + _LEASE_EXTEND_CAP_SEC
+                lease.lease_expires_at = min(cap, max(float(lease.lease_expires_at), now + max(0, delta)))
+                lease.last_heartbeat_at = now
+                lease.last_message = text
+                self._last_seen[lease.role] = now
+                expires_at = lease.lease_expires_at
+                submit_attempt = lease.submit_attempts
+                max_submit = lease.max_submit_attempts
+        if expired_now:
+            acquired = lease.submit_lock.acquire(blocking=False)
+            if acquired:
+                try:
+                    with self._lock:
+                        still_expired = (
+                            self._leases.get(lease.dispatch_id) is lease
+                            and time.time() >= float(lease.lease_expires_at or 0.0)
+                        )
+                    if still_expired:
+                        self._settle_expired(lease)
+                finally:
+                    lease.submit_lock.release()
+            raise StoreError("mcp_lease_expired", "MCP 领单租约已过期", status=409)
         self._write_live_progress(
             lease,
             message=text,
@@ -1416,7 +1571,7 @@ class McpLeaseManager:
         did = lease.dispatch_id if lease is not None else str(dispatch_id or "")
 
         def _cancel_check() -> bool:
-            return self._is_dispatch_cancelled(did) or self._is_scheduler_stopped()
+            return self._query_dispatch_cancelled(did) is True or self._is_scheduler_stopped()
 
         def _on_proc_meta(meta: dict[str, Any]) -> None:
             if not isinstance(meta, dict):
@@ -1448,6 +1603,7 @@ class McpLeaseManager:
         verify_kwargs: dict[str, Any] = {
             "cancel_check": _cancel_check,
             "on_proc_meta": _on_proc_meta,
+            "total_timeout": self.verify_total_timeout_sec,
         }
         runner = getattr(self.runtime, "run_verify", None)
         if callable(runner):
@@ -1517,7 +1673,7 @@ class McpLeaseManager:
                     conclusion=conclusion,
                 )
 
-        if self._is_dispatch_cancelled(lease.dispatch_id):
+        if self._require_dispatch_cancel_state(lease):
             return self._settle_cancelled(lease)
 
         try:
@@ -1601,10 +1757,11 @@ class McpLeaseManager:
                         "outputPreview": _redact_bounded(str(exc), 1200),
                     },
                 )
-            if self._is_dispatch_cancelled(lease.dispatch_id) or str(
-                getattr(verify_res, "reason_code", "") or ""
-            ) == "task_cancelled":
+            verify_cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
+            if str(getattr(verify_res, "reason_code", "") or "") == "task_cancelled" or verify_cancel_state is True:
                 return self._settle_cancelled(lease)
+            if verify_cancel_state is None:
+                raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
             if getattr(verify_res, "ok", False):
                 verified_count = int(getattr(verify_res, "passed_count", 0) or 0)
             else:
@@ -1649,7 +1806,7 @@ class McpLeaseManager:
                     verify_failure=sanitized_failure,
                 )
 
-        if self._is_dispatch_cancelled(lease.dispatch_id):
+        if self._require_dispatch_cancel_state(lease):
             return self._settle_cancelled(lease)
 
         card_title = str((lease.job or {}).get("cardTitle") or lease.card_id or "")
@@ -1688,7 +1845,7 @@ class McpLeaseManager:
                 out_of_scope_paths=out_of_scope,
             )
 
-        if self._is_dispatch_cancelled(lease.dispatch_id):
+        if self._query_dispatch_cancelled(lease.dispatch_id) is True:
             return self._settle_cancelled(lease)
 
         changed_files = [str(p) for p in (getattr(commit_res, "changed_paths", None) or [])]
@@ -1709,21 +1866,24 @@ class McpLeaseManager:
             "mcpRole": role,
             "submitAttempts": int(attempt_no),
         }
-        self._finish_success(
+        settled = self._finish_success(
             lease,
             summary=final_summary,
             commit_sha=commit_sha,
             delivery=delivery,
         )
-        if self._is_dispatch_cancelled(lease.dispatch_id):
+        if settled is not None and self._query_dispatch_cancelled(lease.dispatch_id) is True:
             return {"ok": False, "code": "dispatch_cancelled", "cancelled": True}
-        return {
+        resp: dict[str, Any] = {
             "ok": True,
             "accepted": True,
-            "settled": True,
+            "settled": settled is not None,
             "commitSha": commit_sha,
             "changedFiles": changed_files,
         }
+        if settled is None:
+            resp["settlementPending"] = True
+        return resp
 
     def _submit_non_code(
         self,
@@ -1734,7 +1894,7 @@ class McpLeaseManager:
         attempt_no: int,
         max_attempts: int,
     ) -> dict[str, Any]:
-        if self._is_dispatch_cancelled(lease.dispatch_id):
+        if self._require_dispatch_cancel_state(lease):
             return self._settle_cancelled(lease)
         artifact_type = lease.artifact_type
         if artifact_type in ("consult", "research") and not summary:
@@ -1768,7 +1928,7 @@ class McpLeaseManager:
                 reason_code="mcp_summary_required",
                 conclusion=conclusion,
             )
-        if self._is_dispatch_cancelled(lease.dispatch_id):
+        if self._require_dispatch_cancel_state(lease):
             return self._settle_cancelled(lease)
         final_summary = summary or "已完成非代码任务交回"
         delivery = {
@@ -1787,16 +1947,19 @@ class McpLeaseManager:
             "mcpRole": role,
             "submitAttempts": int(attempt_no),
         }
-        self._finish_success(lease, summary=final_summary, commit_sha="", delivery=delivery)
-        if self._is_dispatch_cancelled(lease.dispatch_id):
+        settled = self._finish_success(lease, summary=final_summary, commit_sha="", delivery=delivery)
+        if settled is not None and self._query_dispatch_cancelled(lease.dispatch_id) is True:
             return {"ok": False, "code": "dispatch_cancelled", "cancelled": True}
-        return {
+        resp: dict[str, Any] = {
             "ok": True,
             "accepted": True,
-            "settled": True,
+            "settled": settled is not None,
             "commitSha": "",
             "changedFiles": [],
         }
+        if settled is None:
+            resp["settlementPending"] = True
+        return resp
 
     def submit(
         self,
@@ -1816,8 +1979,15 @@ class McpLeaseManager:
                         f"未找到 MCP 领单租约: {lease.dispatch_id}",
                         status=404,
                     )
-            if self._is_dispatch_cancelled(lease.dispatch_id):
+                expired_now = time.time() >= float(lease.lease_expires_at or 0.0)
+            if expired_now:
+                self._settle_expired(lease)
+                raise StoreError("mcp_lease_expired", "MCP 领单租约已过期，无法交付", status=409)
+            cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
+            if cancel_state is True:
                 return self._settle_cancelled(lease)
+            if cancel_state is None:
+                raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
             summary_clean = _redact_bounded(summary, _SUMMARY_MAX_CHARS)
             reason_text = _redact_bounded(reason, 240)
             if not bool(passed):
@@ -1840,21 +2010,28 @@ class McpLeaseManager:
                 attempt_no = int(lease.submit_attempts)
                 max_attempts = int(lease.max_submit_attempts)
             lease.phase = "thinking"
-            if lease.artifact_type == "code":
-                return self._submit_code(
+            try:
+                if lease.artifact_type == "code":
+                    return self._submit_code(
+                        lease,
+                        role=lease.role,
+                        summary=summary_clean,
+                        attempt_no=attempt_no,
+                        max_attempts=max_attempts,
+                    )
+                return self._submit_non_code(
                     lease,
                     role=lease.role,
                     summary=summary_clean,
                     attempt_no=attempt_no,
                     max_attempts=max_attempts,
                 )
-            return self._submit_non_code(
-                lease,
-                role=lease.role,
-                summary=summary_clean,
-                attempt_no=attempt_no,
-                max_attempts=max_attempts,
-            )
+            except StoreError as exc:
+                if exc.code == "mcp_state_unavailable":
+                    with self._lock:
+                        if lease.submit_attempts > 0:
+                            lease.submit_attempts -= 1
+                raise
 
     # ── Release / sweep / shutdown ───────────────────────────────────────────
 
@@ -1889,14 +2066,20 @@ class McpLeaseManager:
             }
 
     def sweep_expired_leases(self) -> int:
+        try:
+            self.flush_pending_settlements()
+        except Exception:
+            pass
         now = time.time()
         with self._lock:
             snapshot = list(self._leases.values())
         reclaimed = 0
         for lease in snapshot:
-            cancelled = self._is_dispatch_cancelled(lease.dispatch_id)
+            cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
+            if cancel_state is None:
+                continue
             expired = now >= float(lease.lease_expires_at or 0.0)
-            if not cancelled and not expired:
+            if cancel_state is False and not expired:
                 continue
             if not lease.submit_lock.acquire(blocking=False):
                 continue
@@ -1904,19 +2087,16 @@ class McpLeaseManager:
                 with self._lock:
                     if self._leases.get(lease.dispatch_id) is not lease:
                         continue
-                if cancelled or self._is_dispatch_cancelled(lease.dispatch_id):
+                state = self._query_dispatch_cancelled(lease.dispatch_id)
+                if state is None:
+                    continue
+                if state is True:
                     self._settle_cancelled(lease)
                     reclaimed += 1
                     continue
                 if time.time() < float(lease.lease_expires_at or 0.0):
                     continue
-                conclusion = "MCP 租约超时未续约，已回收隔离工作树"
-                self._settle_failure(
-                    lease,
-                    reason_code="headless_timed_out",
-                    summary=conclusion,
-                    capture_handoff=True,
-                )
+                self._settle_expired(lease)
                 reclaimed += 1
             except Exception:
                 continue

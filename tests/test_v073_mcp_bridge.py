@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -190,6 +191,8 @@ class _Harness:
         max_attempts: int = 2,
         artifact_type: str | None = None,
         approval_mode: str = "auto",
+        spec: dict | None = None,
+        artifact_spec: dict | None = None,
     ) -> dict:
         card: dict = {
             "cardId": card_id,
@@ -211,6 +214,10 @@ class _Harness:
         }
         if artifact_type is not None:
             kwargs["artifact_type"] = artifact_type
+        if spec is not None:
+            kwargs["spec"] = spec
+        if artifact_spec is not None:
+            kwargs["artifact_spec"] = artifact_spec
         run = self.store.create_run(**kwargs)
         self.store.approve_run(run["taskRef"])
         return run
@@ -1029,8 +1036,9 @@ class RegressionFenceAndValidationTests(unittest.TestCase):
         self.assertTrue(cancel_check())
         scheduler._stop.clear()
         self.assertFalse(cancel_check())
+        self.assertEqual(runtime.captured.get("total_timeout"), 540.0)
         store.raise_on_check = True
-        self.assertTrue(cancel_check())
+        self.assertFalse(cancel_check())
 
         on_proc_meta({
             "state": "running", "pid": 4242, "pgid": 4243,
@@ -1197,6 +1205,705 @@ class RegressionFenceAndValidationTests(unittest.TestCase):
             self.assertEqual(harness.store.get_run_detail(run["taskRef"])["cards"][0]["status"], "executing")
             manager.release(dispatch_id, role="kimiwork", reason="cleanup")
 
+
+class R2RegressionTests(unittest.TestCase):
+    def test_p0_1_cancel_query_read_failures_preserve_worktree_and_lease(self) -> None:
+        with _Harness() as harness:
+            manager = harness.app.mcp_leases
+            run = harness.create_run(role="kimiwork", verify_commands=[["python", "verify_ok.py"]])
+            claim = manager.claim_next("kimiwork")
+            self.assertTrue(claim["claimed"], claim)
+            card = claim["card"]
+            did = card["dispatchId"]
+            wt = Path(card["worktreePath"])
+            (wt / "src" / "allowed.txt").write_text("ok\n", encoding="utf-8")
+            lease = manager._leases[did]
+            original_query = harness.store.is_dispatch_cancelled
+            fail_state = {"left": 0}
+
+            def flaky_cancel_check(dsid: str) -> bool:
+                if fail_state["left"] > 0:
+                    fail_state["left"] -= 1
+                    raise sqlite3.OperationalError("database is locked")
+                return original_query(dsid)
+
+            harness.store.is_dispatch_cancelled = flaky_cancel_check
+            try:
+                # Single read failure during sweep must not treat unknown as cancelled.
+                lease.lease_expires_at = time.time() - 5
+                fail_state["left"] = 1
+                self.assertEqual(manager.sweep_expired_leases(), 0)
+                self.assertTrue(wt.is_dir())
+                self.assertIs(manager._leases.get(did), lease)
+                lease.lease_expires_at = time.time() + 1800
+                self.assertEqual(manager.sweep_expired_leases(), 0)
+                self.assertTrue(wt.is_dir())
+
+                # Consecutive read failures across heartbeat/submit/sweep/verify preserve lease & worktree.
+                fail_state["left"] = 100
+                for _ in range(2):
+                    with self.assertRaises(StoreError) as hb_ctx:
+                        manager.heartbeat(did, role="kimiwork", message="still working")
+                    self.assertEqual(hb_ctx.exception.code, "mcp_state_unavailable")
+                    self.assertEqual(hb_ctx.exception.status, 503)
+                lease.lease_expires_at = time.time() - 5
+                self.assertEqual(manager.sweep_expired_leases(), 0)
+                lease.lease_expires_at = time.time() + 1800
+                for _ in range(2):
+                    with self.assertRaises(StoreError) as sub_ctx:
+                        manager.submit(did, role="kimiwork", summary="retry later", passed=True)
+                    self.assertEqual(sub_ctx.exception.code, "mcp_state_unavailable")
+                    self.assertEqual(sub_ctx.exception.status, 503)
+                self.assertEqual(lease.submit_attempts, 0)
+                verify_res = manager._run_verify(lease.handle, [["python", "verify_ok.py"]], [], lease=lease)
+                self.assertTrue(getattr(verify_res, "ok", False), verify_res)
+                self.assertTrue(wt.is_dir())
+                self.assertIs(manager._leases.get(did), lease)
+                self.assertGreaterEqual(manager.active_count(), 1)
+            finally:
+                fail_state["left"] = 0
+                harness.store.is_dispatch_cancelled = original_query
+
+            self.assertTrue(wt.is_dir())
+            submit_res = manager.submit(did, role="kimiwork", summary="recovered deliver", passed=True)
+            self.assertTrue(submit_res.get("accepted"), submit_res)
+            self.assertTrue(submit_res.get("settled"), submit_res)
+            self.assertFalse(wt.exists())
+            self.assertEqual(manager.active_count(), 0)
+            detail = harness.store.get_run_detail(run["taskRef"])
+            self.assertEqual(detail["cards"][0]["status"], "passed")
+            self.assertEqual(detail["cards"][0]["commitSha"], submit_res["commitSha"])
+
+            # True cancellation still reclaims worktree and lease.
+            run2 = harness.create_run(role="kimiwork", card_id="card-2", paths=["src/second.txt"])
+            claim2 = manager.claim_next("kimiwork")
+            self.assertTrue(claim2["claimed"], claim2)
+            did2 = claim2["card"]["dispatchId"]
+            wt2 = Path(claim2["card"]["worktreePath"])
+            self.assertTrue(wt2.is_dir())
+            harness.store.cancel_run(run2["taskRef"], runtime=harness.runtime, prune=False)
+            hb2 = manager.heartbeat(did2, role="kimiwork", message="late")
+            self.assertEqual(hb2, {"ok": False, "code": "dispatch_cancelled", "cancelled": True})
+            self.assertFalse(wt2.exists())
+            self.assertEqual(manager.active_count(), 0)
+
+    def test_p1_1_pending_settlement_queue_retries_without_reverify_or_recommit(self) -> None:
+        with _Harness() as harness:
+            manager = harness.app.mcp_leases
+            original_finish = harness.store.finish_dispatch
+            for idx, (artifact_type, after_write) in enumerate(
+                [("code", False), ("code", True), ("consult", False), ("consult", True)]
+            ):
+                card_id = f"card-{idx + 1}"
+                if artifact_type == "code":
+                    rel_path = f"src/case_{idx}.txt"
+                    verify_cmd = [
+                        "python", "-c",
+                        "import pathlib,sys; sys.exit(0 if pathlib.Path("
+                        f"{rel_path!r}).read_text(encoding='utf-8').strip() == 'ok' else 1)",
+                    ]
+                    run = harness.create_run(
+                        role="kimiwork", card_id=card_id, paths=[rel_path],
+                        verify_commands=[verify_cmd],
+                    )
+                else:
+                    run = harness.create_run(
+                        role="kimiwork", card_id=card_id, paths=[], artifact_type="consult",
+                    )
+                claim = manager.claim_next("kimiwork")
+                self.assertTrue(claim["claimed"], claim)
+                card = claim["card"]
+                did = card["dispatchId"]
+                wt = Path(card["worktreePath"])
+                if artifact_type == "code":
+                    (wt / rel_path).write_text("ok\n", encoding="utf-8")
+                counts = {"verify": 0, "commit": 0}
+                original_verify = harness.runtime.run_verify
+                original_commit = harness.runtime.commit_scoped_changes
+
+                def counting_verify(*args, **kwargs):
+                    counts["verify"] += 1
+                    return original_verify(*args, **kwargs)
+
+                def counting_commit(*args, **kwargs):
+                    counts["commit"] += 1
+                    return original_commit(*args, **kwargs)
+
+                def failing_finish(dispatch_id, **kwargs):
+                    if after_write:
+                        original_finish(dispatch_id, **kwargs)
+                    raise sqlite3.OperationalError("database is locked")
+
+                harness.runtime.run_verify = counting_verify
+                harness.runtime.commit_scoped_changes = counting_commit
+                harness.store.finish_dispatch = failing_finish
+                try:
+                    res = manager.submit(
+                        did, role="kimiwork", summary=f"deliver {artifact_type}", passed=True,
+                    )
+                    self.assertTrue(res.get("accepted"), (artifact_type, after_write, res))
+                    self.assertFalse(res.get("settled"), (artifact_type, after_write, res))
+                    self.assertTrue(res.get("settlementPending"), (artifact_type, after_write, res))
+                    pending = manager._pending_settlements.get(did)
+                    self.assertIsInstance(pending, dict)
+                    self.assertEqual(pending.get("commit_sha"), res.get("commitSha"))
+                    self.assertIsInstance(pending.get("delivery"), dict)
+                    self.assertNotIn(did, manager._leases)
+                    self.assertGreaterEqual(manager.active_count(), 1)
+                    self.assertGreaterEqual(harness.scheduler.active_work_counts()["mcpLeases"], 1)
+                    harness.scheduler.begin_drain(reason="pending_settlement")
+                    try:
+                        self.assertFalse(harness.scheduler.wait_until_drained(timeout=0.1))
+                    finally:
+                        harness.scheduler.cancel_drain()
+                    detail_before = harness.store.get_run_detail(run["taskRef"])
+                    if after_write:
+                        self.assertEqual(detail_before["cards"][0]["status"], "passed")
+                    else:
+                        self.assertNotEqual(detail_before["cards"][0]["status"], "passed")
+                finally:
+                    harness.runtime.run_verify = original_verify
+                    harness.runtime.commit_scoped_changes = original_commit
+                    harness.store.finish_dispatch = original_finish
+                flushed = manager.flush_pending_settlements()
+                self.assertEqual(flushed, 1, (artifact_type, after_write))
+                self.assertNotIn(did, manager._pending_settlements)
+                self.assertEqual(manager.active_count(), 0)
+                detail = harness.store.get_run_detail(run["taskRef"])
+                self.assertEqual(detail["cards"][0]["status"], "passed")
+                self.assertEqual(detail["cards"][0]["commitSha"], res.get("commitSha") or None)
+                self.assertEqual(
+                    detail["cards"][0]["delivery"]["deliverySummary"], f"deliver {artifact_type}",
+                )
+                if artifact_type == "code":
+                    self.assertEqual(counts, {"verify": 1, "commit": 1})
+                else:
+                    self.assertEqual(counts, {"verify": 0, "commit": 0})
+                self.assertEqual(manager.flush_pending_settlements(), 0)
+                self.assertEqual(manager.sweep_expired_leases(), 0)
+                events, _ = harness.store.list_events(since=0, limit=1000)
+                handbacks = [
+                    e for e in events
+                    if e.get("kind") == "worker_handback"
+                    and isinstance(e.get("meta"), dict)
+                    and e["meta"].get("dispatchId") == did
+                ]
+                self.assertEqual(len(handbacks), 1)
+                if artifact_type == "code":
+                    self.assertEqual(counts, {"verify": 1, "commit": 1})
+
+            # claim_next failure settlement also enters the durable pending queue instead of being swallowed.
+            run_claim = harness.create_run(
+                role="kimiwork", card_id="card-claim-fail", paths=["src/claim_fail.txt"],
+            )
+            original_prepare = harness.runtime.prepare_worktree
+
+            def failing_prepare(*args, **kwargs):
+                raise RuntimeError("worktree_prepare_boom")
+
+            def failing_finish_claim(dispatch_id, **kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+            harness.runtime.prepare_worktree = failing_prepare
+            harness.store.finish_dispatch = failing_finish_claim
+            try:
+                failed = manager.claim_next("kimiwork")
+                self.assertFalse(failed.get("ok"), failed)
+                self.assertEqual(failed.get("code"), "worktree_prepare_failed")
+                self.assertEqual(len(manager._pending_settlements), 1)
+                self.assertGreaterEqual(manager.active_count(), 1)
+            finally:
+                harness.runtime.prepare_worktree = original_prepare
+                harness.store.finish_dispatch = original_finish
+            self.assertEqual(manager.flush_pending_settlements(), 1)
+            self.assertEqual(manager._pending_settlements, {})
+            self.assertEqual(manager.active_count(), 0)
+            self.assertEqual(
+                harness.store.get_run_detail(run_claim["taskRef"])["cards"][0]["status"], "queued",
+            )
+
+    def test_p1_2_turbo_auto_accept_and_cancel_settlement_hold_drain_placeholder(self) -> None:
+        with _Harness() as harness:
+            manager = harness.app.mcp_leases
+            original_accept = harness.store.accept_run_safely
+
+            def run_turbo_case(card_id: str, file_rel: str, *, fail_accept: bool) -> None:
+                run = harness.create_run(
+                    role="kimiwork", card_id=card_id, title="turbo card",
+                    paths=[file_rel], approval_mode="turbo",
+                )
+                claim = manager.claim_next("kimiwork")
+                self.assertTrue(claim["claimed"], claim)
+                card = claim["card"]
+                did = card["dispatchId"]
+                wt = Path(card["worktreePath"])
+                target = wt / file_rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("ok\n", encoding="utf-8")
+                entered = threading.Event()
+                release_ev = threading.Event()
+                calls = {"accept": 0}
+
+                def pausing_accept(*args, **kwargs):
+                    calls["accept"] += 1
+                    entered.set()
+                    self.assertTrue(release_ev.wait(5.0))
+                    if fail_accept:
+                        raise RuntimeError("merge failed")
+                    return original_accept(*args, **kwargs)
+
+                harness.store.accept_run_safely = pausing_accept
+                outcome: dict = {}
+
+                def do_submit() -> None:
+                    try:
+                        outcome["res"] = manager.submit(did, role="kimiwork", summary="turbo done", passed=True)
+                    except Exception as exc:  # pragma: no cover
+                        outcome["exc"] = exc
+
+                thread = threading.Thread(target=do_submit)
+                harness.scheduler.begin_drain(reason="turbo_placeholder")
+                try:
+                    thread.start()
+                    self.assertTrue(entered.wait(5.0))
+                    counts = harness.scheduler.active_work_counts()
+                    self.assertGreaterEqual(counts["mcpLeases"], 1)
+                    self.assertGreaterEqual(counts["workers"], 1)
+                    self.assertGreaterEqual(counts["total"], 1)
+                    self.assertFalse(harness.scheduler.wait_until_drained(timeout=0.1))
+                    release_ev.set()
+                    thread.join(timeout=10)
+                    self.assertFalse(thread.is_alive())
+                    self.assertNotIn("exc", outcome)
+                    self.assertTrue(outcome["res"].get("accepted"), outcome)
+                    self.assertEqual(harness.app.mcp_leases.active_count(), 0)
+                    counts_after = harness.scheduler.active_work_counts()
+                    self.assertEqual(counts_after["mcpLeases"], 0)
+                    self.assertEqual(counts_after["total"], 0)
+                    self.assertTrue(harness.scheduler.wait_until_drained(timeout=1.0))
+                finally:
+                    release_ev.set()
+                    harness.store.accept_run_safely = original_accept
+                    harness.scheduler.cancel_drain()
+
+                self.assertEqual(calls["accept"], 1)
+                detail = harness.store.get_run_detail(run["taskRef"])
+                if fail_accept:
+                    self.assertEqual(detail["status"], "ready_to_accept")
+                else:
+                    self.assertEqual(detail["status"], "accepted")
+                self.assertEqual(manager._pending_settlements, {})
+
+            run_turbo_case("turbo-ok", "src/turbo_ok.txt", fail_accept=False)
+            run_turbo_case("turbo-fail", "src/turbo_fail.txt", fail_accept=True)
+
+            # Cancellation settlement must also hold the drain placeholder before finish_dispatch.
+            run = harness.create_run(role="kimiwork", card_id="cancel-card")
+            claim = manager.claim_next("kimiwork")
+            self.assertTrue(claim["claimed"], claim)
+            did = claim["card"]["dispatchId"]
+            wt = Path(claim["card"]["worktreePath"])
+            harness.store.cancel_run(run["taskRef"], runtime=harness.runtime, prune=False)
+            original_finish_dispatch = harness.scheduler._finish_dispatch
+            entered_cancel = threading.Event()
+            release_cancel = threading.Event()
+            observed = {"active": 0}
+
+            def pausing_finish_dispatch(dispatch_id, *args, **kwargs):
+                observed["active"] = manager.active_count()
+                entered_cancel.set()
+                self.assertTrue(release_cancel.wait(5.0))
+                return original_finish_dispatch(dispatch_id, *args, **kwargs)
+
+            harness.scheduler._finish_dispatch = pausing_finish_dispatch
+            cancel_outcome: dict = {}
+
+            def do_cancel_submit() -> None:
+                try:
+                    cancel_outcome["res"] = manager.submit(did, role="kimiwork", summary="late", passed=True)
+                except Exception as exc:  # pragma: no cover
+                    cancel_outcome["exc"] = exc
+
+            thread = threading.Thread(target=do_cancel_submit)
+            harness.scheduler.begin_drain(reason="cancel_placeholder")
+            try:
+                thread.start()
+                self.assertTrue(entered_cancel.wait(5.0))
+                self.assertGreaterEqual(observed["active"], 1)
+                self.assertGreaterEqual(manager.active_count(), 1)
+                counts = harness.scheduler.active_work_counts()
+                self.assertGreaterEqual(counts["mcpLeases"], 1)
+                self.assertGreaterEqual(counts["total"], 1)
+                self.assertFalse(harness.scheduler.wait_until_drained(timeout=0.1))
+                release_cancel.set()
+                thread.join(timeout=10)
+                self.assertFalse(thread.is_alive())
+                self.assertNotIn("exc", cancel_outcome)
+                self.assertEqual(
+                    cancel_outcome["res"],
+                    {"ok": False, "code": "dispatch_cancelled", "cancelled": True},
+                )
+                self.assertEqual(manager.active_count(), 0)
+                self.assertTrue(harness.scheduler.wait_until_drained(timeout=1.0))
+            finally:
+                release_cancel.set()
+                harness.scheduler._finish_dispatch = original_finish_dispatch
+                harness.scheduler.cancel_drain()
+            self.assertFalse(wt.exists())
+            self.assertEqual(manager._pending_settlements, {})
+
+    def test_p1_3_expired_lease_heartbeat_submit_and_inflight_submit_protection(self) -> None:
+        with _Harness() as harness:
+            manager = harness.app.mcp_leases
+            finish_calls: list[str] = []
+            original_finish = harness.scheduler._finish_dispatch
+
+            def counting_finish(dispatch_id, *args, **kwargs):
+                finish_calls.append(dispatch_id)
+                return original_finish(dispatch_id, *args, **kwargs)
+
+            harness.scheduler._finish_dispatch = counting_finish
+            try:
+                run = harness.create_run(role="kimiwork")
+                claim = manager.claim_next("kimiwork")
+                self.assertTrue(claim["claimed"], claim)
+                did = claim["card"]["dispatchId"]
+                wt = Path(claim["card"]["worktreePath"])
+                lease = manager._leases[did]
+                lease.lease_expires_at = time.time() - 1
+                with self.assertRaises(StoreError) as ctx:
+                    manager.heartbeat(did, role="kimiwork", message="late")
+                self.assertEqual(ctx.exception.code, "mcp_lease_expired")
+                self.assertEqual(ctx.exception.status, 409)
+                self.assertEqual(finish_calls, [did])
+                self.assertIsNone(manager._leases.get(did))
+                self.assertFalse(wt.exists())
+                self.assertEqual(manager.active_count(), 0)
+                detail = harness.store.get_run_detail(run["taskRef"])
+                self.assertEqual(detail["cards"][0]["runs"][-1]["reasonCode"], "headless_timed_out")
+                with self.assertRaises(StoreError) as ctx2:
+                    manager.heartbeat(did, role="kimiwork", message="still late")
+                self.assertEqual(ctx2.exception.code, "mcp_lease_not_found")
+                self.assertEqual(ctx2.exception.status, 404)
+                self.assertEqual(finish_calls, [did])
+                self.assertEqual(manager.sweep_expired_leases(), 0)
+                self.assertEqual(finish_calls, [did])
+
+                # Expired submit is rejected before incrementing submitAttempts and settles only once.
+                claim2 = manager.claim_next("kimiwork")
+                self.assertTrue(claim2["claimed"], claim2)
+                did2 = claim2["card"]["dispatchId"]
+                wt2 = Path(claim2["card"]["worktreePath"])
+                lease2 = manager._leases[did2]
+                lease2.lease_expires_at = time.time() - 1
+                with self.assertRaises(StoreError) as sctx:
+                    manager.submit(did2, role="kimiwork", summary="late", passed=True)
+                self.assertEqual(sctx.exception.code, "mcp_lease_expired")
+                self.assertEqual(sctx.exception.status, 409)
+                self.assertEqual(lease2.submit_attempts, 0)
+                self.assertEqual(len(finish_calls), 2)
+                self.assertEqual(finish_calls[-1], did2)
+                self.assertFalse(wt2.exists())
+                self.assertIsNone(manager._leases.get(did2))
+                with self.assertRaises(StoreError) as sctx2:
+                    manager.submit(did2, role="kimiwork", summary="late2", passed=True)
+                self.assertEqual(sctx2.exception.code, "mcp_lease_not_found")
+                self.assertEqual(len(finish_calls), 2)
+                self.assertEqual(manager.sweep_expired_leases(), 0)
+                self.assertEqual(len(finish_calls), 2)
+            finally:
+                harness.scheduler._finish_dispatch = original_finish
+
+            # In-flight submit that expires mid-commit is not dismantled by heartbeat/sweep.
+            harness.create_run(role="kimiwork", card_id="card-3", paths=["src/allowed.txt"])
+            claim3 = manager.claim_next("kimiwork")
+            self.assertTrue(claim3["claimed"], claim3)
+            did3 = claim3["card"]["dispatchId"]
+            wt3 = Path(claim3["card"]["worktreePath"])
+            (wt3 / "src" / "allowed.txt").write_text("ok\n", encoding="utf-8")
+            entered = threading.Event()
+            release_ev = threading.Event()
+            original_commit = harness.runtime.commit_scoped_changes
+
+            def pausing_commit(handle, paths, message):
+                entered.set()
+                self.assertTrue(release_ev.wait(5.0))
+                return original_commit(handle, paths, message)
+
+            harness.runtime.commit_scoped_changes = pausing_commit
+            outcome: dict = {}
+
+            def do_submit() -> None:
+                try:
+                    outcome["res"] = manager.submit(did3, role="kimiwork", summary="inflight ok", passed=True)
+                except Exception as exc:  # pragma: no cover
+                    outcome["exc"] = exc
+
+            thread = threading.Thread(target=do_submit)
+            try:
+                thread.start()
+                self.assertTrue(entered.wait(5.0))
+                manager._leases[did3].lease_expires_at = time.time() - 1
+                with self.assertRaises(StoreError) as hctx:
+                    manager.heartbeat(did3, role="kimiwork", message="expired during commit")
+                self.assertEqual(hctx.exception.code, "mcp_lease_expired")
+                self.assertEqual(hctx.exception.status, 409)
+                self.assertTrue(wt3.is_dir())
+                self.assertGreaterEqual(manager.active_count(), 1)
+                self.assertEqual(manager.sweep_expired_leases(), 0)
+                self.assertTrue(wt3.is_dir())
+                self.assertEqual(manager.active_count(), 1)
+            finally:
+                release_ev.set()
+                thread.join(timeout=10)
+                harness.runtime.commit_scoped_changes = original_commit
+            self.assertFalse(thread.is_alive())
+            self.assertNotIn("exc", outcome)
+            self.assertTrue(outcome["res"].get("accepted"), outcome)
+            self.assertEqual(manager.active_count(), 0)
+            self.assertFalse(wt3.exists())
+
+    def test_p1_4_claim_projection_includes_confirmed_decisions_issue_version_and_artifact_spec(self) -> None:
+        with _Harness() as harness:
+            manager = harness.app.mcp_leases
+            run = harness.create_run(
+                role="kimiwork",
+                card_id="dec-card",
+                spec={"decisions": [{
+                    "decisionId": "dec-1",
+                    "title": "选择方案",
+                    "options": [{"id": "a", "label": "方案 A"}, {"id": "b", "label": "方案 B"}],
+                    "blocking": True,
+                }]},
+            )
+            confirm = harness.store.confirm_task_decision(
+                run["taskRef"],
+                decision_id="dec-1",
+                selected_option="a",
+                expected_issue_version=1,
+                note="采用方案 A",
+            )
+            self.assertEqual(confirm["issueVersion"], 2)
+            status, payload = harness.request(
+                "POST", "/api/mcp/worker/wait",
+                {"role": "kimiwork", "timeoutSec": 5, "autoClaim": True},
+            )
+            self.assertEqual(status, 200, payload)
+            self.assertTrue(payload.get("claimed"), payload)
+            card = payload["card"]
+            self.assertEqual(card["issueVersion"], 2)
+            self.assertEqual(len(card["confirmedDecisions"]), 1)
+            conf = card["confirmedDecisions"][0]
+            self.assertEqual(conf.get("decisionId"), "dec-1")
+            self.assertEqual(conf.get("selectedOption"), "a")
+            self.assertEqual(conf.get("issueVersion"), 2)
+            self.assertEqual(conf.get("note"), "采用方案 A")
+            self.assertIsInstance(card.get("artifactSpec"), dict)
+            self.assertEqual(card["artifactSpec"], {})
+            did = card["dispatchId"]
+            harness.store.cancel_run(run["taskRef"], runtime=harness.runtime, prune=False)
+            hb = manager.heartbeat(did, role="kimiwork")
+            self.assertEqual(hb, {"ok": False, "code": "dispatch_cancelled", "cancelled": True})
+            self.assertEqual(manager.active_count(), 0)
+
+            for atype in ("file", "controlled_op", "consult", "research"):
+                spec = {"path": f"out/{atype}.md", "nested": {"kind": atype}}
+                run_nc = harness.create_run(
+                    role="kimiwork",
+                    card_id=f"{atype}-card",
+                    paths=[],
+                    artifact_type=atype,
+                    artifact_spec=spec,
+                )
+                status, claim = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+                self.assertEqual(status, 200, claim)
+                self.assertTrue(claim.get("claimed"), (atype, claim))
+                nc_card = claim["card"]
+                self.assertEqual(nc_card["artifactType"], atype)
+                self.assertEqual(nc_card["workspacePath"], str(harness.repo))
+                self.assertEqual(nc_card["worktreePath"], "")
+                self.assertEqual(nc_card["artifactSpec"], spec)
+                self.assertEqual(nc_card["issueVersion"], 1)
+                self.assertEqual(nc_card["confirmedDecisions"], [])
+                nc_did = nc_card["dispatchId"]
+                harness.store.cancel_run(run_nc["taskRef"], runtime=harness.runtime, prune=False)
+                hb = manager.heartbeat(nc_did, role="kimiwork")
+                self.assertEqual(hb, {"ok": False, "code": "dispatch_cancelled", "cancelled": True})
+                self.assertEqual(manager.active_count(), 0)
+
+    def test_p1_5_http_boolean_wait_validation(self) -> None:
+        with _Harness() as harness:
+            manager = harness.app.mcp_leases
+            run = harness.create_run(role="kimiwork")
+            invalid_values = [
+                ("null", None), ("unknown-str", "maybe"), ("off-str", "off"), ("empty-str", ""),
+                ("int-one", 1), ("int-zero", 0), ("float", 1.5), ("array", []), ("object", {}),
+            ]
+            for label, value in invalid_values:
+                status, payload = harness.request(
+                    "POST", "/api/mcp/worker/wait",
+                    {"role": "kimiwork", "timeoutSec": 1, "autoClaim": value},
+                )
+                self.assertEqual(status, 400, (label, payload))
+                self.assertEqual(payload.get("code"), "invalid_mcp_param", (label, payload))
+                status, payload = harness.request(
+                    "POST", "/api/mcp/worker/wait",
+                    {"role": "kimiwork", "timeoutSec": 1, "auto_claim": value},
+                )
+                self.assertEqual(status, 400, ("snake-" + label, payload))
+                self.assertEqual(payload.get("code"), "invalid_mcp_param")
+            status, payload = harness.request(
+                "POST", "/api/mcp/worker/wait",
+                {"role": "kimiwork", "timeoutSec": 1, "autoClaim": True, "auto_claim": False},
+            )
+            self.assertEqual(status, 400, payload)
+            self.assertEqual(payload.get("code"), "invalid_mcp_param")
+            self.assertEqual(manager.active_count(), 0)
+            self.assertEqual(manager._leases, {})
+            self.assertEqual(
+                harness.store.get_run_detail(run["taskRef"])["cards"][0]["status"], "queued",
+            )
+
+            for label, body in (
+                ("bool-false", {"autoClaim": False}),
+                ("str-false", {"autoClaim": "false"}),
+                ("snake-zero", {"auto_claim": "0"}),
+                ("snake-no", {"auto_claim": "no"}),
+            ):
+                status, payload = harness.request(
+                    "POST", "/api/mcp/worker/wait",
+                    {"role": "kimiwork", "timeoutSec": 1, **body},
+                )
+                self.assertEqual(status, 200, (label, payload))
+                self.assertFalse(payload.get("claimed"), (label, payload))
+                self.assertTrue(payload.get("available"), (label, payload))
+                self.assertEqual(payload["card"]["cardId"], "card-1")
+                self.assertEqual(manager.active_count(), 0)
+                self.assertEqual(
+                    harness.store.get_run_detail(run["taskRef"])["cards"][0]["status"], "queued",
+                )
+
+    def test_p1_5_http_boolean_submit_validation(self) -> None:
+        with _Harness() as harness:
+            manager = harness.app.mcp_leases
+            run = harness.create_run(role="kimiwork")
+            status, claimed = harness.request(
+                "POST", "/api/mcp/worker/wait",
+                {"role": "kimiwork", "timeoutSec": 5},
+            )
+            self.assertEqual(status, 200, claimed)
+            self.assertTrue(claimed.get("claimed"), claimed)
+            card = claimed["card"]
+            did = card["dispatchId"]
+            wt = Path(card["worktreePath"])
+            lease = manager._leases[did]
+            invalid_values = [
+                ("null", None), ("unknown-str", "maybe"), ("off-str", "off"), ("empty-str", ""),
+                ("int-one", 1), ("int-zero", 0), ("float", 1.5), ("array", []), ("object", {}),
+            ]
+            for label, value in invalid_values:
+                status, payload = harness.request(
+                    "POST", "/api/mcp/worker/submit",
+                    {"role": "kimiwork", "dispatchId": did, "summary": "bad", "passed": value},
+                )
+                self.assertEqual(status, 400, (label, payload))
+                self.assertEqual(payload.get("code"), "invalid_mcp_param", (label, payload))
+                self.assertEqual(lease.submit_attempts, 0)
+                self.assertTrue(wt.is_dir())
+                self.assertIs(manager._leases.get(did), lease)
+            self.assertEqual(
+                harness.store.get_run_detail(run["taskRef"])["cards"][0]["status"], "executing",
+            )
+            status, res = harness.request(
+                "POST", "/api/mcp/worker/submit",
+                {"role": "kimiwork", "dispatchId": did, "summary": "false str", "passed": "false"},
+            )
+            self.assertEqual(status, 200, res)
+            self.assertFalse(res.get("accepted"), res)
+            self.assertTrue(res.get("settled"), res)
+            self.assertEqual(manager.active_count(), 0)
+            self.assertFalse(wt.exists())
+
+            status, claimed_b = harness.request(
+                "POST", "/api/mcp/worker/wait",
+                {"role": "kimiwork", "timeoutSec": 5, "autoClaim": True},
+            )
+            self.assertEqual(status, 200, claimed_b)
+            self.assertTrue(claimed_b.get("claimed"), claimed_b)
+            card_b = claimed_b["card"]
+            wt_b = Path(card_b["worktreePath"])
+            status, res_b = harness.request(
+                "POST", "/api/mcp/worker/submit",
+                {"role": "kimiwork", "dispatchId": card_b["dispatchId"], "summary": "false bool", "passed": False},
+            )
+            self.assertEqual(status, 200, res_b)
+            self.assertFalse(res_b.get("accepted"), res_b)
+            self.assertTrue(res_b.get("settled"), res_b)
+            self.assertEqual(manager.active_count(), 0)
+            self.assertFalse(wt_b.exists())
+
+    def test_p1_5_http_boolean_submit_true_and_default(self) -> None:
+        with _Harness() as harness:
+            manager = harness.app.mcp_leases
+            for card_id, submit_extra in (
+                ("card-true-bool", {"passed": True}),
+                ("card-default", {}),
+                ("card-true-str", {"passed": "true"}),
+            ):
+                rel_path = f"src/{card_id}.txt"
+                harness.create_run(role="kimiwork", card_id=card_id, paths=[rel_path])
+                status, claim = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+                self.assertEqual(status, 200, claim)
+                self.assertTrue(claim.get("claimed"), (card_id, claim))
+                c = claim["card"]
+                w = Path(c["worktreePath"])
+                (w / rel_path).write_text("ok\n", encoding="utf-8")
+                body = {"role": "kimiwork", "dispatchId": c["dispatchId"], "summary": f"ok {card_id}"}
+                body.update(submit_extra)
+                status, res_ok = harness.request("POST", "/api/mcp/worker/submit", body)
+                self.assertEqual(status, 200, (card_id, res_ok))
+                self.assertTrue(res_ok.get("accepted"), (card_id, res_ok))
+                self.assertTrue(res_ok.get("settled"), (card_id, res_ok))
+                self.assertEqual(manager.active_count(), 0)
+                self.assertFalse(w.exists())
+
+    def test_p2_1_total_verify_budget_aborts_sequential_commands(self) -> None:
+        with _Harness() as harness:
+            manager = harness.app.mcp_leases
+            custom_manager = McpLeaseManager(
+                harness.store, harness.runtime, harness.scheduler, object(), harness.root / "x",
+                verify_total_timeout_sec=2.5,
+            )
+            self.assertEqual(custom_manager.verify_total_timeout_sec, 2.5)
+            manager.verify_total_timeout_sec = 1.5
+            harness.create_run(
+                role="kimiwork",
+                verify_commands=[
+                    {"command": ["python", "-c", "import time; time.sleep(1)"], "timeoutSeconds": 5},
+                    {"command": ["python", "-c", "import time; time.sleep(1)"], "timeoutSeconds": 5},
+                ],
+            )
+            status, claim = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+            self.assertEqual(status, 200, claim)
+            self.assertTrue(claim.get("claimed"), claim)
+            card = claim["card"]
+            wt = Path(card["worktreePath"])
+            (wt / "src" / "allowed.txt").write_text("ok\n", encoding="utf-8")
+            started = time.monotonic()
+            status, res = harness.request(
+                "POST", "/api/mcp/worker/submit",
+                {"role": "kimiwork", "dispatchId": card["dispatchId"], "summary": "too slow", "passed": True},
+            )
+            elapsed = time.monotonic() - started
+            self.assertEqual(status, 200, res)
+            self.assertTrue(res.get("retryInPlace"), res)
+            self.assertFalse(res.get("settled"), res)
+            self.assertEqual(res.get("reasonCode"), "verify_hook_timeout")
+            self.assertEqual(res.get("submitAttempt"), 1)
+            self.assertIsInstance(res.get("verifyFailure"), dict)
+            self.assertIsNone(res["verifyFailure"].get("exitCode"))
+            self.assertLess(elapsed, 6.0)
+            self.assertTrue(wt.is_dir())
 
 def _wait_for(predicate, timeout: float = 2.0) -> bool:
     deadline = time.monotonic() + timeout

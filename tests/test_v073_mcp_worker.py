@@ -854,6 +854,54 @@ class TestTeamUpWorkerTools(unittest.TestCase):
         self.assertEqual(records[-1]["timeout"], 630.0)
         self.assertEqual(self.fake.requests[-1]["path"], "/api/mcp/worker/submit")
 
+    def test_submit_card_timeout_error_never_replays_post_and_respects_plugin_hierarchy(self) -> None:
+        self.assertEqual(mcp_worker.SUBMIT_TIMEOUT_SEC, 630.0)
+        manifest = json.loads(
+            (REPO / "plugins" / "kimiwork-teamup" / "kimi.plugin.json").read_text(encoding="utf-8")
+        )
+        tool_timeout_ms = manifest["mcpServers"]["teamup"]["toolTimeoutMs"]
+        self.assertEqual(tool_timeout_ms, 660000)
+        self.assertLess(mcp_worker.SUBMIT_TIMEOUT_SEC * 1000.0, float(tool_timeout_ms))
+
+        release = threading.Event()
+        hit = threading.Event()
+        submit_bodies: list[dict] = []
+
+        def slow_submit(method, path, query, body):
+            if path == "/api/mcp/worker/submit":
+                submit_bodies.append(body)
+                hit.set()
+                release.wait(timeout=5.0)
+                return 200, {
+                    "ok": True,
+                    "dispatchId": body.get("dispatchId"),
+                    "role": body.get("role"),
+                    "passed": body.get("passed"),
+                    "retryInPlace": False,
+                }
+            return None
+
+        self.fake.route = slow_submit
+        before_requests = len(self.fake.requests)
+        try:
+            with mock.patch.object(mcp_worker, "SUBMIT_TIMEOUT_SEC", 0.2):
+                with self.assertRaises(TeamUpClientError) as ctx:
+                    self.client.submit_card(dispatch_id="disp-slow", summary="slow verify")
+            self.assertEqual(ctx.exception.code, "workbench_unavailable")
+            self.assertFalse(ctx.exception.retryable)
+            self.assertTrue(hit.wait(timeout=2.0))
+            submit_requests = [
+                request for request in self.fake.requests[before_requests:]
+                if request["path"] == "/api/mcp/worker/submit"
+            ]
+            self.assertEqual(len(submit_requests), 1)
+            self.assertEqual(submit_requests[0]["method"], "POST")
+            self.assertEqual(len(submit_bodies), 1)
+            self.assertEqual(submit_bodies[0]["dispatch_id"], "disp-slow")
+            self.assertEqual(submit_bodies[0]["role"], "kimiwork")
+        finally:
+            release.set()
+
     def test_post_connection_drop_after_send_is_never_replayed(self) -> None:
         calls = [
             ("wait", lambda: self.client.wait_for_card(timeout_sec=5, auto_claim=False)),

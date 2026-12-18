@@ -151,6 +151,36 @@ def _parse_client_discussion_state(raw: object) -> dict[str, Any] | None:
     return {"dispatchLocked": locked, "constraints": constraints, "pinnedGoal": goal}
 
 
+def _parse_optional_bool(
+    body: dict[str, Any],
+    keys: tuple[str, ...],
+    *,
+    default: bool,
+    field_name: str,
+) -> bool:
+    """Strictly parse an optional boolean HTTP parameter across camelCase/snake_case aliases."""
+    present = [(key, body[key]) for key in keys if key in body]
+    if not present:
+        return default
+    parsed: list[bool] = []
+    for _key, raw in present:
+        if isinstance(raw, bool):
+            parsed.append(raw)
+            continue
+        if isinstance(raw, str):
+            low = raw.strip().lower()
+            if low in ("true", "1", "yes"):
+                parsed.append(True)
+                continue
+            if low in ("false", "0", "no"):
+                parsed.append(False)
+                continue
+        raise StoreError("invalid_mcp_param", f"{field_name} 必须为布尔值", status=400)
+    if len(set(parsed)) > 1:
+        raise StoreError("invalid_mcp_param", f"{field_name} 参数冲突，必须为一致的布尔值", status=400)
+    return parsed[0]
+
+
 def _normalize_exclusive_paths(raw: object) -> list[str]:
     if isinstance(raw, str):
         s = raw.strip()
@@ -2112,11 +2142,9 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             role = str(body.get("role") or body.get("workerRole") or "kimiwork").strip().lower()
             if path == "/api/mcp/worker/wait":
                 timeout_raw = body.get("timeoutSec", body.get("timeoutSeconds", body.get("timeout", 300)))
-                auto_raw = body.get("autoClaim", body.get("auto_claim", True))
-                if isinstance(auto_raw, bool):
-                    auto_claim = auto_raw
-                else:
-                    auto_claim = str(auto_raw).strip().lower() not in ("0", "false", "no", "off", "")
+                auto_claim = _parse_optional_bool(
+                    body, ("autoClaim", "auto_claim"), default=True, field_name="autoClaim",
+                )
                 self._teamup_is_stream = True
                 payload = self.app.mcp_leases.wait_for_card(
                     role,
@@ -2142,11 +2170,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(payload, close=is_cli)
                 return
             if path == "/api/mcp/worker/submit":
-                passed_raw = body.get("passed", True)
-                if isinstance(passed_raw, bool):
-                    passed = passed_raw
-                else:
-                    passed = str(passed_raw).strip().lower() not in ("0", "false", "no", "off", "")
+                passed = _parse_optional_bool(body, ("passed",), default=True, field_name="passed")
                 payload = self.app.mcp_leases.submit(
                     dispatch_id,
                     role=role,

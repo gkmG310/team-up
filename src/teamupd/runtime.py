@@ -263,6 +263,7 @@ class RuntimeAdapter(Protocol):
         timeout_default: int = 180,
         cancel_check: Callable[[], bool] | None = None,
         on_proc_meta: Callable[[dict[str, Any]], None] | None = None,
+        total_timeout: float | None = None,
     ) -> VerifyResult: ...
     def has_worktree_changes(self, handle: WorktreeHandle) -> bool: ...
     def worktree_diff_stat(self, worktree_dir: Path | str, linked_mounts: list[str] | None = None) -> str: ...
@@ -892,6 +893,7 @@ class LocalWorktreeRuntime:
         timeout_default: int = 180,
         cancel_check: Callable[[], bool] | None = None,
         on_proc_meta: Callable[[dict[str, Any]], None] | None = None,
+        total_timeout: float | None = None,
     ) -> VerifyResult:
         if cancel_check and cancel_check():
             return VerifyResult(ok=False, passed_count=0, total_count=len(commands), reason_code="task_cancelled")
@@ -918,6 +920,9 @@ class LocalWorktreeRuntime:
         env["PYTHONPATH"] = os.pathsep.join(py_entries)
 
         wt_resolved = handle.worktree_dir.resolve()
+        deadline: float | None = None
+        if total_timeout is not None:
+            deadline = time.monotonic() + max(0.0, float(total_timeout))
         passed = 0
         for idx, raw in enumerate(commands):
             if cancel_check and cancel_check():
@@ -930,6 +935,20 @@ class LocalWorktreeRuntime:
                     reason_code="verify_hook_config_invalid",
                     failure={"checkName": f"verify-{idx + 1}", "exitCode": -1, "outputPreview": str(exc)},
                 )
+            effective_timeout: float = float(timeout_s)
+            if deadline is not None:
+                remaining_budget = deadline - time.monotonic()
+                if remaining_budget <= 0.0:
+                    return VerifyResult(
+                        ok=False, passed_count=passed, total_count=len(commands),
+                        reason_code="verify_hook_timeout",
+                        failure={
+                            "checkName": name,
+                            "exitCode": None,
+                            "outputPreview": "verification total timeout budget exceeded",
+                        },
+                    )
+                effective_timeout = min(float(timeout_s), remaining_budget)
 
             cwd = (wt_resolved / cwd_rel).resolve()
             try:
@@ -1016,8 +1035,8 @@ class LocalWorktreeRuntime:
                 res = run_headless_process(
                     resolved_argv,
                     cwd,
-                    timeout=timeout_s,
-                    stall_timeout=timeout_s,
+                    timeout=effective_timeout,
+                    stall_timeout=effective_timeout,
                     output_limit=2 * 1024 * 1024,
                     env=cmd_env,
                     on_progress=_verify_progress if on_proc_meta is not None else None,
