@@ -640,13 +640,19 @@ class DispatchScheduler:
         task_ref: str = "",
         turn: int = 0,
         has_custom_override: bool = False,
+        dispatch_id: str = "",
+        cancel_ev: threading.Event | None = None,
     ) -> bool:
         """Update per-role fast-crash circuit breaker. Returns True if this outcome is a fast infra crash."""
+        if (dispatch_id or cancel_ev is not None) and self._is_dispatch_fenced(dispatch_id, cancel_ev):
+            return False
         # Only turn-0 default-config crashes count as host-level fast infra crashes
         fast_crash = (turn == 0) and (not has_custom_override) and self._is_fast_infra_crash(outcome)
         now = time.monotonic()
         tripped_reason = ""
         with self._lock:
+            if (dispatch_id or cancel_ev is not None) and self._is_dispatch_fenced(dispatch_id, cancel_ev):
+                return False
             if not fast_crash:
                 if outcome is not None:
                     if outcome.completed:
@@ -1574,6 +1580,7 @@ class DispatchScheduler:
                     fast_crash = self._record_role_outcome(
                         role, result, project_id=job["projectId"], task_ref=job["taskRef"],
                         has_custom_override=bool(job.get("modelOverride") or job.get("effortOverride")),
+                        dispatch_id=dispatch_id, cancel_ev=cancel_ev,
                     )
                     has_alt_role = any(r != role for r in (job.get("eligibleRoles") or ()))
                     return fast_crash and has_alt_role
@@ -1582,12 +1589,25 @@ class DispatchScheduler:
                     unavailable = WorkerRunOutcome(
                         completed=False, reason_code="headless_launch_failed", summary=cli.reason or f"执行端 {role} 不可用",
                     )
+                    if self._is_dispatch_fenced(dispatch_id, cancel_ev):
+                        stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                        if stop_reason == "task_cancelled":
+                            self._clear_handoff(job["runId"], job["cardId"])
+                        self.store.finish_dispatch(dispatch_id, passed=False, reason_code=stop_reason)
+                        return
+                    is_infra_crash = record_non_code_outcome(unavailable)
+                    if self._is_dispatch_fenced(dispatch_id, cancel_ev):
+                        stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                        if stop_reason == "task_cancelled":
+                            self._clear_handoff(job["runId"], job["cardId"])
+                        self.store.finish_dispatch(dispatch_id, passed=False, reason_code=stop_reason)
+                        return
                     self.store.finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code="readback_required_before_retry" if artifact_type == "controlled_op" else "headless_launch_failed",
                         summary=unavailable.summary,
-                        is_infra_crash=record_non_code_outcome(unavailable),
+                        is_infra_crash=is_infra_crash,
                     )
                     return
 
@@ -1801,6 +1821,18 @@ class DispatchScheduler:
                         stats=self._build_stats(outcome, early_stopped=bool(getattr(outcome, "early_stopped", False))),
                     )
                     return
+                is_infra_crash = record_non_code_outcome(outcome)
+                if self._is_dispatch_fenced(dispatch_id, cancel_ev):
+                    stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                    if stop_reason == "task_cancelled":
+                        self._clear_handoff(job["runId"], job["cardId"])
+                    self.store.finish_dispatch(
+                        dispatch_id,
+                        passed=False,
+                        reason_code=stop_reason,
+                        stats=self._build_stats(outcome, early_stopped=bool(getattr(outcome, "early_stopped", False))),
+                    )
+                    return
                 self.store.finish_dispatch(
                     dispatch_id,
                     passed=bool(outcome.completed),
@@ -1810,7 +1842,7 @@ class DispatchScheduler:
                     actual_model=outcome.actual_model,
                     summary=final_nc_summary,
                     delivery=nc_delivery,
-                    is_infra_crash=record_non_code_outcome(outcome),
+                    is_infra_crash=is_infra_crash,
                     stats=self._build_stats(outcome, early_stopped=bool(getattr(outcome, "early_stopped", False))),
                 )
                 return
@@ -2142,6 +2174,17 @@ class DispatchScheduler:
                 except Exception:
                     pass
 
+                if self._is_dispatch_fenced(dispatch_id, cancel_ev):
+                    stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                    if stop_reason == "task_cancelled":
+                        self._clear_handoff(*handoff_key)
+                    self.store.finish_dispatch(
+                        dispatch_id,
+                        passed=False,
+                        reason_code=stop_reason,
+                        stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                    )
+                    return
                 is_fast_crash = self._record_role_outcome(
                     role,
                     outcome,
@@ -2149,6 +2192,8 @@ class DispatchScheduler:
                     task_ref=job["taskRef"],
                     turn=turn,
                     has_custom_override=bool(job.get("modelOverride") or job.get("effortOverride")),
+                    dispatch_id=dispatch_id,
+                    cancel_ev=cancel_ev,
                 )
 
                 if not outcome.completed:

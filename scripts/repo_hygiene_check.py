@@ -240,6 +240,75 @@ def _posix_branch(parents: list[ast.AST]) -> bool:
     return False
 
 
+_NO_WINDOW_MARKERS = frozenset({"CREATE_NO_WINDOW", "_CREATE_NO_WINDOW"})
+
+
+def _is_no_window_helper_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    name = _expression_name(node.func)
+    return name == "windows_no_window_kwargs" or name.endswith(".windows_no_window_kwargs")
+
+
+def _contains_no_window_marker(
+    node: ast.AST | None,
+    scope: ast.AST | None = None,
+    scopes: dict[ast.AST, ast.AST] | None = None,
+    seen: frozenset[str] = frozenset(),
+    depth: int = 0,
+) -> bool:
+    if node is None or depth > 16:
+        return False
+    if isinstance(node, ast.Name):
+        if node.id in _NO_WINDOW_MARKERS:
+            return True
+        if scope is not None and scopes is not None and node.id not in seen:
+            return _scope_assigns_no_window(scope, node.id, scopes, seen | {node.id}, depth + 1)
+        return False
+    if isinstance(node, ast.Attribute):
+        if node.attr in _NO_WINDOW_MARKERS:
+            return True
+        return False
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.BitOr):
+            return (
+                _contains_no_window_marker(node.left, scope, scopes, seen, depth + 1)
+                or _contains_no_window_marker(node.right, scope, scopes, seen, depth + 1)
+            )
+        return False
+    if isinstance(node, ast.IfExp):
+        return (
+            _contains_no_window_marker(node.body, scope, scopes, seen, depth + 1)
+            or _contains_no_window_marker(node.orelse, scope, scopes, seen, depth + 1)
+        )
+    if isinstance(node, ast.BoolOp):
+        return any(_contains_no_window_marker(v, scope, scopes, seen, depth + 1) for v in node.values)
+    if isinstance(node, ast.Call):
+        if _is_no_window_helper_call(node):
+            return True
+        callee = _expression_name(node.func)
+        if callee == "getattr" and len(node.args) >= 2:
+            attr_arg = node.args[1]
+            return isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str) and attr_arg.value in _NO_WINDOW_MARKERS
+        if callee in {"int", "dict"}:
+            return any(_contains_no_window_marker(child, scope, scopes, seen, depth + 1) for child in node.args) or any(
+                (kw.arg in (None, "creationflags")) and _contains_no_window_marker(kw.value, scope, scopes, seen, depth + 1)
+                for kw in node.keywords
+            )
+        return False
+    if isinstance(node, ast.Dict):
+        for key, value in zip(node.keys, node.values):
+            if key is None:
+                if _contains_no_window_marker(value, scope, scopes, seen, depth + 1):
+                    return True
+                continue
+            if isinstance(key, ast.Constant) and key.value == "creationflags":
+                if _contains_no_window_marker(value, scope, scopes, seen, depth + 1):
+                    return True
+        return False
+    return False
+
+
 def _has_no_window_options(
     call: ast.Call,
     scope: ast.AST | None = None,
@@ -247,62 +316,72 @@ def _has_no_window_options(
 ) -> bool:
     for keyword in call.keywords:
         if keyword.arg == "creationflags":
-            return True
+            if _contains_no_window_marker(keyword.value, scope, scopes):
+                return True
+            continue
         if keyword.arg is not None:
             continue
-        value = keyword.value
-        if isinstance(value, ast.Call) and _expression_name(value.func).endswith("windows_no_window_kwargs"):
+        if _contains_no_window_marker(keyword.value, scope, scopes):
             return True
-        if _contains_no_window_marker(value):
-            return True
-        if isinstance(value, ast.Name) and scope is not None and scopes is not None:
-            if _scope_assigns_no_window(scope, value.id, scopes):
-                return True
     return False
 
 
 _SUBPROCESS_NO_WINDOW_CALLS = frozenset({"Popen", "run", "call", "check_call", "check_output"})
 
 
-def _contains_no_window_marker(node: ast.AST) -> bool:
-    for child in ast.walk(node):
-        if isinstance(child, ast.Constant) and child.value == "creationflags":
-            return True
-        if isinstance(child, ast.Call) and _expression_name(child.func).endswith("windows_no_window_kwargs"):
-            return True
-        if isinstance(child, ast.keyword) and child.arg == "creationflags":
-            return True
-    return False
-
-
-def _target_sets_no_window(target: ast.AST, variable: str, value: ast.AST) -> bool:
+def _target_sets_no_window(
+    target: ast.AST,
+    variable: str,
+    value: ast.AST,
+    scope: ast.AST | None = None,
+    scopes: dict[ast.AST, ast.AST] | None = None,
+    seen: frozenset[str] = frozenset(),
+    depth: int = 0,
+) -> bool:
     if isinstance(target, ast.Name):
-        return target.id == variable and _contains_no_window_marker(value)
+        if target.id != variable:
+            return False
+        return _contains_no_window_marker(value, scope, scopes, seen, depth)
     if isinstance(target, ast.Subscript):
-        if _expression_name(target.value) == variable:
-            index = target.slice
-            if isinstance(index, ast.Constant) and index.value == "creationflags":
-                return True
-        return False
+        if _expression_name(target.value) != variable:
+            return False
+        index = target.slice
+        if not (isinstance(index, ast.Constant) and index.value == "creationflags"):
+            return False
+        return _contains_no_window_marker(value, scope, scopes, seen, depth)
     if isinstance(target, (ast.Tuple, ast.List)):
-        return any(_target_sets_no_window(item, variable, value) for item in target.elts)
+        return any(
+            _target_sets_no_window(item, variable, value, scope, scopes, seen, depth)
+            for item in target.elts
+        )
     return False
 
 
-def _scope_assigns_no_window(scope: ast.AST, variable: str, scopes: dict[ast.AST, ast.AST]) -> bool:
+def _scope_assigns_no_window(
+    scope: ast.AST,
+    variable: str,
+    scopes: dict[ast.AST, ast.AST],
+    seen: frozenset[str] = frozenset(),
+    depth: int = 0,
+) -> bool:
     for node in ast.walk(scope):
         if scopes.get(node) is not scope:
             continue
         if isinstance(node, ast.Assign):
-            if any(_target_sets_no_window(target, variable, node.value) for target in node.targets):
+            if any(
+                _target_sets_no_window(target, variable, node.value, scope, scopes, seen, depth)
+                for target in node.targets
+            ):
                 return True
             continue
         if isinstance(node, ast.AnnAssign):
-            if node.value is not None and _target_sets_no_window(node.target, variable, node.value):
+            if node.value is not None and _target_sets_no_window(
+                node.target, variable, node.value, scope, scopes, seen, depth
+            ):
                 return True
             continue
         if isinstance(node, ast.AugAssign):
-            if _target_sets_no_window(node.target, variable, node.value):
+            if _target_sets_no_window(node.target, variable, node.value, scope, scopes, seen, depth):
                 return True
             continue
         if isinstance(node, ast.Call):
@@ -313,12 +392,29 @@ def _scope_assigns_no_window(scope: ast.AST, variable: str, scopes: dict[ast.AST
                 and function.value.id == variable
                 and function.attr in {"update", "setdefault"}
             ):
-                if any(keyword.arg == "creationflags" for keyword in node.keywords):
+                if any(
+                    keyword.arg == "creationflags"
+                    and _contains_no_window_marker(keyword.value, scope, scopes, seen, depth)
+                    for keyword in node.keywords
+                ):
                     return True
-                if any(_contains_no_window_marker(argument) for argument in node.args):
+                if any(
+                    keyword.arg is None
+                    and _contains_no_window_marker(keyword.value, scope, scopes, seen, depth)
+                    for keyword in node.keywords
+                ):
                     return True
-                if any(keyword.arg is None and _contains_no_window_marker(keyword.value) for keyword in node.keywords):
-                    return True
+                if node.args:
+                    first = node.args[0]
+                    if function.attr == "setdefault" and len(node.args) >= 2:
+                        if (
+                            isinstance(first, ast.Constant)
+                            and first.value == "creationflags"
+                            and _contains_no_window_marker(node.args[1], scope, scopes, seen, depth)
+                        ):
+                            return True
+                    elif _contains_no_window_marker(first, scope, scopes, seen, depth):
+                        return True
     return False
 
 
@@ -419,17 +515,54 @@ def _module_name(root: Path, path: Path) -> str:
     return ".".join(parts)
 
 
-def _imported_modules(root: Path, path: Path, tree: ast.AST) -> list[tuple[str, int]]:
+def _package_defined_names(root: Path, package: str) -> set[str]:
+    package_dir = root / "src" / Path(*package.split("."))
+    init_path = package_dir / "__init__.py"
+    if not init_path.is_file():
+        return set()
+    try:
+        tree = ast.parse(_read_text(init_path), filename=str(init_path))
+    except (OSError, UnicodeError, SyntaxError):
+        return set()
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+    return names
+
+
+def _import_refs(root: Path, path: Path, tree: ast.AST) -> list[tuple[str, int, bool]]:
     current = _module_name(root, path)
     package = current if path.name == "__init__.py" else current.rpartition(".")[0]
-    imports: list[tuple[str, int]] = []
-    for node in ast.walk(tree):
+    refs: list[tuple[str, int, bool]] = []
+
+    def walk(node: ast.AST, deferred: bool):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            deferred = True
+        yield node, deferred
+        for child in ast.iter_child_nodes(node):
+            yield from walk(child, deferred)
+
+    for node, deferred in walk(tree, False):
         if isinstance(node, ast.Import):
-            imports.extend((alias.name, node.lineno) for alias in node.names)
+            refs.extend((alias.name, node.lineno, True) for alias in node.names)
             continue
         if not isinstance(node, ast.ImportFrom):
             continue
-        if node.level:
+        relative = bool(node.level)
+        if relative:
             parts = package.split(".") if package else []
             keep = max(0, len(parts) - node.level + 1)
             base_parts = parts[:keep]
@@ -438,16 +571,28 @@ def _imported_modules(root: Path, path: Path, tree: ast.AST) -> list[tuple[str, 
             base = ".".join(base_parts)
         else:
             base = node.module or ""
+        report_unresolved = (not deferred) or (not relative)
         if base:
-            imports.append((base, node.lineno))
+            refs.append((base, node.lineno, report_unresolved))
+        base_path = _module_path(root, base) if base else None
+        base_is_package = bool(base_path and base_path.name == "__init__.py" and base_path.is_file())
+        package_names = (
+            _package_defined_names(root, base) if base_is_package and base.startswith(("teamupd", "trisession")) else set()
+        )
         for alias in node.names:
             if alias.name == "*":
                 continue
             candidate = f"{base}.{alias.name}" if base else alias.name
             candidate_path = _module_path(root, candidate)
             if candidate_path is not None and candidate_path.is_file():
-                imports.append((candidate, node.lineno))
-    return imports
+                refs.append((candidate, node.lineno, True))
+            elif base_is_package and base.startswith(("teamupd", "trisession")) and alias.name not in package_names:
+                refs.append((candidate, node.lineno, report_unresolved))
+    return refs
+
+
+def _imported_modules(root: Path, path: Path, tree: ast.AST) -> list[tuple[str, int]]:
+    return [(module, line) for module, line, _ in _import_refs(root, path, tree)]
 
 
 def _required_snapshot_files(root: Path) -> tuple[dict[str, int], list[str]]:
@@ -545,16 +690,27 @@ def check_snapshot_dependencies(root: Path) -> list[str]:
                 _issue(root, path, getattr(exc, "lineno", 1), "snapshot-dependencies", f"missing or invalid dependency: {exc}")
             )
             continue
-        for module, line in _imported_modules(root, path, tree):
+        for module, line, report_unresolved in _import_refs(root, path, tree):
             if not module.startswith(("teamupd", "trisession")):
                 continue
             parts = module.split(".")
             for length in range(1, len(parts) + 1):
-                dependency = _module_path(root, ".".join(parts[:length]))
+                dependency_name = ".".join(parts[:length])
+                dependency = _module_path(root, dependency_name)
                 if dependency is None:
                     continue
                 if not dependency.is_file():
-                    continue
+                    if report_unresolved:
+                        violations.append(
+                            _issue(
+                                root,
+                                path,
+                                line,
+                                "snapshot-dependencies",
+                                f"unresolved local import: {dependency_name}",
+                            )
+                        )
+                    break
                 needed.add(_relative(root, dependency))
                 if dependency not in visited:
                     pending.append(dependency)

@@ -310,13 +310,12 @@ class TeamUpApp:
 
     def _prune_idempotency_locked(self, now: float) -> None:
         entries = self._idempotency_entries
-        now_wall = time.time()
         expired = [
             key
             for key, entry in entries.items()
             if (
-                now - float(entry.get("created", now)) >= _IDEMPOTENCY_TTL_SEC
-                or now_wall - float(entry.get("createdWall", now_wall)) >= _IDEMPOTENCY_TTL_SEC
+                entry.get("done") is True
+                and now - float(entry.get("completedAt", now)) >= _IDEMPOTENCY_TTL_SEC
             )
         ]
         for key in expired:
@@ -325,7 +324,13 @@ class TeamUpApp:
     def _evict_idempotency_locked(self) -> None:
         entries = self._idempotency_entries
         while len(entries) >= _IDEMPOTENCY_MAX_ENTRIES:
-            oldest_key = min(entries, key=lambda key: float(entries[key].get("created", 0.0)))
+            completed = [key for key, entry in entries.items() if entry.get("done") is True]
+            if not completed:
+                raise StoreError("write_busy", "写操作并发已满，请稍后重试", status=503)
+            oldest_key = min(
+                completed,
+                key=lambda key: float(entries[key].get("completedAt", entries[key].get("created", 0.0))),
+            )
             entries.pop(oldest_key, None)
 
     def execute_idempotent_write(
@@ -366,6 +371,7 @@ class TeamUpApp:
             except BaseException as exc:
                 with self._idempotency_lock:
                     entry["error"] = exc
+                    entry["completedAt"] = time.monotonic()
                     entry["done"] = True
                     if self._idempotency_entries.get(fingerprint) is entry:
                         self._idempotency_entries.pop(fingerprint, None)
@@ -376,6 +382,7 @@ class TeamUpApp:
             with self._idempotency_lock:
                 entry["status"] = status_int
                 entry["payload"] = copy.deepcopy(result_payload)
+                entry["completedAt"] = time.monotonic()
                 entry["done"] = True
                 if not persist_after_complete or not (status_int == 200 and result_payload.get("ok") is not False):
                     if self._idempotency_entries.get(fingerprint) is entry:
@@ -1880,15 +1887,16 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if q1("stream") in ("1", "true"):
                 self._handle_sse(since, pid)
                 return
-            events, latest = self.app.store.list_events(since=since, project_id=pid)
+            events, latest, page_cursor, has_more = self.app.store.list_events_page(since=since, project_id=pid)
             if since == 0 and events:
                 events = [{**ev, "replayed": True} for ev in events]
             self._send_json({
                 "ok": True,
                 "events": events,
-                "cursor": latest,
+                "cursor": page_cursor,
                 "fellBehind": False,
                 "latestSeq": latest,
+                "hasMore": has_more,
                 "discussionStates": self.app.store.list_discussion_states(project_id=pid),
                 "serverEpoch": self.app.server_epoch,
             }, close=is_cli)
@@ -2674,6 +2682,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         ref,
                         card_id=cid,
                         exclude_role=str(body.get("exclude_role") or ""),
+                        expected_dispatch_id=retry_dispatch_id,
                         drain_orphan=drain_orphaned_dispatch_process,
                     )
                     self.app.scheduler.mark_cancelled(cancelled_ids)

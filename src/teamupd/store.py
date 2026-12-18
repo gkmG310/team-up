@@ -600,21 +600,27 @@ class TeamUpStore(StoreTelemetryMixin):
                 sender_role=sender_role, text=text, meta=meta,
             )
 
-    def list_events(self, *, since: int = 0, limit: int = 200, project_id: str = "") -> tuple[list[dict[str, Any]], int]:
+    def list_events_page(
+        self, *, since: int = 0, limit: int = 200, project_id: str = ""
+    ) -> tuple[list[dict[str, Any]], int, int, bool]:
         with self._read() as conn:
-            latest = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
+            latest = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
+            page_limit = int(limit)
             if project_id:
                 rows = conn.execute(
                     "SELECT seq, event_id, ts, project_id, task_ref, sender_role, kind, text, meta_json "
                     "FROM events WHERE seq > ? AND (project_id = ? OR project_id = '') ORDER BY seq ASC LIMIT ?",
-                    (int(since), project_id, int(limit)),
+                    (int(since), project_id, page_limit + 1),
                 ).fetchall()
             else:
                 rows = conn.execute(
                     "SELECT seq, event_id, ts, project_id, task_ref, sender_role, kind, text, meta_json "
                     "FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
-                    (int(since), int(limit)),
+                    (int(since), page_limit + 1),
                 ).fetchall()
+            has_more = len(rows) > page_limit
+            if has_more:
+                rows = rows[:page_limit]
             out = [
                 {
                     "id": r["event_id"],
@@ -629,7 +635,14 @@ class TeamUpStore(StoreTelemetryMixin):
                 }
                 for r in rows
             ]
-            return out, int(latest)
+            page_cursor = int(out[-1]["seq"]) if has_more else latest
+            return out, latest, page_cursor, has_more
+
+    def list_events(self, *, since: int = 0, limit: int = 200, project_id: str = "") -> tuple[list[dict[str, Any]], int]:
+        events, latest, _page_cursor, _has_more = self.list_events_page(
+            since=since, limit=limit, project_id=project_id
+        )
+        return events, latest
 
     # ── Settings ───────────────────────────────────────────────────────────────
 
@@ -3057,6 +3070,7 @@ class TeamUpStore(StoreTelemetryMixin):
         *,
         card_id: str,
         exclude_role: str = "",
+        expected_dispatch_id: str = "",
         drain_orphan: Callable[[dict[str, Any]], tuple[bool, list[int]]] | None = None,
     ) -> tuple[dict[str, Any], list[int], list[str]]:
         resolved_ref = self._resolve_task_ref_unlocked(ref)
@@ -3078,6 +3092,26 @@ class TeamUpStore(StoreTelemetryMixin):
                 task = conn.execute("SELECT * FROM tasks WHERE run_id = ? AND card_id = ?", (run_id, card_id)).fetchone()
                 if not task:
                     raise StoreError("card_not_found", f"未找到卡片: {card_id}", status=404)
+                if expected_dispatch_id:
+                    current_dispatch_id = str(task["active_dispatch_id"] or "")
+                    if not current_dispatch_id:
+                        latest_dispatch = conn.execute(
+                            "SELECT dispatch_id FROM dispatches WHERE run_id = ? AND card_id = ? "
+                            "ORDER BY attempt DESC, rowid DESC LIMIT 1",
+                            (run_id, card_id),
+                        ).fetchone()
+                        current_dispatch_id = str(latest_dispatch["dispatch_id"] or "") if latest_dispatch else ""
+                    if not current_dispatch_id or current_dispatch_id != expected_dispatch_id:
+                        raise StoreError(
+                            "dispatch_mismatch",
+                            "卡片执行批次已变化，请刷新后重试",
+                            status=409,
+                            details={
+                                "cardId": card_id,
+                                "expectedDispatchId": expected_dispatch_id,
+                                "currentDispatchId": current_dispatch_id or None,
+                            },
+                        )
                 all_rows = conn.execute("SELECT * FROM tasks WHERE run_id = ?", (run_id,)).fetchall()
                 downstream_rows = self._collect_transitive_dependents(all_rows, {card_id})
                 # Fail-closed physical drain check on root card and all reopened downstream cards (P1-2)

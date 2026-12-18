@@ -562,6 +562,75 @@ vm.runInContext(sseSrc, ctx, { filename: "workbench-sse.js" });
         self.assertIn("WORKBENCH_SSE_WATERMARK_VM_OK", proc.stdout)
 
 
+class EventsPaginationHttpTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.data_root = self.root / "data"
+        self.store = TeamUpStore(self.data_root / "teamup.sqlite3")
+        self.runtime = _Runtime()
+        self.scheduler = DispatchScheduler(
+            store=self.store,
+            runtime=self.runtime,
+            data_root=self.data_root,
+            quota_bridge=QuotaAndModelBridge(),
+            clis={"codex": HostCliInfo(role="codex", configured=True, exe="fake", status="ready")},
+            worker_runner=lambda cli, **kwargs: _completed_outcome(),
+            max_concurrency=1,
+        )
+        self.addCleanup(self.scheduler.stop)
+        self.app = TeamUpApp(
+            store=self.store,
+            runtime=self.runtime,
+            scheduler=self.scheduler,
+            quota_bridge=QuotaAndModelBridge(),
+            static_dir=VENDOR,
+            port=0,
+            enable_local_lead_cli=False,
+            kimi_renewal_manager=_KimiRenewal(),
+            data_root=self.data_root,
+            repo_root=self.root,
+        )
+        self.addCleanup(self.app.kimi_renewal.stop)
+        self.httpd = TeamUpHTTPServer(("127.0.0.1", 0), self.app)
+        self.port = int(self.httpd.server_address[1])
+        self.app.port = self.port
+        self.server_thread = threading.Thread(
+            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
+        self.server_thread.start()
+        self.addCleanup(self._stop_server)
+
+    def _stop_server(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.server_thread.join(timeout=3.0)
+
+    def test_events_page_cursor_does_not_skip_to_global_latest(self) -> None:
+        for index in range(201):
+            self.store.emit_event(kind="workbench_sync", text=f"event-{index + 1}")
+
+        status_one, page_one = _http_json(self.port, "GET", "/api/events?since=0")
+        self.assertEqual(status_one, 200, page_one)
+        self.assertEqual(len(page_one["events"]), 200)
+        self.assertEqual([page_one["events"][0]["seq"], page_one["events"][-1]["seq"]], [1, 200])
+        self.assertEqual(page_one["cursor"], 200)
+        self.assertEqual(page_one["latestSeq"], 201)
+        self.assertIs(page_one["hasMore"], True)
+
+        status_two, page_two = _http_json(self.port, "GET", "/api/events?since=200")
+        self.assertEqual(status_two, 200, page_two)
+        self.assertEqual([event["seq"] for event in page_two["events"]], [201])
+        self.assertEqual(page_two["cursor"], 201)
+        self.assertEqual(page_two["latestSeq"], 201)
+        self.assertIs(page_two["hasMore"], False)
+
+        legacy_events, legacy_latest = self.store.list_events(since=200)
+        self.assertEqual([event["seq"] for event in legacy_events], [201])
+        self.assertEqual(legacy_latest, 201)
+
+
 class SchedulerCancelFenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -738,6 +807,72 @@ class SchedulerCancelFenceTests(unittest.TestCase):
         self.assertEqual(commit_calls, [])
         detail = self.store.get_run_detail(run["taskRef"])
         self.assertEqual(detail["status"], "cancelled")
+
+    def test_cancel_during_usage_never_records_fast_crash_or_worker_blocked(self) -> None:
+        cancel_ev = threading.Event()
+        crash = WorkerRunOutcome(
+            completed=False,
+            reason_code="headless_cli_exit_1",
+            exit_code=1,
+            elapsed_sec=0.01,
+            fs_changes=0,
+            summary="crash while usage is recorded",
+        )
+        scheduler = self._make_scheduler(worker_runner=lambda cli, **kwargs: crash)
+        scheduler._fast_crash_threshold = 1
+
+        class Handle:
+            def __init__(self, worktree_dir: Path) -> None:
+                self.worktree_dir = worktree_dir
+                self.linked_mounts: list[object] = []
+
+        handle = Handle(self.root / "usage-cancel-worktree")
+        self.runtime.prepare_worktree = lambda **kwargs: handle  # type: ignore[method-assign]
+        self.runtime.detach_mounts = lambda *args, **kwargs: None  # type: ignore[method-assign]
+        run = self.store.create_run(
+            project_id=self.project["project_id"],
+            title="cancel during usage",
+            base_commit="a" * 40,
+            cards=[
+                {
+                    "cardId": "c-usage",
+                    "title": "c-usage",
+                    "summary": "code",
+                    "paths": ["usage.py"],
+                    "eligibleRoles": ["codex"],
+                }
+            ],
+        )
+        job = self.store.claim_next_dispatch(available_roles={"codex"})
+        assert job is not None
+        with scheduler._lock:
+            scheduler._handoff_context[(job["runId"], job["cardId"])] = {"taskRef": run["taskRef"]}
+
+        def cancel_during_usage(*args, **kwargs):
+            cancel_ev.set()
+
+        with (
+            patch.object(self.store, "record_usage_call", side_effect=cancel_during_usage),
+            patch.object(scheduler, "_record_role_outcome", wraps=scheduler._record_role_outcome) as record,
+        ):
+            scheduler._execute_job(job, cancel_ev, self.clis["codex"], None)
+        self.assertEqual(record.call_count, 0)
+        self.assertEqual(scheduler._role_fast_crashes.get("codex", []), [])
+        self.assertNotIn("codex", scheduler._role_cooldown_until)
+        self.assertNotIn((job["runId"], job["cardId"]), scheduler._handoff_context)
+        events, _ = self.store.list_events(since=0, limit=500)
+        self.assertEqual([event for event in events if event["kind"] == "worker_blocked"], [])
+
+        with patch.object(scheduler, "_is_dispatch_fenced", side_effect=[False, True]):
+            fenced = scheduler._record_role_outcome(
+                "codex",
+                crash,
+                dispatch_id=job["dispatchId"],
+                cancel_ev=threading.Event(),
+            )
+        self.assertFalse(fenced)
+        self.assertEqual(scheduler._role_fast_crashes.get("codex", []), [])
+        self.assertNotIn("codex", scheduler._role_cooldown_until)
 
     def test_turbo_auto_merge_fence_blocks_cancelled_or_missing_dispatch(self) -> None:
         scheduler = self._make_scheduler()
@@ -1034,6 +1169,133 @@ class WriteIdempotencyHttpTests(unittest.TestCase):
         )
         self.assertEqual(status_four, 200, payload_four)
         self.assertEqual(len(retry_calls), 2, "project_id must participate in the idempotency fingerprint")
+
+    def test_stale_retry_dispatch_id_returns_409_without_cancelling_current_dispatch(self) -> None:
+        run = self.store.create_run(
+            project_id=self.project["project_id"],
+            title="stale retry batch",
+            cards=_consult_cards("c1"),
+            artifact_type="consult",
+        )
+        first = self.store.claim_next_dispatch(available_roles={"codex"})
+        assert first is not None
+        first_dispatch_id = first["dispatchId"]
+        self.store.retry_card(
+            run["taskRef"],
+            card_id="c1",
+            expected_dispatch_id=first_dispatch_id,
+            drain_orphan=lambda _item: (True, []),
+        )
+        second = self.store.claim_next_dispatch(available_roles={"codex"})
+        assert second is not None
+        second_dispatch_id = second["dispatchId"]
+        self.assertNotEqual(second_dispatch_id, first_dispatch_id)
+
+        status, payload = _http_json(
+            self.port,
+            "POST",
+            f"/api/tasks/{run['taskRef']}/manage",
+            {
+                "action": "retry_card",
+                "cardId": "c1",
+                "projectId": self.project["project_id"],
+                "expected_dispatch_id": first_dispatch_id,
+                "clientRequestId": "stale-retry-req-001",
+            },
+        )
+        self.assertEqual(status, 409, payload)
+        self.assertEqual(payload["code"], "dispatch_mismatch")
+        self.assertEqual(payload["cardId"], "c1")
+        self.assertEqual(payload["expectedDispatchId"], first_dispatch_id)
+        self.assertEqual(payload["currentDispatchId"], second_dispatch_id)
+        with self.store._read() as conn:
+            current_dispatch = conn.execute(
+                "SELECT status FROM dispatches WHERE dispatch_id = ?", (second_dispatch_id,)
+            ).fetchone()
+            current_task = conn.execute(
+                "SELECT status, active_dispatch_id FROM tasks WHERE run_id = ? AND card_id = 'c1'",
+                (second["runId"],),
+            ).fetchone()
+        self.assertEqual(current_dispatch["status"], "running")
+        self.assertEqual(current_task["status"], "running")
+        self.assertEqual(current_task["active_dispatch_id"], second_dispatch_id)
+
+    def test_inflight_idempotency_survives_ttl_and_duplicate_never_reexecutes(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        calls: list[int] = []
+        owner_results: list[tuple[int, dict, bool]] = []
+
+        def operation():
+            calls.append(1)
+            entered.set()
+            release.wait(timeout=3.0)
+            return 200, {"ok": True}
+
+        owner = threading.Thread(
+            target=lambda: owner_results.append(self.app.execute_idempotent_write("ttl-inflight", operation)),
+            daemon=True,
+        )
+        owner.start()
+        self.assertTrue(entered.wait(timeout=2.0))
+        try:
+            with self.app._idempotency_lock:
+                entry = self.app._idempotency_entries["ttl-inflight"]
+                entry["created"] = time.monotonic() - 120.0
+                entry["createdWall"] = time.time() - 120.0
+            with patch("teamupd.server._IDEMPOTENCY_WAIT_TIMEOUT_SEC", 0.05):
+                with self.assertRaises(StoreError) as raised:
+                    self.app.execute_idempotent_write("ttl-inflight", operation)
+            self.assertEqual(raised.exception.code, "write_in_progress")
+            self.assertEqual(raised.exception.status, 409)
+            self.assertEqual(len(calls), 1)
+            with self.app._idempotency_lock:
+                self.assertIs(self.app._idempotency_entries.get("ttl-inflight"), entry)
+                self.assertIs(entry["done"], False)
+        finally:
+            release.set()
+            owner.join(timeout=3.0)
+        self.assertFalse(owner.is_alive())
+        self.assertEqual(len(owner_results), 1)
+        self.assertEqual(owner_results[0][0], 200)
+
+        status, payload, reused = self.app.execute_idempotent_write("ttl-inflight", operation)
+        self.assertEqual((status, payload, reused), (200, {"ok": True}, True))
+        self.assertEqual(len(calls), 1, "TTL must start at completedAt, not the stale creation time")
+
+    def test_all_inflight_capacity_returns_503_without_eviction_or_second_owner(self) -> None:
+        now = time.monotonic()
+        with self.app._idempotency_lock:
+            for index in range(256):
+                self.app._idempotency_entries[f"full-inflight-{index}"] = {
+                    "created": now - 120.0,
+                    "createdWall": time.time() - 120.0,
+                    "ownerThread": -1,
+                    "done": False,
+                    "event": threading.Event(),
+                    "status": 0,
+                    "payload": None,
+                    "error": None,
+                }
+            original_keys = set(self.app._idempotency_entries)
+        calls: list[int] = []
+
+        def operation():
+            calls.append(1)
+            return 200, {"ok": True}
+
+        with patch("teamupd.server._IDEMPOTENCY_WAIT_TIMEOUT_SEC", 0.05):
+            with self.assertRaises(StoreError) as duplicate:
+                self.app.execute_idempotent_write("full-inflight-17", operation)
+        self.assertEqual(duplicate.exception.code, "write_in_progress")
+        with self.assertRaises(StoreError) as full:
+            self.app.execute_idempotent_write("full-inflight-new", operation)
+        self.assertEqual(full.exception.code, "write_busy")
+        self.assertEqual(full.exception.status, 503)
+        self.assertEqual(calls, [])
+        with self.app._idempotency_lock:
+            self.assertEqual(set(self.app._idempotency_entries), original_keys)
+            self.assertTrue(all(entry["done"] is False for entry in self.app._idempotency_entries.values()))
 
     def test_concurrent_slow_write_coalesces_and_wait_timeout_returns_409(self) -> None:
         entered = threading.Event()

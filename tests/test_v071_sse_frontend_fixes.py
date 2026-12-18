@@ -269,6 +269,9 @@ async function bootWorkbench({ fetchImpl, maxBufferOverride } = {}) {
     getLastServerEpoch: () => lastServerEpoch,
     getEventsMode: () => eventsMode,
     getEventSource: () => eventSource,
+    getEventStreamGen: () => eventStreamGen,
+    hasSeen: (id) => seenPostEventIds.has(id),
+    markSeen: (id) => seenPostEventIds.add(id),
     clearSeen: () => seenPostEventIds.clear(),
     getSseFactoryName: () => sseGateFactory === createInlineSseWatermarkGate ? "inline" : "module",
   };
@@ -516,6 +519,187 @@ class SseFrontendFixesNodeTests(unittest.TestCase):
 })().then(() => console.log("DONE"), (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
 """,
             "V071_SSE_EPOCH_OK",
+        )
+
+    def test_multipage_history_delivers_201st_event_with_buffered_sse_both_server_shapes(self) -> None:
+        _run_node(
+            self,
+            r"""
+(async () => {
+  const allEvents = Array.from({ length: 201 }, (_, index) => ({
+    seq: index + 1,
+    id: `e-${index + 1}`,
+    kind: "worker_progress",
+    taskId: "TASK-NOPE",
+    text: `event ${index + 1}`,
+  }));
+
+  async function runScenario(name, page1Meta) {
+    let resolvePage1 = null;
+    let resolvePage2 = null;
+    const page1Gate = new Promise((resolve) => { resolvePage1 = resolve; });
+    const page2Gate = new Promise((resolve) => { resolvePage2 = resolve; });
+    const eventUrls = [];
+    const { win, api } = await bootWorkbench({
+      fetchImpl: async (url) => {
+        const target = String(url || "");
+        if (target.startsWith("/api/events?since=")) {
+          eventUrls.push(target);
+          const query = target.slice(target.indexOf("?") + 1);
+          const since = Number(new URLSearchParams(query).get("since"));
+          if (since === 0) return await page1Gate;
+          if (since === 200) return await page2Gate;
+          return makeResp({
+            ok: true,
+            serverEpoch: "ep-a",
+            events: [],
+            cursor: since,
+            latestSeq: 201,
+            hasMore: false,
+            discussionStates: [],
+            fellBehind: false,
+          });
+        }
+        if (target.includes("/api/projects")) return makeResp({ ok: true, projects: [], taskStates: {} });
+        return makeResp({ ok: true, messages: [], events: [], hosts: [], models: {}, drafts: [] });
+      },
+    });
+    const FakeEventSource = makeFakeEventSource();
+    win.EventSource = FakeEventSource;
+    win.__v071Events.length = 0;
+    api.connectEventStream();
+    assert.strictEqual(FakeEventSource.instances.length, 1, `${name}: one SSE connection`);
+    const es = FakeEventSource.instances[0];
+    es.emit("open", {});
+    es.emit("worker_progress", allEvents[200]);
+    assert.strictEqual(win.__v071Events.length, 0, `${name}: live SSE frame buffered during history sync`);
+    assert.strictEqual(api.sseGate.syncing, true, `${name}: gate is syncing`);
+    await flushTicks(5);
+    assert.ok(eventUrls.includes("/api/events?since=0"), `${name}: initial history request`);
+
+    resolvePage1(makeResp({
+      ok: true,
+      serverEpoch: "ep-a",
+      events: allEvents.slice(0, 200),
+      cursor: page1Meta.cursor,
+      latestSeq: 201,
+      ...(page1Meta.hasMore !== undefined ? { hasMore: page1Meta.hasMore } : {}),
+      discussionStates: [],
+      fellBehind: false,
+    }));
+    await flushTicks(20);
+    assert.ok(
+      eventUrls.includes("/api/events?since=200"),
+      `${name}: pagination continues from consumed event cursor (${eventUrls.join(",")})`,
+    );
+    resolvePage2(makeResp({
+      ok: true,
+      serverEpoch: "ep-a",
+      events: allEvents.slice(200),
+      cursor: 201,
+      latestSeq: 201,
+      hasMore: false,
+      discussionStates: [],
+      fellBehind: false,
+    }));
+    await flushTicks(80);
+    const seqs = win.__v071Events.filter((ev) => Number.isInteger(ev?.seq)).map((ev) => ev.seq);
+    assert.deepStrictEqual(seqs, allEvents.map((ev) => ev.seq), `${name}: 201 events delivered once without loss`);
+    assert.strictEqual(api.getLastEventSeq(), 201, `${name}: cursor reaches 201`);
+    assert.strictEqual(api.sseGate.watermark, 201, `${name}: watermark reaches 201`);
+    assert.strictEqual(api.sseGate.syncing, false, `${name}: sync settles`);
+  }
+
+  await runScenario("new-server", { cursor: 200, hasMore: true });
+  await runScenario("old-server-full-page", { cursor: 201 });
+  console.log("V071_SSE_MULTIPAGE_201_OK");
+})().then(() => console.log("DONE"), (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+""",
+            "V071_SSE_MULTIPAGE_201_OK",
+        )
+
+    def test_stale_generation_poll_cannot_mutate_current_sse_state(self) -> None:
+        _run_node(
+            self,
+            r"""
+(async () => {
+  const gates = [];
+  function makeGate() {
+    let resolve = null;
+    const promise = new Promise((done) => { resolve = done; });
+    return { promise, resolve };
+  }
+  const { win, api } = await bootWorkbench({
+    fetchImpl: async (url) => {
+      const target = String(url || "");
+      if (target.startsWith("/api/events?since=")) {
+        const gate = makeGate();
+        gate.url = target;
+        gates.push(gate);
+        return await gate.promise;
+      }
+      if (target.includes("/api/projects")) return makeResp({ ok: true, projects: [], taskStates: {} });
+      return makeResp({ ok: true, messages: [], events: [], hosts: [], models: {}, drafts: [] });
+    },
+  });
+  const FakeEventSource = makeFakeEventSource();
+  win.EventSource = FakeEventSource;
+  win.__v071Events.length = 0;
+
+  api.syncServerEpoch("ep-a");
+  api.setLastEventSeq(7);
+  api.markSeen("seen-keep");
+  const gen1 = api.getEventStreamGen();
+  const oldPoll = api.pollEventsOnce(gen1);
+  await flushTicks(5);
+  assert.strictEqual(gates.length, 1, "old generation poll issued its history request");
+  assert.strictEqual(gates[0].url, "/api/events?since=7");
+
+  api.connectEventStream();
+  const gen2 = api.getEventStreamGen();
+  assert.ok(gen2 > gen1, "connectEventStream increments event stream generation");
+  await flushTicks(5);
+  assert.strictEqual(gates.length, 2, "new generation poll started independently");
+
+  gates[0].resolve(makeResp({
+    ok: true,
+    serverEpoch: "ep-b",
+    events: [
+      { seq: 1, id: "stale-1", kind: "worker_progress", taskId: "TASK-NOPE", text: "stale 1" },
+      { seq: 99, id: "stale-99", kind: "worker_progress", taskId: "TASK-NOPE", text: "stale 99" },
+    ],
+    cursor: 99,
+    latestSeq: 99,
+    hasMore: true,
+    discussionStates: [],
+    fellBehind: false,
+  }));
+  await oldPoll;
+  await flushTicks(10);
+
+  assert.strictEqual(api.getLastEventSeq(), 7, "stale poll must not advance lastEventSeq");
+  assert.strictEqual(api.getLastServerEpoch(), "ep-a", "stale poll must not switch server epoch");
+  assert.strictEqual(api.hasSeen("seen-keep"), true, "stale epoch payload must not clear seen ids");
+  assert.strictEqual(api.hasSeen("stale-99"), false, "stale payload must not mark seen ids");
+  assert.strictEqual(win.__v071Events.length, 0, "stale history frames must not be delivered");
+  assert.strictEqual(api.sseGate.watermark, 0, "stale poll must not commit the SSE watermark");
+
+  gates[1].resolve(makeResp({
+    ok: true,
+    serverEpoch: "ep-a",
+    events: [],
+    cursor: 7,
+    latestSeq: 7,
+    discussionStates: [],
+    fellBehind: false,
+  }));
+  await flushTicks(30);
+  assert.strictEqual(api.getLastEventSeq(), 7, "current generation keeps consumed cursor");
+  assert.strictEqual(api.sseGate.watermark, 7, "current generation commits only its own watermark");
+  console.log("V071_SSE_STALE_GEN_OK");
+})().then(() => console.log("DONE"), (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+""",
+            "V071_SSE_STALE_GEN_OK",
         )
 
     def test_overlapping_polls_do_not_lose_pending_ops_refresh(self) -> None:

@@ -635,7 +635,7 @@
   let eventsMode = "init"; // init | sse | polling | disabled
   let pendingOpsStatusRefresh = false;
   let sseOverflowResyncInFlight = false;
-  let eventStreamSyncGen = 0;
+  let eventStreamGen = 0;
 
   function createInlineSseWatermarkGate(options) {
     const opts = options && typeof options === "object" ? options : {};
@@ -15820,22 +15820,28 @@
     if (activeChanged && activeView === "task") renderActiveWorkspace();
   }
 
-  async function pollEventsOnce() {
+  async function pollEventsOnce(expectedGen) {
     if (eventsMode === "disabled") return;
+    const pollGen = (typeof expectedGen === "number") ? expectedGen : eventStreamGen;
+    if (pollGen !== eventStreamGen) return;
     let pages = 0;
+    let incompletePagination = false;
     try {
       while (pages < 20 && eventsMode !== "disabled") {
         pages += 1;
         const prevSeq = lastEventSeq;
         const res = await apiJson("/api/events?since=" + encodeURIComponent(String(lastEventSeq)));
+        if (pollGen !== eventStreamGen) return;
         if (res.unavailable && !res.networkError) {
           eventsMode = "disabled";
+          eventStreamGen += 1;
           stopEventTimers();
           renderConnectionBanner();
           return;
         }
         if (!res.ok || !res.data) break;
         if (res.data.serverEpoch && syncServerEpoch(res.data.serverEpoch)) {
+          if (pollGen !== eventStreamGen) return;
           if (isEventStreamAlive()) return;
           if (eventSource) {
             connectEventStream();
@@ -15843,6 +15849,7 @@
           }
           continue;
         }
+        if (pollGen !== eventStreamGen) return;
         const latestSeqRaw = res.data.latestSeq ?? res.data.latest_seq;
         if (Number.isInteger(latestSeqRaw) && latestSeqRaw < lastEventSeq) {
           lastEventSeq = 0;
@@ -15859,52 +15866,74 @@
           continue;
         }
         const list = Array.isArray(res.data.events) ? res.data.events : Array.isArray(res.data) ? res.data : [];
-        let pageMaxSeq = lastEventSeq;
+        let maxDeliveredSeqInPage = 0;
         for (const ev of list) {
-          if (Number.isInteger(ev?.seq) && ev.seq > pageMaxSeq) pageMaxSeq = ev.seq;
+          if (Number.isInteger(ev?.seq) && ev.seq > maxDeliveredSeqInPage) maxDeliveredSeqInPage = ev.seq;
           handleLiveChatEvent(ev, { advanceCursor: true, batchOpsStatus: true });
         }
+        if (pollGen !== eventStreamGen) return;
         applyDiscussionSnapshots(res.data.discussionStates);
-        const pageCursor = res.data.cursor;
+        if (pollGen !== eventStreamGen) return;
+        const hasMore = (res.data.hasMore ?? res.data.has_more) === true;
         const latestSeq = res.data.latestSeq ?? res.data.latest_seq;
-        if (Number.isInteger(pageCursor) && pageCursor > lastEventSeq && (list.length > 0 || !Number.isInteger(latestSeq))) {
+        const maxPageSeq = maxDeliveredSeqInPage > 0 ? maxDeliveredSeqInPage : lastEventSeq;
+        let pageCursor = Number.isInteger(res.data.cursor) ? res.data.cursor : maxPageSeq;
+        if (maxDeliveredSeqInPage > 0) {
+          pageCursor = Math.min(pageCursor, maxDeliveredSeqInPage);
+        }
+        if (list.length > 0 && pageCursor > lastEventSeq) {
           lastEventSeq = pageCursor;
-        } else if (pageMaxSeq > lastEventSeq) {
-          lastEventSeq = pageMaxSeq;
+        } else if (maxDeliveredSeqInPage > lastEventSeq) {
+          lastEventSeq = maxDeliveredSeqInPage;
         }
         const fellBehind = res.data.fellBehind ?? res.data.fell_behind;
         if (fellBehind) {
           void syncWorkbench();
         }
-        if (!list.length || !Number.isInteger(latestSeq) || lastEventSeq >= latestSeq || lastEventSeq <= prevSeq) {
+        const behindLatest = Number.isInteger(latestSeq) && lastEventSeq < latestSeq && list.length > 0;
+        const needsMore = hasMore || behindLatest;
+        if (!needsMore) {
+          incompletePagination = false;
           break;
         }
+        if (lastEventSeq <= prevSeq) {
+          incompletePagination = true;
+          break;
+        }
+        incompletePagination = true;
       }
     } finally {
-      if (pendingOpsStatusRefresh) {
-        pendingOpsStatusRefresh = false;
-        void loadOpsStatus();
+      if (pollGen === eventStreamGen) {
+        if (pendingOpsStatusRefresh) {
+          pendingOpsStatusRefresh = false;
+          void loadOpsStatus();
+        }
+        if (eventsMode === "polling") flushSseWatermark();
       }
-      if (eventsMode === "polling") flushSseWatermark();
     }
+    if (pollGen !== eventStreamGen) return;
     if (eventsMode === "polling") {
-      eventPollTimer = window.setTimeout(() => void pollEventsOnce(), 3000);
+      eventPollTimer = window.setTimeout(() => void pollEventsOnce(), incompletePagination ? 50 : 3000);
+    } else if (incompletePagination && eventsMode !== "disabled") {
+      eventPollTimer = window.setTimeout(() => void pollEventsOnce(), 50);
     }
   }
 
   function startPollingFallback() {
     if (eventsMode === "disabled") return;
     eventsMode = "polling";
-    eventStreamSyncGen += 1;
+    eventStreamGen += 1;
     renderConnectionBanner();
     stopEventTimers();
-    void pollEventsOnce();
+    void pollEventsOnce(eventStreamGen);
     eventReconnectTimer = window.setTimeout(() => {
       if (eventsMode === "polling") connectEventStream();
     }, 15000);
   }
 
   function connectEventStream() {
+    eventStreamGen += 1;
+    const syncGen = eventStreamGen;
     if (typeof window.EventSource !== "function" || eventsMode === "disabled") {
       return;
     }
@@ -15913,8 +15942,6 @@
       eventSource = null;
     }
     stopEventTimers();
-    eventStreamSyncGen += 1;
-    const syncGen = eventStreamSyncGen;
     if (typeof sseGate !== "undefined" && sseGate && typeof sseGate.beginSync === "function") {
       sseGate.beginSync();
     }
@@ -15952,8 +15979,8 @@
       for (const kind of sseEventKinds) {
         es.addEventListener(kind, onPayload);
       }
-      void pollEventsOnce().catch(() => {}).finally(() => {
-        if (syncGen !== eventStreamSyncGen || eventSource !== es) return;
+      void pollEventsOnce(syncGen).catch(() => {}).finally(() => {
+        if (syncGen !== eventStreamGen || eventSource !== es) return;
         flushSseWatermark();
       });
       es.onerror = () => {

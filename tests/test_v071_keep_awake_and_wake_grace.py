@@ -382,6 +382,115 @@ class KeepAwakeWindowsTests(unittest.TestCase):
         self.assertTrue(_wait_until(lambda: len(recorder.snapshot()) >= 2))
         self.assertEqual(recorder.snapshot()[-1][0], _ES_CONTINUOUS | _ES_SYSTEM_REQUIRED)
 
+    def test_windows_release_failure_keeps_holding_and_retries_until_success(self):
+        power = _PowerBox(True)
+        calls = []
+        calls_lock = threading.Lock()
+        allow_success = threading.Event()
+        release_attempts = [0]
+
+        def set_state(flags):
+            with calls_lock:
+                calls.append((int(flags), threading.get_ident()))
+            if int(flags) == (_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED):
+                return 1
+            with calls_lock:
+                release_attempts[0] += 1
+                attempt = release_attempts[0]
+            if attempt == 1:
+                return 0
+            allow_success.wait(2.0)
+            return 1
+
+        ctrl = KeepAwakeController(
+            platform_name="nt",
+            ac_power_fn=power,
+            windows_set_state_fn=set_state,
+            poll_interval_sec=0.02,
+        )
+        self.addCleanup(ctrl.close)
+        self.addCleanup(allow_success.set)
+
+        self.assertTrue(ctrl.set_active(True))
+        # First release attempt fails: must remain holding/active.
+        self.assertTrue(ctrl.set_active(False))
+        self.assertTrue(ctrl.status()["active"])
+        self.assertTrue(_wait_until(lambda: release_attempts[0] >= 2))
+        self.assertTrue(ctrl.status()["active"])
+
+        allow_success.set()
+        self.assertTrue(_wait_until(lambda: not ctrl.status()["active"]))
+        with calls_lock:
+            snapshot = list(calls)
+        self.assertEqual([flags for flags, _ in snapshot], [
+            _ES_CONTINUOUS | _ES_SYSTEM_REQUIRED,
+            _ES_CONTINUOUS,
+            _ES_CONTINUOUS,
+        ])
+        self.assertEqual(len({tid for _, tid in snapshot}), 1)
+
+    def test_windows_concurrent_activation_during_release_is_not_lost(self):
+        power = _PowerBox(True)
+        calls = []
+        calls_lock = threading.Lock()
+        release_started = threading.Event()
+        proceed_release = threading.Event()
+
+        def set_state(flags):
+            with calls_lock:
+                calls.append((int(flags), threading.get_ident()))
+            if int(flags) == _ES_CONTINUOUS:
+                release_started.set()
+                proceed_release.wait(2.0)
+            return 1
+
+        ctrl = KeepAwakeController(
+            platform_name="nt",
+            ac_power_fn=power,
+            windows_set_state_fn=set_state,
+            poll_interval_sec=0.02,
+        )
+        self.addCleanup(ctrl.close)
+        self.addCleanup(proceed_release.set)
+
+        self.assertTrue(ctrl.set_active(True))
+        release_result = {}
+
+        def request_release():
+            release_result["value"] = ctrl.set_active(False)
+
+        releaser = threading.Thread(target=request_release, daemon=True)
+        releaser.start()
+        self.assertTrue(release_started.wait(2.0))
+
+        activation_result = {}
+
+        def request_activation():
+            activation_result["value"] = ctrl.set_active(True)
+
+        activator = threading.Thread(target=request_activation, daemon=True)
+        activator.start()
+        self.assertTrue(_wait_until(lambda: ctrl._req_seq >= 3))
+
+        proceed_release.set()
+        releaser.join(timeout=2.0)
+        activator.join(timeout=2.0)
+        self.assertFalse(releaser.is_alive())
+        self.assertFalse(activator.is_alive())
+        self.assertTrue(activation_result.get("value"))
+        self.assertTrue(ctrl.status()["active"])
+        with ctrl._cond:
+            self.assertEqual(ctrl._req_seq, ctrl._applied_seq)
+            self.assertEqual(ctrl._req_seq, 3)
+        with calls_lock:
+            snapshot = list(calls)
+        self.assertEqual([flags for flags, _ in snapshot], [
+            _ES_CONTINUOUS | _ES_SYSTEM_REQUIRED,
+            _ES_CONTINUOUS,
+            _ES_CONTINUOUS | _ES_SYSTEM_REQUIRED,
+        ])
+        self.assertEqual(len({tid for _, tid in snapshot}), 1)
+
     def test_disabled_or_unsupported_set_active_is_noop(self):
         recorder = _StateRecorder()
         ctrl = KeepAwakeController(

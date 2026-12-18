@@ -298,7 +298,6 @@ class KeepAwakeController:
                     if (
                         self._closed
                         and self._applied_seq >= self._req_seq
-                        and not holding
                         and caffeinate is None
                     ):
                         break
@@ -313,8 +312,8 @@ class KeepAwakeController:
                         if self._apply_windows_state(_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED):
                             holding = True
                     elif holding and not desired:
-                        self._apply_windows_state(_ES_CONTINUOUS)
-                        holding = False
+                        if self._apply_windows_state(_ES_CONTINUOUS):
+                            holding = False
                     effective = holding
                 elif self._platform == "darwin":
                     if (
@@ -337,6 +336,12 @@ class KeepAwakeController:
                     if active_wanted:
                         self._on_ac_power = bool(on_ac)
                         self._power_queried = True
+                    if self._req_seq != target_seq:
+                        # A newer request (or close) arrived while state was being
+                        # applied outside the lock: never publish stale applied
+                        # state or block in wait(); loop immediately to catch up.
+                        self._cond.notify_all()
+                        continue
                     self._active_applied = bool(effective)
                     if target_seq > self._applied_seq:
                         self._applied_seq = target_seq
@@ -344,7 +349,13 @@ class KeepAwakeController:
                     if self._closed:
                         continue
                     if not active_wanted:
-                        self._cond.wait()
+                        if holding or caffeinate is not None:
+                            # Release is still pending (e.g. Windows release
+                            # failed): retry on a bounded poll interval instead
+                            # of waiting forever in the idle branch.
+                            self._cond.wait(timeout=self._poll_interval)
+                        else:
+                            self._cond.wait()
                         continue
                     if self._req_seq == target_seq and not self._closed:
                         self._cond.wait(timeout=self._poll_interval)

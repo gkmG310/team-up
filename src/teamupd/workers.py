@@ -390,7 +390,10 @@ def _child_env(role: str, *, effort: str | None = None, cli_info: HostCliInfo | 
     )
     adapter = get_registry().get(role)
     if adapter is not None:
-        return adapter.build_env(base, effort=effort, cli_info=cli_info)
+        return strip_parent_agent_session_env(
+            adapter.build_env(base, effort=effort, cli_info=cli_info),
+            extra_strip=("TEAMUP_CLI_TOKEN",),
+        )
     return base
 
 
@@ -972,7 +975,10 @@ def run_worker_cli(
             transmitted_prompt="",
             transmitted_mention_ids=[],
         )
-    env = adapter.build_env(build_base_child_env(), effort=effort, cli_info=cli)
+    env = strip_parent_agent_session_env(
+        adapter.build_env(build_base_child_env(), effort=effort, cli_info=cli),
+        extra_strip=("TEAMUP_CLI_TOKEN",),
+    )
     out_limit = int(caps.output_limit_bytes)
     started = time.monotonic()
     last_stats = {"cpu": 0.0, "bytes": 0, "fs": 0}
@@ -1113,6 +1119,10 @@ def run_worker_cli(
     else:
         env = dict(env)
     env["TEAMUP_RUN_TOKEN"] = run_token
+    env = strip_parent_agent_session_env(
+        env,
+        extra_strip=("TEAMUP_CLI_TOKEN",),
+    )
 
     isolated_cwd: Path | None = None
     launch_cwd = target_workspace

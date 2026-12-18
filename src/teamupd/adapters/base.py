@@ -13,6 +13,8 @@ from typing import Any
 
 from trisession.readable_diff import redact_secrets_only
 
+from ..env_sync import strip_parent_agent_session_env
+
 
 _ROLE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 _RESERVED_ROLE_IDS = frozenset((
@@ -831,7 +833,10 @@ def build_base_child_env() -> dict[str, str]:
     existing_opts = env.get("PYTEST_ADDOPTS", "").strip()
     if "-p no:xonsh" not in existing_opts:
         env["PYTEST_ADDOPTS"] = f"{existing_opts} -p no:xonsh".strip()
-    return env
+    return strip_parent_agent_session_env(
+        env,
+        extra_strip=("TEAMUP_CLI_TOKEN",),
+    )
 
 
 def _sanitized_search_path() -> str:
@@ -1063,7 +1068,10 @@ class CliAdapter:
         effort: str | None = None,
         cli_info: HostCliInfo | None = None,
     ) -> dict[str, str]:
-        return dict(base_env)
+        return strip_parent_agent_session_env(
+            dict(base_env),
+            extra_strip=("TEAMUP_CLI_TOKEN",),
+        )
 
     def needs_clean_launch_cwd(self, workspace: Path, *, read_only: bool = False) -> bool:
         """Return True when launching in `workspace` risks loading repo-local bootstrap config (e.g. `.env`)."""

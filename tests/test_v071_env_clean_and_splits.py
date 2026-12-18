@@ -18,6 +18,12 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from teamupd import env_sync, worker_stream, workers
+from teamupd.adapters import (
+    AdapterCapabilities,
+    CliAdapter,
+    HostCliInfo,
+    build_base_child_env,
+)
 from teamupd.env_sync import (
     PARENT_AGENT_SESSION_ENV_VARS,
     sanitize_process_env_inplace,
@@ -26,6 +32,7 @@ from teamupd.env_sync import (
 )
 from teamupd.store import TeamUpStore
 from teamupd.store_telemetry import StoreTelemetryMixin
+from trisession.headless_job import HeadlessProcessResult
 
 
 class ParentAgentEnvironmentTests(unittest.TestCase):
@@ -133,6 +140,149 @@ class ParentAgentEnvironmentTests(unittest.TestCase):
 class SimpleCompletedProcess:
     returncode = 0
     stdout = "__TEAMUP_PATH_BEGIN__/bin__TEAMUP_PATH_END__"
+
+
+class _DefaultEnvTestAdapter(CliAdapter):
+    role = "envtest"
+    label = "Env Test"
+    badge = "ET"
+    capabilities = AdapterCapabilities(worker=True)
+
+    def build_argv(
+        self,
+        cli: HostCliInfo,
+        *,
+        workspace: Path,
+        prompt: str,
+        model: str | None = None,
+        effort: str | None = None,
+        resume_session_id: str = "",
+        timeout_seconds: int = 1200,
+        read_only: bool = False,
+    ) -> list[str]:
+        return [cli.exe, "--prompt", prompt]
+
+    def parse_output(self, raw_stdout: bytes) -> tuple[bool, str, str, str]:
+        return True, "sess-env", "model-env", "OK"
+
+
+class _LeakyEnvTestAdapter(_DefaultEnvTestAdapter):
+    role = "envleak"
+
+    def build_env(
+        self,
+        base_env: dict[str, str],
+        *,
+        effort: str | None = None,
+        cli_info: HostCliInfo | None = None,
+    ) -> dict[str, str]:
+        env = dict(base_env)
+        env["CLAUDECODE"] = "leaked"
+        env["CODEX_THREAD_ID"] = "leaked-thread"
+        env["TEAMUP_CLI_TOKEN"] = "leaked-token"
+        return env
+
+
+class WorkerLaunchEnvBoundaryTests(unittest.TestCase):
+    def _sensitive_env(self) -> dict[str, str]:
+        env = {key: f"parent-{key.lower()}" for key in sorted(PARENT_AGENT_SESSION_ENV_VARS)}
+        env["TEAMUP_CLI_TOKEN"] = "secret-tok"
+        return env
+
+    def _assert_sensitive_absent(self, env: dict[str, str]) -> None:
+        sensitive = set(PARENT_AGENT_SESSION_ENV_VARS) | {"TEAMUP_CLI_TOKEN"}
+        keys = {str(k).casefold() for k in env} if os.name == "nt" else {str(k) for k in env}
+        for key in sorted(sensitive):
+            wanted = key.casefold() if os.name == "nt" else key
+            with self.subTest(key=key):
+                self.assertNotIn(wanted, keys)
+
+    def test_build_base_child_env_and_build_env_strip_parent_session_and_token(self) -> None:
+        raw_sensitive = self._sensitive_env()
+        with patch.dict(os.environ, raw_sensitive):
+            base = build_base_child_env()
+        self._assert_sensitive_absent(base)
+        self.assertEqual(base.get("PYTHONUTF8"), "1")
+
+        direct = {**raw_sensitive, "KEEP_ME": "yes"}
+        cleaned = CliAdapter().build_env(direct)
+        self._assert_sensitive_absent(cleaned)
+        self.assertEqual(cleaned.get("KEEP_ME"), "yes")
+
+    def test_run_worker_cli_adapter_path_strips_launched_env(self) -> None:
+        injected = {**self._sensitive_env(), "TEAMUP_TEST_SAFE_KEY": "keep-me"}
+        captured: dict[str, object] = {}
+
+        def fake_run(argv, cwd, **kwargs):
+            captured["argv"] = list(argv)
+            captured["env"] = dict(kwargs.get("env") or {})
+            return HeadlessProcessResult("exited", 0, b"", b"")
+
+        cli = HostCliInfo(
+            role="envleak",
+            configured=True,
+            exe=sys.executable,
+            status="ready",
+        )
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, injected), patch.object(
+            workers, "run_headless_process", side_effect=fake_run
+        ):
+            outcome = workers.run_worker_cli(
+                cli,
+                workspace=Path(td),
+                prompt="env boundary probe",
+                adapter=_LeakyEnvTestAdapter(),
+            )
+        self.assertTrue(outcome.completed, outcome)
+        launched_env = captured["env"]
+        assert isinstance(launched_env, dict)
+        self._assert_sensitive_absent(launched_env)
+        self.assertTrue(launched_env.get("TEAMUP_RUN_TOKEN"))
+        self.assertEqual(launched_env.get("TEAMUP_TEST_SAFE_KEY"), "keep-me")
+
+    def test_run_worker_cli_default_build_env_path_strips_launched_env(self) -> None:
+        injected = {**self._sensitive_env(), "TEAMUP_TEST_SAFE_KEY": "keep-me"}
+        captured: dict[str, object] = {}
+
+        def fake_run(argv, cwd, **kwargs):
+            captured["env"] = dict(kwargs.get("env") or {})
+            return HeadlessProcessResult("exited", 0, b"", b"")
+
+        cli = HostCliInfo(
+            role="envtest",
+            configured=True,
+            exe=sys.executable,
+            status="ready",
+        )
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, injected), patch.object(
+            workers, "run_headless_process", side_effect=fake_run
+        ):
+            outcome = workers.run_worker_cli(
+                cli,
+                workspace=Path(td),
+                prompt="env boundary probe",
+                adapter=_DefaultEnvTestAdapter(),
+            )
+        self.assertTrue(outcome.completed, outcome)
+        launched_env = captured["env"]
+        assert isinstance(launched_env, dict)
+        self._assert_sensitive_absent(launched_env)
+        self.assertEqual(launched_env.get("TEAMUP_TEST_SAFE_KEY"), "keep-me")
+
+    def test_child_env_adapter_and_fallback_paths_strip_sensitive(self) -> None:
+        injected = {**self._sensitive_env(), "TEAMUP_TEST_SAFE_KEY": "keep-me"}
+        registry = Mock()
+        registry.get.return_value = None
+        with patch.dict(os.environ, injected), patch.object(workers, "get_registry", return_value=registry):
+            fallback_env = workers._child_env("unknown-role")
+        self._assert_sensitive_absent(fallback_env)
+        self.assertEqual(fallback_env.get("TEAMUP_TEST_SAFE_KEY"), "keep-me")
+
+        registry.get.return_value = _LeakyEnvTestAdapter()
+        with patch.dict(os.environ, injected), patch.object(workers, "get_registry", return_value=registry):
+            adapter_env = workers._child_env("envleak")
+        self._assert_sensitive_absent(adapter_env)
+        self.assertEqual(adapter_env.get("TEAMUP_TEST_SAFE_KEY"), "keep-me")
 
 
 class WorkerStreamSplitTests(unittest.TestCase):

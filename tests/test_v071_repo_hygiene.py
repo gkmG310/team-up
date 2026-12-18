@@ -135,7 +135,11 @@ class RepoHygieneTests(unittest.TestCase):
                 "import os\n"
                 "import subprocess\n"
                 "subprocess.run(['bad'], check=False)\n"
-                "subprocess.run(['good'], check=False, creationflags=0)\n"
+                "subprocess.run(['bad-zero'], check=False, creationflags=0)\n"
+                "subprocess.run(['bad-none'], check=False, creationflags=None)\n"
+                "subprocess.run(['bad-expr'], check=False, creationflags=1 | 2)\n"
+                "subprocess.run(['good'], check=False, creationflags=subprocess.CREATE_NO_WINDOW)\n"
+                "subprocess.run(['good'], check=False, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))\n"
                 "subprocess.run(['good'], check=False, **windows_no_window_kwargs())\n"
                 "if os.name == 'nt':\n"
                 "    subprocess.run(['windows'], check=False, creationflags=1)\n"
@@ -143,8 +147,51 @@ class RepoHygieneTests(unittest.TestCase):
                 "    subprocess.run(['posix'], check=False)\n",
             )
             violations = hygiene.check_windows_subprocess(root)
-            self.assertEqual(len(violations), 1)
-            self.assertIn("src/example.py:3: windows-subprocess", violations[0])
+            self.assertEqual(len(violations), 5, violations)
+            for line in (3, 4, 5, 6, 11):
+                self.assertTrue(
+                    any(f"src/example.py:{line}: windows-subprocess" in item for item in violations),
+                    (line, violations),
+                )
+
+    def test_creationflags_must_contain_explicit_no_window_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(
+                root,
+                "src/example.py",
+                "import subprocess\n"
+                "def bad_zero():\n"
+                "    return subprocess.run(['x'], creationflags=0)\n"
+                "def bad_none():\n"
+                "    return subprocess.run(['x'], creationflags=None)\n"
+                "def bad_variable():\n"
+                "    flags = 0\n"
+                "    return subprocess.run(['x'], creationflags=flags)\n"
+                "def bad_update():\n"
+                "    options = {}\n"
+                "    options.update(creationflags=0)\n"
+                "    return subprocess.run(['x'], **options)\n"
+                "def good_name():\n"
+                "    return subprocess.run(['x'], creationflags=subprocess.CREATE_NO_WINDOW)\n"
+                "def good_variable():\n"
+                "    flags = subprocess.CREATE_NO_WINDOW | getattr(subprocess, '_CREATE_NO_WINDOW', 0)\n"
+                "    return subprocess.run(['x'], creationflags=flags)\n"
+                "def good_helper_variable():\n"
+                "    options = windows_no_window_kwargs()\n"
+                "    return subprocess.run(['x'], **options)\n"
+                "def good_update():\n"
+                "    options = {}\n"
+                "    options.update(creationflags=subprocess.CREATE_NO_WINDOW)\n"
+                "    return subprocess.run(['x'], **options)\n",
+            )
+            violations = hygiene.check_windows_subprocess(root)
+            self.assertEqual(len(violations), 4, violations)
+            for line in (3, 5, 8, 12):
+                self.assertTrue(
+                    any(f"src/example.py:{line}: windows-subprocess" in item for item in violations),
+                    (line, violations),
+                )
 
     def test_subprocess_aliases_and_unverified_options_unpack_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -165,22 +212,29 @@ class RepoHygieneTests(unittest.TestCase):
                 "check_call(['bad-check-call'])\n"
                 "check_output(['bad-check-output'])\n"
                 "def good():\n"
-                "    options = {'creationflags': 0}\n"
+                "    options = {'creationflags': getattr(sp, 'CREATE_NO_WINDOW', 0)}\n"
                 "    return sp.run(['ok'], **options)\n"
                 "def kw_options():\n"
                 "    options = windows_no_window_kwargs()\n"
                 "    return launch(['ok'], **options)\n"
                 "def updated():\n"
                 "    options = {}\n"
-                "    options['creationflags'] = 0\n"
+                "    options['creationflags'] = getattr(sp, 'CREATE_NO_WINDOW', 0)\n"
                 "    return sp.run(['ok'], **options)\n"
+                "def bad_zero_options():\n"
+                "    options = {'creationflags': 0}\n"
+                "    return sp.run(['bad-zero-options'], **options)\n"
+                "def bad_updated():\n"
+                "    options = {}\n"
+                "    options['creationflags'] = 0\n"
+                "    return sp.run(['bad-updated'], **options)\n"
                 "def bad_options():\n"
                 "    options = {'close_fds': True}\n"
                 "    return sp.run(['bad-options'], **options)\n",
             )
             violations = hygiene.check_windows_subprocess(root)
-            self.assertEqual(len(violations), 11, violations)
-            for line in (*range(3, 13), 25):
+            self.assertEqual(len(violations), 13, violations)
+            for line in (*range(3, 13), 25, 29, 32):
                 self.assertTrue(
                     any(f"src/example.py:{line}: windows-subprocess" in item for item in violations),
                     (line, violations),
@@ -210,6 +264,49 @@ class RepoHygieneTests(unittest.TestCase):
                 "src/teamupd/daemon.py:1: snapshot-dependencies: missing REQUIRED_SNAPSHOT_FILES declaration",
                 violations[0],
             )
+
+    def test_unresolved_local_import_is_rejected_in_snapshot_dependencies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "src/teamupd/__init__.py", 'VERSION = "1.2.3"\n')
+            write(
+                root,
+                "src/teamupd/__main__.py",
+                "from teamupd import VERSION, nonexistent_mod\n"
+                "from . import daemon\n",
+            )
+            write(root, "src/teamupd/daemon.py", "from teamupd import missing_transitive\n")
+            write(
+                root,
+                "src/teamupd/reloader.py",
+                "from pathlib import Path\n"
+                "REQUIRED_SNAPSHOT_FILES = (\n"
+                "    Path('src/teamupd/__init__.py'),\n"
+                "    Path('src/teamupd/__main__.py'),\n"
+                "    Path('src/teamupd/daemon.py'),\n"
+                "    Path('src/teamupd/reloader.py'),\n"
+                "    Path('window/kimi_vendor/index.html'),\n"
+                ")\n",
+            )
+            write(root, "window/kimi_vendor/index.html", "<html></html>\n")
+            violations = hygiene.check_snapshot_dependencies(root)
+            self.assertTrue(
+                any(
+                    "src/teamupd/__main__.py:1: snapshot-dependencies: unresolved local import: teamupd.nonexistent_mod"
+                    in item
+                    for item in violations
+                ),
+                violations,
+            )
+            self.assertTrue(
+                any(
+                    "src/teamupd/daemon.py:1: snapshot-dependencies: unresolved local import: teamupd.missing_transitive"
+                    in item
+                    for item in violations
+                ),
+                violations,
+            )
+            self.assertFalse(any("VERSION" in item for item in violations), violations)
 
     def test_snapshot_assets_handle_query_window_status_and_root_relative_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
