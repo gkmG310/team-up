@@ -32,6 +32,9 @@ from . import ALL_ROLES, DEPLOYMENT_ID, SUPPORTED_ROLES, VERSION
 from .adapters import get_registry, reload_registry
 from .advisor import get_cached_advisor_readiness
 from .artifacts import normalize_artifact_type, requires_git_workspace
+from .cli_versions import evaluate_all_cli_versions
+from .context_budget import compact_task_inspect_payload
+from .diagnostics import DiagnosticsTracker
 from .kimi_auth import KimiRenewalManager
 from .quota_bridge import QuotaAndModelBridge
 from .reloader import read_release_state, validate_snapshot_dir
@@ -225,8 +228,15 @@ class TeamUpApp:
         supervised_boot: bool = False,
         on_reload_accept: Callable[[], str | None] | None = None,
         keep_awake: Any | None = None,
+        diagnostics: DiagnosticsTracker | None = None,
+        sandbox_mode: bool | None = None,
     ) -> None:
         self.store = store
+        self.diagnostics = diagnostics if diagnostics is not None else DiagnosticsTracker()
+        self.sandbox_mode = (
+            str(os.environ.get("TEAMUP_SANDBOX") or "").strip().lower() in ("1", "true", "yes")
+            if sandbox_mode is None else bool(sandbox_mode)
+        )
         self.runtime = runtime
         self.scheduler = scheduler
         self.quota_bridge = quota_bridge
@@ -1040,6 +1050,7 @@ class TeamUpApp:
         card: dict[str, Any] = {
             "deploymentId": DEPLOYMENT_ID,
             "version": VERSION,
+            "sandboxMode": bool(self.sandbox_mode),
             "runtime": self.runtime.name,
             "servicesOk": True,
             "servicesVerified": True,
@@ -1057,6 +1068,7 @@ class TeamUpApp:
                 "daemon": {"status": "ok", "measured": True, "label": f"teamupd v{VERSION} ({self.runtime.name})"},
             },
             "capabilities": {
+                "cliVersionGate": {"wired": True},
                 "readableDiff": {"wired": True, "source": "local_git"},
                 "approvalFocus": {"wired": False, "source": "workbench_inline_v030"},
                 "policyChange": {"wired": True, "wiredToCoordinator": True},
@@ -1154,6 +1166,8 @@ class TeamUpApp:
             "lockHolders": [],
             "activeTasks": active_tasks,
             "runningRoles": running_roles,
+            "cliVersions": evaluate_all_cli_versions(clis),
+            "diagnostics": self.diagnostics.snapshot(limit_incidents=5, limit_slow_ops=5),
         }
         if for_cli:
             card["approvalReady"] = True
@@ -1298,6 +1312,37 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
     @property
     def app(self) -> TeamUpApp:
         return self.server.app  # type: ignore[attr-defined]
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._teamup_response_status = int(code)
+        super().send_response(code, message)
+
+    def handle_one_request(self) -> None:
+        started = time.perf_counter()
+        self._teamup_response_status = 0
+        try:
+            super().handle_one_request()
+        finally:
+            status = int(getattr(self, "_teamup_response_status", 0) or 0)
+            operation = f"{getattr(self, 'command', None) or 'HTTP'} {urlparse(getattr(self, 'path', '') or '').path}"
+            duration_ms = (time.perf_counter() - started) * 1000.0
+            try:
+                self.app.diagnostics.record_slow_op(
+                    kind="http",
+                    op=operation,
+                    duration_ms=duration_ms,
+                    ok=status < 500,
+                )
+                if 500 <= status <= 599:
+                    self.app.diagnostics.record_incident(
+                        scope="internal",
+                        category="http_5xx",
+                        message=f"{operation} 返回 HTTP {status}",
+                        status_code=status,
+                        context={"method": getattr(self, "command", "") or "", "statusCode": status},
+                    )
+            except Exception:
+                pass
 
     def _local_host_ok(self) -> bool:
         if self.client_address[0] not in ("127.0.0.1", "::1"):
@@ -1552,6 +1597,18 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             for r in visible_roles
         }
 
+    def _task_inspect_detail(self, ref: str, card_id: str = "") -> dict[str, Any]:
+        detail = self.app.store.get_run_inspect(ref, card_id=card_id)
+        mounts = detail.pop("readonlyMountTargets", [])
+        budget_deadline = time.monotonic() + 8.0
+        for card in detail.get("cards") or []:
+            worktree = card.get("worktreePath") or ""
+            if worktree and time.monotonic() < budget_deadline:
+                card["worktreeDiffStat"] = self.app.runtime.worktree_diff_stat(worktree, mounts)
+            else:
+                card["worktreeDiffStat"] = ""
+        return detail
+
     def _dispatch_get(self, path: str, qs: dict[str, list[str]], *, is_cli: bool) -> None:
         q1 = lambda k, d="": (qs.get(k) or [d])[0]
 
@@ -1592,10 +1649,16 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if path == "/api/ops/diagnostics":
+            diagnostics = self.app.diagnostics.snapshot()
+            self._send_json({"ok": True, "diagnostics": diagnostics, **diagnostics}, close=is_cli)
+            return
+
         if path == "/api/ops/status":
             card = self.app.build_status_card(for_cli=is_cli)
             self._send_json({
                 "ok": True,
+                "sandboxMode": bool(self.app.sandbox_mode),
                 "statusCard": card,
                 "card": card,
                 "hosts": card["hosts"],
@@ -1694,16 +1757,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if q1("inspect") in ("1", "true"):
                 if not ref:
                     raise StoreError("bad_task_query", "inspect 需要指定 --task")
-                insp = self.app.store.get_run_inspect(ref, card_id=q1("card"))
-                mounts = insp.pop("readonlyMountTargets", [])
-                budget_deadline = time.monotonic() + 8.0
-                for c in insp.get("cards") or []:
-                    wt = c.get("worktreePath") or ""
-                    if wt and time.monotonic() < budget_deadline:
-                        c["worktreeDiffStat"] = self.app.runtime.worktree_diff_stat(wt, mounts)
-                    else:
-                        c["worktreeDiffStat"] = ""
-                self._send_json(insp, close=is_cli)
+                self._send_json(self._task_inspect_detail(ref, q1("card")), close=is_cli)
                 return
             if q1("retry_failed") in ("1", "true"):
                 self._send_json(self.app.store.get_retry_failed_spec(ref), close=is_cli)
@@ -1902,6 +1956,16 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             }, close=is_cli)
             return
 
+        task_match = re.fullmatch(r"/api/tasks/([^/]+)", path)
+        if task_match:
+            detail = self._task_inspect_detail(task_match.group(1), q1("card"))
+            if q1("full") == "1":
+                detail = compact_task_inspect_payload(detail, full=True)
+            elif q1("compact") == "1":
+                detail = compact_task_inspect_payload(detail, full=False)
+            self._send_json(detail, close=is_cli)
+            return
+
         # Parameterized task routes: /api/tasks/<ref>/messages | conclusions
         m = re.fullmatch(r"/api/tasks/([^/]+)/(messages|conclusions)", path)
         if m:
@@ -1923,12 +1987,42 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
     # ── POST routing ───────────────────────────────────────────────────────────
 
+    def _reject_sandbox_write(self, *, is_cli: bool) -> bool:
+        if not self.app.sandbox_mode:
+            return False
+        self._send_json({
+            "ok": False,
+            "code": "sandbox_read_only",
+            "error": "当前处于只读沙箱预览模式（TEAMUP_SANDBOX=1），已禁止写操作与启动真实 CLI",
+        }, status=403, close=is_cli)
+        return True
+
+    def _do_other_write(self) -> None:
+        ok_auth, is_cli = self._authorize(write=True)
+        if not ok_auth:
+            self._send_json({"ok": False, "code": "unauthorized"}, status=403, close=True)
+            return
+        if self._reject_sandbox_write(is_cli=is_cli):
+            return
+        self.send_error(HTTPStatus.NOT_IMPLEMENTED, f"Unsupported method ({self.command!r})")
+
+    def do_PUT(self) -> None:
+        self._do_other_write()
+
+    def do_DELETE(self) -> None:
+        self._do_other_write()
+
+    def do_PATCH(self) -> None:
+        self._do_other_write()
+
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
         ok_auth, is_cli = self._authorize(write=True)
         if not ok_auth:
             self._send_json({"ok": False, "code": "unauthorized"}, status=403, close=True)
+            return
+        if self._reject_sandbox_write(is_cli=is_cli):
             return
         try:
             body = self._read_json_body()

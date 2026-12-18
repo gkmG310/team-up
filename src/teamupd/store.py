@@ -26,6 +26,7 @@ from trisession.readable_diff import redact_secrets_only
 from . import SUPPORTED_ROLES
 from .adapters import get_registry
 from .artifacts import evaluate_artifact_acceptance, normalize_artifact_type, requires_git_workspace
+from .diagnostics import DiagnosticsTracker
 from .runtime import ALLOWED_VERIFY_EXECUTABLES, LocalWorktreeRuntime, validate_verify_commands
 from .store_telemetry import StoreTelemetryMixin
 
@@ -397,8 +398,15 @@ class StoreError(ValueError):
 class TeamUpStore(StoreTelemetryMixin):
     """Thread-safe canonical SQLite state store for Team Up v0.3.0."""
 
-    def __init__(self, db_path: Path | str, *, on_event: Callable[[dict[str, Any]], None] | None = None):
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        diagnostics: DiagnosticsTracker | None = None,
+    ):
         self.db_path = Path(db_path)
+        self.diagnostics = diagnostics if diagnostics is not None else DiagnosticsTracker()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._accept_locks_guard = threading.Lock()
@@ -486,27 +494,41 @@ class TeamUpStore(StoreTelemetryMixin):
 
     @contextmanager
     def _tx(self):
-        with self._lock:
-            conn = self._connect()
-            pending_events: list[dict[str, Any]] = []
+        started = time.perf_counter()
+        ok = False
+        try:
+            with self._lock:
+                conn = self._connect()
+                pending_events: list[dict[str, Any]] = []
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    yield conn, pending_events
+                    conn.execute("COMMIT")
+                    ok = True
+                except BaseException:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
+                finally:
+                    conn.close()
+            if self._on_event:
+                for ev in pending_events:
+                    try:
+                        self._on_event(ev)
+                    except Exception:
+                        pass
+        finally:
             try:
-                conn.execute("BEGIN IMMEDIATE")
-                yield conn, pending_events
-                conn.execute("COMMIT")
-            except BaseException:
-                try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                raise
-            finally:
-                conn.close()
-        if self._on_event:
-            for ev in pending_events:
-                try:
-                    self._on_event(ev)
-                except Exception:
-                    pass
+                self.diagnostics.record_slow_op(
+                    kind="sqlite",
+                    op="tx",
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                    ok=ok,
+                )
+            except Exception:
+                pass
 
     @contextmanager
     def _read(self):
@@ -2336,6 +2358,7 @@ class TeamUpStore(StoreTelemetryMixin):
         available_roles: set[str],
         *,
         tx_fence: Callable[[], Any] | None = None,
+        outdated_roles: set[str] | None = None,
     ) -> int:
         """Mark queued cards whose remaining eligible roles have zero ready CLIs so runs never stall forever."""
         now = utcnow()
@@ -2360,17 +2383,26 @@ class TeamUpStore(StoreTelemetryMixin):
                         excluded = set(_json_loads(t["excluded_roles_json"], []))
                         remaining = eligible - excluded
                         if not (remaining & available_roles):
+                            version_blocked = bool(remaining) and remaining.issubset(outdated_roles or set())
+                            reason_code = "cli_version_outdated" if version_blocked else "headless_launch_failed"
+                            reason_zh = (
+                                "候选 CLI 版本低于最低兼容版本，请升级后重试"
+                                if version_blocked else "无可用就绪 CLI 角色可执行该卡片"
+                            )
                             conn.execute(
                                 "UPDATE tasks SET status = 'blocked_failed', active_dispatch_id = NULL, "
-                                "reason_code = 'headless_launch_failed', reason_zh = '无可用就绪 CLI 角色可执行该卡片', "
+                                "reason_code = ?, reason_zh = ?, "
                                 "ended_at = ?, updated_at = ? WHERE run_id = ? AND card_id = ?",
-                                (now, now, run_id, t["card_id"]),
+                                (reason_code, reason_zh, now, now, run_id, t["card_id"]),
                             )
                             self._append_event(
                                 conn, pending,
                                 kind="worker_blocked", project_id=run["project_id"], task_ref=run["task_ref"],
-                                text=f"卡片 {t['card_id']} 无可用 CLI 角色，已标记失败",
-                                meta={"cardId": t["card_id"], "reasonCode": "headless_launch_failed"},
+                                text=(
+                                    f"卡片 {t['card_id']} 的候选 CLI 版本过旧，已阻止认领"
+                                    if version_blocked else f"卡片 {t['card_id']} 无可用 CLI 角色，已标记失败"
+                                ),
+                                meta={"cardId": t["card_id"], "reasonCode": reason_code},
                             )
                             run_touched = True
                             changed_count += 1

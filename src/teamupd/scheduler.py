@@ -32,6 +32,9 @@ from .advisor import (
     verify_advisor_cli_contract,
     warm_advisor_contracts,
 )
+from .cli_versions import evaluate_cli_version
+from .context_budget import summarize_handoff_context
+from .diagnostics import DiagnosticsTracker
 from .quota_bridge import QuotaAndModelBridge
 from .review_committee import run_review_committee, select_review_roles, should_auto_review_turbo
 from .runtime import RuntimeAdapter, WorktreeHandle, _run_git, _strip_dot_slash, safe_remove_tree_no_follow
@@ -479,12 +482,20 @@ class DispatchScheduler:
         cooldown_sec: float = 900.0,
         start_paused: bool = False,
         keep_awake: Any | None = None,
+        diagnostics: DiagnosticsTracker | None = None,
+        sandbox_mode: bool | None = None,
     ) -> None:
         self.store = store
         self.runtime = runtime
+        self.diagnostics = diagnostics if diagnostics is not None else DiagnosticsTracker()
+        self.sandbox_mode = (
+            str(os.environ.get("TEAMUP_SANDBOX") or "").strip().lower() in ("1", "true", "yes")
+            if sandbox_mode is None else bool(sandbox_mode)
+        )
         self.data_root = Path(data_root)
         self.worktrees_root = self.data_root / "worktrees"
-        self.worktrees_root.mkdir(parents=True, exist_ok=True)
+        if not self.sandbox_mode:
+            self.worktrees_root.mkdir(parents=True, exist_ok=True)
         self.quota_bridge = quota_bridge or QuotaAndModelBridge()
         if clis is not None:
             self._clis = dict(clis)
@@ -831,6 +842,7 @@ class DispatchScheduler:
                         unified_diff += ("\n" if unified_diff else "") + proc.stdout
                 except Exception:
                     continue
+            unified_diff = unified_diff[:16384]
 
             verify_summary = ""
             if verify_failure:
@@ -848,6 +860,7 @@ class DispatchScheduler:
                 "diffStat": self._truncate_handoff(diff_stat.strip(), 1200),
                 "diff": self._truncate_handoff(unified_diff.strip(), 2500),
                 "verifyFailure": verify_summary,
+                "fullRef": f"teamup task inspect --task {job['taskRef']} --full",
             }
             if not entry["diffStat"] and not entry["diff"]:
                 return
@@ -861,18 +874,16 @@ class DispatchScheduler:
     def _format_handoff(entry: dict[str, Any] | None) -> str:
         if not entry:
             return ""
+        summary = summarize_handoff_context(entry, max_chars=1800)
+        if not summary:
+            return ""
         parts = [
             f"跨 Attempt Warm Handoff（Attempt {entry.get('attempt')} / {entry.get('role')}；"
-            "以下是上一轮 worktree 现场，当前 worktree 未自动应用这些改动）:",
-            f"失败原因: {entry.get('reasonCode') or 'failed'}",
+            "verifyFailure 摘要、git diff --stat、截断统一 diff 已按首行结论预算整理，"
+            "当前 worktree 未自动应用这些改动）:",
+            summary,
+            "请复用上述现场定位根因并继续修复，不要修改批准路径外的文件。",
         ]
-        if entry.get("verifyFailure"):
-            parts.append(f"verifyFailure 摘要:\n{entry['verifyFailure']}")
-        if entry.get("diffStat"):
-            parts.append(f"git diff --stat:\n{entry['diffStat']}")
-        if entry.get("diff"):
-            parts.append(f"截断统一 diff（<= 2500 字符）:\n{entry['diff']}")
-        parts.append("请复用上述现场定位根因并继续修复，不要修改批准路径外的文件。")
         return "\n".join(parts)
 
     def _clear_handoff(self, run_id: str, card_id: str) -> None:
@@ -894,6 +905,8 @@ class DispatchScheduler:
                 continue
 
     def start(self) -> None:
+        if self.sandbox_mode:
+            return
         orphan_jobs = self.store.list_orphaned_dispatches(current_incarnation_id=self.incarnation_id)
         unverified_dispatch_ids: set[str] = set()
 
@@ -1149,18 +1162,33 @@ class DispatchScheduler:
             )
             yield valid
 
+    @staticmethod
+    def _outdated_roles(clis: dict[str, HostCliInfo]) -> set[str]:
+        return {
+            role for role, info in clis.items()
+            if evaluate_cli_version(role, info.version)["blocked"] is True
+        }
+
+    @classmethod
+    def _compatible_ready_roles(cls, clis: dict[str, HostCliInfo]) -> set[str]:
+        outdated = cls._outdated_roles(clis)
+        return {
+            role for role, info in clis.items()
+            if info.configured and info.status == "ready" and role not in outdated
+        }
+
     def _configured_roles_versioned(self) -> tuple[set[str], tuple[int, int]]:
         with self._lock:
             snap = dict(self._clis)
             token = (self._discovery_gen, self._publish_rev)
-        return {role for role, info in snap.items() if info.configured and info.status == "ready"}, token
+        return self._compatible_ready_roles(snap), token
 
     def _configured_roles(self) -> set[str]:
         roles, _ = self._configured_roles_versioned()
         return roles
 
     def _ready_roles(self) -> set[str]:
-        return {role for role, info in self.clis().items() if info.configured and info.status == "ready"}
+        return self._compatible_ready_roles(self.clis())
 
     def _role_priority(
         self,
@@ -1307,7 +1335,7 @@ class DispatchScheduler:
         try:
             for attempt in range(5):
                 try:
-                    self.store.finish_dispatch(
+                    self._finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code="worker_thread_start_failed",
@@ -1351,20 +1379,24 @@ class DispatchScheduler:
             self._settle_worker_start_failure(dispatch_id, summary)
 
     def _dispatch_available(self) -> None:
+        if self.sandbox_mode:
+            return
         self._retry_unsettled_dispatches()
         # Spawn non-blocking background resume lanes for any deferred turbo gates once their review settles
         self._drain_deferred_turbo_accepts()
         if self.is_draining() or self.is_admission_paused():
             return
-        # Only fail cards permanently when NO configured CLI exists (temporary cooldown keeps cards queued),
+        # Only fail cards permanently when NO compatible configured CLI exists (temporary cooldown keeps cards queued),
         # fenced atomically against registry/refresh generation so a concurrent re-enable never fails a card.
-        cfg_roles, cfg_gen = self._configured_roles_versioned()
+        clis_snap, adapters_snap, snap_gen = self.clis_and_adapters_versioned()
+        cfg_roles = self._compatible_ready_roles(clis_snap)
+        outdated_roles = self._outdated_roles(clis_snap)
         self.store.fail_unclaimable_tasks(
             cfg_roles,
-            tx_fence=lambda: self._discovery_fence(cfg_gen),
+            tx_fence=lambda: self._discovery_fence(snap_gen),
+            outdated_roles=outdated_roles,
         )
-        clis_snap, adapters_snap, snap_gen = self.clis_and_adapters_versioned()
-        ready = {role for role, info in clis_snap.items() if info.configured and info.status == "ready"}
+        ready = set(cfg_roles)
         if not ready:
             return
         # Pre-compute role priorities OUTSIDE the SQLite write lock so quota/reliability I/O never blocks DB tx
@@ -1390,7 +1422,7 @@ class DispatchScheduler:
             cur_clis, cur_adapters, cur_gen = self.clis_and_adapters_versioned()
             if cur_gen != snap_gen:
                 clis_snap, adapters_snap, snap_gen = cur_clis, cur_adapters, cur_gen
-                ready = {role for role, info in clis_snap.items() if info.configured and info.status == "ready"}
+                ready = self._compatible_ready_roles(clis_snap)
                 if not ready:
                     return
                 priorities = {role: self._role_priority(role) for role in ready}
@@ -1532,6 +1564,47 @@ class DispatchScheduler:
             return "task_cancelled"
         return "task_cancelled"
 
+    def _finish_dispatch(
+        self,
+        dispatch_id: str,
+        *args: Any,
+        _incident_scope: str = "",
+        _incident_message: str = "",
+        **kwargs: Any,
+    ) -> Any:
+        try:
+            result = self.store.finish_dispatch(dispatch_id, *args, **kwargs)
+        except Exception as exc:
+            try:
+                self.diagnostics.record_incident(
+                    scope="internal",
+                    category="dispatch_settlement_failed",
+                    message=str(exc),
+                    context={"dispatchId": dispatch_id},
+                )
+            except Exception:
+                pass
+            raise
+        passed = kwargs.get("passed", args[0] if args else None)
+        reason = str(kwargs.get("reason_code") or "")
+        if passed is False and reason not in ("", "task_cancelled", "headless_runner_interrupted"):
+            with self._lock:
+                role = str(self._active_dispatch_roles.get(dispatch_id) or "")
+            scope = _incident_scope
+            if not scope and reason in ("worker_thread_start_failed", "internal_error"):
+                scope = "internal"
+            try:
+                self.diagnostics.record_incident(
+                    scope=scope,
+                    category=reason,
+                    message=_incident_message or str(kwargs.get("summary") or reason),
+                    role=role,
+                    context={"dispatchId": dispatch_id},
+                )
+            except Exception:
+                pass
+        return result
+
     def _execute_job(
         self,
         job: dict[str, Any],
@@ -1539,6 +1612,8 @@ class DispatchScheduler:
         cli_snap: HostCliInfo | None = None,
         adapter_snap: Any | None = None,
     ) -> None:
+        if self.sandbox_mode:
+            return
         dispatch_id = job["dispatchId"]
         role = job["role"]
         if cli_snap is None or adapter_snap is None:
@@ -1564,7 +1639,7 @@ class DispatchScheduler:
                 # Non-code artifact path (consult / research / file / controlled_op): no Git worktree required.
                 stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev)
                 if stop_reason:
-                    self.store.finish_dispatch(dispatch_id, passed=False, reason_code=stop_reason)
+                    self._finish_dispatch(dispatch_id, passed=False, reason_code=stop_reason)
                     return
                 self.store.mark_dispatch_runtime(dispatch_id, worktree_path="", status="running")
                 defaults = self.store.get_setting("model_defaults", {}) or {}
@@ -1593,16 +1668,16 @@ class DispatchScheduler:
                         stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
                         if stop_reason == "task_cancelled":
                             self._clear_handoff(job["runId"], job["cardId"])
-                        self.store.finish_dispatch(dispatch_id, passed=False, reason_code=stop_reason)
+                        self._finish_dispatch(dispatch_id, passed=False, reason_code=stop_reason)
                         return
                     is_infra_crash = record_non_code_outcome(unavailable)
                     if self._is_dispatch_fenced(dispatch_id, cancel_ev):
                         stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
                         if stop_reason == "task_cancelled":
                             self._clear_handoff(job["runId"], job["cardId"])
-                        self.store.finish_dispatch(dispatch_id, passed=False, reason_code=stop_reason)
+                        self._finish_dispatch(dispatch_id, passed=False, reason_code=stop_reason)
                         return
-                    self.store.finish_dispatch(
+                    self._finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code="readback_required_before_retry" if artifact_type == "controlled_op" else "headless_launch_failed",
@@ -1632,7 +1707,7 @@ class DispatchScheduler:
                         non_code_sections, lambda txt: len(txt) <= _MAX_PROMPT_CHARS
                     )
                 except PromptBudgetExceededError as exc:
-                    self.store.finish_dispatch(
+                    self._finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code="prompt_budget_exceeded",
@@ -1689,7 +1764,7 @@ class DispatchScheduler:
 
                 stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev)
                 if stop_reason:
-                    self.store.finish_dispatch(dispatch_id, passed=False, reason_code=stop_reason)
+                    self._finish_dispatch(dispatch_id, passed=False, reason_code=stop_reason)
                     return
 
                 # Stamp workerEntered BEFORE calling _worker_runner so any crash/lost-reply/restart knows external op may have started!
@@ -1787,7 +1862,7 @@ class DispatchScheduler:
                     pass
                 stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev)
                 if stop_reason:
-                    self.store.finish_dispatch(
+                    self._finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code=stop_reason,
@@ -1814,7 +1889,7 @@ class DispatchScheduler:
                     stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
                     if stop_reason == "task_cancelled":
                         self._clear_handoff(job["runId"], job["cardId"])
-                    self.store.finish_dispatch(
+                    self._finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code=stop_reason,
@@ -1826,14 +1901,14 @@ class DispatchScheduler:
                     stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
                     if stop_reason == "task_cancelled":
                         self._clear_handoff(job["runId"], job["cardId"])
-                    self.store.finish_dispatch(
+                    self._finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code=stop_reason,
                         stats=self._build_stats(outcome, early_stopped=bool(getattr(outcome, "early_stopped", False))),
                     )
                     return
-                self.store.finish_dispatch(
+                self._finish_dispatch(
                     dispatch_id,
                     passed=bool(outcome.completed),
                     reason_code="completed" if outcome.completed else fail_rc,
@@ -1863,7 +1938,7 @@ class DispatchScheduler:
                 if stop_reason:
                     if stop_reason == "task_cancelled":
                         self._clear_handoff(job["runId"], job["cardId"])
-                    self.store.finish_dispatch(
+                    self._finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code=stop_reason,
@@ -1887,7 +1962,7 @@ class DispatchScheduler:
                     except Exception:
                         repo_map_file = None
             except Exception as exc:
-                self.store.finish_dispatch(
+                self._finish_dispatch(
                     dispatch_id,
                     passed=False,
                     reason_code="worktree_prepare_failed",
@@ -1932,7 +2007,7 @@ class DispatchScheduler:
                 if stop_reason:
                     if stop_reason == "task_cancelled":
                         self._clear_handoff(*handoff_key)
-                    self.store.finish_dispatch(
+                    self._finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code=stop_reason,
@@ -1967,7 +2042,7 @@ class DispatchScheduler:
                     )
                 except PromptBudgetExceededError as exc:
                     self._clear_handoff(*handoff_key)
-                    self.store.finish_dispatch(
+                    self._finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code="prompt_budget_exceeded",
@@ -2098,7 +2173,7 @@ class DispatchScheduler:
                     stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
                     if stop_reason == "task_cancelled":
                         self._clear_handoff(*handoff_key)
-                    self.store.finish_dispatch(
+                    self._finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code=stop_reason,
@@ -2178,7 +2253,7 @@ class DispatchScheduler:
                     stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
                     if stop_reason == "task_cancelled":
                         self._clear_handoff(*handoff_key)
-                    self.store.finish_dispatch(
+                    self._finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code=stop_reason,
@@ -2232,7 +2307,7 @@ class DispatchScheduler:
                                 time.sleep(0.05)
                                 detached_ok = self.runtime.detach_repo_map(handle)
                             if not detached_ok:
-                                self.store.finish_dispatch(
+                                self._finish_dispatch(
                                     dispatch_id,
                                     passed=False,
                                     reason_code="worktree_prepare_failed",
@@ -2280,7 +2355,7 @@ class DispatchScheduler:
                             self._capture_handoff(
                                 job, handle, reason_code=fail_code, verify_failure=salvage_verify.failure,
                             )
-                        self.store.finish_dispatch(
+                        self._finish_dispatch(
                             dispatch_id,
                             passed=False,
                             reason_code=fail_code,
@@ -2310,7 +2385,7 @@ class DispatchScheduler:
                                 reason_code=out_rc,
                                 verify_failure=(last_verify.failure if turn > 0 and last_verify else None),
                             )
-                    self.store.finish_dispatch(
+                    self._finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code=out_rc,
@@ -2331,7 +2406,7 @@ class DispatchScheduler:
                         time.sleep(0.05)
                         detached_ok = self.runtime.detach_repo_map(handle)
                     if not detached_ok:
-                        self.store.finish_dispatch(
+                        self._finish_dispatch(
                             dispatch_id,
                             passed=False,
                             reason_code="worktree_prepare_failed",
@@ -2410,7 +2485,7 @@ class DispatchScheduler:
                         stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
                         if stop_reason == "task_cancelled":
                             self._clear_handoff(*handoff_key)
-                        self.store.finish_dispatch(
+                        self._finish_dispatch(
                             dispatch_id,
                             passed=False,
                             reason_code=stop_reason,
@@ -2430,7 +2505,7 @@ class DispatchScheduler:
                             stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
                             if stop_reason == "task_cancelled":
                                 self._clear_handoff(*handoff_key)
-                            self.store.finish_dispatch(
+                            self._finish_dispatch(
                                 dispatch_id,
                                 passed=False,
                                 reason_code=stop_reason,
@@ -2479,7 +2554,7 @@ class DispatchScheduler:
                             final_stop_rc = stop_reason or "task_cancelled"
                             if final_stop_rc == "task_cancelled":
                                 self._clear_handoff(*handoff_key)
-                            self.store.finish_dispatch(
+                            self._finish_dispatch(
                                 dispatch_id,
                                 passed=False,
                                 reason_code=final_stop_rc,
@@ -2575,7 +2650,7 @@ class DispatchScheduler:
                 if stop_reason:
                     if stop_reason == "task_cancelled":
                         self._clear_handoff(*handoff_key)
-                    self.store.finish_dispatch(
+                    self._finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code=stop_reason,
@@ -2594,7 +2669,7 @@ class DispatchScheduler:
                         reason_code=verify_rc,
                         verify_failure=verify_res.failure,
                     )
-                self.store.finish_dispatch(
+                self._finish_dispatch(
                     dispatch_id,
                     passed=False,
                     reason_code=verify_rc,
@@ -2611,7 +2686,7 @@ class DispatchScheduler:
             if stop_reason:
                 if stop_reason == "task_cancelled":
                     self._clear_handoff(*handoff_key)
-                self.store.finish_dispatch(
+                self._finish_dispatch(
                     dispatch_id,
                     passed=False,
                     reason_code=stop_reason,
@@ -2625,7 +2700,7 @@ class DispatchScheduler:
                 stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
                 if stop_reason == "task_cancelled":
                     self._clear_handoff(*handoff_key)
-                self.store.finish_dispatch(
+                self._finish_dispatch(
                     dispatch_id,
                     passed=False,
                     reason_code=stop_reason,
@@ -2638,7 +2713,7 @@ class DispatchScheduler:
                 stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
                 if stop_reason == "task_cancelled":
                     self._clear_handoff(*handoff_key)
-                self.store.finish_dispatch(
+                self._finish_dispatch(
                     dispatch_id,
                     passed=False,
                     reason_code=stop_reason,
@@ -2651,7 +2726,7 @@ class DispatchScheduler:
                     if diff_res.out_of_scope_paths
                     else self._best_summary(last_outcome)
                 )
-                self.store.finish_dispatch(
+                self._finish_dispatch(
                     dispatch_id,
                     passed=False,
                     reason_code=diff_res.reason_code,
@@ -2667,7 +2742,7 @@ class DispatchScheduler:
             if stop_reason:
                 if stop_reason == "task_cancelled":
                     self._clear_handoff(*handoff_key)
-                self.store.finish_dispatch(
+                self._finish_dispatch(
                     dispatch_id,
                     passed=False,
                     reason_code=stop_reason,
@@ -2696,14 +2771,14 @@ class DispatchScheduler:
                 stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
                 if stop_reason == "task_cancelled":
                     self._clear_handoff(*handoff_key)
-                self.store.finish_dispatch(
+                self._finish_dispatch(
                     dispatch_id,
                     passed=False,
                     reason_code=stop_reason,
                     stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
                 )
                 return
-            settled = self.store.finish_dispatch(
+            settled = self._finish_dispatch(
                 dispatch_id,
                 passed=True,
                 exit_code=delivery_exit_code,
@@ -2743,7 +2818,7 @@ class DispatchScheduler:
             # Process group drain could not be verified: freeze worktree mounts (do NOT detach while
             # surviving children may still read/write) and hold card non-retryable until verified drained.
             keep_worktree_mounts_detached = True
-            self.store.finish_dispatch(
+            self._finish_dispatch(
                 dispatch_id,
                 passed=False,
                 reason_code="orphan_process_drain_unverified",
@@ -2755,19 +2830,21 @@ class DispatchScheduler:
                 stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
                 if stop_reason == "task_cancelled":
                     self._clear_handoff(job["runId"], job["cardId"])
-                self.store.finish_dispatch(
+                self._finish_dispatch(
                     dispatch_id,
                     passed=False,
                     reason_code=stop_reason,
                     stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
                 )
             else:
-                self.store.finish_dispatch(
+                self._finish_dispatch(
                     dispatch_id,
                     passed=False,
                     reason_code="headless_cli_failed",
                     summary=redact_secrets_only(str(exc))[:400],
                     stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                    _incident_scope="internal",
+                    _incident_message=f"调度内部异常: {exc}",
                 )
         finally:
             if handle is not None and not keep_worktree_mounts_detached:
@@ -2810,6 +2887,12 @@ class DispatchScheduler:
         timeout_seconds: int | None = None,
     ) -> dict[str, Any]:
         """Run serialized, handle-bound read-only review committee for a task and persist result."""
+        if self.sandbox_mode:
+            raise StoreError(
+                "sandbox_read_only",
+                "当前处于只读沙箱预览模式（TEAMUP_SANDBOX=1），已禁止写操作与启动真实 CLI",
+                status=403,
+            )
         initial = self.store.get_run_detail(ref)
         if not initial:
             raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)

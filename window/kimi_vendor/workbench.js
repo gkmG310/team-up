@@ -12958,6 +12958,52 @@
       hostList.append(row);
     }
     blocks.push(hostList);
+    const cliVersions = card.cliVersions && typeof card.cliVersions === "object" ? card.cliVersions : {};
+    const outdatedClis = Object.entries(cliVersions)
+      .filter(([, entry]) => entry && typeof entry === "object" && entry.status === "outdated");
+    if (outdatedClis.length) {
+      const versionList = node("div", "", "ops-lock-list cli-version-outdated");
+      versionList.append(node("strong", "CLI 版本过旧"));
+      for (const [roleId, entry] of outdatedClis) {
+        const item = node("div", "", "ops-lock-item");
+        item.append(
+          node("strong", `${entry.role || roleId} · 当前 ${entry.detectedVersion || "未知"} · 最低 ${entry.minVersion || "未知"}`),
+          node("span", `请升级：${entry.upgradeCommand || "安装最新兼容版本"}`, "ops-host-action host-mode-warning"),
+        );
+        versionList.append(item);
+      }
+      blocks.push(versionList);
+    }
+    if (card.diagnostics && typeof card.diagnostics === "object") {
+      const diagnostics = card.diagnostics;
+      const slowStats = diagnostics.slowOpStats && typeof diagnostics.slowOpStats === "object"
+        ? diagnostics.slowOpStats : {};
+      const slowCount = Object.values(slowStats).reduce((sum, entry) => sum + Number(entry?.count || 0), 0);
+      const diagnosticsList = node("div", "", "ops-lock-list ops-diagnostics");
+      diagnosticsList.append(node("strong", "只读诊断"));
+      diagnosticsList.append(node(
+        "span",
+        `外部故障 ${Number(diagnostics.externalCount || 0)} · 内部故障 ${Number(diagnostics.internalCount || 0)} · 慢操作 ${slowCount}`,
+        "ops-host-reason",
+      ));
+      const incidents = Array.isArray(diagnostics.incidents) ? diagnostics.incidents.slice(0, 3) : [];
+      for (const incident of incidents) {
+        if (!incident || typeof incident !== "object") continue;
+        diagnosticsList.append(node(
+          "span",
+          `指纹 ${incident.fingerprint || "未知"} · ${incident.scope === "internal" ? "内部" : "外部"} · ${Number(incident.count || 0)} 次`,
+          "ops-host-reason",
+        ));
+      }
+      for (const [kind, entry] of Object.entries(slowStats).slice(0, 3)) {
+        diagnosticsList.append(node(
+          "span",
+          `${kind} · ${Number(entry?.count || 0)} 次 · p95 ${Number(entry?.p95Ms || 0).toFixed(1)} ms · 最大 ${Number(entry?.maxMs || 0).toFixed(1)} ms`,
+          "ops-host-reason",
+        ));
+      }
+      blocks.push(diagnosticsList);
+    }
     if (card.capabilities && typeof card.capabilities === "object") {
       const capLabels = [
         ["cliAdapters", "CLI 插件注册表", (c) => {

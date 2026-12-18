@@ -107,7 +107,8 @@ def dispatch_help():
 
 def parser():
     root = Parser(prog="teamup")
-    cmd = root.add_subparsers(dest="command", required=True)
+    root.add_argument("--skill", action="store_true", help="输出版本绑定 SKILL.md 原文（无需守护进程）")
+    cmd = root.add_subparsers(dest="command")
     cmd.add_parser("status")
     profile = cmd.add_parser("profile").add_subparsers(dest="action", required=True)
     legacy = profile.add_parser("import-legacy", help="预览旧工作台项目、模型和宿主模式")
@@ -158,6 +159,7 @@ def parser():
     insp = tasks.add_parser("inspect", help="只读诊断任务单卡失败原因、verifyFailure、worktree diff --stat 与日志尾部")
     insp.add_argument("--task", required=True)
     insp.add_argument("--card", help="可选指定单张卡片 ID")
+    insp.add_argument("--full", action="store_true", help="查看未截断全文；默认返回首行结论与有界紧凑视图")
     for action in ("rename", "archive", "unarchive", "say", "cancel", "accept"):
         task = tasks.add_parser(action)
         task.add_argument("--task", required=True)
@@ -1379,12 +1381,12 @@ def run(args, wb):
         if args.action == "inspect":
             if not re.fullmatch(r"(?:TASK-[A-F0-9]{8}|start-[0-9a-fA-F]{32})", args.task):
                 raise CliError("bad_task_query")
-            query = {"task": args.task, "inspect": "1"}
+            query = {"full": "1"} if args.full else {"compact": "1"}
             if args.card is not None:
                 if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", args.card):
                     raise CliError("bad_task_query")
                 query["card"] = args.card
-            return wb.call("/api/cli/tasks", query=query)
+            return wb.call("/api/tasks/" + quote(args.task, safe=""), query=query)
         if args.action == "retry-failed":
             if not re.fullmatch(r"TASK-[A-F0-9]{8}", args.task):
                 raise CliError("bad_task_query")
@@ -1597,6 +1599,16 @@ def main():
     wb = None
     try:
         args = parser().parse_args()
+        if args.skill:
+            try:
+                from teamupd.cli_versions import load_bundled_skill_markdown
+            except ModuleNotFoundError:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+                from teamupd.cli_versions import load_bundled_skill_markdown
+            sys.stdout.buffer.write(load_bundled_skill_markdown().encode("utf-8"))
+            return 0
+        if not args.command:
+            raise CliError("invalid_arguments", "Use --help for the command syntax.")
         wb = Workbench()
         result = run(args, wb)
     except HelpRequested as exc:

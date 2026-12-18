@@ -34,6 +34,7 @@ else:
         fcntl = None
 
 from . import DEFAULT_DATA_ROOT, DEFAULT_PORT, DEPLOYMENT_ID, VERSION
+from .diagnostics import DiagnosticsTracker
 from .env_sync import sync_login_path
 try:
     from .env_sync import sanitize_process_env_inplace
@@ -343,7 +344,9 @@ def run_daemon(
         incarnation_id = uuid.uuid4().hex
         cli_token = secrets.token_hex(32)
 
-        store = TeamUpStore(data_root / "teamup.sqlite3")
+        diagnostics = DiagnosticsTracker()
+        sandbox_mode = str(os.environ.get("TEAMUP_SANDBOX") or "").strip().lower() in ("1", "true", "yes")
+        store = TeamUpStore(data_root / "teamup.sqlite3", diagnostics=diagnostics)
         if not store.get_setting("legacy_import_done", False):
             legacy_db = _find_latest_legacy_workbench_db()
             if legacy_db is not None:
@@ -386,8 +389,10 @@ def run_daemon(
             data_root=data_root,
             quota_bridge=quota_bridge,
             incarnation_id=incarnation_id,
-            start_paused=supervised_boot,
+            start_paused=supervised_boot or sandbox_mode,
             keep_awake=keep_awake,
+            diagnostics=diagnostics,
+            sandbox_mode=sandbox_mode,
         )
         sound_notifier = SystemSoundNotifier.from_env()
         shutting_down = threading.Event()
@@ -485,6 +490,8 @@ def run_daemon(
             supervised_boot=supervised_boot,
             on_reload_accept=_on_reload_accept,
             keep_awake=keep_awake,
+            diagnostics=diagnostics,
+            sandbox_mode=sandbox_mode,
         )
         httpd = TeamUpHTTPServer(("127.0.0.1", int(port)), app)
 
