@@ -254,17 +254,25 @@ def _is_reparse_point(path: Path) -> bool:
 
 def validate_snapshot_dir(data_root: Path, snapshot_dir: Path) -> bool:
     try:
-        data_root = _resolved_path(data_root)
-        releases = data_root / RELEASES_DIR_NAME
-        snapshot_dir = Path(snapshot_dir).expanduser()
-        if not snapshot_dir.is_absolute():
-            snapshot_dir = Path.cwd() / snapshot_dir
-        snapshot_dir = Path(os.path.abspath(str(snapshot_dir)))
-        snapshot_relative = snapshot_dir.relative_to(releases)
-        if snapshot_relative == Path() or _has_reparse_point(releases, snapshot_relative):
+        raw_data_root = Path(data_root).expanduser()
+        resolved_data_root = _resolved_path(raw_data_root)
+        releases = resolved_data_root / RELEASES_DIR_NAME
+        if _is_reparse_point(releases):
             return False
         resolved_releases = releases.resolve(strict=True)
-        resolved_snapshot = snapshot_dir.resolve(strict=True)
+        raw_snapshot = Path(snapshot_dir).expanduser()
+        if not raw_snapshot.is_absolute():
+            raw_snapshot = Path.cwd() / raw_snapshot
+        abs_snapshot = Path(os.path.abspath(str(raw_snapshot)))
+        raw_releases = Path(os.path.abspath(str(raw_data_root / RELEASES_DIR_NAME)))
+        try:
+            snapshot_relative = abs_snapshot.relative_to(resolved_releases)
+        except ValueError:
+            snapshot_relative = abs_snapshot.relative_to(raw_releases)
+        if snapshot_relative == Path() or _has_reparse_point(resolved_releases, snapshot_relative):
+            return False
+        canonical_snapshot = resolved_releases / snapshot_relative
+        resolved_snapshot = canonical_snapshot.resolve(strict=True)
         if (
             resolved_snapshot == resolved_releases
             or resolved_releases not in resolved_snapshot.parents
@@ -272,8 +280,8 @@ def validate_snapshot_dir(data_root: Path, snapshot_dir: Path) -> bool:
         ):
             return False
         for required in REQUIRED_SNAPSHOT_FILES:
-            candidate = snapshot_dir / required
-            if _has_reparse_point(snapshot_dir, required):
+            candidate = canonical_snapshot / required
+            if _has_reparse_point(canonical_snapshot, required):
                 return False
             resolved_candidate = candidate.resolve(strict=True)
             if resolved_snapshot not in resolved_candidate.parents or not resolved_candidate.is_file():

@@ -23,6 +23,7 @@ if str(SRC) not in sys.path:
 from teamupd import daemon as daemon_module
 from teamupd.quota_bridge import QuotaAndModelBridge
 from teamupd.reloader import (
+    REQUIRED_SNAPSHOT_FILES,
     read_release_state,
     record_healthy_release,
     validate_snapshot_dir,
@@ -34,23 +35,21 @@ from teamupd.store import StoreError, TeamUpStore
 from teamupd.workers import HostCliInfo, WorkerRunOutcome
 
 
-REQUIRED_SNAPSHOT_FILES = (
-    "src/teamupd/__init__.py",
-    "manifest.json",
-    "scripts/teamup_cli.py",
-    "window/kimi_vendor/index.html",
-)
-
-
 def _write_repo_runtime(root: Path, *, version: str = "stable") -> Path:
-    package = root / "src" / "teamupd"
-    package.mkdir(parents=True, exist_ok=True)
-    (package / "__init__.py").write_text(f"VERSION = '{version}'\n", encoding="utf-8")
-    (root / "scripts").mkdir(parents=True, exist_ok=True)
-    (root / "scripts" / "teamup_cli.py").write_text("# cli\n", encoding="utf-8")
-    vendor = root / "window" / "kimi_vendor"
-    vendor.mkdir(parents=True, exist_ok=True)
-    (vendor / "index.html").write_text("<!doctype html>\n", encoding="utf-8")
+    for relative in REQUIRED_SNAPSHOT_FILES:
+        rel_str = relative.as_posix()
+        if rel_str == "manifest.json":
+            continue
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if rel_str == "src/teamupd/__init__.py":
+            target.write_text(f"VERSION = '{version}'\n", encoding="utf-8")
+        elif rel_str.endswith(".py"):
+            target.write_text("# runtime stub\n", encoding="utf-8")
+        elif rel_str.endswith(".js"):
+            target.write_text("// workbench stub\n", encoding="utf-8")
+        else:
+            target.write_text("<!doctype html>\n", encoding="utf-8")
     return root
 
 
@@ -61,20 +60,11 @@ def _write_valid_snapshot(
     commit_sha: str = "abc123",
 ) -> Path:
     snapshot = Path(data_root) / "releases" / "last-good"
-    for relative in REQUIRED_SNAPSHOT_FILES:
-        target = snapshot / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if relative == "src/teamupd/__init__.py":
-            target.write_text(f"VERSION = '{version}'\n", encoding="utf-8")
-        elif relative == "scripts/teamup_cli.py":
-            target.write_text("# cli\n", encoding="utf-8")
-        elif relative == "manifest.json":
-            target.write_text(
-                json.dumps({"version": version, "commitSha": commit_sha}, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-        else:
-            target.write_text("<!doctype html>\n", encoding="utf-8")
+    _write_repo_runtime(snapshot, version=version)
+    (snapshot / "manifest.json").write_text(
+        json.dumps({"version": version, "commitSha": commit_sha}, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
     return snapshot
 
 

@@ -2083,14 +2083,18 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if not superseded and include_kimi:
                 maybe_auto = getattr(self.app.kimi_renewal, "maybe_auto_renew", None)
                 if callable(maybe_auto):
+                    drain_lock = getattr(self.app, "_drain_reload_lock", None)
                     admitted_kimi = False
-                    with self.app._drain_reload_lock:
-                        if not (
-                            self.app.scheduler.is_draining()
-                            or self.app._upgrade_state == "reloading"
-                        ):
-                            self.app._kimi_admitted_ops += 1
-                            admitted_kimi = True
+                    if drain_lock is not None:
+                        with drain_lock:
+                            if not (
+                                self.app.scheduler.is_draining()
+                                or self.app._upgrade_state == "reloading"
+                            ):
+                                self.app._kimi_admitted_ops += 1
+                                admitted_kimi = True
+                    else:
+                        admitted_kimi = True
                     if admitted_kimi:
                         try:
                             raw_digest = refresh_meta.get("kimi_401_digest") if isinstance(refresh_meta, dict) else None
@@ -2103,8 +2107,9 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                             if renewal:
                                 data["kimiRenewal"] = renewal
                         finally:
-                            with self.app._drain_reload_lock:
-                                self.app._kimi_admitted_ops -= 1
+                            if drain_lock is not None:
+                                with drain_lock:
+                                    self.app._kimi_admitted_ops -= 1
             if callable(obs_check) and not obs_check():
                 peek_fn = getattr(self.app.quota_bridge, "peek_cached_quota_pools", None)
                 newer = peek_fn() if callable(peek_fn) else None
