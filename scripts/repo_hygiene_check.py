@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import builtins
 from html.parser import HTMLParser
 import io
 from pathlib import Path
@@ -578,9 +579,18 @@ def _package_defined_names(root: Path, package: str) -> set[str]:
 _NON_EXCEPTION_BASES = frozenset({"BaseException", "SystemExit", "KeyboardInterrupt", "GeneratorExit"})
 
 
-def _raise_type_name(node: ast.Raise) -> str:
+def _builtin_exc_type(name: str) -> type[BaseException] | None:
+    if not name:
+        return None
+    obj = getattr(builtins, name, None)
+    if isinstance(obj, type) and issubclass(obj, BaseException):
+        return obj
+    return None
+
+
+def _raise_type_name(node: ast.Raise, active_exc: str = "") -> str:
     if node.exc is None:
-        return ""
+        return active_exc
     target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
     name = _expression_name(target)
     return name.rpartition(".")[-1] if name else ""
@@ -594,57 +604,59 @@ def _handler_matches_exc_name(handler: ast.ExceptHandler, exc_name: str) -> bool
         if isinstance(handler.type, ast.Tuple)
         else [_expression_name(handler.type).rpartition(".")[-1]]
     )
-    if "BaseException" in names:
-        return True
-    if "Exception" in names and exc_name not in _NON_EXCEPTION_BASES:
-        return True
-    if not exc_name:
-        return False
-    if exc_name in names:
-        return True
-    if exc_name == "ModuleNotFoundError" and "ImportError" in names:
-        return True
+    exc_cls = _builtin_exc_type(exc_name)
+    for h_name in names:
+        if h_name == "BaseException":
+            return True
+        if h_name == exc_name and exc_name:
+            return True
+        h_cls = _builtin_exc_type(h_name)
+        if exc_cls is not None and h_cls is not None:
+            if issubclass(exc_cls, h_cls):
+                return True
+        elif h_name == "Exception" and exc_name not in _NON_EXCEPTION_BASES:
+            return True
     return False
 
 
-def _escaping_raises(stmts: list[ast.stmt]) -> list[ast.Raise]:
-    escaping: list[ast.Raise] = []
+def _escaping_raises(stmts: list[ast.stmt], active_exc: str = "") -> list[tuple[ast.Raise, str]]:
+    escaping: list[tuple[ast.Raise, str]] = []
     for stmt in stmts:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         if isinstance(stmt, ast.Raise):
-            escaping.append(stmt)
+            escaping.append((stmt, _raise_type_name(stmt, active_exc)))
             continue
         if isinstance(stmt, ast.Try):
-            body_raises = _escaping_raises(stmt.body)
-            for raised in body_raises:
-                exc_name = _raise_type_name(raised)
-                handled = False
-                for handler in stmt.handlers:
-                    if _handler_matches_exc_name(handler, exc_name):
-                        handled = True
-                        escaping.extend(_escaping_raises(handler.body))
-                        break
+            body_raises = _escaping_raises(stmt.body, active_exc)
+            for raised, exc_name in body_raises:
+                handled = any(_handler_matches_exc_name(h, exc_name) for h in stmt.handlers)
                 if not handled:
-                    escaping.append(raised)
-            escaping.extend(_escaping_raises(stmt.orelse))
-            escaping.extend(_escaping_raises(stmt.finalbody))
+                    escaping.append((raised, exc_name))
+            # Any handler may also be entered by an implicit runtime exception (e.g. int("x")).
+            for handler in stmt.handlers:
+                h_exc = ""
+                if handler.type is not None and not isinstance(handler.type, ast.Tuple):
+                    h_exc = _expression_name(handler.type).rpartition(".")[-1]
+                escaping.extend(_escaping_raises(handler.body, h_exc or active_exc))
+            escaping.extend(_escaping_raises(stmt.orelse, active_exc))
+            escaping.extend(_escaping_raises(stmt.finalbody, active_exc))
             continue
         for field in ("body", "orelse", "finalbody"):
             sub = getattr(stmt, field, None)
             if isinstance(sub, list) and sub and isinstance(sub[0], ast.stmt):
-                escaping.extend(_escaping_raises(sub))
+                escaping.extend(_escaping_raises(sub, active_exc))
         if hasattr(stmt, "cases"):
             for case in getattr(stmt, "cases", ()):
-                escaping.extend(_escaping_raises(getattr(case, "body", [])))
+                escaping.extend(_escaping_raises(getattr(case, "body", []), active_exc))
     return escaping
 
 
-def _handler_can_raise(body: list[ast.stmt]) -> bool:
-    return bool(_escaping_raises(body))
+def _handler_can_raise(body: list[ast.stmt], active_exc: str = "") -> bool:
+    return bool(_escaping_raises(body, active_exc))
 
 
-def _handler_suppresses(handlers: list[ast.ExceptHandler], exc_types: frozenset[str]) -> bool:
+def _handler_suppresses(handlers: list[ast.ExceptHandler], exc_types: frozenset[str], active_exc: str = "") -> bool:
     for handler in handlers:
         if handler.type is None:
             matches = True
@@ -656,16 +668,16 @@ def _handler_suppresses(handlers: list[ast.ExceptHandler], exc_types: frozenset[
             )
             matches = any(n in exc_types for n in names)
         if matches:
-            return not _handler_can_raise(handler.body)
+            return not _handler_can_raise(handler.body, active_exc)
     return False
 
 
 def _suppressed_import_exceptions(handlers: list[ast.ExceptHandler]) -> tuple[bool, bool]:
     suppresses_mnf = _handler_suppresses(
-        handlers, frozenset({"ModuleNotFoundError", "ImportError", "Exception", "BaseException"})
+        handlers, frozenset({"ModuleNotFoundError", "ImportError", "Exception", "BaseException"}), "ModuleNotFoundError"
     )
     suppresses_imp = _handler_suppresses(
-        handlers, frozenset({"ImportError", "Exception", "BaseException"})
+        handlers, frozenset({"ImportError", "Exception", "BaseException"}), "ImportError"
     )
     return suppresses_mnf, suppresses_imp
 

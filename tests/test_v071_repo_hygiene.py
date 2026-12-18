@@ -593,6 +593,53 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertIn("unresolved local import: teamupd.r6_conditional_escape", joined)
             self.assertIn("unresolved local import: teamupd.r6_uncaught_inner_raise", joined)
 
+    def test_snapshot_dependencies_handles_implicit_handler_reraise_and_builtin_subclasses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "src/teamupd/__init__.py", 'VERSION = "0.7.1"\n')
+            write(
+                root,
+                "src/teamupd/__main__.py",
+                "try:\n"
+                "    import teamupd.r7_implicit_escape\n"
+                "except ImportError:\n"
+                "    try:\n"
+                "        int('x')\n"
+                "    except ValueError:\n"
+                "        raise\n\n"
+                "try:\n"
+                "    import teamupd.r7_subclass_caught\n"
+                "except ImportError:\n"
+                "    try:\n"
+                "        raise FileNotFoundError()\n"
+                "    except OSError:\n"
+                "        pass\n\n"
+                "try:\n"
+                "    import teamupd.r7_bare_reraise_caught\n"
+                "except ImportError:\n"
+                "    try:\n"
+                "        raise\n"
+                "    except ImportError:\n"
+                "        pass\n",
+            )
+            write(
+                root,
+                "src/teamupd/reloader.py",
+                "from pathlib import Path\n"
+                "REQUIRED_SNAPSHOT_FILES = (\n"
+                '    Path("src/teamupd/__init__.py"),\n'
+                '    Path("src/teamupd/__main__.py"),\n'
+                '    Path("src/teamupd/reloader.py"),\n'
+                '    Path("window/kimi_vendor/index.html"),\n'
+                ")\n",
+            )
+            write(root, "window/kimi_vendor/index.html", "<!doctype html><html></html>\n")
+            violations = hygiene.check_snapshot_dependencies(root)
+            joined = "\n".join(violations)
+            self.assertIn("unresolved local import: teamupd.r7_implicit_escape", joined)
+            self.assertNotIn("r7_subclass_caught", joined)
+            self.assertNotIn("r7_bare_reraise_caught", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
