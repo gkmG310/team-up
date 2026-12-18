@@ -11,6 +11,8 @@ import tempfile
 import time
 from typing import Any
 
+from teamupd.env_sync import windows_no_window_kwargs
+
 from .dispatch_spec import normalize_exclusive_path, paths_overlap
 from .headless_job import run_headless_process
 from .readable_diff import redact_secrets_only
@@ -120,6 +122,7 @@ def _worktree_diff_excerpt(workspace: Path, *, max_bytes: int = MAX_ADVISOR_DIFF
                 "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3",
             ],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            **windows_no_window_kwargs(),
         )
         chunks = bytearray()
         truncated = False

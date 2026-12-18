@@ -13,6 +13,8 @@ from threading import Timer
 from time import monotonic
 import unicodedata
 
+from teamupd.env_sync import windows_no_window_kwargs
+
 
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _BRANCH = re.compile(r"teamup/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/a[1-9][0-9]*\Z")
@@ -82,7 +84,8 @@ def _git(repo: Path, *args: str, worktree: Path | None = None, metadata: Path | 
             raise OSError("Git read deadline expired")
         with subprocess.Popen([*cmd, *args], stdin=subprocess.PIPE if data else subprocess.DEVNULL,
                               stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, cwd=worktree or repo, env=env) as process:
+                              stderr=subprocess.DEVNULL, cwd=worktree or repo, env=env,
+                              **windows_no_window_kwargs()) as process:
             timer = Timer(max(0, deadline - monotonic()) if deadline is not None else timeout, process.kill)
             timer.start()
             try:
@@ -103,7 +106,8 @@ def _git(repo: Path, *args: str, worktree: Path | None = None, metadata: Path | 
                 timer.join()
     try:
         result = subprocess.run([*cmd, *args], input=data or b"", capture_output=True,
-                                cwd=worktree or repo, env=env, timeout=60, check=False)
+                                cwd=worktree or repo, env=env, timeout=60, check=False,
+                                **windows_no_window_kwargs())
     except subprocess.TimeoutExpired as exc:
         raise OSError("Git worktree operation timed out") from exc
     if result.returncode:

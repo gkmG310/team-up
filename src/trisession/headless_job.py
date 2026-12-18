@@ -25,6 +25,95 @@ else:
 _ERROR_MODE_LOCK = threading.Lock()
 _CHILD_ERROR_MODE = 0x0001 | 0x0002 | 0x8000  # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX
 
+try:
+    from teamupd.keep_awake import (
+        DEFAULT_WAKE_JUMP_THRESHOLD_SEC,
+        WAKE_GRACE_SEC,
+        WakeJumpDetector,
+    )
+except Exception:  # pragma: no cover - trisession stays importable standalone without teamupd
+    DEFAULT_WAKE_JUMP_THRESHOLD_SEC = 15.0
+    WAKE_GRACE_SEC = 120.0
+
+    class WakeJumpDetector:  # type: ignore[no-redef]
+        """Lightweight fallback matching teamupd.keep_awake.WakeJumpDetector."""
+
+        def __init__(
+            self,
+            wall_fn=None,
+            mono_fn=None,
+            jump_threshold_sec=DEFAULT_WAKE_JUMP_THRESHOLD_SEC,
+            grace_sec=WAKE_GRACE_SEC,
+        ):
+            self._wall_fn = wall_fn if wall_fn is not None else (lambda: time.time())
+            self._mono_fn = mono_fn if mono_fn is not None else (lambda: time.monotonic())
+            self._jump_threshold_sec = float(jump_threshold_sec)
+            self._grace_sec = float(grace_sec)
+            self._last_wall: float | None = None
+            self._last_mono: float | None = None
+            self._grace_until = float("-inf")
+
+        def observe(self, *, max_expected_interval_sec=None) -> bool:
+            now_wall = float(self._wall_fn())
+            now_mono = float(self._mono_fn())
+            if self._last_wall is None or self._last_mono is None:
+                self._last_wall = now_wall
+                self._last_mono = now_mono
+                return False
+            wall_delta = now_wall - self._last_wall
+            mono_delta = now_mono - self._last_mono
+            self._last_wall = now_wall
+            self._last_mono = now_mono
+            jumped = (wall_delta - mono_delta) >= self._jump_threshold_sec
+            if max_expected_interval_sec is not None:
+                threshold = max(
+                    self._jump_threshold_sec,
+                    float(max_expected_interval_sec) + self._jump_threshold_sec,
+                )
+                if wall_delta >= threshold:
+                    jumped = True
+            if jumped:
+                self._grace_until = now_mono + self._grace_sec
+            return jumped
+
+        def in_wake_grace(self, now_mono=None) -> bool:
+            now = float(self._mono_fn()) if now_mono is None else float(now_mono)
+            return now < self._grace_until
+
+        def grace_remaining(self, now_mono=None) -> float:
+            now = float(self._mono_fn()) if now_mono is None else float(now_mono)
+            return max(0.0, self._grace_until - now)
+
+
+def _make_wake_detector():
+    try:
+        return WakeJumpDetector()
+    except Exception:
+        return None
+
+
+def _wake_observe(detector, *, max_expected_interval_sec: float) -> bool:
+    if detector is None:
+        return False
+    try:
+        return bool(detector.observe(max_expected_interval_sec=max_expected_interval_sec))
+    except Exception:
+        return False
+
+
+def _in_wake_grace(detector, now_mono: float | None = None) -> bool:
+    if detector is None:
+        return False
+    try:
+        if now_mono is None:
+            return bool(detector.in_wake_grace())
+        try:
+            return bool(detector.in_wake_grace(now_mono))
+        except TypeError:
+            return bool(detector.in_wake_grace())
+    except Exception:
+        return False
+
 
 class JobLaunchUnstarted(OSError):
     """Process creation failed before Windows returned a child process handle."""
@@ -839,13 +928,18 @@ def _run_headless_process_posix(
         fs_changes = 0
         zero_progress_warned = False
         waiting_bg_since: float | None = None
+        poll_interval = 0.1
+        wake_detector = _make_wake_detector()
 
         while True:
-            remaining_sec = hard_deadline - time.monotonic()
-            if remaining_sec <= 0:
+            now_top = time.monotonic()
+            in_wake_grace = _in_wake_grace(wake_detector, now_top)
+            remaining_sec = hard_deadline - now_top
+            if remaining_sec <= 0 and not in_wake_grace:
                 status = "timeout"
                 break
-            events = sel.select(timeout=min(0.1, remaining_sec))
+            select_timeout = min(poll_interval, remaining_sec) if remaining_sec > 0 else poll_interval
+            events = sel.select(timeout=select_timeout)
             limit_hit = False
             for key, _ in events:
                 idx, label = key.data
@@ -886,6 +980,14 @@ def _run_headless_process_posix(
                 status = "cancelled"
                 break
             now = time.monotonic()
+            wake_jump = _wake_observe(
+                wake_detector, max_expected_interval_sec=max(5.0, poll_interval * 5)
+            )
+            in_wake_grace = bool(wake_jump or _in_wake_grace(wake_detector, now))
+            if wake_jump:
+                last_io_activity = now
+                last_fs_poll = now
+                waiting_bg_since = None
             output_changed = activity_output_size != last_activity_output_size
             if output_changed:
                 last_io_activity = now
@@ -911,7 +1013,7 @@ def _run_headless_process_posix(
                 last_io_activity=last_io_activity,
                 is_waiting_background=is_waiting_background,
             )
-            if timed_out:
+            if timed_out and not in_wake_grace:
                 status = "timeout"
                 break
             if proc.poll() is not None:
@@ -938,7 +1040,8 @@ def _run_headless_process_posix(
                     is_waiting_background=is_waiting_background,
                 )
                 entered_grace = entered_grace or entered
-                if timed_out:
+                in_wake_grace = bool(wake_jump or _in_wake_grace(wake_detector, now))
+                if timed_out and not in_wake_grace:
                     status = "timeout"
                     break
 
@@ -960,7 +1063,9 @@ def _run_headless_process_posix(
                 except Exception:
                     pass
 
-            if no_fs_change_timeout is not None and fs_changes == 0 and (now - loop_started) >= no_fs_change_timeout:
+            if (no_fs_change_timeout is not None and fs_changes == 0
+                    and (now - loop_started) >= no_fs_change_timeout
+                    and not in_wake_grace):
                 sweep_changed = False
                 sweep_done = True
                 if fs_scanner is not None:
@@ -1000,7 +1105,7 @@ def _run_headless_process_posix(
                         status = "zero_progress_stalled"
                         break
 
-            if stall_timeout is not None:
+            if stall_timeout is not None and not in_wake_grace:
                 silent_for = now - last_io_activity
                 waiting_bg = False
                 if is_waiting_background is not None:
@@ -1029,7 +1134,7 @@ def _run_headless_process_posix(
                     elif cancelled is not None and cancelled():
                         status = "cancelled"
                         break
-                    elif time.monotonic() >= hard_deadline:
+                    elif time.monotonic() >= hard_deadline and not _in_wake_grace(wake_detector):
                         status = "timeout"
                         break
                     elif sweep_done:
@@ -1174,6 +1279,8 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             fs_changes = 0
             zero_progress_warned = False
             waiting_bg_since: float | None = None
+            poll_interval = 0.1
+            wake_detector = _make_wake_detector()
             while True:
                 wait = api.WaitForSingleObject(process.process, 100)
                 if readers:
@@ -1197,6 +1304,14 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                 if wait != 258:
                     raise ctypes.WinError(ctypes.get_last_error())
                 now = time.monotonic()
+                wake_jump = _wake_observe(
+                    wake_detector, max_expected_interval_sec=max(5.0, poll_interval * 5)
+                )
+                in_wake_grace = bool(wake_jump or _in_wake_grace(wake_detector, now))
+                if wake_jump:
+                    last_io_activity = now
+                    last_cpu_activity = now
+                    waiting_bg_since = None
                 output_changed = activity_output_size != last_activity_output_size
                 if output_changed:
                     last_io_activity = now
@@ -1229,7 +1344,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                     last_cpu_activity=last_cpu_activity,
                     last_cpu_seconds=last_cpu_seconds,
                 )
-                if timed_out:
+                if timed_out and not in_wake_grace:
                     status = "timeout"
                     break
                 if change_watch and not prepolled_change:
@@ -1274,7 +1389,9 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                                 })
                             except Exception:
                                 pass
-                if no_fs_change_timeout is not None and fs_changes == 0 and (now - loop_started) >= no_fs_change_timeout:
+                if (no_fs_change_timeout is not None and fs_changes == 0
+                        and (now - loop_started) >= no_fs_change_timeout
+                        and not in_wake_grace):
                     if not zero_progress_warned:
                         zero_progress_warned = True
                         if on_progress is not None:
@@ -1299,7 +1416,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                     if (io_idle and not cpu_busy) or (now - loop_started) >= hard_cap:
                         status = "zero_progress_stalled"
                         break
-                if stall_timeout is not None:
+                if stall_timeout is not None and not in_wake_grace:
                     silent_for = now - last_io_activity
                     waiting_bg = False
                     if is_waiting_background is not None:

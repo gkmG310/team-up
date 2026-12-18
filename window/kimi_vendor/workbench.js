@@ -633,6 +633,135 @@
   let lastEventSeq = 0;
   let lastServerEpoch = "";
   let eventsMode = "init"; // init | sse | polling | disabled
+  let pendingOpsStatusRefresh = false;
+  let eventStreamSyncGen = 0;
+
+  function createInlineSseWatermarkGate(options) {
+    const opts = options && typeof options === "object" ? options : {};
+    const rawLimit = Number(opts.maxBuffer === undefined ? 500 : opts.maxBuffer);
+    const maxBuffer = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 500;
+    let watermark = 0;
+    let syncing = false;
+    let overflow = false;
+    let buffer = [];
+    const seenIds = new Set();
+    const eventIdOf = (ev) => {
+      if (!ev || typeof ev !== "object") return "";
+      const raw = ev.id ?? ev.eventId ?? ev.event_id;
+      if (typeof raw === "string") return raw.trim();
+      if (typeof raw === "number" && Number.isFinite(raw)) return String(raw);
+      return "";
+    };
+    const hasSeq = (ev) => Boolean(ev && typeof ev === "object" && Number.isInteger(ev.seq));
+    const markSeen = (key) => { if (key) seenIds.add(key); };
+    const deliverDirect = (ev, deliver) => {
+      if (!ev || typeof ev !== "object") return false;
+      if (hasSeq(ev)) {
+        if (ev.seq <= watermark) return false;
+        watermark = ev.seq;
+        markSeen(eventIdOf(ev));
+        if (typeof deliver === "function") deliver(ev);
+        return true;
+      }
+      const key = eventIdOf(ev);
+      if (key && seenIds.has(key)) return false;
+      markSeen(key);
+      if (typeof deliver === "function") deliver(ev);
+      return true;
+    };
+    return {
+      get syncing() { return syncing; },
+      get watermark() { return watermark; },
+      get overflow() { return overflow; },
+      get buffer() { return buffer; },
+      get seenIds() { return seenIds; },
+      get maxBuffer() { return maxBuffer; },
+      beginSync() {
+        syncing = true;
+        overflow = false;
+        buffer = [];
+      },
+      onSseEvent(ev, deliver) {
+        if (!ev || typeof ev !== "object") return;
+        if (syncing) {
+          buffer.push(ev);
+          if (buffer.length > maxBuffer) overflow = true;
+          return;
+        }
+        deliverDirect(ev, deliver);
+      },
+      commitHistoryWatermark(historySeq, deliver) {
+        if (Number.isInteger(historySeq) && historySeq > watermark) watermark = historySeq;
+        syncing = false;
+        const buffered = buffer;
+        buffer = [];
+        let droppedCount = 0;
+        let drainedCount = 0;
+        const candidates = [];
+        for (const ev of buffered) {
+          if (!ev || typeof ev !== "object") {
+            droppedCount += 1;
+            continue;
+          }
+          if (hasSeq(ev)) {
+            if (ev.seq <= watermark) {
+              droppedCount += 1;
+              continue;
+            }
+            candidates.push(ev);
+            continue;
+          }
+          const key = eventIdOf(ev);
+          if (key && seenIds.has(key)) {
+            droppedCount += 1;
+            continue;
+          }
+          candidates.push(ev);
+        }
+        if (candidates.length > 0 && candidates.every(hasSeq)) {
+          candidates.sort((a, b) => a.seq - b.seq);
+        }
+        for (const ev of candidates) {
+          if (hasSeq(ev)) {
+            if (ev.seq <= watermark) {
+              droppedCount += 1;
+              continue;
+            }
+            watermark = ev.seq;
+            markSeen(eventIdOf(ev));
+            drainedCount += 1;
+            if (typeof deliver === "function") deliver(ev);
+            continue;
+          }
+          const key = eventIdOf(ev);
+          if (key && seenIds.has(key)) {
+            droppedCount += 1;
+            continue;
+          }
+          markSeen(key);
+          drainedCount += 1;
+          if (typeof deliver === "function") deliver(ev);
+        }
+        return { watermark, drainedCount, droppedCount, overflow };
+      },
+      resetForEpochChange() {
+        watermark = 0;
+        buffer = [];
+        seenIds.clear();
+        syncing = false;
+        overflow = false;
+      },
+    };
+  }
+
+  const sseGateFactory = (() => {
+    const mod = typeof globalThis !== "undefined" ? globalThis.TeamUpSseWatermark : null;
+    if (mod && typeof mod.createSseWatermarkGate === "function") {
+      return mod.createSseWatermarkGate;
+    }
+    return createInlineSseWatermarkGate;
+  })();
+  const sseGate = sseGateFactory({ maxBuffer: 500 });
   let messageLoadSeq = 0;
   const conclusionsLoadSeqByTask = new Map();
   let snapshotFetchFailed = false;
@@ -2581,6 +2710,9 @@
       lastServerEpoch = ep;
       lastEventSeq = 0;
       seenPostEventIds.clear();
+      if (typeof sseGate !== "undefined" && sseGate && typeof sseGate.resetForEpochChange === "function") {
+        sseGate.resetForEpochChange();
+      }
       const active = findActiveTask();
       if (active && active.kind === "live") {
         void loadTaskMessages(active);
@@ -15402,7 +15534,7 @@
     }
   }
 
-  function handleLiveChatEvent(ev, { advanceCursor = false } = {}) {
+  function handleLiveChatEvent(ev, { advanceCursor = false, batchOpsStatus = false } = {}) {
     if (!ev || typeof ev !== "object") return;
     if (advanceCursor && Number.isInteger(ev.seq) && ev.seq > lastEventSeq) {
       lastEventSeq = ev.seq;
@@ -15420,7 +15552,8 @@
       const replyText = String(ev.text || "").trim() || (approved ? "人工审批已通过" : "人工审批未通过");
       const approvalKind = String(ev.meta?.approvalKind || "");
       showToast(replyText, approved ? "ok" : "warn");
-      void loadOpsStatus();
+      if (batchOpsStatus) pendingOpsStatusRefresh = true;
+      else void loadOpsStatus();
       void loadPendingDrafts();
       if (approvalKind === "provider_switch") void refreshQuotasApi(false);
       if (approvalKind === "switch_lead" || approvalKind === "policy") void syncWorkbench();
@@ -15631,6 +15764,19 @@
     if (eventReconnectTimer) { window.clearTimeout(eventReconnectTimer); eventReconnectTimer = null; }
   }
 
+  function deliverSseEvent(ev) {
+    handleLiveChatEvent(ev, { advanceCursor: true });
+  }
+
+  function flushSseWatermark() {
+    if (!sseGate || typeof sseGate.commitHistoryWatermark !== "function") return null;
+    const result = sseGate.commitHistoryWatermark(lastEventSeq, deliverSseEvent);
+    if (result && Number.isInteger(result.watermark) && result.watermark > lastEventSeq) {
+      lastEventSeq = result.watermark;
+    }
+    return result;
+  }
+
   function applyDiscussionSnapshots(states) {
     if (!Array.isArray(states)) return;
     let activeChanged = false;
@@ -15653,49 +15799,61 @@
   async function pollEventsOnce() {
     if (eventsMode === "disabled") return;
     let pages = 0;
-    while (pages < 20 && eventsMode !== "disabled") {
-      pages += 1;
-      const prevSeq = lastEventSeq;
-      const res = await apiJson("/api/events?since=" + encodeURIComponent(String(lastEventSeq)));
-      if (res.unavailable && !res.networkError) {
-        eventsMode = "disabled";
-        stopEventTimers();
-        renderConnectionBanner();
-        return;
+    pendingOpsStatusRefresh = false;
+    try {
+      while (pages < 20 && eventsMode !== "disabled") {
+        pages += 1;
+        const prevSeq = lastEventSeq;
+        const res = await apiJson("/api/events?since=" + encodeURIComponent(String(lastEventSeq)));
+        if (res.unavailable && !res.networkError) {
+          eventsMode = "disabled";
+          stopEventTimers();
+          renderConnectionBanner();
+          return;
+        }
+        if (!res.ok || !res.data) break;
+        if (res.data.serverEpoch && syncServerEpoch(res.data.serverEpoch)) {
+          continue;
+        }
+        const latestSeqRaw = res.data.latestSeq ?? res.data.latest_seq;
+        if (Number.isInteger(latestSeqRaw) && latestSeqRaw < lastEventSeq) {
+          lastEventSeq = 0;
+          seenPostEventIds.clear();
+          if (typeof sseGate !== "undefined" && sseGate && typeof sseGate.resetForEpochChange === "function") {
+            sseGate.resetForEpochChange();
+          }
+          const active = findActiveTask();
+          if (active && active.kind === "live") void loadTaskMessages(active);
+          continue;
+        }
+        const list = Array.isArray(res.data.events) ? res.data.events : Array.isArray(res.data) ? res.data : [];
+        let pageMaxSeq = lastEventSeq;
+        for (const ev of list) {
+          if (Number.isInteger(ev?.seq) && ev.seq > pageMaxSeq) pageMaxSeq = ev.seq;
+          handleLiveChatEvent(ev, { advanceCursor: true, batchOpsStatus: true });
+        }
+        applyDiscussionSnapshots(res.data.discussionStates);
+        const pageCursor = res.data.cursor;
+        const latestSeq = res.data.latestSeq ?? res.data.latest_seq;
+        if (Number.isInteger(pageCursor) && pageCursor > lastEventSeq && (list.length > 0 || !Number.isInteger(latestSeq))) {
+          lastEventSeq = pageCursor;
+        } else if (pageMaxSeq > lastEventSeq) {
+          lastEventSeq = pageMaxSeq;
+        }
+        const fellBehind = res.data.fellBehind ?? res.data.fell_behind;
+        if (fellBehind) {
+          void syncWorkbench();
+        }
+        if (!list.length || !Number.isInteger(latestSeq) || lastEventSeq >= latestSeq || lastEventSeq <= prevSeq) {
+          break;
+        }
       }
-      if (!res.ok || !res.data) break;
-      if (res.data.serverEpoch && syncServerEpoch(res.data.serverEpoch)) {
-        continue;
+    } finally {
+      if (pendingOpsStatusRefresh) {
+        pendingOpsStatusRefresh = false;
+        void loadOpsStatus();
       }
-      const latestSeqRaw = res.data.latestSeq ?? res.data.latest_seq;
-      if (Number.isInteger(latestSeqRaw) && latestSeqRaw < lastEventSeq) {
-        lastEventSeq = 0;
-        seenPostEventIds.clear();
-        const active = findActiveTask();
-        if (active && active.kind === "live") void loadTaskMessages(active);
-        continue;
-      }
-      const list = Array.isArray(res.data.events) ? res.data.events : Array.isArray(res.data) ? res.data : [];
-      let pageMaxSeq = lastEventSeq;
-      for (const ev of list) {
-        if (Number.isInteger(ev?.seq) && ev.seq > pageMaxSeq) pageMaxSeq = ev.seq;
-        handleLiveChatEvent(ev, { advanceCursor: true });
-      }
-      applyDiscussionSnapshots(res.data.discussionStates);
-      const pageCursor = res.data.cursor;
-      const latestSeq = res.data.latestSeq ?? res.data.latest_seq;
-      if (Number.isInteger(pageCursor) && pageCursor > lastEventSeq && (list.length > 0 || !Number.isInteger(latestSeq))) {
-        lastEventSeq = pageCursor;
-      } else if (pageMaxSeq > lastEventSeq) {
-        lastEventSeq = pageMaxSeq;
-      }
-      const fellBehind = res.data.fellBehind ?? res.data.fell_behind;
-      if (fellBehind) {
-        void syncWorkbench();
-      }
-      if (!list.length || !Number.isInteger(latestSeq) || lastEventSeq >= latestSeq || lastEventSeq <= prevSeq) {
-        break;
-      }
+      if (eventsMode === "polling") flushSseWatermark();
     }
     if (eventsMode === "polling") {
       eventPollTimer = window.setTimeout(() => void pollEventsOnce(), 3000);
@@ -15705,6 +15863,7 @@
   function startPollingFallback() {
     if (eventsMode === "disabled") return;
     eventsMode = "polling";
+    eventStreamSyncGen += 1;
     renderConnectionBanner();
     stopEventTimers();
     void pollEventsOnce();
@@ -15722,11 +15881,17 @@
       eventSource = null;
     }
     stopEventTimers();
+    eventStreamSyncGen += 1;
+    const syncGen = eventStreamSyncGen;
+    if (typeof sseGate !== "undefined" && sseGate && typeof sseGate.beginSync === "function") {
+      sseGate.beginSync();
+    }
     const url = "/api/events?stream=1" + (lastEventSeq > 0 ? "&since=" + encodeURIComponent(String(lastEventSeq)) : "");
     try {
       const es = new window.EventSource(url);
       eventSource = es;
       es.onopen = () => {
+        if (eventSource !== es) return;
         eventsMode = "sse";
         stopEventTimers();
         renderConnectionBanner();
@@ -15734,7 +15899,12 @@
       const onPayload = (msgEvent) => {
         try {
           const parsed = JSON.parse(msgEvent.data);
-          handleLiveChatEvent(parsed, { advanceCursor: true });
+          const deliver = (ev) => handleLiveChatEvent(ev, { advanceCursor: true });
+          if (typeof sseGate !== "undefined" && sseGate && typeof sseGate.onSseEvent === "function") {
+            sseGate.onSseEvent(parsed, deliver);
+          } else {
+            deliver(parsed);
+          }
         } catch (_) {}
       };
       es.onmessage = onPayload;
@@ -15752,6 +15922,10 @@
       for (const kind of sseEventKinds) {
         es.addEventListener(kind, onPayload);
       }
+      void pollEventsOnce().catch(() => {}).finally(() => {
+        if (syncGen !== eventStreamSyncGen || eventSource !== es) return;
+        flushSseWatermark();
+      });
       es.onerror = () => {
         try { es.close(); } catch {}
         if (eventSource === es) eventSource = null;

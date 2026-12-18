@@ -23,6 +23,8 @@ from time import monotonic
 from typing import Any
 import unicodedata
 
+from teamupd.env_sync import windows_no_window_kwargs
+
 from .attempt_worktree import _git
 
 
@@ -233,6 +235,7 @@ def _check_syntax(repo: Path, command: str, blobs: list[bytes], deadline: float,
             [sys.executable, "-I", "-S", "-B", "-c", _SYNTAX_CHECK, command],
             cwd=repo, input=payload, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             timeout=remaining, check=False,
+            **windows_no_window_kwargs(),
         )
     except subprocess.TimeoutExpired:
         raise VerifyHookError("verify_hook_timeout") from None
@@ -850,6 +853,7 @@ def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
                 stderr=subprocess.DEVNULL,
                 timeout=5,
                 check=False,
+                **windows_no_window_kwargs(),
             )
         except (OSError, subprocess.SubprocessError):
             pass
@@ -1064,6 +1068,7 @@ def _run_bounded_check(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 env=check_env,
+                **windows_no_window_kwargs(),
             )
         except OSError as exc:
             spawn_error = f"{type(exc).__name__}: {exc}"

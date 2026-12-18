@@ -35,6 +35,14 @@ else:
 
 from . import DEFAULT_DATA_ROOT, DEFAULT_PORT, DEPLOYMENT_ID, VERSION
 from .env_sync import sync_login_path
+try:
+    from .env_sync import sanitize_process_env_inplace
+except Exception:
+    sanitize_process_env_inplace = None  # type: ignore[assignment]
+try:
+    from .keep_awake import KeepAwakeController
+except Exception:
+    KeepAwakeController = None  # type: ignore[assignment,misc]
 from .quota_bridge import QuotaAndModelBridge
 from .reloader import record_healthy_release, resolve_git_head_sha, spawn_detached_reloader
 from .runtime import LocalWorktreeRuntime, MicroVMRuntime
@@ -303,6 +311,18 @@ def run_daemon(
     skip_mutex: bool = False,
     skip_session_publish: bool = False,
 ) -> int:
+    sanitizer = sanitize_process_env_inplace
+    if sanitizer is None:
+        try:
+            from . import env_sync as _env_sync_mod
+            sanitizer = getattr(_env_sync_mod, "sanitize_process_env_inplace", None)
+        except Exception:
+            sanitizer = None
+    if callable(sanitizer):
+        try:
+            sanitizer()
+        except Exception:
+            pass
     data_root = Path(data_root).expanduser().resolve()
     repo_root = Path(__file__).resolve().parents[2]
     static_dir = repo_root / "window" / "kimi_vendor"
@@ -315,6 +335,7 @@ def run_daemon(
     httpd: TeamUpHTTPServer | None = None
     sound_notifier: SystemSoundNotifier | None = None
     app: TeamUpApp | None = None
+    keep_awake: Any | None = None
     sighup_pipe: tuple[int, int, threading.Thread] | None = None
     sighup_prev_handler: object = None
     sighup_handler_installed = False
@@ -345,6 +366,20 @@ def run_daemon(
             except OSError:
                 pass
         quota_bridge = QuotaAndModelBridge()
+        keep_awake_cls = KeepAwakeController
+        if keep_awake_cls is None:
+            try:
+                from . import keep_awake as _keep_awake_mod
+                keep_awake_cls = getattr(_keep_awake_mod, "KeepAwakeController", None)
+            except Exception:
+                keep_awake_cls = None
+        if keep_awake_cls is not None:
+            keep_awake_from_env = getattr(keep_awake_cls, "from_env", None)
+            if callable(keep_awake_from_env):
+                try:
+                    keep_awake = keep_awake_from_env()
+                except Exception:
+                    keep_awake = None
         scheduler = DispatchScheduler(
             store=store,
             runtime=runtime,
@@ -352,6 +387,7 @@ def run_daemon(
             quota_bridge=quota_bridge,
             incarnation_id=incarnation_id,
             start_paused=supervised_boot,
+            keep_awake=keep_awake,
         )
         sound_notifier = SystemSoundNotifier.from_env()
         shutting_down = threading.Event()
@@ -448,6 +484,7 @@ def run_daemon(
             drain_reload_handler=_reload_after_drain,
             supervised_boot=supervised_boot,
             on_reload_accept=_on_reload_accept,
+            keep_awake=keep_awake,
         )
         httpd = TeamUpHTTPServer(("127.0.0.1", int(port)), app)
 
@@ -502,6 +539,13 @@ def run_daemon(
             httpd.server_close()
         if sound_notifier is not None:
             sound_notifier.close()
+        if keep_awake is not None:
+            try:
+                close_keep_awake = getattr(keep_awake, "close", None)
+                if callable(close_keep_awake):
+                    close_keep_awake()
+            except Exception:
+                pass
         _close_mutex(mutex)
     return 0
 

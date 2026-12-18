@@ -587,6 +587,30 @@ class SnapshotTests(unittest.TestCase):
             f"Missing live Workbench assets in REQUIRED_SNAPSHOT_FILES: {sorted(p.as_posix() for p in referenced_assets - declared)}",
         )
 
+    def test_v071_runtime_files_are_required_and_staging_imported(self) -> None:
+        required = set(reloader.REQUIRED_SNAPSHOT_FILES)
+        self.assertTrue({
+            Path("src/teamupd/keep_awake.py"),
+            Path("src/teamupd/worker_stream.py"),
+            Path("src/teamupd/store_telemetry.py"),
+            Path("window/kimi_vendor/workbench-sse.js"),
+        }.issubset(required))
+        self.assertTrue({
+            "teamupd.keep_awake",
+            "teamupd.worker_stream",
+            "teamupd.store_telemetry",
+        }.issubset(set(reloader._STAGING_IMPORT_MODULES)))
+
+    def test_git_head_resolution_uses_no_window_creationflags(self) -> None:
+        completed = SimpleNamespace(returncode=0, stdout="abc123def456\n")
+        with patch.object(reloader.subprocess, "run", return_value=completed) as run:
+            self.assertEqual(reloader.resolve_git_head_sha(self.repo), "abc123def456")
+        flags = run.call_args.kwargs["creationflags"]
+        if os.name == "nt":
+            self.assertTrue(flags & 0x08000000)
+        else:
+            self.assertEqual(flags, 0)
+
     def test_promoted_snapshot_rejects_missing_transitive_dependencies(self) -> None:
         state = reloader.record_healthy_release(
             self.data, self.repo, version="1", deployment_id="d", commit_sha="abc"

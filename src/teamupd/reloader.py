@@ -45,6 +45,7 @@ REQUIRED_SNAPSHOT_FILES = (
     Path("src/teamupd/daemon.py"),
     Path("src/teamupd/env_sync.py"),
     Path("src/teamupd/kimi_auth.py"),
+    Path("src/teamupd/keep_awake.py"),
     Path("src/teamupd/quota_bridge.py"),
     Path("src/teamupd/reloader.py"),
     Path("src/teamupd/review_committee.py"),
@@ -53,7 +54,9 @@ REQUIRED_SNAPSHOT_FILES = (
     Path("src/teamupd/server.py"),
     Path("src/teamupd/sound_notify.py"),
     Path("src/teamupd/store.py"),
+    Path("src/teamupd/store_telemetry.py"),
     Path("src/teamupd/telemetry.py"),
+    Path("src/teamupd/worker_stream.py"),
     Path("src/teamupd/workers.py"),
     Path("src/trisession/__init__.py"),
     Path("src/trisession/attempt_worktree.py"),
@@ -78,6 +81,7 @@ REQUIRED_SNAPSHOT_FILES = (
     Path("window/kimi_vendor/public-projection.js"),
     Path("window/kimi_vendor/dsh-adapter.js"),
     Path("window/kimi_vendor/app.js"),
+    Path("window/kimi_vendor/workbench-sse.js"),
     Path("window/kimi_vendor/workbench.js"),
     Path("manifest.json"),
 )
@@ -91,6 +95,9 @@ _STAGING_IMPORT_MODULES = (
     "teamupd.store",
     "teamupd.runtime",
     "teamupd.env_sync",
+    "teamupd.keep_awake",
+    "teamupd.worker_stream",
+    "teamupd.store_telemetry",
     "teamupd.quota_bridge",
     "teamupd.sound_notify",
 )
@@ -354,6 +361,7 @@ def resolve_git_head_sha(repo_root: Path) -> str:
             capture_output=True,
             text=True,
             timeout=3.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
             check=False,
         )
         if result.returncode != 0:

@@ -7,6 +7,7 @@ and `scripts/teamup_cli.py` on `127.0.0.1:8766`.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import copy
 import hashlib
 import hmac
 from http import HTTPStatus
@@ -74,6 +75,51 @@ _DRAIN_ERROR_MESSAGES = {
     "reload_already_in_progress": "正在原地换版重启，无法取消排空",
 }
 _MAX_DRAIN_REASON_CHARS = 160
+_IDEMPOTENCY_TTL_SEC = 60.0
+_IDEMPOTENCY_MAX_ENTRIES = 256
+_IDEMPOTENCY_WAIT_TIMEOUT_SEC = 2.0
+
+
+def _idempotency_token(body: dict[str, Any], *keys: str) -> str:
+    if not isinstance(body, dict):
+        return ""
+    for key in keys:
+        raw = body.get(key)
+        if raw is None or isinstance(raw, (dict, list, bool)):
+            continue
+        text = str(raw).strip()
+        if text:
+            return text
+    return ""
+
+
+def _canonical_idempotency_fingerprint(
+    *,
+    action: str,
+    task_ref: str = "",
+    card_id: str = "",
+    expected_dispatch_id: str = "",
+    client_request_id: str = "",
+    extra: dict[str, Any] | None = None,
+) -> str:
+    payload: dict[str, Any] = {
+        "action": str(action or "").strip().lower(),
+        "task_ref": str(task_ref or "").strip(),
+        "card_id": str(card_id or "").strip(),
+        "expected_dispatch_id": str(expected_dispatch_id or "").strip(),
+        "clientRequestId": str(client_request_id or "").strip(),
+    }
+    if extra:
+        for key in sorted(extra):
+            value = extra[key]
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple)):
+                payload[str(key)] = [str(item) for item in value]
+            else:
+                payload[str(key)] = str(value)
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _parse_client_discussion_state(raw: object) -> dict[str, Any] | None:
@@ -178,6 +224,7 @@ class TeamUpApp:
         drain_reload_handler: Callable[[dict], Any] | None = None,
         supervised_boot: bool = False,
         on_reload_accept: Callable[[], str | None] | None = None,
+        keep_awake: Any | None = None,
     ) -> None:
         self.store = store
         self.runtime = runtime
@@ -198,6 +245,7 @@ class TeamUpApp:
         self.server_epoch = f"ep-{os.getpid()}-{uuid.uuid4().hex[:12]}"
         self.broadcaster = EventBroadcaster()
         self.sound_notifier = sound_notifier
+        self.keep_awake = keep_awake if keep_awake is not None else getattr(scheduler, "_keep_awake", None)
         self.store._on_event = self._on_store_event
         self.store._on_live_progress = self.broadcaster.notify_live_progress
         self.enable_local_lead_cli = bool(enable_local_lead_cli)
@@ -238,6 +286,123 @@ class TeamUpApp:
         self._deferred_post_send: Callable[[], None] | None = None
         self._upgrade_state = "idle"
         self._upgrade_reason = ""
+        self._idempotency_lock = threading.Lock()
+        self._idempotency_entries: dict[str, dict[str, Any]] = {}
+
+    def build_idempotency_fingerprint(
+        self,
+        *,
+        action: str,
+        task_ref: str = "",
+        card_id: str = "",
+        expected_dispatch_id: str = "",
+        client_request_id: str = "",
+        extra: dict[str, Any] | None = None,
+    ) -> str:
+        return _canonical_idempotency_fingerprint(
+            action=action,
+            task_ref=task_ref,
+            card_id=card_id,
+            expected_dispatch_id=expected_dispatch_id,
+            client_request_id=client_request_id,
+            extra=extra,
+        )
+
+    def _prune_idempotency_locked(self, now: float) -> None:
+        entries = self._idempotency_entries
+        now_wall = time.time()
+        expired = [
+            key
+            for key, entry in entries.items()
+            if (
+                now - float(entry.get("created", now)) >= _IDEMPOTENCY_TTL_SEC
+                or now_wall - float(entry.get("createdWall", now_wall)) >= _IDEMPOTENCY_TTL_SEC
+            )
+        ]
+        for key in expired:
+            entries.pop(key, None)
+
+    def _evict_idempotency_locked(self) -> None:
+        entries = self._idempotency_entries
+        while len(entries) >= _IDEMPOTENCY_MAX_ENTRIES:
+            oldest_key = min(entries, key=lambda key: float(entries[key].get("created", 0.0)))
+            entries.pop(oldest_key, None)
+
+    def execute_idempotent_write(
+        self,
+        fingerprint: str,
+        operation: Callable[[], tuple[int, dict[str, Any]]],
+    ) -> tuple[int, dict[str, Any], bool]:
+        """Coalesce concurrent/short-window duplicate write actions by canonical input fingerprint."""
+        now = time.monotonic()
+        owner = False
+        entry: dict[str, Any]
+        with self._idempotency_lock:
+            self._prune_idempotency_locked(now)
+            existing = self._idempotency_entries.get(fingerprint)
+            if existing is not None:
+                if existing.get("done"):
+                    payload = copy.deepcopy(existing.get("payload") or {})
+                    return int(existing.get("status") or 200), payload, True
+                entry = existing
+            else:
+                self._evict_idempotency_locked()
+                entry = {
+                    "created": now,
+                    "createdWall": time.time(),
+                    "done": False,
+                    "event": threading.Event(),
+                    "status": 0,
+                    "payload": None,
+                    "error": None,
+                }
+                self._idempotency_entries[fingerprint] = entry
+                owner = True
+        if owner:
+            try:
+                status, payload = operation()
+            except BaseException as exc:
+                with self._idempotency_lock:
+                    entry["error"] = exc
+                    entry["done"] = True
+                    if self._idempotency_entries.get(fingerprint) is entry:
+                        self._idempotency_entries.pop(fingerprint, None)
+                entry["event"].set()
+                raise
+            status_int = int(status)
+            result_payload = payload if isinstance(payload, dict) else {"ok": False, "result": payload}
+            with self._idempotency_lock:
+                entry["status"] = status_int
+                entry["payload"] = copy.deepcopy(result_payload)
+                entry["done"] = True
+                if not (status_int == 200 and result_payload.get("ok") is not False):
+                    if self._idempotency_entries.get(fingerprint) is entry:
+                        self._idempotency_entries.pop(fingerprint, None)
+            entry["event"].set()
+            return status_int, result_payload, False
+
+        entry["event"].wait(timeout=_IDEMPOTENCY_WAIT_TIMEOUT_SEC)
+        with self._idempotency_lock:
+            if entry.get("done"):
+                stored_error = entry.get("error")
+                if stored_error is None:
+                    return int(entry.get("status") or 200), copy.deepcopy(entry.get("payload") or {}), True
+            else:
+                stored_error = None
+        if stored_error is not None:
+            if isinstance(stored_error, StoreError):
+                raise StoreError(
+                    stored_error.code,
+                    stored_error.message,
+                    status=stored_error.status,
+                    details=dict(stored_error.details or {}),
+                )
+            raise stored_error
+        # Fallback for nested/blocked duplicates: execute directly rather than deadlocking the caller.
+        status, payload = operation()
+        status_int = int(status)
+        result_payload = payload if isinstance(payload, dict) else {"ok": False, "result": payload}
+        return status_int, result_payload, False
 
     def set_snapshot_error(self, err: str) -> None:
         with self._drain_reload_lock:
@@ -714,6 +879,60 @@ class TeamUpApp:
                 out[role] = entry
         return out
 
+    def _keep_awake_capability(self) -> dict[str, Any]:
+        controller = getattr(self, "keep_awake", None)
+        if controller is None:
+            return {
+                "wired": False,
+                "active": False,
+                "enabled": False,
+                "supported": os.name == "nt",
+            }
+        info: dict[str, Any] = {
+            "wired": True,
+            "supported": True,
+        }
+        for method_name in ("status", "capability_status", "snapshot", "state"):
+            raw_attr = getattr(controller, method_name, None)
+            raw = None
+            if isinstance(raw_attr, dict):
+                raw = raw_attr
+            elif callable(raw_attr):
+                try:
+                    raw = raw_attr()
+                except Exception:
+                    raw = None
+            if isinstance(raw, dict):
+                for key, value in raw.items():
+                    if not isinstance(key, str):
+                        continue
+                    if isinstance(value, (str, int, float, bool, list, dict)) or value is None:
+                        info[key] = value
+                break
+        if not isinstance(info.get("active"), bool):
+            active_attr = getattr(controller, "active", None)
+            if isinstance(active_attr, bool):
+                info["active"] = active_attr
+            else:
+                is_active_attr = getattr(controller, "is_active", None)
+                if isinstance(is_active_attr, bool):
+                    info["active"] = is_active_attr
+                elif callable(is_active_attr):
+                    try:
+                        active_val = is_active_attr()
+                    except Exception:
+                        active_val = None
+                    if isinstance(active_val, bool):
+                        info["active"] = active_val
+        info["active"] = bool(info.get("active", False))
+        if not isinstance(info.get("enabled"), bool):
+            enabled_attr = getattr(controller, "enabled", None)
+            info["enabled"] = bool(enabled_attr) if isinstance(enabled_attr, bool) else info["active"]
+        else:
+            info["enabled"] = bool(info.get("enabled"))
+        info["wired"] = True
+        return info
+
     def build_status_card(self, *, for_cli: bool = False) -> dict[str, Any]:
         clis = self.scheduler.clis()
         try:
@@ -923,6 +1142,7 @@ class TeamUpApp:
                     "rollbackActive": bool(self.rollback_active),
                     "pathSync": dict(self.path_sync_info),
                 },
+                "keepAwake": self._keep_awake_capability(),
             },
             "lockHolders": [],
             "activeTasks": active_tasks,
@@ -2315,39 +2535,53 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         parsed_cids.append(cid_s)
                 req_cids = parsed_cids
             exclude_prev = (body.get("exclude_previous_role") is True) or (body.get("excludePreviousRole") is True)
-            updated, pids, cancelled_ids, reworked = self.app.store.rework_cards_from_review(
-                task_ref,
-                requested_card_ids=req_cids,
-                expected_review_id=exp_review_id,
-                expected_review_fingerprint=exp_fp,
-                require_review_identity=True,
-                exclude_previous_role=exclude_prev,
-                drain_orphan=drain_orphaned_dispatch_process,
+            rework_fp = self.app.build_idempotency_fingerprint(
+                action="rework",
+                task_ref=task_ref,
+                card_id=",".join(sorted(req_cids)) if req_cids else _idempotency_token(body, "card_id", "cardId"),
+                expected_dispatch_id=_idempotency_token(
+                    body, "expected_dispatch_id", "expectedDispatchId", "dispatch_id", "dispatchId"
+                ),
+                client_request_id=_idempotency_token(body, "clientRequestId", "client_request_id"),
+                extra={
+                    "expected_review_id": exp_review_id,
+                    "expected_diff_fingerprint": exp_fp,
+                    "exclude_previous_role": exclude_prev,
+                },
             )
-            self.app.scheduler.mark_cancelled(cancelled_ids)
-            ok_drained, _ = self.app.store.drain_dispatches(
-                cancelled_ids,
-                drain_orphan=drain_orphaned_dispatch_process,
-            )
-            if not ok_drained:
-                self._send_json(
-                    {
+
+            def _do_rework() -> tuple[int, dict[str, Any]]:
+                updated, pids, cancelled_ids, reworked = self.app.store.rework_cards_from_review(
+                    task_ref,
+                    requested_card_ids=req_cids,
+                    expected_review_id=exp_review_id,
+                    expected_review_fingerprint=exp_fp,
+                    require_review_identity=True,
+                    exclude_previous_role=exclude_prev,
+                    drain_orphan=drain_orphaned_dispatch_process,
+                )
+                self.app.scheduler.mark_cancelled(cancelled_ids)
+                ok_drained, _ = self.app.store.drain_dispatches(
+                    cancelled_ids,
+                    drain_orphan=drain_orphaned_dispatch_process,
+                )
+                if not ok_drained:
+                    return 409, {
                         "ok": False,
                         "code": "orphan_process_drain_unverified",
                         "message": "旧执行进程组排空尚未核实，已阻断返工派发，请先确认旧进程已退出。",
-                    },
-                    status=409,
-                    close=is_cli,
-                )
-                return
-            self.app.scheduler.wake()
-            self._send_json({
-                "ok": True,
-                "taskRef": updated["taskRef"],
-                "reworkedCards": reworked,
-                "state": updated["status"],
-                "task": updated,
-            }, close=is_cli)
+                    }
+                self.app.scheduler.wake()
+                return 200, {
+                    "ok": True,
+                    "taskRef": updated["taskRef"],
+                    "reworkedCards": reworked,
+                    "state": updated["status"],
+                    "task": updated,
+                }
+
+            rework_status, rework_payload, _ = self.app.execute_idempotent_write(rework_fp, _do_rework)
+            self._send_json(rework_payload, status=rework_status, close=is_cli)
             return
 
         if path == "/api/telemetry/event":
@@ -2366,22 +2600,36 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if is_cli and action in ("delete", "move"):
                 raise StoreError("cli_access_denied", "CLI 不允许执行删除/移动操作", status=403)
             if action == "cancel":
-                detail, pids, cancelled_ids = self.app.store.cancel_run(
-                    ref,
-                    runtime=self.app.runtime,
-                    reason=str(body.get("reason") or "task_cancelled"),
-                    prune=False,
+                cancel_fp = self.app.build_idempotency_fingerprint(
+                    action="cancel",
+                    task_ref=ref,
+                    card_id=_idempotency_token(body, "card_id", "cardId"),
+                    expected_dispatch_id=_idempotency_token(
+                        body, "expected_dispatch_id", "expectedDispatchId", "dispatch_id", "dispatchId"
+                    ),
+                    client_request_id=_idempotency_token(body, "clientRequestId", "client_request_id"),
                 )
-                self.app.scheduler.mark_cancelled(cancelled_ids)
-                self.app.store.drain_dispatches(
-                    cancelled_ids,
-                    drain_orphan=drain_orphaned_dispatch_process,
-                )
-                self.app.store.prune_terminal_worktrees(self.app.runtime, detail["taskRef"])
-                resp = {"ok": True, "state": "cancelled", "taskRef": detail["taskRef"]}
-                if ref.startswith("start-"):
-                    resp["requestId"] = ref
-                self._send_json(resp, close=is_cli)
+
+                def _do_cancel() -> tuple[int, dict[str, Any]]:
+                    detail, pids, cancelled_ids = self.app.store.cancel_run(
+                        ref,
+                        runtime=self.app.runtime,
+                        reason=str(body.get("reason") or "task_cancelled"),
+                        prune=False,
+                    )
+                    self.app.scheduler.mark_cancelled(cancelled_ids)
+                    self.app.store.drain_dispatches(
+                        cancelled_ids,
+                        drain_orphan=drain_orphaned_dispatch_process,
+                    )
+                    self.app.store.prune_terminal_worktrees(self.app.runtime, detail["taskRef"])
+                    resp = {"ok": True, "state": "cancelled", "taskRef": detail["taskRef"]}
+                    if ref.startswith("start-"):
+                        resp["requestId"] = ref
+                    return 200, resp
+
+                cancel_status, cancel_payload, _ = self.app.execute_idempotent_write(cancel_fp, _do_cancel)
+                self._send_json(cancel_payload, status=cancel_status, close=is_cli)
                 return
             if action == "approve":
                 detail = self.app.store.approve_run(ref)
@@ -2390,30 +2638,40 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 return
             if action == "retry_card":
                 cid = str(body.get("card_id") or body.get("cardId") or "")
-                detail, pids, cancelled_ids = self.app.store.retry_card(
-                    ref,
+                retry_fp = self.app.build_idempotency_fingerprint(
+                    action="retry",
+                    task_ref=ref,
                     card_id=cid,
-                    exclude_role=str(body.get("exclude_role") or ""),
-                    drain_orphan=drain_orphaned_dispatch_process,
+                    expected_dispatch_id=_idempotency_token(
+                        body, "expected_dispatch_id", "expectedDispatchId", "dispatch_id", "dispatchId"
+                    ),
+                    client_request_id=_idempotency_token(body, "clientRequestId", "client_request_id"),
+                    extra={"exclude_role": str(body.get("exclude_role") or "")},
                 )
-                self.app.scheduler.mark_cancelled(cancelled_ids)
-                ok_drained, _ = self.app.store.drain_dispatches(
-                    cancelled_ids,
-                    drain_orphan=drain_orphaned_dispatch_process,
-                )
-                if not ok_drained:
-                    self._send_json(
-                        {
+
+                def _do_retry() -> tuple[int, dict[str, Any]]:
+                    detail, pids, cancelled_ids = self.app.store.retry_card(
+                        ref,
+                        card_id=cid,
+                        exclude_role=str(body.get("exclude_role") or ""),
+                        drain_orphan=drain_orphaned_dispatch_process,
+                    )
+                    self.app.scheduler.mark_cancelled(cancelled_ids)
+                    ok_drained, _ = self.app.store.drain_dispatches(
+                        cancelled_ids,
+                        drain_orphan=drain_orphaned_dispatch_process,
+                    )
+                    if not ok_drained:
+                        return 409, {
                             "ok": False,
                             "code": "orphan_process_drain_unverified",
                             "message": f"卡片 {cid} 的旧执行进程组排空尚未核实，已阻断重派，请先确认旧进程已退出。",
-                        },
-                        status=409,
-                        close=is_cli,
-                    )
-                    return
-                self.app.scheduler.wake()
-                self._send_json({"ok": True, "state": "queued", "taskRef": detail["taskRef"], "cardId": cid}, close=is_cli)
+                        }
+                    self.app.scheduler.wake()
+                    return 200, {"ok": True, "state": "queued", "taskRef": detail["taskRef"], "cardId": cid}
+
+                retry_status, retry_payload, _ = self.app.execute_idempotent_write(retry_fp, _do_retry)
+                self._send_json(retry_payload, status=retry_status, close=is_cli)
                 return
             if action == "accept":
                 override_review = (body.get("override_review_blocker") is True) or (body.get("overrideReviewBlocker") is True)

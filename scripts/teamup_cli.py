@@ -484,6 +484,7 @@ class Workbench:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=45,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 check=False,
             )
             return res.returncode == 0

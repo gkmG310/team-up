@@ -31,6 +31,8 @@ from trisession.headless_job import JobLaunchUnstarted, run_headless_process
 from trisession.readable_diff import redact_secrets_only
 from trisession.repo_map import build_repo_map_base, build_repo_map_base_from_paths, build_repo_map_focus
 
+from .env_sync import windows_no_window_kwargs
+
 ALLOWED_VERIFY_EXECUTABLES = frozenset((
     "python", "python.exe", "python3", "pytest", "pytest.exe",
     "node", "node.exe", "npm", "npm.cmd", "pnpm", "pnpm.cmd", "yarn", "yarn.cmd",
@@ -157,6 +159,7 @@ def _run_git(cwd: Path, *args: str, check: bool = True, timeout: float = 60.0) -
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
+        **windows_no_window_kwargs(),
     )
     if check and proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args[:2])} failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:400]}")
@@ -171,6 +174,7 @@ def _run_git_bytes(cwd: Path, *args: str, check: bool = True, timeout: float = 6
         env=env,
         capture_output=True,
         timeout=timeout,
+        **windows_no_window_kwargs(),
     )
     if check and proc.returncode != 0:
         err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()[:400]
@@ -655,6 +659,7 @@ class LocalWorktreeRuntime:
             proc = subprocess.run(
                 ["cmd.exe", "/c", "mklink", "/J", str(dst), str(src)],
                 capture_output=True, timeout=15,
+                **windows_no_window_kwargs(),
             )
             return proc.returncode == 0
         try:

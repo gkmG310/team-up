@@ -1,0 +1,491 @@
+from __future__ import annotations
+
+import argparse
+import ast
+from html.parser import HTMLParser
+import io
+from pathlib import Path
+import re
+import tokenize
+from urllib.parse import unquote, urlsplit
+
+
+ROOT = Path(__file__).resolve().parents[1]
+_MARKDOWN_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+_REFERENCE_LINK_RE = re.compile(r"^\s*\[[^\]]+\]:\s*(\S+)")
+_HTML_LINK_RE = re.compile(r"\b(?:href|src)\s*=\s*([\"'])(.*?)\1", re.IGNORECASE)
+_VERSION_RE = r"(\d+\.\d+\.\d+)"
+_BADGE_RE = re.compile(r"img\.shields\.io/badge/version-v" + _VERSION_RE + r"(?:-|\b)", re.IGNORECASE)
+_BASELINE_RE = re.compile(r"(?:baseline|基线)[^\n]*?\bv" + _VERSION_RE + r"\b", re.IGNORECASE)
+_WAVE_COMMENT_RE = re.compile(
+    r"^#\s*(?:(?:wave|batch)\s+\d+(?:\.\d+)?|step\s+\d+\.\d+)\s*:",
+    re.IGNORECASE,
+)
+_POSIX_ONLY_FUNCTIONS = frozenset({
+    ("src/teamupd/keep_awake.py", "_macos_on_ac_power"),
+    ("src/teamupd/scheduler.py", "_posix_group_inspect"),
+    ("src/trisession/headless_job.py", "_run_headless_process_posix"),
+})
+
+
+def _read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8-sig")
+
+
+def _relative(root: Path, path: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return path.as_posix()
+
+
+def _issue(root: Path, path: Path, line: int, check: str, detail: str) -> str:
+    return f"{_relative(root, path)}:{max(1, line)}: {check}: {detail}"
+
+
+def _outside_fences(text: str) -> list[str]:
+    visible: list[str] = []
+    fence: tuple[str, int] | None = None
+    for line in text.splitlines():
+        match = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if match:
+            marker = match.group(1)
+            if fence is None:
+                fence = (marker[0], len(marker))
+            elif marker[0] == fence[0] and len(marker) >= fence[1]:
+                fence = None
+            visible.append("")
+            continue
+        visible.append(line if fence is None else "")
+    return visible
+
+
+def _markdown_destination(raw: str) -> str:
+    value = raw.strip()
+    if value.startswith("<"):
+        end = value.find(">")
+        return value[1:end].strip() if end >= 0 else ""
+    match = re.match(r"([^\s]+)(?:\s+|$)", value)
+    return match.group(1) if match else ""
+
+
+def check_document_links(root: Path) -> list[str]:
+    violations: list[str] = []
+    documents = [root / "README.md", root / "README.en.md"]
+    documents.extend(sorted((root / "docs").glob("*.md")))
+    for document in documents:
+        if not document.is_file():
+            violations.append(_issue(root, document, 1, "document-links", "document is missing"))
+            continue
+        try:
+            lines = _outside_fences(_read_text(document))
+        except (OSError, UnicodeError) as exc:
+            violations.append(_issue(root, document, 1, "document-links", f"unreadable document: {exc}"))
+            continue
+        for line_number, line in enumerate(lines, 1):
+            raw_targets = [match.group(1) for match in _MARKDOWN_LINK_RE.finditer(line)]
+            raw_targets.extend(match.group(2) for match in _HTML_LINK_RE.finditer(line))
+            reference = _REFERENCE_LINK_RE.match(line)
+            if reference:
+                raw_targets.append(reference.group(1))
+            for raw_target in raw_targets:
+                target = _markdown_destination(raw_target)
+                if not target or target.startswith("#"):
+                    continue
+                parsed = urlsplit(target)
+                if parsed.scheme or parsed.netloc or not parsed.path or parsed.path.startswith("/"):
+                    continue
+                local_path = unquote(parsed.path)
+                destination = document.parent / local_path
+                if not destination.is_file():
+                    violations.append(
+                        _issue(root, document, line_number, "document-links", f"missing target: {local_path}")
+                    )
+    return violations
+
+
+def _version_from_init(root: Path) -> tuple[str, list[str]]:
+    path = root / "src" / "teamupd" / "__init__.py"
+    try:
+        tree = ast.parse(_read_text(path), filename=str(path))
+    except (OSError, UnicodeError, SyntaxError) as exc:
+        return "", [_issue(root, path, getattr(exc, "lineno", 1), "readme-version", f"cannot read VERSION: {exc}")]
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "VERSION" for target in node.targets):
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                return node.value.value, []
+            break
+    return "", [_issue(root, path, getattr(node, "lineno", 1), "readme-version", "VERSION must be a string constant")]
+
+
+def check_readme_versions(root: Path) -> list[str]:
+    version, violations = _version_from_init(root)
+    if not version:
+        return violations
+    for name in ("README.md", "README.en.md"):
+        path = root / name
+        try:
+            text = _read_text(path)
+        except (OSError, UnicodeError) as exc:
+            violations.append(_issue(root, path, 1, "readme-version", f"unreadable README: {exc}"))
+            continue
+        lines = text.splitlines()
+        badges = [(number, match.group(1)) for number, line in enumerate(lines, 1) for match in _BADGE_RE.finditer(line)]
+        baselines = [(number, match.group(1)) for number, line in enumerate(lines, 1) for match in _BASELINE_RE.finditer(line)]
+        if not badges:
+            violations.append(_issue(root, path, 1, "readme-version", "version badge is missing"))
+        if not baselines:
+            violations.append(_issue(root, path, 1, "readme-version", "baseline version is missing"))
+        for line_number, actual in (*badges, *baselines):
+            if actual != version:
+                violations.append(
+                    _issue(root, path, line_number, "readme-version", f"expected {version}, found {actual}")
+                )
+    return violations
+
+
+def check_process_documents(root: Path) -> list[str]:
+    violations: list[str] = []
+    for directory in (root, root / "docs"):
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.iterdir()):
+            if not path.is_file():
+                continue
+            name = path.name
+            lower = name.lower()
+            upper = name.upper()
+            rejected = (
+                lower.startswith(("tmp_", "scratch_"))
+                or upper.endswith("_DRAFT.MD")
+                or (upper.startswith("HANDOFF-") and upper.endswith(".MD"))
+            )
+            if rejected:
+                violations.append(_issue(root, path, 1, "process-document", "unowned temporary or draft document"))
+    return violations
+
+
+def _python_files(root: Path) -> list[Path]:
+    files = list((root / "src").rglob("*.py")) if (root / "src").is_dir() else []
+    scripts = root / "scripts"
+    if scripts.is_dir():
+        files.extend(path for path in scripts.rglob("*") if path.is_file() and path.suffix in {".py", ".pyw"})
+    return sorted(set(files))
+
+
+def check_ai_wave_comments(root: Path) -> list[str]:
+    violations: list[str] = []
+    for path in _python_files(root):
+        try:
+            with path.open("r", encoding="utf-8-sig") as handle:
+                tokens = tokenize.generate_tokens(handle.readline)
+                for token in tokens:
+                    if token.type == tokenize.COMMENT and _WAVE_COMMENT_RE.match(token.string):
+                        violations.append(
+                            _issue(root, path, token.start[0], "ai-wave-comment", "remove construction-wave numbering")
+                        )
+        except (OSError, UnicodeError, SyntaxError, tokenize.TokenError) as exc:
+            violations.append(_issue(root, path, 1, "ai-wave-comment", f"cannot tokenize Python source: {exc}"))
+    return violations
+
+
+def _expression_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        parent = _expression_name(node.value)
+        return f"{parent}.{node.attr}" if parent else ""
+    if isinstance(node, ast.Call):
+        return _expression_name(node.func)
+    return ""
+
+
+def _platform_comparison(test: ast.AST) -> tuple[str, str, str] | None:
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+        return None
+    if not isinstance(test.ops[0], (ast.Eq, ast.NotEq)):
+        return None
+    left = _expression_name(test.left)
+    right_node = test.comparators[0]
+    if not isinstance(right_node, ast.Constant) or not isinstance(right_node.value, str):
+        return None
+    if left not in {"os.name", "sys.platform", "platform", "platform.system"}:
+        return None
+    operator = "==" if isinstance(test.ops[0], ast.Eq) else "!="
+    return left, operator, right_node.value
+
+
+def _posix_branch(parents: list[ast.AST]) -> bool:
+    for child, parent in zip(parents, parents[1:]):
+        if not isinstance(parent, ast.If):
+            continue
+        comparison = _platform_comparison(parent.test)
+        if comparison is None:
+            continue
+        name, operator, value = comparison
+        in_body = any(child is item for item in parent.body)
+        in_else = any(child is item for item in parent.orelse)
+        if not in_body and not in_else:
+            continue
+        posix_values = {"posix", "darwin", "linux"} if name != "os.name" else {"posix"}
+        windows_values = {"nt", "win32", "Windows", "windows"}
+        if value in windows_values:
+            if (operator == "!=" and in_body) or (operator == "==" and in_else):
+                return True
+        if value in posix_values:
+            if (operator == "==" and in_body) or (operator == "!=" and in_else):
+                return True
+    return False
+
+
+def _has_no_window_options(call: ast.Call) -> bool:
+    for keyword in call.keywords:
+        if keyword.arg == "creationflags":
+            return True
+        if keyword.arg is not None:
+            continue
+        value = keyword.value
+        if isinstance(value, ast.Call) and _expression_name(value.func).endswith("windows_no_window_kwargs"):
+            return True
+        if isinstance(value, ast.Name) and (value.id == "options" or value.id.endswith("_options")):
+            return True
+    return False
+
+
+def check_windows_subprocess(root: Path) -> list[str]:
+    violations: list[str] = []
+    for path in _python_files(root):
+        try:
+            tree = ast.parse(_read_text(path), filename=str(path))
+        except (OSError, UnicodeError, SyntaxError) as exc:
+            violations.append(
+                _issue(root, path, getattr(exc, "lineno", 1), "windows-subprocess", f"cannot parse Python source: {exc}")
+            )
+            continue
+        parents: dict[ast.AST, ast.AST] = {}
+        functions: dict[ast.AST, str] = {}
+
+        def index(node: ast.AST, function: str = "") -> None:
+            current = node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else function
+            functions[node] = current
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+                index(child, current)
+
+        index(tree)
+        relative = _relative(root, path)
+        for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+            if _expression_name(call.func) not in {"subprocess.Popen", "subprocess.run"}:
+                continue
+            if _has_no_window_options(call):
+                continue
+            lineage: list[ast.AST] = []
+            current: ast.AST = call
+            while current in parents:
+                lineage.append(current)
+                current = parents[current]
+            if _posix_branch(lineage) or (relative, functions.get(call, "")) in _POSIX_ONLY_FUNCTIONS:
+                continue
+            violations.append(
+                _issue(root, path, call.lineno, "windows-subprocess", "pass creationflags or no-window options")
+            )
+    return violations
+
+
+def _module_path(root: Path, module: str) -> Path | None:
+    if not module or not module.startswith(("teamupd", "trisession")):
+        return None
+    base = root / "src" / Path(*module.split("."))
+    if base.is_dir():
+        return base / "__init__.py"
+    return base.with_suffix(".py")
+
+
+def _module_name(root: Path, path: Path) -> str:
+    relative = path.relative_to(root / "src").with_suffix("")
+    parts = list(relative.parts)
+    if parts[-1] == "__init__":
+        parts.pop()
+    return ".".join(parts)
+
+
+def _imported_modules(root: Path, path: Path, tree: ast.AST) -> list[tuple[str, int]]:
+    current = _module_name(root, path)
+    package = current if path.name == "__init__.py" else current.rpartition(".")[0]
+    imports: list[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.extend((alias.name, node.lineno) for alias in node.names)
+            continue
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        if node.level:
+            parts = package.split(".") if package else []
+            keep = max(0, len(parts) - node.level + 1)
+            base_parts = parts[:keep]
+            if node.module:
+                base_parts.extend(node.module.split("."))
+            base = ".".join(base_parts)
+        else:
+            base = node.module or ""
+        if base:
+            imports.append((base, node.lineno))
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            candidate = f"{base}.{alias.name}" if base else alias.name
+            candidate_path = _module_path(root, candidate)
+            if candidate_path is not None and candidate_path.is_file():
+                imports.append((candidate, node.lineno))
+    return imports
+
+
+def _required_snapshot_files(root: Path) -> tuple[dict[str, int], list[str]]:
+    path = root / "src" / "teamupd" / "reloader.py"
+    try:
+        tree = ast.parse(_read_text(path), filename=str(path))
+    except (OSError, UnicodeError, SyntaxError) as exc:
+        return {}, [_issue(root, path, getattr(exc, "lineno", 1), "snapshot-dependencies", f"cannot read reloader: {exc}")]
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or not any(
+            isinstance(target, ast.Name) and target.id == "REQUIRED_SNAPSHOT_FILES" for target in node.targets
+        ):
+            continue
+        if not isinstance(node.value, (ast.Tuple, ast.List, ast.Set)):
+            break
+        required: dict[str, int] = {}
+        violations: list[str] = []
+        for item in node.value.elts:
+            if (
+                isinstance(item, ast.Call)
+                and isinstance(item.func, ast.Name)
+                and item.func.id == "Path"
+                and len(item.args) == 1
+                and isinstance(item.args[0], ast.Constant)
+                and isinstance(item.args[0].value, str)
+            ):
+                required[Path(item.args[0].value).as_posix()] = item.lineno
+            else:
+                violations.append(
+                    _issue(root, path, item.lineno, "snapshot-dependencies", "required paths must be literal Path values")
+                )
+        return required, violations
+    return {}, [_issue(root, path, 1, "snapshot-dependencies", "REQUIRED_SNAPSHOT_FILES is missing")]
+
+
+class _AssetParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.assets: list[tuple[str, int]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        for key, value in attrs:
+            if key.lower() in {"src", "href"} and value:
+                self.assets.append((value, self.getpos()[0]))
+
+
+def _workbench_assets(root: Path) -> tuple[set[str], list[str]]:
+    index = root / "window" / "kimi_vendor" / "index.html"
+    assets = {"window/kimi_vendor/index.html"}
+    violations: list[str] = []
+    try:
+        parser = _AssetParser()
+        parser.feed(_read_text(index))
+    except (OSError, UnicodeError) as exc:
+        return assets, [_issue(root, index, 1, "snapshot-dependencies", f"cannot parse Workbench HTML: {exc}")]
+    for raw, line in parser.assets:
+        if raw == "window-status.js":
+            raw = "workbench.js"
+        parsed = urlsplit(raw)
+        if parsed.path == "snapshot.js":
+            continue
+        if parsed.scheme or parsed.netloc or not parsed.path or parsed.path.startswith(("/", "#")):
+            continue
+        relative = (Path("window/kimi_vendor") / unquote(parsed.path)).as_posix()
+        assets.add(relative)
+        if not (root / relative).is_file():
+            violations.append(_issue(root, index, line, "snapshot-dependencies", f"missing Workbench asset: {relative}"))
+    return assets, violations
+
+
+def check_snapshot_dependencies(root: Path) -> list[str]:
+    required, violations = _required_snapshot_files(root)
+    needed: set[str] = set()
+    pending = [root / "src" / "teamupd" / "__main__.py", root / "src" / "teamupd" / "reloader.py"]
+    visited: set[Path] = set()
+    while pending:
+        path = pending.pop()
+        if path in visited:
+            continue
+        visited.add(path)
+        relative = _relative(root, path)
+        needed.add(relative)
+        try:
+            tree = ast.parse(_read_text(path), filename=str(path))
+        except (OSError, UnicodeError, SyntaxError) as exc:
+            violations.append(
+                _issue(root, path, getattr(exc, "lineno", 1), "snapshot-dependencies", f"missing or invalid dependency: {exc}")
+            )
+            continue
+        for module, line in _imported_modules(root, path, tree):
+            if not module.startswith(("teamupd", "trisession")):
+                continue
+            parts = module.split(".")
+            for length in range(1, len(parts) + 1):
+                dependency = _module_path(root, ".".join(parts[:length]))
+                if dependency is None:
+                    continue
+                if not dependency.is_file():
+                    continue
+                needed.add(_relative(root, dependency))
+                if dependency not in visited:
+                    pending.append(dependency)
+    assets, asset_violations = _workbench_assets(root)
+    needed.update(assets)
+    violations.extend(asset_violations)
+    for relative in sorted(needed):
+        if relative not in required:
+            violations.append(
+                _issue(root, root / relative, 1, "snapshot-dependencies", "missing REQUIRED_SNAPSHOT_FILES declaration")
+            )
+    for relative, line in sorted(required.items()):
+        if relative == "manifest.json":
+            continue
+        if not (root / relative).is_file():
+            violations.append(
+                _issue(root, root / "src" / "teamupd" / "reloader.py", line, "snapshot-dependencies", f"declared file does not exist: {relative}")
+            )
+    return violations
+
+
+CHECKS = (
+    check_document_links,
+    check_readme_versions,
+    check_process_documents,
+    check_ai_wave_comments,
+    check_windows_subprocess,
+    check_snapshot_dependencies,
+)
+
+
+def run_checks(root: Path = ROOT) -> list[str]:
+    violations: list[str] = []
+    for check in CHECKS:
+        violations.extend(check(root))
+    return violations
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run Team Up repository anti-rot static checks.")
+    parser.add_argument("--root", type=Path, default=ROOT)
+    args = parser.parse_args(argv)
+    violations = run_checks(args.root.resolve())
+    if violations:
+        print("\n".join(violations))
+        return 1
+    print(f"repo hygiene: {len(CHECKS)} checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

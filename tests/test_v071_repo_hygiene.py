@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+import importlib.util
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("repo_hygiene_check", ROOT / "scripts" / "repo_hygiene_check.py")
+assert SPEC is not None and SPEC.loader is not None
+hygiene = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(hygiene)
+
+
+def write(root: Path, relative: str, content: str = "") -> Path:
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+class RepoHygieneTests(unittest.TestCase):
+    def test_real_repository_gate_is_green_end_to_end(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "repo_hygiene_check.py")],
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("6 checks passed", result.stdout)
+
+    def test_document_dead_link_is_rejected_and_fenced_example_is_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "README.md", "[English](README.en.md)\n")
+            write(root, "README.en.md", "[中文](README.md)\n")
+            write(
+                root,
+                "docs/guide.md",
+                "[ok](../README.md)\n```md\n[example](missing-example.md)\n```\n[bad](missing.md)\n",
+            )
+            violations = hygiene.check_document_links(root)
+            self.assertEqual(len(violations), 1)
+            self.assertIn("docs/guide.md:5: document-links: missing target: missing.md", violations[0])
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(hygiene.main(["--root", str(root)]), 1)
+            self.assertIn("docs/guide.md:5", output.getvalue())
+
+    def test_readme_badge_and_baseline_must_match_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "src/teamupd/__init__.py", 'VERSION = "1.2.3"\n')
+            badge = "[![Version](https://img.shields.io/badge/version-v1.2.3-6366f1)](docs/ROADMAP.md)\n"
+            write(root, "README.md", badge + "当前基线 `v1.2.3`\n")
+            write(root, "README.en.md", badge + "baseline `v1.2.2`\n")
+            violations = hygiene.check_readme_versions(root)
+            self.assertEqual(len(violations), 1)
+            self.assertIn("README.en.md:2: readme-version: expected 1.2.3, found 1.2.2", violations[0])
+
+    def test_unowned_process_documents_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "tmp_notes.md")
+            write(root, "docs/scratch_plan.md")
+            write(root, "docs/design_DRAFT.md")
+            write(root, "docs/HANDOFF-worker.md")
+            write(root, "docs/DESIGN.md")
+            violations = hygiene.check_process_documents(root)
+            self.assertEqual(len(violations), 4)
+            self.assertNotIn("DESIGN.md:1", "\n".join(violations))
+
+    def test_ai_wave_comments_are_rejected_without_matching_normal_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(
+                root,
+                "src/example.py",
+                "# Wave 1: temporary construction\n"
+                "# Step 2.1: temporary construction\n"
+                "# Batch 3: temporary construction\n"
+                "# Step 1: validate the actual algorithm first\n"
+                "# v1.2.3, P0, P1, P2 and historical R9 are meaningful\n",
+            )
+            violations = hygiene.check_ai_wave_comments(root)
+            self.assertEqual([item.split(":", 2)[:2] for item in violations], [
+                ["src/example.py", "1"],
+                ["src/example.py", "2"],
+                ["src/example.py", "3"],
+            ])
+
+    def test_subprocess_without_no_window_options_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(
+                root,
+                "src/example.py",
+                "import os\n"
+                "import subprocess\n"
+                "subprocess.run(['bad'], check=False)\n"
+                "subprocess.run(['good'], check=False, creationflags=0)\n"
+                "subprocess.run(['good'], check=False, **windows_no_window_kwargs())\n"
+                "if os.name == 'nt':\n"
+                "    subprocess.run(['windows'], check=False, creationflags=1)\n"
+                "else:\n"
+                "    subprocess.run(['posix'], check=False)\n",
+            )
+            violations = hygiene.check_windows_subprocess(root)
+            self.assertEqual(len(violations), 1)
+            self.assertIn("src/example.py:3: windows-subprocess", violations[0])
+
+    def test_missing_transitive_snapshot_declaration_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "src/teamupd/__init__.py")
+            write(root, "src/teamupd/__main__.py", "from . import daemon\n")
+            write(root, "src/teamupd/daemon.py")
+            write(root, "window/kimi_vendor/index.html", "<html></html>\n")
+            write(
+                root,
+                "src/teamupd/reloader.py",
+                "from pathlib import Path\n"
+                "REQUIRED_SNAPSHOT_FILES = (\n"
+                "    Path('src/teamupd/__init__.py'),\n"
+                "    Path('src/teamupd/__main__.py'),\n"
+                "    Path('src/teamupd/reloader.py'),\n"
+                "    Path('window/kimi_vendor/index.html'),\n"
+                ")\n",
+            )
+            violations = hygiene.check_snapshot_dependencies(root)
+            self.assertEqual(len(violations), 1, violations)
+            self.assertIn(
+                "src/teamupd/daemon.py:1: snapshot-dependencies: missing REQUIRED_SNAPSHOT_FILES declaration",
+                violations[0],
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

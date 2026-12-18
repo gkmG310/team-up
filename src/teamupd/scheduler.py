@@ -276,7 +276,12 @@ def terminate_pids(pids: list[int], *, pgids: list[int] | None = None) -> bool:
     if os.name == "nt":
         for pid in valid:
             try:
-                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=10)
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
             except Exception:
                 pass
         return not any(_is_pid_alive(pid) for pid in valid)
@@ -473,6 +478,7 @@ class DispatchScheduler:
         fast_crash_threshold: int = 2,
         cooldown_sec: float = 900.0,
         start_paused: bool = False,
+        keep_awake: Any | None = None,
     ) -> None:
         self.store = store
         self.runtime = runtime
@@ -559,6 +565,11 @@ class DispatchScheduler:
         self._turbo_resume_retry_counts: dict[str, int] = {}
         self._loop_thread: threading.Thread | None = None
         self._admission_paused = bool(start_paused)
+        self._keep_awake = keep_awake
+        self.keep_awake = keep_awake
+        self._keep_awake_active = False
+        self._keep_awake_state_lock = threading.Lock()
+        self._keep_awake_sync_lock = threading.Lock()
 
     def clis_and_adapters_versioned(self) -> tuple[dict[str, HostCliInfo], dict[str, Any], tuple[int, int]]:
         now = time.monotonic()
@@ -965,6 +976,7 @@ class DispatchScheduler:
                 break
             if t.is_alive():
                 t.join(timeout=rem)
+        self._sync_keep_awake_from_state()
 
     def wake(self) -> None:
         self._wake.set()
@@ -977,6 +989,39 @@ class DispatchScheduler:
         with self._lock:
             self._admission_paused = False
         self.wake()
+
+    def _sync_keep_awake_locked(self, total: int) -> None:
+        controller = getattr(self, "_keep_awake", None)
+        if controller is None:
+            return
+        setter = getattr(controller, "set_active", None)
+        if not callable(setter):
+            return
+        active = bool(int(total or 0) > 0)
+        with self._keep_awake_state_lock:
+            if active == self._keep_awake_active:
+                return
+        try:
+            setter(active)
+        except Exception:
+            return
+        with self._keep_awake_state_lock:
+            self._keep_awake_active = active
+
+    def _sync_keep_awake(self, total: int) -> None:
+        with self._keep_awake_sync_lock:
+            self._sync_keep_awake_locked(total)
+
+    def _sync_keep_awake_from_state(self) -> None:
+        if getattr(self, "_keep_awake", None) is None:
+            return
+        with self._keep_awake_sync_lock:
+            try:
+                with self._lock:
+                    total = int(self._active_work_counts_locked().get("total") or 0)
+            except Exception:
+                return
+            self._sync_keep_awake_locked(total)
 
     def _active_work_counts_locked(self) -> dict[str, int]:
         self._active_threads = {
@@ -1005,7 +1050,9 @@ class DispatchScheduler:
 
     def active_work_counts(self) -> dict[str, int]:
         with self._lock:
-            return self._active_work_counts_locked()
+            counts = self._active_work_counts_locked()
+        self._sync_keep_awake(int(counts.get("total") or 0))
+        return counts
 
     def is_draining(self) -> bool:
         with self._lock:
@@ -1174,6 +1221,7 @@ class DispatchScheduler:
                 self._drain_cond.notify_all()
             if more_pending and not self._stop.is_set():
                 self.wake()
+            self._sync_keep_awake_from_state()
 
     def _schedule_deferred_wake(self, delay: float = 0.25) -> None:
         try:
@@ -1192,6 +1240,7 @@ class DispatchScheduler:
         to_spawn: list[str] = []
         abandoned_any = False
         retry_wake_needed = False
+        skip_spawn = False
         with self._review_locks_guard:
             # Prune any finished threads defensively
             for ref, th in list(self._turbo_resume_threads.items()):
@@ -1199,39 +1248,43 @@ class DispatchScheduler:
                     self._turbo_resume_threads.pop(ref, None)
             avail_slots = max(0, max_resume_lanes - len(self._turbo_resume_threads))
             if avail_slots <= 0:
-                return
-            for ref in list(self._turbo_resume_refs):
-                if len(to_spawn) >= avail_slots:
-                    break
-                if ref in self._review_inflight or ref in self._turbo_resume_threads:
-                    continue
-                self._turbo_resume_refs.discard(ref)
-                t = threading.Thread(
-                    target=self._run_deferred_turbo_accept,
-                    args=(ref,),
-                    name=f"teamup-turbo-resume-{ref[-8:]}",
-                    daemon=True,
-                )
-                self._turbo_resume_threads[ref] = t
-                to_spawn.append(ref)
-            threads_to_start = [(ref, self._turbo_resume_threads[ref]) for ref in to_spawn]
-            # Start while holding the guard so _active_work_counts_locked can never observe a
-            # discarded ref paired with a not-yet-alive (unstarted) turbo thread.
-            for ref, t in threads_to_start:
-                try:
-                    t.start()
-                except Exception:
-                    self._turbo_resume_threads.pop(ref, None)
-                    attempts = int(self._turbo_resume_retry_counts.get(ref, 0)) + 1
-                    if attempts >= 3:
-                        self._turbo_resume_retry_counts.pop(ref, None)
-                        abandoned_any = True
+                skip_spawn = True
+            if not skip_spawn:
+                for ref in list(self._turbo_resume_refs):
+                    if len(to_spawn) >= avail_slots:
+                        break
+                    if ref in self._review_inflight or ref in self._turbo_resume_threads:
+                        continue
+                    self._turbo_resume_refs.discard(ref)
+                    t = threading.Thread(
+                        target=self._run_deferred_turbo_accept,
+                        args=(ref,),
+                        name=f"teamup-turbo-resume-{ref[-8:]}",
+                        daemon=True,
+                    )
+                    self._turbo_resume_threads[ref] = t
+                    to_spawn.append(ref)
+                threads_to_start = [(ref, self._turbo_resume_threads[ref]) for ref in to_spawn]
+                # Start while holding the guard so _active_work_counts_locked can never observe a
+                # discarded ref paired with a not-yet-alive (unstarted) turbo thread.
+                for ref, t in threads_to_start:
+                    try:
+                        t.start()
+                    except Exception:
+                        self._turbo_resume_threads.pop(ref, None)
+                        attempts = int(self._turbo_resume_retry_counts.get(ref, 0)) + 1
+                        if attempts >= 3:
+                            self._turbo_resume_retry_counts.pop(ref, None)
+                            abandoned_any = True
+                        else:
+                            self._turbo_resume_retry_counts[ref] = attempts
+                            self._turbo_resume_refs.add(ref)
+                            retry_wake_needed = True
                     else:
-                        self._turbo_resume_retry_counts[ref] = attempts
-                        self._turbo_resume_refs.add(ref)
-                        retry_wake_needed = True
-                else:
-                    self._turbo_resume_retry_counts.pop(ref, None)
+                        self._turbo_resume_retry_counts.pop(ref, None)
+        self._sync_keep_awake_from_state()
+        if skip_spawn:
+            return
         if abandoned_any:
             with self._drain_cond:
                 self._drain_cond.notify_all()
@@ -1285,6 +1338,7 @@ class DispatchScheduler:
             with self._drain_cond:
                 self._settlement_retries_inflight.discard(dispatch_id)
                 self._drain_cond.notify_all()
+            self._sync_keep_awake_from_state()
 
     def _retry_unsettled_dispatches(self) -> None:
         with self._lock:
@@ -1373,6 +1427,7 @@ class DispatchScheduler:
                         if self._inflight_claims > 0:
                             self._inflight_claims -= 1
                         self._drain_cond.notify_all()
+                self._sync_keep_awake_from_state()
                 raise
             if not job:
                 if claim_reserved["yes"]:
@@ -1380,6 +1435,7 @@ class DispatchScheduler:
                         if self._inflight_claims > 0:
                             self._inflight_claims -= 1
                         self._drain_cond.notify_all()
+                self._sync_keep_awake_from_state()
                 if fenced_stale["stale"]:
                     # Snapshot advanced during claim; restart selection cleanly on the new generation
                     if not self._custom_clis and get_registry().generation() != self._discovery_gen:
@@ -1404,6 +1460,7 @@ class DispatchScheduler:
                 self._pending_dispatches.add(dispatch_id)
                 self._cancel_events[dispatch_id] = cancel_ev
                 self._active_dispatch_roles[dispatch_id] = job["role"]
+            self._sync_keep_awake_from_state()
             try:
                 t.start()
             except Exception as exc:
@@ -1416,24 +1473,60 @@ class DispatchScheduler:
                 self._pending_dispatches.discard(dispatch_id)
                 self._active_threads[dispatch_id] = t
                 self._drain_cond.notify_all()
+            self._sync_keep_awake_from_state()
 
-    def _is_cancelled(self, dispatch_id: str, cancel_ev: threading.Event) -> bool:
-        if self._stop.is_set() or cancel_ev.is_set():
+    def _is_dispatch_fenced(self, dispatch_id: str, cancel_ev: threading.Event | None = None) -> bool:
+        """Dual-fact cancellation fence: in-memory cancel event + authoritative SQLite cancel state.
+
+        Fail-closed on missing dispatch id or store read errors so a late callback from a cancelled or
+        re-dispatched attempt can never leak progress/events/side effects into a newer round.
+        """
+        if cancel_ev is not None and cancel_ev.is_set():
             return True
-        if self.store.is_dispatch_cancelled(dispatch_id):
-            cancel_ev.set()
+        if not dispatch_id:
+            return True
+        try:
+            cancelled = bool(self.store.is_dispatch_cancelled(dispatch_id))
+        except Exception:
+            cancelled = True
+        if cancelled:
+            if cancel_ev is not None:
+                cancel_ev.set()
             return True
         return False
 
+    def _is_cancelled(self, dispatch_id: str, cancel_ev: threading.Event) -> bool:
+        if self._stop.is_set():
+            return True
+        return self._is_dispatch_fenced(dispatch_id, cancel_ev)
+
+    def _update_live_progress_fenced(
+        self,
+        dispatch_id: str,
+        cancel_ev: threading.Event,
+        progress: dict[str, Any],
+        *,
+        notify: bool = False,
+    ) -> bool:
+        if self._is_dispatch_fenced(dispatch_id, cancel_ev):
+            return False
+        self.store.update_live_progress(dispatch_id, progress, notify=notify)
+        return True
+
     def _cancel_or_interrupt_reason(self, dispatch_id: str, cancel_ev: threading.Event) -> str:
         """Distinguish explicit cancellation (`task_cancelled`) from daemon shutdown (`headless_runner_interrupted`)."""
-        if self.store.is_dispatch_cancelled(dispatch_id):
+        if not self._is_dispatch_fenced(dispatch_id, cancel_ev) and not self._stop.is_set():
+            return ""
+        try:
+            if self.store.is_dispatch_cancelled(dispatch_id):
+                return "task_cancelled"
+        except Exception:
             return "task_cancelled"
         if self._stop.is_set():
             return "headless_runner_interrupted"
         if cancel_ev.is_set():
             return "task_cancelled"
-        return ""
+        return "task_cancelled"
 
     def _execute_job(
         self,
@@ -1565,6 +1658,8 @@ class DispatchScheduler:
                         _confirm_mentions_once_nc(tx_prompt, tx_mids)
 
                 def _on_live_progress_nc(p: dict[str, Any]) -> None:
+                    if self._is_dispatch_fenced(dispatch_id, cancel_ev):
+                        return
                     enriched = {
                         **p,
                         "turn": 1,
@@ -1572,7 +1667,7 @@ class DispatchScheduler:
                         "currentAction": str(p.get("currentAction") or p.get("lastTool") or ""),
                         "toolCallCount": int(p.get("toolCallCount") or 0),
                     }
-                    self.store.update_live_progress(dispatch_id, enriched, notify=True)
+                    self._update_live_progress_fenced(dispatch_id, cancel_ev, enriched, notify=True)
 
                 stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev)
                 if stop_reason:
@@ -1697,6 +1792,17 @@ class DispatchScheduler:
                     if outcome.completed
                     else None
                 )
+                if self._is_dispatch_fenced(dispatch_id, cancel_ev):
+                    stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                    if stop_reason == "task_cancelled":
+                        self._clear_handoff(job["runId"], job["cardId"])
+                    self.store.finish_dispatch(
+                        dispatch_id,
+                        passed=False,
+                        reason_code=stop_reason,
+                        stats=self._build_stats(outcome, early_stopped=bool(getattr(outcome, "early_stopped", False))),
+                    )
+                    return
                 self.store.finish_dispatch(
                     dispatch_id,
                     passed=bool(outcome.completed),
@@ -1862,6 +1968,8 @@ class DispatchScheduler:
                 }
 
                 def _on_live_progress(p: dict[str, Any]) -> None:
+                    if self._is_dispatch_fenced(dispatch_id, cancel_ev):
+                        return
                     now_m = time.monotonic()
                     fs_now = int(p.get("fsChanges") or 0)
                     need_diff = (
@@ -1891,7 +1999,7 @@ class DispatchScheduler:
                     if should_push:
                         live_state["last_push_at"] = now_m
                         live_state["last_phase"] = cur_phase
-                    self.store.update_live_progress(dispatch_id, enriched, notify=should_push)
+                    self._update_live_progress_fenced(dispatch_id, cancel_ev, enriched, notify=should_push)
 
                 def _record_proc_meta(meta: dict[str, Any]) -> None:
                     m_state = str(meta.get("state") or "")
@@ -2036,8 +2144,11 @@ class DispatchScheduler:
 
                 if not outcome.completed:
                     out_rc = outcome.reason_code or "headless_cli_failed"
-                    if out_rc == "task_cancelled":
-                        out_rc = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                    stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev)
+                    if stop_reason:
+                        out_rc = stop_reason
+                    elif out_rc == "task_cancelled":
+                        out_rc = "task_cancelled"
                     is_recoverable_exit = (
                         out_rc in ("headless_timed_out", "headless_stalled", "headless_cli_failed")
                         or out_rc.startswith("headless_cli_exit_")
@@ -2079,8 +2190,9 @@ class DispatchScheduler:
                                 )
                                 return
                         self.store.mark_dispatch_runtime(dispatch_id, status="verifying")
-                        self.store.update_live_progress(
+                        self._update_live_progress_fenced(
                             dispatch_id,
+                            cancel_ev,
                             {
                                 "turn": turn,
                                 "phase": "verifying",
@@ -2178,8 +2290,9 @@ class DispatchScheduler:
                         return
                 # Run native verification commands BEFORE committing
                 self.store.mark_dispatch_runtime(dispatch_id, status="verifying")
-                self.store.update_live_progress(
+                self._update_live_progress_fenced(
                     dispatch_id,
+                    cancel_ev,
                     {
                         "turn": turn,
                         "phase": "verifying",
@@ -2214,8 +2327,9 @@ class DispatchScheduler:
                             repo_map_file = self.runtime.ensure_repo_map_file(handle, job["paths"])
                         except Exception:
                             repo_map_file = None
-                    self.store.update_live_progress(
+                    self._update_live_progress_fenced(
                         dispatch_id,
+                        cancel_ev,
                         {
                             "turn": turn + 1,
                             "phase": "thinking",
@@ -2238,6 +2352,17 @@ class DispatchScheduler:
                     and not self._is_cancelled(dispatch_id, cancel_ev)
                 ):
                     # Stage 2: Cross-role read-only technical advisor consult (max 1 per attempt)
+                    if self._is_dispatch_fenced(dispatch_id, cancel_ev):
+                        stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                        if stop_reason == "task_cancelled":
+                            self._clear_handoff(*handoff_key)
+                        self.store.finish_dispatch(
+                            dispatch_id,
+                            passed=False,
+                            reason_code=stop_reason,
+                            stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                        )
+                        return
                     advisor_used = True
                     clis_now = self.clis()
                     advisor_role = select_advisor_role(
@@ -2247,8 +2372,20 @@ class DispatchScheduler:
                         contract_verifier=self._advisor_contract_verifier,
                     )
                     if advisor_role and clis_now.get(advisor_role):
-                        self.store.update_live_progress(
+                        if self._is_dispatch_fenced(dispatch_id, cancel_ev):
+                            stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                            if stop_reason == "task_cancelled":
+                                self._clear_handoff(*handoff_key)
+                            self.store.finish_dispatch(
+                                dispatch_id,
+                                passed=False,
+                                reason_code=stop_reason,
+                                stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                            )
+                            return
+                        self._update_live_progress_fenced(
                             dispatch_id,
+                            cancel_ev,
                             {
                                 "turn": turn,
                                 "phase": "advising",
@@ -2363,8 +2500,9 @@ class DispatchScheduler:
                                     repo_map_file = self.runtime.ensure_repo_map_file(handle, job["paths"])
                                 except Exception:
                                     repo_map_file = None
-                            self.store.update_live_progress(
+                            self._update_live_progress_fenced(
                                 dispatch_id,
+                                cancel_ev,
                                 {
                                     "turn": turn + 1,
                                     "phase": "thinking",
@@ -2379,6 +2517,17 @@ class DispatchScheduler:
                             )
                             continue
 
+                stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev)
+                if stop_reason:
+                    if stop_reason == "task_cancelled":
+                        self._clear_handoff(*handoff_key)
+                    self.store.finish_dispatch(
+                        dispatch_id,
+                        passed=False,
+                        reason_code=stop_reason,
+                        stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                    )
+                    return
                 verify_rc = verify_res.reason_code or "verify_hook_failed"
                 if verify_rc == "task_cancelled":
                     verify_rc = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
@@ -2420,6 +2569,17 @@ class DispatchScheduler:
             commit_msg = f"teamup({job['taskRef']}/{job['cardId']}): {job['cardTitle'][:80]}"
             diff_res = self.runtime.commit_scoped_changes(handle, job["paths"], commit_msg)
             keep_worktree_mounts_detached = True
+            if self._is_dispatch_fenced(dispatch_id, cancel_ev):
+                stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                if stop_reason == "task_cancelled":
+                    self._clear_handoff(*handoff_key)
+                self.store.finish_dispatch(
+                    dispatch_id,
+                    passed=False,
+                    reason_code=stop_reason,
+                    stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                )
+                return
             if not diff_res.ok:
                 summary_msg = (
                     f"越界文件: {', '.join(diff_res.out_of_scope_paths[:10])}"
@@ -2467,6 +2627,17 @@ class DispatchScheduler:
             if salvaged:
                 final_stats["salvageReasonCode"] = salvage_origin_rc
                 final_stats["salvageExitCode"] = salvage_origin_exit
+            if self._is_dispatch_fenced(dispatch_id, cancel_ev):
+                stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                if stop_reason == "task_cancelled":
+                    self._clear_handoff(*handoff_key)
+                self.store.finish_dispatch(
+                    dispatch_id,
+                    passed=False,
+                    reason_code=stop_reason,
+                    stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                )
+                return
             settled = self.store.finish_dispatch(
                 dispatch_id,
                 passed=True,
@@ -2498,7 +2669,11 @@ class DispatchScheduler:
             )
             self._clear_handoff(*handoff_key)
             if not self._is_cancelled(dispatch_id, cancel_ev):
-                self._maybe_auto_accept_turbo(settled)
+                self._maybe_auto_accept_turbo(
+                    settled,
+                    dispatch_id=dispatch_id,
+                    cancel_ev=cancel_ev,
+                )
         except JobDrainUnverified as exc:
             # Process group drain could not be verified: freeze worktree mounts (do NOT detach while
             # surviving children may still read/write) and hold card non-retryable until verified drained.
@@ -2511,13 +2686,24 @@ class DispatchScheduler:
                 stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
             )
         except Exception as exc:
-            self.store.finish_dispatch(
-                dispatch_id,
-                passed=False,
-                reason_code="headless_cli_failed",
-                summary=redact_secrets_only(str(exc))[:400],
-                stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
-            )
+            if self._is_dispatch_fenced(dispatch_id, cancel_ev):
+                stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
+                if stop_reason == "task_cancelled":
+                    self._clear_handoff(job["runId"], job["cardId"])
+                self.store.finish_dispatch(
+                    dispatch_id,
+                    passed=False,
+                    reason_code=stop_reason,
+                    stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                )
+            else:
+                self.store.finish_dispatch(
+                    dispatch_id,
+                    passed=False,
+                    reason_code="headless_cli_failed",
+                    summary=redact_secrets_only(str(exc))[:400],
+                    stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                )
         finally:
             if handle is not None and not keep_worktree_mounts_detached:
                 try:
@@ -2540,6 +2726,7 @@ class DispatchScheduler:
                 self._active_dispatch_roles.pop(dispatch_id, None)
                 self._drain_cond.notify_all()
             self.wake()
+            self._sync_keep_awake_from_state()
 
     def _get_review_lock(self, task_ref: str) -> threading.Lock:
         with self._review_locks_guard:
@@ -2580,6 +2767,7 @@ class DispatchScheduler:
                 if task_ref in self._review_inflight:
                     raise StoreError("review_already_running", "该任务已有只读审查正在运行，请稍候", status=409)
                 self._review_inflight.add(task_ref)
+        self._sync_keep_awake_from_state()
 
         lk = self._get_review_lock(task_ref)
         try:
@@ -2654,8 +2842,15 @@ class DispatchScheduler:
                 self._drain_cond.notify_all()
             if should_wake:
                 self.wake()
+            self._sync_keep_awake_from_state()
 
-    def _maybe_auto_accept_turbo(self, detail: dict[str, Any]) -> None:
+    def _maybe_auto_accept_turbo(
+        self,
+        detail: dict[str, Any],
+        *,
+        dispatch_id: str = "",
+        cancel_ev: threading.Event | None = None,
+    ) -> None:
         """In `turbo` mode, run Option-A read-only committee gate on multi-card or large diffs before auto-merging."""
         if detail.get("artifactType", "code") != "code":
             return
@@ -2666,6 +2861,31 @@ class DispatchScheduler:
             or int(detail.get("passedCount") or 0) <= 0
             or int(detail.get("passedCount") or 0) != int(detail.get("totalCards") or 0)
         ):
+            return
+
+        def _turbo_dispatch_fenced() -> bool:
+            if cancel_ev is not None and cancel_ev.is_set():
+                return True
+            candidate_ids: list[str] = []
+            if dispatch_id:
+                candidate_ids.append(str(dispatch_id))
+            cards = detail.get("cards")
+            if isinstance(cards, list):
+                for card in cards:
+                    if not isinstance(card, dict):
+                        continue
+                    card_did = str(card.get("latestDispatchId") or card.get("dispatchId") or "").strip()
+                    if card_did and card_did not in candidate_ids:
+                        candidate_ids.append(card_did)
+            for did in candidate_ids:
+                if did == dispatch_id:
+                    if self._is_dispatch_fenced(did, cancel_ev):
+                        return True
+                elif self._is_dispatch_fenced(did, None):
+                    return True
+            return False
+
+        if _turbo_dispatch_fenced():
             return
         task_ref = str(detail.get("taskRef") or "")
         expected_fp = str(detail.get("diffFingerprint") or "")
@@ -2700,6 +2920,7 @@ class DispatchScheduler:
                                 still_inflight = task_ref in self._review_inflight
                             if not still_inflight:
                                 self.wake()
+                            self._sync_keep_awake_from_state()
                             return
                         try:
                             self.store.emit_event(
@@ -2748,6 +2969,8 @@ class DispatchScheduler:
                     except Exception:
                         pass
                     return
+        if _turbo_dispatch_fenced():
+            return
         try:
             self.store.accept_run_safely(
                 task_ref,

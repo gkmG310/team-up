@@ -25,6 +25,69 @@ _POSIX_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 _PATH_BEGIN = "__TEAMUP_PATH_BEGIN__"
 _PATH_END = "__TEAMUP_PATH_END__"
 
+PARENT_AGENT_SESSION_ENV_VARS = frozenset({
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_SSE_PORT",
+    "CODEX_THREAD_ID",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+    "CODEX_MANAGED_BY_NPM",
+    "OPENCODE_SESSION_ID",
+    "KIMI_SESSION_ID",
+    "DSH_SESSION_ID",
+    "ZCODE_SESSION_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+})
+
+
+def _env_key(key: Any) -> str:
+    text = str(key)
+    return text.casefold() if os.name == "nt" else text
+
+
+def _env_strip_keys(preserve: Any, extra_strip: Any) -> tuple[set[str], set[str]]:
+    preserved = {_env_key(key) for key in preserve}
+    stripped = {_env_key(key) for key in (*PARENT_AGENT_SESSION_ENV_VARS, *extra_strip)}
+    return preserved, stripped - preserved
+
+
+def strip_parent_agent_session_env(
+    env: MutableMapping[str, str] | None = None,
+    *,
+    preserve: Any = (),
+    extra_strip: Any = (),
+) -> dict[str, str]:
+    source = os.environ if env is None else env
+    _, stripped = _env_strip_keys(preserve, extra_strip)
+    return {
+        str(key): str(value)
+        for key, value in source.items()
+        if _env_key(key) not in stripped
+    }
+
+
+def sanitize_process_env_inplace(
+    env: MutableMapping[str, str] | None = None,
+    *,
+    preserve: Any = (),
+) -> list[str]:
+    target = os.environ if env is None else env
+    _, stripped = _env_strip_keys(preserve, ())
+    removed: list[str] = []
+    for key in list(target):
+        if _env_key(key) in stripped:
+            removed.append(str(key))
+            del target[key]
+    return removed
+
+
+def windows_no_window_kwargs() -> dict[str, Any]:
+    if os.name != "nt":
+        return {}
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+
 
 def _default_registry_reader(root: str, subkey: str) -> tuple[str, int]:
     import winreg
@@ -147,11 +210,10 @@ def _run_login_shell(
     env: MutableMapping[str, str],
     timeout_sec: float,
 ) -> Any:
-    clean_env = {
-        str(key): str(value)
-        for key, value in env.items()
-        if key not in {"TEAMUP_CLI_TOKEN", "NODE_OPTIONS"}
-    }
+    clean_env = strip_parent_agent_session_env(
+        env,
+        extra_strip=("TEAMUP_CLI_TOKEN", "NODE_OPTIONS"),
+    )
     return shell_runner(
         [shell, "-l", "-c", 'printf "__TEAMUP_PATH_BEGIN__%s__TEAMUP_PATH_END__" "$PATH"'],
         stdin=subprocess.DEVNULL,

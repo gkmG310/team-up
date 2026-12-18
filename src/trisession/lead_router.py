@@ -31,6 +31,8 @@ from typing import Any
 import unicodedata
 import uuid
 
+from teamupd.env_sync import windows_no_window_kwargs
+
 from . import orchestration_primitives, quota_telemetry
 from .readable_diff import (
     _PEM_BEGIN_RE as _SHARED_PEM_BEGIN_RE,
@@ -2415,6 +2417,7 @@ def _run_local_lead_cli(
                     encoding="utf-8",
                     errors="replace",
                     timeout=effective_timeout,
+                    **windows_no_window_kwargs(),
                 )
                 returncode = int(cp.returncode)
                 stdout_raw = cp.stdout or ""
