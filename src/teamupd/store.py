@@ -2317,6 +2317,7 @@ class TeamUpStore(StoreTelemetryMixin):
         dispatch_id: str,
         *,
         summary: str = "",
+        worktree_path: str | None = None,
     ) -> dict[str, Any]:
         """Atomically roll back a server-proven undelivered MCP claim without burning attempts or forcing controlled_op readback."""
         self.clear_live_progress(dispatch_id)
@@ -2334,20 +2335,26 @@ class TeamUpStore(StoreTelemetryMixin):
             if disp["status"] in ("passed", "failed", "cancelled"):
                 return self._project_run_detail_conn(conn, run["task_ref"])
 
+            if worktree_path is None:
+                disp_wt = disp["worktree_path"]
+            else:
+                clean_wt = str(worktree_path or "").strip()
+                disp_wt = clean_wt or None
+
             if run["status"] == "cancelled" or task["status"] == "cancelled":
                 _, zh_cancel = reason_label("task_cancelled")
                 conn.execute(
                     "UPDATE dispatches SET status = 'cancelled', reason_code = 'task_cancelled', "
-                    "reason_zh = ?, summary = ?, worktree_path = NULL, ended_at = ? WHERE dispatch_id = ?",
-                    (zh_cancel, summary or "任务已取消", now, dispatch_id),
+                    "reason_zh = ?, summary = ?, worktree_path = ?, ended_at = ? WHERE dispatch_id = ?",
+                    (zh_cancel, summary or "任务已取消", disp_wt, now, dispatch_id),
                 )
                 return self._project_run_detail_conn(conn, run["task_ref"])
 
             requeue_zh = "未交付待核实领单已原子撤回队列"
             conn.execute(
                 "UPDATE dispatches SET status = 'cancelled', reason_code = 'mcp_undelivered_requeued', "
-                "reason_zh = ?, summary = ?, worktree_path = NULL, ended_at = ? WHERE dispatch_id = ?",
-                (requeue_zh, summary or requeue_zh, now, dispatch_id),
+                "reason_zh = ?, summary = ?, worktree_path = ?, ended_at = ? WHERE dispatch_id = ?",
+                (requeue_zh, summary or requeue_zh, disp_wt, now, dispatch_id),
             )
             if task["active_dispatch_id"] == dispatch_id and task["status"] in ("running", "verifying"):
                 conn.execute(

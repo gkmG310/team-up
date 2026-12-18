@@ -704,22 +704,31 @@ class McpLeaseManager:
             text = text[: max(0, _HANDOFF_MAX_CHARS - 3)].rstrip() + "..."
         return text
 
-    def _cleanup_lease_worktree(self, lease: McpLease) -> None:
+    def _cleanup_lease_worktree(self, lease: McpLease) -> bool:
         handle = lease.handle
         if handle is None:
-            return
+            return True
+        wt_raw = str(getattr(handle, "worktree_dir", "") or lease.worktree_path or "").strip()
+        cleanup_failed = False
         detach = getattr(self.runtime, "detach_mounts", None)
         if callable(detach):
             try:
                 detach(handle)
             except Exception:
-                pass
+                cleanup_failed = True
         cleanup = getattr(self.runtime, "cleanup_worktree", None)
         if callable(cleanup):
             try:
                 cleanup(handle)
             except Exception:
-                pass
+                cleanup_failed = True
+        if wt_raw:
+            try:
+                if Path(wt_raw).exists():
+                    return False
+            except OSError:
+                return False
+        return not cleanup_failed
 
     def _maybe_capture_handoff(
         self,
@@ -1069,9 +1078,6 @@ class McpLeaseManager:
                             ensure(handle, paths)
                         except Exception:
                             pass
-                    self.store.mark_dispatch_runtime(
-                        dispatch_id, worktree_path=str(handle.worktree_dir), status="running",
-                    )
                     worktree_path = str(handle.worktree_dir)
                     workspace_path = worktree_path
                 except Exception as exc:
@@ -1093,6 +1099,31 @@ class McpLeaseManager:
                         "ok": False,
                         "claimed": False,
                         "code": "worktree_prepare_failed",
+                        "error": err_text,
+                    }
+                try:
+                    self.store.mark_dispatch_runtime(
+                        dispatch_id, worktree_path=worktree_path, status="running",
+                    )
+                except Exception as exc:
+                    err_text = _redact_bounded(str(exc) or "mcp_state_unavailable", 400)
+                    undelivered_lease = McpLease(
+                        dispatch_id=dispatch_id,
+                        role=clean,
+                        card_id=card_id,
+                        task_ref=task_ref,
+                        run_id=str(job.get("runId") or ""),
+                        handle=handle,
+                        worktree_path=worktree_path,
+                    )
+                    self._requeue_undelivered_claim(
+                        undelivered_lease,
+                        summary=f"运行登记异常，未交付代码卡已原子撤回队列: {err_text}",
+                    )
+                    return {
+                        "ok": False,
+                        "claimed": False,
+                        "code": "mcp_state_unavailable",
                         "error": err_text,
                     }
             else:
@@ -1405,6 +1436,7 @@ class McpLeaseManager:
             "verify_failure": dict(verify_failure) if isinstance(verify_failure, dict) else None,
             "auto_accept_turbo": bool(auto_accept_turbo),
             "undelivered_requeue": bool(undelivered_requeue),
+            "retained_worktree_path": "",
             "attempts": 0,
             "next_retry_at": 0.0,
         }
@@ -1416,8 +1448,19 @@ class McpLeaseManager:
         made_progress = False
         try:
             if lease is not None:
+                trusted_wt = str(
+                    getattr(lease.handle, "worktree_dir", "") or lease.worktree_path or ""
+                ).strip()
+                cleaned_wt = True
                 if cleanup_worktree:
-                    self._cleanup_lease_worktree(lease)
+                    cleaned_wt = self._cleanup_lease_worktree(lease)
+                if frozen["undelivered_requeue"]:
+                    retained_wt = "" if cleaned_wt else trusted_wt
+                    frozen["retained_worktree_path"] = retained_wt
+                    with self._lock:
+                        cur = self._pending_settlements.get(dispatch_id)
+                        if cur is not None:
+                            cur["retained_worktree_path"] = retained_wt
                 if clear_handoff:
                     self._clear_handoff(lease)
                 self._drop_lease(lease)
@@ -1426,6 +1469,7 @@ class McpLeaseManager:
                     settled = self.store.requeue_undelivered_dispatch(
                         dispatch_id,
                         summary=frozen["summary"],
+                        worktree_path=frozen["retained_worktree_path"],
                     )
                 else:
                     settled = self.scheduler._finish_dispatch(
@@ -1502,6 +1546,7 @@ class McpLeaseManager:
                         settled = self.store.requeue_undelivered_dispatch(
                             dispatch_id,
                             summary=str(frozen.get("summary") or ""),
+                            worktree_path=str(frozen.get("retained_worktree_path") or ""),
                         )
                     else:
                         settled = self.scheduler._finish_dispatch(
