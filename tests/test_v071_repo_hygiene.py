@@ -765,6 +765,59 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertNotIn("r10_inert_def", joined)
             self.assertIn("unresolved local import: teamupd.r10_bad_exc_kwarg", joined)
 
+    def test_snapshot_dependencies_rejects_invalid_implicit_and_exception_group_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "src/teamupd/__init__.py", 'VERSION = "0.7.1"\n')
+            write(
+                root,
+                "src/teamupd/__main__.py",
+                "try:\n"
+                "    import teamupd.r11_unicode_name\n"
+                "except ImportError:\n"
+                "    try:\n"
+                "        raise UnicodeDecodeError\n"
+                "    except UnicodeDecodeError:\n"
+                "        pass\n"
+                "    except TypeError:\n"
+                "        raise\n\n"
+                "try:\n"
+                "    import teamupd.r11_exc_group_one_arg\n"
+                "except ImportError:\n"
+                "    try:\n"
+                "        raise ExceptionGroup('x')\n"
+                "    except ExceptionGroup:\n"
+                "        pass\n"
+                "    except TypeError:\n"
+                "        raise\n\n"
+                "try:\n"
+                "    import teamupd.r11_base_exc_group_zero_arg\n"
+                "except ImportError:\n"
+                "    try:\n"
+                "        raise BaseExceptionGroup()\n"
+                "    except BaseExceptionGroup:\n"
+                "        pass\n"
+                "    except TypeError:\n"
+                "        raise\n",
+            )
+            write(
+                root,
+                "src/teamupd/reloader.py",
+                "from pathlib import Path\n"
+                "REQUIRED_SNAPSHOT_FILES = (\n"
+                '    Path("src/teamupd/__init__.py"),\n'
+                '    Path("src/teamupd/__main__.py"),\n'
+                '    Path("src/teamupd/reloader.py"),\n'
+                '    Path("window/kimi_vendor/index.html"),\n'
+                ")\n",
+            )
+            write(root, "window/kimi_vendor/index.html", "<!doctype html><html></html>\n")
+            violations = hygiene.check_snapshot_dependencies(root)
+            joined = "\n".join(violations)
+            self.assertIn("unresolved local import: teamupd.r11_unicode_name", joined)
+            self.assertIn("unresolved local import: teamupd.r11_exc_group_one_arg", joined)
+            self.assertIn("unresolved local import: teamupd.r11_base_exc_group_zero_arg", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

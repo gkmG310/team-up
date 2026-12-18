@@ -619,24 +619,30 @@ def _handler_matches_exc_name(handler: ast.ExceptHandler, exc_name: str) -> bool
     return False
 
 
-_MULTI_ARG_BUILTIN_EXCS = (UnicodeEncodeError, UnicodeDecodeError, UnicodeTranslateError)
-
-
 def _is_pure_raise(stmt: ast.Raise) -> bool:
     if stmt.cause is not None:
         return False
     if stmt.exc is None:
         return True
     if isinstance(stmt.exc, ast.Name):
-        return _builtin_exc_type(stmt.exc.id) is not None
-    if isinstance(stmt.exc, ast.Call) and isinstance(stmt.exc.func, ast.Name):
+        exc_cls = _builtin_exc_type(stmt.exc.id)
+        if exc_cls is None:
+            return False
+        const_args: tuple[object, ...] = ()
+    elif isinstance(stmt.exc, ast.Call) and isinstance(stmt.exc.func, ast.Name):
         exc_cls = _builtin_exc_type(stmt.exc.func.id)
-        if exc_cls is None or issubclass(exc_cls, _MULTI_ARG_BUILTIN_EXCS):
+        if exc_cls is None or stmt.exc.keywords:
             return False
-        if stmt.exc.keywords or len(stmt.exc.args) > 1:
+        if not all(isinstance(a, ast.Constant) for a in stmt.exc.args):
             return False
-        return all(isinstance(a, ast.Constant) for a in stmt.exc.args)
-    return False
+        const_args = tuple(a.value for a in stmt.exc.args)
+    else:
+        return False
+    try:
+        inst = exc_cls(*const_args)
+    except BaseException:
+        return False
+    return isinstance(inst, exc_cls)
 
 
 def _def_header_may_raise(stmt: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
