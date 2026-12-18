@@ -347,7 +347,20 @@ def validate_snapshot_dir(data_root: Path, snapshot_dir: Path) -> bool:
         try:
             snapshot_relative = abs_snapshot.relative_to(resolved_releases)
         except ValueError:
-            snapshot_relative = abs_snapshot.relative_to(raw_releases)
+            try:
+                snapshot_relative = abs_snapshot.relative_to(raw_releases)
+            except ValueError:
+                snapshot_relative = None
+                for parent in abs_snapshot.parents:
+                    if parent.name == RELEASES_DIR_NAME:
+                        try:
+                            if not _is_reparse_point(parent) and parent.resolve(strict=True) == resolved_releases:
+                                snapshot_relative = abs_snapshot.relative_to(parent)
+                                break
+                        except OSError:
+                            continue
+                if snapshot_relative is None:
+                    return False
         if snapshot_relative == Path() or _has_reparse_point(resolved_releases, snapshot_relative):
             return False
         canonical_snapshot = resolved_releases / snapshot_relative
