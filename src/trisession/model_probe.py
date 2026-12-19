@@ -50,6 +50,7 @@ _AGY_CATALOG_LOCK = threading.Lock()
 _AGY_CATALOG_CACHE: tuple[tuple[str, ...], float, dict[str, Any]] | None = None
 _AGY_CACHE_GEN = 0
 _AGY_REFRESH_INFLIGHT = False
+_AGY_REFRESH_INFLIGHT_TOKENS: set[tuple[tuple[str, ...], int]] = set()
 _AGY_INFLIGHT_EVENTS: dict[tuple[str, ...], threading.Event] = {}
 _AGY_ACTIVE_IDENTITY: tuple[str, ...] | None = None
 _AGY_CATALOG_HEALTHY_TTL = 300.0
@@ -673,7 +674,10 @@ def _refresh_agy_catalog_once(
         result = _parse_agy_catalog(b"", b"")
     now = time.monotonic()
     with _AGY_CATALOG_LOCK:
-        if expected_gen is not None and expected_gen != _AGY_CACHE_GEN:
+        if (
+            (expected_gen is not None and expected_gen != _AGY_CACHE_GEN)
+            or (_AGY_ACTIVE_IDENTITY is not None and _AGY_ACTIVE_IDENTITY != identity)
+        ):
             # A newer identity switch or refresh superseded this probe — do not overwrite!
             if _AGY_CATALOG_CACHE is not None and _AGY_CATALOG_CACHE[0] == identity:
                 return deepcopy(_AGY_CATALOG_CACHE[2])
@@ -692,13 +696,32 @@ def _refresh_agy_catalog_once(
     return deepcopy(result)
 
 
-def _schedule_agy_refresh(home: Path, pin: object, identity: tuple[str, ...]) -> bool:
+def _schedule_agy_refresh(
+    home: Path,
+    pin: object,
+    identity: tuple[str, ...],
+    *,
+    expected_gen: int | None = None,
+) -> bool:
     global _AGY_REFRESH_INFLIGHT, _AGY_CACHE_GEN
     with _AGY_CATALOG_LOCK:
-        if _AGY_REFRESH_INFLIGHT and _AGY_ACTIVE_IDENTITY == identity:
+        if not _AGY_REFRESH_INFLIGHT:
+            _AGY_REFRESH_INFLIGHT_TOKENS.clear()
+        if expected_gen is not None:
+            if expected_gen != _AGY_CACHE_GEN or (
+                _AGY_ACTIVE_IDENTITY is not None and _AGY_ACTIVE_IDENTITY != identity
+            ):
+                return False
+            gen = expected_gen
+        else:
+            if _AGY_ACTIVE_IDENTITY is not None and _AGY_ACTIVE_IDENTITY != identity:
+                return False
+            gen = _AGY_CACHE_GEN
+        token = (identity, gen)
+        if token in _AGY_REFRESH_INFLIGHT_TOKENS:
             return False
+        _AGY_REFRESH_INFLIGHT_TOKENS.add(token)
         _AGY_REFRESH_INFLIGHT = True
-        gen = _AGY_CACHE_GEN
     pin_copy = deepcopy(pin) if isinstance(pin, Mapping) else pin
 
     def _runner() -> None:
@@ -707,7 +730,8 @@ def _schedule_agy_refresh(home: Path, pin: object, identity: tuple[str, ...]) ->
             _refresh_agy_catalog_once(home, pin_copy, identity, expected_gen=gen)
         finally:
             with _AGY_CATALOG_LOCK:
-                _AGY_REFRESH_INFLIGHT = False
+                _AGY_REFRESH_INFLIGHT_TOKENS.discard(token)
+                _AGY_REFRESH_INFLIGHT = bool(_AGY_REFRESH_INFLIGHT_TOKENS)
 
     thread = threading.Thread(target=_runner, name="teamup-agy-catalog-refresh", daemon=True)
     try:
@@ -715,7 +739,8 @@ def _schedule_agy_refresh(home: Path, pin: object, identity: tuple[str, ...]) ->
         return True
     except Exception:
         with _AGY_CATALOG_LOCK:
-            _AGY_REFRESH_INFLIGHT = False
+            _AGY_REFRESH_INFLIGHT_TOKENS.discard(token)
+            _AGY_REFRESH_INFLIGHT = bool(_AGY_REFRESH_INFLIGHT_TOKENS)
         return False
 
 
@@ -727,17 +752,26 @@ def _probe_antigravity(home: Path, pin: object) -> dict[str, Any]:
         return _parse_agy_catalog(b"", b"")
     now = time.monotonic()
     stale_snapshot: dict[str, Any] | None = None
+    stale_gen: int | None = None
     needs_refresh = False
     wait_event: threading.Event | None = None
     owner_event: threading.Event | None = None
     my_gen: int | None = None
     with _AGY_CATALOG_LOCK:
+        if not _AGY_REFRESH_INFLIGHT:
+            _AGY_REFRESH_INFLIGHT_TOKENS.clear()
         cached = _AGY_CATALOG_CACHE
         if cached is not None and cached[0] == identity:
             if cached[1] > now:
                 return deepcopy(cached[2])
+            if _AGY_ACTIVE_IDENTITY is None:
+                _AGY_ACTIVE_IDENTITY = identity
             stale_snapshot = deepcopy(cached[2])
-            needs_refresh = not _AGY_REFRESH_INFLIGHT
+            stale_gen = _AGY_CACHE_GEN
+            needs_refresh = (
+                _AGY_ACTIVE_IDENTITY == identity
+                and (identity, stale_gen) not in _AGY_REFRESH_INFLIGHT_TOKENS
+            )
         else:
             # Cold miss / identity switch: singleflight per identity so concurrent callers don't herd.
             if identity in _AGY_INFLIGHT_EVENTS:
@@ -750,7 +784,7 @@ def _probe_antigravity(home: Path, pin: object) -> dict[str, Any]:
                 _AGY_INFLIGHT_EVENTS[identity] = owner_event
     if stale_snapshot is not None:
         if needs_refresh:
-            _schedule_agy_refresh(home, pin, identity)
+            _schedule_agy_refresh(home, pin, identity, expected_gen=stale_gen)
         return stale_snapshot
     if wait_event is not None:
         wait_event.wait(timeout=15.0)

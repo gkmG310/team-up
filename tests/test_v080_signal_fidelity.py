@@ -777,5 +777,742 @@ class Package4UsageAndMcpObservabilityTests(unittest.TestCase):
             self.assertIsNone(u2["input_tokens"])
 
 
+class CodexR1RegressionTests(unittest.TestCase):
+    def test_p1_1_timeout_consult_rejects_structured_errors_and_multiline_json(self) -> None:
+        import json as _json
+        from teamupd.workers import run_worker_cli
+        from trisession.headless_job import HeadlessProcessResult
+
+        prose_559 = ("结论：已完成初步排查，定位到相关模块的异常行为与潜在根因。" * 18)[:559]
+        self.assertGreaterEqual(len(prose_559), 500)
+
+        error_cases = [
+            ("auth_401", {"type": "error", "error": {"message": "HTTP 401 Unauthorized"}}),
+            ("turn_failed", {"type": "error", "error": {"message": "Prompt turn ended with reason: failed"}}),
+            ("quota_429", {"type": "error", "statusCode": 429, "error": {"message": "quota exceeded", "statusCode": 429}}),
+        ]
+        cli = HostCliInfo(role="opencode", configured=True, exe="opencode.exe", status="ready")
+
+        for label, err_ev in error_cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ws = root / "repo"
+                ws.mkdir()
+                stdout = (
+                    _json.dumps({"type": "text", "part": {"text": prose_559}}, ensure_ascii=False)
+                    + "\n"
+                    + _json.dumps(err_ev, ensure_ascii=False)
+                    + "\n"
+                ).encode("utf-8")
+                with patch(
+                    "teamupd.workers.run_headless_process",
+                    return_value=HeadlessProcessResult("timeout", 1, stdout, b"", elapsed_sec=120.0, grace_entered=False),
+                ):
+                    outcome = run_worker_cli(
+                        cli, workspace=ws, prompt="review", timeout_seconds=120, read_only=True,
+                    )
+                self.assertFalse(outcome.completed)
+                self.assertEqual(outcome.reason_code, "headless_timed_out")
+                self.assertTrue(outcome.salvage_veto_reason, f"expected salvage veto for {label}")
+
+                store = TeamUpStore(root / "teamup.db")
+                proj = store.create_project(name="p", workspace_path=str(ws), project_id="proj-r1")
+                run = store.create_run(
+                    project_id=proj.get("projectId") or "proj-r1",
+                    title="t", scope="", lead_role="codex", base_commit="",
+                    artifact_type="consult", approval_mode="auto",
+                    cards=[{"cardId": "c1", "title": "review", "summary": "analyze", "paths": [], "eligibleRoles": ["opencode"]}],
+                )
+                job = store.claim_next_dispatch(available_roles={"opencode"})
+                sched = DispatchScheduler(
+                    store=store, runtime=MagicMock(), data_root=root, clis={"opencode": cli},
+                    worker_runner=lambda *_a, **_kw: outcome,
+                )
+                sched._execute_job(job, threading.Event(), cli_snap=cli)
+                conn = store._connect()
+                try:
+                    raw = conn.execute(
+                        "SELECT status, stats_json FROM dispatches WHERE dispatch_id = ?",
+                        (job["dispatchId"],),
+                    ).fetchone()
+                finally:
+                    conn.close()
+                self.assertEqual(raw["status"], "failed", f"{label} must not salvage as passed")
+                self.assertFalse((_json.loads(raw["stats_json"] or "{}")).get("salvaged"))
+
+        # Multi-line pretty-printed JSON & fenced JSON MUST NOT salvage.
+        multiline_json = _json.dumps({"type": "tool_use", "data": "x" * 350}, indent=2)
+        fenced_json = "```json\n" + multiline_json + "\n```"
+        for label, payload in (("multiline_json", multiline_json), ("fenced_json", fenced_json)):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ws = root / "repo"
+                ws.mkdir()
+                stdout = (_json.dumps({"type": "text", "part": {"text": payload}}) + "\n").encode("utf-8")
+                with patch(
+                    "teamupd.workers.run_headless_process",
+                    return_value=HeadlessProcessResult("timeout", 1, stdout, b"", elapsed_sec=120.0, grace_entered=False),
+                ):
+                    outcome = run_worker_cli(cli, workspace=ws, prompt="review", timeout_seconds=120, read_only=True)
+                store = TeamUpStore(root / "teamup.db")
+                proj = store.create_project(name="p", workspace_path=str(ws), project_id="proj-r1j")
+                store.create_run(
+                    project_id=proj.get("projectId") or "proj-r1j",
+                    title="t", scope="", lead_role="codex", base_commit="",
+                    artifact_type="consult", approval_mode="auto",
+                    cards=[{"cardId": "c1", "title": "review", "summary": "analyze", "paths": [], "eligibleRoles": ["opencode"]}],
+                )
+                job = store.claim_next_dispatch(available_roles={"opencode"})
+                sched = DispatchScheduler(
+                    store=store, runtime=MagicMock(), data_root=root, clis={"opencode": cli},
+                    worker_runner=lambda *_a, **_kw: outcome,
+                )
+                sched._execute_job(job, threading.Event(), cli_snap=cli)
+                conn = store._connect()
+                try:
+                    raw = conn.execute("SELECT status FROM dispatches WHERE dispatch_id = ?", (job["dispatchId"],)).fetchone()
+                finally:
+                    conn.close()
+                self.assertEqual(raw["status"], "failed", f"{label} must not salvage")
+
+        # Positive controls: pure prose AND analytical prose quoting HTTP 401 / 429 (with no error event & empty stderr) DO salvage!
+        analytical_prose = (
+            "结论：排查了网关鉴权与限流日志。文本中出现 HTTP 401 Unauthorized 与 HTTP 429 rate limit "
+            "仅属于历史日志示例说明，本轮只读诊断未发生真实报错。"
+            + ("建议核对重试退避参数与告警阈值，确保观测信号准确。" * 8)
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "repo"
+            ws.mkdir()
+            stdout = (_json.dumps({"type": "text", "part": {"text": analytical_prose}}, ensure_ascii=False) + "\n").encode("utf-8")
+            with patch(
+                "teamupd.workers.run_headless_process",
+                return_value=HeadlessProcessResult("timeout", 1, stdout, b"", elapsed_sec=120.0, grace_entered=False),
+            ):
+                outcome = run_worker_cli(cli, workspace=ws, prompt="review", timeout_seconds=120, read_only=True)
+            self.assertEqual(outcome.salvage_veto_reason, "")
+            store = TeamUpStore(root / "teamup.db")
+            proj = store.create_project(name="p", workspace_path=str(ws), project_id="proj-r1ok")
+            store.create_run(
+                project_id=proj.get("projectId") or "proj-r1ok",
+                title="t", scope="", lead_role="codex", base_commit="",
+                artifact_type="consult", approval_mode="auto",
+                cards=[{"cardId": "c1", "title": "review", "summary": "analyze", "paths": [], "eligibleRoles": ["opencode"]}],
+            )
+            job = store.claim_next_dispatch(available_roles={"opencode"})
+            sched = DispatchScheduler(
+                store=store, runtime=MagicMock(), data_root=root, clis={"opencode": cli},
+                worker_runner=lambda *_a, **_kw: outcome,
+            )
+            sched._execute_job(job, threading.Event(), cli_snap=cli)
+            conn = store._connect()
+            try:
+                raw = conn.execute("SELECT status, stats_json FROM dispatches WHERE dispatch_id = ?", (job["dispatchId"],)).fetchone()
+            finally:
+                conn.close()
+            self.assertEqual(raw["status"], "passed")
+            self.assertTrue((_json.loads(raw["stats_json"] or "{}")).get("salvaged"))
+
+    def test_p1_2_exit_zero_stderr_turn_failed_not_empty_pass(self) -> None:
+        import json as _json
+        from teamupd.workers import run_worker_cli
+        from trisession.headless_job import HeadlessProcessResult
+
+        cli = HostCliInfo(role="opencode", configured=True, exe="opencode.exe", status="ready")
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            with patch(
+                "teamupd.workers.run_headless_process",
+                return_value=HeadlessProcessResult(
+                    "exited", 0, b"", b"Prompt turn ended with reason: failed\n",
+                    elapsed_sec=3.0, grace_entered=False,
+                ),
+            ):
+                outcome = run_worker_cli(cli, workspace=ws, prompt="review", timeout_seconds=120, read_only=True)
+            self.assertFalse(outcome.completed)
+            self.assertEqual(outcome.reason_code, "headless_provider_turn_failed")
+            self.assertIn("Prompt turn ended with reason: failed", outcome.summary)
+
+            # Control 1: plain stdout only (no structured error, empty stderr) must NOT trigger turn_failed.
+            with patch(
+                "teamupd.workers.run_headless_process",
+                return_value=HeadlessProcessResult(
+                    "exited", 0, b"Prompt turn ended with reason: failed\n", b"",
+                    elapsed_sec=3.0, grace_entered=False,
+                ),
+            ):
+                out_plain = run_worker_cli(cli, workspace=ws, prompt="review", timeout_seconds=120, read_only=True)
+            self.assertTrue(out_plain.completed)
+
+            # Control 2: genuine terminal success frame still wins over stderr text.
+            success_stdout = (
+                _json.dumps({"type": "text", "part": {"text": "done ok"}})
+                + "\n"
+                + _json.dumps({"type": "step_finish", "part": {"reason": "stop"}})
+                + "\n"
+            ).encode("utf-8")
+            with patch(
+                "teamupd.workers.run_headless_process",
+                return_value=HeadlessProcessResult(
+                    "exited", 0, success_stdout, b"Prompt turn ended with reason: failed\n",
+                    elapsed_sec=3.0, grace_entered=False,
+                ),
+            ):
+                out_ok = run_worker_cli(cli, workspace=ws, prompt="review", timeout_seconds=120, read_only=True)
+            self.assertTrue(out_ok.completed)
+
+    def test_p1_3_mcp_resubmit_atomic_per_attempt_model_and_usage(self) -> None:
+        from tests.test_v073_mcp_bridge import _Harness
+
+        def _usage_rows(harness):
+            conn = harness.store._connect()
+            try:
+                return [
+                    dict(r) for r in conn.execute(
+                        "SELECT call_id, model, input_tokens, cache_read_tokens, precision, unknown_reason "
+                        "FROM usage_records ORDER BY call_id ASC"
+                    ).fetchall()
+                ]
+            finally:
+                conn.close()
+
+        # Case A: resubmit omits usage & switches model -> NO splicing across attempts.
+        with _Harness() as harness:
+            harness.create_run(role="kimiwork", artifact_type="consult", paths=[])
+            st, claimed = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+            self.assertEqual(st, 200)
+            did = claimed["card"]["dispatchId"]
+            st1, r1 = harness.request("POST", "/api/mcp/worker/submit", {
+                "dispatchId": did, "role": "kimiwork", "summary": "", "passed": True,
+                "model": "first",
+                "usage": {"input_tokens": 500, "cache_read_tokens": 300, "input_includes_cache": True},
+            })
+            self.assertEqual(st1, 200)
+            self.assertTrue(r1.get("retryInPlace"))
+            st2, r2 = harness.request("POST", "/api/mcp/worker/submit", {
+                "dispatchId": did, "role": "kimiwork", "summary": "ok", "passed": True,
+                "model": "second",
+            })
+            self.assertEqual(st2, 200)
+            self.assertTrue(r2.get("accepted"))
+            rows = _usage_rows(harness)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual((rows[0]["call_id"], rows[0]["model"], rows[0]["input_tokens"], rows[0]["cache_read_tokens"], rows[0]["precision"]), ("mcp:submit-1", "first", 500, 300, "exact"))
+            self.assertEqual((rows[1]["call_id"], rows[1]["model"], rows[1]["input_tokens"], rows[1]["cache_read_tokens"], rows[1]["precision"], rows[1]["unknown_reason"]), ("mcp:submit-2", "second", None, None, "unknown", "usage_not_reported_by_mcp"))
+
+        # Case B: resubmit omits model & passes new usage -> model stays "" (not "first").
+        with _Harness() as harness:
+            harness.create_run(role="kimiwork", artifact_type="consult", paths=[])
+            _, claimed = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+            did = claimed["card"]["dispatchId"]
+            harness.request("POST", "/api/mcp/worker/submit", {
+                "dispatchId": did, "role": "kimiwork", "summary": "", "passed": True,
+                "model": "first",
+                "usage": {"input_tokens": 100, "cache_read_tokens": 20, "input_includes_cache": True},
+            })
+            _, r2 = harness.request("POST", "/api/mcp/worker/submit", {
+                "dispatchId": did, "role": "kimiwork", "summary": "ok", "passed": True,
+                "usage": {"input_tokens": 250, "cache_read_tokens": 50, "input_includes_cache": True},
+            })
+            self.assertTrue(r2.get("accepted"))
+            rows = _usage_rows(harness)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["model"], "first")
+            self.assertEqual((rows[1]["model"], rows[1]["input_tokens"], rows[1]["cache_read_tokens"]), ("", 250, 50))
+
+        # Case C: code card verify failure -> retryInPlace -> rework resubmit keeps independent rows.
+        with _Harness() as harness:
+            harness.create_run(
+                role="kimiwork",
+                artifact_type="code",
+                paths=["src/allowed.txt"],
+                verify_commands=[["python", "-B", "verify_ok.py"]],
+                max_attempts=2,
+            )
+            _, claimed = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+            did = claimed["card"]["dispatchId"]
+            wt = Path(claimed["card"]["worktreePath"])
+            (wt / "src" / "allowed.txt").write_text("bad\n", encoding="utf-8")
+            _, r1 = harness.request("POST", "/api/mcp/worker/submit", {
+                "dispatchId": did, "role": "kimiwork", "summary": "try1", "passed": True,
+                "model": "coder-v1",
+                "usage": {"input_tokens": 400, "cache_read_tokens": 100, "input_includes_cache": True},
+            })
+            self.assertTrue(r1.get("retryInPlace"))
+            (wt / "src" / "allowed.txt").write_text("ok\n", encoding="utf-8")
+            _, r2 = harness.request("POST", "/api/mcp/worker/submit", {
+                "dispatchId": did, "role": "kimiwork", "summary": "try2", "passed": True,
+                "model": "coder-v2",
+                "usage": {"input_tokens": 600, "cache_read_tokens": 200, "input_includes_cache": True},
+            })
+            self.assertTrue(r2.get("accepted"))
+            rows = _usage_rows(harness)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual((rows[0]["call_id"], rows[0]["model"], rows[0]["input_tokens"]), ("mcp:submit-1", "coder-v1", 400))
+            self.assertEqual((rows[1]["call_id"], rows[1]["model"], rows[1]["input_tokens"]), ("mcp:submit-2", "coder-v2", 600))
+
+    def test_p1_4_decoupled_usage_retry_survives_sqlite_busy(self) -> None:
+        import sqlite3 as _sqlite3
+        from tests.test_v073_mcp_bridge import _Harness
+
+        # Case 1: business succeeds, first record_usage_call hits SQLite busy -> flush retries ONLY usage!
+        with _Harness() as harness:
+            harness.app.mcp_leases.settlement_retry_interval_sec = 0.0
+            harness.create_run(role="kimiwork", artifact_type="consult", paths=[])
+            _, claimed = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+            did = claimed["card"]["dispatchId"]
+            orig_record = harness.store.record_usage_call
+            orig_finish = harness.scheduler._finish_dispatch
+            calls = {"record": 0, "finish": 0}
+
+            def flaky_record(*a, **kw):
+                calls["record"] += 1
+                if calls["record"] == 1:
+                    raise _sqlite3.OperationalError("database is locked")
+                return orig_record(*a, **kw)
+
+            def counting_finish(*a, **kw):
+                calls["finish"] += 1
+                return orig_finish(*a, **kw)
+
+            with patch.object(harness.store, "record_usage_call", side_effect=flaky_record), \
+                 patch.object(harness.scheduler, "_finish_dispatch", side_effect=counting_finish):
+                st, res = harness.request("POST", "/api/mcp/worker/submit", {
+                    "dispatchId": did, "role": "kimiwork", "summary": "done", "passed": True,
+                    "model": "kimi-k2.5",
+                    "usage": {"input_tokens": 500, "cache_read_tokens": 300, "input_includes_cache": True},
+                })
+                self.assertEqual(st, 200)
+                self.assertTrue(res.get("accepted"))
+                self.assertEqual(calls["finish"], 1)
+                self.assertEqual(harness.app.mcp_leases.active_count(), 0)
+                self.assertEqual(harness.app.mcp_leases.flush_pending_settlements(), 1)
+                self.assertEqual(calls["finish"], 1)  # MUST NOT re-run business settlement!
+                self.assertEqual(calls["record"], 2)
+                self.assertEqual(harness.app.mcp_leases.flush_pending_settlements(), 0)
+
+            conn = harness.store._connect()
+            try:
+                rows = conn.execute("SELECT model, input_tokens, cache_read_tokens, precision FROM usage_records").fetchall()
+            finally:
+                conn.close()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(tuple(rows[0]), ("kimi-k2.5", 500, 300, "exact"))
+
+        # Case 2: business fails first, then usage fails on first flush -> subsequent flush retries ONLY usage!
+        with _Harness() as harness:
+            harness.app.mcp_leases.settlement_retry_interval_sec = 0.0
+            harness.create_run(role="kimiwork", artifact_type="consult", paths=[])
+            _, claimed = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+            did = claimed["card"]["dispatchId"]
+            orig_record = harness.store.record_usage_call
+            orig_finish = harness.scheduler._finish_dispatch
+            calls = {"record": 0, "finish": 0}
+
+            def flaky_finish(*a, **kw):
+                calls["finish"] += 1
+                if calls["finish"] == 1:
+                    raise _sqlite3.OperationalError("database is locked")
+                return orig_finish(*a, **kw)
+
+            def flaky_record2(*a, **kw):
+                calls["record"] += 1
+                if calls["record"] == 1:
+                    raise _sqlite3.OperationalError("database is locked")
+                return orig_record(*a, **kw)
+
+            with patch.object(harness.scheduler, "_finish_dispatch", side_effect=flaky_finish), \
+                 patch.object(harness.store, "record_usage_call", side_effect=flaky_record2):
+                harness.request("POST", "/api/mcp/worker/submit", {
+                    "dispatchId": did, "role": "kimiwork", "summary": "done", "passed": True,
+                    "model": "kimi-k2.5",
+                    "usage": {"input_tokens": 300, "cache_read_tokens": 100, "input_includes_cache": True},
+                })
+                self.assertEqual(calls["finish"], 1)
+                self.assertEqual(calls["record"], 0)
+                self.assertEqual(harness.app.mcp_leases.flush_pending_settlements(), 1)
+                self.assertEqual(calls["finish"], 2)
+                self.assertEqual(calls["record"], 1)
+                self.assertEqual(harness.app.mcp_leases.flush_pending_settlements(), 1)
+                self.assertEqual(calls["finish"], 2)  # Business NOT re-entered!
+                self.assertEqual(calls["record"], 2)
+
+        # Case 3: permanent record_usage_call failure is bounded by _USAGE_RETRY_MAX_ATTEMPTS.
+        from teamupd.mcp_bridge import _USAGE_RETRY_MAX_ATTEMPTS
+        with tempfile.TemporaryDirectory() as td:
+            store = MagicMock()
+            store.record_usage_call.side_effect = RuntimeError("permanent")
+            mgr = McpLeaseManager(store, MagicMock(), MagicMock(), MagicMock(), Path(td), settlement_retry_interval_sec=0.0)
+            snap = {
+                "project_id": "p", "task_ref": "T", "dispatch_id": "d", "attempt": 1,
+                "call_id": "mcp:submit-1", "role": "kimiwork", "model": "m", "purpose": "discuss",
+                "reported_usage": None,
+            }
+            ok, _ = mgr._record_or_enqueue_usage(snap)
+            self.assertFalse(ok)
+            for _ in range(_USAGE_RETRY_MAX_ATTEMPTS + 2):
+                mgr.flush_pending_usage_records()
+            self.assertEqual(store.record_usage_call.call_count, _USAGE_RETRY_MAX_ATTEMPTS)
+            self.assertEqual(len(mgr._pending_usage_records), 0)
+
+    def test_p1_5_agy_stale_refresh_pre_and_post_schedule_interleave(self) -> None:
+        orig_cache = model_probe._AGY_CATALOG_CACHE
+        orig_inflight = model_probe._AGY_REFRESH_INFLIGHT
+        orig_tokens = set(model_probe._AGY_REFRESH_INFLIGHT_TOKENS)
+        orig_gen = model_probe._AGY_CACHE_GEN
+        orig_active = model_probe._AGY_ACTIVE_IDENTITY
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                home_a = Path(td) / "a"
+                home_b = Path(td) / "b"
+                for h in (home_a, home_b):
+                    exe = h / model_probe.ANTIGRAVITY_EXE
+                    exe.parent.mkdir(parents=True)
+                    exe.write_bytes(b"fake")
+                id_a = model_probe._agy_cache_key_for_input(home_a, None)
+                id_b = model_probe._agy_cache_key_for_input(home_b, None)
+                cat_a = {
+                    "defaultModel": "model-a", "defaultDisplayName": "A",
+                    "availableModels": [{"id": "model-a", "family": "A"}],
+                    "supportsCliOverride": True, "supportsEffortOverride": False,
+                    "cliFlag": "--model", "source": "antigravity_cli_models", "stale": False,
+                }
+                cat_b = {
+                    "defaultModel": "model-b", "defaultDisplayName": "B",
+                    "availableModels": [{"id": "model-b", "family": "B"}],
+                    "supportsCliOverride": True, "supportsEffortOverride": False,
+                    "cliFlag": "--model", "source": "antigravity_cli_models", "stale": False,
+                }
+
+                # Pre-schedule interleave: A reads stale snapshot at gen 1, pauses before _schedule_agy_refresh;
+                # B cold-probes to gen 2; A resumes and MUST NOT borrow gen 2 or overwrite B!
+                model_probe._AGY_CACHE_GEN = 1
+                model_probe._AGY_ACTIVE_IDENTITY = id_a
+                model_probe._AGY_REFRESH_INFLIGHT = False
+                model_probe._AGY_REFRESH_INFLIGHT_TOKENS.clear()
+                model_probe._AGY_CATALOG_CACHE = (id_a, time.monotonic() - 1.0, cat_a)
+
+                a_paused = threading.Event()
+                a_resume = threading.Event()
+                orig_schedule = model_probe._schedule_agy_refresh
+                schedule_results: list[bool] = []
+
+                def intercept_schedule(home, pin, identity, *, expected_gen=None):
+                    if identity == id_a:
+                        a_paused.set()
+                        a_resume.wait(timeout=2.0)
+                    res = orig_schedule(home, pin, identity, expected_gen=expected_gen)
+                    if identity == id_a:
+                        schedule_results.append(res)
+                    return res
+
+                def fake_query(cli_path):
+                    return cat_b if str(home_b) in str(cli_path) else cat_a
+
+                with patch.object(model_probe, "_schedule_agy_refresh", side_effect=intercept_schedule), \
+                     patch.object(model_probe, "_query_agy_catalog", side_effect=fake_query):
+                    t_a = threading.Thread(target=model_probe._probe_antigravity, args=(home_a, None))
+                    t_a.start()
+                    self.assertTrue(a_paused.wait(timeout=2.0))
+                    # B switches active identity and writes gen 2 cache while A is paused.
+                    res_b = model_probe._probe_antigravity(home_b, None)
+                    self.assertEqual(res_b["defaultModel"], "model-b")
+                    a_resume.set()
+                    t_a.join(timeout=2.0)
+
+                self.assertEqual(schedule_results, [False])
+                self.assertEqual(model_probe._AGY_ACTIVE_IDENTITY, id_b)
+                self.assertEqual(model_probe._AGY_CATALOG_CACHE[0], id_b)
+                self.assertEqual(model_probe.cached_antigravity_default_model(), "model-b")
+
+                # Post-schedule interleave: A's thread finishes after B started its own refresh;
+                # A MUST NOT clear B's inflight token or overwrite B's cache.
+                b_token = (id_b, model_probe._AGY_CACHE_GEN)
+                with model_probe._AGY_CATALOG_LOCK:
+                    model_probe._AGY_REFRESH_INFLIGHT_TOKENS.add(b_token)
+                    model_probe._AGY_REFRESH_INFLIGHT = True
+                old_started = threading.Event()
+                old_release = threading.Event()
+                # Simulate old gen=1 thread completing while gen=2 token is active.
+                model_probe._AGY_REFRESH_INFLIGHT_TOKENS.add((id_a, 1))
+                with patch.object(model_probe, "_query_agy_catalog", side_effect=lambda _c: (old_started.set(), old_release.wait(2.0), cat_a)[2]):
+                    def old_run():
+                        try:
+                            model_probe._refresh_agy_catalog_once(home_a, None, id_a, expected_gen=1)
+                        finally:
+                            with model_probe._AGY_CATALOG_LOCK:
+                                model_probe._AGY_REFRESH_INFLIGHT_TOKENS.discard((id_a, 1))
+                                model_probe._AGY_REFRESH_INFLIGHT = bool(model_probe._AGY_REFRESH_INFLIGHT_TOKENS)
+                    t_old = threading.Thread(target=old_run)
+                    t_old.start()
+                    self.assertTrue(old_started.wait(timeout=2.0))
+                    old_release.set()
+                    t_old.join(timeout=2.0)
+                self.assertIn(b_token, model_probe._AGY_REFRESH_INFLIGHT_TOKENS)
+                self.assertTrue(model_probe._AGY_REFRESH_INFLIGHT)
+                self.assertEqual(model_probe._AGY_CATALOG_CACHE[0], id_b)
+                self.assertEqual(model_probe.cached_antigravity_default_model(), "model-b")
+        finally:
+            model_probe._AGY_CATALOG_CACHE = orig_cache
+            model_probe._AGY_REFRESH_INFLIGHT = orig_inflight
+            model_probe._AGY_REFRESH_INFLIGHT_TOKENS.clear()
+            model_probe._AGY_REFRESH_INFLIGHT_TOKENS.update(orig_tokens)
+            model_probe._AGY_CACHE_GEN = orig_gen
+            model_probe._AGY_ACTIVE_IDENTITY = orig_active
+
+    def test_p2_1_cross_run_readonly_focus_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "repo"
+            ws.mkdir()
+            store = TeamUpStore(root / "teamup.db")
+            proj = store.create_project(name="p", workspace_path=str(ws), project_id="proj-p21")
+            pid = proj.get("projectId") or "proj-p21"
+
+            # consult then research on same path -> BOTH succeed!
+            r1 = store.create_run(
+                project_id=pid, title="c", scope="", lead_role="codex", base_commit="",
+                artifact_type="consult", approval_mode="auto",
+                cards=[{"cardId": "c1", "title": "c", "summary": "s", "paths": ["src/core.py"], "eligibleRoles": ["opencode"]}],
+            )
+            r2 = store.create_run(
+                project_id=pid, title="r", scope="", lead_role="codex", base_commit="",
+                artifact_type="research", approval_mode="auto",
+                cards=[{"cardId": "c1", "title": "r", "summary": "s", "paths": ["src/core.py"], "eligibleRoles": ["opencode"]}],
+            )
+            self.assertNotEqual(r1["taskRef"], r2["taskRef"])
+
+            # code on same path while readonly runs active -> succeeds!
+            r3 = store.create_run(
+                project_id=pid, title="w1", scope="", lead_role="codex", base_commit="",
+                artifact_type="code", approval_mode="auto",
+                cards=[{"cardId": "c1", "title": "w", "summary": "s", "paths": ["src/core.py"], "eligibleRoles": ["opencode"]}],
+            )
+            self.assertTrue(r3["taskRef"])
+
+            # Another consult on same path while code run active -> succeeds!
+            r4 = store.create_run(
+                project_id=pid, title="c2", scope="", lead_role="codex", base_commit="",
+                artifact_type="consult", approval_mode="auto",
+                cards=[{"cardId": "c1", "title": "c2", "summary": "s", "paths": ["src/core.py"], "eligibleRoles": ["opencode"]}],
+            )
+            self.assertTrue(r4["taskRef"])
+
+            # Second code run on same path -> MUST raise active_write_paths_conflict!
+            with self.assertRaises(StoreError) as ctx:
+                store.create_run(
+                    project_id=pid, title="w2", scope="", lead_role="codex", base_commit="",
+                    artifact_type="code", approval_mode="auto",
+                    cards=[{"cardId": "c1", "title": "w2", "summary": "s", "paths": ["src/core.py"], "eligibleRoles": ["opencode"]}],
+                )
+            self.assertEqual(ctx.exception.code, "active_write_paths_conflict")
+
+            # Bakeoff run on same path -> MUST also raise active_write_paths_conflict!
+            with self.assertRaises(StoreError) as ctx_b:
+                store.create_run(
+                    project_id=pid, title="bake", scope="", lead_role="codex", base_commit="",
+                    artifact_type="consult", approval_mode="auto",
+                    spec={"taskKind": "bakeoff"},
+                    cards=[
+                        {"cardId": "b1", "title": "b1", "summary": "s", "paths": ["src/core.py"], "eligibleRoles": ["opencode"]},
+                        {"cardId": "b2", "title": "b2", "summary": "s", "paths": ["src/other.py"], "eligibleRoles": ["dsh"]},
+                    ],
+                )
+            self.assertEqual(ctx_b.exception.code, "active_write_paths_conflict")
+
+    def test_p2_2_agy_zero_cache_missing_total_or_null_output(self) -> None:
+        ev_missing_tot = {
+            "event": "result",
+            "result": {"usage": {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 20}},
+        }
+        r_miss = extract_usage_from_jsonl_events([ev_missing_tot], role="antigravity")[0]
+        self.assertEqual(r_miss.precision, "unknown")
+        self.assertEqual(r_miss.unknown_reason, "ambiguous_cache_accounting")
+
+        ev_null_out = {
+            "event": "result",
+            "result": {"usage": {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": None, "total_tokens": 999}},
+        }
+        r_null = extract_usage_from_jsonl_events([ev_null_out], role="antigravity")[0]
+        self.assertEqual(r_null.precision, "unknown")
+        self.assertEqual(r_null.unknown_reason, "invalid_cached_token_field")
+
+        ev_exact = {
+            "event": "result",
+            "result": {"usage": {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 20, "total_tokens": 120}},
+        }
+        r_ok = extract_usage_from_jsonl_events([ev_exact], role="antigravity")[0]
+        self.assertEqual(r_ok.precision, "exact")
+        self.assertEqual(r_ok.input_tokens, 100)
+        self.assertEqual(r_ok.cache_read_tokens, 0)
+
+    def test_p2_3_slow_git_sampler_does_not_block_dispatch_submit_or_sweep(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wt = root / "wt"
+            wt.mkdir()
+            store = MagicMock()
+            store.is_dispatch_cancelled.return_value = False
+            store.fail_unclaimable_tasks.return_value = []
+            store.claim_ready_dispatches.return_value = []
+            runtime = MagicMock()
+            runtime.check_scoped_changes.return_value = SimpleNamespace(ok=True)
+            runtime.commit_scoped_changes.return_value = SimpleNamespace(
+                ok=True, changed_paths=["src/a.py"], commit_sha="abc123", diff_stats={"files": 1, "added": 1, "deleted": 0},
+            )
+            sched = DispatchScheduler(store=store, runtime=runtime, data_root=root, clis={})
+            mgr = McpLeaseManager(store, runtime, sched, MagicMock(), root)
+            lease = McpLease(
+                dispatch_id="dsp-slow", role="kimiwork", card_id="c1", task_ref="TASK-S",
+                run_id="run-s", attempt=1,
+                job={"projectId": "proj-1", "taskRef": "TASK-S", "paths": ["src/a.py"], "verifyCommands": []},
+                handle=SimpleNamespace(worktree_dir=wt),
+                worktree_path=str(wt),
+                artifact_type="code",
+                created_at=time.time(),
+                lease_expires_at=time.time() + 600,
+            )
+            with mgr._lock:
+                mgr._leases[lease.dispatch_id] = lease
+
+            git_entered = threading.Event()
+            git_release = threading.Event()
+            progress_calls: list[dict] = []
+
+            def slow_git(*_a, **_kw):
+                git_entered.set()
+                git_release.wait(timeout=5.0)
+                return SimpleNamespace(returncode=0, stdout=" M src/a.py\x00")
+
+            with patch("teamupd.mcp_bridge.subprocess.run", side_effect=slow_git), \
+                 patch.object(mgr, "_write_live_progress", side_effect=lambda *a, **kw: progress_calls.append(kw)), \
+                 patch.object(sched, "_retry_unsettled_dispatches", wraps=sched._retry_unsettled_dispatches) as spy_retry, \
+                 patch.object(sched, "_finish_dispatch", return_value={"status": "accepted", "cards": [{"cardId": "c1", "runs": [{"dispatchId": "dsp-slow", "status": "passed", "commitSha": "abc123"}]}]}):
+                t0 = time.monotonic()
+                sched._dispatch_available()
+                self.assertLess(time.monotonic() - t0, 1.0)
+                self.assertTrue(spy_retry.called)
+                self.assertTrue(git_entered.wait(timeout=2.0))
+
+                # Submit completes immediately while git status is still blocked!
+                t1 = time.monotonic()
+                sub = mgr.submit("dsp-slow", role="kimiwork", summary="done", passed=True)
+                self.assertLess(time.monotonic() - t1, 1.0)
+                self.assertTrue(sub.get("accepted"))
+
+                # Sweep also completes immediately with an expired lease while git is blocked.
+                exp_lease = McpLease(
+                    dispatch_id="dsp-exp", role="kimiwork", card_id="c2", task_ref="TASK-E",
+                    run_id="run-e", attempt=1,
+                    job={"projectId": "proj-1", "taskRef": "TASK-E", "paths": ["src/b.py"]},
+                    handle=SimpleNamespace(worktree_dir=wt),
+                    worktree_path=str(wt),
+                    artifact_type="code",
+                    created_at=time.time() - 900,
+                    lease_expires_at=time.time() - 10,
+                )
+                with mgr._lock:
+                    mgr._leases[exp_lease.dispatch_id] = exp_lease
+                t2 = time.monotonic()
+                reclaimed = mgr.sweep_expired_leases()
+                self.assertLess(time.monotonic() - t2, 1.0)
+                self.assertEqual(reclaimed, 1)
+
+                git_release.set()
+                deadline = time.monotonic() + 2.0
+                while mgr._fs_sampler_running and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                # Stale git result MUST NOT push live progress for the already-submitted lease.
+                self.assertEqual(progress_calls, [])
+
+    def test_p2_4_extended_sec_and_summary_consistency(self) -> None:
+        from teamupd.workers import run_worker_cli
+        from trisession.headless_job import HeadlessProcessResult
+
+        cli = HostCliInfo(role="opencode", configured=True, exe="opencode.exe", status="ready")
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            # Case 1: soft limit 180s, grace entered, exits successfully at 193s -> extended_sec == 13.0.
+            with patch(
+                "teamupd.workers.run_headless_process",
+                return_value=HeadlessProcessResult("exited", 0, b"", b"", elapsed_sec=193.0, grace_entered=True),
+            ):
+                ok_out = run_worker_cli(cli, workspace=ws, prompt="review", timeout_seconds=180, read_only=True)
+            self.assertEqual(ok_out.elapsed_sec, 193.0)
+            self.assertEqual(ok_out.extended_sec, 13.0)
+
+            # Case 2: soft limit 180s, grace NOT entered, timed_out at 193s -> extended_sec is None & NO "经活跃顺延".
+            with patch(
+                "teamupd.workers.run_headless_process",
+                return_value=HeadlessProcessResult("timeout", 1, b"", b"", elapsed_sec=193.0, grace_entered=False),
+            ):
+                to_out = run_worker_cli(cli, workspace=ws, prompt="review", timeout_seconds=180, read_only=True)
+            self.assertIsNone(to_out.extended_sec)
+            self.assertNotIn("经活跃顺延", to_out.summary)
+
+            # Case 3a: failure exit (exit_code=1) after grace entered also records extended_sec == 13.0.
+            with patch(
+                "teamupd.workers.run_headless_process",
+                return_value=HeadlessProcessResult("exited", 1, b"", b"boom\n", elapsed_sec=193.0, grace_entered=True),
+            ):
+                fail_out = run_worker_cli(cli, workspace=ws, prompt="review", timeout_seconds=180, read_only=True)
+            self.assertFalse(fail_out.completed)
+            self.assertEqual(fail_out.elapsed_sec, 193.0)
+            self.assertEqual(fail_out.extended_sec, 13.0)
+
+            # Case 3b: post-return cleanup/parse delay does NOT inflate elapsed_sec or extended_sec.
+            ticks = iter([100.0, 293.0, 350.0, 400.0])
+
+            def fake_run_4arg(_argv, _ws, **kwargs):
+                kwargs["on_progress"]({"timeoutGraceActive": True, "graceRemainingSec": 10.0, "outputBytes": 5, "fsChanges": 0})
+                return HeadlessProcessResult("exited", 0, b"", b"")
+
+            with patch("teamupd.workers.run_headless_process", side_effect=fake_run_4arg), \
+                 patch("teamupd.workers.time.monotonic", side_effect=lambda: next(ticks, 400.0)):
+                delay_out = run_worker_cli(cli, workspace=ws, prompt="review", timeout_seconds=180, read_only=True)
+            self.assertEqual(delay_out.elapsed_sec, 193.0)
+            self.assertEqual(delay_out.extended_sec, 13.0)
+
+    def test_p2_5_nested_think_no_leak_and_linear_time(self) -> None:
+        nested = "<think>one\n<think>inner</think>\nouter private</think>\nError: test"
+        self.assertEqual(strip_think_tags(nested), "Error: test")
+
+        nested_unclosed = "<think>outer\n<think>inner</think>\nunclosed private"
+        self.assertEqual(strip_think_tags(nested_unclosed), "")
+
+        self.assertEqual(strip_think_tags("Invalid XML tag <think> in template line 42"), "Invalid XML tag <think> in template line 42")
+        self.assertEqual(strip_think_tags("Parse error: unexpected closing tag </think> at col 12"), "Parse error: unexpected closing tag </think> at col 12")
+
+        t0 = time.perf_counter()
+        res = strip_think_tags("z<think>" * 4000)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(res, "z<think>" * 4000)
+        self.assertLess(elapsed_ms, 50.0, f"strip_think_tags took {elapsed_ms:.1f}ms (expected linear time)")
+
+    def test_p2_6_unified_diff_headers_filtered_from_error_detail(self) -> None:
+        self.assertTrue(is_diff_or_code_noise_line("--- a/a.py"))
+        self.assertTrue(is_diff_or_code_noise_line("+++ b/src/pkg/file name.py"))
+        self.assertFalse(is_diff_or_code_noise_line("--- FATAL: database unavailable"))
+        self.assertFalse(is_diff_or_code_noise_line("--- a/ is not a valid prefix"))
+
+        empty_info = {"found": False, "message": "", "fallback_name": "", "semantic_text": "", "retry_after_ms": None}
+        diff_stderr = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\nTypeError: missing x"
+        _rc, detail = _cli_failure([], [], [], [diff_stderr], "headless_cli_exit_1", "", empty_info, stderr_tail=diff_stderr)
+        self.assertEqual(detail, "TypeError: missing x")
+
+        struct_info = {
+            "found": True,
+            "status_code": None,
+            "message": diff_stderr,
+            "fallback_name": "",
+            "semantic_text": diff_stderr,
+            "retry_after_ms": None,
+            "from_retry_fallback": False,
+        }
+        _rc2, detail2 = _cli_failure([], [], [], [], "headless_cli_exit_1", "", struct_info)
+        self.assertEqual(detail2, "TypeError: missing x")
+
+
 if __name__ == "__main__":
     unittest.main()

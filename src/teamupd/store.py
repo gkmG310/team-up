@@ -1689,23 +1689,37 @@ class TeamUpStore(StoreTelemetryMixin):
                     blueprint_digest=str(blueprint_ref.get("blueprintDigest") or ""),
                 )
 
-            # Cross-run exclusive_paths conflict check (includes unmerged passed cards in ready_to_accept/running)
-            active_tasks = conn.execute(
-                "SELECT r.task_ref, t.card_id, t.paths_json FROM tasks t JOIN runs r ON r.run_id = t.run_id "
-                "WHERE r.project_id = ? AND r.status IN ('pending_approval','running','ready_to_accept') AND r.deleted = 0 "
-                "AND t.status IN ('queued','running','verifying','passed')",
-                (project_id,),
-            ).fetchall()
-            new_all_paths = [p for c in norm_cards for p in c["paths"]]
-            for at in active_tasks:
-                other_paths = _json_loads(at["paths_json"], [])
-                if _path_lists_overlap(new_all_paths, other_paths):
-                    raise StoreError(
-                        "active_write_paths_conflict",
-                        f"与在跑/待验收任务 {at['task_ref']} ({at['card_id']}) 存在写域冲突",
-                        status=409,
-                        details={"conflictingTaskRefs": [at["task_ref"]], "cardId": at["card_id"]},
+            # Cross-run exclusive_paths conflict check (includes unmerged passed cards in ready_to_accept/running).
+            # Non-bakeoff consult/research runs are strictly read-only focus hints and never block or get blocked by paths.
+            new_is_readonly = eff_artifact_type in ("consult", "research") and not is_bakeoff
+            if not new_is_readonly:
+                active_tasks = conn.execute(
+                    "SELECT r.task_ref, r.artifact_type, r.spec_json, t.card_id, t.paths_json FROM tasks t JOIN runs r ON r.run_id = t.run_id "
+                    "WHERE r.project_id = ? AND r.status IN ('pending_approval','running','ready_to_accept') AND r.deleted = 0 "
+                    "AND t.status IN ('queued','running','verifying','passed')",
+                    (project_id,),
+                ).fetchall()
+                new_all_paths = [p for c in norm_cards for p in c["paths"]]
+                for at in active_tasks:
+                    at_spec = _json_loads(at["spec_json"], {})
+                    at_is_bakeoff = isinstance(at_spec, dict) and (
+                        str(at_spec.get("taskKind") or "").strip().lower() == "bakeoff"
+                        or (isinstance(at_spec.get("bakeoff"), dict) and at_spec["bakeoff"].get("enabled") is True)
                     )
+                    at_is_readonly = (
+                        normalize_artifact_type(at["artifact_type"]) in ("consult", "research")
+                        and not at_is_bakeoff
+                    )
+                    if at_is_readonly:
+                        continue
+                    other_paths = _json_loads(at["paths_json"], [])
+                    if _path_lists_overlap(new_all_paths, other_paths):
+                        raise StoreError(
+                            "active_write_paths_conflict",
+                            f"与在跑/待验收任务 {at['task_ref']} ({at['card_id']}) 存在写域冲突",
+                            status=409,
+                            details={"conflictingTaskRefs": [at["task_ref"]], "cardId": at["card_id"]},
+                        )
 
             conn.execute(
                 "INSERT INTO runs(run_id, task_ref, request_id, project_id, title, scope, lead_role, base_commit, "

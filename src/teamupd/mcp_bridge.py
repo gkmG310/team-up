@@ -44,8 +44,11 @@ _SUMMARY_MAX_CHARS = 600
 _MCP_VERIFY_TOTAL_TIMEOUT_SEC = 540.0
 _SETTLEMENT_RETRY_INTERVAL_SEC = 2.0
 _SETTLEMENT_RETRY_MAX_INTERVAL_SEC = 30.0
+_USAGE_RETRY_MAX_ATTEMPTS = 10
+_MAX_PENDING_USAGE_RECORDS = 256
 _FS_SAMPLE_INTERVAL_SEC = 15.0
 _FS_PROGRESS_REPEAT_SEC = 60.0
+_UNSET: Any = object()
 _MCP_MODEL_MAX_CHARS = 96
 _SQLITE_INT64_MAX = 9_223_372_036_854_775_807
 _MCP_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ufeff]")
@@ -246,6 +249,7 @@ class McpLease:
     actual_model: str = ""
     reported_usage: dict[str, Any] | None = None
     usage_recorded: bool = False
+    submitting: bool = False
     submit_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
 
@@ -286,7 +290,11 @@ class McpLeaseManager:
         self._verifying_claims: set[str] = set()
         self._pending_settlements: dict[str, dict[str, Any]] = {}
         self._flushing_settlements: set[str] = set()
+        self._pending_usage_records: dict[str, dict[str, Any]] = {}
+        self._flushing_usage_records: set[str] = set()
         self._inflight_settlements: int = 0
+        self._fs_sampler_running: bool = False
+        self._stopped: bool = False
         self._watchers: dict[str, int] = {}
         self._last_seen: dict[str, float] = {}
         try:
@@ -1477,7 +1485,13 @@ class McpLeaseManager:
         return "unknown", found
 
     @staticmethod
-    def _build_usage_snapshot(lease: McpLease | None) -> dict[str, Any] | None:
+    def _build_usage_snapshot(
+        lease: McpLease | None,
+        *,
+        call_id: str | None = None,
+        model: str | None = None,
+        reported_usage: Any = _UNSET,
+    ) -> dict[str, Any] | None:
         if lease is None:
             return None
         job = lease.job if isinstance(lease.job, dict) else {}
@@ -1485,17 +1499,65 @@ class McpLeaseManager:
         task_ref = str(lease.task_ref or job.get("taskRef") or "")
         if not project_id or not task_ref:
             return None
+        eff_call_id = (
+            str(call_id).strip()
+            if call_id is not None and str(call_id).strip()
+            else f"mcp:submit-{max(1, int(lease.submit_attempts or 0) + 1)}"
+        )
+        eff_model = lease.actual_model if model is None else str(model)
+        raw_usage = lease.reported_usage if reported_usage is _UNSET else reported_usage
         return {
             "project_id": project_id,
             "task_ref": task_ref,
             "dispatch_id": lease.dispatch_id,
             "attempt": int(lease.attempt or 1),
-            "call_id": f"mcp:submit-{max(1, int(lease.submit_attempts or 1))}",
+            "call_id": eff_call_id,
             "role": lease.role,
-            "model": lease.actual_model,
+            "model": eff_model,
             "purpose": "discuss" if lease.artifact_type in ("consult", "research") else "implement",
-            "reported_usage": dict(lease.reported_usage) if isinstance(lease.reported_usage, dict) else None,
+            "reported_usage": dict(raw_usage) if isinstance(raw_usage, dict) else None,
         }
+
+    @staticmethod
+    def _usage_queue_key(snapshot: dict[str, Any]) -> str:
+        return f"{snapshot.get('dispatch_id', '')}:{snapshot.get('call_id', '')}"
+
+    def _enqueue_pending_usage(self, snapshot: dict[str, Any]) -> str:
+        key = self._usage_queue_key(snapshot)
+        delay = self._next_retry_delay(1)
+        with self._lock:
+            self._pending_usage_records[key] = {
+                "snapshot": dict(snapshot),
+                "attempts": 1,
+                "next_retry_at": self._monotonic() + delay,
+            }
+            while len(self._pending_usage_records) > _MAX_PENDING_USAGE_RECORDS:
+                oldest_key = next(iter(self._pending_usage_records))
+                if oldest_key == key and len(self._pending_usage_records) == 1:
+                    break
+                self._pending_usage_records.pop(oldest_key, None)
+        return key
+
+    def _record_or_enqueue_usage(self, snapshot: dict[str, Any] | None) -> tuple[bool, str | None]:
+        if not isinstance(snapshot, dict):
+            return True, None
+        key = self._usage_queue_key(snapshot)
+        if self._record_mcp_usage_snapshot(snapshot):
+            with self._lock:
+                self._pending_usage_records.pop(key, None)
+            return True, None
+        return False, self._enqueue_pending_usage(snapshot)
+
+    def _record_retry_attempt_usage(
+        self,
+        lease: McpLease,
+        usage_snapshot: dict[str, Any] | None,
+    ) -> None:
+        if isinstance(usage_snapshot, dict) and usage_snapshot.get("reported_usage") is not None:
+            self._record_or_enqueue_usage(usage_snapshot)
+        with self._lock:
+            lease.actual_model = ""
+            lease.reported_usage = None
 
     def _record_mcp_usage_snapshot(self, snapshot: dict[str, Any] | None) -> bool:
         if not isinstance(snapshot, dict):
@@ -1589,14 +1651,17 @@ class McpLeaseManager:
                 lease.usage_recorded = True
 
     def _sample_active_code_leases(self) -> int:
-        """Throttled non-blocking git status progress sampler executed outside `self._lock`."""
+        """Throttled non-blocking git status progress sampler executed outside `_lock` and `submit_lock`."""
         now_mono = self._monotonic()
         now_wall = time.time()
         with self._lock:
+            if self._stopped:
+                return 0
             candidates = [
                 (lease, str(getattr(lease.handle, "worktree_dir", "") or lease.worktree_path or "").strip())
                 for lease in self._leases.values()
                 if lease.artifact_type == "code"
+                and not lease.submitting
                 and float(lease.lease_expires_at or 0.0) > now_wall
                 and (lease.last_fs_sample_at <= 0.0 or (now_mono - lease.last_fs_sample_at) >= _FS_SAMPLE_INTERVAL_SEC)
             ]
@@ -1608,89 +1673,137 @@ class McpLeaseManager:
             wt_path = Path(wt_str)
             if not wt_path.is_dir():
                 continue
-            if not lease.submit_lock.acquire(blocking=False):
-                continue
+            with self._lock:
+                if (
+                    self._stopped
+                    or self._leases.get(lease.dispatch_id) is not lease
+                    or lease.submitting
+                    or time.time() >= float(lease.lease_expires_at or 0.0)
+                ):
+                    continue
             try:
+                proc = subprocess.run(
+                    [
+                        "git", "--no-optional-locks", "-c", "core.quotepath=false",
+                        "status", "--porcelain", "-z", "--untracked-files=all",
+                    ],
+                    cwd=str(wt_path),
+                    stdin=subprocess.DEVNULL,
+                    env=git_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=2.0,
+                    check=False,
+                    **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+                )
+            except Exception:
+                with self._lock:
+                    if not self._stopped and self._leases.get(lease.dispatch_id) is lease and not lease.submitting:
+                        lease.last_fs_sample_at = self._monotonic()
+                continue
+            if proc.returncode != 0:
+                with self._lock:
+                    if not self._stopped and self._leases.get(lease.dispatch_id) is lease and not lease.submitting:
+                        lease.last_fs_sample_at = self._monotonic()
+                continue
+            count = 0
+            parts = (proc.stdout or "").split("\x00")
+            idx = 0
+            while idx < len(parts):
+                entry = parts[idx]
+                idx += 1
+                if len(entry) < 4:
+                    continue
+                xy = entry[:2]
+                rel = entry[3:].replace("\\", "/")
+                if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+                    idx += 1  # Skip NUL-separated source path for renames/copies.
+                if not rel or rel == ".teamup/repo-map.md" or rel == ".teamup/" or rel.startswith(".teamup/"):
+                    continue
+                count += 1
+            now_after = self._monotonic()
+            should_push = False
+            phase = "thinking"
+            with self._lock:
+                if (
+                    self._stopped
+                    or self._leases.get(lease.dispatch_id) is not lease
+                    or lease.submitting
+                    or time.time() >= float(lease.lease_expires_at or 0.0)
+                ):
+                    continue
+                lease.last_fs_sample_at = now_after
+                prev = lease.last_fs_changed_count
+                lease.last_fs_changed_count = count
+                if count != prev and (count > 0 or prev > 0):
+                    should_push = True
+                elif count > 0 and (now_after - lease.last_fs_progress_at) >= _FS_PROGRESS_REPEAT_SEC:
+                    should_push = True
+                if should_push:
+                    lease.last_fs_progress_at = now_after
+                    phase = "editing" if count > 0 else (lease.phase or "thinking")
+            sampled += 1
+            if should_push:
+                if self._query_dispatch_cancelled(lease.dispatch_id) is not False:
+                    continue
                 with self._lock:
                     if (
-                        self._leases.get(lease.dispatch_id) is not lease
+                        self._stopped
+                        or self._leases.get(lease.dispatch_id) is not lease
+                        or lease.submitting
                         or time.time() >= float(lease.lease_expires_at or 0.0)
                     ):
                         continue
+                action = f"MCP 桌面端修改中（已变更 {count} 个文件）" if count > 0 else "MCP 桌面端执行中"
                 try:
-                    proc = subprocess.run(
-                        [
-                            "git", "--no-optional-locks", "-c", "core.quotepath=false",
-                            "status", "--porcelain", "-z", "--untracked-files=all",
-                        ],
-                        cwd=str(wt_path),
-                        stdin=subprocess.DEVNULL,
-                        env=git_env,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=2.0,
-                        check=False,
-                        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+                    self._write_live_progress(
+                        lease,
+                        phase=phase,
+                        current_action=action,
+                        message=action,
+                        notify=True,
                     )
                 except Exception:
-                    with self._lock:
-                        if self._leases.get(lease.dispatch_id) is lease:
-                            lease.last_fs_sample_at = self._monotonic()
-                    continue
-                if proc.returncode != 0:
-                    with self._lock:
-                        if self._leases.get(lease.dispatch_id) is lease:
-                            lease.last_fs_sample_at = self._monotonic()
-                    continue
-                count = 0
-                parts = (proc.stdout or "").split("\x00")
-                idx = 0
-                while idx < len(parts):
-                    entry = parts[idx]
-                    idx += 1
-                    if len(entry) < 4:
-                        continue
-                    xy = entry[:2]
-                    rel = entry[3:].replace("\\", "/")
-                    if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
-                        idx += 1  # Skip NUL-separated source path for renames/copies.
-                    if not rel or rel == ".teamup/repo-map.md" or rel == ".teamup/" or rel.startswith(".teamup/"):
-                        continue
-                    count += 1
-                now_after = self._monotonic()
-                should_push = False
-                phase = "thinking"
-                with self._lock:
-                    if self._leases.get(lease.dispatch_id) is not lease:
-                        continue
-                    lease.last_fs_sample_at = now_after
-                    prev = lease.last_fs_changed_count
-                    lease.last_fs_changed_count = count
-                    if count != prev and (count > 0 or prev > 0):
-                        should_push = True
-                    elif count > 0 and (now_after - lease.last_fs_progress_at) >= _FS_PROGRESS_REPEAT_SEC:
-                        should_push = True
-                    if should_push:
-                        lease.last_fs_progress_at = now_after
-                        phase = "editing" if count > 0 else (lease.phase or "thinking")
-                sampled += 1
-                if should_push:
-                    action = f"MCP 桌面端修改中（已变更 {count} 个文件）" if count > 0 else "MCP 桌面端执行中"
-                    try:
-                        self._write_live_progress(
-                            lease,
-                            phase=phase,
-                            current_action=action,
-                            message=action,
-                            notify=True,
-                        )
-                    except Exception:
-                        pass
-            finally:
-                lease.submit_lock.release()
+                    pass
         return sampled
+
+    def _trigger_async_code_lease_sampling(self) -> bool:
+        """Spawn at most one bounded daemon thread to sample active code leases without blocking callers."""
+        now_mono = self._monotonic()
+        now_wall = time.time()
+        with self._lock:
+            if self._stopped or self._fs_sampler_running:
+                return False
+            has_due = any(
+                lease.artifact_type == "code"
+                and not lease.submitting
+                and float(lease.lease_expires_at or 0.0) > now_wall
+                and (lease.last_fs_sample_at <= 0.0 or (now_mono - lease.last_fs_sample_at) >= _FS_SAMPLE_INTERVAL_SEC)
+                for lease in self._leases.values()
+            )
+            if not has_due:
+                return False
+            self._fs_sampler_running = True
+
+        def _runner() -> None:
+            try:
+                self._sample_active_code_leases()
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._fs_sampler_running = False
+
+        thread = threading.Thread(target=_runner, name="teamup-mcp-fs-sampler", daemon=True)
+        try:
+            thread.start()
+            return True
+        except Exception:
+            with self._lock:
+                self._fs_sampler_running = False
+            return False
 
     def _persist_settlement(
         self,
@@ -1708,9 +1821,15 @@ class McpLeaseManager:
         lease: McpLease | None = None,
         clear_handoff: bool = False,
         cleanup_worktree: bool = True,
+        usage_snapshot: Any = _UNSET,
     ) -> dict[str, Any] | None:
         """Persist terminal state; retain a rate-limited durable retry entry + drain placeholder on store failure."""
-        usage_snap = None if undelivered_requeue else self._build_usage_snapshot(lease)
+        if undelivered_requeue:
+            usage_snap = None
+        elif usage_snapshot is _UNSET:
+            usage_snap = self._build_usage_snapshot(lease)
+        else:
+            usage_snap = dict(usage_snapshot) if isinstance(usage_snapshot, dict) else None
         frozen: dict[str, Any] = {
             "passed": bool(passed),
             "reason_code": str(reason_code or ""),
@@ -1779,7 +1898,8 @@ class McpLeaseManager:
             else:
                 made_progress = True
                 if not frozen["undelivered_requeue"] and frozen.get("usage_snapshot") is not None:
-                    if self._record_mcp_usage_snapshot(frozen["usage_snapshot"]):
+                    ok_usage, _ = self._record_or_enqueue_usage(frozen["usage_snapshot"])
+                    if ok_usage:
                         frozen["usage_recorded"] = True
                         if lease is not None:
                             with self._lock:
@@ -1810,8 +1930,51 @@ class McpLeaseManager:
             if made_progress:
                 self._wake_scheduler()
 
+    def flush_pending_usage_records(self, *, skip_keys: set[str] | None = None) -> int:
+        """Idempotently retry due usage-only writes without re-running settlement, cleanup, or turbo gates."""
+        now_mono = self._monotonic()
+        excluded = set(skip_keys or ())
+        with self._lock:
+            due_keys = [
+                key for key, entry in self._pending_usage_records.items()
+                if key not in self._flushing_usage_records
+                and key not in excluded
+                and now_mono >= float(entry.get("next_retry_at") or 0.0)
+            ]
+        flushed = 0
+        for key in due_keys:
+            now_mono = self._monotonic()
+            with self._lock:
+                entry = self._pending_usage_records.get(key)
+                if (
+                    entry is None
+                    or key in self._flushing_usage_records
+                    or now_mono < float(entry.get("next_retry_at") or 0.0)
+                ):
+                    continue
+                self._flushing_usage_records.add(key)
+                snap = dict(entry.get("snapshot") or {})
+            ok = False
+            try:
+                ok = self._record_mcp_usage_snapshot(snap)
+            finally:
+                with self._lock:
+                    self._flushing_usage_records.discard(key)
+                    cur = self._pending_usage_records.get(key)
+                    if ok:
+                        self._pending_usage_records.pop(key, None)
+                        flushed += 1
+                    elif cur is not None:
+                        attempts = int(cur.get("attempts") or 0) + 1
+                        if attempts >= _USAGE_RETRY_MAX_ATTEMPTS:
+                            self._pending_usage_records.pop(key, None)
+                        else:
+                            cur["attempts"] = attempts
+                            cur["next_retry_at"] = self._monotonic() + self._next_retry_delay(attempts)
+        return flushed
+
     def flush_pending_settlements(self) -> int:
-        """Idempotently retry due pending terminal settlements left behind by store failures."""
+        """Idempotently retry due pending terminal settlements and decoupled usage-only records."""
         now_mono = self._monotonic()
         with self._lock:
             pending_ids = [
@@ -1820,6 +1983,7 @@ class McpLeaseManager:
                 and now_mono >= float(entry.get("next_retry_at") or 0.0)
             ]
         flushed = 0
+        newly_enqueued_usage_keys: set[str] = set()
         for dispatch_id in pending_ids:
             now_mono = self._monotonic()
             with self._lock:
@@ -1866,7 +2030,9 @@ class McpLeaseManager:
                     and not frozen.get("usage_recorded")
                     and frozen.get("usage_snapshot") is not None
                 ):
-                    self._record_mcp_usage_snapshot(frozen.get("usage_snapshot"))
+                    ok_usage, enq_key = self._record_or_enqueue_usage(frozen.get("usage_snapshot"))
+                    if not ok_usage and enq_key:
+                        newly_enqueued_usage_keys.add(enq_key)
                 with self._lock:
                     self._pending_settlements.pop(dispatch_id, None)
                 if (
@@ -1892,6 +2058,7 @@ class McpLeaseManager:
                 if made_progress:
                     self._notify_scheduler_state()
                     self._wake_scheduler()
+        flushed += self.flush_pending_usage_records(skip_keys=newly_enqueued_usage_keys)
         return flushed
 
     def _requeue_undelivered_claim(
@@ -1911,7 +2078,7 @@ class McpLeaseManager:
             cleanup_worktree=True,
         )
 
-    def _settle_cancelled(self, lease: McpLease) -> dict[str, Any]:
+    def _settle_cancelled(self, lease: McpLease, *, usage_snapshot: Any = _UNSET) -> dict[str, Any]:
         self._persist_settlement(
             lease.dispatch_id,
             passed=False,
@@ -1920,6 +2087,7 @@ class McpLeaseManager:
             lease=lease,
             clear_handoff=True,
             cleanup_worktree=True,
+            usage_snapshot=usage_snapshot,
         )
         return {"ok": False, "code": "dispatch_cancelled", "cancelled": True}
 
@@ -1932,6 +2100,7 @@ class McpLeaseManager:
         verify_failure: dict[str, Any] | None = None,
         capture_handoff: bool = True,
         clear_handoff: bool = False,
+        usage_snapshot: Any = _UNSET,
     ) -> dict[str, Any] | None:
         rc = redact_secrets_only(str(reason_code or "").strip())[:120] or "headless_cli_failed"
         summary_text = _redact_bounded(summary or rc, _SUMMARY_MAX_CHARS)
@@ -1947,6 +2116,7 @@ class McpLeaseManager:
             lease=lease,
             clear_handoff=clear_handoff,
             cleanup_worktree=True,
+            usage_snapshot=usage_snapshot,
         )
 
     def _settle_expired(self, lease: McpLease) -> dict[str, Any] | None:
@@ -1964,6 +2134,7 @@ class McpLeaseManager:
         summary: str,
         commit_sha: str,
         delivery: dict[str, Any],
+        usage_snapshot: Any = _UNSET,
     ) -> dict[str, Any] | None:
         return self._persist_settlement(
             lease.dispatch_id,
@@ -1977,6 +2148,7 @@ class McpLeaseManager:
             lease=lease,
             clear_handoff=True,
             cleanup_worktree=False,
+            usage_snapshot=usage_snapshot,
         )
 
     # ── Heartbeat ────────────────────────────────────────────────────────────
@@ -2226,6 +2398,7 @@ class McpLeaseManager:
         summary: str,
         attempt_no: int,
         max_attempts: int,
+        usage_snapshot: Any = _UNSET,
     ) -> dict[str, Any]:
         handle = lease.handle
         paths = [str(p) for p in ((lease.job or {}).get("paths") or [])]
@@ -2237,6 +2410,7 @@ class McpLeaseManager:
                 reason_code="worktree_prepare_failed",
                 summary=conclusion,
                 capture_handoff=True,
+                usage_snapshot=usage_snapshot,
             )
             return self._settled_failure_response(
                 submit_attempt=attempt_no,
@@ -2263,6 +2437,7 @@ class McpLeaseManager:
                     reason_code="worktree_prepare_failed",
                     summary=conclusion,
                     capture_handoff=False,
+                    usage_snapshot=usage_snapshot,
                 )
                 return self._settled_failure_response(
                     submit_attempt=attempt_no,
@@ -2273,7 +2448,7 @@ class McpLeaseManager:
                 )
 
         if self._require_dispatch_cancel_state(lease):
-            return self._settle_cancelled(lease)
+            return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
 
         try:
             scope_res = self.runtime.check_scoped_changes(handle, paths)
@@ -2284,6 +2459,7 @@ class McpLeaseManager:
                 reason_code="worktree_prepare_failed",
                 summary=conclusion,
                 capture_handoff=True,
+                usage_snapshot=usage_snapshot,
             )
             return self._settled_failure_response(
                 submit_attempt=attempt_no,
@@ -2298,6 +2474,7 @@ class McpLeaseManager:
             out_of_scope = [str(p) for p in (getattr(scope_res, "out_of_scope_paths", None) or [])]
             conclusion = self._scope_conclusion(scope_res)
             if attempt_no < max_attempts:
+                self._record_retry_attempt_usage(lease, None if usage_snapshot is _UNSET else usage_snapshot)
                 self._mark_status(lease, "running")
                 lease.phase = "thinking"
                 self._reattach_repo_map(handle, paths)
@@ -2322,6 +2499,7 @@ class McpLeaseManager:
                 reason_code=scope_rc,
                 summary=conclusion,
                 capture_handoff=True,
+                usage_snapshot=usage_snapshot,
             )
             return self._settled_failure_response(
                 submit_attempt=attempt_no,
@@ -2360,7 +2538,7 @@ class McpLeaseManager:
                 )
             verify_cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
             if str(getattr(verify_res, "reason_code", "") or "") == "task_cancelled" or verify_cancel_state is True:
-                return self._settle_cancelled(lease)
+                return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
             if verify_cancel_state is None:
                 raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
             if getattr(verify_res, "ok", False):
@@ -2373,6 +2551,7 @@ class McpLeaseManager:
                 )
                 conclusion = self._verify_conclusion(verify_rc, sanitized_failure)
                 if attempt_no < max_attempts:
+                    self._record_retry_attempt_usage(lease, None if usage_snapshot is _UNSET else usage_snapshot)
                     self._mark_status(lease, "running")
                     lease.phase = "thinking"
                     self._reattach_repo_map(handle, paths)
@@ -2398,6 +2577,7 @@ class McpLeaseManager:
                     summary=conclusion,
                     verify_failure=sanitized_failure,
                     capture_handoff=True,
+                    usage_snapshot=usage_snapshot,
                 )
                 return self._settled_failure_response(
                     submit_attempt=attempt_no,
@@ -2409,7 +2589,7 @@ class McpLeaseManager:
                 )
 
         if self._require_dispatch_cancel_state(lease):
-            return self._settle_cancelled(lease)
+            return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
 
         card_title = str((lease.job or {}).get("cardTitle") or lease.card_id or "")
         commit_msg = f"teamup({lease.task_ref}/{lease.card_id}): {card_title[:80]}"
@@ -2422,6 +2602,7 @@ class McpLeaseManager:
                 reason_code="headless_cli_failed",
                 summary=conclusion,
                 capture_handoff=True,
+                usage_snapshot=usage_snapshot,
             )
             return self._settled_failure_response(
                 submit_attempt=attempt_no,
@@ -2439,6 +2620,7 @@ class McpLeaseManager:
                 reason_code=commit_rc,
                 summary=conclusion,
                 capture_handoff=True,
+                usage_snapshot=usage_snapshot,
             )
             return self._settled_failure_response(
                 submit_attempt=attempt_no,
@@ -2450,7 +2632,7 @@ class McpLeaseManager:
             )
 
         if self._query_dispatch_cancelled(lease.dispatch_id) is True:
-            return self._settle_cancelled(lease)
+            return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
 
         changed_files = [str(p) for p in (getattr(commit_res, "changed_paths", None) or [])]
         commit_sha = str(getattr(commit_res, "commit_sha", "") or "")
@@ -2476,6 +2658,7 @@ class McpLeaseManager:
             summary=final_summary,
             commit_sha=commit_sha,
             delivery=delivery,
+            usage_snapshot=usage_snapshot,
         )
         outcome, disp_entry = self._inspect_settled_dispatch(
             settled, lease.dispatch_id, expected_commit_sha=commit_sha,
@@ -2517,13 +2700,15 @@ class McpLeaseManager:
         summary: str,
         attempt_no: int,
         max_attempts: int,
+        usage_snapshot: Any = _UNSET,
     ) -> dict[str, Any]:
         if self._require_dispatch_cancel_state(lease):
-            return self._settle_cancelled(lease)
+            return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
         artifact_type = lease.artifact_type
         if artifact_type in ("consult", "research") and not summary:
             conclusion = "consult/research 卡片交付需要非空结论摘要 summary"
             if attempt_no < max_attempts:
+                self._record_retry_attempt_usage(lease, None if usage_snapshot is _UNSET else usage_snapshot)
                 lease.phase = "thinking"
                 self._extend_lease(lease, 600)
                 self._write_live_progress(
@@ -2545,6 +2730,7 @@ class McpLeaseManager:
                 reason_code="mcp_summary_required",
                 summary=conclusion,
                 capture_handoff=False,
+                usage_snapshot=usage_snapshot,
             )
             return self._settled_failure_response(
                 submit_attempt=attempt_no,
@@ -2554,7 +2740,7 @@ class McpLeaseManager:
                 settled=settled_fail is not None,
             )
         if self._require_dispatch_cancel_state(lease):
-            return self._settle_cancelled(lease)
+            return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
         final_summary = summary or "已完成非代码任务交回"
         delivery = {
             "deliverySummary": final_summary,
@@ -2572,7 +2758,13 @@ class McpLeaseManager:
             "mcpRole": role,
             "submitAttempts": int(attempt_no),
         }
-        settled = self._finish_success(lease, summary=final_summary, commit_sha="", delivery=delivery)
+        settled = self._finish_success(
+            lease,
+            summary=final_summary,
+            commit_sha="",
+            delivery=delivery,
+            usage_snapshot=usage_snapshot,
+        )
         outcome, disp_entry = self._inspect_settled_dispatch(settled, lease.dispatch_id)
         if outcome == "cancelled":
             return {"ok": False, "code": "dispatch_cancelled", "cancelled": True}
@@ -2626,64 +2818,89 @@ class McpLeaseManager:
                         status=404,
                     )
                 expired_now = time.time() >= float(lease.lease_expires_at or 0.0)
+                if not expired_now:
+                    lease.submitting = True
             if expired_now:
                 self._settle_expired(lease)
                 raise StoreError("mcp_lease_expired", "MCP 领单租约已过期，无法交付", status=409)
-            cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
-            if cancel_state is True:
-                return self._settle_cancelled(lease)
-            if cancel_state is None:
-                raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
-            with self._lock:
-                if clean_model:
-                    lease.actual_model = clean_model
-                if clean_usage is not None:
-                    lease.reported_usage = clean_usage
-            summary_clean = _redact_bounded(summary, _SUMMARY_MAX_CHARS)
-            reason_text = _redact_bounded(reason, 240)
-            if not bool(passed):
-                rc = _redact_bounded(reason_text, 120) or "headless_cli_failed"
-                conclusion = extract_first_line_conclusion(summary_clean or reason_text, max_chars=220) or "执行失败"
-                settled_fail = self._settle_failure(
-                    lease,
-                    reason_code=rc,
-                    summary=summary_clean or reason_text or conclusion,
-                    capture_handoff=True,
-                )
-                return self._settled_failure_response(
-                    submit_attempt=int(lease.submit_attempts),
-                    max_submit_attempts=int(lease.max_submit_attempts),
-                    reason_code=rc,
-                    conclusion=conclusion,
-                    settled=settled_fail is not None,
-                )
-            with self._lock:
-                lease.submit_attempts += 1
-                attempt_no = int(lease.submit_attempts)
-                max_attempts = int(lease.max_submit_attempts)
-            lease.phase = "thinking"
             try:
-                if lease.artifact_type == "code":
-                    return self._submit_code(
+                cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
+                if cancel_state is True:
+                    return self._settle_cancelled(lease)
+                if cancel_state is None:
+                    raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
+                attempt_model = clean_model
+                attempt_usage = dict(clean_usage) if clean_usage is not None else None
+                with self._lock:
+                    # Atomically replace per-attempt telemetry; never splice stale values across submits.
+                    lease.actual_model = attempt_model
+                    lease.reported_usage = dict(attempt_usage) if attempt_usage is not None else None
+                summary_clean = _redact_bounded(summary, _SUMMARY_MAX_CHARS)
+                reason_text = _redact_bounded(reason, 240)
+                if not bool(passed):
+                    fail_call_id = f"mcp:submit-{max(1, int(lease.submit_attempts or 0) + 1)}"
+                    fail_usage_snap = self._build_usage_snapshot(
+                        lease,
+                        call_id=fail_call_id,
+                        model=attempt_model,
+                        reported_usage=attempt_usage,
+                    )
+                    rc = _redact_bounded(reason_text, 120) or "headless_cli_failed"
+                    conclusion = extract_first_line_conclusion(summary_clean or reason_text, max_chars=220) or "执行失败"
+                    settled_fail = self._settle_failure(
+                        lease,
+                        reason_code=rc,
+                        summary=summary_clean or reason_text or conclusion,
+                        capture_handoff=True,
+                        usage_snapshot=fail_usage_snap,
+                    )
+                    return self._settled_failure_response(
+                        submit_attempt=int(lease.submit_attempts),
+                        max_submit_attempts=int(lease.max_submit_attempts),
+                        reason_code=rc,
+                        conclusion=conclusion,
+                        settled=settled_fail is not None,
+                    )
+                with self._lock:
+                    lease.submit_attempts += 1
+                    attempt_no = int(lease.submit_attempts)
+                    max_attempts = int(lease.max_submit_attempts)
+                attempt_usage_snap = self._build_usage_snapshot(
+                    lease,
+                    call_id=f"mcp:submit-{attempt_no}",
+                    model=attempt_model,
+                    reported_usage=attempt_usage,
+                )
+                lease.phase = "thinking"
+                try:
+                    if lease.artifact_type == "code":
+                        return self._submit_code(
+                            lease,
+                            role=lease.role,
+                            summary=summary_clean,
+                            attempt_no=attempt_no,
+                            max_attempts=max_attempts,
+                            usage_snapshot=attempt_usage_snap,
+                        )
+                    return self._submit_non_code(
                         lease,
                         role=lease.role,
                         summary=summary_clean,
                         attempt_no=attempt_no,
                         max_attempts=max_attempts,
+                        usage_snapshot=attempt_usage_snap,
                     )
-                return self._submit_non_code(
-                    lease,
-                    role=lease.role,
-                    summary=summary_clean,
-                    attempt_no=attempt_no,
-                    max_attempts=max_attempts,
-                )
-            except StoreError as exc:
-                if exc.code == "mcp_state_unavailable":
-                    with self._lock:
-                        if lease.submit_attempts > 0:
-                            lease.submit_attempts -= 1
-                raise
+                except StoreError as exc:
+                    if exc.code == "mcp_state_unavailable":
+                        with self._lock:
+                            if lease.submit_attempts > 0:
+                                lease.submit_attempts -= 1
+                            lease.actual_model = ""
+                            lease.reported_usage = None
+                    raise
+            finally:
+                with self._lock:
+                    lease.submitting = False
 
     # ── Release / sweep / shutdown ───────────────────────────────────────────
 
@@ -2829,13 +3046,14 @@ class McpLeaseManager:
             finally:
                 lease.submit_lock.release()
         try:
-            self._sample_active_code_leases()
+            self._trigger_async_code_lease_sampling()
         except Exception:
             pass
         return reclaimed
 
     def shutdown_all(self) -> None:
         with self._lock:
+            self._stopped = True
             pending_claims = list(self._pending_claim_verifications.items())
             self._pending_claim_verifications.clear()
         for _did, entry in pending_claims:
@@ -2868,3 +3086,7 @@ class McpLeaseManager:
             finally:
                 if acquired:
                     lease.submit_lock.release()
+        try:
+            self.flush_pending_usage_records()
+        except Exception:
+            pass

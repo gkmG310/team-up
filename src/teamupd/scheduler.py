@@ -1970,32 +1970,36 @@ class DispatchScheduler:
                     and fail_rc in ("headless_timed_out", "headless_stalled")
                 ):
                     from .worker_stream import (
-                        _AUTH_ERROR as _STREAM_AUTH_RE,
-                        _QUOTA_ERROR as _STREAM_QUOTA_RE,
-                        _TURN_FAILED_RE as _STREAM_TURN_FAILED_RE,
-                        is_quota_signal_in_tails,
+                        _split_stream_frames,
+                        detect_authoritative_stream_failure,
+                        is_salvageable_consult_prose,
                     )
 
                     salvage_prefix = "[超时兜底回收 · 已截断请复核]\n"
                     max_body = 8000 - len(salvage_prefix)
                     raw_partial = str(getattr(outcome, "partial_summary", "") or "").strip()
                     cleaned_partial = clean_worker_summary(redact_secrets_only(raw_partial), max_chars=max_body).strip()
-                    non_empty_lines = [ln.strip() for ln in cleaned_partial.splitlines() if ln.strip()]
                     stderr_str = str(getattr(outcome, "stderr_tail", "") or "")
-                    has_fatal_signal = (
-                        is_quota_signal_in_tails(cleaned_partial, stderr_str)
-                        or bool(_STREAM_AUTH_RE.search(stderr_str))
-                        or bool(_STREAM_AUTH_RE.search(cleaned_partial[:400]))
-                        or bool(_STREAM_QUOTA_RE.search(cleaned_partial[:400]))
-                        or bool(_STREAM_TURN_FAILED_RE.search(stderr_str))
-                        or "Traceback (most recent call last):" in cleaned_partial
+                    veto_reason = str(getattr(outcome, "salvage_veto_reason", "") or "").strip()
+                    if not veto_reason:
+                        so_events, _so_plain, so_over = _split_stream_frames(
+                            str(getattr(outcome, "stdout_tail", "") or ""), complete=True,
+                        )
+                        se_events, se_plain, se_over = _split_stream_frames(
+                            stderr_str, complete=True,
+                        )
+                        veto_reason = detect_authoritative_stream_failure(
+                            so_events, se_events, se_plain,
+                            stdout_oversized_error=so_over, stderr_oversized_error=se_over,
+                        )
+                    has_traceback = (
+                        any(ln.lstrip().startswith("Traceback (most recent call last):") for ln in cleaned_partial.splitlines())
                         or "Traceback (most recent call last):" in stderr_str
                     )
                     if (
-                        len(cleaned_partial) >= 200
-                        and non_empty_lines
-                        and not has_fatal_signal
-                        and not all(ln.startswith(("{", "[", "diff --git ", "@@ ")) for ln in non_empty_lines)
+                        not veto_reason
+                        and not has_traceback
+                        and is_salvageable_consult_prose(cleaned_partial, min_chars=200)
                     ):
                         salvaged_nc = True
                         partial_nc = f"{salvage_prefix}{cleaned_partial}"

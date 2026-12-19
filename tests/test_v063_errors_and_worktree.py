@@ -30,8 +30,8 @@ CLI = HostCliInfo(role="opencode", configured=True, exe="opencode", status="read
 
 
 class WorkerErrorTests(unittest.TestCase):
-    def run_cli(self, stdout=b"", stderr=b"", *, status="exited", exit_code=1, elapsed=1):
-        result = HeadlessProcessResult(status, exit_code, stdout, stderr)
+    def run_cli(self, stdout=b"", stderr=b"", *, status="exited", exit_code=1, elapsed=1, grace_entered=False):
+        result = HeadlessProcessResult(status, exit_code, stdout, stderr, grace_entered=grace_entered)
         with patch("teamupd.workers.run_headless_process", return_value=result) as run, \
                 patch("teamupd.workers.time.monotonic", side_effect=[100, 100 + elapsed]):
             outcome = run_worker_cli(CLI, workspace=Path.cwd(), prompt="test", timeout_seconds=600)
@@ -479,12 +479,18 @@ class WorkerErrorTests(unittest.TestCase):
                 self.assertEqual(progress_payloads[-1]["graceRemainingSec"], 42.5)
                 self.assertEqual(progress_payloads[-1]["currentAction"], "活跃顺延中")
 
-        out = self.run_cli(b"data", status="timeout", elapsed=950)
+        out = self.run_cli(b"data", status="timeout", elapsed=950, grace_entered=True)
         self.assertEqual(out.reason_code, "headless_timed_out")
+        self.assertEqual(out.extended_sec, 350.0)
         self.assertIn("950s", out.summary)
         self.assertIn("10 分钟 (600s)", out.summary)
         self.assertIn("timeoutSeconds", out.summary)
         self.assertIn("活跃顺延", out.summary)
+
+        out_no_grace = self.run_cli(b"data", status="timeout", elapsed=950, grace_entered=False)
+        self.assertEqual(out_no_grace.reason_code, "headless_timed_out")
+        self.assertIsNone(out_no_grace.extended_sec)
+        self.assertNotIn("活跃顺延", out_no_grace.summary)
 
     def test_codex_r9_agy_inner_and_outer_hard_timeout_budgets_match(self):
         agy = HostCliInfo(role="antigravity", configured=True, exe="agy", status="ready")

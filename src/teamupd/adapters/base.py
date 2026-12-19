@@ -445,7 +445,13 @@ def extract_usage_from_jsonl_events(
             rs_val = rs_candidates[0] if (has_rs and not rs_invalid) else 0
             if raw_in is None:
                 unknown_reason = "missing_input_tokens"
-            elif (has_cr and c_read is None) or (has_cw and c_write is None) or (has_rs and rs_invalid):
+            elif (
+                (has_cr and c_read is None)
+                or (has_cw and c_write is None)
+                or (has_rs and rs_invalid)
+                or ("outputTokens" in usage and raw_out is None)
+                or ("totalTokens" in usage and raw_tot is None)
+            ):
                 unknown_reason = "invalid_cached_token_field"
             elif c_read is None:
                 total_input = raw_in
@@ -544,12 +550,19 @@ def extract_usage_from_jsonl_events(
             else:
                 has_tot_snake = "total_tokens" in usage
                 has_think_snake = "thinking_tokens" in usage
+                has_out_snake = "output_tokens" in usage
                 raw_tot_snake = _strict_nonneg_int(usage.get("total_tokens")) if has_tot_snake else None
                 raw_think_snake = _strict_nonneg_int(usage.get("thinking_tokens")) if has_think_snake else 0
                 if "cache_read_tokens" in usage:
-                    if (has_think_snake and raw_think_snake is None) or (has_tot_snake and raw_tot_snake is None):
+                    if (
+                        (has_think_snake and raw_think_snake is None)
+                        or (has_tot_snake and raw_tot_snake is None)
+                        or (has_out_snake and output_tokens is None)
+                    ):
                         unknown_reason = "invalid_cached_token_field"
-                    elif raw_tot_snake is not None and output_tokens is not None:
+                    elif raw_tot_snake is None or output_tokens is None:
+                        unknown_reason = "ambiguous_cache_accounting"
+                    else:
                         ts = raw_think_snake or 0
                         excl_s = {raw_in + raw_cached + output_tokens, raw_in + raw_cached + output_tokens + ts}
                         incl_s = {raw_in + output_tokens, raw_in + output_tokens + ts}
@@ -570,14 +583,6 @@ def extract_usage_from_jsonl_events(
                                 input_includes_cache = True
                         else:
                             unknown_reason = "ambiguous_cache_accounting"
-                    elif raw_cached > 0:
-                        unknown_reason = "ambiguous_cache_accounting"
-                    elif raw_cached > raw_in:
-                        unknown_reason = "invalid_usage_bounds"
-                    else:
-                        total_input = raw_in
-                        cache_read = raw_cached
-                        input_includes_cache = True
                 elif raw_cached > raw_in:
                     unknown_reason = "invalid_usage_bounds"
                 else:

@@ -42,7 +42,7 @@ teamup dispatch --project <PROJECT_ID> --spec-file ./cards.json --approval-mode 
 - 若将明显只读审查/诊断请求派为 `artifactType: "code"`，CLI `--dry-run` 与正式派单会返回非阻塞 `warnings`（`readonly_intent_on_code_card`），提示改用 `consult` / `research`。
 - 桌面端 MCP 接单提交 `teamup_submit_card` 支持可选 `model` 与精确 `usage`（未知切勿填 `0`）。
 
-1. **每张卡写域正交**：同批次任意两张卡的 `paths` 不得重叠，禁止同一文件或目录前缀（含父子目录）被两张卡声明。路径可为单文件（如 `src/teamupd/store.py`）或目录前缀（`dir/`、`dir/**` 均规范化为目录前缀），规范化后每条不超过 128 字符，每卡最多 8 条。
+1. **可写卡写域正交（只读焦点不互斥）**：对于可写卡片（`code` / `file` / `controlled_op`）及比稿任务，同批次任意两张卡与跨在跑任务的 `paths` 均不得重叠（禁止同一文件或目录前缀/父子目录并写）；非比稿的 `consult` / `research` 只读卡片声明的 `paths` 仅为只读焦点路径，允许同批与跨任务重叠，且不与可写任务互斥。路径可为单文件（如 `src/teamupd/store.py`）或目录前缀（`dir/`、`dir/**` 均规范化为目录前缀），规范化后每条不超过 128 字符，每卡最多 8 条。
 2. **声明完整写域**：卡片会改动的每个文件都必须落在自身 `paths` 内；越界写入会被写域门禁拦截。只读依赖或参考目录不要伪装成写域。
 3. **卡片数量与字段**：每批 1 至 16 张卡；`cards` 与 `participants` 互斥。每张卡至少声明 `cardId`、`title`、`eligibleRoles`、`paths`、`summary`，并尽量提供可重复、确定性的 `verifyCommands` 作为验收门禁。
 4. **执行顺序用 DAG 表达**：同批次需严格先后时用 `dependsOn` 声明前置 `cardId`；下游仍基于 `baseCommit` 工作并保持写域独占，不能依赖上游未合并改动。

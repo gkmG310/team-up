@@ -212,6 +212,8 @@ class HeadlessProcessResult:
     exit_code: int
     stdout: bytes
     stderr: bytes
+    elapsed_sec: float | None = None
+    grace_entered: bool = False
 
 
 def _validate_grace_params(active_grace_seconds: float, grace_idle_timeout: float) -> tuple[float, float]:
@@ -956,6 +958,7 @@ def _run_headless_process_posix(
         loop_started = time.monotonic()
         soft_deadline, hard_deadline = _compute_grace_deadlines(loop_started, timeout, active_grace_seconds)
         grace_active = False
+        grace_ever_entered = False
         last_io_activity = loop_started
         last_activity_output_size = 0
         last_progress_report = loop_started
@@ -1070,6 +1073,8 @@ def _run_headless_process_posix(
                 last_io_activity=last_io_activity,
                 is_waiting_background=is_waiting_background,
             )
+            if grace_active or entered_grace:
+                grace_ever_entered = True
             if _wake_hard_deadline_reached(
                 now, hard_deadline, effective_hard_deadline, in_wake_grace
             ) or (timed_out and not in_wake_grace):
@@ -1099,6 +1104,8 @@ def _run_headless_process_posix(
                     is_waiting_background=is_waiting_background,
                 )
                 entered_grace = entered_grace or entered
+                if grace_active or entered_grace:
+                    grace_ever_entered = True
                 in_wake_grace = _in_wake_grace(wake_detector, now)
                 if _wake_hard_deadline_reached(
                     now, hard_deadline, effective_hard_deadline, in_wake_grace
@@ -1212,6 +1219,8 @@ def _run_headless_process_posix(
                         status = "stalled"
                         break
 
+        child_ended_at = time.monotonic()
+        child_elapsed = round(max(0.0, child_ended_at - loop_started), 1)
         stopped = True
         _stop_posix_process_group(proc, pgid)
         if status == "exited":
@@ -1243,7 +1252,10 @@ def _run_headless_process_posix(
         exit_code = int(raw_rc)
     if status != "exited" and exit_code == 0:
         exit_code = 1
-    return HeadlessProcessResult(status, exit_code, bytes(captured[0]), bytes(captured[1]))
+    return HeadlessProcessResult(
+        status, exit_code, bytes(captured[0]), bytes(captured[1]),
+        elapsed_sec=child_elapsed, grace_entered=grace_ever_entered,
+    )
 
 
 def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
@@ -1340,6 +1352,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             loop_started = time.monotonic()
             soft_deadline, hard_deadline = _compute_grace_deadlines(loop_started, timeout, active_grace_seconds)
             grace_active = False
+            grace_ever_entered = False
             grace_cpu_interval = min(0.5, max(0.05, float(grace_idle_timeout) / 3.0))
             last_io_activity = loop_started
             last_cpu_activity = loop_started
@@ -1418,6 +1431,8 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                     last_cpu_activity=last_cpu_activity,
                     last_cpu_seconds=last_cpu_seconds,
                 )
+                if grace_active or entered_grace:
+                    grace_ever_entered = True
                 if _wake_hard_deadline_reached(
                     now, hard_deadline, effective_hard_deadline, in_wake_grace
                 ) or (timed_out and not in_wake_grace):
@@ -1522,6 +1537,8 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                         if silent_for >= effective_stall:
                             status = "stalled"
                             break
+            child_ended_at = time.monotonic()
+            child_elapsed = round(max(0.0, child_ended_at - loop_started), 1)
             stop_attempted = True
             _stop_and_wait(api, job, process.process)
             code = win.DWORD()
@@ -1535,11 +1552,17 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                             break
                         if len(captured[0]) + len(captured[1]) == before:
                             break
-                return HeadlessProcessResult(status, code.value, bytes(captured[0]), bytes(captured[1]))
+                return HeadlessProcessResult(
+                    status, code.value, bytes(captured[0]), bytes(captured[1]),
+                    elapsed_sec=child_elapsed, grace_entered=grace_ever_entered,
+                )
             stdout.seek(0)
             stderr.seek(0)
             out = stdout.read(output_limit)
-            return HeadlessProcessResult(status, code.value, out, stderr.read(output_limit - len(out)))
+            return HeadlessProcessResult(
+                status, code.value, out, stderr.read(output_limit - len(out)),
+                elapsed_sec=child_elapsed, grace_entered=grace_ever_entered,
+            )
     except OSError as exc:
         if not process.process and str(exc) != "verifier_job_already_exists":
             raise JobLaunchUnstarted(exc) from exc

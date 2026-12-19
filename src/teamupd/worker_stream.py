@@ -1257,50 +1257,61 @@ def _diagnostic_lines_from_tail(tail: str) -> list[str]:
 
 _TURN_FAILED_RE = re.compile(r"prompt\s+turn\s+ended\s+with\s+reason\s*:\s*failed", re.I)
 _DIFF_HEADER_RE = re.compile(
-    r"^(?:diff --git |@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@|index [0-9a-f]{6,}\.\.[0-9a-f]{6,}|(?:---|\+\+\+)\s+(?:[ab]/|/dev/null)(?:\s|$))"
+    r"^(?:diff --git |@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@|index [0-9a-f]{6,}\.\.[0-9a-f]{6,}|(?:---|\+\+\+)\s+(?:[ab]/\S.*|/dev/null(?:\s|$)))"
 )
 _CODE_NOISE_PUNCT_RE = re.compile(r"^[),;\]{}]+\s*[,;.)\]]")
 _DIFF_HUNK_LINE_RE = re.compile(
     r"^[+-](?:\s*(?:const |let |var |function |return |import |from |def |class |export |if\s*\(|for\s*\(|self\.assert\w+\(|//)|[)\]}]\s*[;,)])"
 )
-_OPEN_THINK_RE = re.compile(r"<think\b[^>]*>", re.I)
-_CLOSE_THINK_RE = re.compile(r"</think\s*>", re.I)
+_THINK_TOKEN_RE = re.compile(r"<think\b[^>]*>|</think\s*>", re.I)
+_FENCED_BLOCK_RE = re.compile(r"```([A-Za-z0-9_-]*)\s*\n(.*?)```", re.S)
+_NOISE_FENCE_LANGS = frozenset(("json", "jsonl", "ndjson", "diff", "patch"))
+_JSON_PUNCT_ONLY_RE = re.compile(r"^[\{\}\[\],\s]+$")
 
 
 def strip_think_tags(text: str) -> str:
-    """Linear-time removal of `<think>...</think>` reasoning blocks without destroying unrelated error prose."""
+    """Single-pass O(N) removal of nested `<think>...</think>` blocks without destroying unrelated error prose."""
     if not text or "think" not in text.lower():
         return text
-    out: list[str] = []
-    pos = 0
+    open_stack: list[int] = []
+    spans: list[tuple[int, int]] = []
     length = len(text)
-    while pos < length:
-        m_open = _OPEN_THINK_RE.search(text, pos)
-        m_close = _CLOSE_THINK_RE.search(text, pos)
-        if m_close and (not m_open or m_close.start() < m_open.start()):
-            # Orphan closing tag: drop preamble only when it looks like a leading reasoning fragment
-            # (i.e. at message start or preceded by newline, NOT mid-sentence like "unexpected tag </think>").
-            prefix = text[pos:m_close.start()]
-            if pos == 0 and "\n" in prefix:
-                pos = m_close.end()
-                continue
-            out.append(text[pos:m_close.end()])
-            pos = m_close.end()
+    for tok in _THINK_TOKEN_RE.finditer(text):
+        raw = tok.group(0)
+        if not raw.startswith("</"):
+            open_stack.append(tok.start())
             continue
-        if not m_open:
-            out.append(text[pos:])
-            break
-        out.append(text[pos:m_open.start()])
-        close_after = _CLOSE_THINK_RE.search(text, m_open.end())
-        if close_after:
-            pos = close_after.end()
+        if open_stack:
+            o_start = open_stack.pop()
+            spans.append((o_start, tok.end()))
             continue
-        # Unclosed `<think>`: strip only when anchored at start of text or start of a line.
-        before = text[m_open.start() - 1] if m_open.start() > 0 else "\n"
-        if before in ("\n", "\r"):
-            break
-        out.append(text[m_open.start():m_open.end()])
-        pos = m_open.end()
+        # Orphan closing tag: only strip leading reasoning preamble before a line-anchored closing tag.
+        if (
+            not spans
+            and "\n" in text[:tok.start()]
+            and (tok.end() == length or text[tok.end()] in ("\n", "\r"))
+        ):
+            spans.append((0, tok.end()))
+    for o_start in open_stack:
+        if o_start == 0 or text[o_start - 1] in ("\n", "\r"):
+            spans.append((o_start, length))
+    if not spans:
+        return text.strip()
+    spans.sort(key=lambda item: (item[0], -item[1]))
+    merged: list[tuple[int, int]] = []
+    for s, e in spans:
+        if not merged or s > merged[-1][1]:
+            merged.append((s, e))
+        elif e > merged[-1][1]:
+            merged[-1] = (merged[-1][0], e)
+    out: list[str] = []
+    cursor = 0
+    for s, e in merged:
+        if cursor < s:
+            out.append(text[cursor:s])
+        cursor = e
+    if cursor < length:
+        out.append(text[cursor:])
     return "".join(out).strip()
 
 
@@ -1424,6 +1435,98 @@ def is_quota_signal_in_tails(stdout_tail: str, stderr_tail: str) -> bool:
     ) == "headless_quota_exceeded"
 
 
+def detect_authoritative_stream_failure(
+    stdout_events: list[Any],
+    stderr_events: list[Any],
+    stderr_plain: list[str],
+    *,
+    stdout_oversized_error: bool = False,
+    stderr_oversized_error: bool = False,
+) -> str:
+    """Return authoritative failure reason from structured events and stderr only (never raw stdout prose)."""
+    err_info = _pick_authoritative_error_info(stdout_events, stderr_events)
+    classified = _classify_provider_streams(
+        stdout_events, stderr_events, [], stderr_plain, err_info,
+    )
+    if classified in ("headless_quota_exceeded", "headless_auth_failed"):
+        return classified
+    turn_sources = [err_info["semantic_text"], *stderr_plain]
+    for src in turn_sources:
+        if not src:
+            continue
+        for ln in str(src).splitlines():
+            if _TURN_FAILED_RE.search(ln):
+                return "headless_provider_turn_failed"
+    if err_info["found"]:
+        return "provider_error_event"
+    if stdout_oversized_error or stderr_oversized_error:
+        return "oversized_error_frame"
+    return ""
+
+
+def _is_json_container_str(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or not s.startswith(("{", "[")):
+        return False
+    try:
+        return isinstance(json.loads(s), (dict, list))
+    except ValueError:
+        return False
+
+
+def is_salvageable_consult_prose(text: str, min_chars: int = 200) -> bool:
+    """Return True iff *text* contains at least *min_chars* of real prose outside JSON/diff/noise."""
+    trimmed = (text or "").strip()
+    if not trimmed:
+        return False
+    if _is_json_container_str(trimmed):
+        return False
+
+    def _strip_noise_fence(match: re.Match[str]) -> str:
+        lang = (match.group(1) or "").strip().lower()
+        body = match.group(2) or ""
+        if lang in _NOISE_FENCE_LANGS or _is_json_container_str(body):
+            return "\n"
+        return match.group(0)
+
+    without_noise_fences = _FENCED_BLOCK_RE.sub(_strip_noise_fence, trimmed)
+    kept_lines: list[str] = []
+    for raw_line in without_noise_fences.splitlines():
+        ln = raw_line.strip()
+        if not ln:
+            continue
+        if _JSON_PUNCT_ONLY_RE.match(ln):
+            continue
+        if _is_json_container_str(ln):
+            continue
+        if is_diff_or_code_noise_line(ln):
+            continue
+        kept_lines.append(ln)
+    return len("\n".join(kept_lines).strip()) >= min_chars
+
+
+def _filter_error_message_lines(text: str) -> str:
+    """Strip `<think>` blocks and drop diff/code/traceback/log noise lines from a candidate error message."""
+    if not text:
+        return ""
+    cleaned = strip_think_tags(text.strip())
+    if not cleaned:
+        return ""
+    kept: list[str] = []
+    for raw_line in cleaned.splitlines():
+        ln = raw_line.strip()
+        if not ln or ln == _UNPARSEABLE_JSON_MARKER:
+            continue
+        if _is_non_error_log_line(ln):
+            continue
+        if ln.startswith(("at ", "Traceback (", 'File "')):
+            continue
+        if is_diff_or_code_noise_line(ln):
+            continue
+        kept.append(ln)
+    return " ".join(kept)
+
+
 def _cli_failure(
     stdout_events: list[dict[str, Any]], stderr_events: list[dict[str, Any]],
     stdout_plain: list[str], stderr_plain: list[str], fallback: str, summary: str,
@@ -1431,9 +1534,7 @@ def _cli_failure(
 ) -> tuple[str, str]:
     detail_from_message = False
     message = info["message"]
-    detail = strip_think_tags(message.strip()) if isinstance(message, str) else ""
-    if detail and is_diff_or_code_noise_line(detail):
-        detail = ""
+    detail = _filter_error_message_lines(message) if isinstance(message, str) else ""
     if detail and detail != "非代码任务执行失败":
         detail_from_message = True
     if not detail or detail == "非代码任务执行失败":
@@ -1461,9 +1562,8 @@ def _cli_failure(
                 safe_plain.append(candidate)
         detail = safe_plain[0] if safe_plain else ""
     if not detail:
-        fallback_candidate = strip_think_tags(str(info["fallback_name"] or summary or ""))
-        if not is_diff_or_code_noise_line(fallback_candidate):
-            detail = fallback_candidate
+        fallback_candidate = str(info["fallback_name"] or summary or "")
+        detail = _filter_error_message_lines(fallback_candidate)
 
     # Never overwrite already-classified specific reasons (e.g. headless_tool_permission_denied / headless_sandbox_failed).
     can_reclassify = fallback == "headless_cli_failed" or fallback.startswith("headless_cli_exit_")

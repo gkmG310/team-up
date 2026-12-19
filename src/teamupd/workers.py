@@ -83,6 +83,7 @@ class WorkerRunOutcome:
     usage_records: list[UsageRecord] = field(default_factory=list)
     extended_sec: float | None = None
     partial_summary: str = ""
+    salvage_veto_reason: str = ""
 
 
 class PromptBudgetExceededError(ValueError):
@@ -889,6 +890,7 @@ from .worker_stream import (
     _provider_error_strength,
     _pick_authoritative_error_info,
     _classify_provider_streams,
+    detect_authoritative_stream_failure,
     is_quota_signal_in_tails,
     _cli_failure,
 )
@@ -1269,6 +1271,7 @@ def run_worker_cli(
         except JobDrainUnverified:
             drain_unverified = True
             raise
+        proc_finished_at = time.monotonic()
 
         if on_proc_meta is not None:
             try:
@@ -1318,7 +1321,18 @@ def run_worker_cli(
     else:
         status = "exited" if early_stopped else res.status
         exit_code = 0 if early_stopped else res.exit_code
-    elapsed = round(time.monotonic() - started, 1)
+    res_elapsed = getattr(res, "elapsed_sec", None)
+    elapsed = (
+        round(max(0.0, float(res_elapsed)), 1)
+        if isinstance(res_elapsed, (int, float)) and not isinstance(res_elapsed, bool)
+        else round(max(0.0, proc_finished_at - started), 1)
+    )
+    grace_entered = bool(last_stats.get("grace_entered") or getattr(res, "grace_entered", False))
+    extended_sec = (
+        round(elapsed - timeout_limit, 1)
+        if grace_entered and elapsed > timeout_limit
+        else None
+    )
     out_bytes = max(last_stats["bytes"], len(stdout_bytes) + len(stderr_bytes))
     stdout_tail = _redacted_stream_tail(stdout_bytes)
     stderr_tail = _redacted_stream_tail(stderr_bytes)
@@ -1365,20 +1379,28 @@ def run_worker_cli(
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
-            forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt, usage_records=usage_records,
+            forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt,
+            usage_records=usage_records, extended_sec=extended_sec,
         )
     if status in ("timeout", "timed_out"):
         partial_summary = full_partial_summary[:8000] if full_partial_summary else ""
-        extended_sec = (
-            round(elapsed - timeout_limit, 1)
-            if last_stats.get("grace_entered") and elapsed > timeout_limit
-            else None
+        to_stdout_events, _to_stdout_plain, to_stdout_over = _split_stream_frames(
+            stdout_bytes.decode("utf-8", errors="replace"), complete=True,
         )
+        to_stderr_events, to_stderr_plain, to_stderr_over = _split_stream_frames(
+            stderr_bytes.decode("utf-8", errors="replace"), complete=True,
+        )
+        salvage_veto = detect_authoritative_stream_failure(
+            to_stdout_events, to_stderr_events, to_stderr_plain,
+            stdout_oversized_error=to_stdout_over, stderr_oversized_error=to_stderr_over,
+        )
+        if not salvage_veto and quota_cancel_fired:
+            salvage_veto = "headless_quota_exceeded"
         limit = f"{timeout_limit}s"
         if timeout_limit % 60 == 0:
             limit = f"{timeout_limit // 60} 分钟 ({limit})"
         size = f"{out_bytes / (1024 ** 2):.1f} MB" if out_bytes >= 1024 ** 2 else f"{out_bytes} 字节"
-        if elapsed > timeout_limit + 5:
+        if grace_entered and extended_sec is not None:
             summary = (f"已运行 {elapsed:g}s，达到本卡软超时上限 {limit} 后经活跃顺延仍未完成"
                        f"（已触达静默或顺延硬顶，累计输出 {size}），建议拆分卡片或调大 timeoutSeconds")
         else:
@@ -1391,14 +1413,22 @@ def run_worker_cli(
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
             forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt,
             usage_records=usage_records, extended_sec=extended_sec, partial_summary=partial_summary,
+            salvage_veto_reason=salvage_veto,
         )
     if status == "stalled":
         partial_summary = full_partial_summary[:8000] if full_partial_summary else ""
-        extended_sec = (
-            round(elapsed - timeout_limit, 1)
-            if last_stats.get("grace_entered") and elapsed > timeout_limit
-            else None
+        st_stdout_events, _st_stdout_plain, st_stdout_over = _split_stream_frames(
+            stdout_bytes.decode("utf-8", errors="replace"), complete=True,
         )
+        st_stderr_events, st_stderr_plain, st_stderr_over = _split_stream_frames(
+            stderr_bytes.decode("utf-8", errors="replace"), complete=True,
+        )
+        salvage_veto = detect_authoritative_stream_failure(
+            st_stdout_events, st_stderr_events, st_stderr_plain,
+            stdout_oversized_error=st_stdout_over, stderr_oversized_error=st_stderr_over,
+        )
+        if not salvage_veto and quota_cancel_fired:
+            salvage_veto = "headless_quota_exceeded"
         summary = f"已运行 {elapsed:g}s，CLI 长时间静默无活动（累计输出 {out_bytes} 字节）"
         return WorkerRunOutcome(
             completed=False, exit_code=exit_code, reason_code="headless_stalled",
@@ -1407,6 +1437,7 @@ def run_worker_cli(
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
             forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt,
             usage_records=usage_records, extended_sec=extended_sec, partial_summary=partial_summary,
+            salvage_veto_reason=salvage_veto,
         )
     if status == "output_limit":
         return WorkerRunOutcome(
@@ -1414,7 +1445,8 @@ def run_worker_cli(
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
-            forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt, usage_records=usage_records,
+            forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt,
+            usage_records=usage_records, extended_sec=extended_sec,
         )
     if status != "exited":
         return WorkerRunOutcome(
@@ -1422,7 +1454,8 @@ def run_worker_cli(
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
-            forward_bytes=0, attempted_forward_bytes=attempted_fwd, transmitted_prompt="", usage_records=usage_records,
+            forward_bytes=0, attempted_forward_bytes=attempted_fwd, transmitted_prompt="",
+            usage_records=usage_records, extended_sec=extended_sec,
         )
 
     stdout_events, stdout_plain, stdout_oversized_error = _split_stream_frames(
@@ -1443,19 +1476,13 @@ def run_worker_cli(
         stderr_bytes.decode("utf-8", errors="replace"), complete=True,
     )
     raw_events = stdout_events
-    stderr_plain_failure = (
-        _classify_provider_streams([], [], [], stderr_plain)
-        if exit_code == 0 and not parsed_ok
-        else None
-    )
     stderr_has_authoritative_error = (
         exit_code == 0
         and not parsed_ok
-        and (
-            _extract_provider_error_info(stderr_events)["found"]
-            or stderr_plain_failure in ("headless_quota_exceeded", "headless_auth_failed")
-            or stderr_oversized_error
-        )
+        and bool(detect_authoritative_stream_failure(
+            [], stderr_events, stderr_plain,
+            stderr_oversized_error=stderr_oversized_error,
+        ))
     )
     if (
         exit_code != 0
@@ -1491,7 +1518,7 @@ def run_worker_cli(
             early_stopped=early_stopped,
             forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt,
             transmitted_mention_ids=list(transmitted_mention_ids) if transmitted_mention_ids is not None else None,
-            usage_records=usage_records,
+            usage_records=usage_records, extended_sec=extended_sec,
         )
 
     return WorkerRunOutcome(
@@ -1502,5 +1529,5 @@ def run_worker_cli(
         early_stopped=early_stopped,
         forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt,
         transmitted_mention_ids=list(transmitted_mention_ids) if transmitted_mention_ids is not None else None,
-        usage_records=usage_records,
+        usage_records=usage_records, extended_sec=extended_sec,
     )
