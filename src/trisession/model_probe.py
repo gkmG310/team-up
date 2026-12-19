@@ -33,10 +33,13 @@ REASONING_EFFORTS = frozenset({"disabled", "enabled", "none", "minimal", "low", 
 _CODEX_EFFORTS = REASONING_EFFORTS - {"disabled", "enabled", "on", "off"}
 ROLE_EFFORT_OVERRIDES = frozenset({"codex", "dsh", "opencode", "antigravity", "kimicode", "zcode"})
 ANTIGRAVITY_EXE = "AppData/Local/agy/bin/agy.exe"
-_AGY_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# Ascending effort order for the Antigravity slider; new levels must keep low->high ranking.
+_AGY_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+# Known family display names only — never a filtering whitelist. Unknown families
+# discovered in `agy models` are classified dynamically by _parse_agy_catalog.
 _AGY_FAMILIES = {
     "gemini-4-neon": "Gemini 4 Neon", "gemini-4-carbon": "Gemini 4 Carbon",
-    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen", "gemini-helium": "Gemini Helium",
     "claude-opus-5-5": "Claude Opus 5.5", "claude-sonnet-5-5": "Claude Sonnet 5.5",
 }
 _AGY_ORCHESTRATORS = {
@@ -73,6 +76,10 @@ TRUSTED_MODEL_DISPLAY_NAMES: dict[str, str] = {
     "gemini-4-neon-high": "Gemini 4 Neon (High)",
     "gemini-4-carbon-high": "Gemini 4 Carbon (High)",
     "gemini-4-hydrogen-high": "Gemini 4 Hydrogen (High)",
+    "gemini-helium-low": "Gemini Helium (Low)",
+    "gemini-helium-medium": "Gemini Helium (Medium)",
+    "gemini-helium-high": "Gemini Helium (High)",
+    "gemini-helium-xhigh": "Gemini Helium (XHigh)",
 }
 
 ROLE_CLI_FLAGS: dict[str, str | None] = {
@@ -175,17 +182,34 @@ def _supported_efforts(values: object, allowed: frozenset[str] = REASONING_EFFOR
     return result
 
 
+def _is_agy_orchestrator_id(model_id: str) -> bool:
+    low = model_id.strip().lower()
+    return low in _AGY_ORCHESTRATORS or low == "gemini-pro-orchestrator" or low.startswith("gemini-pro-orchestrator-")
+
+
 def antigravity_variant_effort(model_id: str) -> str | None:
-    for family in _AGY_FAMILIES:
-        prefix = family + "-"
-        if model_id.startswith(prefix) and model_id[len(prefix):] in _AGY_EFFORTS:
-            return model_id[len(prefix):]
-    return None
+    """Return the lowercase effort encoded in a trailing "-<effort>" segment.
+
+    No family whitelist: gemini-helium-high and any future <prefix>-<effort> model
+    resolves correctly. Orchestrator models never count as effort variants.
+    """
+    if not isinstance(model_id, str):
+        return None
+    val = model_id.strip()
+    if not val or _is_agy_orchestrator_id(val):
+        return None
+    prefix, _, tail = val.rpartition("-")
+    if not prefix.strip():
+        return None
+    effort = tail.lower()
+    return effort if effort in _AGY_EFFORTS else None
 
 
 def selection_efforts(role: str, model_id: str | None, efforts: Iterable[str], *, locked=False) -> Iterable[str]:
+    if locked:
+        return ()
     variant = antigravity_variant_effort(model_id) if role == "antigravity" and model_id else None
-    return (variant,) if variant else () if locked else efforts
+    return (variant,) if variant else efforts
 
 
 def validate_effort_override(
@@ -332,35 +356,217 @@ def verify_antigravity_cli_pin(home: Path, pin: Mapping[str, Any]):
         yield identity
 
 
+_AGY_LABEL_MAX = 80
+_AGY_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_AGY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_AGY_PAREN_SUFFIX_RE = re.compile(r"\s*\(\s*([a-z]+(?:[\s_-]+[a-z]+)*)\s*\)\s*$", re.I)
+_AGY_PAREN_SPLIT_RE = re.compile(r"^(.+?)\s*\(([^()]+)\)\s*$")
+_AGY_EFFORT_TOKEN_SEP_RE = re.compile(r"[\s_-]+")
+_AGY_FAMILY_ORDER = ("Gemini 4 Neon", "Gemini 4 Carbon", "Gemini Helium", "Gemini 4 Hydrogen",
+                     "Orchestrator", "Claude Opus 5.5", "Claude Sonnet 5.5")
+
+
+def _clean_agy_label(raw: object) -> str:
+    """Sanitize an `agy models` display label: drop ANSI/control chars, redact secrets, cap length."""
+    if not isinstance(raw, str):
+        return ""
+    text = _AGY_ANSI_RE.sub("", raw)
+    # Redact before and after stripping control chars so neither boundary-fusing
+    # ("Foo\x07sk-...") nor mid-token control injection ("sk-...\x07...") bypasses redaction.
+    text = _redact_text(text)
+    text = _AGY_CONTROL_RE.sub("", text).strip()
+    text = _redact_text(text).strip()
+    if len(text) > _AGY_LABEL_MAX:
+        text = text[:_AGY_LABEL_MAX].strip()
+    return text
+
+
+def _normalize_agy_effort_token(raw: str) -> str:
+    return _AGY_EFFORT_TOKEN_SEP_RE.sub("", raw).lower()
+
+
+def _label_declares_effort(label: str, level: str) -> bool:
+    match = _AGY_PAREN_SUFFIX_RE.search(label)
+    return bool(match and _normalize_agy_effort_token(match[1]) == level)
+
+
+def _strip_agy_effort_suffix(label: str) -> str:
+    """Strip a trailing `(<effort>)` suffix only when its token is a recognized effort level."""
+    match = _AGY_PAREN_SUFFIX_RE.search(label)
+    if match and _normalize_agy_effort_token(match[1]) in _AGY_EFFORTS:
+        return label[:match.start()].strip()
+    return label.strip()
+
+
+def _split_agy_variant_label(label: str) -> tuple[str, str] | None:
+    match = _AGY_PAREN_SPLIT_RE.match(label)
+    if not match:
+        return None
+    parent, variant = match[1].strip(), match[2].strip()
+    if not parent or not variant:
+        return None
+    return parent, variant
+
+
+def _claim_unique_family(candidate: str, used_families: set[str], disambiguator: str) -> str:
+    """Ensure distinct non-variant groups never collide on `family` (which would hide models in UI)."""
+    if candidate not in used_families:
+        used_families.add(candidate)
+        return candidate
+    unique = f"{candidate} ({disambiguator})"
+    suffix = 2
+    while unique in used_families:
+        unique = f"{candidate} ({disambiguator} #{suffix})"
+        suffix += 1
+    used_families.add(unique)
+    return unique
+
+
 def _parse_agy_catalog(output: bytes, help_output: bytes) -> dict[str, Any]:
     help_text = help_output.decode("utf-8", "replace")
     model_flag = bool(re.search(r"(?m)^[ \t]+--model(?:[ \t]|$)", help_text))
     match = re.search(r"(?m)^[ \t]+--effort[ \t]+[^\r\n(]*\(([a-z|]+)\)", help_text)
     enabled = match[1].split("|") if match else []
-    actual = set()
+
+    # Parse "<id>\t<displayName>" lines (ignoring extra tab columns); first
+    # occurrence wins case-insensitively on model id.
+    parsed: list[tuple[str, str]] = []
+    by_lower: dict[str, str] = {}
     for line in output.decode("utf-8", "replace").splitlines():
-        mid, sep, _ = line.partition("\t")
-        if sep and _valid_model_id(mid) == mid:
-            actual.add(mid)
-    models = []
+        mid, sep, rest_cols = line.partition("\t")
+        if not sep or _valid_model_id(mid) != mid:
+            continue
+        mid_low = mid.lower()
+        if mid_low in by_lower:
+            continue
+        by_lower[mid_low] = mid
+        raw_label = rest_cols.partition("\t")[0]
+        parsed.append((mid, _clean_agy_label(raw_label) or mid))
+    labels = dict(parsed)
+
+    # 1) Known families: any "<known prefix>-<effort>" id joins its curated family.
+    known_effort_ids: set[str] = set()
+    effort_groups: list[tuple[str, str, dict[str, str]]] = []
+    used_nonvariant_families: set[str] = {"Orchestrator"}
     for prefix, family in _AGY_FAMILIES.items():
-        variants = {level: f"{prefix}-{level}" for level in _AGY_EFFORTS if f"{prefix}-{level}" in actual}
-        choices = {level: mid for level, mid in variants.items() if level in enabled}
-        for level, mid in variants.items():
-            models.append({"id": mid, "family": family, "displayName": family + f" ({level})",
-                           "defaultEffort": level, "supportedEfforts": [level] if level in choices else [],
-                           "effortVariants": choices, "effortLocked": not model_flag or level not in choices})
+        variants: dict[str, str] = {}
+        for level in _AGY_EFFORTS:
+            actual_mid = by_lower.get(f"{prefix}-{level}")
+            if actual_mid is not None:
+                known_effort_ids.add(actual_mid)
+                variants[level] = actual_mid
+        if variants:
+            claimed = _claim_unique_family(family, used_nonvariant_families, prefix)
+            effort_groups.append((prefix, claimed, variants))
+
+    # 2) Unknown prefixes with a trailing "-<effort>": become a dynamic effort
+    #    family when the cleaned label ends with "(<effort>)" or when the prefix
+    #    exposes at least two distinct effort variants. Orchestrators always go
+    #    to Step 3/4 so they never split into a separate effort family.
+    unknown_effort: dict[str, list[tuple[str, str]]] = {}
+    rest: list[tuple[str, str]] = []
+    for mid, label in parsed:
+        if mid in known_effort_ids or mid.lower() in _AGY_ORCHESTRATORS:
+            continue
+        pair = _split_agy_variant_label(label)
+        if _is_agy_orchestrator_id(mid) or (pair and pair[0] == "Orchestrator"):
+            rest.append((mid, label))
+            continue
+        prefix, _, tail = mid.rpartition("-")
+        level = tail.lower()
+        if prefix and level in _AGY_EFFORTS:
+            unknown_effort.setdefault(prefix.lower(), []).append((mid, level))
+        else:
+            rest.append((mid, label))
+    for prefix_low, items in unknown_effort.items():
+        levels: dict[str, str] = {}
+        for mid, level in items:
+            levels.setdefault(level, mid)
+        qualifies = len(levels) >= 2 or any(
+            _label_declares_effort(labels[mid], level) for mid, level in items)
+        if not qualifies:
+            rest.extend((mid, labels[mid]) for mid, _ in items)
+            continue
+        # Prefer the first item that carries a real label (not fallback == mid).
+        rep_mid = next((mid for mid, _ in items if labels[mid] != mid), items[0][0])
+        rep_prefix = rep_mid.rpartition("-")[0] or prefix_low
+        raw_family = _strip_agy_effort_suffix(labels[rep_mid]) if labels[rep_mid] != rep_mid else ""
+        base_family = raw_family or rep_prefix
+        claimed = _claim_unique_family(base_family, used_nonvariant_families, rep_prefix)
+        ordered_variants = {level: levels[level] for level in _AGY_EFFORTS if level in levels}
+        effort_groups.append((prefix_low, claimed, ordered_variants))
+
+    models: list[dict[str, Any]] = []
+    for _, family, variants in effort_groups:
+        choices = {level: variants[level] for level in _AGY_EFFORTS if level in variants and level in enabled}
+        slider_locked = not model_flag or len(choices) < 2
+        for level in _AGY_EFFORTS:
+            mid = variants.get(level)
+            if mid is None:
+                continue
+            models.append({"id": mid, "family": family, "displayName": f"{family} ({level})",
+                           "defaultEffort": level,
+                           "supportedEfforts": [level] if level in choices else [],
+                           "effortVariants": dict(choices),
+                           "effortLocked": slider_locked or level not in choices})
+
+    # 3) Curated orchestrators keep their fixed variant labels.
     for mid, variant in _AGY_ORCHESTRATORS.items():
-        if mid in actual:
-            models.append({"id": mid, "family": "Orchestrator", "variantLabel": variant,
+        actual_mid = by_lower.get(mid)
+        if actual_mid is not None:
+            models.append({"id": actual_mid, "family": "Orchestrator", "variantLabel": variant,
                            "displayName": f"Orchestrator ({variant})", "effortLocked": True})
-    family_order = ("Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen",
-                    "Orchestrator", "Claude Opus 5.5", "Claude Sonnet 5.5")
-    models.sort(key=lambda model: family_order.index(model["family"]))
+
+    # 4) Remaining non-effort models: "(parent) (variant)" labels fold into variant
+    #    groups under Orchestrator or any parent with >=2 distinct variants (as long
+    #    as that parent name is not already claimed by a regular effort family); all
+    #    others render as standalone buttons with disambiguated family names.
+    parsed_rest = []
+    variant_counts: dict[str, set[str]] = {}
+    for mid, label in rest:
+        pair = _split_agy_variant_label(label)
+        parsed_rest.append((mid, label, pair))
+        if pair:
+            variant_counts.setdefault(pair[0], set()).add(pair[1])
+    variant_parents = {
+        parent for parent, variants in variant_counts.items()
+        if parent == "Orchestrator" or (len(variants) >= 2 and parent not in used_nonvariant_families)
+    }
+    used_nonvariant_families.update(variant_parents)
+    for mid, label, pair in parsed_rest:
+        if pair and pair[0] in variant_parents:
+            models.append({"id": mid, "family": pair[0], "variantLabel": pair[1],
+                           "displayName": f"{pair[0]} ({pair[1]})", "effortLocked": True})
+        else:
+            standalone_family = _claim_unique_family(label, used_nonvariant_families, mid)
+            models.append({"id": mid, "family": standalone_family, "displayName": label, "effortLocked": True})
+
+    # 5) Sort: curated family order first (never family_order.index() — unknown
+    #    families would raise ValueError), then true first-appearance order from
+    #    `agy models` output; effort variants rank by ascending effort within family.
+    known_rank = {name: rank for rank, name in enumerate(_AGY_FAMILY_ORDER)}
+    effort_rank = {level: rank for rank, level in enumerate(_AGY_EFFORTS)}
+    appearance = {mid: rank for rank, (mid, _) in enumerate(parsed)}
+    first_seen_family: dict[str, int] = {}
+    for entry in models:
+        fam = str(entry["family"])
+        pos = appearance.get(entry["id"], len(parsed))
+        if fam not in first_seen_family or pos < first_seen_family[fam]:
+            first_seen_family[fam] = pos
+
+    def sort_key(entry: dict[str, Any]) -> tuple[int, int, int]:
+        fam = str(entry["family"])
+        fam_rank = known_rank.get(fam, len(_AGY_FAMILY_ORDER) + first_seen_family.get(fam, len(parsed)))
+        level_idx = effort_rank.get(entry.get("defaultEffort"), 0) if "effortVariants" in entry else 0
+        return (fam_rank, level_idx, appearance.get(entry["id"], len(parsed)))
+
+    models.sort(key=sort_key)
     return {
         "defaultModel": None, "defaultDisplayName": None, "availableModels": models,
         "supportsCliOverride": bool(models and model_flag),
-        "supportsEffortOverride": bool(model_flag and any(entry.get("effortVariants") for entry in models)),
+        "supportsEffortOverride": bool(model_flag and any(
+            not entry.get("effortLocked") and entry.get("effortVariants") for entry in models
+        )),
         "cliFlag": "--model" if model_flag and models else None,
         "source": "antigravity_cli_models" if models else "unavailable", "stale": not bool(models),
     }

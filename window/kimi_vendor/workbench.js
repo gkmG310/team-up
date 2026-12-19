@@ -5451,7 +5451,7 @@
   }
 
   const effortLabels = {
-    disabled: "关闭", enabled: "开启", minimal: "极低", low: "低", medium: "中", high: "高",
+    disabled: "关闭", enabled: "开启", none: "无", minimal: "极低", low: "低", medium: "中", high: "高",
     xhigh: "很高", max: "最高", ultra: "Ultra", thinking: "开启思考",
     no_thinking: "关闭思考", on: "开启思考", off: "关闭思考",
   };
@@ -5632,7 +5632,11 @@
         if (regularFamilies.has(familyName)) continue;
         regularFamilies.add(familyName);
         const peers = avail.filter((entry) => entry?.family === familyName && !entry.variantLabel);
-        m = peers.find((entry) => entry.id === curId) || peers.find((entry) => entry.defaultEffort === "high") || m;
+        m = peers.find((entry) => entry.id === curId)
+          || peers.find((entry) => entry.defaultEffort === "high" && !entry.effortLocked)
+          || peers.find((entry) => !entry.effortLocked)
+          || peers.find((entry) => entry.defaultEffort === "high")
+          || m;
       }
       const mid = String(m?.id || "").trim();
       if (!mid) continue;

@@ -17,7 +17,17 @@ from .base import (
     safe_exe_basename,
 )
 
-_AGY_VARIANT_RE = re.compile(r"-(?:low|medium|high|minimal|max|thinking)$", re.I)
+_AGY_VARIANT_RE = re.compile(r"^.+\-(?:none|minimal|low|medium|high|xhigh|max|thinking)$", re.I)
+
+
+def _is_agy_effort_variant(model: str | None) -> bool:
+    val = (model or "").strip()
+    if not val:
+        return False
+    low = val.lower()
+    if low == "gemini-pro-orchestrator" or low.startswith("gemini-pro-orchestrator-"):
+        return False
+    return bool(_AGY_VARIANT_RE.search(val))
 
 
 class AntigravityAdapter(CliAdapter):
@@ -66,7 +76,7 @@ class AntigravityAdapter(CliAdapter):
         m_args: list[str] = []
         if model:
             m_args.extend(["--model", model])
-        if effort and not (model and _AGY_VARIANT_RE.search(model)):
+        if effort and not _is_agy_effort_variant(model):
             m_args.extend(["--effort", effort])
         argv = [
             cli.exe, *m_args, "--print", prompt,
