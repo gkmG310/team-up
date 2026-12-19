@@ -1527,7 +1527,7 @@ def detect_authoritative_stream_failure(
 
 _DIFF_HUNK_COUNTS_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
 _FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$")
-_JSON_BLOCK_START_RE = re.compile(r"^(?:\{(?:\s|$|[\"\}])|\[(?:\s|$|[\{\[\"\]\-0-9]|true\b|false\b|null\b))")
+_JSON_BLOCK_START_RE = re.compile(r"(?:\{(?:\s|$|[\"\}])|\[(?:\s|$|[\{\[\"\]\-0-9]|true\b|false\b|null\b))")
 _JSON_KEY_VAL_RE = re.compile(r'"(?:\\.|[^"\\])*"\s*:')
 
 
@@ -1652,121 +1652,131 @@ def _extract_consult_prose_impl(text: str, *, allow_fences: bool = True) -> str:
             continue
 
         # 2) Inside a multi-line JSON container.
+        scan_line = stripped
+        resume_cursor = 0
         if json_depth > 0:
-            json_buf.append(raw_line)
-            json_depth, json_in_str, json_esc, _ = _advance_json_scan(raw_line, json_depth, json_in_str, json_esc)
-            if json_depth == 0:
-                block = "\n".join(json_buf)
-                if not _is_json_like_fragment(block):
-                    kept.extend(json_buf)
-                json_buf = []
-                json_in_str = False
-                json_esc = False
-            continue
-
-        # 3) Inside a unified diff hunk.
-        if in_diff_hunk:
-            m_hunk = _DIFF_HUNK_COUNTS_RE.match(stripped)
-            if m_hunk:
-                diff_old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
-                diff_new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+            json_depth, json_in_str, json_esc, close_idx = _advance_json_scan(
+                raw_line, json_depth, json_in_str, json_esc, start=0, stop_on_close=True,
+            )
+            if json_depth > 0:
+                json_buf.append(raw_line)
                 continue
-            if _is_noise_diff_header_line(stripped):
+            json_buf.append(raw_line[:close_idx + 1])
+            block = "\n".join(json_buf)
+            if not _is_json_like_fragment(block):
+                kept.extend(json_buf)
+            json_buf = []
+            json_in_str = False
+            json_esc = False
+            resume_cursor = close_idx + 1
+            if resume_cursor >= len(raw_line) or not raw_line[resume_cursor:].strip():
+                continue
+            scan_line = raw_line
+
+        if resume_cursor == 0:
+            # 3) Inside a unified diff hunk.
+            if in_diff_hunk:
+                m_hunk = _DIFF_HUNK_COUNTS_RE.match(stripped)
+                if m_hunk:
+                    diff_old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+                    diff_new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+                    continue
+                if _is_noise_diff_header_line(stripped):
+                    in_diff_hunk = False
+                    in_diff_header = True
+                    continue
+                if raw_line.startswith("+"):
+                    diff_new_rem -= 1
+                    if diff_old_rem <= 0 and diff_new_rem <= 0:
+                        in_diff_hunk = False
+                    continue
+                if raw_line.startswith("-"):
+                    diff_old_rem -= 1
+                    if diff_old_rem <= 0 and diff_new_rem <= 0:
+                        in_diff_hunk = False
+                    continue
+                if raw_line.startswith(" "):
+                    diff_old_rem -= 1
+                    diff_new_rem -= 1
+                    if diff_old_rem <= 0 and diff_new_rem <= 0:
+                        in_diff_hunk = False
+                    continue
+                if raw_line.startswith("\\"):
+                    continue
                 in_diff_hunk = False
-                in_diff_header = True
-                continue
-            if raw_line.startswith("+"):
-                diff_new_rem -= 1
-                if diff_old_rem <= 0 and diff_new_rem <= 0:
-                    in_diff_hunk = False
-                continue
-            if raw_line.startswith("-"):
-                diff_old_rem -= 1
-                if diff_old_rem <= 0 and diff_new_rem <= 0:
-                    in_diff_hunk = False
-                continue
-            if raw_line.startswith(" "):
-                diff_old_rem -= 1
-                diff_new_rem -= 1
-                if diff_old_rem <= 0 and diff_new_rem <= 0:
-                    in_diff_hunk = False
-                continue
-            if raw_line.startswith("\\"):
-                continue
-            in_diff_hunk = False
 
-        # 4) Immediately after diff file headers (`diff --git`, `--- a/...`, `+++ b/...`).
-        if in_diff_header:
+            # 4) Immediately after diff file headers (`diff --git`, `--- a/...`, `+++ b/...`).
+            if in_diff_header:
+                m_hunk = _DIFF_HUNK_COUNTS_RE.match(stripped)
+                if m_hunk:
+                    in_diff_header = False
+                    in_diff_hunk = True
+                    diff_old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+                    diff_new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+                    continue
+                if _is_noise_diff_header_line(stripped) or raw_line.startswith(("+", "-", "\\")):
+                    continue
+                in_diff_header = False
+
+            if not stripped:
+                continue
+
+            # 5) Start of fenced code block.
+            if allow_fences:
+                m_fence = _FENCE_OPEN_RE.match(stripped)
+                if m_fence:
+                    in_fence = True
+                    fence_char = m_fence.group(1)[0]
+                    fence_len = len(m_fence.group(1))
+                    fence_lang = (m_fence.group(2) or "").strip().lower()
+                    fence_buf = []
+                    continue
+
+            # 6) Start of diff hunk or diff file header.
             m_hunk = _DIFF_HUNK_COUNTS_RE.match(stripped)
             if m_hunk:
-                in_diff_header = False
                 in_diff_hunk = True
                 diff_old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
                 diff_new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
                 continue
-            if _is_noise_diff_header_line(stripped) or raw_line.startswith(("+", "-", "\\")):
+            if _is_noise_diff_header_line(stripped):
+                in_diff_header = True
                 continue
-            in_diff_header = False
-
-        if not stripped:
-            continue
-
-        # 5) Start of fenced code block.
-        if allow_fences:
-            m_fence = _FENCE_OPEN_RE.match(stripped)
-            if m_fence:
-                in_fence = True
-                fence_char = m_fence.group(1)[0]
-                fence_len = len(m_fence.group(1))
-                fence_lang = (m_fence.group(2) or "").strip().lower()
-                fence_buf = []
-                continue
-
-        # 6) Start of diff hunk or diff file header.
-        m_hunk = _DIFF_HUNK_COUNTS_RE.match(stripped)
-        if m_hunk:
-            in_diff_hunk = True
-            diff_old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
-            diff_new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
-            continue
-        if _is_noise_diff_header_line(stripped):
-            in_diff_header = True
-            continue
 
         # 7) Zero-copy cursor scan for single-line adjacent JSON containers, trailing prose, multi-line, or truncated JSON.
-        cursor = 0
-        line_len = len(stripped)
+        cursor = resume_cursor
+        line_len = len(scan_line)
         while cursor < line_len:
-            while cursor < line_len and stripped[cursor].isspace():
+            while cursor < line_len and scan_line[cursor].isspace():
                 cursor += 1
             if cursor >= line_len:
                 break
-            if _JSON_BLOCK_START_RE.match(stripped, cursor):
+            if _JSON_BLOCK_START_RE.match(scan_line, cursor):
                 depth, in_str, esc, first_close = _advance_json_scan(
-                    stripped, 0, False, False, start=cursor, stop_on_close=True,
+                    scan_line, 0, False, False, start=cursor, stop_on_close=True,
                 )
                 if depth > 0:
                     json_depth = depth
                     json_in_str = in_str
                     json_esc = esc
-                    json_buf = [stripped[cursor:]]
+                    json_buf = [scan_line[cursor:]]
                     break
                 if first_close != -1:
-                    seg = stripped[cursor:first_close + 1]
+                    seg = scan_line[cursor:first_close + 1]
                     after_pos = first_close + 1
-                    while after_pos < line_len and stripped[after_pos].isspace():
+                    while after_pos < line_len and scan_line[after_pos].isspace():
                         after_pos += 1
                     if (
                         _SHORT_LIST_BULLET_RE.match(seg)
                         and after_pos < line_len
-                        and not _JSON_BLOCK_START_RE.match(stripped, after_pos)
+                        and not _JSON_BLOCK_START_RE.match(scan_line, after_pos)
                     ):
-                        kept.append(stripped[cursor:].strip())
+                        kept.append(scan_line[cursor:].strip())
                         break
                     if _is_json_container_str(seg):
                         cursor = first_close + 1
                         continue
-            tail = stripped[cursor:].strip()
+            tail = scan_line[cursor:].strip()
             if tail and not _JSON_PUNCT_ONLY_RE.match(tail) and not is_diff_or_code_noise_line(tail):
                 kept.append(tail)
             break

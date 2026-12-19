@@ -1964,11 +1964,12 @@ class CodexR1RegressionTests(unittest.TestCase):
         self.assertNotIn('"tool_use"', out_pos.partial_summary)
         self.assertIn("[1] 核心发现：", out_pos.partial_summary)
 
-        # P2-1: adjacent empty JSON objects scan linearly (not quadratically).
+        # P2-1: adjacent empty JSON objects scan linearly AND completely (4000 calls, 8000 chars).
         orig_scan = _ws_mod._advance_json_scan
-        scanned_chars = {"total": 0}
+        scanned_chars = {"total": 0, "calls": 0}
 
         def _counting_scan(text, depth, in_str, esc, *, start=0, stop_on_close=True):
+            scanned_chars["calls"] += 1
             res = orig_scan(text, depth, in_str, esc, start=start, stop_on_close=stop_on_close)
             close_idx = res[3]
             scanned_chars["total"] += (close_idx - start + 1) if close_idx != -1 else max(0, len(text) - start)
@@ -1978,7 +1979,105 @@ class CodexR1RegressionTests(unittest.TestCase):
         with patch.object(_ws_mod, "_advance_json_scan", side_effect=_counting_scan):
             prose_8k = _ws_mod.extract_consult_prose(payload_8k)
         self.assertEqual(prose_8k, "")
-        self.assertLessEqual(scanned_chars["total"], len(payload_8k) * 2, f"quadratic scan detected: {scanned_chars['total']}")
+        self.assertEqual(scanned_chars["calls"], 4000, f"expected 4000 scans, got {scanned_chars['calls']}")
+        self.assertEqual(scanned_chars["total"], len(payload_8k), f"expected exact linear scan 8000, got {scanned_chars['total']}")
+
+    def test_r5_p1_1_and_p1_2_adjacent_and_multiline_closing_remainder(self) -> None:
+        import json as _json
+        from teamupd import worker_stream as _ws_mod
+        from teamupd.adapters.gemini_cli import GeminiCliAdapter
+        from teamupd.workers import run_worker_cli
+        from trisession.headless_job import HeadlessProcessResult
+
+        oc_cli = HostCliInfo(role="opencode", configured=True, exe="opencode.exe", status="ready")
+        gm_cli = HostCliInfo(role="gemini", configured=True, exe="gemini.exe", status="ready")
+        gm_adapter = GeminiCliAdapter()
+
+        obj = {"type": "tool_use", "data": "x" * 350}
+        j = _json.dumps(obj)
+        p = _json.dumps(obj, indent=2)
+        p_escaped = _json.dumps({"msg": 'a } " { b', "data": "x" * 350}, indent=2)
+        body = "Results of the partial assessment for the next release. " * 10  # 560 chars (stripped 559)
+
+        # Single-pass extractor assertions (never rely on scheduler re-filtering).
+        for label, sample in (
+            ("j_plus_j", j + j),
+            ("j_times_3", j * 3),
+            ("j_times_3_spaced", " ".join([j] * 3)),
+            ("bullet_plus_j", "[1] " + j),
+            ("p_plus_p", p + p),
+            ("p_plus_j_plus_p", p + j + p),
+            ("p_escaped_plus_p", p_escaped + p_escaped),
+        ):
+            self.assertEqual(_ws_mod.extract_consult_prose(sample), "", f"{label} should extract empty prose")
+
+        self.assertEqual(_ws_mod.extract_consult_prose(p + " " + body), body.strip())
+        self.assertEqual(_ws_mod.extract_consult_prose(p_escaped + " " + body), body.strip())
+        self.assertEqual(_ws_mod.extract_consult_prose("[1] " + body), "[1] " + body.strip())
+        self.assertEqual(_ws_mod.extract_consult_prose(j + " OK"), "OK")
+
+        # End-to-end across BOTH OpenCode (consult+timed_out) and Gemini (research+stalled).
+        def _run_e2e(payload: str, adapter_kind: str, atype: str, proc_status: str):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ws = root / "repo"
+                ws.mkdir()
+                if adapter_kind == "gemini":
+                    stdout = (_json.dumps({"type": "message", "role": "assistant", "content": payload}) + "\n").encode("utf-8")
+                    cli = gm_cli
+                    extra = {"adapter": gm_adapter}
+                else:
+                    stdout = (_json.dumps({"type": "text", "part": {"text": payload}}) + "\n").encode("utf-8")
+                    cli = oc_cli
+                    extra = {}
+                with patch(
+                    "teamupd.workers.run_headless_process",
+                    return_value=HeadlessProcessResult(proc_status, 1, stdout, b"", elapsed_sec=120.0, grace_entered=False),
+                ):
+                    outcome = run_worker_cli(cli, workspace=ws, prompt="review", timeout_seconds=120, read_only=True, **extra)
+                store = TeamUpStore(root / "teamup.db")
+                proj = store.create_project(name="p", workspace_path=str(ws), project_id="proj-r5")
+                store.create_run(
+                    project_id=proj.get("projectId") or "proj-r5",
+                    title="t", scope="", lead_role="codex", base_commit="",
+                    artifact_type=atype, approval_mode="auto",
+                    cards=[{"cardId": "c1", "title": "review", "summary": "analyze", "paths": [], "eligibleRoles": ["opencode"]}],
+                )
+                job = store.claim_next_dispatch(available_roles={"opencode"})
+                sched = DispatchScheduler(
+                    store=store, runtime=MagicMock(), data_root=root, clis={"opencode": oc_cli},
+                    worker_runner=lambda *_a, **_kw: outcome,
+                )
+                sched._execute_job(job, threading.Event(), cli_snap=oc_cli)
+                conn = store._connect()
+                try:
+                    raw = conn.execute(
+                        "SELECT status, stats_json FROM dispatches WHERE dispatch_id = ?",
+                        (job["dispatchId"],),
+                    ).fetchone()
+                finally:
+                    conn.close()
+                return outcome, raw["status"], bool((_json.loads(raw["stats_json"] or "{}")).get("salvaged"))
+
+        for adapter_kind, atype, pstat in (("opencode", "consult", "timed_out"), ("gemini", "research", "stalled")):
+            for label, payload in (
+                ("j_plus_j", j + j),
+                ("j_times_3", j * 3),
+                ("j_times_3_spaced", " ".join([j] * 3)),
+                ("bullet_plus_j", "[1] " + j),
+                ("p_plus_p", p + p),
+                ("p_plus_j_plus_p", p + j + p),
+            ):
+                with self.subTest(adapter=adapter_kind, case=label):
+                    out, status, salvaged = _run_e2e(payload, adapter_kind, atype, pstat)
+                    self.assertEqual(out.partial_summary, "")
+                    self.assertEqual(status, "failed")
+                    self.assertFalse(salvaged)
+            with self.subTest(adapter=adapter_kind, case="p_plus_body"):
+                out_ok, status_ok, salvaged_ok = _run_e2e(p + " " + body, adapter_kind, atype, pstat)
+                self.assertEqual(out_ok.partial_summary, body.strip())
+                self.assertEqual(status_ok, "passed")
+                self.assertTrue(salvaged_ok)
 
 
 if __name__ == "__main__":
