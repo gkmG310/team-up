@@ -649,7 +649,7 @@ class DispatchScheduler:
         infra_reason = (
             rc.startswith("headless_cli_exit_")
             or rc in ("headless_launch_failed", "headless_sandbox_failed", "headless_cli_failed",
-                      "headless_quota_exceeded", "headless_auth_failed")
+                      "headless_quota_exceeded", "headless_auth_failed", "headless_provider_turn_failed")
         )
         return infra_reason and float(outcome.elapsed_sec or 0.0) < 30.0 and int(outcome.fs_changes or 0) <= 2
 
@@ -765,6 +765,9 @@ class DispatchScheduler:
         }
         if salvaged:
             st["salvaged"] = True
+        ext_sec = getattr(outcome, "extended_sec", None)
+        if ext_sec is not None and float(ext_sec) > 0:
+            st["extendedSec"] = round(float(ext_sec), 1)
         if early_stopped or getattr(outcome, "early_stopped", False):
             st["earlyStopped"] = True
         if advisor_consult:
@@ -1786,6 +1789,7 @@ class DispatchScheduler:
                     artifact_spec=art_spec,
                     confirmed_decisions=conf_decs,
                     targeted_mention_entries=mention_pairs_nc,
+                    focus_paths=job.get("paths") if isinstance(job.get("paths"), list) else None,
                 )
                 try:
                     non_code_prompt, _ = _fit_sections_to_budget(
@@ -1958,7 +1962,49 @@ class DispatchScheduler:
                 if not outcome.completed and artifact_type == "controlled_op" and fail_rc != "task_cancelled":
                     # Never auto-retry an external side effect whose outcome is unknown!
                     fail_rc = "readback_required_before_retry"
-                final_nc_summary = outcome.summary or ("已完成非代码任务交回" if outcome.completed else self._best_summary(outcome))
+                salvaged_nc = False
+                partial_nc = ""
+                if (
+                    not outcome.completed
+                    and artifact_type in ("consult", "research")
+                    and fail_rc in ("headless_timed_out", "headless_stalled")
+                ):
+                    from .worker_stream import (
+                        _AUTH_ERROR as _STREAM_AUTH_RE,
+                        _QUOTA_ERROR as _STREAM_QUOTA_RE,
+                        _TURN_FAILED_RE as _STREAM_TURN_FAILED_RE,
+                        is_quota_signal_in_tails,
+                    )
+
+                    salvage_prefix = "[超时兜底回收 · 已截断请复核]\n"
+                    max_body = 8000 - len(salvage_prefix)
+                    raw_partial = str(getattr(outcome, "partial_summary", "") or "").strip()
+                    cleaned_partial = clean_worker_summary(redact_secrets_only(raw_partial), max_chars=max_body).strip()
+                    non_empty_lines = [ln.strip() for ln in cleaned_partial.splitlines() if ln.strip()]
+                    stderr_str = str(getattr(outcome, "stderr_tail", "") or "")
+                    has_fatal_signal = (
+                        is_quota_signal_in_tails(cleaned_partial, stderr_str)
+                        or bool(_STREAM_AUTH_RE.search(stderr_str))
+                        or bool(_STREAM_AUTH_RE.search(cleaned_partial[:400]))
+                        or bool(_STREAM_QUOTA_RE.search(cleaned_partial[:400]))
+                        or bool(_STREAM_TURN_FAILED_RE.search(stderr_str))
+                        or "Traceback (most recent call last):" in cleaned_partial
+                        or "Traceback (most recent call last):" in stderr_str
+                    )
+                    if (
+                        len(cleaned_partial) >= 200
+                        and non_empty_lines
+                        and not has_fatal_signal
+                        and not all(ln.startswith(("{", "[", "diff --git ", "@@ ")) for ln in non_empty_lines)
+                    ):
+                        salvaged_nc = True
+                        partial_nc = f"{salvage_prefix}{cleaned_partial}"
+                nc_passed = bool(outcome.completed or salvaged_nc)
+                final_nc_summary = (
+                    partial_nc
+                    if salvaged_nc
+                    else (outcome.summary or ("已完成非代码任务交回" if outcome.completed else self._best_summary(outcome)))
+                )
                 nc_delivery = (
                     {
                         "deliverySummary": final_nc_summary,
@@ -1966,8 +2012,9 @@ class DispatchScheduler:
                         "actualModel": outcome.actual_model or str(model or ""),
                         "changedFiles": [],
                         "diffStats": {"files": 0, "added": 0, "deleted": 0},
+                        **({"salvaged": True} if salvaged_nc else {}),
                     }
-                    if outcome.completed
+                    if nc_passed
                     else None
                 )
                 if self._is_dispatch_fenced(dispatch_id, cancel_ev):
@@ -1981,7 +2028,7 @@ class DispatchScheduler:
                         stats=self._build_stats(outcome, early_stopped=bool(getattr(outcome, "early_stopped", False))),
                     )
                     return
-                is_infra_crash = record_non_code_outcome(outcome)
+                is_infra_crash = False if salvaged_nc else record_non_code_outcome(outcome)
                 if self._is_dispatch_fenced(dispatch_id, cancel_ev):
                     stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
                     if stop_reason == "task_cancelled":
@@ -1995,15 +2042,19 @@ class DispatchScheduler:
                     return
                 self._finish_dispatch(
                     dispatch_id,
-                    passed=bool(outcome.completed),
-                    reason_code="completed" if outcome.completed else fail_rc,
+                    passed=nc_passed,
+                    reason_code="completed" if nc_passed else fail_rc,
                     exit_code=outcome.exit_code,
                     session_id=outcome.session_id,
                     actual_model=outcome.actual_model,
                     summary=final_nc_summary,
                     delivery=nc_delivery,
                     is_infra_crash=is_infra_crash,
-                    stats=self._build_stats(outcome, early_stopped=bool(getattr(outcome, "early_stopped", False))),
+                    stats=self._build_stats(
+                        outcome,
+                        salvaged=salvaged_nc,
+                        early_stopped=bool(getattr(outcome, "early_stopped", False)),
+                    ),
                 )
                 return
 

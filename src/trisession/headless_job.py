@@ -281,7 +281,7 @@ def _evaluate_active_grace(
     if grace_active:
         has_recent_activity = (now - last_activity) <= idle
     else:
-        has_recent_io = (now - last_io_activity) <= min(60.0, idle)
+        has_recent_io = (now - last_io_activity) <= idle
         has_recent_cpu = (
             windows_cpu
             and last_cpu_seconds >= 0.25

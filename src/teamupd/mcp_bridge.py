@@ -16,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import re
+import subprocess
 import threading
 import time
 from typing import Any, Callable
@@ -43,6 +44,60 @@ _SUMMARY_MAX_CHARS = 600
 _MCP_VERIFY_TOTAL_TIMEOUT_SEC = 540.0
 _SETTLEMENT_RETRY_INTERVAL_SEC = 2.0
 _SETTLEMENT_RETRY_MAX_INTERVAL_SEC = 30.0
+_FS_SAMPLE_INTERVAL_SEC = 15.0
+_FS_PROGRESS_REPEAT_SEC = 60.0
+_MCP_MODEL_MAX_CHARS = 96
+_SQLITE_INT64_MAX = 9_223_372_036_854_775_807
+_MCP_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ufeff]")
+_MCP_USAGE_INT_KEYS = frozenset((
+    "input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens",
+))
+_MCP_USAGE_ALLOWED_KEYS = _MCP_USAGE_INT_KEYS | frozenset(("input_includes_cache",))
+
+
+def sanitize_mcp_model(value: Any) -> str:
+    """Strictly validate and sanitize an optional MCP-reported model identifier."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise StoreError("invalid_mcp_model", "model 必须为字符串", status=400)
+    if _MCP_CONTROL_RE.search(value):
+        raise StoreError("invalid_mcp_model", "model 包含非法控制字符", status=400)
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > _MCP_MODEL_MAX_CHARS:
+        raise StoreError("invalid_mcp_model", f"model 长度不能超过 {_MCP_MODEL_MAX_CHARS} 个字符", status=400)
+    return redact_secrets_only(cleaned)[:_MCP_MODEL_MAX_CHARS]
+
+
+def parse_mcp_usage(value: Any) -> dict[str, Any] | None:
+    """Strictly validate an optional MCP-reported token usage dict without coercing invalid values."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise StoreError("invalid_mcp_usage", "usage 必须为对象", status=400)
+    unknown = sorted(str(k) for k in value.keys() if k not in _MCP_USAGE_ALLOWED_KEYS)
+    if unknown:
+        raise StoreError(
+            "invalid_mcp_usage",
+            f"usage 包含不支持的字段: {', '.join(unknown[:6])}",
+            status=400,
+        )
+    out: dict[str, Any] = {}
+    for key in _MCP_USAGE_INT_KEYS:
+        if key not in value:
+            continue
+        raw = value[key]
+        if type(raw) is not int or raw < 0 or raw > _SQLITE_INT64_MAX:
+            raise StoreError("invalid_mcp_usage", f"usage.{key} 必须为 0..2^63-1 整数", status=400)
+        out[key] = raw
+    if "input_includes_cache" in value:
+        raw_flag = value["input_includes_cache"]
+        if type(raw_flag) is not bool:
+            raise StoreError("invalid_mcp_usage", "usage.input_includes_cache 必须为布尔值", status=400)
+        out["input_includes_cache"] = raw_flag
+    return out or None
 
 
 def pull_worker_roles() -> frozenset[str]:
@@ -185,6 +240,12 @@ class McpLease:
     last_heartbeat_at: float = 0.0
     last_message: str = ""
     phase: str = "thinking"
+    last_fs_sample_at: float = 0.0
+    last_fs_changed_count: int = -1
+    last_fs_progress_at: float = 0.0
+    actual_model: str = ""
+    reported_usage: dict[str, Any] | None = None
+    usage_recorded: bool = False
     submit_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
 
@@ -271,10 +332,15 @@ class McpLeaseManager:
         now = time.time()
         with self._lock:
             watchers = int(self._watchers.get(clean, 0) or 0)
-            active_leases = sum(1 for lease in self._leases.values() if lease.role == clean)
+            active_leases = sum(
+                1 for lease in self._leases.values()
+                if lease.role == clean and float(lease.lease_expires_at or 0.0) > now
+            )
             last_seen = self._last_seen.get(clean)
-        connected = watchers > 0 or (
-            last_seen is not None and (now - float(last_seen)) <= _ROLE_CONNECT_WINDOW_SEC
+        connected = (
+            watchers > 0
+            or active_leases > 0
+            or (last_seen is not None and (now - float(last_seen)) <= _ROLE_CONNECT_WINDOW_SEC)
         )
         return {
             "mcpConnected": bool(connected),
@@ -1410,6 +1476,222 @@ class McpLeaseManager:
             return "failed", found
         return "unknown", found
 
+    @staticmethod
+    def _build_usage_snapshot(lease: McpLease | None) -> dict[str, Any] | None:
+        if lease is None:
+            return None
+        job = lease.job if isinstance(lease.job, dict) else {}
+        project_id = str(job.get("projectId") or "")
+        task_ref = str(lease.task_ref or job.get("taskRef") or "")
+        if not project_id or not task_ref:
+            return None
+        return {
+            "project_id": project_id,
+            "task_ref": task_ref,
+            "dispatch_id": lease.dispatch_id,
+            "attempt": int(lease.attempt or 1),
+            "call_id": f"mcp:submit-{max(1, int(lease.submit_attempts or 1))}",
+            "role": lease.role,
+            "model": lease.actual_model,
+            "purpose": "discuss" if lease.artifact_type in ("consult", "research") else "implement",
+            "reported_usage": dict(lease.reported_usage) if isinstance(lease.reported_usage, dict) else None,
+        }
+
+    def _record_mcp_usage_snapshot(self, snapshot: dict[str, Any] | None) -> bool:
+        if not isinstance(snapshot, dict):
+            return True
+        rec_fn = getattr(self.store, "record_usage_call", None)
+        if not callable(rec_fn):
+            return True
+        u = snapshot.get("reported_usage") if isinstance(snapshot.get("reported_usage"), dict) else None
+        input_tokens: int | None = None
+        cache_read: int | None = None
+        cache_write: int | None = None
+        output_tokens: int | None = None
+        input_includes_cache: bool | None = None
+        source = "unknown"
+        precision = "unknown"
+        unknown_reason = "usage_not_reported_by_mcp"
+        if u is not None:
+            raw_in = u.get("input_tokens")
+            raw_cr = u.get("cache_read_tokens")
+            raw_cw = u.get("cache_write_tokens")
+            output_tokens = u.get("output_tokens")
+            incl = u.get("input_includes_cache")
+            if raw_in is not None and raw_cr is not None and incl is not None:
+                if incl is True:
+                    if raw_cr + (raw_cw or 0) > raw_in:
+                        unknown_reason = "invalid_usage_bounds"
+                    else:
+                        input_tokens = raw_in
+                        cache_read = raw_cr
+                        cache_write = raw_cw
+                        input_includes_cache = True
+                        source = "api_receipt"
+                        precision = "exact"
+                        unknown_reason = ""
+                else:
+                    total_in = raw_in + raw_cr + (raw_cw or 0)
+                    if total_in > _SQLITE_INT64_MAX:
+                        unknown_reason = "invalid_usage_bounds"
+                    else:
+                        input_tokens = total_in
+                        cache_read = raw_cr
+                        cache_write = raw_cw
+                        input_includes_cache = False
+                        source = "api_receipt"
+                        precision = "exact"
+                        unknown_reason = ""
+            elif raw_in is not None and raw_cr is None:
+                input_tokens = raw_in
+                cache_write = raw_cw
+                input_includes_cache = incl
+                unknown_reason = "cache_read_not_reported"
+            else:
+                cache_write = raw_cw
+                input_includes_cache = incl
+                unknown_reason = "ambiguous_cache_accounting"
+        try:
+            rec_fn(
+                project_id=snapshot["project_id"],
+                task_ref=snapshot["task_ref"],
+                dispatch_id=snapshot["dispatch_id"],
+                attempt=snapshot["attempt"],
+                turn=1,
+                call_id=snapshot["call_id"],
+                role=snapshot["role"],
+                model=snapshot["model"],
+                purpose=snapshot["purpose"],
+                input_tokens=input_tokens,
+                cache_read_tokens=cache_read,
+                cache_write_tokens=cache_write,
+                output_tokens=output_tokens,
+                input_includes_cache=input_includes_cache,
+                is_cumulative=False,
+                granularity="call",
+                source=source,
+                precision=precision,
+                unknown_reason=unknown_reason,
+            )
+            return True
+        except Exception:
+            return False
+
+    def _record_mcp_usage_once(self, lease: McpLease | None) -> None:
+        if lease is None:
+            return
+        with self._lock:
+            if lease.usage_recorded:
+                return
+            snap = self._build_usage_snapshot(lease)
+        if self._record_mcp_usage_snapshot(snap):
+            with self._lock:
+                lease.usage_recorded = True
+
+    def _sample_active_code_leases(self) -> int:
+        """Throttled non-blocking git status progress sampler executed outside `self._lock`."""
+        now_mono = self._monotonic()
+        now_wall = time.time()
+        with self._lock:
+            candidates = [
+                (lease, str(getattr(lease.handle, "worktree_dir", "") or lease.worktree_path or "").strip())
+                for lease in self._leases.values()
+                if lease.artifact_type == "code"
+                and float(lease.lease_expires_at or 0.0) > now_wall
+                and (lease.last_fs_sample_at <= 0.0 or (now_mono - lease.last_fs_sample_at) >= _FS_SAMPLE_INTERVAL_SEC)
+            ]
+        sampled = 0
+        git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+        for lease, wt_str in candidates:
+            if not wt_str:
+                continue
+            wt_path = Path(wt_str)
+            if not wt_path.is_dir():
+                continue
+            if not lease.submit_lock.acquire(blocking=False):
+                continue
+            try:
+                with self._lock:
+                    if (
+                        self._leases.get(lease.dispatch_id) is not lease
+                        or time.time() >= float(lease.lease_expires_at or 0.0)
+                    ):
+                        continue
+                try:
+                    proc = subprocess.run(
+                        [
+                            "git", "--no-optional-locks", "-c", "core.quotepath=false",
+                            "status", "--porcelain", "-z", "--untracked-files=all",
+                        ],
+                        cwd=str(wt_path),
+                        stdin=subprocess.DEVNULL,
+                        env=git_env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=2.0,
+                        check=False,
+                        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+                    )
+                except Exception:
+                    with self._lock:
+                        if self._leases.get(lease.dispatch_id) is lease:
+                            lease.last_fs_sample_at = self._monotonic()
+                    continue
+                if proc.returncode != 0:
+                    with self._lock:
+                        if self._leases.get(lease.dispatch_id) is lease:
+                            lease.last_fs_sample_at = self._monotonic()
+                    continue
+                count = 0
+                parts = (proc.stdout or "").split("\x00")
+                idx = 0
+                while idx < len(parts):
+                    entry = parts[idx]
+                    idx += 1
+                    if len(entry) < 4:
+                        continue
+                    xy = entry[:2]
+                    rel = entry[3:].replace("\\", "/")
+                    if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+                        idx += 1  # Skip NUL-separated source path for renames/copies.
+                    if not rel or rel == ".teamup/repo-map.md" or rel == ".teamup/" or rel.startswith(".teamup/"):
+                        continue
+                    count += 1
+                now_after = self._monotonic()
+                should_push = False
+                phase = "thinking"
+                with self._lock:
+                    if self._leases.get(lease.dispatch_id) is not lease:
+                        continue
+                    lease.last_fs_sample_at = now_after
+                    prev = lease.last_fs_changed_count
+                    lease.last_fs_changed_count = count
+                    if count != prev and (count > 0 or prev > 0):
+                        should_push = True
+                    elif count > 0 and (now_after - lease.last_fs_progress_at) >= _FS_PROGRESS_REPEAT_SEC:
+                        should_push = True
+                    if should_push:
+                        lease.last_fs_progress_at = now_after
+                        phase = "editing" if count > 0 else (lease.phase or "thinking")
+                sampled += 1
+                if should_push:
+                    action = f"MCP 桌面端修改中（已变更 {count} 个文件）" if count > 0 else "MCP 桌面端执行中"
+                    try:
+                        self._write_live_progress(
+                            lease,
+                            phase=phase,
+                            current_action=action,
+                            message=action,
+                            notify=True,
+                        )
+                    except Exception:
+                        pass
+            finally:
+                lease.submit_lock.release()
+        return sampled
+
     def _persist_settlement(
         self,
         dispatch_id: str,
@@ -1418,6 +1700,7 @@ class McpLeaseManager:
         reason_code: str = "",
         summary: str = "",
         commit_sha: str = "",
+        actual_model: str = "",
         delivery: dict[str, Any] | None = None,
         verify_failure: dict[str, Any] | None = None,
         auto_accept_turbo: bool = False,
@@ -1427,16 +1710,20 @@ class McpLeaseManager:
         cleanup_worktree: bool = True,
     ) -> dict[str, Any] | None:
         """Persist terminal state; retain a rate-limited durable retry entry + drain placeholder on store failure."""
+        usage_snap = None if undelivered_requeue else self._build_usage_snapshot(lease)
         frozen: dict[str, Any] = {
             "passed": bool(passed),
             "reason_code": str(reason_code or ""),
             "commit_sha": str(commit_sha or ""),
+            "actual_model": str(actual_model or ""),
             "summary": str(summary or ""),
             "delivery": dict(delivery) if isinstance(delivery, dict) else None,
             "verify_failure": dict(verify_failure) if isinstance(verify_failure, dict) else None,
             "auto_accept_turbo": bool(auto_accept_turbo),
             "undelivered_requeue": bool(undelivered_requeue),
             "retained_worktree_path": "",
+            "usage_snapshot": usage_snap,
+            "usage_recorded": False,
             "attempts": 0,
             "next_retry_at": 0.0,
         }
@@ -1477,6 +1764,7 @@ class McpLeaseManager:
                         passed=frozen["passed"],
                         reason_code=frozen["reason_code"],
                         commit_sha=frozen["commit_sha"],
+                        actual_model=frozen["actual_model"],
                         summary=frozen["summary"],
                         delivery=frozen["delivery"],
                         verify_failure=frozen["verify_failure"],
@@ -1490,6 +1778,12 @@ class McpLeaseManager:
                         cur["next_retry_at"] = self._monotonic() + self._next_retry_delay(cur["attempts"])
             else:
                 made_progress = True
+                if not frozen["undelivered_requeue"] and frozen.get("usage_snapshot") is not None:
+                    if self._record_mcp_usage_snapshot(frozen["usage_snapshot"]):
+                        frozen["usage_recorded"] = True
+                        if lease is not None:
+                            with self._lock:
+                                lease.usage_recorded = True
                 with self._lock:
                     self._pending_settlements.pop(dispatch_id, None)
                 if (
@@ -1554,6 +1848,7 @@ class McpLeaseManager:
                             passed=frozen.get("passed"),
                             reason_code=frozen.get("reason_code", ""),
                             commit_sha=frozen.get("commit_sha", ""),
+                            actual_model=frozen.get("actual_model", ""),
                             summary=frozen.get("summary", ""),
                             delivery=frozen.get("delivery"),
                             verify_failure=frozen.get("verify_failure"),
@@ -1566,6 +1861,12 @@ class McpLeaseManager:
                             cur["next_retry_at"] = self._monotonic() + self._next_retry_delay(cur["attempts"])
                     continue
                 made_progress = True
+                if (
+                    not frozen.get("undelivered_requeue")
+                    and not frozen.get("usage_recorded")
+                    and frozen.get("usage_snapshot") is not None
+                ):
+                    self._record_mcp_usage_snapshot(frozen.get("usage_snapshot"))
                 with self._lock:
                     self._pending_settlements.pop(dispatch_id, None)
                 if (
@@ -1640,6 +1941,7 @@ class McpLeaseManager:
             lease.dispatch_id,
             passed=False,
             reason_code=rc,
+            actual_model=lease.actual_model,
             summary=summary_text,
             verify_failure=verify_failure,
             lease=lease,
@@ -1668,6 +1970,7 @@ class McpLeaseManager:
             passed=True,
             reason_code="completed",
             commit_sha=commit_sha,
+            actual_model=lease.actual_model,
             summary=summary,
             delivery=delivery,
             auto_accept_turbo=True,
@@ -2162,6 +2465,7 @@ class McpLeaseManager:
             "verifiedCount": verified_count,
             "verifyPassedCount": verified_count,
             "deliverySummary": final_summary,
+            "actualModel": lease.actual_model,
             "salvaged": False,
             "source": "mcp_bridge",
             "mcpRole": role,
@@ -2255,7 +2559,7 @@ class McpLeaseManager:
         delivery = {
             "deliverySummary": final_summary,
             "artifactType": artifact_type,
-            "actualModel": "",
+            "actualModel": lease.actual_model,
             "changedFiles": [],
             "changedPaths": [],
             "changedCount": 0,
@@ -2307,7 +2611,11 @@ class McpLeaseManager:
         summary: str = "",
         passed: bool = True,
         reason: str = "",
+        model: str = "",
+        usage: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        clean_model = sanitize_mcp_model(model)
+        clean_usage = parse_mcp_usage(usage)
         lease = self._require_lease(dispatch_id, role)
         with lease.submit_lock:
             with self._lock:
@@ -2326,6 +2634,11 @@ class McpLeaseManager:
                 return self._settle_cancelled(lease)
             if cancel_state is None:
                 raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
+            with self._lock:
+                if clean_model:
+                    lease.actual_model = clean_model
+                if clean_usage is not None:
+                    lease.reported_usage = clean_usage
             summary_clean = _redact_bounded(summary, _SUMMARY_MAX_CHARS)
             reason_text = _redact_bounded(reason, 240)
             if not bool(passed):
@@ -2515,6 +2828,10 @@ class McpLeaseManager:
                 continue
             finally:
                 lease.submit_lock.release()
+        try:
+            self._sample_active_code_leases()
+        except Exception:
+            pass
         return reclaimed
 
     def shutdown_all(self) -> None:

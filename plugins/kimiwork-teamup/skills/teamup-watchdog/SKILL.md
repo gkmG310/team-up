@@ -42,7 +42,7 @@ teamup_wait_for_card(timeout_sec=300, auto_claim=True)
 
 1. 在 `card.worktreePath` 内按卡片要求完成修改。
 2. 先做本地自测：运行验收命令确认通过，并核对所有改动都落在 `card.paths` 批准写域内。
-3. 调用 `teamup_submit_card(dispatch_id, summary, passed=True)` 提交：其中 `dispatch_id` 传 `card.dispatchId`；`summary` 简洁写明改动与自测结果。
+3. 调用 `teamup_submit_card(dispatch_id, summary, passed=True)` 提交：其中 `dispatch_id` 传 `card.dispatchId`；`summary` 简洁写明改动与自测结果（可选传入当前模型名 `model` 与已知精确 `usage`，未知切勿填 `0`）。
 4. 检查返回：若返回 `retryInPlace: true`，严格按 `outOfScopePaths` 或 `verifyFailure` 在同一个 `card.worktreePath` 内原地修复后重新提交——`outOfScopePaths` 指出越界路径，需还原或移除越界改动；`verifyFailure` 指出失败检查项，需针对失败原因修复并重新自测。
 5. 原地热自修最多 3 次提交；仍失败时停止并按返回失败信息上报，不要丢弃当前 `card.worktreePath` 或重新认领其他卡片。
 

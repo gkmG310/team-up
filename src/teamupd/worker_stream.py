@@ -1255,6 +1255,72 @@ def _diagnostic_lines_from_tail(tail: str) -> list[str]:
     ]
 
 
+_TURN_FAILED_RE = re.compile(r"prompt\s+turn\s+ended\s+with\s+reason\s*:\s*failed", re.I)
+_DIFF_HEADER_RE = re.compile(
+    r"^(?:diff --git |@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@|index [0-9a-f]{6,}\.\.[0-9a-f]{6,}|(?:---|\+\+\+)\s+(?:[ab]/|/dev/null)(?:\s|$))"
+)
+_CODE_NOISE_PUNCT_RE = re.compile(r"^[),;\]{}]+\s*[,;.)\]]")
+_DIFF_HUNK_LINE_RE = re.compile(
+    r"^[+-](?:\s*(?:const |let |var |function |return |import |from |def |class |export |if\s*\(|for\s*\(|self\.assert\w+\(|//)|[)\]}]\s*[;,)])"
+)
+_OPEN_THINK_RE = re.compile(r"<think\b[^>]*>", re.I)
+_CLOSE_THINK_RE = re.compile(r"</think\s*>", re.I)
+
+
+def strip_think_tags(text: str) -> str:
+    """Linear-time removal of `<think>...</think>` reasoning blocks without destroying unrelated error prose."""
+    if not text or "think" not in text.lower():
+        return text
+    out: list[str] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        m_open = _OPEN_THINK_RE.search(text, pos)
+        m_close = _CLOSE_THINK_RE.search(text, pos)
+        if m_close and (not m_open or m_close.start() < m_open.start()):
+            # Orphan closing tag: drop preamble only when it looks like a leading reasoning fragment
+            # (i.e. at message start or preceded by newline, NOT mid-sentence like "unexpected tag </think>").
+            prefix = text[pos:m_close.start()]
+            if pos == 0 and "\n" in prefix:
+                pos = m_close.end()
+                continue
+            out.append(text[pos:m_close.end()])
+            pos = m_close.end()
+            continue
+        if not m_open:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:m_open.start()])
+        close_after = _CLOSE_THINK_RE.search(text, m_open.end())
+        if close_after:
+            pos = close_after.end()
+            continue
+        # Unclosed `<think>`: strip only when anchored at start of text or start of a line.
+        before = text[m_open.start() - 1] if m_open.start() > 0 else "\n"
+        if before in ("\n", "\r"):
+            break
+        out.append(text[m_open.start():m_open.end()])
+        pos = m_open.end()
+    return "".join(out).strip()
+
+
+def is_diff_or_code_noise_line(line: str) -> bool:
+    """Return True for raw unified-diff hunks or code-fragment lines unfit for `errorDetail`."""
+    s = (line or "").strip()
+    if not s:
+        return True
+    if _DIFF_HEADER_RE.match(s) or _CODE_NOISE_PUNCT_RE.match(s):
+        return True
+    if _DIFF_HUNK_LINE_RE.match(s):
+        # Never swallow prose/error banners like "- from api: 502 bad gateway".
+        if re.match(r"^[+-]\s*from\s+\S+:", s, re.I):
+            return False
+        return True
+    if re.match(r"^[+-][A-Za-z_][A-Za-z0-9_.]*\s*=\s*", s) and not re.search(r"\b(?:error|failed|exception)\b", s, re.I):
+        return True
+    return False
+
+
 def _is_non_error_log_line(line: str) -> bool:
     return re.match(
         r"^\s*(?:\[(?:warn|warning|info|debug|trace)\]|(?:warn|warning|info|debug|trace)(?::|\s))",
@@ -1363,12 +1429,18 @@ def _cli_failure(
     stdout_plain: list[str], stderr_plain: list[str], fallback: str, summary: str,
     info: dict[str, Any], *, stdout_tail: str = "", stderr_tail: str = "",
 ) -> tuple[str, str]:
+    detail_from_message = False
     message = info["message"]
-    detail = message.strip() if isinstance(message, str) else ""
+    detail = strip_think_tags(message.strip()) if isinstance(message, str) else ""
+    if detail and is_diff_or_code_noise_line(detail):
+        detail = ""
+    if detail and detail != "非代码任务执行失败":
+        detail_from_message = True
     if not detail or detail == "非代码任务执行失败":
         safe_plain: list[str] = []
         for tail in (stderr_tail, stdout_tail):
-            for raw_line in tail.split("\n"):
+            cleaned_tail = strip_think_tags(tail) if tail else ""
+            for raw_line in cleaned_tail.split("\n"):
                 candidate = raw_line.strip()
                 if not candidate or candidate == _UNPARSEABLE_JSON_MARKER:
                     continue
@@ -1384,10 +1456,14 @@ def _cli_failure(
                     continue
                 if candidate.startswith(("at ", "Traceback (", 'File "')):
                     continue
+                if is_diff_or_code_noise_line(candidate):
+                    continue
                 safe_plain.append(candidate)
         detail = safe_plain[0] if safe_plain else ""
     if not detail:
-        detail = str(info["fallback_name"] or summary or "")
+        fallback_candidate = strip_think_tags(str(info["fallback_name"] or summary or ""))
+        if not is_diff_or_code_noise_line(fallback_candidate):
+            detail = fallback_candidate
 
     # Never overwrite already-classified specific reasons (e.g. headless_tool_permission_denied / headless_sandbox_failed).
     can_reclassify = fallback == "headless_cli_failed" or fallback.startswith("headless_cli_exit_")
@@ -1415,9 +1491,30 @@ def _cli_failure(
         elif classified == "headless_auth_failed":
             fallback = "headless_auth_failed"
             detail = "认证或凭据失效：" + (detail or "请检查登录状态或 API Key")
+        else:
+            # Restrict turn-failed classification to structured error info and stderr (never raw tool/test stdout).
+            turn_sources = [info["semantic_text"], *stderr_plain]
+            matched_turn_line = ""
+            for src in turn_sources:
+                if not src:
+                    continue
+                for ln in str(src).splitlines():
+                    if _TURN_FAILED_RE.search(ln):
+                        matched_turn_line = ln.strip()
+                        break
+                if matched_turn_line:
+                    break
+            if matched_turn_line:
+                fallback = "headless_provider_turn_failed"
+                if not detail_from_message:
+                    detail = matched_turn_line
 
-    if not detail.strip() or detail.strip() == "非代码任务执行失败":
-        detail = (f"CLI 非零退出 ({fallback.rsplit('_', 1)[-1]})" if fallback.startswith("headless_cli_exit_")
-                  else "CLI 未返回有效的完成结果")
+    detail = strip_think_tags(detail)
+    if not detail.strip() or detail.strip() == "非代码任务执行失败" or is_diff_or_code_noise_line(detail):
+        if fallback == "headless_provider_turn_failed":
+            detail = "Prompt turn ended with reason: failed"
+        else:
+            detail = (f"CLI 非零退出 ({fallback.rsplit('_', 1)[-1]})" if fallback.startswith("headless_cli_exit_")
+                      else "CLI 未返回有效的完成结果")
     detail = _head_tail_truncate(detail, _REDACT_INPUT_LIMIT)
     return fallback, " ".join(redact_secrets_only(detail).split())[:220]

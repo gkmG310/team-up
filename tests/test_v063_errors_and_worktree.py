@@ -119,7 +119,7 @@ class WorkerErrorTests(unittest.TestCase):
                 self.assertFalse(DispatchScheduler._is_fast_infra_crash(out))
 
     def test_timeout_and_stall_override_partial_output(self):
-        with patch("teamupd.workers.redact_secrets_only", wraps=redact_secrets_only) as redact:
+        with patch("teamupd.worker_stream.redact_secrets_only", wraps=redact_secrets_only) as redact:
             out = self.run_cli(b"x" * 2202009, status="timeout", elapsed=600)
         self.assertTrue(redact.call_args_list)
         self.assertLessEqual(max(len(call.args[0]) for call in redact.call_args_list), 16384)
@@ -323,7 +323,7 @@ class WorkerErrorTests(unittest.TestCase):
         self.assertNotIn("FIXTURE_123", out_tool.stdout_tail)
 
         long_tool_event = json.dumps({"type": "tool_result", "result": "x" * 20000}).encode()
-        with patch("teamupd.workers.redact_secrets_only", wraps=redact_secrets_only) as redact:
+        with patch("teamupd.worker_stream.redact_secrets_only", wraps=redact_secrets_only) as redact:
             out_long = self.run_cli(long_tool_event)
         self.assertLessEqual(max(len(call.args[0]) for call in redact.call_args_list), 16384)
         self.assertLessEqual(len(out_long.stdout_tail), 3072)

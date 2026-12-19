@@ -1734,8 +1734,8 @@ Promise.resolve(win.__V034_PROBE__()).then((out) => {
         self.assertIn("V034_FRONTEND_VM_OK", proc.stdout)
 
     def test_v034_version_anchor(self) -> None:
-        self.assertEqual(VERSION, "0.7.3")
-        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V073-LOCAL")
+        self.assertEqual(VERSION, "0.8.0")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V080-LOCAL")
 
 
 if __name__ == "__main__":

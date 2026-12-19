@@ -81,6 +81,8 @@ class WorkerRunOutcome:
     transmitted_prompt: str = ""
     transmitted_mention_ids: list[int] | None = None
     usage_records: list[UsageRecord] = field(default_factory=list)
+    extended_sec: float | None = None
+    partial_summary: str = ""
 
 
 class PromptBudgetExceededError(ValueError):
@@ -255,6 +257,7 @@ def build_non_code_prompt_sections(
     artifact_spec: dict[str, Any] | None = None,
     confirmed_decisions: list[dict[str, Any]] | None = None,
     targeted_mention_entries: list[tuple[int, str]] | None = None,
+    focus_paths: list[str] | None = None,
 ) -> PromptSections:
     ws_display = _format_prompt_path(workspace)
     if artifact_type in ("consult", "research"):
@@ -281,6 +284,11 @@ def build_non_code_prompt_sections(
             mandatory.append(f"[已拍板决定（必须严格遵守）]\n{dec_lines}")
     if isinstance(artifact_spec, dict) and artifact_spec:
         mandatory.append(f"[产物验收规格]\n{json.dumps(artifact_spec, ensure_ascii=False)}")
+    if artifact_type in ("consult", "research") and focus_paths:
+        clean_focus = [str(p).strip() for p in focus_paths if str(p).strip() and str(p).strip() != "*"]
+        if clean_focus:
+            focus_lines = "\n".join(f"- {p}" for p in clean_focus[:40])
+            mandatory.append(f"[只读重点查阅路径（仅限读取参考，禁止修改）]\n{focus_lines}")
     mention_items = [
         (int(mid), str(txt).strip())
         for mid, txt in (targeted_mention_entries or [])
@@ -1200,6 +1208,8 @@ def run_worker_cli(
             last_stats["cpu"] = round(float(info.get("cpuSeconds") or last_stats["cpu"]), 1)
             last_stats["bytes"] = int(info.get("outputBytes") or last_stats["bytes"])
             last_stats["fs"] = int(info.get("fsChanges") or last_stats["fs"])
+            if info.get("timeoutGraceActive") is True:
+                last_stats["grace_entered"] = True
             if on_progress:
                 with activity_lock:
                     act_snap = dict(live_activity)
@@ -1314,9 +1324,15 @@ def run_worker_cli(
     stderr_tail = _redacted_stream_tail(stderr_bytes)
     if not actual_model and model and caps.model_override:
         actual_model = str(model).strip()
-    summary = clean_worker_summary(redact_secrets_only(
+    redacted_raw_summary = redact_secrets_only(
         _head_tail_truncate(raw_summary, _REDACT_INPUT_LIMIT),
-    )) if raw_summary else ""
+    ) if raw_summary else ""
+    summary = clean_worker_summary(redacted_raw_summary) if redacted_raw_summary else ""
+    full_partial_summary = (
+        clean_worker_summary(redacted_raw_summary, max_chars=8000)
+        if redacted_raw_summary and status in ("timeout", "timed_out", "stalled")
+        else ""
+    )
     attempted_fwd = actual_prompt_bytes
     launched_ok = status in ("exited", "timeout", "timed_out", "stalled", "output_limit", "cancelled")
     fwd_bytes = attempted_fwd if launched_ok else 0
@@ -1352,6 +1368,12 @@ def run_worker_cli(
             forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt, usage_records=usage_records,
         )
     if status in ("timeout", "timed_out"):
+        partial_summary = full_partial_summary[:8000] if full_partial_summary else ""
+        extended_sec = (
+            round(elapsed - timeout_limit, 1)
+            if last_stats.get("grace_entered") and elapsed > timeout_limit
+            else None
+        )
         limit = f"{timeout_limit}s"
         if timeout_limit % 60 == 0:
             limit = f"{timeout_limit // 60} 分钟 ({limit})"
@@ -1367,16 +1389,24 @@ def run_worker_cli(
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
-            forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt, usage_records=usage_records,
+            forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt,
+            usage_records=usage_records, extended_sec=extended_sec, partial_summary=partial_summary,
         )
     if status == "stalled":
+        partial_summary = full_partial_summary[:8000] if full_partial_summary else ""
+        extended_sec = (
+            round(elapsed - timeout_limit, 1)
+            if last_stats.get("grace_entered") and elapsed > timeout_limit
+            else None
+        )
         summary = f"已运行 {elapsed:g}s，CLI 长时间静默无活动（累计输出 {out_bytes} 字节）"
         return WorkerRunOutcome(
             completed=False, exit_code=exit_code, reason_code="headless_stalled",
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
-            forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt, usage_records=usage_records,
+            forward_bytes=fwd_bytes, attempted_forward_bytes=attempted_fwd, transmitted_prompt=transmitted_prompt,
+            usage_records=usage_records, extended_sec=extended_sec, partial_summary=partial_summary,
         )
     if status == "output_limit":
         return WorkerRunOutcome(

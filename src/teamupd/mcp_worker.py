@@ -453,7 +453,16 @@ class TeamUpSessionClient:
         }
         return self.call("POST", ROUTE_HEARTBEAT, data=payload)
 
-    def submit_card(self, *, dispatch_id: str, summary: str, passed: bool = True, reason: str = "") -> dict:
+    def submit_card(
+        self,
+        *,
+        dispatch_id: str,
+        summary: str,
+        passed: bool = True,
+        reason: str = "",
+        model: str = "",
+        usage: dict | None = None,
+    ) -> dict:
         payload = {
             "role": self.role,
             "dispatchId": dispatch_id,
@@ -462,6 +471,10 @@ class TeamUpSessionClient:
             "passed": bool(passed),
             "reason": reason,
         }
+        if model:
+            payload["model"] = model
+        if usage is not None:
+            payload["usage"] = usage
         return self.call("POST", ROUTE_SUBMIT, data=payload, timeout=SUBMIT_TIMEOUT_SEC)
 
     def release_card(self, *, dispatch_id: str, reason: str) -> dict:
@@ -626,6 +639,51 @@ def _check_arguments(arguments: dict, allowed: set[str]) -> None:
             raise InvalidParams(f"unexpected argument: {key}")
 
 
+_USAGE_INT_KEYS = frozenset((
+    "input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens",
+))
+_USAGE_ALLOWED_KEYS = _USAGE_INT_KEYS | frozenset(("input_includes_cache",))
+_SQLITE_INT64_MAX = 9_223_372_036_854_775_807
+_MCP_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ufeff]")
+
+
+def _validate_model_argument(raw) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise InvalidParams("model must be a string")
+    if _MCP_CONTROL_RE.search(raw):
+        raise InvalidParams("model contains invalid control characters")
+    cleaned = raw.strip()
+    if len(cleaned) > 96:
+        raise InvalidParams("model exceeds max length of 96 characters")
+    return cleaned
+
+
+def _validate_usage_argument(raw) -> dict | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise InvalidParams("usage must be an object")
+    unknown = sorted(str(k) for k in raw.keys() if k not in _USAGE_ALLOWED_KEYS)
+    if unknown:
+        raise InvalidParams(f"unknown usage fields: {', '.join(unknown[:6])}")
+    cleaned: dict = {}
+    for key in _USAGE_INT_KEYS:
+        if key not in raw:
+            continue
+        val = raw[key]
+        if type(val) is not int or val < 0 or val > _SQLITE_INT64_MAX:
+            raise InvalidParams(f"usage.{key} must be an integer between 0 and 2^63-1")
+        cleaned[key] = val
+    if "input_includes_cache" in raw:
+        flag = raw["input_includes_cache"]
+        if type(flag) is not bool:
+            raise InvalidParams("usage.input_includes_cache must be a boolean")
+        cleaned["input_includes_cache"] = flag
+    return cleaned or None
+
+
 def _string_argument(arguments: dict, name: str, *, required: bool = True, default: str = "",
                      max_length: int = 4096, allow_empty: bool = False) -> str:
     if name not in arguments:
@@ -755,6 +813,23 @@ def tool_definitions(role: str) -> list[dict]:
                         "default": "",
                         "description": "未通过或需要说明的原因（可选）/ Optional failure or clarification reason.",
                     },
+                    "model": {
+                        "type": "string",
+                        "maxLength": 96,
+                        "description": "当前执行模型名称（可选，用于账本归因）/ Optional model name for telemetry.",
+                    },
+                    "usage": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "input_tokens": {"type": "integer", "minimum": 0, "maximum": _SQLITE_INT64_MAX},
+                            "cache_read_tokens": {"type": "integer", "minimum": 0, "maximum": _SQLITE_INT64_MAX},
+                            "cache_write_tokens": {"type": "integer", "minimum": 0, "maximum": _SQLITE_INT64_MAX},
+                            "output_tokens": {"type": "integer", "minimum": 0, "maximum": _SQLITE_INT64_MAX},
+                            "input_includes_cache": {"type": "boolean"},
+                        },
+                        "description": "可选精确 token/缓存统计（缺失不要填 0）/ Optional exact token/cache counts (omit unknowns).",
+                    },
                 },
                 "required": ["dispatch_id", "summary"],
                 "additionalProperties": False,
@@ -856,7 +931,7 @@ class McpWorkerServer:
             message = _string_argument(arguments, "message", max_length=4000)
             return self.client.heartbeat(dispatch_id=dispatch_id, message=message)
         if name == "teamup_submit_card":
-            _check_arguments(arguments, {"dispatch_id", "summary", "passed", "reason"})
+            _check_arguments(arguments, {"dispatch_id", "summary", "passed", "reason", "model", "usage"})
             dispatch_id = _string_argument(arguments, "dispatch_id", max_length=256)
             summary = _string_argument(arguments, "summary", max_length=8000)
             passed = _boolean_argument(arguments, "passed", default=True)
@@ -868,11 +943,15 @@ class McpWorkerServer:
                 max_length=2000,
                 allow_empty=True,
             )
+            model = _validate_model_argument(arguments.get("model"))
+            usage = _validate_usage_argument(arguments.get("usage"))
             return self.client.submit_card(
                 dispatch_id=dispatch_id,
                 summary=summary,
                 passed=passed,
                 reason=reason,
+                model=model,
+                usage=usage,
             )
         if name == "teamup_release_card":
             _check_arguments(arguments, {"dispatch_id", "reason"})

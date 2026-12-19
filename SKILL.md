@@ -1,11 +1,11 @@
 # Team Up 派单与协作规范（SKILL）
 
-- **对齐版本**：`v0.7.3`
+- **对齐版本**：`v0.8.0`
 - **单一真相源**：仓库根目录 `SKILL.md`（随版本发布；`teamup --skill` 直接输出本文原文）
 - **适用角色**：外部主控 Agent（通过 `teamup` CLI 调度 Team Up 多端并发执行）
 - **配套门禁**：`src/teamupd/cli_versions.py`（`CLI_MIN_VERSIONS` 最低兼容版本基线 / `CLI_UPGRADE_HINTS` 升级提示）
 
-> 本文只描述当前版本 `v0.7.3` 的稳定派单与协作契约。项目、任务、额度、diff 与审批状态一律以 CLI 返回的 JSON 为准，禁止凭记忆猜测。
+> 本文只描述当前版本 `v0.8.0` 的稳定派单与协作契约。项目、任务、额度、diff 与审批状态一律以 CLI 返回的 JSON 为准，禁止凭记忆猜测。
 
 ## 1. 一行拉取规范（`teamup --skill`）
 
@@ -37,6 +37,10 @@ teamup dispatch --project <PROJECT_ID> --spec-file ./cards.json --approval-mode 
 ```
 
 拆单硬性约束：
+
+- `code` 卡片必须声明正交写域 `paths`（禁止并写重叠路径）；`consult` / `research` 只读卡片允许省略或声明重叠的只读焦点 `paths`。
+- 若将明显只读审查/诊断请求派为 `artifactType: "code"`，CLI `--dry-run` 与正式派单会返回非阻塞 `warnings`（`readonly_intent_on_code_card`），提示改用 `consult` / `research`。
+- 桌面端 MCP 接单提交 `teamup_submit_card` 支持可选 `model` 与精确 `usage`（未知切勿填 `0`）。
 
 1. **每张卡写域正交**：同批次任意两张卡的 `paths` 不得重叠，禁止同一文件或目录前缀（含父子目录）被两张卡声明。路径可为单文件（如 `src/teamupd/store.py`）或目录前缀（`dir/`、`dir/**` 均规范化为目录前缀），规范化后每条不超过 128 字符，每卡最多 8 条。
 2. **声明完整写域**：卡片会改动的每个文件都必须落在自身 `paths` 内；越界写入会被写域门禁拦截。只读依赖或参考目录不要伪装成写域。

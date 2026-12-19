@@ -92,6 +92,7 @@ REASON_ZH: dict[str, str] = {
     "worktree_prepare_failed": "工作树创建失败",
     "mcp_worker_released": "桌面端 MCP 主动释放卡片",
     "mcp_summary_required": "MCP 交付缺少结论摘要",
+    "headless_provider_turn_failed": "模型回合异常终止（将自动切池/按策略重试）",
 }
 
 
@@ -132,7 +133,15 @@ def _normalize_card_path(value: object) -> str:
 
 
 def _error_detail(summary: str | None) -> dict[str, str]:
-    detail = " ".join(redact_secrets_only(summary or "").split())
+    from .worker_stream import is_diff_or_code_noise_line, strip_think_tags
+
+    raw = strip_think_tags(redact_secrets_only(summary or ""))
+    lines = [
+        ln.strip()
+        for ln in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if ln.strip() and not is_diff_or_code_noise_line(ln.strip())
+    ]
+    detail = " ".join(" ".join(lines).split())
     if detail.rstrip("。.!！") in ("", "非代码任务执行失败", "任务执行失败", "执行失败", "CLI 执行失败"):
         return {}
     return {"errorDetail": detail[:220]}
@@ -1239,6 +1248,7 @@ class TeamUpStore(StoreTelemetryMixin):
         is_bakeoff: bool = False,
         bakeoff_lead_role: str = "codex",
         allow_empty_paths: bool = False,
+        allow_overlapping_paths: bool = False,
     ) -> list[dict[str, Any]]:
         if not isinstance(cards, list) or not cards:
             raise StoreError("invalid_cards", "至少需要 1 张工作卡")
@@ -1359,14 +1369,15 @@ class TeamUpStore(StoreTelemetryMixin):
                     stack.extend(next(c["dependsOn"] for c in normalized if c["cardId"] == d))
             ancestors[cid] = seen
 
-        for i in range(len(normalized)):
-            for j in range(i + 1, len(normalized)):
-                a, b = normalized[i], normalized[j]
-                if a["cardId"] in ancestors[b["cardId"]] or b["cardId"] in ancestors[a["cardId"]]:
-                    continue  # serialized via dependsOn — allowed to touch overlapping files
-                if _path_lists_overlap(a["paths"], b["paths"]):
-                    raise StoreError(
-                        "cli_write_paths_overlap",
+        if not allow_overlapping_paths:
+            for i in range(len(normalized)):
+                for j in range(i + 1, len(normalized)):
+                    a, b = normalized[i], normalized[j]
+                    if a["cardId"] in ancestors[b["cardId"]] or b["cardId"] in ancestors[a["cardId"]]:
+                        continue  # serialized via dependsOn — allowed to touch overlapping files
+                    if _path_lists_overlap(a["paths"], b["paths"]):
+                        raise StoreError(
+                            "cli_write_paths_overlap",
                         f"并发卡片 {a['cardId']} 与 {b['cardId']} 的 paths 存在重叠，请拆分路径或声明 dependsOn",
                         status=409,
                         details={"cards": [a["cardId"], b["cardId"]]},
@@ -1610,6 +1621,7 @@ class TeamUpStore(StoreTelemetryMixin):
             is_bakeoff=is_bakeoff,
             bakeoff_lead_role=lead_role,
             allow_empty_paths=(not requires_git_workspace(eff_artifact_type) and not is_bakeoff),
+            allow_overlapping_paths=(eff_artifact_type in ("consult", "research") and not is_bakeoff),
         )
         if isinstance(spec, dict) and "decisions" in spec and spec.get("decisions") is not None:
             valid_cids = {str(c["cardId"]) for c in norm_cards}

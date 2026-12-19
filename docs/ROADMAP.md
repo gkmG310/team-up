@@ -2,8 +2,8 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项、**合回 `main` 分支（确保 `main` 始终指向最新已发布稳定版）**、在 `main` 上打 tag 并推送；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.7.3`（tag `refs/tags/v0.7.3`，`main` / `release/v0.7.3`，最后同步日期：2026-12-18）
-> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）、热修（`v0.6.2`–`v0.6.6`）、E1 优雅换版（`v0.7.0`）、E2/E3/E5 工程底座（`v0.7.1`）、E4/E6/E7/E8 协作效率/沙箱验收/可观测诊断（`v0.7.2`）与桌面端 MCP 看门狗/Kimi Work 原生插件（`v0.7.3`）均已收口发版**
+> **现网基线**：`v0.8.0`（分支 `release/v0.8.0`，最后同步日期：2026-12-20）
+> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）、热修（`v0.6.2`–`v0.6.6`）、E1 优雅换版（`v0.7.0`）、E2/E3/E5 工程底座（`v0.7.1`）、E4/E6/E7/E8 协作效率/沙箱验收/可观测诊断（`v0.7.2`）与桌面端 MCP 看门狗/Kimi Work 原生插件及动态模型目录（`v0.7.3` + `f6a15d0` + `76ee52e`）已发版；控制面信号保真（`v0.8.0`）正在收口发版**
 
 ---
 
@@ -75,12 +75,18 @@
   - **严格按端显式路由的桌面端 MCP 拉单桥（`src/teamupd/mcp_bridge.py` + `store.requeue_undelivered_dispatch`）**：仅认领 `eligibleRoles` 显式指派给绑定角色（默认 `kimiwork`，可选 `TEAMUP_MCP_PULL_ROLES` 严禁覆盖内建/已注册无头端）的卡片，默认池绝不含 `kimiwork`；支持 Option A 原地热自修（保留 worktree/挂载/续约，最多 3 次提交）、多条顺序 `verifyCommands` 共享总预算（540s < 客户端 630s < 插件 660s）、三态取消查询防误删、未交付待核实领单原子撤回（保留已取消终态、清理受阻时保留旧 `dispatches.worktree_path` 供终态/重启 GC 补偿、不破坏已交付 `controlled_op` 回读硬门禁）、指数退避持久化待结算队列、Turbo 合入与取消落账排空占位、持锁准入过期门禁与 HTTP 严格布尔参数校验。
   - **纯标准库零依赖 Stdio MCP 看门狗服务端（`src/teamupd/mcp_worker.py`）**：支持 NDJSON / `Content-Length` 双帧自适应、`/api/cli/proof` HMAC 挑战握手与热重载前自动重连（已发非幂等 POST 禁重放），内置 `teamup_wait_for_card`（无单零 Token 空转）、`teamup_list_cards`、`teamup_heartbeat`、`teamup_submit_card`、`teamup_release_card`，随 `reloader.py` 一并纳入 `releases/last-good/` 回滚快照。
   - **Kimi Work 原生插件包、一键渲染安装器与 Allegretto 订阅入口恢复**：新增 `plugins/kimiwork-teamup/kimi.plugin.json`（含 `toolTimeoutMs: 660000`）、`plugins/kimiwork-teamup/skills/teamup-watchdog/SKILL.md`（支持 `<WORKER_ROLE>` 同步渲染、按 `artifactType` 区分工作目录、遵守 `confirmedDecisions`/`issueVersion`/`artifactSpec` 及 `automation` 5–10 分钟接力提示词）与 `scripts/install_kimiwork_plugin.py`（防 symlink/NTFS 重解析点写入）；恢复工作台 Kimi Work 额度卡无条件安全外链「查看官方订阅页」（`https://www.kimi.com/settings/subscription`）并在 Ops 面板展示 `hosts.kimiwork.mcp` 实时看门狗状态。
+  - **发版后热修（`57e0374` / `f6a15d0` / `76ee52e`）**：Kimi Work 插件改用 bare PATH `python`/`python3` 并显式声明 `"deferred": false` 消除 `select_tools` 循环（现网 16/16 实单通过）；Antigravity 模型探测改为动态解析 `agy models` 全部 `<id>\t<displayName>` 家族与档位（自动接入 `Gemini Helium` 及未来新模型），并补齐 `none|minimal|xhigh` 正则与前端锁滑块保护。
+- [x] **`v0.8.0`**（`release/v0.8.0`，控制面信号保真 · Control-Plane Signal Fidelity）
+  - **守护进程非阻塞、500 堆栈与 BOM 防护**：`model_probe.py` 引入 `teamup-agy-models-*` 临时目录 best-effort 清理、`stale-while-revalidate` 异步后台刷新（健康 TTL 300s / 过期 15s，锁内零子进程 I/O）及 `_clean_agy_label()` 过滤 `\ufeff` BOM；`server.py` 为 HTTP 5xx 补齐紧凑脱敏 `stackFrames` 写入 `diagnostics`。
+  - **精确失败归因、`errorDetail` 去噪与活跃顺延修复**：`_cli_failure` 优先扫描 `stderr_tail`、整段剥离 `<think>` 推理块（`strip_think_tags()`）、过滤 diff/代码碎片，精准识别 `headless_provider_turn_failed` 并在 `<30s` 快速崩溃时计入熔断；`headless_job.py` 移除短超时首进宽限的 `min(60.0, idle)` 硬钳制，恢复 `180s` 慢思考任务活跃顺延并仅在真正进入顺延后透传 `extendedSec`。
+  - **只读误派非阻塞强提醒与只读超时兜底回收**：Option A——当 `artifactType="code"` 携带明显只读审查意图时，`--dry-run` 与正式派单均返回非阻塞 `warnings`；`consult`/`research` 支持只读焦点 `paths` 并存并在 `headless_timed_out`/`headless_stalled` 且已有 `>=200` 字有效正文时兜底回收（标记 `salvaged=True` 与截断复核提示），绝不对写卡放宽。
+  - **全端 Token/缓存精确解析与 Kimi Work 可观测**：扩展 `adapters/base.py` 解析 OpenCode `step_finish`、DSH/Z-Code camelCase `usage`（按 `totalTokens` 数学校验是否含缓存）与 Antigravity `result.usage.cache_read_tokens`，坚守未知不造假原则；`mcp_bridge.py` 结合 `active_leases > 0` 诚实反映在线态、异步节流采样 `code` worktree 进度，并支持 `teamup_submit_card` 上报可选 `model` / `usage`。
 
 ---
 
-## 二、下一阶段工程演进路线（`v0.7.x` 分版规划）
+## 二、下一阶段工程演进路线（`v0.8.x` 分版规划）
 
-- 当前 `v0.7.3` 已收口发版；下一阶段规划待按实际使用反馈立项。
+- 当前 `v0.8.0` 正在收口发版；下一阶段规划待按实际使用反馈立项。
 
 ---
 

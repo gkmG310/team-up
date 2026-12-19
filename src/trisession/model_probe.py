@@ -48,6 +48,12 @@ _AGY_ORCHESTRATORS = {
 }
 _AGY_CATALOG_LOCK = threading.Lock()
 _AGY_CATALOG_CACHE: tuple[tuple[str, ...], float, dict[str, Any]] | None = None
+_AGY_CACHE_GEN = 0
+_AGY_REFRESH_INFLIGHT = False
+_AGY_INFLIGHT_EVENTS: dict[tuple[str, ...], threading.Event] = {}
+_AGY_ACTIVE_IDENTITY: tuple[str, ...] | None = None
+_AGY_CATALOG_HEALTHY_TTL = 300.0
+_AGY_CATALOG_STALE_TTL = 15.0
 
 TRUSTED_MODEL_DISPLAY_NAMES: dict[str, str] = {
     "gpt-5.3-codex": "标准精编版",
@@ -360,7 +366,7 @@ _AGY_LABEL_MAX = 80
 _AGY_ANSI_TOKEN = r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
 _AGY_ANSI_RE = re.compile(_AGY_ANSI_TOKEN)
 _AGY_OUTER_ANSI_RE = re.compile(rf"^(?:{_AGY_ANSI_TOKEN}| )+|(?:{_AGY_ANSI_TOKEN}| )+$")
-_AGY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_AGY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ufeff]")
 _AGY_PAREN_SUFFIX_RE = re.compile(r"\s*\(\s*([a-z]+(?:[\s_-]+[a-z]+)*)\s*\)\s*$", re.I)
 _AGY_PAREN_SPLIT_RE = re.compile(r"^(.+?)\s*\(([^()]+)\)\s*$")
 _AGY_EFFORT_TOKEN_SEP_RE = re.compile(r"[\s_-]+")
@@ -578,6 +584,20 @@ def _parse_agy_catalog(output: bytes, help_output: bytes) -> dict[str, Any]:
     }
 
 
+def _cleanup_temp_dir_best_effort(path: Path, *, retries: int = 3, delay_sec: float = 0.05) -> None:
+    """Remove a temporary directory without letting transient Windows file locks raise."""
+    for attempt in range(max(1, retries)):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt + 1 < retries:
+                time.sleep(delay_sec * (attempt + 1))
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def _query_agy_catalog(cli: Path) -> dict[str, Any]:
     from .headless_job import run_headless_process
 
@@ -589,54 +609,174 @@ def _query_agy_catalog(cli: Path) -> dict[str, Any]:
     }
     env = {key: val for key, val in os.environ.items() if key.upper() in names}
     env.update(NO_COLOR="1", TERM="dumb")
-    with tempfile.TemporaryDirectory(prefix="teamup-agy-models-") as workspace:
+    workspace = Path(tempfile.mkdtemp(prefix="teamup-agy-models-"))
+    try:
         help_result = run_headless_process(
-            [str(cli), "--help"], Path(workspace), timeout=4, output_limit=32 * 1024, env=env,
+            [str(cli), "--help"], workspace, timeout=4, output_limit=32 * 1024, env=env,
         )
         catalog = run_headless_process(
-            [str(cli), "models"], Path(workspace), timeout=9, output_limit=32 * 1024, env=env,
+            [str(cli), "models"], workspace, timeout=9, output_limit=32 * 1024, env=env,
         )
+    finally:
+        _cleanup_temp_dir_best_effort(workspace)
     if catalog.status != "exited" or catalog.exit_code != 0:
         return _parse_agy_catalog(b"", b"")
     help_text = help_result.stdout + help_result.stderr if help_result.status == "exited" and help_result.exit_code == 0 else b""
     return _parse_agy_catalog(catalog.stdout, help_text)
 
 
-def _probe_antigravity(home: Path, pin: object) -> dict[str, Any]:
-    global _AGY_CATALOG_CACHE
-    with _AGY_CATALOG_LOCK:
+def _agy_cache_key_for_input(home: Path, pin: object) -> tuple[str, ...]:
+    if isinstance(pin, Mapping):
         try:
-            if isinstance(pin, Mapping):
-                with verify_antigravity_cli_pin(home, pin) as cli:
-                    identity: tuple[str, ...] = (str(cli["pin_digest"]),)
-                    if _AGY_CATALOG_CACHE is not None:
-                        cached_id, expires, previous = _AGY_CATALOG_CACHE
-                        if cached_id == identity and expires > time.monotonic():
-                            return deepcopy(previous)
-                    result = _query_agy_catalog(cli["path"])
+            digest = hashlib.sha256(
+                json.dumps(dict(pin), sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+            ).hexdigest()
+        except (TypeError, ValueError):
+            digest = repr(sorted((str(k), str(v)) for k, v in pin.items()))
+        return ("pin", str(home), digest)
+    cli_path = home / ANTIGRAVITY_EXE
+    if not cli_path.is_file():
+        found = shutil.which("agy.exe") or shutil.which("agy")
+        if not found:
+            return ("missing", str(home))
+        cli_path = Path(found)
+    try:
+        st = cli_path.stat()
+    except OSError:
+        return ("missing", str(home))
+    return ("exe", str(cli_path.resolve()), str(st.st_mtime_ns), str(st.st_size))
+
+
+def _refresh_agy_catalog_once(
+    home: Path,
+    pin: object,
+    identity: tuple[str, ...],
+    *,
+    expected_gen: int | None = None,
+) -> dict[str, Any]:
+    global _AGY_CATALOG_CACHE
+    try:
+        if isinstance(pin, Mapping):
+            with verify_antigravity_cli_pin(home, pin) as cli:
+                result = _query_agy_catalog(cli["path"])
+        else:
+            cli_path = home / ANTIGRAVITY_EXE
+            if not cli_path.is_file():
+                found = shutil.which("agy.exe") or shutil.which("agy")
+                if not found:
+                    result = _parse_agy_catalog(b"", b"")
+                else:
+                    result = _query_agy_catalog(Path(found))
             else:
-                cli_path = home / ANTIGRAVITY_EXE
-                if not cli_path.is_file():
-                    found = shutil.which("agy.exe") or shutil.which("agy")
-                    if not found:
-                        return _parse_agy_catalog(b"", b"")
-                    cli_path = Path(found)
-                st = cli_path.stat()
-                identity = (str(cli_path.resolve()), str(st.st_mtime_ns), str(st.st_size))
-                if _AGY_CATALOG_CACHE is not None:
-                    cached_id, expires, previous = _AGY_CATALOG_CACHE
-                    if cached_id == identity and expires > time.monotonic():
-                        return deepcopy(previous)
                 result = _query_agy_catalog(cli_path)
-        except (OSError, ValueError, RuntimeError):
-            return _parse_agy_catalog(b"", b"")
-        _AGY_CATALOG_CACHE = (identity, time.monotonic() + (15 if result["stale"] else 120), result)
-        return deepcopy(result)
+    except (OSError, ValueError, RuntimeError):
+        result = _parse_agy_catalog(b"", b"")
+    now = time.monotonic()
+    with _AGY_CATALOG_LOCK:
+        if expected_gen is not None and expected_gen != _AGY_CACHE_GEN:
+            # A newer identity switch or refresh superseded this probe — do not overwrite!
+            if _AGY_CATALOG_CACHE is not None and _AGY_CATALOG_CACHE[0] == identity:
+                return deepcopy(_AGY_CATALOG_CACHE[2])
+            return deepcopy(result)
+        if (
+            result.get("stale")
+            and _AGY_CATALOG_CACHE is not None
+            and _AGY_CATALOG_CACHE[0] == identity
+            and not _AGY_CATALOG_CACHE[2].get("stale")
+        ):
+            # Keep last known-good catalog on transient failure and retry soon.
+            _AGY_CATALOG_CACHE = (identity, now + _AGY_CATALOG_STALE_TTL, _AGY_CATALOG_CACHE[2])
+            return deepcopy(_AGY_CATALOG_CACHE[2])
+        ttl = _AGY_CATALOG_STALE_TTL if result.get("stale") else _AGY_CATALOG_HEALTHY_TTL
+        _AGY_CATALOG_CACHE = (identity, now + ttl, result)
+    return deepcopy(result)
+
+
+def _schedule_agy_refresh(home: Path, pin: object, identity: tuple[str, ...]) -> bool:
+    global _AGY_REFRESH_INFLIGHT, _AGY_CACHE_GEN
+    with _AGY_CATALOG_LOCK:
+        if _AGY_REFRESH_INFLIGHT and _AGY_ACTIVE_IDENTITY == identity:
+            return False
+        _AGY_REFRESH_INFLIGHT = True
+        gen = _AGY_CACHE_GEN
+    pin_copy = deepcopy(pin) if isinstance(pin, Mapping) else pin
+
+    def _runner() -> None:
+        global _AGY_REFRESH_INFLIGHT
+        try:
+            _refresh_agy_catalog_once(home, pin_copy, identity, expected_gen=gen)
+        finally:
+            with _AGY_CATALOG_LOCK:
+                _AGY_REFRESH_INFLIGHT = False
+
+    thread = threading.Thread(target=_runner, name="teamup-agy-catalog-refresh", daemon=True)
+    try:
+        thread.start()
+        return True
+    except Exception:
+        with _AGY_CATALOG_LOCK:
+            _AGY_REFRESH_INFLIGHT = False
+        return False
+
+
+def _probe_antigravity(home: Path, pin: object) -> dict[str, Any]:
+    """Return Antigravity models using stale-while-revalidate without holding locks during I/O."""
+    global _AGY_CACHE_GEN, _AGY_ACTIVE_IDENTITY
+    identity = _agy_cache_key_for_input(home, pin)
+    if identity[0] == "missing":
+        return _parse_agy_catalog(b"", b"")
+    now = time.monotonic()
+    stale_snapshot: dict[str, Any] | None = None
+    needs_refresh = False
+    wait_event: threading.Event | None = None
+    owner_event: threading.Event | None = None
+    my_gen: int | None = None
+    with _AGY_CATALOG_LOCK:
+        cached = _AGY_CATALOG_CACHE
+        if cached is not None and cached[0] == identity:
+            if cached[1] > now:
+                return deepcopy(cached[2])
+            stale_snapshot = deepcopy(cached[2])
+            needs_refresh = not _AGY_REFRESH_INFLIGHT
+        else:
+            # Cold miss / identity switch: singleflight per identity so concurrent callers don't herd.
+            if identity in _AGY_INFLIGHT_EVENTS:
+                wait_event = _AGY_INFLIGHT_EVENTS[identity]
+            else:
+                _AGY_CACHE_GEN += 1
+                _AGY_ACTIVE_IDENTITY = identity
+                my_gen = _AGY_CACHE_GEN
+                owner_event = threading.Event()
+                _AGY_INFLIGHT_EVENTS[identity] = owner_event
+    if stale_snapshot is not None:
+        if needs_refresh:
+            _schedule_agy_refresh(home, pin, identity)
+        return stale_snapshot
+    if wait_event is not None:
+        wait_event.wait(timeout=15.0)
+        with _AGY_CATALOG_LOCK:
+            if _AGY_CATALOG_CACHE is not None and _AGY_CATALOG_CACHE[0] == identity:
+                return deepcopy(_AGY_CATALOG_CACHE[2])
+        return _parse_agy_catalog(b"", b"")
+    try:
+        return _refresh_agy_catalog_once(home, deepcopy(pin) if isinstance(pin, Mapping) else pin, identity, expected_gen=my_gen)
+    finally:
+        with _AGY_CATALOG_LOCK:
+            ev = _AGY_INFLIGHT_EVENTS.pop(identity, None)
+            if ev is not None:
+                ev.set()
 
 
 def cached_antigravity_default_model() -> str | None:
-    cached = _AGY_CATALOG_CACHE
-    if cached and cached[1] > time.monotonic() and not cached[2].get("stale"):
+    with _AGY_CATALOG_LOCK:
+        cached = _AGY_CATALOG_CACHE
+        active_id = _AGY_ACTIVE_IDENTITY
+    if (
+        cached
+        and (active_id is None or cached[0] == active_id)
+        and cached[1] > time.monotonic()
+        and not cached[2].get("stale")
+    ):
         return _valid_model_id(cached[2].get("defaultModel"))
     return None
 

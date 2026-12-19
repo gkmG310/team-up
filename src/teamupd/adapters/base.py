@@ -160,20 +160,26 @@ def extract_usage_from_jsonl_events(
     for ev in events:
         if not isinstance(ev, dict):
             continue
-        ev_type = str(ev.get("type") or "").strip().lower()
+        ev_type = str(ev.get("type") or ev.get("event") or "").strip().lower()
         usage = ev.get("usage")
+        part_obj = ev.get("part")
+        is_opencode_step = False
         if not isinstance(usage, dict):
-            msg = ev.get("message")
-            if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
-                usage = msg.get("usage")
+            if ev_type in ("step_finish", "step.finish") and isinstance(part_obj, dict) and isinstance(part_obj.get("tokens"), dict):
+                usage = part_obj.get("tokens")
+                is_opencode_step = True
             else:
-                resp_obj = ev.get("response")
-                if isinstance(resp_obj, dict) and isinstance(resp_obj.get("usage"), dict):
-                    usage = resp_obj.get("usage")
+                msg = ev.get("message")
+                if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+                    usage = msg.get("usage")
                 else:
-                    result = ev.get("result")
-                    if isinstance(result, dict) and isinstance(result.get("usage"), dict):
-                        usage = result.get("usage")
+                    resp_obj = ev.get("response")
+                    if isinstance(resp_obj, dict) and isinstance(resp_obj.get("usage"), dict):
+                        usage = resp_obj.get("usage")
+                    else:
+                        result = ev.get("result")
+                        if isinstance(result, dict) and isinstance(result.get("usage"), dict):
+                            usage = result.get("usage")
 
         raw_call_id = _sanitize_usage_meta(
             ev.get("call_id")
@@ -183,9 +189,18 @@ def extract_usage_from_jsonl_events(
             or (ev.get("response", {}).get("id") if isinstance(ev.get("response"), dict) else "")
             or ev.get("message_id")
             or (ev.get("message", {}).get("id") if isinstance(ev.get("message"), dict) else "")
+            or (part_obj.get("id") or part_obj.get("messageID") if is_opencode_step and isinstance(part_obj, dict) else "")
             or "",
             64,
         )
+        if not raw_call_id and ev_type == "status" and str(ev.get("phase") or "").strip().lower() == "step_end":
+            t_v = ev.get("turn")
+            s_v = ev.get("step")
+            if (
+                isinstance(t_v, int) and not isinstance(t_v, bool) and t_v >= 0
+                and isinstance(s_v, int) and not isinstance(s_v, bool) and s_v >= 0
+            ):
+                raw_call_id = f"turn-{t_v}-step-{s_v}"
 
         # Even if a call-completion event omits `usage`, record it as an explicit unknown call so coverage X/Y stays honest!
         if not isinstance(usage, dict):
@@ -281,19 +296,43 @@ def extract_usage_from_jsonl_events(
         has_openai_cache = (
             "cached_input_tokens" in usage
             or "cached_tokens" in usage
+            or "cache_read_tokens" in usage
             or (isinstance(in_details, dict) and "cached_tokens" in in_details)
             or (isinstance(pr_details, dict) and "cached_tokens" in pr_details)
         )
+        has_camel_usage = (
+            not is_opencode_step
+            and not has_anthropic_cache
+            and not has_openai_cache
+            and "input_tokens" not in usage
+            and "prompt_tokens" not in usage
+            and (
+                "inputTokens" in usage
+                or "cacheReadTokens" in usage
+                or "cacheWriteTokens" in usage
+            )
+        )
 
+        opencode_cost = part_obj.get("cost") if (is_opencode_step and isinstance(part_obj, dict)) else None
+        opencode_cur = (
+            (part_obj.get("cost_currency") or part_obj.get("currency"))
+            if (is_opencode_step and isinstance(part_obj, dict))
+            else ""
+        )
         raw_cost = _strict_nonneg_float(
             ev.get("total_cost_usd")
             if ev.get("total_cost_usd") is not None
-            else (usage.get("cost_amount") if usage.get("cost_amount") is not None else usage.get("cost_usd"))
+            else (
+                opencode_cost
+                if opencode_cost is not None
+                else (usage.get("cost_amount") if usage.get("cost_amount") is not None else usage.get("cost_usd"))
+            )
         )
         currency = _sanitize_usage_meta(
             ev.get("cost_currency")
+            or opencode_cur
             or usage.get("cost_currency")
-            or ("USD" if (ev.get("total_cost_usd") is not None or usage.get("cost_usd") is not None) else ""),
+            or ("USD" if (ev.get("total_cost_usd") is not None or usage.get("cost_usd") is not None or opencode_cost is not None) else ""),
             12,
         ).upper()
         if raw_cost is None:
@@ -327,12 +366,119 @@ def extract_usage_from_jsonl_events(
         cache_read: int | None = None
         cache_write: int | None = None
         output_tokens = _strict_nonneg_int(
-            usage.get("output_tokens") if "output_tokens" in usage else usage.get("completion_tokens")
+            usage.get("output_tokens")
+            if "output_tokens" in usage
+            else (
+                usage.get("completion_tokens")
+                if "completion_tokens" in usage
+                else (usage.get("outputTokens") if "outputTokens" in usage else usage.get("output"))
+            )
         )
         input_includes_cache: bool | None = None
         unknown_reason = ""
 
-        if has_anthropic_cache:
+        if is_opencode_step:
+            raw_in = _strict_nonneg_int(usage.get("input"))
+            raw_out = _strict_nonneg_int(usage.get("output"))
+            raw_tot = _strict_nonneg_int(usage.get("total"))
+            has_reas = "reasoning" in usage
+            raw_reas = _strict_nonneg_int(usage.get("reasoning")) if has_reas else 0
+            has_cache_key = "cache" in usage
+            cache_obj = usage.get("cache") if isinstance(usage.get("cache"), dict) else None
+            malformed_cache = has_cache_key and usage.get("cache") is not None and cache_obj is None
+            has_cr = bool(cache_obj is not None and "read" in cache_obj)
+            has_cw = bool(cache_obj is not None and "write" in cache_obj)
+            c_read = _strict_nonneg_int(cache_obj.get("read")) if has_cr else None
+            c_write = _strict_nonneg_int(cache_obj.get("write")) if has_cw else None
+            if raw_in is None:
+                unknown_reason = "missing_input_tokens"
+            elif malformed_cache or (has_reas and raw_reas is None) or (has_cr and c_read is None) or (has_cw and c_write is None):
+                unknown_reason = "invalid_cached_token_field"
+            elif c_read is None:
+                total_input = raw_in
+                input_includes_cache = True
+                unknown_reason = "cache_read_not_reported"
+            elif raw_tot is None or raw_out is None:
+                unknown_reason = "ambiguous_cache_accounting"
+            else:
+                cw = c_write or 0
+                rs = raw_reas or 0
+                excl_set = {raw_in + c_read + cw + raw_out + rs, raw_in + c_read + cw + raw_out}
+                incl_set = {raw_in + raw_out + rs, raw_in + raw_out}
+                if c_read == 0 and cw == 0 and raw_tot in incl_set:
+                    total_input = raw_in
+                    cache_read = 0
+                    cache_write = c_write
+                    input_includes_cache = False
+                elif raw_tot in excl_set and raw_tot not in incl_set:
+                    total_input = raw_in + c_read + cw
+                    cache_read = c_read
+                    cache_write = c_write
+                    input_includes_cache = False
+                elif raw_tot in incl_set and raw_tot not in excl_set:
+                    if c_read + cw > raw_in:
+                        unknown_reason = "invalid_usage_bounds"
+                    else:
+                        total_input = raw_in
+                        cache_read = c_read
+                        cache_write = c_write
+                        input_includes_cache = True
+                else:
+                    unknown_reason = "ambiguous_cache_accounting"
+        elif has_camel_usage:
+            raw_in = _strict_nonneg_int(usage.get("inputTokens"))
+            raw_out = _strict_nonneg_int(usage.get("outputTokens"))
+            raw_tot = _strict_nonneg_int(usage.get("totalTokens"))
+            has_cr = "cacheReadTokens" in usage
+            has_cw = "cacheWriteTokens" in usage
+            c_read = _strict_nonneg_int(usage.get("cacheReadTokens")) if has_cr else None
+            c_write = _strict_nonneg_int(usage.get("cacheWriteTokens")) if has_cw else None
+            rs_candidates: list[int | None] = []
+            if "reasoningTokens" in usage:
+                rs_candidates.append(_strict_nonneg_int(usage.get("reasoningTokens")))
+            if "thinkingTokens" in usage:
+                rs_candidates.append(_strict_nonneg_int(usage.get("thinkingTokens")))
+            has_rs = bool(rs_candidates)
+            rs_invalid = any(v is None for v in rs_candidates) or (
+                len({v for v in rs_candidates if v is not None}) > 1
+            )
+            rs_val = rs_candidates[0] if (has_rs and not rs_invalid) else 0
+            if raw_in is None:
+                unknown_reason = "missing_input_tokens"
+            elif (has_cr and c_read is None) or (has_cw and c_write is None) or (has_rs and rs_invalid):
+                unknown_reason = "invalid_cached_token_field"
+            elif c_read is None:
+                total_input = raw_in
+                input_includes_cache = True
+                unknown_reason = "cache_read_not_reported"
+            elif raw_tot is None or raw_out is None:
+                unknown_reason = "ambiguous_cache_accounting"
+            else:
+                cw = c_write or 0
+                rs = rs_val or 0
+                excl_set = {raw_in + c_read + cw + raw_out, raw_in + c_read + cw + raw_out + rs}
+                incl_set = {raw_in + raw_out, raw_in + raw_out + rs}
+                if c_read == 0 and cw == 0 and raw_tot in incl_set:
+                    total_input = raw_in
+                    cache_read = 0
+                    cache_write = c_write
+                    input_includes_cache = False
+                elif raw_tot in excl_set and raw_tot not in incl_set:
+                    total_input = raw_in + c_read + cw
+                    cache_read = c_read
+                    cache_write = c_write
+                    input_includes_cache = False
+                elif raw_tot in incl_set and raw_tot not in excl_set:
+                    if c_read + cw > raw_in:
+                        unknown_reason = "invalid_usage_bounds"
+                    else:
+                        total_input = raw_in
+                        cache_read = c_read
+                        cache_write = c_write
+                        input_includes_cache = True
+                else:
+                    unknown_reason = "ambiguous_cache_accounting"
+        elif has_anthropic_cache:
             base_in = _strict_nonneg_int(usage.get("input_tokens"))
             c_read = _strict_nonneg_int(usage.get("cache_read_input_tokens"))
             # Explicit null or invalid cache_creation_input_tokens MUST NOT be coerced to 0!
@@ -369,6 +515,8 @@ def extract_usage_from_jsonl_events(
                 cached_candidates.append(_strict_nonneg_int(usage.get("cached_input_tokens")))
             if "cached_tokens" in usage:
                 cached_candidates.append(_strict_nonneg_int(usage.get("cached_tokens")))
+            if "cache_read_tokens" in usage:
+                cached_candidates.append(_strict_nonneg_int(usage.get("cache_read_tokens")))
             if isinstance(in_details, dict) and "cached_tokens" in in_details:
                 cached_candidates.append(_strict_nonneg_int(in_details.get("cached_tokens")))
             if isinstance(pr_details, dict) and "cached_tokens" in pr_details:
@@ -393,12 +541,49 @@ def extract_usage_from_jsonl_events(
                 cache_read = None
                 input_includes_cache = True
                 unknown_reason = "cache_read_not_reported"
-            elif raw_cached > raw_in:
-                unknown_reason = "invalid_usage_bounds"
             else:
-                total_input = raw_in
-                cache_read = raw_cached
-                input_includes_cache = True
+                has_tot_snake = "total_tokens" in usage
+                has_think_snake = "thinking_tokens" in usage
+                raw_tot_snake = _strict_nonneg_int(usage.get("total_tokens")) if has_tot_snake else None
+                raw_think_snake = _strict_nonneg_int(usage.get("thinking_tokens")) if has_think_snake else 0
+                if "cache_read_tokens" in usage:
+                    if (has_think_snake and raw_think_snake is None) or (has_tot_snake and raw_tot_snake is None):
+                        unknown_reason = "invalid_cached_token_field"
+                    elif raw_tot_snake is not None and output_tokens is not None:
+                        ts = raw_think_snake or 0
+                        excl_s = {raw_in + raw_cached + output_tokens, raw_in + raw_cached + output_tokens + ts}
+                        incl_s = {raw_in + output_tokens, raw_in + output_tokens + ts}
+                        if raw_cached == 0 and raw_tot_snake in incl_s:
+                            total_input = raw_in
+                            cache_read = 0
+                            input_includes_cache = True
+                        elif raw_tot_snake in excl_s and raw_tot_snake not in incl_s:
+                            total_input = raw_in + raw_cached
+                            cache_read = raw_cached
+                            input_includes_cache = False
+                        elif raw_tot_snake in incl_s and raw_tot_snake not in excl_s:
+                            if raw_cached > raw_in:
+                                unknown_reason = "invalid_usage_bounds"
+                            else:
+                                total_input = raw_in
+                                cache_read = raw_cached
+                                input_includes_cache = True
+                        else:
+                            unknown_reason = "ambiguous_cache_accounting"
+                    elif raw_cached > 0:
+                        unknown_reason = "ambiguous_cache_accounting"
+                    elif raw_cached > raw_in:
+                        unknown_reason = "invalid_usage_bounds"
+                    else:
+                        total_input = raw_in
+                        cache_read = raw_cached
+                        input_includes_cache = True
+                elif raw_cached > raw_in:
+                    unknown_reason = "invalid_usage_bounds"
+                else:
+                    total_input = raw_in
+                    cache_read = raw_cached
+                    input_includes_cache = True
 
         # Streaming final frame vs final receipt with same (call_id, turn): overwrite in-place before delta pass.
         raw_by_key[(call_id, turn_no)] = {

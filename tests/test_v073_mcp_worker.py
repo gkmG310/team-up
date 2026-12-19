@@ -522,7 +522,7 @@ class TestProtocol(unittest.TestCase):
         submit = by_name["teamup_submit_card"]
         self.assertEqual(
             set(submit["inputSchema"]["properties"]),
-            {"dispatch_id", "summary", "passed", "reason"},
+            {"dispatch_id", "summary", "passed", "reason", "model", "usage"},
         )
         self.assertEqual(set(submit["inputSchema"]["required"]), {"dispatch_id", "summary"})
         self.assertEqual(submit["inputSchema"]["properties"]["passed"]["default"], True)

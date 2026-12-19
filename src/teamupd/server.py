@@ -24,6 +24,7 @@ import socket
 import sys
 import threading
 import time
+import traceback
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 import uuid
@@ -36,7 +37,7 @@ from .cli_versions import evaluate_all_cli_versions
 from .context_budget import compact_task_inspect_payload
 from .diagnostics import DiagnosticsTracker
 from .kimi_auth import KimiRenewalManager
-from .mcp_bridge import McpLeaseManager, pull_worker_roles
+from .mcp_bridge import McpLeaseManager, parse_mcp_usage, pull_worker_roles, sanitize_mcp_model
 from .quota_bridge import QuotaAndModelBridge
 from .reloader import read_release_state, validate_snapshot_dir
 from .review_committee import (
@@ -52,7 +53,96 @@ from .telemetry import build_telemetry_summary, build_usage_ledger, record_telem
 from trisession import lead_router
 from trisession.readable_diff import redact_secrets_only
 
+_READONLY_INTENT_RE = re.compile(
+    r"(?:只读(?:诊断|审查|分析|检查|审计|排查|复核)|对抗(?:性)?审查|"
+    r"(?:禁止|不要|不得|无需|不)改代码|(?:禁止|不要|不得)修改(?:任何)?文件|"
+    r"\bread[- ]?only\s+(?:audit|review|analysis|diagnosis|diagnostic|check)\b|"
+    r"\bdo\s+not\s+modify\s+(?:any\s+)?files?\b)",
+    re.I,
+)
+_EXPLICIT_WRITE_INTENT_RE = re.compile(
+    r"(?:直接修复|修复并|落地改动|修改并提交|提交补丁|实现(?:功能|接口|逻辑|缓存)?|调整|修改(?!任何文件)|新增(?:文件|模块|接口|测试)|编写(?:代码|测试)|refactor\s+and\s+commit|implement\s+and\s+test)",
+    re.I,
+)
+_NEGATION_PREFIX_RE = re.compile(r"(?:不要|禁止|不得|无需|切勿|do\s+not|don't|never)", re.I)
+_CLAUSE_SEP_RE = re.compile(r"[，。；,.;!\n]")
+
+
+def _has_unnegated_write_intent(text: str) -> bool:
+    for m in _EXPLICIT_WRITE_INTENT_RE.finditer(text or ""):
+        lookback = text[max(0, m.start() - 16):m.start()]
+        # Limit negation scope to the current clause.
+        parts = _CLAUSE_SEP_RE.split(lookback)
+        clause_prefix = parts[-1] if parts else ""
+        if _NEGATION_PREFIX_RE.search(clause_prefix):
+            continue
+        return True
+    return False
+
+
+def _detect_readonly_code_mismatch_warnings(
+    artifact_type: str,
+    title: str,
+    scope: str,
+    cards: list[Any],
+) -> list[dict[str, str]]:
+    """Non-blocking warning (Option A) when a read-only/audit request is dispatched as `artifactType='code'`."""
+    if artifact_type != "code" or not isinstance(cards, list):
+        return []
+    warnings: list[dict[str, str]] = []
+    top_text = f"{title}\n{scope}"
+    top_readonly = bool(_READONLY_INTENT_RE.search(top_text)) and not _has_unnegated_write_intent(top_text)
+    for idx, card in enumerate(cards):
+        if not isinstance(card, dict):
+            continue
+        cid = str(card.get("cardId") or card.get("id") or f"card-{idx + 1}")
+        ctext = f"{card.get('title') or ''}\n{card.get('summary') or ''}\n{card.get('prompt') or ''}"
+        card_has_write = _has_unnegated_write_intent(ctext)
+        card_has_ro = bool(_READONLY_INTENT_RE.search(ctext))
+        if card_has_write:
+            continue
+        if not card_has_ro and not top_readonly:
+            continue
+        warnings.append({
+            "code": "readonly_intent_on_code_card",
+            "cardId": cid,
+            "message": (
+                f"卡片 {cid} 包含只读审查/诊断意图，但当前 artifactType 为 code；"
+                "若无需改仓请改用 artifactType='consult' 或 'research'（避免误报 headless_no_project_changes）。"
+            ),
+        })
+    return warnings
+
+
 _HEX64 = re.compile(r"^[a-f0-9]{64}$", re.I)
+_SERVER_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _extract_compact_exception_frames(exc: BaseException | None, *, limit: int = 8) -> list[str]:
+    if exc is None:
+        return []
+    collected: list[str] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        tb = cur.__traceback__
+        if tb is not None:
+            for frame in traceback.extract_tb(tb):
+                raw_file = str(frame.filename or "")
+                label = Path(raw_file).name if raw_file else "<unknown>"
+                try:
+                    rel = Path(raw_file).resolve().relative_to(_SERVER_REPO_ROOT)
+                    label = rel.as_posix()
+                except (OSError, ValueError):
+                    pass
+                entry = redact_secrets_only(f"{label}:{frame.lineno} in {frame.name}")
+                collected.append(" ".join(entry.split())[:200])
+        nxt = cur.__cause__
+        if nxt is None and not cur.__suppress_context__:
+            nxt = cur.__context__
+        cur = nxt
+    return collected[-max(1, limit):]
 _COMMIT_SHA_RE = re.compile(r"^[a-f0-9]{7,64}$", re.I)
 _CLI_PROOF_PREFIX = "teamup.cli_session.v1:"
 _DISC_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{4,64}$")
@@ -1383,11 +1473,13 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         self._teamup_req_started = None
         self._teamup_response_status = 0
         self._teamup_is_stream = False
+        self._teamup_last_500_exc = None
         try:
             super().handle_one_request()
         finally:
             started = self._teamup_req_started
             status = int(getattr(self, "_teamup_response_status", 0) or 0)
+            last_exc = getattr(self, "_teamup_last_500_exc", None)
             operation = f"{getattr(self, 'command', None) or 'HTTP'} {urlparse(getattr(self, 'path', '') or '').path}"
             try:
                 if started is not None and status > 0 and not self._teamup_is_stream:
@@ -1398,12 +1490,24 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         ok=status < 500,
                     )
                 if started is not None and 500 <= status <= 599:
+                    frames = _extract_compact_exception_frames(last_exc, limit=8)
+                    ctx: dict[str, Any] = {
+                        "method": getattr(self, "command", "") or "",
+                        "statusCode": status,
+                    }
+                    msg = f"{operation} 返回 HTTP {status}"
+                    if last_exc is not None:
+                        exc_type = type(last_exc).__name__
+                        exc_msg = " ".join(redact_secrets_only(str(last_exc)).split())[:200]
+                        ctx["excType"] = exc_type
+                        msg = f"{msg}: {exc_type}: {exc_msg}" if exc_msg else f"{msg}: {exc_type}"
                     self.app.diagnostics.record_incident(
                         scope="internal",
                         category="http_5xx",
-                        message=f"{operation} 返回 HTTP {status}",
+                        message=msg,
+                        stack_frames=frames,
                         status_code=status,
-                        context={"method": getattr(self, "command", "") or "", "statusCode": status},
+                        context=ctx,
                     )
             except Exception:
                 pass
@@ -1642,7 +1746,8 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 close=is_cli or self.close_connection or exc.status in (400, 413),
             )
         except Exception as exc:
-            self._send_json({"ok": False, "code": "internal_error", "error": str(exc)[:300]}, status=500, close=True)
+            self._teamup_last_500_exc = exc
+            self._send_json({"ok": False, "code": "internal_error", "error": redact_secrets_only(str(exc))[:300]}, status=500, close=True)
 
     def _active_roles(self) -> tuple[str, ...]:
         return get_registry().valid_roles(include_disabled=False)
@@ -2127,7 +2232,8 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 close=is_cli or self.close_connection or exc.status in (400, 413),
             )
         except Exception as exc:
-            self._send_json({"ok": False, "code": "internal_error", "error": str(exc)[:300]}, status=500, close=True)
+            self._teamup_last_500_exc = exc
+            self._send_json({"ok": False, "code": "internal_error", "error": redact_secrets_only(str(exc))[:300]}, status=500, close=True)
 
     def _dispatch_post(self, path: str, body: dict[str, Any], *, is_cli: bool) -> None:
         if path in (
@@ -2171,12 +2277,16 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/mcp/worker/submit":
                 passed = _parse_optional_bool(body, ("passed",), default=True, field_name="passed")
+                model_arg = sanitize_mcp_model(body.get("model"))
+                usage_arg = parse_mcp_usage(body.get("usage"))
                 payload = self.app.mcp_leases.submit(
                     dispatch_id,
                     role=role,
                     summary=str(body.get("summary") or ""),
                     passed=passed,
                     reason=str(body.get("reason") or ""),
+                    model=model_arg,
+                    usage=usage_arg,
                 )
                 self._send_json(payload, close=is_cli)
                 return
@@ -2359,18 +2469,20 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             elif eff_kind:
                 effective_spec["taskKind"] = eff_kind
 
+            dispatch_warnings = _detect_readonly_code_mismatch_warnings(cli_artifact_type, title, scope, cards)
             if body.get("dryRun"):
                 norm = self.app.store._validate_dag_and_paths(
                     cards,
                     is_bakeoff=is_cli_bakeoff,
                     bakeoff_lead_role=lead,
                     allow_empty_paths=(not requires_git_workspace(cli_artifact_type) and not is_cli_bakeoff),
+                    allow_overlapping_paths=(cli_artifact_type in ("consult", "research") and not is_cli_bakeoff),
                 )
                 self.app.store._normalize_spec_decisions(
                     effective_spec.get("decisions"),
                     valid_card_ids={str(c["cardId"]) for c in norm},
                 )
-                self._send_json({
+                dry_payload: dict[str, Any] = {
                     "ok": True,
                     "dryRun": True,
                     "projectId": pid,
@@ -2379,7 +2491,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     "title": title,
                     "cardCount": len(norm),
                     "cards": norm,
-                }, close=is_cli)
+                }
+                if dispatch_warnings:
+                    dry_payload["warnings"] = dispatch_warnings
+                self._send_json(dry_payload, close=is_cli)
                 return
 
             detail = self.app.store.create_run(
@@ -2401,12 +2516,15 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 expected_discussion_seq=cli_disc_seq,
             )
             self.app.scheduler.wake()
-            self._send_json({
+            committed_payload: dict[str, Any] = {
                 "ok": True,
                 "requestId": detail["startRequestId"],
                 "taskRef": detail["taskRef"],
                 "state": "pending_approval" if detail["status"] == "pending_approval" else "committed",
-            }, status=202 if detail["status"] == "pending_approval" else 200, close=is_cli)
+            }
+            if dispatch_warnings:
+                committed_payload["warnings"] = dispatch_warnings
+            self._send_json(committed_payload, status=202 if detail["status"] == "pending_approval" else 200, close=is_cli)
             return
 
         if path == "/api/lead/discuss":
