@@ -253,9 +253,12 @@ class AgyDynamicCatalogTests(unittest.TestCase):
             "secret-ansi-sk\tFoo\x1b[32msk-proj-abcdefghijkl1234567890\x1b[0m",
             "secret-ansi-tok\tFoo\x1b[31mtoken=demo1234567890\x1b[0m",
             "secret-ansi-mid\tsk-proj-\x1b[32mabcdefghijkl1234567890\x1b[0m",
+            "secret-ansi-combo-sk\tFoo\x1b[32msk-proj-\x1b[0mabcdefghijkl1234567890",
+            "secret-ansi-combo-tok\tFoo\x1b[32mtok\x1b[0men=demo1234567890",
             "vt-record\tNice\tmeta\x0bphantom-high\tPhantom (High)",
             "ff-record\tPage\tmeta\x0cghost-low\tGhost (Low)",
             "u2028-record\tLine\u2028Break\tmeta\u2028u2028-ghost-high\tGhost (High)",
+            "u2028-meta\tClean Name\tmeta\u2028u2028-meta-ghost-low\tGhost (Low)",
             "ctrl-model\ta\x07b\x08c",
             "long-model\t" + "y" * 100,
             "noname\t   ",
@@ -271,9 +274,12 @@ class AgyDynamicCatalogTests(unittest.TestCase):
         self.assertNotIn("phantom-high", by_id)
         self.assertNotIn("ghost-low", by_id)
         self.assertNotIn("u2028-ghost-high", by_id)
+        self.assertNotIn("u2028-meta-ghost-low", by_id)
         self.assertEqual(by_id["vt-record"]["displayName"], "Nice")
         self.assertEqual(by_id["ff-record"]["displayName"], "Page")
-        self.assertEqual(by_id["u2028-record"]["displayName"], "LineBreak")
+        # Internal U+2028 in label rejects label -> falls back to verified id; U+2028 in 3rd col leaves col 2 intact.
+        self.assertEqual(by_id["u2028-record"]["displayName"], "u2028-record")
+        self.assertEqual(by_id["u2028-meta"]["displayName"], "Clean Name")
 
         self.assertEqual(by_id["dup-low"]["family"], "Dup First")
         self.assertEqual(by_id["tsv-col-low"]["family"], "TSV Comet")
@@ -286,21 +292,27 @@ class AgyDynamicCatalogTests(unittest.TestCase):
             ("secret-ansi-sk", "sk-proj-abcdefghijkl1234567890"),
             ("secret-ansi-tok", "demo1234567890"),
             ("secret-ansi-mid", "abcdefghijkl1234567890"),
+            ("secret-ansi-combo-sk", "sk-proj-"),
+            ("secret-ansi-combo-sk", "abcdefghijkl1234567890"),
+            ("secret-ansi-combo-tok", "demo1234567890"),
         ):
             self.assertEqual(by_id[sid]["family"], sid)
             self.assertEqual(by_id[sid]["displayName"], sid)
             self.assertNotIn(leaked, by_id[sid]["displayName"])
-        self.assertEqual(by_id["ctrl-model"]["displayName"], "abc")
+        # Internal control chars reject label and fall back to verified model id.
+        self.assertEqual(by_id["ctrl-model"]["displayName"], "ctrl-model")
         self.assertEqual(by_id["long-model"]["displayName"], "y" * 80)
         self.assertEqual(by_id["noname"]["displayName"], "noname")
         self.assertIn("utf8-bad", by_id)
 
-        # Direct _clean_agy_label checks for embedded tab/BEL/ANSI-prefixed secrets vs clean ANSI.
+        # Direct _clean_agy_label checks for outer ANSI wrapping vs internal ANSI/control smuggling.
         self.assertEqual(_clean_agy_label("\x1b[32mGreen Model\x1b[0m"), "Green Model")
         self.assertEqual(_clean_agy_label("Model\ttoken=supersecret123"), "")
         self.assertEqual(_clean_agy_label("Foo\x1b[32msk-proj-abcdefghijkl1234567890\x1b[0m"), "")
         self.assertEqual(_clean_agy_label("Foo\x1b[31mtoken=demo1234567890\x1b[0m"), "")
         self.assertEqual(_clean_agy_label("sk-proj-\x1b[32mabcdefghijkl1234567890\x1b[0m"), "")
+        self.assertEqual(_clean_agy_label("Foo\x1b[32msk-proj-\x1b[0mabcdefghijkl1234567890"), "")
+        self.assertEqual(_clean_agy_label("Foo\x1b[32mtok\x1b[0men=demo1234567890"), "")
 
     def test_murphy_edges_empty_output_and_partial_help_efforts(self) -> None:
         empty = _parse_agy_catalog(b"", b"")
@@ -426,6 +438,14 @@ class AgyWorkbenchContractTests(unittest.TestCase):
             sample_lines,
             b"Usage: agy\n  --model <id>\n  --effort <level> (low)\n",
         )
+        cat_no_effort = _parse_agy_catalog(
+            sample_lines,
+            b"Usage: agy\n  --model <id>\n",
+        )
+        cat_disjoint = _parse_agy_catalog(
+            sample_lines,
+            b"Usage: agy\n  --model <id>\n  --effort <level> (max)\n",
+        )
 
         script = r"""
 const fs = require("fs");
@@ -435,6 +455,8 @@ const assert = require("assert");
 const workbench = fs.readFileSync(process.argv[1], "utf8");
 const catPartial = JSON.parse(process.argv[2]);
 const catSingle = JSON.parse(process.argv[3]);
+const catNoEffort = JSON.parse(process.argv[4]);
+const catDisjoint = JSON.parse(process.argv[5]);
 
 function between(start, end) {
   const from = workbench.indexOf(start);
@@ -579,14 +601,37 @@ async function run() {
   const sliderRecoverSingle = composerModelFlyoutEl.children[2].children[1];
   assert.strictEqual(sliderRecoverSingle.disabled, false);
 
+  // 4) Zero-supported-peer cases (missing --effort OR disjoint --effort (max)):
+  //    clicking already-selected 'gemini-helium-low' must keep saved value and emit ZERO POSTs.
+  for (const [label, cat] of [["no_effort", catNoEffort], ["disjoint_max", catDisjoint]]) {
+    calls.length = 0;
+    modelsCatalog = {
+      antigravity: Object.assign({}, cat, {
+        selectedModel: "gemini-helium-low",
+        workbenchOverride: "gemini-helium-low",
+        selectedEffort: "low",
+      }),
+    };
+    composerModelFlyoutEl.dataset.signature = "";
+    renderComposerModelFlyout("antigravity");
+    const btn = composerModelFlyoutEl.children[1].children.find((c) => c.children[0]?.textContent === "Gemini Helium");
+    assert.ok(btn, "missing Helium button in " + label);
+    assert.strictEqual(btn.title, "gemini-helium-low");
+    btn.listeners.click();
+    assert.strictEqual(calls.length, 0, "zero-supported-peer click must NOT POST in " + label + ": " + JSON.stringify(calls));
+    const sliderZero = composerModelFlyoutEl.children[2].children[1];
+    assert.strictEqual(sliderZero.disabled, true, "slider must stay disabled in " + label);
+  }
+
   console.log("AGY_WORKBENCH_CONTRACT_OK");
 }
 run().catch((err) => { console.error(err); process.exit(1); });
 `;
-vm.runInNewContext(code, { catPartial, catSingle, assert, console, process, Promise });
+vm.runInNewContext(code, { catPartial, catSingle, catNoEffort, catDisjoint, assert, console, process, Promise });
 """
         proc = subprocess.run(
-            [node, "-e", script, str(WORKBENCH), json.dumps(cat_partial), json.dumps(cat_single)],
+            [node, "-e", script, str(WORKBENCH), json.dumps(cat_partial), json.dumps(cat_single),
+             json.dumps(cat_no_effort), json.dumps(cat_disjoint)],
             capture_output=True, text=True, encoding="utf-8", timeout=20, check=False,
             creationflags=_CREATE_NO_WINDOW,
         )

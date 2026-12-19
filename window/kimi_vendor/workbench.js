@@ -5648,7 +5648,7 @@
           || peers.find((entry) => entry.defaultEffort === "high")
           || m;
         m = curPeer || validPeer;
-        if (curPeer && !isSupportedPeer(curPeer) && validPeer && validPeer.id !== curPeer.id) {
+        if (curPeer && !isSupportedPeer(curPeer) && validPeer && isSupportedPeer(validPeer) && validPeer.id !== curPeer.id) {
           clickTargetId = validPeer.id;
           clickTargetEffort = validPeer.defaultEffort || null;
         }

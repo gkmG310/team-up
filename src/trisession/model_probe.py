@@ -357,7 +357,9 @@ def verify_antigravity_cli_pin(home: Path, pin: Mapping[str, Any]):
 
 
 _AGY_LABEL_MAX = 80
-_AGY_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_AGY_ANSI_TOKEN = r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+_AGY_ANSI_RE = re.compile(_AGY_ANSI_TOKEN)
+_AGY_OUTER_ANSI_RE = re.compile(rf"^(?:{_AGY_ANSI_TOKEN}| )+|(?:{_AGY_ANSI_TOKEN}| )+$")
 _AGY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _AGY_PAREN_SUFFIX_RE = re.compile(r"\s*\(\s*([a-z]+(?:[\s_-]+[a-z]+)*)\s*\)\s*$", re.I)
 _AGY_PAREN_SPLIT_RE = re.compile(r"^(.+?)\s*\(([^()]+)\)\s*$")
@@ -367,21 +369,17 @@ _AGY_FAMILY_ORDER = ("Gemini 4 Neon", "Gemini 4 Carbon", "Gemini Helium", "Gemin
 
 
 def _clean_agy_label(raw: object) -> str:
-    """Sanitize an `agy models` display label: drop ANSI/control chars, hide secrets, cap length."""
+    """Sanitize an `agy models` display label: allow only outer ANSI color wrapping, reject internal controls/secrets."""
     if not isinstance(raw, str):
         return ""
-    # Check redaction across raw, boundary-preserving (ANSI/control -> space),
-    # and control-stripped forms so neither ANSI word-fusing ("Foo\x1b[32msk-...")
-    # nor mid-token control/ANSI injection ("sk-...\x1b[32m...") bypasses redaction.
-    spaced = _AGY_CONTROL_RE.sub(" ", _AGY_ANSI_RE.sub(" ", raw))
-    compact = _AGY_CONTROL_RE.sub("", _AGY_ANSI_RE.sub("", raw))
-    if (
-        _redact_text(raw) != raw
-        or _redact_text(spaced) != spaced
-        or _redact_text(compact) != compact
-    ):
+    # Strip only whole-label outer ANSI color wrapping and ASCII spaces; any
+    # internal ANSI escape or control char is rejected so prefix+mid-token
+    # smuggling ("Foo\x1b[32msk-proj-\x1b[0m...") falls back to verified `mid`.
+    text = _AGY_OUTER_ANSI_RE.sub("", raw)
+    if not text or _AGY_ANSI_RE.search(text) or _AGY_CONTROL_RE.search(text):
         return ""
-    text = compact.strip()
+    if _redact_text(raw) != raw or _redact_text(text) != text:
+        return ""
     if len(text) > _AGY_LABEL_MAX:
         text = text[:_AGY_LABEL_MAX].strip()
     return text
