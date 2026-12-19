@@ -5594,8 +5594,13 @@
     const canExecOverride = Boolean(!isDesktop && roleEntry.supportsCliOverride && !roleEntry.stale);
     const effortVariants = new Map(representedEfforts(current, avail));
     const availableLevels = [...effortVariants.keys()];
-    const canSelectEffort = !isDesktop && !roleEntry.stale && !current?.effortLocked
-      && (roleEntry.supportsEffortOverride === true || (canExecOverride && roleEntry.supportsEffortOverride !== false))
+    const hasRecoverableVariant = Boolean(
+      canExecOverride && current?.effortLocked
+      && availableLevels.some((lvl) => effortVariants.get(lvl) && effortVariants.get(lvl) !== curId),
+    );
+    const canSelectEffort = !isDesktop && !roleEntry.stale && (!current?.effortLocked || hasRecoverableVariant)
+      && (hasRecoverableVariant || roleEntry.supportsEffortOverride === true
+        || (canExecOverride && roleEntry.supportsEffortOverride !== false))
       && availableLevels.length > 0;
     const signature = JSON.stringify([roleId, avail, curId, defId, canExecOverride, canSelectEffort, isDesktop,
       Boolean(modelsCatalog), modelCatalogReadFailed,
@@ -5623,23 +5628,34 @@
       list.append(defBtn);
     }
 
+    const isSupportedPeer = (entry) => availableEfforts(entry).length > 0;
     const families = new Map();
     const regularFamilies = new Set();
     for (let m of avail) {
       const familyName = roleId === "antigravity" && typeof m?.family === "string" ? m.family.trim() : "";
       const isVariant = Boolean(familyName && m.variantLabel);
+      let clickTargetId = "";
+      let clickTargetEffort = null;
       if (familyName && !isVariant) {
         if (regularFamilies.has(familyName)) continue;
         regularFamilies.add(familyName);
         const peers = avail.filter((entry) => entry?.family === familyName && !entry.variantLabel);
-        m = peers.find((entry) => entry.id === curId)
-          || peers.find((entry) => entry.defaultEffort === "high" && !entry.effortLocked)
+        const curPeer = peers.find((entry) => entry.id === curId);
+        const validPeer = peers.find((entry) => entry.defaultEffort === "high" && !entry.effortLocked)
           || peers.find((entry) => !entry.effortLocked)
+          || peers.find((entry) => entry.defaultEffort === "high" && isSupportedPeer(entry))
+          || peers.find((entry) => isSupportedPeer(entry))
           || peers.find((entry) => entry.defaultEffort === "high")
           || m;
+        m = curPeer || validPeer;
+        if (curPeer && !isSupportedPeer(curPeer) && validPeer && validPeer.id !== curPeer.id) {
+          clickTargetId = validPeer.id;
+          clickTargetEffort = validPeer.defaultEffort || null;
+        }
       }
       const mid = String(m?.id || "").trim();
       if (!mid) continue;
+      const targetMid = clickTargetId || mid;
       const selected = curId === mid;
       const modelName = m.displayName && m.displayName !== "未识别档位" ? m.displayName : mid;
       const disp = isVariant ? m.variantLabel : familyName || (modelName === mid ? mid : `${modelName} · ${mid}`);
@@ -5650,8 +5666,8 @@
         option.type = "button";
         option.setAttribute("aria-pressed", String(Boolean(roleEntry.workbenchOverride && selected)));
         option.addEventListener("click", () => {
-          if (selected && roleEntry.workbenchOverride) return;
-          void applyRoleDefaultModel(roleId, mid);
+          if (selected && roleEntry.workbenchOverride && targetMid === mid) return;
+          void applyRoleDefaultModel(roleId, targetMid, clickTargetEffort);
         });
       }
       option.append(node("span", disp));
@@ -5693,7 +5709,11 @@
     const lockedEffort = roleEntry.selectedEffort || current?.defaultEffort || roleEntry.defaultEffort;
     const levels = canSelectEffort ? [null, ...availableLevels]
       : availableLevels.length ? availableLevels : lockedEffort ? [lockedEffort] : [];
-    const selected = canSelectEffort ? (roleEntry.workbenchEffortOverride ? roleEntry.selectedEffort : null) : lockedEffort;
+    const selected = canSelectEffort
+      ? (roleEntry.workbenchEffortOverride && availableLevels.includes(roleEntry.selectedEffort)
+        ? roleEntry.selectedEffort
+        : null)
+      : lockedEffort;
     const effortDisplay = canSelectEffort && !selected
       ? (effortText ? `默认 · ${effortText}` : "默认")
       : effortText;

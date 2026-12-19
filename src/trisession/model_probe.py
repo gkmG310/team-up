@@ -357,8 +357,8 @@ def verify_antigravity_cli_pin(home: Path, pin: Mapping[str, Any]):
 
 
 _AGY_LABEL_MAX = 80
-_AGY_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_AGY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_AGY_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_AGY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _AGY_PAREN_SUFFIX_RE = re.compile(r"\s*\(\s*([a-z]+(?:[\s_-]+[a-z]+)*)\s*\)\s*$", re.I)
 _AGY_PAREN_SPLIT_RE = re.compile(r"^(.+?)\s*\(([^()]+)\)\s*$")
 _AGY_EFFORT_TOKEN_SEP_RE = re.compile(r"[\s_-]+")
@@ -367,15 +367,21 @@ _AGY_FAMILY_ORDER = ("Gemini 4 Neon", "Gemini 4 Carbon", "Gemini Helium", "Gemin
 
 
 def _clean_agy_label(raw: object) -> str:
-    """Sanitize an `agy models` display label: drop ANSI/control chars, redact secrets, cap length."""
+    """Sanitize an `agy models` display label: drop ANSI/control chars, hide secrets, cap length."""
     if not isinstance(raw, str):
         return ""
-    text = _AGY_ANSI_RE.sub("", raw)
-    # Redact before and after stripping control chars so neither boundary-fusing
-    # ("Foo\x07sk-...") nor mid-token control injection ("sk-...\x07...") bypasses redaction.
-    text = _redact_text(text)
-    text = _AGY_CONTROL_RE.sub("", text).strip()
-    text = _redact_text(text).strip()
+    # Check redaction across raw, boundary-preserving (ANSI/control -> space),
+    # and control-stripped forms so neither ANSI word-fusing ("Foo\x1b[32msk-...")
+    # nor mid-token control/ANSI injection ("sk-...\x1b[32m...") bypasses redaction.
+    spaced = _AGY_CONTROL_RE.sub(" ", _AGY_ANSI_RE.sub(" ", raw))
+    compact = _AGY_CONTROL_RE.sub("", _AGY_ANSI_RE.sub("", raw))
+    if (
+        _redact_text(raw) != raw
+        or _redact_text(spaced) != spaced
+        or _redact_text(compact) != compact
+    ):
+        return ""
+    text = compact.strip()
     if len(text) > _AGY_LABEL_MAX:
         text = text[:_AGY_LABEL_MAX].strip()
     return text
@@ -428,11 +434,12 @@ def _parse_agy_catalog(output: bytes, help_output: bytes) -> dict[str, Any]:
     match = re.search(r"(?m)^[ \t]+--effort[ \t]+[^\r\n(]*\(([a-z|]+)\)", help_text)
     enabled = match[1].split("|") if match else []
 
-    # Parse "<id>\t<displayName>" lines (ignoring extra tab columns); first
-    # occurrence wins case-insensitively on model id.
+    # Parse "<id>\t<displayName>" lines split strictly on LF/CRLF (never VT/FF/U+2028),
+    # ignoring 3rd+ tab columns; first occurrence wins case-insensitively on model id.
     parsed: list[tuple[str, str]] = []
     by_lower: dict[str, str] = {}
-    for line in output.decode("utf-8", "replace").splitlines():
+    for raw_line in output.decode("utf-8", "replace").replace("\r\n", "\n").split("\n"):
+        line = raw_line.rstrip("\r")
         mid, sep, rest_cols = line.partition("\t")
         if not sep or _valid_model_id(mid) != mid:
             continue

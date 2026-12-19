@@ -250,6 +250,12 @@ class AgyDynamicCatalogTests(unittest.TestCase):
             "secret-tab\tModel\ttoken=supersecret123",
             "secret-ctrl\tFoo\x07sk-ant-api03-abcdef1234567890",
             "secret-mid\tsk-proj-\x07abcdefghijkl1234567890",
+            "secret-ansi-sk\tFoo\x1b[32msk-proj-abcdefghijkl1234567890\x1b[0m",
+            "secret-ansi-tok\tFoo\x1b[31mtoken=demo1234567890\x1b[0m",
+            "secret-ansi-mid\tsk-proj-\x1b[32mabcdefghijkl1234567890\x1b[0m",
+            "vt-record\tNice\tmeta\x0bphantom-high\tPhantom (High)",
+            "ff-record\tPage\tmeta\x0cghost-low\tGhost (Low)",
+            "u2028-record\tLine\u2028Break\tmeta\u2028u2028-ghost-high\tGhost (High)",
             "ctrl-model\ta\x07b\x08c",
             "long-model\t" + "y" * 100,
             "noname\t   ",
@@ -261,20 +267,40 @@ class AgyDynamicCatalogTests(unittest.TestCase):
         self.assertNotIn("--evil-injection", by_id)
         self.assertNotIn("bad id!", by_id)
         self.assertNotIn(" padded", by_id)
+        # VT / FF / U+2028 inside TSV columns must NEVER split into phantom model records.
+        self.assertNotIn("phantom-high", by_id)
+        self.assertNotIn("ghost-low", by_id)
+        self.assertNotIn("u2028-ghost-high", by_id)
+        self.assertEqual(by_id["vt-record"]["displayName"], "Nice")
+        self.assertEqual(by_id["ff-record"]["displayName"], "Page")
+        self.assertEqual(by_id["u2028-record"]["displayName"], "LineBreak")
+
         self.assertEqual(by_id["dup-low"]["family"], "Dup First")
         self.assertEqual(by_id["tsv-col-low"]["family"], "TSV Comet")
         self.assertEqual(by_id["ansi-model"]["displayName"], "Green Model")
         self.assertEqual(by_id["secret-tab"]["displayName"], "Model")
         self.assertNotIn("supersecret123", by_id["secret-tab"]["displayName"])
-        self.assertNotIn("sk-ant-api03-abcdef1234567890", by_id["secret-ctrl"]["displayName"])
-        self.assertNotIn("abcdefghijkl1234567890", by_id["secret-mid"]["displayName"])
+        for sid, leaked in (
+            ("secret-ctrl", "sk-ant-api03-abcdef1234567890"),
+            ("secret-mid", "abcdefghijkl1234567890"),
+            ("secret-ansi-sk", "sk-proj-abcdefghijkl1234567890"),
+            ("secret-ansi-tok", "demo1234567890"),
+            ("secret-ansi-mid", "abcdefghijkl1234567890"),
+        ):
+            self.assertEqual(by_id[sid]["family"], sid)
+            self.assertEqual(by_id[sid]["displayName"], sid)
+            self.assertNotIn(leaked, by_id[sid]["displayName"])
         self.assertEqual(by_id["ctrl-model"]["displayName"], "abc")
         self.assertEqual(by_id["long-model"]["displayName"], "y" * 80)
         self.assertEqual(by_id["noname"]["displayName"], "noname")
         self.assertIn("utf8-bad", by_id)
 
-        # Direct _clean_agy_label redaction check with embedded tab/BEL.
-        self.assertNotIn("supersecret123", _clean_agy_label("Model\ttoken=supersecret123"))
+        # Direct _clean_agy_label checks for embedded tab/BEL/ANSI-prefixed secrets vs clean ANSI.
+        self.assertEqual(_clean_agy_label("\x1b[32mGreen Model\x1b[0m"), "Green Model")
+        self.assertEqual(_clean_agy_label("Model\ttoken=supersecret123"), "")
+        self.assertEqual(_clean_agy_label("Foo\x1b[32msk-proj-abcdefghijkl1234567890\x1b[0m"), "")
+        self.assertEqual(_clean_agy_label("Foo\x1b[31mtoken=demo1234567890\x1b[0m"), "")
+        self.assertEqual(_clean_agy_label("sk-proj-\x1b[32mabcdefghijkl1234567890\x1b[0m"), "")
 
     def test_murphy_edges_empty_output_and_partial_help_efforts(self) -> None:
         empty = _parse_agy_catalog(b"", b"")
@@ -377,13 +403,12 @@ class AgyVariantEffortAndAdapterTests(unittest.TestCase):
 
 
 class AgyWorkbenchContractTests(unittest.TestCase):
-    def test_workbench_flyout_renders_dynamic_families_none_label_and_unlocked_peer_fallback(self) -> None:
+    def test_workbench_flyout_renders_dynamic_families_real_slider_and_recovery(self) -> None:
         node = shutil.which("node")
         if not node:
             self.skipTest("node not installed")
 
-        partial_help = b"Usage: agy\n  --model <id>\n  --effort <level> (none|low|medium)\n"
-        cat = _parse_agy_catalog(catalog_bytes([
+        sample_lines = catalog_bytes([
             "gemini-helium-low\tGemini Helium (Low)",
             "gemini-helium-medium\tGemini Helium (Medium)",
             "gemini-helium-high\tGemini Helium (High)",
@@ -392,7 +417,15 @@ class AgyWorkbenchContractTests(unittest.TestCase):
             "gemini-pro-orchestrator-max\tOrchestrator (Max)",
             "dup-a\tAcme Pro",
             "dup-b\tAcme Pro",
-        ]), partial_help)
+        ])
+        cat_partial = _parse_agy_catalog(
+            sample_lines,
+            b"Usage: agy\n  --model <id>\n  --effort <level> (none|low|medium)\n",
+        )
+        cat_single = _parse_agy_catalog(
+            sample_lines,
+            b"Usage: agy\n  --model <id>\n  --effort <level> (low)\n",
+        )
 
         script = r"""
 const fs = require("fs");
@@ -400,7 +433,8 @@ const vm = require("vm");
 const assert = require("assert");
 
 const workbench = fs.readFileSync(process.argv[1], "utf8");
-const catalog = JSON.parse(process.argv[2]);
+const catPartial = JSON.parse(process.argv[2]);
+const catSingle = JSON.parse(process.argv[3]);
 
 function between(start, end) {
   const from = workbench.indexOf(start);
@@ -411,58 +445,148 @@ function between(start, end) {
 }
 
 const labelsSrc = between("  const effortLabels = {", "  async function applyRoleDefaultModel(");
-const flyoutSrc = between("  function renderComposerModelFlyout(roleId) {", "  function renderComposerModelPopover() {");
+const sliderSrc = between("  function buildEffortSlider(", "  function renderComposerModelPopover() {");
 
 const code = `
+function makeClassList(initial = "") {
+  const set = new Set(String(initial || "").split(" ").filter(Boolean));
+  return {
+    toggle(name, flag) { if (flag) set.add(name); else set.delete(name); },
+    contains(name) { return set.has(name); },
+  };
+}
 function makeEl(tag, text = "", cls = "") {
   const el = {
-    tag, textContent: text, className: cls, dataset: {}, children: [], attrs: {}, listeners: {},
+    tag, textContent: text, className: cls, classList: makeClassList(cls),
+    dataset: {}, children: [], attrs: {}, listeners: {}, disabled: false, value: "",
+    isConnected: true,
     append(...items) { this.children.push(...items); },
     replaceChildren(...items) { this.children = [...items]; },
     setAttribute(k, v) { this.attrs[k] = v; },
     addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    focus() {},
+    querySelector() { return null; },
   };
   return el;
 }
+const document = { activeElement: null };
 const node = makeEl;
 const svgIcon = (name) => makeEl("svg", name);
 const humanRoleName = (r) => r === "antigravity" ? "Antigravity" : r;
 const hostModeFor = () => "cli";
-const buildEffortSlider = (_role, levels, selected, displayLabel) => ({ levels, selected, displayLabel });
 const latestOpsCard = {};
 const modelCatalogReadFailed = false;
 const composerModelFlyoutEl = makeEl("div");
-const modelsCatalog = { antigravity: Object.assign({}, catalog, { selectedModel: "gemini-helium-low", workbenchOverride: "gemini-helium-low", selectedEffort: "low" }) };
+const composerModelPopover = { hidden: false };
+const activeModelHoverRole = "antigravity";
+const calls = [];
+async function applyRoleDefaultModel(role, mid, effort = null) {
+  calls.push([role, mid, effort]);
+  return true;
+}
+let modelsCatalog = { antigravity: Object.assign({}, catPartial, { selectedModel: "gemini-helium-low", workbenchOverride: "gemini-helium-low", selectedEffort: "low" }) };
 ${labelsSrc}
-${flyoutSrc}
-assert.strictEqual(effortLabel("none"), "无");
-renderComposerModelFlyout("antigravity");
-const list = composerModelFlyoutEl.children[1];
-const labels = list.children.map((c) => c.tag === "details" ? "DETAILS:" + c.children[0].textContent : c.children[0].textContent);
-assert.ok(labels.includes("Gemini Helium"), "missing Gemini Helium: " + labels.join(", "));
-assert.ok(labels.includes("Gemini 5 Nova"), "missing Gemini 5 Nova: " + labels.join(", "));
-assert.ok(labels.includes("DETAILS:Orchestrator"), "missing Orchestrator details: " + labels.join(", "));
-assert.ok(labels.includes("Acme Pro"), "missing dup-a: " + labels.join(", "));
-assert.ok(labels.includes("Acme Pro (dup-b)"), "missing disambiguated dup-b: " + labels.join(", "));
+${sliderSrc}
 
-// Verify partial-effort Helium selects an UNLOCKED peer (low/medium) instead of locked high when clicked.
-const clicked = [];
-globalThis.applyRoleDefaultModel = (role, mid) => clicked.push([role, mid]);
-modelsCatalog.antigravity.selectedModel = "gemini-5-nova-low";
-modelsCatalog.antigravity.workbenchOverride = "gemini-5-nova-low";
-composerModelFlyoutEl.dataset.signature = "";
-renderComposerModelFlyout("antigravity");
-const list2 = composerModelFlyoutEl.children[1];
-const heliumBtn = list2.children.find((c) => c.children[0]?.textContent === "Gemini Helium");
-assert.ok(heliumBtn, "missing Gemini Helium button");
-heliumBtn.listeners.click();
-assert.strictEqual(clicked[0][1], "gemini-helium-low", "should pick unlocked low peer rather than locked high");
-console.log("AGY_WORKBENCH_CONTRACT_OK");
+async function run() {
+  assert.strictEqual(effortLabel("none"), "无");
+
+  // 1) Dynamic families, Orchestrator details, and disambiguated standalone models render.
+  renderComposerModelFlyout("antigravity");
+  const list = composerModelFlyoutEl.children[1];
+  const labels = list.children.map((c) => c.tag === "details" ? "DETAILS:" + c.children[0].textContent : c.children[0].textContent);
+  assert.ok(labels.includes("Gemini Helium"), "missing Gemini Helium: " + labels.join(", "));
+  assert.ok(labels.includes("Gemini 5 Nova"), "missing Gemini 5 Nova: " + labels.join(", "));
+  assert.ok(labels.includes("DETAILS:Orchestrator"), "missing Orchestrator details: " + labels.join(", "));
+  assert.ok(labels.includes("Acme Pro"), "missing dup-a: " + labels.join(", "));
+  assert.ok(labels.includes("Acme Pro (dup-b)"), "missing disambiguated dup-b: " + labels.join(", "));
+
+  // 2) Previously saved 'gemini-helium-high' under partial 'low|medium' help:
+  //    preserves saved preference, button click recovers to 'gemini-helium-low',
+  //    AND real buildEffortSlider enables both low and medium ticks.
+  calls.length = 0;
+  modelsCatalog = {
+    antigravity: Object.assign({}, catPartial, {
+      selectedModel: "gemini-helium-high",
+      workbenchOverride: "gemini-helium-high",
+      workbenchEffortOverride: "high",
+      selectedEffort: "high",
+    }),
+  };
+  composerModelFlyoutEl.dataset.signature = "";
+  renderComposerModelFlyout("antigravity");
+  const listSaved = composerModelFlyoutEl.children[1];
+  const heliumSavedBtn = listSaved.children.find((c) => c.children[0]?.textContent === "Gemini Helium");
+  assert.ok(heliumSavedBtn, "missing Helium button when high saved");
+  assert.strictEqual(heliumSavedBtn.title, "gemini-helium-high");
+  assert.ok(heliumSavedBtn.classList.contains("is-selected"));
+  heliumSavedBtn.listeners.click();
+  assert.deepStrictEqual(calls[0], ["antigravity", "gemini-helium-low", "low"], "clicking locked saved Helium should switch to valid peer");
+
+  const footerSaved = composerModelFlyoutEl.children[2];
+  const sliderSaved = footerSaved.children[1];
+  const ticksSaved = footerSaved.children[2];
+  assert.strictEqual(sliderSaved.disabled, false, "slider must allow recovering from locked high to low/medium");
+  const lowTick = ticksSaved.children.find((t) => t.textContent === "低");
+  const medTick = ticksSaved.children.find((t) => t.textContent === "中");
+  assert.strictEqual(lowTick.tag, "button");
+  assert.strictEqual(medTick.tag, "button");
+  calls.length = 0;
+  lowTick.listeners.click();
+  await Promise.resolve();
+  assert.deepStrictEqual(calls[0], ["antigravity", "gemini-helium-low", "low"]);
+  calls.length = 0;
+  medTick.listeners.click();
+  await Promise.resolve();
+  assert.deepStrictEqual(calls[0], ["antigravity", "gemini-helium-medium", "medium"]);
+
+  // 3) Single-enabled effort ('low' only): switching from another family to Helium
+  //    must submit 'gemini-helium-low' (sole supported peer), NOT 'gemini-helium-high'.
+  calls.length = 0;
+  modelsCatalog = {
+    antigravity: Object.assign({}, catSingle, {
+      selectedModel: "gemini-5-nova-low",
+      workbenchOverride: "gemini-5-nova-low",
+      selectedEffort: "low",
+    }),
+  };
+  composerModelFlyoutEl.dataset.signature = "";
+  renderComposerModelFlyout("antigravity");
+  const listSingle = composerModelFlyoutEl.children[1];
+  const heliumSingleBtn = listSingle.children.find((c) => c.children[0]?.textContent === "Gemini Helium");
+  assert.ok(heliumSingleBtn, "missing Helium button in single-effort catalog");
+  heliumSingleBtn.listeners.click();
+  assert.deepStrictEqual(calls[0], ["antigravity", "gemini-helium-low", null], "single-effort switch must pick supported low peer");
+
+  // Once on 'gemini-helium-low' under 'low'-only help, slider stays cleanly locked (no no-op 2-tick slider).
+  modelsCatalog.antigravity.selectedModel = "gemini-helium-low";
+  modelsCatalog.antigravity.workbenchOverride = "gemini-helium-low";
+  composerModelFlyoutEl.dataset.signature = "";
+  renderComposerModelFlyout("antigravity");
+  const footerLocked = composerModelFlyoutEl.children[2];
+  assert.strictEqual(footerLocked.children[1].disabled, true, "single-effort selected peer must keep slider locked");
+
+  // Saved 'gemini-helium-high' under 'low'-only help can also recover via button or slider tick.
+  calls.length = 0;
+  modelsCatalog.antigravity.selectedModel = "gemini-helium-high";
+  modelsCatalog.antigravity.workbenchOverride = "gemini-helium-high";
+  modelsCatalog.antigravity.selectedEffort = "high";
+  composerModelFlyoutEl.dataset.signature = "";
+  renderComposerModelFlyout("antigravity");
+  const heliumRecoverSingle = composerModelFlyoutEl.children[1].children.find((c) => c.children[0]?.textContent === "Gemini Helium");
+  heliumRecoverSingle.listeners.click();
+  assert.deepStrictEqual(calls[0], ["antigravity", "gemini-helium-low", "low"]);
+  const sliderRecoverSingle = composerModelFlyoutEl.children[2].children[1];
+  assert.strictEqual(sliderRecoverSingle.disabled, false);
+
+  console.log("AGY_WORKBENCH_CONTRACT_OK");
+}
+run().catch((err) => { console.error(err); process.exit(1); });
 `;
-vm.runInNewContext(code, { catalog, assert, console });
+vm.runInNewContext(code, { catPartial, catSingle, assert, console, process, Promise });
 """
         proc = subprocess.run(
-            [node, "-e", script, str(WORKBENCH), json.dumps(cat)],
+            [node, "-e", script, str(WORKBENCH), json.dumps(cat_partial), json.dumps(cat_single)],
             capture_output=True, text=True, encoding="utf-8", timeout=20, check=False,
             creationflags=_CREATE_NO_WINDOW,
         )
