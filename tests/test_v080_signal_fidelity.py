@@ -2079,6 +2079,87 @@ class CodexR1RegressionTests(unittest.TestCase):
                 self.assertEqual(status_ok, "passed")
                 self.assertTrue(salvaged_ok)
 
+    def test_r6_p1_1_truncated_literal_arrays_never_salvage(self) -> None:
+        import json as _json
+        from teamupd import worker_stream as _ws_mod
+        from teamupd.adapters.gemini_cli import GeminiCliAdapter
+        from teamupd.workers import run_worker_cli
+        from trisession.headless_job import HeadlessProcessResult
+
+        # Exhaustive prefix matrix matching Codex R6 (13,122 non-empty prefixes).
+        checked = 0
+        for first in (True, False, None, -1, 42, "note", [], {}):
+            for indent in (None, 2):
+                base = _json.dumps([first, "test" * 65], indent=indent)
+                for sep in ("", " ", "\r\n"):
+                    sample = "[" + sep + base[1:]
+                    for end in range(1, len(sample) + 1):
+                        prefix = sample[:end]
+                        checked += 1
+                        self.assertLess(
+                            len(_ws_mod.extract_consult_prose(prefix)),
+                            200,
+                            f"truncated array leaked prose: {prefix[:60]!r} (len={end})",
+                        )
+        self.assertEqual(checked, 13122)
+
+        # Preserve numbered prose control & word-boundary literal check.
+        body = "Results of the partial assessment for the next release. " * 10
+        self.assertEqual(_ws_mod.extract_consult_prose("[1] " + body), "[1] " + body.strip())
+        self.assertEqual(_ws_mod.extract_consult_prose("[truthy] " + body), "[truthy] " + body.strip())
+
+        # End-to-end across OpenCode (consult+timed_out) and Gemini (research+stalled).
+        oc_cli = HostCliInfo(role="opencode", configured=True, exe="opencode.exe", status="ready")
+        gm_cli = HostCliInfo(role="gemini", configured=True, exe="gemini.exe", status="ready")
+        gm_adapter = GeminiCliAdapter()
+        bad_arrays = [
+            ("false_arr", _json.dumps([False, "test" * 65])[:-1]),
+            ("true_arr", _json.dumps([True, "test" * 65])[:-3]),
+            ("null_arr", _json.dumps([None, "test" * 65], indent=2)[:-3]),
+        ]
+        for adapter_kind, atype, pstat in (("opencode", "consult", "timed_out"), ("gemini", "research", "stalled")):
+            for label, payload in bad_arrays:
+                with self.subTest(adapter=adapter_kind, case=label), tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    ws = root / "repo"
+                    ws.mkdir()
+                    if adapter_kind == "gemini":
+                        stdout = (_json.dumps({"type": "message", "role": "assistant", "content": payload}) + "\n").encode("utf-8")
+                        cli, extra = gm_cli, {"adapter": gm_adapter}
+                    else:
+                        stdout = (_json.dumps({"type": "text", "part": {"text": payload}}) + "\n").encode("utf-8")
+                        cli, extra = oc_cli, {}
+                    with patch(
+                        "teamupd.workers.run_headless_process",
+                        return_value=HeadlessProcessResult(pstat, 1, stdout, b"", elapsed_sec=120.0, grace_entered=False),
+                    ):
+                        outcome = run_worker_cli(cli, workspace=ws, prompt="review", timeout_seconds=120, read_only=True, **extra)
+                    self.assertEqual(outcome.partial_summary, "")
+                    store = TeamUpStore(root / "teamup.db")
+                    proj = store.create_project(name="p", workspace_path=str(ws), project_id="proj-r6")
+                    store.create_run(
+                        project_id=proj.get("projectId") or "proj-r6",
+                        title="t", scope="", lead_role="codex", base_commit="",
+                        artifact_type=atype, approval_mode="auto",
+                        cards=[{"cardId": "c1", "title": "review", "summary": "analyze", "paths": [], "eligibleRoles": ["opencode"]}],
+                    )
+                    job = store.claim_next_dispatch(available_roles={"opencode"})
+                    sched = DispatchScheduler(
+                        store=store, runtime=MagicMock(), data_root=root, clis={"opencode": oc_cli},
+                        worker_runner=lambda *_a, **_kw: outcome,
+                    )
+                    sched._execute_job(job, threading.Event(), cli_snap=oc_cli)
+                    conn = store._connect()
+                    try:
+                        raw = conn.execute(
+                            "SELECT status, stats_json FROM dispatches WHERE dispatch_id = ?",
+                            (job["dispatchId"],),
+                        ).fetchone()
+                    finally:
+                        conn.close()
+                    self.assertEqual(raw["status"], "failed")
+                    self.assertFalse((_json.loads(raw["stats_json"] or "{}")).get("salvaged"))
+
 
 if __name__ == "__main__":
     unittest.main()

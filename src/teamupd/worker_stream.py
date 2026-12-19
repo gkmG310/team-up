@@ -1527,7 +1527,10 @@ def detect_authoritative_stream_failure(
 
 _DIFF_HUNK_COUNTS_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
 _FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$")
-_JSON_BLOCK_START_RE = re.compile(r"(?:\{(?:\s|$|[\"\}])|\[(?:\s|$|[\{\[\"\]\-0-9]|true\b|false\b|null\b))")
+_JSON_ARRAY_ELEM_START_RE = re.compile(r"(?:[\{\[\"\]\-0-9]|(?:true|false|null)\b)")
+_JSON_BLOCK_START_RE = re.compile(
+    r"(?:\{(?:\s|$|[\"\}])|\[(?:\s|$|" + _JSON_ARRAY_ELEM_START_RE.pattern + r"))"
+)
 _JSON_KEY_VAL_RE = re.compile(r'"(?:\\.|[^"\\])*"\s*:')
 
 
@@ -1558,7 +1561,7 @@ def _is_json_like_fragment(text: str) -> bool:
             return True
     if s.startswith("["):
         inner = s[1:].lstrip()
-        if not inner or inner[0] in ('{', '[', '"', ']', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'):
+        if not inner or _JSON_ARRAY_ELEM_START_RE.match(inner):
             return True
     return False
 
