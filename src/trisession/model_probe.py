@@ -378,7 +378,8 @@ def _clean_agy_label(raw: object) -> str:
     text = _AGY_OUTER_ANSI_RE.sub("", raw)
     if not text or _AGY_ANSI_RE.search(text) or _AGY_CONTROL_RE.search(text):
         return ""
-    if _redact_text(raw) != raw or _redact_text(text) != text:
+    text = text.strip()
+    if not text or _redact_text(raw) != raw or _redact_text(text) != text:
         return ""
     if len(text) > _AGY_LABEL_MAX:
         text = text[:_AGY_LABEL_MAX].strip()

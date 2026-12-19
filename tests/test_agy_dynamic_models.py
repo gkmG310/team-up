@@ -201,6 +201,8 @@ class AgyDynamicCatalogTests(unittest.TestCase):
             "gemini-helium-HIGH\tGemini Helium (High)",
             "dup-a\tAcme Pro",
             "dup-b\tAcme Pro",
+            "dup-nbsp\tAcme Pro\u00a0",
+            "dup-ideo\tAcme Pro\u3000",
             "empty-first-low\t",
             "empty-first-high\tEmpty First (High)",
         ]
@@ -226,10 +228,12 @@ class AgyDynamicCatalogTests(unittest.TestCase):
         self.assertNotEqual(by_id["gemini-helium"]["family"], by_id["gemini-helium-high"]["family"])
         self.assertEqual(by_id["gemini-helium"]["family"], "Gemini Helium (gemini-helium)")
 
-        # Two standalone models with identical labels get distinct families so UI never hides `dup-b`.
-        self.assertNotEqual(by_id["dup-a"]["family"], by_id["dup-b"]["family"])
+        # Two standalone models with identical labels (including NBSP / U+3000 trailing whitespace)
+        # get distinct families so UI .trim() never hides duplicates.
         self.assertEqual(by_id["dup-a"]["family"], "Acme Pro")
         self.assertEqual(by_id["dup-b"]["family"], "Acme Pro (dup-b)")
+        self.assertEqual(by_id["dup-nbsp"]["family"], "Acme Pro (dup-nbsp)")
+        self.assertEqual(by_id["dup-ideo"]["family"], "Acme Pro (dup-ideo)")
 
         # Empty label on first variant does not poison dynamic family name.
         self.assertEqual(by_id["empty-first-low"]["family"], "Empty First")
@@ -429,6 +433,8 @@ class AgyWorkbenchContractTests(unittest.TestCase):
             "gemini-pro-orchestrator-max\tOrchestrator (Max)",
             "dup-a\tAcme Pro",
             "dup-b\tAcme Pro",
+            "dup-nbsp\tAcme Pro\u00a0",
+            "dup-ideo\tAcme Pro\u3000",
         ])
         cat_partial = _parse_agy_catalog(
             sample_lines,
@@ -522,6 +528,8 @@ async function run() {
   assert.ok(labels.includes("DETAILS:Orchestrator"), "missing Orchestrator details: " + labels.join(", "));
   assert.ok(labels.includes("Acme Pro"), "missing dup-a: " + labels.join(", "));
   assert.ok(labels.includes("Acme Pro (dup-b)"), "missing disambiguated dup-b: " + labels.join(", "));
+  assert.ok(labels.includes("Acme Pro (dup-nbsp)"), "missing disambiguated dup-nbsp: " + labels.join(", "));
+  assert.ok(labels.includes("Acme Pro (dup-ideo)"), "missing disambiguated dup-ideo: " + labels.join(", "));
 
   // 2) Previously saved 'gemini-helium-high' under partial 'low|medium' help:
   //    preserves saved preference, button click recovers to 'gemini-helium-low',
