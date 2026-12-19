@@ -1513,6 +1513,158 @@ class CodexR1RegressionTests(unittest.TestCase):
         _rc2, detail2 = _cli_failure([], [], [], [], "headless_cli_exit_1", "", struct_info)
         self.assertEqual(detail2, "TypeError: missing x")
 
+    def test_r2_p1_1_truncated_multi_json_fence_and_pure_diff_rejected(self) -> None:
+        import json as _json
+        from teamupd.workers import run_worker_cli
+        from trisession.headless_job import HeadlessProcessResult
+
+        cli = HostCliInfo(role="opencode", configured=True, exe="opencode.exe", status="ready")
+        j = _json.dumps({"type": "tool_use", "data": "x" * 350}, indent=2)
+        cases = [
+            ("consult", "timed_out", "huge_json_9000", _json.dumps({"data": "x" * 9000})),
+            ("consult", "timed_out", "two_pretty_json", j + "\n" + j),
+            ("consult", "timed_out", "truncated_json", j[:-3]),
+            ("consult", "timed_out", "unclosed_json_fence", ("`" * 3) + "json\n" + j[:-3]),
+            ("consult", "timed_out", "pure_diff_long_add", "--- a/a\n+++ b/a\n@@ -1,1 +1,1 @@\n-line\n+" + ("x" * 320)),
+            ("research", "stalled", "research_stalled_truncated_json", j[:-3]),
+        ]
+        for atype, proc_status, label, payload in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ws = root / "repo"
+                ws.mkdir()
+                stdout = (_json.dumps({"type": "text", "part": {"text": payload}}, ensure_ascii=False) + "\n").encode("utf-8")
+                with patch(
+                    "teamupd.workers.run_headless_process",
+                    return_value=HeadlessProcessResult(proc_status, 1, stdout, b"", elapsed_sec=120.0, grace_entered=False),
+                ):
+                    outcome = run_worker_cli(cli, workspace=ws, prompt="review", timeout_seconds=120, read_only=True)
+                self.assertEqual(outcome.partial_summary, "", f"{label} should leave empty partial_summary")
+                store = TeamUpStore(root / "teamup.db")
+                proj = store.create_project(name="p", workspace_path=str(ws), project_id="proj-r2p11")
+                store.create_run(
+                    project_id=proj.get("projectId") or "proj-r2p11",
+                    title="t", scope="", lead_role="codex", base_commit="",
+                    artifact_type=atype, approval_mode="auto",
+                    cards=[{"cardId": "c1", "title": "review", "summary": "analyze", "paths": [], "eligibleRoles": ["opencode"]}],
+                )
+                job = store.claim_next_dispatch(available_roles={"opencode"})
+                sched = DispatchScheduler(
+                    store=store, runtime=MagicMock(), data_root=root, clis={"opencode": cli},
+                    worker_runner=lambda *_a, **_kw: outcome,
+                )
+                sched._execute_job(job, threading.Event(), cli_snap=cli)
+                conn = store._connect()
+                try:
+                    raw = conn.execute(
+                        "SELECT status, reason_code, summary, stats_json FROM dispatches WHERE dispatch_id = ?",
+                        (job["dispatchId"],),
+                    ).fetchone()
+                finally:
+                    conn.close()
+                self.assertEqual(raw["status"], "failed", f"{label} must not salvage as passed")
+                self.assertFalse((_json.loads(raw["stats_json"] or "{}")).get("salvaged"))
+
+        # Positive control: prose quoting HTTP 401/429 + inline JSON & diff examples STILL salvages cleanly.
+        mixed_ok = (
+            "结论：排查了网关鉴权与限流日志，历史样本出现 HTTP 401 Unauthorized 与 HTTP 429 rate limit "
+            "并不代表本轮运行失败，核心问题是退避策略与超时阈值配置不匹配。\n\n"
+            "```json\n"
+            + _json.dumps({"sample": "x" * 120}, indent=2)
+            + "\n```\n\n"
+            "--- a/config.py\n+++ b/config.py\n@@ -1,1 +1,1 @@\n-RETRY = 1\n+RETRY = 3\n\n"
+            + ("建议同步调整告警抑制窗口、重试上限与诊断面板聚合口径，确保后续线上信号保真。" * 6)
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "repo"
+            ws.mkdir()
+            stdout = (_json.dumps({"type": "text", "part": {"text": mixed_ok}}, ensure_ascii=False) + "\n").encode("utf-8")
+            with patch(
+                "teamupd.workers.run_headless_process",
+                return_value=HeadlessProcessResult("timed_out", 1, stdout, b"", elapsed_sec=120.0, grace_entered=False),
+            ):
+                outcome = run_worker_cli(cli, workspace=ws, prompt="review", timeout_seconds=120, read_only=True)
+            self.assertNotIn('"sample"', outcome.partial_summary)
+            self.assertNotIn("+RETRY = 3", outcome.partial_summary)
+            self.assertIn("HTTP 401 Unauthorized", outcome.partial_summary)
+            store = TeamUpStore(root / "teamup.db")
+            proj = store.create_project(name="p", workspace_path=str(ws), project_id="proj-r2ok")
+            store.create_run(
+                project_id=proj.get("projectId") or "proj-r2ok",
+                title="t", scope="", lead_role="codex", base_commit="",
+                artifact_type="consult", approval_mode="auto",
+                cards=[{"cardId": "c1", "title": "review", "summary": "analyze", "paths": [], "eligibleRoles": ["opencode"]}],
+            )
+            job = store.claim_next_dispatch(available_roles={"opencode"})
+            sched = DispatchScheduler(
+                store=store, runtime=MagicMock(), data_root=root, clis={"opencode": cli},
+                worker_runner=lambda *_a, **_kw: outcome,
+            )
+            sched._execute_job(job, threading.Event(), cli_snap=cli)
+            conn = store._connect()
+            try:
+                raw = conn.execute("SELECT status, summary, stats_json FROM dispatches WHERE dispatch_id = ?", (job["dispatchId"],)).fetchone()
+            finally:
+                conn.close()
+            self.assertEqual(raw["status"], "passed")
+            self.assertTrue((_json.loads(raw["stats_json"] or "{}")).get("salvaged"))
+            self.assertIn("HTTP 401 Unauthorized", raw["summary"])
+
+    def test_r2_p1_2_unclosed_outer_think_never_leaks_into_delivery(self) -> None:
+        import json as _json
+        from teamupd.workers import clean_worker_summary, run_worker_cli
+        from trisession.headless_job import HeadlessProcessResult
+
+        unclosed_payload = "<think>one\n<think>inner</think>\n" + ("private analysis " * 30)
+        self.assertEqual(clean_worker_summary(unclosed_payload, max_chars=8000), "")
+        self.assertEqual(clean_worker_summary(unclosed_payload), "")
+
+        cli = HostCliInfo(role="opencode", configured=True, exe="opencode.exe", status="ready")
+        for atype, proc_status in (("consult", "timed_out"), ("research", "stalled")):
+            with self.subTest(artifact_type=atype, status=proc_status), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ws = root / "repo"
+                ws.mkdir()
+                stdout = (_json.dumps({"type": "text", "part": {"text": unclosed_payload}}) + "\n").encode("utf-8")
+                with patch(
+                    "teamupd.workers.run_headless_process",
+                    return_value=HeadlessProcessResult(proc_status, 1, stdout, b"", elapsed_sec=120.0, grace_entered=False),
+                ):
+                    outcome = run_worker_cli(cli, workspace=ws, prompt="review", timeout_seconds=120, read_only=True)
+                self.assertEqual(outcome.partial_summary, "")
+                self.assertNotIn("private analysis", outcome.summary)
+                store = TeamUpStore(root / "teamup.db")
+                proj = store.create_project(name="p", workspace_path=str(ws), project_id="proj-r2p12")
+                store.create_run(
+                    project_id=proj.get("projectId") or "proj-r2p12",
+                    title="t", scope="", lead_role="codex", base_commit="",
+                    artifact_type=atype, approval_mode="auto",
+                    cards=[{"cardId": "c1", "title": "review", "summary": "analyze", "paths": [], "eligibleRoles": ["opencode"]}],
+                )
+                job = store.claim_next_dispatch(available_roles={"opencode"})
+                sched = DispatchScheduler(
+                    store=store, runtime=MagicMock(), data_root=root, clis={"opencode": cli},
+                    worker_runner=lambda *_a, **_kw: outcome,
+                )
+                sched._execute_job(job, threading.Event(), cli_snap=cli)
+                conn = store._connect()
+                try:
+                    raw = conn.execute("SELECT status, summary, stats_json FROM dispatches WHERE dispatch_id = ?", (job["dispatchId"],)).fetchone()
+                finally:
+                    conn.close()
+                self.assertEqual(raw["status"], "failed")
+                self.assertFalse((_json.loads(raw["stats_json"] or "{}")).get("salvaged"))
+                self.assertNotIn("private analysis", raw["summary"] or "")
+
+        # Positive controls: closed nested think followed by real prose salvages; literal mid-sentence tag preserved.
+        closed_nested = "<think>outer\n<think>inner</think>\nouter</think>\n" + ("结论：已完成根因分析并提出最小修复方案，包含验证证据与边界检查。" * 8)
+        cleaned = clean_worker_summary(closed_nested, max_chars=8000)
+        self.assertTrue(cleaned.startswith("结论："))
+        self.assertNotIn("inner", cleaned)
+        self.assertIn("<think>", clean_worker_summary("Template error: literal tag <think> found at line 12"))
+        self.assertIn("</think>", clean_worker_summary("Parse error: unexpected closing tag </think> at col 8"))
+
 
 if __name__ == "__main__":
     unittest.main()

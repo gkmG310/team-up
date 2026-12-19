@@ -776,21 +776,21 @@ def _fit_win32_cmdline(
     return argv
 
 
-def clean_worker_summary(raw: str, max_chars: int = 500) -> str:
-    """Remove model reasoning artifacts and return a bounded delivery summary."""
-    if not raw:
-        return ""
-    text = raw
+def _unescape_single_line_newlines(text: str) -> str:
     if "\n" not in text and "\r" not in text:
         text = re.sub(
             r"(?<![A-Za-z]:)\\n(?![A-Za-z0-9_.-]+(?:[\\/]|[.](?:py|ts|tsx|js|jsx|json|md|txt|ps1|yaml|yml|css|html|exe|dll)\b))",
             "\n",
             text,
         )
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = re.sub(r"(?is)<think\b[^>]*>.*?</think\s*>", "", text)
-    text = re.sub(r"(?is)^.*?</think\s*>", "", text)
-    text = re.sub(r"(?is)<think\b[^>]*>.*$", "", text).strip()
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def clean_worker_summary(raw: str, max_chars: int = 500) -> str:
+    """Remove model reasoning artifacts and return a bounded delivery summary."""
+    if not raw:
+        return ""
+    text = strip_think_tags(_unescape_single_line_newlines(raw))
 
     filtered_lines: list[str] = []
     for ln in text.split("\n"):
@@ -891,7 +891,9 @@ from .worker_stream import (
     _pick_authoritative_error_info,
     _classify_provider_streams,
     detect_authoritative_stream_failure,
+    extract_consult_prose,
     is_quota_signal_in_tails,
+    strip_think_tags,
     _cli_failure,
 )
 
@@ -1338,15 +1340,19 @@ def run_worker_cli(
     stderr_tail = _redacted_stream_tail(stderr_bytes)
     if not actual_model and model and caps.model_override:
         actual_model = str(model).strip()
+    # Strip nested/unclosed `<think>` blocks and extract standalone prose BEFORE truncation
+    # so oversized or truncated thinking/JSON/diff blocks can never leak into delivery fields.
+    de_think_raw = strip_think_tags(_unescape_single_line_newlines(raw_summary)) if raw_summary else ""
     redacted_raw_summary = redact_secrets_only(
-        _head_tail_truncate(raw_summary, _REDACT_INPUT_LIMIT),
-    ) if raw_summary else ""
+        _head_tail_truncate(de_think_raw, _REDACT_INPUT_LIMIT),
+    ) if de_think_raw else ""
     summary = clean_worker_summary(redacted_raw_summary) if redacted_raw_summary else ""
-    full_partial_summary = (
-        clean_worker_summary(redacted_raw_summary, max_chars=8000)
-        if redacted_raw_summary and status in ("timeout", "timed_out", "stalled")
-        else ""
-    )
+    full_partial_summary = ""
+    if de_think_raw and status in ("timeout", "timed_out", "stalled"):
+        full_prose = extract_consult_prose(de_think_raw)
+        if full_prose:
+            redacted_prose = redact_secrets_only(_head_tail_truncate(full_prose, _REDACT_INPUT_LIMIT))
+            full_partial_summary = clean_worker_summary(redacted_prose, max_chars=8000)
     attempted_fwd = actual_prompt_bytes
     launched_ok = status in ("exited", "timeout", "timed_out", "stalled", "output_limit", "cancelled")
     fwd_bytes = attempted_fwd if launched_ok else 0
