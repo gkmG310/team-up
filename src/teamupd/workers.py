@@ -1348,8 +1348,17 @@ def run_worker_cli(
     ) if de_think_raw else ""
     summary = clean_worker_summary(redacted_raw_summary) if redacted_raw_summary else ""
     full_partial_summary = ""
-    if de_think_raw and status in ("timeout", "timed_out", "stalled"):
-        full_prose = extract_consult_prose(de_think_raw)
+    if status in ("timeout", "timed_out", "stalled"):
+        full_raw_fn = getattr(adapter, "extract_full_text", None)
+        full_raw_summary = ""
+        if callable(full_raw_fn):
+            try:
+                full_raw_summary = str(full_raw_fn(stdout_bytes) or "")
+            except Exception:
+                full_raw_summary = ""
+        salvage_source = full_raw_summary or raw_summary or ""
+        de_think_salvage = strip_think_tags(_unescape_single_line_newlines(salvage_source)) if salvage_source else ""
+        full_prose = extract_consult_prose(de_think_salvage) if de_think_salvage else ""
         if full_prose:
             redacted_prose = redact_secrets_only(_head_tail_truncate(full_prose, _REDACT_INPUT_LIMIT))
             full_partial_summary = clean_worker_summary(redacted_prose, max_chars=8000)

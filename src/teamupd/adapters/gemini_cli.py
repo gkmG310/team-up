@@ -130,8 +130,37 @@ class GeminiCliAdapter(CliAdapter):
             messages.append("".join(delta_buf))
             delta_buf.clear()
         if completed and not summary and messages:
-            summary = "\n".join(m for m in messages[-3:] if m.strip())
+            from ..worker_stream import strip_think_chunks_keep_tail
+            summary = strip_think_chunks_keep_tail(messages, tail_count=3)
         return completed, sid, model, summary
+
+    def extract_full_text(self, raw_stdout: bytes) -> str:
+        """Return full un-sliced assistant text frames for pre-truncation salvage boundary analysis."""
+        events = parse_jsonl_events(raw_stdout)
+        summary = ""
+        messages: list[str] = []
+        delta_buf: list[str] = []
+        for ev in events:
+            ev_t = ev.get("type")
+            if ev_t == "message" and ev.get("role") == "assistant" and isinstance(ev.get("content"), str):
+                if ev.get("delta") is True:
+                    delta_buf.append(ev["content"])
+                else:
+                    if delta_buf:
+                        messages.append("".join(delta_buf))
+                        delta_buf.clear()
+                    messages.append(ev["content"])
+            elif ev_t == "result":
+                if delta_buf:
+                    messages.append("".join(delta_buf))
+                    delta_buf.clear()
+                if isinstance(ev.get("response"), str) and ev["response"].strip():
+                    summary = ev["response"]
+        if delta_buf:
+            messages.append("".join(delta_buf))
+        if summary:
+            return summary
+        return "\n".join(messages)
 
     def extract_live_activity(
         self,

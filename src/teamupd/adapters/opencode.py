@@ -173,8 +173,24 @@ class OpenCodeAdapter(CliAdapter):
             if t == "text" and isinstance(part.get("text"), str):
                 text_chunks.append(part["text"])
         completed = bool(op_state["completed"] and not op_state["has_error"])
-        summary = "\n".join(text_chunks[-3:]) if text_chunks else ""
+        if text_chunks:
+            from ..worker_stream import strip_think_chunks_keep_tail
+            summary = strip_think_chunks_keep_tail(text_chunks, tail_count=3)
+        else:
+            summary = ""
         return completed, sid, model, summary
+
+    def extract_full_text(self, raw_stdout: bytes) -> str:
+        """Return full un-sliced assistant text frames for pre-truncation salvage boundary analysis."""
+        events = parse_jsonl_events(raw_stdout)
+        chunks: list[str] = []
+        for ev in events:
+            if ev.get("type") != "text":
+                continue
+            part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+            if isinstance(part.get("text"), str):
+                chunks.append(part["text"])
+        return "\n".join(chunks)
 
     def extract_live_activity(
         self,

@@ -1269,21 +1269,23 @@ _NOISE_FENCE_LANGS = frozenset(("json", "jsonl", "ndjson", "diff", "patch"))
 _JSON_PUNCT_ONLY_RE = re.compile(r"^[\{\}\[\],\s]+$")
 
 
-def strip_think_tags(text: str) -> str:
-    """Single-pass O(N) removal of nested `<think>...</think>` blocks without destroying unrelated error prose."""
+def _find_think_strip_spans(text: str) -> list[tuple[int, int]]:
+    """Return sorted, merged [start, end) spans of `<think>` blocks to strip in O(N) time."""
     if not text or "think" not in text.lower():
-        return text
-    open_stack: list[int] = []
+        return []
+    open_stack: list[list[Any]] = []  # [start_offset, had_nested_child]
     spans: list[tuple[int, int]] = []
     length = len(text)
     for tok in _THINK_TOKEN_RE.finditer(text):
         raw = tok.group(0)
         if not raw.startswith("</"):
-            open_stack.append(tok.start())
+            open_stack.append([tok.start(), False])
             continue
         if open_stack:
-            o_start = open_stack.pop()
+            o_start, _had_nested = open_stack.pop()
             spans.append((o_start, tok.end()))
+            if open_stack:
+                open_stack[-1][1] = True
             continue
         # Orphan closing tag: only strip leading reasoning preamble before a line-anchored closing tag.
         if (
@@ -1292,11 +1294,12 @@ def strip_think_tags(text: str) -> str:
             and (tok.end() == length or text[tok.end()] in ("\n", "\r"))
         ):
             spans.append((0, tok.end()))
-    for o_start in open_stack:
-        if o_start == 0 or text[o_start - 1] in ("\n", "\r"):
+    for o_start, had_nested in open_stack:
+        # Unclosed `<think>`: strip if line-anchored OR contains a nested closed `<think>...</think>`.
+        if o_start == 0 or text[o_start - 1] in ("\n", "\r") or had_nested:
             spans.append((o_start, length))
     if not spans:
-        return text.strip()
+        return []
     spans.sort(key=lambda item: (item[0], -item[1]))
     merged: list[tuple[int, int]] = []
     for s, e in spans:
@@ -1304,6 +1307,15 @@ def strip_think_tags(text: str) -> str:
             merged.append((s, e))
         elif e > merged[-1][1]:
             merged[-1] = (merged[-1][0], e)
+    return merged
+
+
+def strip_think_tags(text: str) -> str:
+    """Single-pass O(N) removal of nested `<think>...</think>` blocks without destroying unrelated error prose."""
+    merged = _find_think_strip_spans(text)
+    if not merged:
+        return text.strip() if text and "think" in text.lower() else text
+    length = len(text)
     out: list[str] = []
     cursor = 0
     for s, e in merged:
@@ -1313,6 +1325,48 @@ def strip_think_tags(text: str) -> str:
     if cursor < length:
         out.append(text[cursor:])
     return "".join(out).strip()
+
+
+def strip_think_chunks_keep_tail(chunks: list[str], *, tail_count: int = 3) -> str:
+    """Strip `<think>` blocks across all *chunks* before slicing to the last *tail_count* chunks."""
+    if not chunks:
+        return ""
+    offsets: list[tuple[int, int]] = []
+    cursor = 0
+    for idx, ch in enumerate(chunks):
+        if idx > 0:
+            cursor += 1  # "\n" joiner
+        end = cursor + len(ch)
+        offsets.append((cursor, end))
+        cursor = end
+    full_text = "\n".join(chunks)
+    merged = _find_think_strip_spans(full_text)
+    start_idx = max(0, len(chunks) - max(1, int(tail_count)))
+    kept_parts: list[str] = []
+    sp_idx = 0
+    n_spans = len(merged)
+    for c_start, c_end in offsets[start_idx:]:
+        if c_start >= c_end:
+            continue
+        while sp_idx < n_spans and merged[sp_idx][1] <= c_start:
+            sp_idx += 1
+        pos = c_start
+        j = sp_idx
+        buf: list[str] = []
+        while j < n_spans and merged[j][0] < c_end:
+            s, e = merged[j]
+            if pos < s:
+                buf.append(full_text[pos:s])
+            pos = max(pos, e)
+            if pos >= c_end:
+                break
+            j += 1
+        if pos < c_end:
+            buf.append(full_text[pos:c_end])
+        piece = "".join(buf)
+        if piece.strip():
+            kept_parts.append(piece)
+    return "\n".join(kept_parts).strip()
 
 
 def is_diff_or_code_noise_line(line: str) -> bool:
@@ -1480,6 +1534,9 @@ def _is_json_container_str(text: str) -> bool:
         return False
 
 
+_SHORT_LIST_BULLET_RE = re.compile(r"^\[\d{1,4}\]$")
+
+
 def _is_json_like_fragment(text: str) -> bool:
     s = (text or "").strip()
     if not s or not s.startswith(("{", "[")):
@@ -1488,9 +1545,13 @@ def _is_json_like_fragment(text: str) -> bool:
         return True
     if _JSON_KEY_VAL_RE.search(s):
         return True
+    if s.startswith("{"):
+        inner = s[1:].lstrip()
+        if not inner or inner.startswith('"'):
+            return True
     if s.startswith("["):
         inner = s[1:].lstrip()
-        if inner and inner[0] in ('{', '[', '"', ']', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'):
+        if not inner or inner[0] in ('{', '[', '"', ']', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'):
             return True
     return False
 
@@ -1524,12 +1585,15 @@ def _is_noise_diff_header_line(line: str) -> bool:
     return bool(_DIFF_HEADER_RE.match(s))
 
 
-def extract_consult_prose(text: str) -> str:
-    """Single-pass O(N) extractor returning only standalone prose outside fences/JSON/diff blocks.
+def _fence_is_noise(fence_lang: str, fence_body: str) -> bool:
+    if fence_lang in _NOISE_FENCE_LANGS:
+        return True
+    if not fence_lang:
+        return not _extract_consult_prose_impl(fence_body, allow_fences=False)
+    return False
 
-    Must run on full untrimmed text so oversized/truncated JSON, consecutive pretty JSON objects,
-    unclosed json/diff fences, and pure unified diff hunks never slip past truncation boundaries.
-    """
+
+def _extract_consult_prose_impl(text: str, *, allow_fences: bool = True) -> str:
     if not text:
         return ""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -1561,8 +1625,7 @@ def extract_consult_prose(text: str) -> str:
                 and set(stripped) == {fence_char}
             ):
                 fence_body = "\n".join(fence_buf)
-                is_noise = fence_lang in _NOISE_FENCE_LANGS or _is_json_container_str(fence_body)
-                if not is_noise:
+                if not _fence_is_noise(fence_lang, fence_body):
                     kept.append(fence_char * fence_len + fence_lang)
                     kept.extend(fence_buf)
                     kept.append(raw_line)
@@ -1636,14 +1699,15 @@ def extract_consult_prose(text: str) -> str:
             continue
 
         # 5) Start of fenced code block.
-        m_fence = _FENCE_OPEN_RE.match(stripped)
-        if m_fence:
-            in_fence = True
-            fence_char = m_fence.group(1)[0]
-            fence_len = len(m_fence.group(1))
-            fence_lang = (m_fence.group(2) or "").strip().lower()
-            fence_buf = []
-            continue
+        if allow_fences:
+            m_fence = _FENCE_OPEN_RE.match(stripped)
+            if m_fence:
+                in_fence = True
+                fence_char = m_fence.group(1)[0]
+                fence_len = len(m_fence.group(1))
+                fence_lang = (m_fence.group(2) or "").strip().lower()
+                fence_buf = []
+                continue
 
         # 6) Start of diff hunk or diff file header.
         m_hunk = _DIFF_HUNK_COUNTS_RE.match(stripped)
@@ -1656,40 +1720,45 @@ def extract_consult_prose(text: str) -> str:
             in_diff_header = True
             continue
 
-        # 7) Start of JSON object/array (single-line, consecutive multi-line, or truncated).
-        if _JSON_BLOCK_START_RE.match(stripped):
-            depth, in_str, esc, first_close = _advance_json_scan(stripped, 0, False, False)
-            if depth > 0:
-                json_depth = depth
-                json_in_str = in_str
-                json_esc = esc
-                json_buf = [raw_line]
-                continue
-            if first_close != -1:
-                trailing = stripped[first_close + 1:].strip()
-                if not trailing and _is_json_container_str(stripped):
-                    continue
-                if trailing:
-                    kept.append(raw_line)
-                    continue
-            if _is_json_container_str(stripped):
-                continue
+        # 7) Start of JSON object/array (single-line adjacent containers, trailing prose, multi-line, or truncated).
+        cursor = 0
+        line_len = len(stripped)
+        while cursor < line_len:
+            while cursor < line_len and stripped[cursor].isspace():
+                cursor += 1
+            if cursor >= line_len:
+                break
+            rem = stripped[cursor:]
+            if _JSON_BLOCK_START_RE.match(rem):
+                depth, in_str, esc, first_close = _advance_json_scan(rem, 0, False, False)
+                if depth > 0:
+                    json_depth = depth
+                    json_in_str = in_str
+                    json_esc = esc
+                    json_buf = [rem]
+                    break
+                if first_close != -1:
+                    seg = rem[:first_close + 1]
+                    after = rem[first_close + 1:]
+                    if (
+                        _SHORT_LIST_BULLET_RE.match(seg)
+                        and after.strip()
+                        and not _JSON_BLOCK_START_RE.match(after.lstrip())
+                    ):
+                        kept.append(rem.strip())
+                        break
+                    if _is_json_container_str(seg):
+                        cursor += first_close + 1
+                        continue
+            tail = rem.strip()
+            if tail and not _JSON_PUNCT_ONLY_RE.match(tail) and not is_diff_or_code_noise_line(tail):
+                kept.append(tail)
+            break
 
-        if _JSON_PUNCT_ONLY_RE.match(stripped):
-            continue
-        if is_diff_or_code_noise_line(stripped):
-            continue
-        kept.append(stripped)
-
-    # Flush unclosed blocks at EOF: drop noise fences and truncated JSON fragments.
+    # Flush unclosed blocks at EOF: apply the same noise check to fences and drop truncated JSON fragments.
     if in_fence:
         fence_body = "\n".join(fence_buf)
-        is_noise = (
-            fence_lang in _NOISE_FENCE_LANGS
-            or _is_json_like_fragment(fence_body)
-            or any(_is_noise_diff_header_line(ln) for ln in fence_buf[:5])
-        )
-        if not is_noise:
+        if not _fence_is_noise(fence_lang, fence_body):
             kept.extend(ln.strip() for ln in fence_buf if ln.strip())
     if json_depth > 0 and json_buf:
         block = "\n".join(json_buf)
@@ -1697,6 +1766,15 @@ def extract_consult_prose(text: str) -> str:
             kept.extend(ln.strip() for ln in json_buf if ln.strip())
 
     return "\n".join(kept).strip()
+
+
+def extract_consult_prose(text: str) -> str:
+    """Single-pass O(N) extractor returning only standalone prose outside fences/JSON/diff blocks.
+
+    Must run on full untrimmed text so oversized/truncated JSON, consecutive pretty JSON objects,
+    adjacent single-line JSON, closed/unclosed fences, and pure unified diff hunks never leak.
+    """
+    return _extract_consult_prose_impl(text, allow_fences=True)
 
 
 def is_salvageable_consult_prose(text: str, min_chars: int = 200) -> bool:
