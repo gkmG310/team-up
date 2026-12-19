@@ -790,7 +790,7 @@ def clean_worker_summary(raw: str, max_chars: int = 500) -> str:
     """Remove model reasoning artifacts and return a bounded delivery summary."""
     if not raw:
         return ""
-    text = strip_think_tags(_unescape_single_line_newlines(raw))
+    text = strip_think_tags(_unescape_single_line_newlines(raw), multiline_unclosed=True)
 
     filtered_lines: list[str] = []
     for ln in text.split("\n"):
@@ -1342,7 +1342,7 @@ def run_worker_cli(
         actual_model = str(model).strip()
     # Strip nested/unclosed `<think>` blocks and extract standalone prose BEFORE truncation
     # so oversized or truncated thinking/JSON/diff blocks can never leak into delivery fields.
-    de_think_raw = strip_think_tags(_unescape_single_line_newlines(raw_summary)) if raw_summary else ""
+    de_think_raw = strip_think_tags(_unescape_single_line_newlines(raw_summary), multiline_unclosed=True) if raw_summary else ""
     redacted_raw_summary = redact_secrets_only(
         _head_tail_truncate(de_think_raw, _REDACT_INPUT_LIMIT),
     ) if de_think_raw else ""
@@ -1357,7 +1357,10 @@ def run_worker_cli(
             except Exception:
                 full_raw_summary = ""
         salvage_source = full_raw_summary or raw_summary or ""
-        de_think_salvage = strip_think_tags(_unescape_single_line_newlines(salvage_source)) if salvage_source else ""
+        de_think_salvage = (
+            strip_think_tags(_unescape_single_line_newlines(salvage_source), multiline_unclosed=True)
+            if salvage_source else ""
+        )
         full_prose = extract_consult_prose(de_think_salvage) if de_think_salvage else ""
         if full_prose:
             redacted_prose = redact_secrets_only(_head_tail_truncate(full_prose, _REDACT_INPUT_LIMIT))
