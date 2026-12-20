@@ -3143,14 +3143,27 @@ class DispatchScheduler:
             self._sync_keep_awake_from_state()
 
     _PLACEHOLDER_NON_CODE_SUMMARY = "已完成非代码任务交回"
-    _CITATION_URL_RE = re.compile(r"(?<![A-Za-z0-9+.-])(?:https?://|file:///)[^\s<>\]\"'`]+")
+    _CITATION_URL_RE = re.compile(
+        r"(?<![A-Za-z0-9+.-])(?:"
+        r"https?://(?:\[[0-9A-Fa-f:.]+\](?::[0-9]*)?[^\s<>\]\"'`]*|[^\s<>\]\"'`]+)"
+        r"|file:///[^\s<>\]\"'`]+"
+        r")"
+    )
+    _TRAILING_PUNCT_CHARS = ".,;:!?)）。，；：！？"
+    _TRUNCATION_TAIL_RE = re.compile(r"^[.,;:!?)）。，；：！？]*(?:\.\.\.|…)")
+    _TRUNCATION_END_RE = re.compile(r"[.,;:!?)）。，；：！？]*(?:\.\.\.|…)$")
     _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
     _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:$")
 
     @classmethod
     def _is_valid_citation_url(cls, raw_url: str) -> bool:
         """Validate URL syntax offline: real http(s) host+port or non-empty absolute file:/// path."""
-        if not isinstance(raw_url, str) or not raw_url or re.search(r"[\x00-\x1f\x7f\s]", raw_url):
+        if (
+            not isinstance(raw_url, str)
+            or not raw_url
+            or re.search(r"[\x00-\x1f\x7f\s]", raw_url)
+            or cls._TRUNCATION_END_RE.search(raw_url)
+        ):
             return False
         try:
             parsed = urlsplit(raw_url)
@@ -3172,21 +3185,30 @@ class DispatchScheduler:
                 return True
             except ValueError:
                 pass
+            if re.fullmatch(r"[0-9.]+", host):
+                return False
             if "." not in host:
                 return False
-            return all(bool(cls._HOST_LABEL_RE.match(lbl)) for lbl in host.split("."))
+            labels = host.split(".")
+            if labels[-1].isdigit():
+                return False
+            return all(bool(cls._HOST_LABEL_RE.match(lbl)) for lbl in labels)
         if scheme == "file":
             if (parsed.netloc or "").lower() not in ("", "localhost"):
                 return False
-            path_dec = unquote(parsed.path or "")
-            if not path_dec or re.search(r"[\x00-\x1f\x7f\s]", path_dec):
+            raw_path = parsed.path or ""
+            if not raw_path.startswith("/") or re.search(r"[\x00-\x1f\x7f\s]", raw_path):
                 return False
-            parts = [p for p in path_dec.split("/") if p]
+            path_dec = unquote(raw_path)
+            if not path_dec or re.search(r"[\x00-\x1f\x7f]", path_dec):
+                return False
+            raw_parts = re.split(r"[/\\]", path_dec)
+            if any(p == ".." for p in raw_parts):
+                return False
+            parts = [p for p in raw_parts if p not in ("", ".")]
             if not parts:
                 return False
             if len(parts) == 1 and cls._WIN_DRIVE_RE.match(parts[0]):
-                return False
-            if all(p in (".", "..") for p in parts):
                 return False
             return True
         return False
@@ -3294,8 +3316,12 @@ class DispatchScheduler:
                     if len(citations) >= 20:
                         break
             if len(citations) < 20:
-                for match in cls._CITATION_URL_RE.findall(conclusion):
-                    cleaned_url = match.rstrip(".,;:!?)）。，；：！？")
+                for match in cls._CITATION_URL_RE.finditer(conclusion):
+                    raw_match = match.group(0)
+                    tail_after = conclusion[match.end():]
+                    if cls._TRUNCATION_END_RE.search(raw_match) or cls._TRUNCATION_TAIL_RE.match(tail_after):
+                        continue
+                    cleaned_url = raw_match.rstrip(cls._TRAILING_PUNCT_CHARS)
                     if cleaned_url and cls._is_valid_citation_url(cleaned_url) and cleaned_url not in seen_sources:
                         seen_sources.add(cleaned_url)
                         citations.append({"source": cleaned_url})

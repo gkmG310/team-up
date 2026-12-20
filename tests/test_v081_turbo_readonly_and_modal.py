@@ -387,9 +387,17 @@ class TurboReadonlyAutoAcceptTests(unittest.TestCase):
             "see file:///",
             "see file:///.",
             "see file:///C:/",
+            "see file:///C:/repo/../",
+            "see file:///C:/repo/%2e%2e/",
+            "see file:///C:/repo/..\\",
+            "see file:///C:/foo%00bar.pdf",
             "see https://bad..host/path",
             "see https://example.com:99999/path",
+            "see https://999.999.999.999/a",
+            "see https://1.2.3/a",
+            "see https://foo.123/a",
             "see https://foo",
+            "see https://[::1",
         ]
         for text in bad_summaries:
             with self.subTest(bad_summary=text):
@@ -401,7 +409,7 @@ class TurboReadonlyAutoAcceptTests(unittest.TestCase):
                 )
                 self.assertEqual(d_bad["status"], "ready_to_accept")
 
-        # Structured bogus URL in delivery.citations also rejected.
+        # Structured bogus / truncated URLs in delivery.citations also rejected.
         self.assertIsNone(DispatchScheduler._extract_readonly_turbo_evidence({
             "artifactType": "research",
             "approvalMode": "turbo",
@@ -409,15 +417,27 @@ class TurboReadonlyAutoAcceptTests(unittest.TestCase):
             "cards": [{
                 "cardId": "r1",
                 "status": "passed",
-                "delivery": {"deliverySummary": "结论摘要", "citations": ["https://", "file:///"]},
+                "delivery": {
+                    "deliverySummary": "结论摘要",
+                    "citations": [
+                        "https://",
+                        "file:///",
+                        "https://999.999.999.999/a",
+                        "file:///C:/repo/../",
+                        "https://example.com...",
+                    ],
+                },
             }],
         }))
 
-        # Valid URLs pass offline validation.
+        # Valid URLs pass offline validation (including IPv6 brackets and percent-encoded spaces).
         valid_cases = [
             ("详见 https://example.com/spec。", "https://example.com/spec"),
             ("本地接口 http://localhost:8766/health", "http://localhost:8766/health"),
+            ("本地 IPv6 https://[::1]:8766/status", "https://[::1]:8766/status"),
+            ("括号 IPv6 [https://[::1]:8766/status]", "https://[::1]:8766/status"),
             ("本地文件 file:///C:/repo/notes.md", "file:///C:/repo/notes.md"),
+            ("含空格路径 file:///C:/Program%20Files/docs/manual.pdf", "file:///C:/Program%20Files/docs/manual.pdf"),
         ]
         for summary, expected_src in valid_cases:
             with self.subTest(valid_summary=summary):
@@ -429,6 +449,82 @@ class TurboReadonlyAutoAcceptTests(unittest.TestCase):
                 )
                 self.assertEqual(d_ok["status"], "accepted")
                 self.assertEqual(d_ok["artifactAcceptance"]["preview"]["citations"][0]["source"], expected_src)
+
+    def test_r2_truncated_summary_urls_excluded_cli_and_mcp(self) -> None:
+        from unittest.mock import patch
+        from trisession.headless_job import HeadlessProcessResult
+        from teamupd.workers import run_worker_cli
+        from tests.test_v073_mcp_bridge import _Harness
+
+        # 1) OpenCode CLI 500-char truncation MUST NOT turn https://example.com.evidence.org/report into https://example.com.
+        cli = HostCliInfo(role="opencode", configured=True, exe="opencode.exe", status="ready")
+        for label, body in [
+            ("domain_cut", "x" * (500 - 4 - len("https://example.com")) + " https://example.com.evidence.org/report"),
+            ("path_cut", "x" * (500 - 4 - len("https://example.com.evidence.org/rep")) + " https://example.com.evidence.org/report/extra"),
+            ("port_cut", "x" * (500 - 4 - len("https://example.com:84")) + " https://example.com:8443/report"),
+        ]:
+            with self.subTest(cli_case=label):
+                stdout_ndjson = (
+                    json.dumps({"type": "text", "part": {"text": body}}) + "\n"
+                    + json.dumps({"type": "step_finish", "part": {"reason": "stop"}}) + "\n"
+                ).encode("utf-8")
+                with tempfile.TemporaryDirectory() as td:
+                    with patch(
+                        "teamupd.workers.run_headless_process",
+                        return_value=HeadlessProcessResult(status="exited", exit_code=0, stdout=stdout_ndjson, stderr=b""),
+                    ):
+                        out = run_worker_cli(cli=cli, workspace=Path(td), prompt="调研", timeout_seconds=30, read_only=True)
+                self.assertTrue(out.summary.endswith("..."))
+                d_res, _ = self._run_cards(
+                    artifact_type="research",
+                    approval_mode="turbo",
+                    cards=[{"cardId": "r1", "title": "调研", "summary": "s", "paths": [], "eligibleRoles": ["opencode"]}],
+                    outcomes_by_card={"r1": out},
+                )
+                self.assertEqual(d_res["status"], "ready_to_accept")
+                self.assertIsNone(d_res.get("artifactAcceptance"))
+
+        # 2) Separate complete URL before truncated tail URL keeps only the complete URL.
+        prefix = "依据 https://good.example/doc "
+        mixed = prefix + "x" * (500 - 4 - len(prefix) - len("https://example.com")) + " https://example.com.evidence.org/report"
+        stdout_mixed = (
+            json.dumps({"type": "text", "part": {"text": mixed}}) + "\n"
+            + json.dumps({"type": "step_finish", "part": {"reason": "stop"}}) + "\n"
+        ).encode("utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            with patch(
+                "teamupd.workers.run_headless_process",
+                return_value=HeadlessProcessResult(status="exited", exit_code=0, stdout=stdout_mixed, stderr=b""),
+            ):
+                out_mixed = run_worker_cli(cli=cli, workspace=Path(td), prompt="调研", timeout_seconds=30, read_only=True)
+        d_mixed, _ = self._run_cards(
+            artifact_type="research",
+            approval_mode="turbo",
+            cards=[{"cardId": "r1", "title": "调研", "summary": "s", "paths": [], "eligibleRoles": ["opencode"]}],
+            outcomes_by_card={"r1": out_mixed},
+        )
+        self.assertEqual(d_mixed["status"], "accepted")
+        self.assertEqual([c["source"] for c in d_mixed["artifactAcceptance"]["preview"]["citations"]], ["https://good.example/doc"])
+
+        # 3) Kimi Work MCP 600-char truncation over loopback HTTP MUST stay ready_to_accept.
+        mcp_body = "x" * (600 - 4 - len("https://example.com")) + " https://example.com.evidence.org/report"
+        with _Harness() as harness:
+            run = harness.create_run(role="kimiwork", artifact_type="research", paths=[], approval_mode="turbo")
+            st_c, claim = harness.request("POST", "/api/mcp/worker/claim", {"role": "kimiwork"})
+            self.assertEqual(st_c, 200)
+            st_s, sub = harness.request("POST", "/api/mcp/worker/submit", {
+                "dispatchId": claim["card"]["dispatchId"],
+                "role": "kimiwork",
+                "summary": mcp_body,
+                "passed": True,
+                "model": "kimi-k2.5",
+            })
+            self.assertEqual(st_s, 200)
+            self.assertTrue(sub.get("accepted"))
+            detail_mcp = harness.store.get_run_detail(run["taskRef"])
+            self.assertTrue(detail_mcp["cards"][0]["delivery"]["deliverySummary"].endswith("..."))
+            self.assertEqual(detail_mcp["status"], "ready_to_accept")
+            self.assertIsNone(detail_mcp.get("artifactAcceptance"))
 
     def test_p2_2_stats_only_and_delivery_only_salvaged_blocked_on_real_store(self) -> None:
         cases = [
