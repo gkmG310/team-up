@@ -3159,15 +3159,23 @@ class DispatchScheduler:
 
     @classmethod
     def _strip_citation_trailing_punct(cls, raw_url: str) -> str:
-        """Strip outer prose punctuation/unbalanced ')' while keeping balanced URL parens and /.. segments."""
+        """Strip outer prose punctuation/unbalanced ')' while keeping balanced URL parens and checking file URLs before stripping '.' or ':'."""
         url = raw_url
+        is_file = url.lower().startswith("file://")
         while url:
             ch = url[-1]
             if ch in cls._TRAILING_PUNCT_CHARS:
+                if is_file and ch == ":" and not cls._is_valid_citation_url(url):
+                    return ""
                 url = url[:-1]
             elif ch == ")" and url.count(")") > url.count("("):
                 url = url[:-1]
-            elif ch == "." and not cls._TRAILING_DOT_SEG_RE.search(url):
+            elif ch == ".":
+                if is_file:
+                    if not cls._is_valid_citation_url(url):
+                        return ""
+                elif cls._TRAILING_DOT_SEG_RE.search(url):
+                    break
                 url = url[:-1]
             else:
                 break

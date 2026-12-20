@@ -600,6 +600,53 @@ class TurboReadonlyAutoAcceptTests(unittest.TestCase):
             ["https://valid.example/doc"],
         )
 
+    def test_r4_file_url_pre_strip_decode_matrix(self) -> None:
+        from itertools import product
+
+        dots = (".", "%2e", "%2E")
+        seps = ("/", "%2F", "\\", "%5C")
+        bad_bases = [
+            f"file:///C:/repo{sep}{a}{b}"
+            for sep, a, b in product(seps, dots, dots)
+        ] + ["file:///C:", "file:///C:/"]
+        suffixes = ("", "。", ")", ")。", "，", "!")
+        for base in bad_bases:
+            with self.subTest(bad_struct=base):
+                self.assertIsNone(DispatchScheduler._extract_readonly_turbo_evidence({
+                    "artifactType": "research",
+                    "approvalMode": "turbo",
+                    "status": "ready_to_accept",
+                    "cards": [{"cardId": "r1", "status": "passed", "delivery": {"deliverySummary": "摘要", "citations": [base]}}],
+                }))
+            for suf in suffixes:
+                candidate = f"{base}{suf}"
+                with self.subTest(bad_prose=candidate):
+                    self.assertIsNone(DispatchScheduler._extract_readonly_turbo_evidence({
+                        "artifactType": "research",
+                        "approvalMode": "turbo",
+                        "status": "ready_to_accept",
+                        "cards": [{"cardId": "r1", "status": "passed", "delivery": {"deliverySummary": f"see {candidate}"}}],
+                    }))
+
+        # Valid file URLs keep exact source across all outer prose endings (including ASCII period).
+        good_bases = [
+            "file:///C:/repo/notes.md",
+            "file:///C:/Program%20Files/doc.pdf",
+            "file:///C:/repo/(notes)",
+        ]
+        for base in good_bases:
+            for suf in ("", "。", ")", ")。", "，", "!", "."):
+                ev = DispatchScheduler._extract_readonly_turbo_evidence({
+                    "artifactType": "research",
+                    "approvalMode": "turbo",
+                    "status": "ready_to_accept",
+                    "cards": [{"cardId": "r1", "status": "passed", "delivery": {"deliverySummary": f"see {base}{suf}"}}],
+                })
+                with self.subTest(good_prose=f"{base}{suf}"):
+                    self.assertIsNotNone(ev)
+                    assert ev is not None
+                    self.assertEqual([c["source"] for c in ev["citations"]], [base])
+
     def test_p2_2_stats_only_and_delivery_only_salvaged_blocked_on_real_store(self) -> None:
         cases = [
             ("stats_only", {"deliverySummary": "looks ok", "artifactType": "consult"}, {"salvaged": True}),
