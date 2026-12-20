@@ -5049,6 +5049,86 @@ class TeamUpStore(StoreTelemetryMixin):
                 "run": self._project_run_detail_conn(conn, row["task_ref"]),
             }
 
+    def _verify_expected_dispatches_conn(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        expected_dispatches: dict[str, tuple[int, str]],
+    ) -> None:
+        """Fail closed unless every card is still passed at the exact non-salvaged dispatch generation."""
+        if str(row["approval_mode"] or "") != "turbo":
+            raise StoreError(
+                "approval_mode_changed_for_acceptance",
+                "任务审批策略已变更，已中止自动验收",
+                status=409,
+            )
+        pend_decs, _ = self._decisions_state_conn(conn, row)
+        if pend_decs:
+            raise StoreError(
+                "pending_decisions_unresolved",
+                f"尚有 {len(pend_decs)} 项待拍板决定未确认，无法完成最终验收",
+                status=409,
+                details={"pendingDecisionIds": [d["decisionId"] for d in pend_decs]},
+            )
+        if not expected_dispatches:
+            raise StoreError("stale_dispatch_for_acceptance", "缺少逐卡派发代际校验信息，已中止自动验收", status=409)
+        task_rows = conn.execute(
+            "SELECT card_id, status, attempt, delivery_json FROM tasks WHERE run_id = ?",
+            (row["run_id"],),
+        ).fetchall()
+        by_cid = {str(t["card_id"]): t for t in task_rows}
+        if not by_cid or set(by_cid.keys()) != set(expected_dispatches.keys()):
+            raise StoreError(
+                "stale_dispatch_for_acceptance",
+                "任务卡片集合已变更，已中止自动验收",
+                status=409,
+            )
+        for cid, (exp_attempt_raw, exp_did_raw) in expected_dispatches.items():
+            try:
+                exp_attempt = int(exp_attempt_raw)
+            except (TypeError, ValueError):
+                raise StoreError("stale_dispatch_for_acceptance", f"卡片 {cid} 派发轮次无效", status=409)
+            exp_did = str(exp_did_raw or "").strip()
+            if exp_attempt <= 0 or not exp_did:
+                raise StoreError("stale_dispatch_for_acceptance", f"卡片 {cid} 缺少派发代际标识", status=409)
+            t = by_cid[cid]
+            if str(t["status"]) != "passed" or int(t["attempt"] or 0) != exp_attempt:
+                raise StoreError(
+                    "stale_dispatch_for_acceptance",
+                    f"卡片 {cid} 状态或轮次已变更，已中止自动验收",
+                    status=409,
+                )
+            delivery_obj = _json_loads(t["delivery_json"], {})
+            if isinstance(delivery_obj, dict) and delivery_obj.get("salvaged") is True:
+                raise StoreError(
+                    "salvaged_delivery_requires_manual_acceptance",
+                    f"卡片 {cid} 为兜底回收产物，需人工确认验收",
+                    status=409,
+                )
+            latest_disp = conn.execute(
+                "SELECT dispatch_id, attempt, status, stats_json FROM dispatches "
+                "WHERE run_id = ? AND card_id = ? ORDER BY attempt DESC, rowid DESC LIMIT 1",
+                (row["run_id"], cid),
+            ).fetchone()
+            if (
+                not latest_disp
+                or str(latest_disp["dispatch_id"]) != exp_did
+                or int(latest_disp["attempt"] or 0) != exp_attempt
+                or str(latest_disp["status"]) != "passed"
+            ):
+                raise StoreError(
+                    "stale_dispatch_for_acceptance",
+                    f"卡片 {cid} 最新派发代际不匹配，已中止自动验收",
+                    status=409,
+                )
+            stats_obj = _json_loads(latest_disp["stats_json"], {})
+            if isinstance(stats_obj, dict) and stats_obj.get("salvaged") is True:
+                raise StoreError(
+                    "salvaged_delivery_requires_manual_acceptance",
+                    f"卡片 {cid} 派发统计标记为兜底回收，需人工确认验收",
+                    status=409,
+                )
+
     def record_artifact_acceptance(
         self,
         task_ref: str,
@@ -5057,6 +5137,7 @@ class TeamUpStore(StoreTelemetryMixin):
         evidence: dict[str, Any],
         workspace: Path | None = None,
         declared_capabilities: dict[str, Any] | set[str] | list[str] | None = None,
+        expected_dispatches: dict[str, tuple[int, str]] | None = None,
     ) -> dict[str, Any]:
         """Evaluate & record non-code artifact acceptance outside SQLite write lock, strictly serialized per task."""
         resolved_ref = self._resolve_task_ref_unlocked(task_ref)
@@ -5168,6 +5249,8 @@ class TeamUpStore(StoreTelemetryMixin):
                         f"当前任务状态 ({row['status']}) 不可执行产物验收，仅 ready_to_accept 且未归档任务可验收",
                         status=409,
                     )
+                if expected_dispatches is not None:
+                    self._verify_expected_dispatches_conn(conn, row, expected_dispatches)
                 pend_decs, _ = self._decisions_state_conn(conn, row)
                 if pend_decs:
                     raise StoreError(
@@ -5204,6 +5287,8 @@ class TeamUpStore(StoreTelemetryMixin):
                         f"任务状态已变更 ({row['status']})，已中止验收写入",
                         status=409,
                     )
+                if expected_dispatches is not None:
+                    self._verify_expected_dispatches_conn(conn, row, expected_dispatches)
                 # Preserve any existing readbackGrants alongside latest acceptance verdict
                 prev_acc = _json_loads(row["acceptance_evidence_json"], {}) if "acceptance_evidence_json" in row.keys() else {}
                 stored_verdict = dict(verdict)

@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace as dc_replace
 import inspect
+import ipaddress
 import json
 import math
 import os
@@ -19,6 +20,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import unquote, urlsplit
 
 from trisession.headless_job import JobDrainUnverified
 from trisession.readable_diff import redact_secrets_only
@@ -2004,14 +2006,16 @@ class DispatchScheduler:
                         salvaged_nc = True
                         partial_nc = f"{salvage_prefix}{cleaned_partial}"
                 nc_passed = bool(outcome.completed or salvaged_nc)
+                raw_nc_summary = str(outcome.summary or "").strip()
                 final_nc_summary = (
                     partial_nc
                     if salvaged_nc
-                    else (outcome.summary or ("已完成非代码任务交回" if outcome.completed else self._best_summary(outcome)))
+                    else (raw_nc_summary or (self._PLACEHOLDER_NON_CODE_SUMMARY if outcome.completed else self._best_summary(outcome)))
                 )
+                delivery_nc_summary = partial_nc if salvaged_nc else raw_nc_summary
                 nc_delivery = (
                     {
-                        "deliverySummary": final_nc_summary,
+                        "deliverySummary": delivery_nc_summary,
                         "artifactType": artifact_type,
                         "actualModel": outcome.actual_model or str(model or ""),
                         "changedFiles": [],
@@ -3138,7 +3142,88 @@ class DispatchScheduler:
                 self.wake()
             self._sync_keep_awake_from_state()
 
-    _CITATION_URL_RE = re.compile(r"(?:https?://|file:///)[^\s<>\]\"'`]+")
+    _PLACEHOLDER_NON_CODE_SUMMARY = "已完成非代码任务交回"
+    _CITATION_URL_RE = re.compile(r"(?<![A-Za-z0-9+.-])(?:https?://|file:///)[^\s<>\]\"'`]+")
+    _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+    _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:$")
+
+    @classmethod
+    def _is_valid_citation_url(cls, raw_url: str) -> bool:
+        """Validate URL syntax offline: real http(s) host+port or non-empty absolute file:/// path."""
+        if not isinstance(raw_url, str) or not raw_url or re.search(r"[\x00-\x1f\x7f\s]", raw_url):
+            return False
+        try:
+            parsed = urlsplit(raw_url)
+        except ValueError:
+            return False
+        scheme = parsed.scheme.lower()
+        if scheme in ("http", "https"):
+            try:
+                _ = parsed.port
+            except ValueError:
+                return False
+            host = (parsed.hostname or "").strip().lower().rstrip(".")
+            if not host or ".." in host:
+                return False
+            if host == "localhost":
+                return True
+            try:
+                ipaddress.ip_address(host)
+                return True
+            except ValueError:
+                pass
+            if "." not in host:
+                return False
+            return all(bool(cls._HOST_LABEL_RE.match(lbl)) for lbl in host.split("."))
+        if scheme == "file":
+            if (parsed.netloc or "").lower() not in ("", "localhost"):
+                return False
+            path_dec = unquote(parsed.path or "")
+            if not path_dec or re.search(r"[\x00-\x1f\x7f\s]", path_dec):
+                return False
+            parts = [p for p in path_dec.split("/") if p]
+            if not parts:
+                return False
+            if len(parts) == 1 and cls._WIN_DRIVE_RE.match(parts[0]):
+                return False
+            if all(p in (".", "..") for p in parts):
+                return False
+            return True
+        return False
+
+    @classmethod
+    def _extract_expected_dispatches(cls, detail: dict[str, Any]) -> dict[str, tuple[int, str]] | None:
+        """Extract exact per-card (attempt, dispatch_id) generation map for atomic auto-acceptance."""
+        cards = detail.get("cards")
+        if not isinstance(cards, list) or not cards:
+            return None
+        expected: dict[str, tuple[int, str]] = {}
+        for card in cards:
+            if not isinstance(card, dict) or card.get("status") != "passed":
+                return None
+            cid = str(card.get("cardId") or "").strip()
+            try:
+                attempt = int(card.get("attempt") or 0)
+            except (TypeError, ValueError):
+                return None
+            if not cid or attempt <= 0:
+                return None
+            did = ""
+            runs = card.get("runs") if isinstance(card.get("runs"), list) else []
+            for run_item in reversed(runs):
+                if (
+                    isinstance(run_item, dict)
+                    and run_item.get("status") == "passed"
+                    and int(run_item.get("attempt") or 0) == attempt
+                ):
+                    did = str(run_item.get("dispatchId") or "").strip()
+                    break
+            if not did:
+                did = str(card.get("latestDispatchId") or card.get("dispatchId") or "").strip()
+            if not did:
+                return None
+            expected[cid] = (attempt, did)
+        return expected
 
     @classmethod
     def _extract_readonly_turbo_evidence(cls, detail: dict[str, Any]) -> dict[str, Any] | None:
@@ -3167,19 +3252,14 @@ class DispatchScheduler:
             if delivery.get("salvaged") is True:
                 return None
             runs = card.get("runs") if isinstance(card.get("runs"), list) else []
-            latest_passed: dict[str, Any] | None = None
             for run_item in reversed(runs):
                 if isinstance(run_item, dict) and run_item.get("status") == "passed":
-                    latest_passed = run_item
+                    stats_obj = run_item.get("stats")
+                    if isinstance(stats_obj, dict) and stats_obj.get("salvaged") is True:
+                        return None
                     break
-            if latest_passed is not None:
-                stats_obj = latest_passed.get("stats")
-                if isinstance(stats_obj, dict) and stats_obj.get("salvaged") is True:
-                    return None
             card_summary = str(delivery.get("deliverySummary") or "").strip()
-            if not card_summary and latest_passed is not None:
-                card_summary = str(latest_passed.get("summary") or "").strip()
-            if not card_summary:
+            if not card_summary or card_summary == cls._PLACEHOLDER_NON_CODE_SUMMARY:
                 return None
             if multi:
                 summaries.append(f"[{card.get('cardId') or ''}] {card_summary}")
@@ -3204,15 +3284,19 @@ class DispatchScheduler:
                         item.get("source") or item.get("url") or item.get("ref") or item.get("label") or ""
                     ).strip()
                     excerpt = str(item.get("excerpt") or item.get("note") or "").strip()
-                if src and src not in seen_sources:
+                if not src:
+                    continue
+                if src.lower().startswith(("http://", "https://", "file://")) and not cls._is_valid_citation_url(src):
+                    continue
+                if src not in seen_sources:
                     seen_sources.add(src)
                     citations.append({"source": src, **({"excerpt": excerpt} if excerpt else {})})
                     if len(citations) >= 20:
                         break
             if len(citations) < 20:
                 for match in cls._CITATION_URL_RE.findall(conclusion):
-                    cleaned_url = match.rstrip(".,;:!?)。，；：！？")
-                    if cleaned_url and cleaned_url not in seen_sources:
+                    cleaned_url = match.rstrip(".,;:!?)）。，；：！？")
+                    if cleaned_url and cls._is_valid_citation_url(cleaned_url) and cleaned_url not in seen_sources:
                         seen_sources.add(cleaned_url)
                         citations.append({"source": cleaned_url})
                         if len(citations) >= 20:
@@ -3269,6 +3353,11 @@ class DispatchScheduler:
             evidence = self._extract_readonly_turbo_evidence(detail)
             if evidence is None:
                 return
+            expected_dispatches = self._extract_expected_dispatches(detail)
+            if expected_dispatches is None:
+                return
+            if dispatch_id and str(dispatch_id) not in {did for _, did in expected_dispatches.values()}:
+                return
             exec_roles = {
                 str(c.get("assignedRole") or "").strip().lower()
                 for c in (detail.get("cards") or [])
@@ -3290,6 +3379,7 @@ class DispatchScheduler:
                     project_id=str(detail.get("projectId") or ""),
                     evidence=evidence,
                     declared_capabilities=declared_caps,
+                    expected_dispatches=expected_dispatches,
                 )
             except Exception:
                 pass

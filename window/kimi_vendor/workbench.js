@@ -528,7 +528,7 @@
   let modalAutoDismissKey = "";
   const DISMISSED_MODALS_STORAGE_KEY = "teamup_v4_dismissed_modals";
   const MAX_DISMISSED_MODAL_KEYS = 64;
-  const dismissedAutoModalKeys = (() => {
+  function readDismissedAutoModalKeysFromStorage() {
     const out = new Set();
     try {
       const raw = window.localStorage?.getItem?.(DISMISSED_MODALS_STORAGE_KEY);
@@ -536,45 +536,78 @@
         const arr = JSON.parse(raw);
         if (Array.isArray(arr)) {
           for (const item of arr) {
-            if (typeof item === "string" && item.trim()) out.add(item.trim());
+            if (typeof item === "string" && item.trim()) {
+              const trimmed = item.trim();
+              out.delete(trimmed);
+              out.add(trimmed);
+            }
           }
           while (out.size > MAX_DISMISSED_MODAL_KEYS) {
             out.delete(out.values().next().value);
           }
         }
       }
-    } catch {}
-    return out;
-  })();
+      return out;
+    } catch {
+      return null;
+    }
+  }
+  const dismissedAutoModalKeys = readDismissedAutoModalKeysFromStorage() || new Set();
 
-  function persistDismissedAutoModalKeys() {
+  function syncDismissedAutoModalKeysFromStorage() {
+    const fresh = readDismissedAutoModalKeysFromStorage();
+    if (!fresh) return dismissedAutoModalKeys;
+    dismissedAutoModalKeys.clear();
+    for (const key of fresh) dismissedAutoModalKeys.add(key);
+    return dismissedAutoModalKeys;
+  }
+
+  function persistDismissedAutoModalKeys(keySet = dismissedAutoModalKeys) {
     try {
-      while (dismissedAutoModalKeys.size > MAX_DISMISSED_MODAL_KEYS) {
-        dismissedAutoModalKeys.delete(dismissedAutoModalKeys.values().next().value);
+      while (keySet.size > MAX_DISMISSED_MODAL_KEYS) {
+        keySet.delete(keySet.values().next().value);
       }
-      window.localStorage?.setItem?.(DISMISSED_MODALS_STORAGE_KEY, JSON.stringify([...dismissedAutoModalKeys]));
+      window.localStorage?.setItem?.(DISMISSED_MODALS_STORAGE_KEY, JSON.stringify([...keySet]));
+      if (keySet !== dismissedAutoModalKeys) {
+        dismissedAutoModalKeys.clear();
+        for (const k of keySet) dismissedAutoModalKeys.add(k);
+      }
     } catch {}
   }
 
   function markAutoModalDismissed(key) {
     if (typeof key !== "string" || !key) return;
+    const latest = readDismissedAutoModalKeysFromStorage() || new Set(dismissedAutoModalKeys);
+    latest.delete(key);
+    latest.add(key);
     dismissedAutoModalKeys.delete(key);
     dismissedAutoModalKeys.add(key);
-    persistDismissedAutoModalKeys();
+    persistDismissedAutoModalKeys(latest);
   }
 
   function clearDismissedAutoModalsForTask(taskRef) {
     const prefix = taskRef ? `${taskRef}:` : "";
     if (!prefix) return;
+    const latest = readDismissedAutoModalKeysFromStorage() || new Set(dismissedAutoModalKeys);
     let changed = false;
-    for (const key of [...dismissedAutoModalKeys]) {
+    for (const key of [...latest]) {
       if (key.startsWith(prefix)) {
-        dismissedAutoModalKeys.delete(key);
+        latest.delete(key);
         changed = true;
       }
     }
-    if (changed) persistDismissedAutoModalKeys();
+    if (changed) {
+      persistDismissedAutoModalKeys(latest);
+    } else {
+      syncDismissedAutoModalKeysFromStorage();
+    }
   }
+
+  window.addEventListener?.("storage", (ev) => {
+    if (ev?.key === DISMISSED_MODALS_STORAGE_KEY || ev?.key === null) {
+      syncDismissedAutoModalKeysFromStorage();
+    }
+  });
 
   function computeAutoModalDismissKey(taskObj, snap) {
     const ref = resolveTaskRef(taskObj) || snap?.task?.id || "";
