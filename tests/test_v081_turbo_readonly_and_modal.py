@@ -388,6 +388,9 @@ class TurboReadonlyAutoAcceptTests(unittest.TestCase):
             "see file:///.",
             "see file:///C:/",
             "see file:///C:/repo/../",
+            "see file:///C:/repo/..",
+            "see file:///C:/repo/..。",
+            "see file:///C:/repo/%2e%2e",
             "see file:///C:/repo/%2e%2e/",
             "see file:///C:/repo/..\\",
             "see file:///C:/foo%00bar.pdf",
@@ -425,6 +428,8 @@ class TurboReadonlyAutoAcceptTests(unittest.TestCase):
                         "https://999.999.999.999/a",
                         "file:///C:/repo/../",
                         "https://example.com...",
+                        "https://example.com/report...[truncated]...",
+                        "https://example.com/report...[truncated",
                     ],
                 },
             }],
@@ -436,7 +441,11 @@ class TurboReadonlyAutoAcceptTests(unittest.TestCase):
             ("本地接口 http://localhost:8766/health", "http://localhost:8766/health"),
             ("本地 IPv6 https://[::1]:8766/status", "https://[::1]:8766/status"),
             ("括号 IPv6 [https://[::1]:8766/status]", "https://[::1]:8766/status"),
+            ("Markdown 括号链接 [Go](https://en.wikipedia.org/wiki/Go_(programming_language))", "https://en.wikipedia.org/wiki/Go_(programming_language)"),
+            ("裸括号链接 https://example.org/wiki/Page_(A)", "https://example.org/wiki/Page_(A)"),
+            ("外包括号 (https://example.org/wiki/Page_(A)).", "https://example.org/wiki/Page_(A)"),
             ("本地文件 file:///C:/repo/notes.md", "file:///C:/repo/notes.md"),
+            ("本地文件句号 file:///C:/repo/notes.md。", "file:///C:/repo/notes.md"),
             ("含空格路径 file:///C:/Program%20Files/docs/manual.pdf", "file:///C:/Program%20Files/docs/manual.pdf"),
         ]
         for summary, expected_src in valid_cases:
@@ -525,6 +534,71 @@ class TurboReadonlyAutoAcceptTests(unittest.TestCase):
             self.assertTrue(detail_mcp["cards"][0]["delivery"]["deliverySummary"].endswith("..."))
             self.assertEqual(detail_mcp["status"], "ready_to_accept")
             self.assertIsNone(detail_mcp.get("artifactAcceptance"))
+
+    def test_r3_internal_truncation_marker_in_url_blocked(self) -> None:
+        from unittest.mock import patch
+        from trisession.headless_job import HeadlessProcessResult
+        from teamupd.worker_stream import _REDACT_INPUT_LIMIT, _TRUNCATION_MARKER
+        from teamupd.workers import run_worker_cli
+
+        cli = HostCliInfo(role="opencode", configured=True, exe="opencode.exe", status="ready")
+        n = (_REDACT_INPUT_LIMIT - len(_TRUNCATION_MARKER) + 1) // 2
+        url = "https://example.com/report"
+        body = "summary" + "\n" * (n - len(url) - len("summary")) + url + "evidence" * 1200
+        stdout_ndjson = (
+            json.dumps({"type": "text", "part": {"text": body}}) + "\n"
+            + json.dumps({"type": "step_finish", "part": {"reason": "stop"}}) + "\n"
+        ).encode("utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            with patch(
+                "teamupd.workers.run_headless_process",
+                return_value=HeadlessProcessResult(status="exited", exit_code=0, stdout=stdout_ndjson, stderr=b""),
+            ):
+                out = run_worker_cli(cli=cli, workspace=Path(td), prompt="调研", timeout_seconds=30, read_only=True)
+        self.assertIn(_TRUNCATION_MARKER, out.summary)
+
+        # Single card with marker-split URL stays ready_to_accept.
+        d_one, _ = self._run_cards(
+            artifact_type="research",
+            approval_mode="turbo",
+            cards=[{"cardId": "r1", "title": "调研", "summary": "s", "paths": [], "eligibleRoles": ["opencode"]}],
+            outcomes_by_card={"r1": out},
+        )
+        self.assertEqual(d_one["status"], "ready_to_accept")
+        self.assertIsNone(d_one.get("artifactAcceptance"))
+
+        # Two cards: one marker-split, one uncited -> stays ready_to_accept; one marker-split, one valid -> keeps ONLY valid.
+        d_two_bad, _ = self._run_cards(
+            artifact_type="research",
+            approval_mode="turbo",
+            cards=[
+                {"cardId": "r1", "title": "调研1", "summary": "s", "paths": [], "eligibleRoles": ["opencode"]},
+                {"cardId": "r2", "title": "调研2", "summary": "s", "paths": [], "eligibleRoles": ["opencode"]},
+            ],
+            outcomes_by_card={
+                "r1": out,
+                "r2": WorkerRunOutcome(completed=True, exit_code=0, summary="无链接摘要。"),
+            },
+        )
+        self.assertEqual(d_two_bad["status"], "ready_to_accept")
+
+        d_two_ok, _ = self._run_cards(
+            artifact_type="research",
+            approval_mode="turbo",
+            cards=[
+                {"cardId": "r1", "title": "调研1", "summary": "s", "paths": [], "eligibleRoles": ["opencode"]},
+                {"cardId": "r2", "title": "调研2", "summary": "s", "paths": [], "eligibleRoles": ["opencode"]},
+            ],
+            outcomes_by_card={
+                "r1": out,
+                "r2": WorkerRunOutcome(completed=True, exit_code=0, summary="独立来源 https://valid.example/doc。"),
+            },
+        )
+        self.assertEqual(d_two_ok["status"], "accepted")
+        self.assertEqual(
+            [c["source"] for c in d_two_ok["artifactAcceptance"]["preview"]["citations"]],
+            ["https://valid.example/doc"],
+        )
 
     def test_p2_2_stats_only_and_delivery_only_salvaged_blocked_on_real_store(self) -> None:
         cases = [

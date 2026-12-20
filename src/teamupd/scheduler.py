@@ -43,6 +43,7 @@ from .review_committee import run_review_committee, select_review_roles, should_
 from .runtime import RuntimeAdapter, WorktreeHandle, _run_git, _strip_dot_slash, safe_remove_tree_no_follow
 from .store import DEFAULT_PER_ROLE_CONCURRENCY, StoreError, TeamUpStore
 from .telemetry import record_telemetry_event
+from .worker_stream import _TRUNCATION_MARKER
 from .workers import (
     HostCliInfo,
     PromptBudgetExceededError,
@@ -3149,11 +3150,28 @@ class DispatchScheduler:
         r"|file:///[^\s<>\]\"'`]+"
         r")"
     )
-    _TRAILING_PUNCT_CHARS = ".,;:!?)）。，；：！？"
+    _TRAILING_PUNCT_CHARS = ",;:!?）。，；：！？"
     _TRUNCATION_TAIL_RE = re.compile(r"^[.,;:!?)）。，；：！？]*(?:\.\.\.|…)")
     _TRUNCATION_END_RE = re.compile(r"[.,;:!?)）。，；：！？]*(?:\.\.\.|…)$")
+    _TRAILING_DOT_SEG_RE = re.compile(r"[/\\]\.\.?$")
     _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
     _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:$")
+
+    @classmethod
+    def _strip_citation_trailing_punct(cls, raw_url: str) -> str:
+        """Strip outer prose punctuation/unbalanced ')' while keeping balanced URL parens and /.. segments."""
+        url = raw_url
+        while url:
+            ch = url[-1]
+            if ch in cls._TRAILING_PUNCT_CHARS:
+                url = url[:-1]
+            elif ch == ")" and url.count(")") > url.count("("):
+                url = url[:-1]
+            elif ch == "." and not cls._TRAILING_DOT_SEG_RE.search(url):
+                url = url[:-1]
+            else:
+                break
+        return url
 
     @classmethod
     def _is_valid_citation_url(cls, raw_url: str) -> bool:
@@ -3161,6 +3179,8 @@ class DispatchScheduler:
         if (
             not isinstance(raw_url, str)
             or not raw_url
+            or _TRUNCATION_MARKER in raw_url
+            or "...[truncated" in raw_url
             or re.search(r"[\x00-\x1f\x7f\s]", raw_url)
             or cls._TRUNCATION_END_RE.search(raw_url)
         ):
@@ -3316,12 +3336,18 @@ class DispatchScheduler:
                     if len(citations) >= 20:
                         break
             if len(citations) < 20:
+                trunc_spans = [
+                    (tm.start(), tm.end())
+                    for tm in re.finditer(re.escape(_TRUNCATION_MARKER), conclusion)
+                ]
                 for match in cls._CITATION_URL_RE.finditer(conclusion):
+                    if any(not (te < match.start() or ts > match.end()) for ts, te in trunc_spans):
+                        continue
                     raw_match = match.group(0)
                     tail_after = conclusion[match.end():]
                     if cls._TRUNCATION_END_RE.search(raw_match) or cls._TRUNCATION_TAIL_RE.match(tail_after):
                         continue
-                    cleaned_url = raw_match.rstrip(cls._TRAILING_PUNCT_CHARS)
+                    cleaned_url = cls._strip_citation_trailing_punct(raw_match)
                     if cleaned_url and cls._is_valid_citation_url(cleaned_url) and cleaned_url not in seen_sources:
                         seen_sources.add(cleaned_url)
                         citations.append({"source": cleaned_url})
