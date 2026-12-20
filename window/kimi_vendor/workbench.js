@@ -525,6 +525,72 @@
   let modalOpenedAt = 0;
   let modalGeneration = 0;
   let lastAutoModalFingerprint = "";
+  let modalAutoDismissKey = "";
+  const DISMISSED_MODALS_STORAGE_KEY = "teamup_v4_dismissed_modals";
+  const MAX_DISMISSED_MODAL_KEYS = 64;
+  const dismissedAutoModalKeys = (() => {
+    const out = new Set();
+    try {
+      const raw = window.localStorage?.getItem?.(DISMISSED_MODALS_STORAGE_KEY);
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) {
+          for (const item of arr) {
+            if (typeof item === "string" && item.trim()) out.add(item.trim());
+          }
+          while (out.size > MAX_DISMISSED_MODAL_KEYS) {
+            out.delete(out.values().next().value);
+          }
+        }
+      }
+    } catch {}
+    return out;
+  })();
+
+  function persistDismissedAutoModalKeys() {
+    try {
+      while (dismissedAutoModalKeys.size > MAX_DISMISSED_MODAL_KEYS) {
+        dismissedAutoModalKeys.delete(dismissedAutoModalKeys.values().next().value);
+      }
+      window.localStorage?.setItem?.(DISMISSED_MODALS_STORAGE_KEY, JSON.stringify([...dismissedAutoModalKeys]));
+    } catch {}
+  }
+
+  function markAutoModalDismissed(key) {
+    if (typeof key !== "string" || !key) return;
+    dismissedAutoModalKeys.delete(key);
+    dismissedAutoModalKeys.add(key);
+    persistDismissedAutoModalKeys();
+  }
+
+  function clearDismissedAutoModalsForTask(taskRef) {
+    const prefix = taskRef ? `${taskRef}:` : "";
+    if (!prefix) return;
+    let changed = false;
+    for (const key of [...dismissedAutoModalKeys]) {
+      if (key.startsWith(prefix)) {
+        dismissedAutoModalKeys.delete(key);
+        changed = true;
+      }
+    }
+    if (changed) persistDismissedAutoModalKeys();
+  }
+
+  function computeAutoModalDismissKey(taskObj, snap) {
+    const ref = resolveTaskRef(taskObj) || snap?.task?.id || "";
+    if (!ref) return "";
+    const isStart = Boolean(
+      taskObj?.cliStartState === "pending"
+      || snap?.task?.status === "pending_approval"
+      || snap?.task?.startState === "pending"
+    );
+    const phase = isStart ? "start" : "final";
+    const cards = snap?.task?.dispatchPool?.cards || snap?.task?.cards || [];
+    const attemptSig = Array.isArray(cards) && cards.length
+      ? cards.map((c) => `${c?.cardId || ""}:${Number(c?.attempt || 0)}:${c?.status || ""}`).join(",")
+      : String(snap?.task?.status || "");
+    return `${ref}:${phase}:${attemptSig}`;
+  }
   let currentRequest = "";
   let pollOffset = 0;
   let queueCounts = null;
@@ -6613,7 +6679,7 @@
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
       if (projectModal && !projectModal.hidden) { event.preventDefault(); closeProjectModal(); return; }
-      if (approvalModal && !approvalModal.hidden) { event.preventDefault(); closeApprovalModal(); return; }
+      if (approvalModal && !approvalModal.hidden) { event.preventDefault(); closeApprovalModal({ userDismissed: true }); return; }
       if (activeDrawer) { event.preventDefault(); setDrawer(""); return; }
       if (shell.classList.contains("is-mobile-sidebar-open")) { event.preventDefault(); setMobileSidebarOpen(false, { moveFocus: true }); }
     }
@@ -11185,8 +11251,12 @@
     }
   }
 
-  function closeApprovalModal() {
+  function closeApprovalModal({ userDismissed = false } = {}) {
     if (!approvalModal || approvalModal.hidden) return;
+    if (userDismissed && modalMode === "high-il-pending" && modalAutoDismissKey) {
+      markAutoModalDismissed(modalAutoDismissKey);
+    }
+    modalAutoDismissKey = "";
     approvalModal.classList.remove("is-open");
     modalGeneration += 1;
     modalStartRequestId = "";
@@ -11473,6 +11543,9 @@
     const effectiveTargetForSnap = targetTask || findActiveTask();
     const effSnapCtx = getEffectiveSnapshot(effectiveTargetForSnap);
     const snapshot = effSnapCtx.snapshot || window.SANYUAN_SAMPLE || {};
+    modalAutoDismissKey = mode === "high-il-pending"
+      ? computeAutoModalDismissKey(effectiveTargetForSnap, snapshot)
+      : "";
     const directApproval = latestOpsCard?.capabilities?.approvalFocus?.wired !== true;
     const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
     const tierText = tierLabels[approvalTier || "auto"] || "常规自动 · 关键确认";
@@ -11601,10 +11674,10 @@
     if (task?.pendingStrict && task.draft) openApprovalModal("strict-dispatch", task.draft, task);
     else openApprovalModal("high-il-pending", null, task);
   });
-  approvalModalClose?.addEventListener("click", closeApprovalModal);
-  approvalModalLater?.addEventListener("click", closeApprovalModal);
+  approvalModalClose?.addEventListener("click", () => closeApprovalModal({ userDismissed: true }));
+  approvalModalLater?.addEventListener("click", () => closeApprovalModal({ userDismissed: true }));
   approvalModal?.addEventListener("click", (event) => {
-    if (event.target === approvalModal) closeApprovalModal();
+    if (event.target === approvalModal) closeApprovalModal({ userDismissed: true });
   });
   approvalModalDiff?.addEventListener("click", () => {
     const firstNonCodex = [...(diffRole?.options || [])].map((o) => o.value).find(Boolean) || "dsh";
@@ -11763,6 +11836,7 @@
             "ok",
           );
         } else {
+          clearDismissedAutoModalsForTask(ref);
           applyLiveTerminal(findTaskByRef(ref), "accepted");
           showToast(modalArtifactType !== "code" ? "已完成产物验收" : "已验收并合入代码", "ok");
         }
@@ -12098,8 +12172,18 @@
     if (activeView === "task") renderActiveWorkspace();
 
     const viewedWaiting = taskHasPendingApproval(viewedTaskForDiff, diffSnap);
-    const fp = viewedWaiting ? `${resolveTaskRef(viewedTaskForDiff) || snapshot.task?.id || ""}:${globalPendingApprovals.length || pending}:${stardust?.notification || ""}` : "";
-    if (live && viewedWaiting && fp && lastAutoModalFingerprint !== fp && approvalModal?.hidden) {
+    const dismissKey = viewedWaiting ? computeAutoModalDismissKey(viewedTaskForDiff, diffSnap) : "";
+    const fp = viewedWaiting
+      ? (dismissKey || `${resolveTaskRef(viewedTaskForDiff) || snapshot.task?.id || ""}:${pending}:${stardust?.notification || ""}`)
+      : "";
+    if (
+      live
+      && viewedWaiting
+      && fp
+      && (!dismissKey || !dismissedAutoModalKeys.has(dismissKey))
+      && lastAutoModalFingerprint !== fp
+      && approvalModal?.hidden
+    ) {
       lastAutoModalFingerprint = fp;
       openApprovalModal("high-il-pending", null, viewedTaskForDiff);
     }
@@ -15761,6 +15845,7 @@
     const evMetaCheck = ev.meta && typeof ev.meta === "object" ? ev.meta : {};
     if (evKindCheck === "artifact_accepted") {
       if (!evTaskId || resolveTaskRef(targetTask) !== evTaskId) return;
+      clearDismissedAutoModalsForTask(evTaskId);
       const markAcceptedLocal = (snap) => {
         if (!snap?.task) return;
         snap.task.status = "accepted";

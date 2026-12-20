@@ -2044,7 +2044,7 @@ class DispatchScheduler:
                         stats=self._build_stats(outcome, early_stopped=bool(getattr(outcome, "early_stopped", False))),
                     )
                     return
-                self._finish_dispatch(
+                settled_nc = self._finish_dispatch(
                     dispatch_id,
                     passed=nc_passed,
                     reason_code="completed" if nc_passed else fail_rc,
@@ -2060,6 +2060,12 @@ class DispatchScheduler:
                         early_stopped=bool(getattr(outcome, "early_stopped", False)),
                     ),
                 )
+                if nc_passed and isinstance(settled_nc, dict) and not self._is_cancelled(dispatch_id, cancel_ev):
+                    self._maybe_auto_accept_turbo(
+                        settled_nc,
+                        dispatch_id=dispatch_id,
+                        cancel_ev=cancel_ev,
+                    )
                 return
 
             try:
@@ -3132,6 +3138,90 @@ class DispatchScheduler:
                 self.wake()
             self._sync_keep_awake_from_state()
 
+    _CITATION_URL_RE = re.compile(r"(?:https?://|file:///)[^\s<>\]\"'`]+")
+
+    @classmethod
+    def _extract_readonly_turbo_evidence(cls, detail: dict[str, Any]) -> dict[str, Any] | None:
+        """Build artifact-acceptance evidence for all-green non-salvaged consult/research turbo runs."""
+        atype = str(detail.get("artifactType") or "code").strip().lower() or "code"
+        if atype not in ("consult", "research"):
+            return None
+        bakeoff_obj = detail.get("bakeoff")
+        if (
+            str(detail.get("taskKind") or "").strip().lower() == "bakeoff"
+            or (isinstance(bakeoff_obj, dict) and bakeoff_obj.get("enabled") is True)
+        ):
+            return None
+        if detail.get("pendingDecisions"):
+            return None
+        cards = detail.get("cards")
+        if not isinstance(cards, list) or not cards:
+            return None
+        multi = len(cards) > 1
+        summaries: list[str] = []
+        raw_citations: list[Any] = []
+        for card in cards:
+            if not isinstance(card, dict) or card.get("status") != "passed":
+                return None
+            delivery = card.get("delivery") if isinstance(card.get("delivery"), dict) else {}
+            if delivery.get("salvaged") is True:
+                return None
+            runs = card.get("runs") if isinstance(card.get("runs"), list) else []
+            latest_passed: dict[str, Any] | None = None
+            for run_item in reversed(runs):
+                if isinstance(run_item, dict) and run_item.get("status") == "passed":
+                    latest_passed = run_item
+                    break
+            if latest_passed is not None:
+                stats_obj = latest_passed.get("stats")
+                if isinstance(stats_obj, dict) and stats_obj.get("salvaged") is True:
+                    return None
+            card_summary = str(delivery.get("deliverySummary") or "").strip()
+            if not card_summary and latest_passed is not None:
+                card_summary = str(latest_passed.get("summary") or "").strip()
+            if not card_summary:
+                return None
+            if multi:
+                summaries.append(f"[{card.get('cardId') or ''}] {card_summary}")
+            else:
+                summaries.append(card_summary)
+            if isinstance(delivery.get("citations"), list):
+                raw_citations.extend(delivery["citations"])
+        conclusion = "\n\n".join(summaries).strip()
+        if not conclusion:
+            return None
+        evidence: dict[str, Any] = {"conclusion": conclusion}
+        if atype == "research":
+            citations: list[dict[str, str]] = []
+            seen_sources: set[str] = set()
+            for item in raw_citations:
+                src = ""
+                excerpt = ""
+                if isinstance(item, str):
+                    src = item.strip()
+                elif isinstance(item, dict):
+                    src = str(
+                        item.get("source") or item.get("url") or item.get("ref") or item.get("label") or ""
+                    ).strip()
+                    excerpt = str(item.get("excerpt") or item.get("note") or "").strip()
+                if src and src not in seen_sources:
+                    seen_sources.add(src)
+                    citations.append({"source": src, **({"excerpt": excerpt} if excerpt else {})})
+                    if len(citations) >= 20:
+                        break
+            if len(citations) < 20:
+                for match in cls._CITATION_URL_RE.findall(conclusion):
+                    cleaned_url = match.rstrip(".,;:!?)。，；：！？")
+                    if cleaned_url and cleaned_url not in seen_sources:
+                        seen_sources.add(cleaned_url)
+                        citations.append({"source": cleaned_url})
+                        if len(citations) >= 20:
+                            break
+            if not citations:
+                return None
+            evidence["citations"] = citations
+        return evidence
+
     def _maybe_auto_accept_turbo(
         self,
         detail: dict[str, Any],
@@ -3139,9 +3229,7 @@ class DispatchScheduler:
         dispatch_id: str = "",
         cancel_ev: threading.Event | None = None,
     ) -> None:
-        """In `turbo` mode, run Option-A read-only committee gate on multi-card or large diffs before auto-merging."""
-        if detail.get("artifactType", "code") != "code":
-            return
+        """In `turbo` mode, auto-accept all-green non-salvaged consult/research runs or run Option-A committee gate before auto-merging code."""
         if (
             detail.get("approvalMode") != "turbo"
             or detail.get("status") != "ready_to_accept"
@@ -3176,6 +3264,38 @@ class DispatchScheduler:
         if _turbo_dispatch_fenced():
             return
         task_ref = str(detail.get("taskRef") or "")
+        atype = str(detail.get("artifactType") or "code").strip().lower() or "code"
+        if atype in ("consult", "research"):
+            evidence = self._extract_readonly_turbo_evidence(detail)
+            if evidence is None:
+                return
+            exec_roles = {
+                str(c.get("assignedRole") or "").strip().lower()
+                for c in (detail.get("cards") or [])
+                if isinstance(c, dict) and c.get("assignedRole")
+            }
+            declared_caps: dict[str, bool] = {}
+            reg = get_registry()
+            for r_name in exec_roles:
+                ad = reg.get(r_name)
+                if ad is not None and ad.enabled:
+                    for ck, cv in ad.capabilities.to_dict().items():
+                        if cv is True:
+                            declared_caps[ck] = True
+            if _turbo_dispatch_fenced():
+                return
+            try:
+                self.store.record_artifact_acceptance(
+                    task_ref,
+                    project_id=str(detail.get("projectId") or ""),
+                    evidence=evidence,
+                    declared_capabilities=declared_caps,
+                )
+            except Exception:
+                pass
+            return
+        if atype != "code":
+            return
         expected_fp = str(detail.get("diffFingerprint") or "")
         proj = self.store.get_project(detail.get("projectId") or "")
         repo_path = Path(proj["workspace_path"]) if proj and proj.get("workspace_path") else None

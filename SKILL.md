@@ -1,11 +1,11 @@
 # Team Up 派单与协作规范（SKILL）
 
-- **对齐版本**：`v0.8.0`
+- **对齐版本**：`v0.8.1`
 - **单一真相源**：仓库根目录 `SKILL.md`（随版本发布；`teamup --skill` 直接输出本文原文）
 - **适用角色**：外部主控 Agent（通过 `teamup` CLI 调度 Team Up 多端并发执行）
 - **配套门禁**：`src/teamupd/cli_versions.py`（`CLI_MIN_VERSIONS` 最低兼容版本基线 / `CLI_UPGRADE_HINTS` 升级提示）
 
-> 本文只描述当前版本 `v0.8.0` 的稳定派单与协作契约。项目、任务、额度、diff 与审批状态一律以 CLI 返回的 JSON 为准，禁止凭记忆猜测。
+> 本文只描述当前版本 `v0.8.1` 的稳定派单与协作契约。项目、任务、额度、diff 与审批状态一律以 CLI 返回的 JSON 为准，禁止凭记忆猜测。
 
 ## 1. 一行拉取规范（`teamup --skill`）
 
@@ -54,7 +54,7 @@ teamup dispatch --project <PROJECT_ID> --spec-file ./cards.json --approval-mode 
 
 | 策略 | 行为 | 适用场景 |
 | --- | --- | --- |
-| `turbo` | 自动起跑并在全部通过后自动合入；达到 Option A 阈值（≥2 卡 或 ≥3 文件 或 ≥150 行）时自动触发只读对抗评审门禁，阻断或无可用评审端时 fail-closed 暂停合入，交由主控复核 | 边界清晰、验收命令强、风险低的明确小卡 |
+| `turbo` | 自动起跑并在全部通过后自动结单：`code` 卡达到 Option A 阈值（≥2 卡 或 ≥3 文件 或 ≥150 行）时自动触发只读对抗评审门禁，阻断或无可用评审端时 fail-closed 暂停合入；非比稿 `consult`/`research` 只读卡全部非回收通过且满足证据门禁（`research` 须含可核验引用）时自动验收结单，`file`/`controlled_op`、兜底回收、部分通过或缺引用的 `research` 保持 `ready_to_accept` 待人工确认 | 边界清晰、验收命令强、风险低的明确小卡或只读审查 |
 | `auto` | 自动起跑，多卡完成并通过验证后停在 `collect_ready`，由主控检查 diff 后验收 | 常规多卡并行开发（默认常用策略） |
 | `strict` | 批次先停在 `pending_approval`，必须在桌面确认窗人工批准后才起跑 | 高风险、跨权限、范围尚不明确或影响面大的改动 |
 
