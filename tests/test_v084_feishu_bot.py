@@ -310,6 +310,85 @@ class TestFeishuBot(unittest.TestCase):
         svc.stop()
         self.assertTrue(transport.stopped)
 
+    def test_security_hardening_redaction_base_url_dedup_and_bool_rl(self) -> None:
+        # Multi-segment Cookie, JSON keys, env prefix, unclosed PEM & code fence.
+        samples = [
+            ("Cookie: a=1; session=secretval; token2=xyz999", ("secretval", "xyz999")),
+            ('{"appSecret": "myjsonsec1", "cliToken": "myclitok2", "apiKey": "myapikey3"}', ("myjsonsec1", "myclitok2", "myapikey3")),
+            ("TEAMUP_FEISHU_APP_SECRET=envsec456 db_pass=SuperSecret99", ("envsec456", "SuperSecret99")),
+            ("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n", ("MIIEowIBAAKCAQEA",)),
+            ("```py\nsecret = 123\n", ("secret = 123",)),
+        ]
+        for raw, secrets_list in samples:
+            cleaned = sanitize_feishu_text(raw)
+            for sec in secrets_list:
+                self.assertNotIn(sec, cleaned, (raw, cleaned))
+
+        # baseUrl rejects userinfo, plain HTTP, quotes, and non-*.ts.net domains.
+        for bad_url in (
+            "https://user:pass@demo.tail000000.ts.net",
+            "http://demo.tail000000.ts.net",
+            "https://evil.example.com",
+            'https://demo.tail000000.ts.net" onclick=alert(1)',
+        ):
+            c_bad = FeishuBotConfig.from_mapping({"baseUrl": bad_url})
+            self.assertEqual(c_bad.base_url, "", bad_url)
+        c_ok = FeishuBotConfig.from_mapping({"baseUrl": "https://demo.tail000000.ts.net", "rateLimitPerMin": True})
+        self.assertEqual(c_ok.base_url, "https://demo.tail000000.ts.net")
+        self.assertEqual(c_ok.rate_limit_per_min, 20)
+
+        # redacted_status erases raw app_secret inside detail.
+        c_sec = FeishuBotConfig.from_mapping({"appId": "cli_x123456", "appSecret": "baresecretvalue999"})
+        st = c_sec.redacted_status(detail="err with baresecretvalue999")
+        self.assertNotIn("baresecretvalue999", json.dumps(st))
+
+        # Card buttons include unique actionId; empty action_id falls back to hash dedup; failed send does not lock dedup.
+        from teamupd.feishu_bot import build_event_card
+        card = build_event_card({"kind": "approval_required", "taskRef": "T-9", "requestId": "req-9"}, base_url="https://demo.tail000000.ts.net")
+        action_btns = [el for el in card["elements"] if el.get("tag") == "action"][0]["actions"]
+        self.assertTrue(action_btns[0]["value"]["actionId"].startswith("act-"))
+        self.assertNotEqual(action_btns[0]["value"]["actionId"], action_btns[1]["value"]["actionId"])
+
+        calls: list[str] = []
+        fail_first = [True]
+
+        class _FlakyTransport:
+            def start(self, *, on_message=None, on_card_action=None):
+                return True, "ok"
+
+            def stop(self):
+                return None
+
+            def send_card(self, target_id, card, *, receive_id_type="chat_id"):
+                if fail_first[0]:
+                    return False, "network_down"
+                return True, "ok"
+
+            def send_text(self, target_id, text, *, receive_id_type="chat_id"):
+                return True, "ok"
+
+        cfg2 = FeishuBotConfig.from_mapping({
+            "enabled": True,
+            "appId": "cli_1",
+            "appSecret": "sec_1",
+            "allowedOpenIds": ["ou_1"],
+            "allowedChatIds": ["oc_1"],
+        })
+        svc2 = FeishuBotService(cfg2, transport=_FlakyTransport(), callbacks={"approve": lambda tid, actor="": calls.append(tid) or "ok"})
+        r_fail = svc2.handle_teamup_event({"kind": "ready_to_accept", "taskRef": "T-10", "requestId": "r1"})
+        self.assertFalse(r_fail["sent"])
+        fail_first[0] = False
+        r_retry = svc2.handle_teamup_event({"kind": "ready_to_accept", "taskRef": "T-10", "requestId": "r1"})
+        self.assertTrue(r_retry["sent"])
+        r_dup_ev = svc2.handle_teamup_event({"kind": "ready_to_accept", "taskRef": "T-10", "requestId": "r1"})
+        self.assertTrue(r_dup_ev["deduplicated"])
+
+        r_c1 = svc2.handle_card_action({"open_id": "ou_1", "chat_id": "oc_1", "action": "approve", "target_id": "T-10"})
+        r_c2 = svc2.handle_card_action({"open_id": "ou_1", "chat_id": "oc_1", "action": "approve", "target_id": "T-10"})
+        self.assertTrue(r_c1["accepted"])
+        self.assertTrue(r_c2["deduplicated"])
+        self.assertEqual(calls, ["T-10"])
+
 
 if __name__ == "__main__":
     unittest.main()

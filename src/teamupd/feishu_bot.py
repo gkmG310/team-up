@@ -13,15 +13,18 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import hashlib
 import importlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import tempfile
 import threading
 import time
 from typing import Any, Protocol, runtime_checkable
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 try:
     from trisession.readable_diff import redact_secrets_only as _external_redact_secrets
@@ -59,20 +62,25 @@ _PEM_BLOCK_RE = re.compile(
 )
 _PEM_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\n]*", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
+_CODE_FENCE_UNCLOSED_RE = re.compile(r"```[\s\S]*$")
 _TOKEN_PREFIX_RE = re.compile(
     r"(?i)\b(?:sk-(?:ant-|proj-|live-|test-)?[a-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|"
     r"gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
     r"cli_[A-Za-z0-9_-]{8,})\b"
 )
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)\b(authorization|cookie|set-cookie)\s*[:=]\s*(?:bearer\s+)?[^\s;,\"']+(?:\s+[^\s;,\"']+)?"
+    r"(?im)\b(cookie|set-cookie)\s*[:=][^\r\n]*"
+)
+_AUTH_BEARER_HEADER_RE = re.compile(
+    r"(?i)\b(authorization)\s*[:=]\s*(?:bearer\s+)?[^\s;,\"']+"
 )
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
 _KV_SECRET_RE = re.compile(
-    r"(?i)\b(api[_-]?key|app[_-]?secret|cli[_-]?token|access[_-]?token|refresh[_-]?token|"
-    r"auth[_-]?token|session[_-]?token|secret[_-]?key|private[_-]?key|password|passwd|cookie|token)"
-    r"\s*[:=]\s*['\"]?[^\s,'\";}]+['\"]?"
+    r"(?i)([A-Za-z0-9_.-]*(?:api[_-]?key|app[_-]?secret|cli[_-]?token|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|session[_-]?token|secret[_-]?key|private[_-]?key|password|passwd|pass|cookie|session|token))"
+    r"['\"]?\s*[:=]\s*['\"]?[^\s,'\";}]+['\"]?"
 )
+_TS_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.ts\.net$")
 _MENTION_PREFIX_RE = re.compile(r"^(?:@_user_\d+\s+|@\S+\s+)+")
 
 
@@ -93,8 +101,19 @@ def _normalize_base_url(raw: Any) -> str:
     val = str(raw or "").strip().rstrip("/")
     if not val:
         return ""
-    lower = val.lower()
-    if not (lower.startswith("https://") or lower.startswith("http://")):
+    if any(ch in val for ch in (" ", "\t", "\r", "\n", '"', "'", "<", ">", "\x00")):
+        return ""
+    parsed = urlsplit(val)
+    if parsed.scheme.lower() != "https":
+        return ""
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return ""
+    hostname = (parsed.hostname or "").lower()
+    if not hostname or not _TS_HOST_RE.fullmatch(hostname):
+        return ""
+    try:
+        _ = parsed.port
+    except ValueError:
         return ""
     return val
 
@@ -105,7 +124,10 @@ def sanitize_feishu_text(text: Any, *, max_len: int = 240, first_line_only: bool
     if not s:
         return ""
     s = _CODE_FENCE_RE.sub("[CODE_OMITTED]", s)
+    s = _CODE_FENCE_UNCLOSED_RE.sub("[CODE_OMITTED]", s)
     s = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", s)
+    # Redact unclosed PEM base64 body from BEGIN marker to end of string before header-only strip.
+    s = re.sub(r"(?i)-----BEGIN [A-Z0-9 ]*[\s\S]*$", "[REDACTED_PRIVATE_KEY]", s)
     s = _PEM_HEADER_RE.sub("[REDACTED_PRIVATE_KEY]", s)
     if callable(_external_redact_secrets):
         try:
@@ -113,6 +135,7 @@ def sanitize_feishu_text(text: Any, *, max_len: int = 240, first_line_only: bool
         except Exception:
             pass
     s = _AUTH_HEADER_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", s)
+    s = _AUTH_BEARER_HEADER_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", s)
     s = _BEARER_RE.sub("Bearer [REDACTED]", s)
     s = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", s)
     s = _TOKEN_PREFIX_RE.sub("[REDACTED_TOKEN]", s)
@@ -156,10 +179,13 @@ class FeishuBotConfig:
         allowed_chat_ids = _clean_str_tuple(src.get("allowedChatIds") or src.get("allowed_chat_ids"))
         base_url = _normalize_base_url(src.get("baseUrl") or src.get("base_url") or "")
         raw_rl = src.get("rateLimitPerMin", src.get("rate_limit_per_min", 20))
-        try:
-            rl = int(raw_rl)
-        except (TypeError, ValueError):
+        if isinstance(raw_rl, bool):
             rl = 20
+        else:
+            try:
+                rl = int(raw_rl)
+            except (TypeError, ValueError):
+                rl = 20
         rl = max(1, min(600, rl))
         return cls(
             enabled=enabled,
@@ -193,14 +219,22 @@ class FeishuBotConfig:
         root = Path(data_root)
         root.mkdir(parents=True, exist_ok=True)
         cfg_path = root / "feishu_bot.json"
-        payload = self.to_dict(include_secret=True)
-        tmp_path = root / f".feishu_bot.{os.getpid()}.tmp"
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        payload = json.dumps(self.to_dict(include_secret=True), ensure_ascii=False, indent=2).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=".feishu_bot.", suffix=".tmp", dir=str(root))
         try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp_path, cfg_path)
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "wb") as fp:
+                fp.write(payload)
+            os.replace(tmp_name, cfg_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         return cfg_path
 
     def to_dict(self, *, include_secret: bool = False) -> dict[str, Any]:
@@ -233,10 +267,13 @@ class FeishuBotConfig:
                 if len(self.app_id) > 6
                 else "***"
             )
+        safe_detail = str(detail or "")
+        if self.app_secret:
+            safe_detail = safe_detail.replace(self.app_secret, "[REDACTED]")
         return {
             "enabled": self.enabled,
             "state": str(state or "stopped"),
-            "detail": sanitize_feishu_text(detail, max_len=200),
+            "detail": sanitize_feishu_text(safe_detail, max_len=200),
             "configured": self.has_credentials,
             "hasAppId": bool(self.app_id),
             "hasAppSecret": bool(self.app_secret),
@@ -368,8 +405,8 @@ class LarkOapiTransport:
             return
         try:
             ws.start()
-        except Exception:
-            pass
+        except Exception as exc:
+            self._last_error = f"ws_loop_failed:{type(exc).__name__}"
 
     def stop(self) -> None:
         with self._lock:
@@ -572,6 +609,7 @@ def build_event_card(
             "type": "primary",
             "value": {
                 "action": "approve",
+                "actionId": f"act-{secrets.token_hex(8)}",
                 "targetId": target_id,
                 "taskRef": task_ref,
                 "eventKind": kind,
@@ -583,6 +621,7 @@ def build_event_card(
             "type": "danger",
             "value": {
                 "action": "reject",
+                "actionId": f"act-{secrets.token_hex(8)}",
                 "targetId": target_id,
                 "taskRef": task_ref,
                 "eventKind": kind,
@@ -742,9 +781,18 @@ class FeishuBotService:
     def _allow_rate_limit(self, actor_key: str) -> bool:
         now = self._clock()
         limit = self._config.rate_limit_per_min
+        cutoff = now - 60.0
         with self._lock:
+            stale_keys = [
+                k for k, dq in self._rate_windows.items()
+                if not dq or dq[-1] <= cutoff
+            ]
+            for k in stale_keys:
+                self._rate_windows.pop(k, None)
+            if len(self._rate_windows) >= _MAX_DEDUP_ENTRIES and actor_key not in self._rate_windows:
+                oldest_key = next(iter(self._rate_windows))
+                self._rate_windows.pop(oldest_key, None)
             q = self._rate_windows.setdefault(actor_key, deque())
-            cutoff = now - 60.0
             while q and q[0] <= cutoff:
                 q.popleft()
             if len(q) >= limit:
@@ -780,13 +828,14 @@ class FeishuBotService:
             or ""
         ).strip()
         dedup_key = (kind, task_ref, attempt_or_req)
-        if not self._remember_event_key(dedup_key):
-            return {
-                "ok": True,
-                "sent": False,
-                "deduplicated": True,
-                "dedupKey": list(dedup_key),
-            }
+        with self._lock:
+            if dedup_key in self._event_dedup:
+                return {
+                    "ok": True,
+                    "sent": False,
+                    "deduplicated": True,
+                    "dedupKey": list(dedup_key),
+                }
 
         card = build_event_card(event, base_url=self._config.base_url)
         deliveries: list[dict[str, Any]] = []
@@ -799,6 +848,8 @@ class FeishuBotService:
             deliveries.append({"receiveIdType": recv_type, "targetId": target_id, "ok": ok, "reason": reason})
             if ok:
                 any_sent = True
+        if any_sent:
+            self._remember_event_key(dedup_key)
         return {
             "ok": any_sent,
             "sent": any_sent,
@@ -843,14 +894,19 @@ class FeishuBotService:
             return {"ok": False, "accepted": False, "reason": "unauthorized"}
 
         event_id = str(payload.get("event_id") or payload.get("eventId") or payload.get("message_id") or "").strip()
-        if event_id and not self._remember_action_id(f"msg:{event_id}"):
+        actor_key = open_id or chat_id
+        raw_text = str(payload.get("text") or "")
+        if not event_id:
+            fallback_digest = hashlib.sha256(f"msg:{actor_key}:{raw_text}".encode("utf-8")).hexdigest()[:24]
+            if not self._remember_action_id(f"msg-fb:{fallback_digest}"):
+                return {"ok": True, "accepted": False, "deduplicated": True, "reason": "duplicate_event"}
+        elif not self._remember_action_id(f"msg:{event_id}"):
             return {"ok": True, "accepted": False, "deduplicated": True, "reason": "duplicate_event"}
 
-        actor_key = open_id or chat_id
         if not self._allow_rate_limit(actor_key):
             return {"ok": False, "accepted": False, "reason": "rate_limited"}
 
-        parsed = parse_command(str(payload.get("text") or ""))
+        parsed = parse_command(raw_text)
         if parsed is None:
             return {"ok": True, "accepted": False, "reason": "not_a_command"}
         cmd = str(parsed.get("command") or "")
@@ -893,6 +949,9 @@ class FeishuBotService:
         if not self.is_authorized(open_id=open_id, chat_id=chat_id):
             return {"ok": False, "accepted": False, "reason": "unauthorized"}
 
+        action = str(payload.get("action") or "").strip().lower()
+        target_id = str(payload.get("target_id") or payload.get("targetId") or "").strip()
+        actor_key = open_id or chat_id
         action_id = str(
             payload.get("action_id")
             or payload.get("actionId")
@@ -900,15 +959,16 @@ class FeishuBotService:
             or payload.get("eventId")
             or ""
         ).strip()
-        if action_id and not self._remember_action_id(f"card:{action_id}"):
+        if not action_id:
+            fb_card = hashlib.sha256(f"card:{actor_key}:{action}:{target_id}".encode("utf-8")).hexdigest()[:24]
+            if not self._remember_action_id(f"card-fb:{fb_card}"):
+                return {"ok": True, "accepted": False, "deduplicated": True, "reason": "duplicate_action"}
+        elif not self._remember_action_id(f"card:{action_id}"):
             return {"ok": True, "accepted": False, "deduplicated": True, "reason": "duplicate_action"}
 
-        actor_key = open_id or chat_id
         if not self._allow_rate_limit(actor_key):
             return {"ok": False, "accepted": False, "reason": "rate_limited"}
 
-        action = str(payload.get("action") or "").strip().lower()
-        target_id = str(payload.get("target_id") or payload.get("targetId") or "").strip()
         if action not in ("approve", "reject") or not target_id:
             return {"ok": False, "accepted": False, "reason": "invalid_card_action"}
 
