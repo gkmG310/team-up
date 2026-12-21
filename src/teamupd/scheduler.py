@@ -22,7 +22,7 @@ import time
 from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 
-from trisession.headless_job import JobDrainUnverified
+from trisession.headless_job import JobDrainUnverified, JobLaunchUnstarted
 from trisession.readable_diff import redact_secrets_only
 
 from .adapters import get_registry
@@ -388,9 +388,15 @@ def _drain_orphaned_dispatch_process_core(item: dict[str, Any]) -> tuple[bool, l
 
         if not cleanup_isolated_container(str(proc_meta["containerName"])):
             return False, []
+    if meta_state == "cleanup_pending" and not (proc_meta.get("isolated") and proc_meta.get("containerName")):
+        # Incomplete cleanup_pending record without container identity: fail closed.
+        return False, []
     if meta_state == "launching" and pid_int is None and pgid_int is None:
         # Subprocess launch was initiated, but PID/PGID registration never completed:
         # fail closed so recovery never resumes concurrent writes over an unknown live child.
+        return False, []
+    if proc_meta.get("procDrainUnverified") and pid_int is None and pgid_int is None:
+        # Host child process drain failed before PID/PGID registration: fail closed.
         return False, []
     if meta_state == "drained" and pid_int is None and pgid_int is None:
         return True, []
@@ -403,6 +409,9 @@ def _drain_orphaned_dispatch_process_core(item: dict[str, Any]) -> tuple[bool, l
         if pid_int is not None and _is_pid_alive(pid_int):
             proc_ok = terminate_pids([pid_int])
             killed = [pid_int]
+        if proc_meta.get("procDrainUnverified") is True:
+            # Windows Job Object drain failure cannot be disproven by checking direct parent PID alone.
+            return False, killed
         if proc_meta.get("isolated") and proc_meta.get("containerName"):
             from .docker_verify import cleanup_isolated_container
 
@@ -1854,7 +1863,9 @@ class DispatchScheduler:
                         k: v for k, v in meta.items()
                         if k not in ("transmittedPrompt", "transmittedMentionIds")
                     }
-                    clear_ids = m_state in ("launching", "drained")
+                    clear_ids = m_state in ("launching", "drained") or (
+                        m_state == "cleanup_pending" and not clean_meta.get("procDrainUnverified")
+                    )
                     self.store.mark_dispatch_runtime(
                         dispatch_id,
                         pid=None if clear_ids else clean_meta.get("pid"),
@@ -2307,7 +2318,9 @@ class DispatchScheduler:
                         k: v for k, v in meta.items()
                         if k not in ("transmittedPrompt", "transmittedMentionIds")
                     }
-                    clear_ids = m_state in ("launching", "drained")
+                    clear_ids = m_state in ("launching", "drained") or (
+                        m_state == "cleanup_pending" and not clean_meta.get("procDrainUnverified")
+                    )
                     self.store.mark_dispatch_runtime(
                         dispatch_id,
                         pid=None if clear_ids else clean_meta.get("pid"),
@@ -2350,12 +2363,29 @@ class DispatchScheduler:
                                 },
                             )
                         v_kwargs["isolated"] = True
-                    return self.runtime.run_verification(
-                        handle,
-                        job["verifyCommands"],
-                        job["verifyPythonPath"],
-                        **v_kwargs,
-                    )
+                    try:
+                        return self.runtime.run_verification(
+                            handle,
+                            job["verifyCommands"],
+                            job["verifyPythonPath"],
+                            **v_kwargs,
+                        )
+                    except JobLaunchUnstarted as exc:
+                        if need_isolated:
+                            from .runtime import VerifyResult
+
+                            return VerifyResult(
+                                ok=False,
+                                passed_count=0,
+                                total_count=len(job.get("verifyCommands") or []),
+                                reason_code="isolated_verify_unavailable",
+                                failure={
+                                    "checkName": "isolated-docker-launch",
+                                    "exitCode": -1,
+                                    "outputPreview": redact_secrets_only(f"isolated docker launch unstarted: {exc}")[:1200],
+                                },
+                            )
+                        raise
 
                 runner_kwargs: dict[str, Any] = {
                     "workspace": handle.worktree_dir,
@@ -2549,6 +2579,23 @@ class DispatchScheduler:
                         )
                         salvage_verify = _run_verify_tracked()
                         last_verify = salvage_verify
+                        if (
+                            salvage_verify.reason_code == "orphan_process_drain_unverified"
+                            or self.store.is_dispatch_drain_held(dispatch_id)
+                        ):
+                            keep_worktree_mounts_detached = True
+                            self._finish_dispatch(
+                                dispatch_id,
+                                passed=False,
+                                reason_code="orphan_process_drain_unverified",
+                                exit_code=outcome.exit_code,
+                                session_id=session_id,
+                                actual_model=outcome.actual_model,
+                                summary=self._best_summary(outcome),
+                                verify_failure=salvage_verify.failure,
+                                stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                            )
+                            return
                         if salvage_verify.ok:
                             salvaged = True
                             salvage_origin_rc = out_rc
@@ -2561,6 +2608,7 @@ class DispatchScheduler:
                                 "task_cancelled",
                                 "verify_hook_config_invalid",
                                 "isolated_verify_unavailable",
+                                "orphan_process_drain_unverified",
                             )
                             else (out_rc or "headless_timed_out")
                         )
@@ -2653,6 +2701,23 @@ class DispatchScheduler:
                 )
                 verify_res = _run_verify_tracked()
                 last_verify = verify_res
+                if (
+                    verify_res.reason_code == "orphan_process_drain_unverified"
+                    or self.store.is_dispatch_drain_held(dispatch_id)
+                ):
+                    keep_worktree_mounts_detached = True
+                    self._finish_dispatch(
+                        dispatch_id,
+                        passed=False,
+                        reason_code="orphan_process_drain_unverified",
+                        exit_code=outcome.exit_code,
+                        session_id=session_id,
+                        actual_model=outcome.actual_model,
+                        summary=self._best_summary(outcome),
+                        verify_failure=verify_res.failure,
+                        stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                    )
+                    return
                 if verify_res.ok:
                     break
                 if (
@@ -3064,6 +3129,11 @@ class DispatchScheduler:
                     _incident_message=f"调度内部异常: {exc}",
                 )
         finally:
+            try:
+                if self.store.is_dispatch_drain_held(dispatch_id):
+                    keep_worktree_mounts_detached = True
+            except Exception:
+                keep_worktree_mounts_detached = True
             if handle is not None and not keep_worktree_mounts_detached:
                 try:
                     self.runtime.detach_mounts(handle)

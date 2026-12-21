@@ -27,7 +27,7 @@ import time
 from typing import Any, Callable
 import uuid
 
-from trisession.headless_job import JobLaunchUnstarted, run_headless_process
+from trisession.headless_job import JobDrainUnverified, JobLaunchUnstarted, run_headless_process
 from trisession.readable_diff import redact_secrets_only
 
 from .env_sync import windows_no_window_kwargs
@@ -644,10 +644,33 @@ def run_isolated_docker_verification(
                         break
                     except Exception as exc:
                         last_v_err = exc
-                        if getattr(exc, "code", "") == "dispatch_already_cancelled":
+                        if getattr(exc, "code", "") in (
+                            "dispatch_already_cancelled",
+                            "orphan_process_drain_unverified",
+                        ):
                             break
                         time.sleep(0.05)
                 if not v_launch_saved:
+                    err_code = str(getattr(last_v_err, "code", "") or "")
+                    if err_code == "orphan_process_drain_unverified":
+                        return VerifyResult(
+                            ok=False,
+                            passed_count=passed,
+                            total_count=len(commands),
+                            reason_code="orphan_process_drain_unverified",
+                            failure={
+                                "checkName": name,
+                                "exitCode": -1,
+                                "outputPreview": redact_secrets_only(str(last_v_err))[:1200],
+                            },
+                        )
+                    if err_code == "dispatch_already_cancelled":
+                        return VerifyResult(
+                            ok=False,
+                            passed_count=passed,
+                            total_count=len(commands),
+                            reason_code="task_cancelled",
+                        )
                     return VerifyResult(
                         ok=False,
                         passed_count=passed,
@@ -685,6 +708,9 @@ def run_isolated_docker_verification(
                 except Exception:
                     pass
 
+            res: Any = None
+            drain_exc: JobDrainUnverified | None = None
+            run_exc: BaseException | None = None
             container_started = False
             container_unstarted_infra = False
             cleanup_ok = True
@@ -700,7 +726,7 @@ def run_isolated_docker_verification(
                     on_progress=_verify_progress if on_proc_meta is not None else None,
                     cancelled=cancel_check,
                 )
-            except JobLaunchUnstarted:
+            except JobLaunchUnstarted as exc:
                 container_started = False
                 if on_proc_meta is not None:
                     try:
@@ -714,51 +740,96 @@ def run_isolated_docker_verification(
                         })
                     except Exception:
                         pass
-                raise
+                return VerifyResult(
+                    ok=False,
+                    passed_count=passed,
+                    total_count=len(commands),
+                    reason_code="isolated_verify_unavailable",
+                    failure={
+                        "checkName": name,
+                        "exitCode": -1,
+                        "outputPreview": redact_secrets_only(f"isolated docker launch unstarted: {exc}")[:1200],
+                    },
+                )
+            except JobDrainUnverified as exc:
+                drain_exc = exc
+            except BaseException as exc:
+                run_exc = exc
             finally:
                 if container_started:
-                    # Inspect launch evidence before force-removing the container (for P1-4).
+                    cleanup_ok = False
                     try:
-                        if "res" in locals() and res.status == "exited" and res.exit_code == 125:
-                            cid_text = (
-                                cidfile_path.read_text(encoding="utf-8", errors="ignore").strip()
-                                if cidfile_path.is_file() else ""
-                            )
-                            if not cid_text:
-                                container_unstarted_infra = True
-                            else:
-                                insp = subprocess.run(
-                                    [docker_exe, "inspect", "--format", "{{.State.StartedAt}}", container_name],
-                                    capture_output=True,
-                                    text=True,
-                                    encoding="utf-8",
-                                    errors="replace",
-                                    timeout=5.0,
-                                    env=host_env,
-                                    **windows_no_window_kwargs(),
+                        # Inspect launch evidence before force-removing the container (for P1-4).
+                        try:
+                            if res is not None and res.status == "exited" and res.exit_code == 125:
+                                cid_text = (
+                                    cidfile_path.read_text(encoding="utf-8", errors="ignore").strip()
+                                    if cidfile_path.is_file() else ""
                                 )
-                                started_at = (insp.stdout or "").strip()
-                                if insp.returncode == 0 and (not started_at or started_at.startswith("0001-01-01")):
+                                if not cid_text:
                                     container_unstarted_infra = True
-                    except Exception:
-                        pass
-                    cleanup_ok = _force_remove_container(docker_exe, container_name, host_env)
+                                else:
+                                    insp = subprocess.run(
+                                        [docker_exe, "inspect", "--format", "{{.State.StartedAt}}", container_name],
+                                        capture_output=True,
+                                        text=True,
+                                        encoding="utf-8",
+                                        errors="replace",
+                                        timeout=5.0,
+                                        env=host_env,
+                                        **windows_no_window_kwargs(),
+                                    )
+                                    started_at = (insp.stdout or "").strip()
+                                    if insp.returncode == 0 and (not started_at or started_at.startswith("0001-01-01")):
+                                        container_unstarted_infra = True
+                        except Exception:
+                            pass
+                        try:
+                            cleanup_ok = _force_remove_container(docker_exe, container_name, host_env)
+                        except Exception:
+                            cleanup_ok = False
+                    finally:
+                        drain_unverified = (not cleanup_ok) or (drain_exc is not None)
+                        if drain_unverified:
+                            keep_snap_root = True
+                            if on_proc_meta is not None:
+                                pending_meta: dict[str, Any] = {
+                                    "state": "cleanup_pending",
+                                    "drainHeld": True,
+                                    "runToken": run_token,
+                                    "workspace": str(snap_root),
+                                    "phase": "verify",
+                                    "checkName": name,
+                                    "isolated": True,
+                                    "containerName": container_name,
+                                }
+                                if drain_exc is not None:
+                                    pending_meta["procDrainUnverified"] = True
+                                try:
+                                    on_proc_meta(pending_meta)
+                                except Exception:
+                                    pass
+                        elif on_proc_meta is not None:
+                            try:
+                                on_proc_meta({
+                                    "state": "drained",
+                                    "runToken": run_token,
+                                    "workspace": str(snap_root),
+                                    "phase": "verify",
+                                    "checkName": name,
+                                    "isolated": True,
+                                })
+                            except Exception:
+                                pass
 
+            if drain_exc is not None:
+                raise drain_exc
             if not cleanup_ok:
-                keep_snap_root = True
-                if on_proc_meta is not None:
-                    try:
-                        on_proc_meta({
-                            "state": "cleanup_pending",
-                            "runToken": run_token,
-                            "workspace": str(snap_root),
-                            "phase": "verify",
-                            "checkName": name,
-                            "isolated": True,
-                            "containerName": container_name,
-                        })
-                    except Exception:
-                        pass
+                if run_exc is not None:
+                    raise JobDrainUnverified(
+                        f"unable to confirm removal of isolated container {container_name} "
+                        f"after {type(run_exc).__name__}: {run_exc}"
+                    ) from run_exc
                 return VerifyResult(
                     ok=False,
                     passed_count=passed,
@@ -766,23 +837,12 @@ def run_isolated_docker_verification(
                     reason_code="orphan_process_drain_unverified",
                     failure={
                         "checkName": name,
-                        "exitCode": res.exit_code if res.status == "exited" else None,
+                        "exitCode": res.exit_code if (res is not None and res.status == "exited") else None,
                         "outputPreview": f"unable to confirm removal of isolated container {container_name}",
                     },
                 )
-
-            if on_proc_meta is not None:
-                try:
-                    on_proc_meta({
-                        "state": "drained",
-                        "runToken": run_token,
-                        "workspace": str(snap_root),
-                        "phase": "verify",
-                        "checkName": name,
-                        "isolated": True,
-                    })
-                except Exception:
-                    pass
+            if run_exc is not None:
+                raise run_exc
 
             combined = ((res.stdout or b"") + b"\n" + (res.stderr or b"")).decode("utf-8", errors="replace").strip()
             preview = redact_secrets_only(combined[-16384:])[-1200:] if combined else ""

@@ -76,7 +76,7 @@ _ASSIGN_START_RE = re.compile(
     re.IGNORECASE,
 )
 _URL_USERINFO_RE = re.compile(
-    r'(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)([^\s:/@"\'<>]+):([^\s/@"\'<>]+)@'
+    r'([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)([^\s:/@"\'<>]+):([^\s/@"\'<>]+)@'
 )
 _URL_QUERY_SECRET_RE = re.compile(
     rf'([?&](?:key|[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Za-z0-9_-]+[_-]key)=)'

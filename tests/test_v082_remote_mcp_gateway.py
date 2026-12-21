@@ -1658,5 +1658,690 @@ class RemoteMcpR2CodexRegressionTests(unittest.TestCase):
             self.assertTrue(ok_sub.get("settled"))
 
 
+class RemoteMcpR3CodexRegressionTests(unittest.TestCase):
+    @staticmethod
+    def _dispatch_row(harness: _Harness, dispatch_id: str):
+        with harness.app.store._read() as conn:
+            return conn.execute("SELECT * FROM dispatches WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+
+    def test_r3_p1_1_cleanup_pending_holds_lock_across_submit_and_manual_verify_and_unlocks_once(self) -> None:
+        import shutil
+        from unittest import mock
+
+        from teamupd import docker_verify
+        from teamupd.store import StoreError
+        from trisession.headless_job import HeadlessProcessResult
+
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+        fake_ok_res = HeadlessProcessResult("exited", 0, b"ok\n", b"")
+
+        for entry_mode in ("submit", "manual_verify"):
+            kept_snap: Path | None = None
+            with self.subTest(entry_mode=entry_mode), _Harness() as harness:
+                (harness.repo / "src").mkdir(exist_ok=True)
+                (harness.repo / "src" / "p11.py").write_text("x = 1\n", encoding="utf-8")
+                harness.base_commit = _git_commit_repo(harness.repo, "seed p11.py", "src/p11.py")
+                created = harness.create_run(
+                    role="geminiweb",
+                    artifact_type="code",
+                    paths=["src/p11.py"],
+                    verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+                )
+                task_ref = str(created.get("taskRef") or created.get("task_ref") or "")
+                if not task_ref:
+                    with harness.app.store._read() as conn:
+                        task_ref = str(conn.execute("SELECT task_ref FROM runs ORDER BY rowid DESC LIMIT 1").fetchone()["task_ref"])
+                cl = harness.app.mcp_leases.claim_next("geminiweb")
+                did = cl["card"]["dispatchId"]
+                card_id = cl["card"]["cardId"]
+                harness.app.mcp_leases.edit_workspace_file(did, role="geminiweb", path="src/p11.py", mode="write", content="x = 2\n")
+
+                run_calls = {"n": 0}
+
+                def _fake_run(*_a, **_kw):
+                    run_calls["n"] += 1
+                    return fake_ok_res
+
+                with (
+                    mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                    mock.patch("teamupd.docker_verify.run_headless_process", side_effect=_fake_run),
+                    mock.patch("teamupd.docker_verify._force_remove_container", return_value=False),
+                ):
+                    if entry_mode == "submit":
+                        res1 = harness.app.mcp_leases.submit(did, role="geminiweb", summary="first", passed=True)
+                        self.assertFalse(res1.get("accepted"))
+                        self.assertFalse(res1.get("retryInPlace"))
+                        self.assertEqual(res1.get("reasonCode"), "orphan_process_drain_unverified")
+                        self.assertTrue(res1.get("settled"))
+                    else:
+                        with self.assertRaises(StoreError) as ctx_mv:
+                            harness.app.mcp_leases.run_workspace_verify(did, role="geminiweb")
+                        self.assertEqual(ctx_mv.exception.status, 409)
+                        self.assertEqual(ctx_mv.exception.code, "orphan_process_drain_unverified")
+
+                self.assertEqual(run_calls["n"], 1)
+                self.assertNotIn(did, harness.app.mcp_leases._leases)
+                row1 = self._dispatch_row(harness, did)
+                self.assertEqual(row1["status"], "failed")
+                self.assertEqual(row1["reason_code"], "orphan_process_drain_unverified")
+                self.assertTrue(harness.app.store._is_dispatch_drain_held(row1))
+                self.assertTrue(harness.app.store.is_dispatch_drain_held(did))
+                meta1 = json.loads(row1["proc_meta_json"])
+                self.assertEqual(meta1["state"], "cleanup_pending")
+                self.assertTrue(meta1["drainHeld"])
+                orig_container = meta1["containerName"]
+                kept_snap = Path(meta1["workspace"])
+                self.assertTrue(kept_snap.is_dir())
+
+                try:
+                    # 2nd submit / verify / retry MUST NOT run another verification or overwrite containerName.
+                    with (
+                        mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                        mock.patch("teamupd.docker_verify.run_headless_process", side_effect=_fake_run),
+                        mock.patch("teamupd.docker_verify._force_remove_container", return_value=False),
+                    ):
+                        with self.assertRaises(StoreError) as ctx_s2:
+                            harness.app.mcp_leases.submit(did, role="geminiweb", summary="second", passed=True)
+                        self.assertEqual(ctx_s2.exception.code, "mcp_lease_not_found")
+                        with self.assertRaises(StoreError) as ctx_v2:
+                            harness.app.mcp_leases.run_workspace_verify(did, role="geminiweb")
+                        self.assertEqual(ctx_v2.exception.code, "mcp_lease_not_found")
+                        with self.assertRaises(StoreError) as ctx_r:
+                            harness.app.store.retry_card(
+                                task_ref,
+                                card_id=card_id,
+                                drain_orphan=lambda _item: (False, []),
+                            )
+                        self.assertEqual(ctx_r.exception.code, "orphan_process_drain_unverified")
+                    self.assertEqual(run_calls["n"], 1)
+
+                    # Store-level guards block launching a new verify or settling as passed while drain-held.
+                    with harness.app.store._tx() as (conn, _):
+                        conn.execute("UPDATE dispatches SET status = 'verifying' WHERE dispatch_id = ?", (did,))
+                    with self.assertRaises(StoreError) as ctx_launch:
+                        harness.app.store.mark_dispatch_runtime(
+                            did,
+                            proc_meta={"state": "launching", "containerName": "teamup-verify-9999999999999999"},
+                        )
+                    self.assertEqual(ctx_launch.exception.code, "orphan_process_drain_unverified")
+                    with self.assertRaises(StoreError) as ctx_pass:
+                        harness.app.store.finish_dispatch(did, passed=True, reason_code="completed")
+                    self.assertEqual(ctx_pass.exception.code, "orphan_process_drain_unverified")
+                    with harness.app.store._tx() as (conn, _):
+                        conn.execute("UPDATE dispatches SET status = 'failed' WHERE dispatch_id = ?", (did,))
+                    row_still = self._dispatch_row(harness, did)
+                    self.assertEqual(json.loads(row_still["proc_meta_json"])["containerName"], orig_container)
+
+                    # Same-generation recovery unlocks ONCE and removes snapshot.
+                    cleanup_calls = {"n": 0}
+
+                    def _fake_cleanup(name: str) -> bool:
+                        cleanup_calls["n"] += 1
+                        return name == orig_container
+
+                    from teamupd.scheduler import drain_orphaned_dispatch_process
+
+                    with mock.patch("teamupd.docker_verify.cleanup_isolated_container", side_effect=_fake_cleanup):
+                        if entry_mode == "submit":
+                            ok_d, unv = harness.app.store.drain_dispatches([did], drain_orphan=drain_orphaned_dispatch_process)
+                            self.assertTrue(ok_d)
+                            self.assertEqual(unv, [])
+                            ok_d2, _ = harness.app.store.drain_dispatches([did], drain_orphan=drain_orphaned_dispatch_process)
+                            self.assertTrue(ok_d2)
+                        else:
+                            rec1, _ = harness.app.store.recover_orphaned_dispatches(drain_orphan=drain_orphaned_dispatch_process)
+                            self.assertGreaterEqual(rec1, 1)
+                            rec2, _ = harness.app.store.recover_orphaned_dispatches(drain_orphan=drain_orphaned_dispatch_process)
+                            self.assertEqual(rec2, 0)
+                    self.assertEqual(cleanup_calls["n"], 1)
+                    self.assertFalse(kept_snap.exists())
+                    row_done = self._dispatch_row(harness, did)
+                    self.assertFalse(harness.app.store._is_dispatch_drain_held(row_done))
+                    meta_done = json.loads(row_done["proc_meta_json"])
+                    self.assertEqual(meta_done["state"], "drained")
+                    self.assertFalse(meta_done["drainHeld"])
+                finally:
+                    if kept_snap is not None and kept_snap.exists():
+                        shutil.rmtree(kept_snap, ignore_errors=True)
+
+    def test_r3_p1_2_job_drain_unverified_preserves_snap_hold_and_scheduler_reason(self) -> None:
+        import shutil
+        from unittest import mock
+
+        from teamupd.scheduler import drain_orphaned_dispatch_process
+        from teamupd.store import StoreError
+        from trisession.headless_job import JobDrainUnverified
+
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+
+        # A) submit with JobDrainUnverified (no PID) + _force_remove_container -> False.
+        kept_snap_a: Path | None = None
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "p12a.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed p12a.py", "src/p12a.py")
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/p12a.py"],
+                verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+            )
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+            harness.app.mcp_leases.edit_workspace_file(did, role="geminiweb", path="src/p12a.py", mode="write", content="x = 2\n")
+            with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch("teamupd.docker_verify.run_headless_process", side_effect=JobDrainUnverified("proc drain unknown")),
+                mock.patch("teamupd.docker_verify._force_remove_container", return_value=False),
+            ):
+                res = harness.app.mcp_leases.submit(did, role="geminiweb", summary="drain exc", passed=True)
+            self.assertFalse(res.get("accepted"))
+            self.assertFalse(res.get("retryInPlace"))
+            self.assertEqual(res.get("reasonCode"), "orphan_process_drain_unverified")
+            row = self._dispatch_row(harness, did)
+            self.assertTrue(harness.app.store._is_dispatch_drain_held(row))
+            meta = json.loads(row["proc_meta_json"])
+            self.assertEqual(meta["state"], "cleanup_pending")
+            self.assertTrue(meta["drainHeld"])
+            self.assertTrue(meta["procDrainUnverified"])
+            kept_snap_a = Path(meta["workspace"])
+            self.assertTrue(kept_snap_a.is_dir())
+            try:
+                # Even if container is later absent, no-PID procDrainUnverified MUST stay fail-closed.
+                with mock.patch("teamupd.docker_verify.cleanup_isolated_container", return_value=True):
+                    drained, _ = drain_orphaned_dispatch_process({"pid": None, "pgid": None, "procMeta": meta})
+                    self.assertFalse(drained)
+                    self.assertTrue(kept_snap_a.is_dir())
+            finally:
+                if kept_snap_a is not None and kept_snap_a.exists():
+                    shutil.rmtree(kept_snap_a, ignore_errors=True)
+
+        # B) run_workspace_verify with registered PID + JobDrainUnverified + _force_remove_container -> True.
+        kept_snap_b: Path | None = None
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "p12b.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed p12b.py", "src/p12b.py")
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/p12b.py"],
+                verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+            )
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+
+            def _run_with_pid(_argv, _cwd, on_progress=None, **_kw):
+                if on_progress is not None:
+                    on_progress({"pid": 424242, "pgid": 424242, "runToken": "tok-p12b"})
+                raise JobDrainUnverified("pid 424242 still alive")
+
+            with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch("teamupd.docker_verify.run_headless_process", side_effect=_run_with_pid),
+                mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+            ):
+                with self.assertRaises(StoreError) as ctx:
+                    harness.app.mcp_leases.run_workspace_verify(did, role="geminiweb")
+                self.assertEqual(ctx.exception.status, 409)
+                self.assertEqual(ctx.exception.code, "orphan_process_drain_unverified")
+            row_b = self._dispatch_row(harness, did)
+            self.assertEqual(row_b["pid"], 424242)
+            self.assertTrue(harness.app.store._is_dispatch_drain_held(row_b))
+            meta_b = json.loads(row_b["proc_meta_json"])
+            self.assertTrue(meta_b["procDrainUnverified"])
+            self.assertTrue(meta_b["containerName"])
+            kept_snap_b = Path(meta_b["workspace"])
+            self.assertTrue(kept_snap_b.is_dir())
+            try:
+                self.assertNotIn(did, harness.app.mcp_leases._leases)
+            finally:
+                if kept_snap_b is not None and kept_snap_b.exists():
+                    shutil.rmtree(kept_snap_b, ignore_errors=True)
+
+        # C) Downstream scheduler._execute_job (salvage & normal) preserves orphan_process_drain_unverified.
+        from teamupd.adapters.base import HostCliInfo
+        from teamupd.runtime import VerifyResult
+        from teamupd.workers import WorkerRunOutcome
+
+        fake_clis = {"codex": HostCliInfo(role="codex", configured=True, exe="fake", status="ready", version="local")}
+        for mode in ("normal_verify", "salvage_verify"):
+            with self.subTest(scheduler_mode=mode), _Harness(clis=fake_clis) as harness:
+                (harness.repo / "src").mkdir(exist_ok=True)
+                (harness.repo / "src" / "p12c.py").write_text("x = 1\n", encoding="utf-8")
+                harness.base_commit = _git_commit_repo(harness.repo, "seed p12c.py", "src/p12c.py")
+                harness.create_run(
+                    role="codex",
+                    artifact_type="code",
+                    paths=["src/p12c.py"],
+                    verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+                )
+                job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+                self.assertIsNotNone(job)
+                did = job["dispatchId"]
+                job["isolatedVerifyRequired"] = True
+
+                def _fake_worker(_cli, workspace: Path, **_kw):
+                    (Path(workspace) / "src" / "p12c.py").write_text("x = 9\n", encoding="utf-8")
+                    if mode == "salvage_verify":
+                        return WorkerRunOutcome(
+                            completed=False,
+                            exit_code=None,
+                            reason_code="headless_timed_out",
+                            elapsed_sec=5.0,
+                            summary="partial work",
+                            session_id="s-1",
+                            actual_model="gpt-5",
+                        )
+                    return WorkerRunOutcome(
+                        completed=True,
+                        exit_code=0,
+                        elapsed_sec=1.0,
+                        summary="done",
+                        session_id="s-1",
+                        actual_model="gpt-5",
+                    )
+
+                def _fake_verify(_handle, _cmds, _py, isolated=False, on_proc_meta=None, **_kw):
+                    self.assertTrue(isolated)
+                    if on_proc_meta is not None:
+                        on_proc_meta({
+                            "state": "cleanup_pending",
+                            "drainHeld": True,
+                            "isolated": True,
+                            "containerName": "teamup-verify-abcdef0123456789",
+                            "workspace": str(harness.root / "snap_dummy"),
+                        })
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=0,
+                        total_count=1,
+                        reason_code="orphan_process_drain_unverified",
+                        failure={"checkName": "chk", "exitCode": 0, "outputPreview": "container cleanup unconfirmed"},
+                    )
+
+                harness.app.scheduler._worker_runner = _fake_worker
+                with (
+                    mock.patch.object(harness.app.runtime, "is_isolated_verify_ready", return_value=(True, "")),
+                    mock.patch.object(harness.app.runtime, "run_verification", side_effect=_fake_verify),
+                ):
+                    harness.app.scheduler._execute_job(job, threading.Event())
+                row_c = self._dispatch_row(harness, did)
+                self.assertEqual(row_c["reason_code"], "orphan_process_drain_unverified")
+                self.assertTrue(harness.app.store._is_dispatch_drain_held(row_c))
+
+    def test_r3_p1_3_geminiweb_read_workspace_file_redacts_all_patch_url_prefixes(self) -> None:
+        prefixes = ("", "+", "-", "+ ", "- ")
+        fake_val = "FAKE_CRED_PLACEHOLDER_42"
+        patch_body = "\n".join(f"{p}https://fakeuser:{fake_val}@example.invalid/repo.git" for p in prefixes) + "\n"
+        with _Harness() as harness:
+            (harness.repo / "demo.patch").write_text(patch_body, encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "add demo.patch", "demo.patch")
+            harness.create_run(role="geminiweb", artifact_type="consult", paths=[])
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+            rd = harness.app.mcp_leases.read_workspace_file(did, role="geminiweb", path="demo.patch", start_line=1, end_line=20)
+            self.assertNotIn(fake_val, rd["content"])
+            self.assertEqual(rd["content"].count("[SECRET_REDACTED]"), len(prefixes))
+
+    def test_r3_p1_4_job_launch_unstarted_returns_503_without_burning_attempt(self) -> None:
+        from unittest import mock
+
+        from teamupd.store import StoreError
+        from teamupd.workers import WorkerRunOutcome
+        from trisession.headless_job import HeadlessProcessResult, JobLaunchUnstarted
+
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "p14.py").write_text("v = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed p14.py", "src/p14.py")
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/p14.py"],
+                verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+            )
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+            wt = Path(cl["card"]["worktreePath"])
+            repo_map = wt / ".teamup" / "repo-map.md"
+            lease = harness.app.mcp_leases._leases[did]
+            harness.app.mcp_leases.edit_workspace_file(did, role="geminiweb", path="src/p14.py", mode="write", content="v = 2\n")
+
+            with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch("teamupd.docker_verify.run_headless_process", side_effect=JobLaunchUnstarted("docker exec ENOENT")),
+            ):
+                with self.assertRaises(StoreError) as ctx_s:
+                    harness.app.mcp_leases.submit(did, role="geminiweb", summary="unstarted", passed=True)
+                self.assertEqual(ctx_s.exception.status, 503)
+                self.assertEqual(ctx_s.exception.code, "isolated_verify_unavailable")
+                self.assertEqual(lease.submit_attempts, 0)
+                self.assertEqual(lease.phase, "editing")
+                self.assertTrue(repo_map.is_file())
+                self.assertEqual(self._dispatch_row(harness, did)["status"], "running")
+
+                with self.assertRaises(StoreError) as ctx_m:
+                    harness.app.mcp_leases.run_workspace_verify(did, role="geminiweb")
+                self.assertEqual(ctx_m.exception.status, 503)
+                self.assertEqual(ctx_m.exception.code, "isolated_verify_unavailable")
+                self.assertEqual(lease.submit_attempts, 0)
+                self.assertEqual(lease.phase, "editing")
+
+            # Contrast: genuine started process failing non-zero still charges verify_hook_failed.
+            with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch("teamupd.docker_verify.run_headless_process", return_value=HeadlessProcessResult("exited", 1, b"", b"boom")),
+                mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+            ):
+                sub_fail = harness.app.mcp_leases.submit(did, role="geminiweb", summary="real fail", passed=True)
+            self.assertFalse(sub_fail.get("accepted"))
+            self.assertEqual(sub_fail.get("reasonCode"), "verify_hook_failed")
+            self.assertEqual(lease.submit_attempts, 1)
+
+        # Downstream scheduler auto-verify also maps JobLaunchUnstarted -> isolated_verify_unavailable.
+        from teamupd.adapters.base import HostCliInfo
+
+        fake_clis = {"codex": HostCliInfo(role="codex", configured=True, exe="fake", status="ready", version="local")}
+        with _Harness(clis=fake_clis) as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "p14d.py").write_text("v = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed p14d.py", "src/p14d.py")
+            harness.create_run(
+                role="codex",
+                artifact_type="code",
+                paths=["src/p14d.py"],
+                verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+            )
+            job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did_d = job["dispatchId"]
+            job["isolatedVerifyRequired"] = True
+            harness.app.scheduler._worker_runner = lambda _cli, workspace, **_kw: (
+                (Path(workspace) / "src" / "p14d.py").write_text("v = 2\n", encoding="utf-8"),
+                WorkerRunOutcome(completed=True, exit_code=0, elapsed_sec=1.0, summary="ok", session_id="s-d", actual_model="gpt-5"),
+            )[1]
+            with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch("teamupd.docker_verify.run_headless_process", side_effect=JobLaunchUnstarted("no docker")),
+            ):
+                harness.app.scheduler._execute_job(job, threading.Event())
+            self.assertEqual(self._dispatch_row(harness, did_d)["reason_code"], "isolated_verify_unavailable")
+
+    def test_r3_p2_1_cancel_query_none_after_detach_and_pre_commit_restores_editing(self) -> None:
+        from unittest import mock
+
+        from teamupd.store import StoreError
+
+        # 1) After detach_repo_map -> None.
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "p21a.py").write_text("v = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed p21a.py", "src/p21a.py")
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/p21a.py"],
+                verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+            )
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+            wt = Path(cl["card"]["worktreePath"])
+            repo_map = wt / ".teamup" / "repo-map.md"
+            lease = harness.app.mcp_leases._leases[did]
+            harness.app.mcp_leases.edit_workspace_file(did, role="geminiweb", path="src/p21a.py", mode="write", content="v = 2\n")
+            with (
+                mock.patch.object(harness.app.runtime, "is_isolated_verify_ready", return_value=(True, "")),
+                mock.patch.object(harness.app.mcp_leases, "_query_dispatch_cancelled", side_effect=[False, None, False, False]),
+            ):
+                with self.assertRaises(StoreError) as ctx:
+                    harness.app.mcp_leases.submit(did, role="geminiweb", summary="transient", passed=True)
+                self.assertEqual(ctx.exception.status, 503)
+                self.assertEqual(ctx.exception.code, "mcp_state_unavailable")
+            self.assertEqual(lease.submit_attempts, 0)
+            self.assertEqual(lease.phase, "editing")
+            self.assertTrue(repo_map.is_file())
+            self.assertEqual(self._dispatch_row(harness, did)["status"], "running")
+
+        # 2) Right before commit_scoped_changes -> None.
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "p21b.py").write_text("v = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed p21b.py", "src/p21b.py")
+            harness.create_run(role="geminiweb", artifact_type="code", paths=["src/p21b.py"])
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+            wt = Path(cl["card"]["worktreePath"])
+            repo_map = wt / ".teamup" / "repo-map.md"
+            lease = harness.app.mcp_leases._leases[did]
+            harness.app.mcp_leases.edit_workspace_file(did, role="geminiweb", path="src/p21b.py", mode="write", content="v = 3\n")
+            with (
+                mock.patch.object(harness.app.runtime, "is_isolated_verify_ready", return_value=(True, "")),
+                mock.patch.object(harness.app.mcp_leases, "_query_dispatch_cancelled", side_effect=[False, False, None, False, False]),
+            ):
+                with self.assertRaises(StoreError) as ctx:
+                    harness.app.mcp_leases.submit(did, role="geminiweb", summary="pre-commit", passed=True)
+                self.assertEqual(ctx.exception.status, 503)
+                self.assertEqual(ctx.exception.code, "mcp_state_unavailable")
+            self.assertEqual(lease.submit_attempts, 0)
+            self.assertEqual(lease.phase, "editing")
+            self.assertTrue(repo_map.is_file())
+            self.assertEqual(self._dispatch_row(harness, did)["status"], "running")
+
+        # 3) Negative guard: cancelled or drain-held dispatch is NOT restored to editing / repo-map.
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "p21c.py").write_text("v = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed p21c.py", "src/p21c.py")
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/p21c.py"],
+                verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+            )
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+            wt = Path(cl["card"]["worktreePath"])
+            repo_map = wt / ".teamup" / "repo-map.md"
+            lease = harness.app.mcp_leases._leases[did]
+            harness.app.mcp_leases.edit_workspace_file(did, role="geminiweb", path="src/p21c.py", mode="write", content="v = 4\n")
+            with (
+                mock.patch.object(harness.app.runtime, "is_isolated_verify_ready", return_value=(True, "")),
+                mock.patch.object(harness.app.mcp_leases, "_query_dispatch_cancelled", side_effect=[False, None, True, True]),
+            ):
+                with self.assertRaises(StoreError) as ctx:
+                    harness.app.mcp_leases.submit(did, role="geminiweb", summary="cancelled race", passed=True)
+                self.assertEqual(ctx.exception.code, "mcp_state_unavailable")
+            self.assertFalse(repo_map.is_file())
+            self.assertNotEqual(lease.phase, "editing")
+
+    def test_r4_adversarial_drain_hold_and_fail_closed_regressions(self) -> None:
+        from unittest import mock
+
+        from teamupd.scheduler import drain_orphaned_dispatch_process
+        from teamupd.store import StoreError
+
+        # 1) Expired + drain-held lease MUST NOT delete worktree via submit/release/heartbeat/read.
+        for op_name in ("submit", "release", "heartbeat", "read"):
+            with self.subTest(expired_op=op_name), _Harness() as harness:
+                (harness.repo / "src").mkdir(exist_ok=True)
+                (harness.repo / "src" / "e1.py").write_text("x = 1\n", encoding="utf-8")
+                harness.base_commit = _git_commit_repo(harness.repo, "seed e1.py", "src/e1.py")
+                harness.create_run(role="geminiweb", artifact_type="code", paths=["src/e1.py"])
+                cl = harness.app.mcp_leases.claim_next("geminiweb")
+                did = cl["card"]["dispatchId"]
+                wt = Path(cl["card"]["worktreePath"])
+                lease = harness.app.mcp_leases._leases[did]
+                harness.app.store.mark_dispatch_runtime(
+                    did,
+                    proc_meta={
+                        "state": "cleanup_pending",
+                        "drainHeld": True,
+                        "isolated": True,
+                        "containerName": "teamup-verify-1111111111111111",
+                        "runToken": "tok-exp-1",
+                        "workspace": str(wt),
+                    },
+                )
+                lease.lease_expires_at = time.time() - 10.0
+                with self.assertRaises(StoreError) as ctx:
+                    if op_name == "submit":
+                        harness.app.mcp_leases.submit(did, role="geminiweb", summary="late", passed=True)
+                    elif op_name == "release":
+                        harness.app.mcp_leases.release(did, role="geminiweb", reason="bye")
+                    elif op_name == "heartbeat":
+                        harness.app.mcp_leases.heartbeat(did, role="geminiweb", message="hb")
+                    else:
+                        harness.app.mcp_leases.read_workspace_file(did, role="geminiweb", path="src/e1.py")
+                self.assertEqual(ctx.exception.status, 409)
+                self.assertEqual(ctx.exception.code, "orphan_process_drain_unverified")
+                self.assertTrue(wt.is_dir())
+                self.assertEqual(self._dispatch_row(harness, did)["reason_code"], "orphan_process_drain_unverified")
+
+        # 2) sweep_expired_leases & shutdown_all MUST skip (never delete worktree) when drain-hold state is None.
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "e2.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed e2.py", "src/e2.py")
+            harness.create_run(role="geminiweb", artifact_type="code", paths=["src/e2.py"])
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+            wt = Path(cl["card"]["worktreePath"])
+            harness.app.mcp_leases._leases[did].lease_expires_at = time.time() - 10.0
+            with mock.patch.object(harness.app.mcp_leases, "_query_dispatch_drain_held", return_value=None):
+                self.assertEqual(harness.app.mcp_leases.sweep_expired_leases(), 0)
+                self.assertIn(did, harness.app.mcp_leases._leases)
+                self.assertTrue(wt.is_dir())
+                harness.app.mcp_leases.shutdown_all()
+                self.assertIn(did, harness.app.mcp_leases._leases)
+                self.assertTrue(wt.is_dir())
+
+        # 3) run_workspace_verify raising after cleanup_pending persisted settles drain-held & drops lease.
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "e3.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed e3.py", "src/e3.py")
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/e3.py"],
+                verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+            )
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+
+            def _boom_after_hold(*_a, **_kw):
+                harness.app.store.mark_dispatch_runtime(
+                    did,
+                    proc_meta={
+                        "state": "cleanup_pending",
+                        "drainHeld": True,
+                        "isolated": True,
+                        "containerName": "teamup-verify-2222222222222222",
+                    },
+                )
+                raise RuntimeError("boom after cleanup_pending")
+
+            with (
+                mock.patch.object(harness.app.runtime, "is_isolated_verify_ready", return_value=(True, "")),
+                mock.patch.object(harness.app.mcp_leases, "_run_verify", side_effect=_boom_after_hold),
+            ):
+                with self.assertRaises(RuntimeError):
+                    harness.app.mcp_leases.run_workspace_verify(did, role="geminiweb")
+            self.assertNotIn(did, harness.app.mcp_leases._leases)
+            self.assertEqual(self._dispatch_row(harness, did)["reason_code"], "orphan_process_drain_unverified")
+
+        # 4) Sustained DB outage (None repeatedly) fails closed: does NOT restore repo-map.md or editing phase.
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "e4.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed e4.py", "src/e4.py")
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/e4.py"],
+                verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+            )
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+            wt = Path(cl["card"]["worktreePath"])
+            repo_map = wt / ".teamup" / "repo-map.md"
+            lease = harness.app.mcp_leases._leases[did]
+            harness.app.mcp_leases.edit_workspace_file(did, role="geminiweb", path="src/e4.py", mode="write", content="x = 2\n")
+            with (
+                mock.patch.object(harness.app.runtime, "is_isolated_verify_ready", return_value=(True, "")),
+                mock.patch.object(harness.app.mcp_leases, "_query_dispatch_cancelled", side_effect=[False, None, None, None]),
+            ):
+                with self.assertRaises(StoreError) as ctx:
+                    harness.app.mcp_leases.submit(did, role="geminiweb", summary="outage", passed=True)
+                self.assertEqual(ctx.exception.code, "mcp_state_unavailable")
+            self.assertFalse(repo_map.is_file())
+            self.assertNotEqual(lease.phase, "editing")
+            self.assertEqual(lease.submit_attempts, 1)
+
+        # 5) Store identity freeze + missing PID fill + incomplete cleanup_pending fails closed.
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "e5.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed e5.py", "src/e5.py")
+            harness.create_run(role="codex", artifact_type="code", paths=["src/e5.py"])
+            job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did = job["dispatchId"]
+            with harness.app.store._tx() as (conn, _):
+                conn.execute("UPDATE dispatches SET status = 'cancelled' WHERE dispatch_id = ?", (did,))
+            harness.app.store.mark_dispatch_runtime(
+                did,
+                proc_meta={
+                    "state": "cleanup_pending",
+                    "drainHeld": True,
+                    "isolated": True,
+                    "containerName": "teamup-verify-aaaa1111aaaa1111",
+                    "runToken": "tok-1",
+                    "workspace": "W1",
+                },
+            )
+            # Second non-hold update MUST NOT downgrade state or overwrite containerName/isolated/runToken.
+            harness.app.store.mark_dispatch_runtime(
+                did,
+                proc_meta={
+                    "state": "running",
+                    "isolated": False,
+                    "containerName": "teamup-verify-bbbb2222bbbb2222",
+                    "runToken": "tok-2",
+                },
+            )
+            # Second hold filling missing PID/PGID MUST persist columns while preserving first container identity.
+            harness.app.store.mark_dispatch_runtime(
+                did,
+                pid=98765,
+                pgid=98765,
+                proc_meta={
+                    "state": "cleanup_pending",
+                    "drainHeld": True,
+                    "procDrainUnverified": True,
+                    "isolated": False,
+                    "containerName": "teamup-verify-cccc3333cccc3333",
+                    "runToken": "tok-3",
+                },
+            )
+            # Late drained with wrong token MUST be ignored.
+            harness.app.store.mark_dispatch_runtime(did, proc_meta={"state": "drained", "runToken": "tok-2"})
+            r = self._dispatch_row(harness, did)
+            m = json.loads(r["proc_meta_json"])
+            self.assertEqual(m["state"], "cleanup_pending")
+            self.assertEqual(m["containerName"], "teamup-verify-aaaa1111aaaa1111")
+            self.assertEqual(m["runToken"], "tok-1")
+            self.assertTrue(m["isolated"])
+            self.assertTrue(m["drainHeld"])
+            self.assertTrue(m["procDrainUnverified"])
+            self.assertEqual(r["pid"], 98765)
+            self.assertEqual(r["pgid"], 98765)
+
+            # Incomplete cleanup_pending (no isolated/containerName) MUST fail closed.
+            drained_inc, _ = drain_orphaned_dispatch_process({"pid": None, "pgid": None, "procMeta": {"state": "cleanup_pending"}})
+            self.assertFalse(drained_inc)
+
+
 if __name__ == "__main__":
     unittest.main()

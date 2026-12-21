@@ -432,6 +432,44 @@ class ReadableDiffTest(unittest.TestCase):
         self.assertFalse(by_path["closed_py.py"]["truncated"])
         self.assertTrue(by_path["unclosed_backtick.ts"]["truncated"])
 
+    def test_r3_p1_3_patch_url_userinfo_redaction_and_linear_perf(self) -> None:
+        import time
+
+        prefixes = ("", "+", "-", "+ ", "- ")
+        fake_val = "FAKE_PASS_PLACEHOLDER_99"
+        lines = [f"{p}https://fakeuser:{fake_val}@example.invalid/repo.git" for p in prefixes]
+        lines.append(f"+postgres+asyncpg://fakeuser:{fake_val}@example.invalid:5432/appdb")
+        patch_text = "\n".join(lines) + "\n"
+
+        doc_out, ambig = readable_diff._redact_document_checked(patch_text, suffix=".patch")
+        self.assertFalse(ambig)
+        self.assertNotIn(fake_val, doc_out)
+        self.assertEqual(doc_out.count("[SECRET_REDACTED]"), len(lines))
+
+        seg_out = readable_diff.redact_secrets_only(patch_text)
+        self.assertNotIn(fake_val, seg_out)
+        self.assertEqual(seg_out.count("[SECRET_REDACTED]"), len(lines))
+
+        # 200 KiB single line with URL-like characters must remain linear-time.
+        long_line = "+https://fakeuser:" + fake_val + "@example.invalid/" + ("a" * 200_000)
+        t0 = time.monotonic()
+        long_out, long_ambig = readable_diff._redact_document_checked(long_line, suffix=".patch")
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertFalse(long_ambig)
+        self.assertNotIn(fake_val, long_out)
+        self.assertIn("[SECRET_REDACTED]", long_out)
+
+        # Non-matching adversarial patterns must stay linear-time.
+        for adv_pat in (
+            "a://" * 40_000,
+            ("a+b://" * 30_000) + "@",
+            ("a+a+" * 20_000) + "://@",
+            "a://u:p" * 30_000,
+        ):
+            t1 = time.monotonic()
+            readable_diff._redact_document_checked(adv_pat, suffix=".patch")
+            self.assertLess(time.monotonic() - t1, 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()
