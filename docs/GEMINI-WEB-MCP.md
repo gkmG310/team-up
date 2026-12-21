@@ -15,12 +15,12 @@ tailscale funnel --bg 8767
 tailscale funnel status
 ```
 
-记录输出的固定 HTTPS 地址，例如 `https://my-pc.tail12345.ts.net`。
+记录输出的固定 HTTPS 地址，例如 `https://<your-funnel-host>`。
 
 ## 第 2 步：初始化凭据并启动远程 MCP 网关
 
 ```powershell
-cd C:\Users\Administrator\.codex\worktrees\v24-multitask\team-up
+cd <path-to-team-up>
 $env:PYTHONPATH = "src"
 
 # 首次初始化（生成的 clientId / clientSecret / adminPin 仅明文打印一次；磁盘只存 PBKDF2 哈希）
@@ -28,7 +28,7 @@ $env:PYTHONPATH = "src"
 python -B -m teamupd.mcp_remote init --port 8767
 
 # 启动回环网关（默认监听 127.0.0.1:8767，角色固定为 geminiweb）
-python -B -m teamupd.mcp_remote serve --public-url https://my-pc.tail12345.ts.net
+python -B -m teamupd.mcp_remote serve --public-url https://<your-funnel-host>
 ```
 
 日常运维（立即对运行中的网关生效）：
@@ -40,7 +40,7 @@ python -B -m teamupd.mcp_remote serve --public-url https://my-pc.tail12345.ts.ne
 
 1. 打开 `https://gemini.google.com/customize/connectors` → 点击右上角 **`+ 自定义`**。
 2. 填入：
-   - **MCP 服务器网址**：`https://my-pc.tail12345.ts.net/mcp`
+   - **MCP 服务器网址**：`https://<your-funnel-host>/mcp`
    - 展开 **其他设置**：填入第 2 步输出的 **客户端 ID** 与 **客户端密钥**。
 3. 点击 **下一个**，在授权页面输入第 2 步输出的 **adminPin** 完成一次性绑定。
 
@@ -51,12 +51,18 @@ python -B -m teamupd.mcp_remote serve --public-url https://my-pc.tail12345.ts.ne
 | 卡片生命周期 | `teamup_wait_for_card` | 短轮询检查分给 `geminiweb` 的卡片（默认 `timeout_sec=0` 立即返回，上限 20 秒） |
 | 卡片生命周期 | `teamup_list_cards` | 只读查看排队卡片与当前租约 |
 | 卡片生命周期 | `teamup_heartbeat` | 长任务中途续约与进度汇报 |
-| 卡片生命周期 | `teamup_submit_card` | 提交成果并触发写域与 `verifyCommands` 门禁（支持原地热自修） |
+| 卡片生命周期 | `teamup_submit_card` | 提交成果并触发写域与 `verifyCommands` 门禁（支持原地热自修；无独立 `evidence` 参数，核验依据统一写入 `summary`） |
 | 卡片生命周期 | `teamup_release_card` | 无法完成时主动释放卡片 |
 | 沙箱工作区 | `teamup_list_files` | 列出当前租约工作区文件（跳过 `.git`、依赖目录、敏感密钥与符号链接） |
 | 沙箱工作区 | `teamup_read_file` | 按行范围读取文本文件（单次 ≤ 800 行 / 48 KiB） |
-| 沙箱工作区 | `teamup_edit_file` | 仅限 `code` 卡片且位于 `card.paths` 内（`replace` / `write`） |
-| 沙箱工作区 | `teamup_run_verify` | 仅运行卡片预设 `verifyCommands`（不接受任意命令） |
+| 沙箱工作区 | `teamup_edit_file` | **仅限 `code` 卡片**且位于 `card.paths` 内（`replace` / `write`；非 `code` 卡片调用返回 403 `readonly_artifact_write_denied`） |
+| 沙箱工作区 | `teamup_run_verify` | **仅限 `code` 卡片**运行卡片预设 `verifyCommands`（不接受任意命令；非 `code` 卡片调用返回 403 `verify_requires_code_worktree`） |
+
+### 非 `code` 卡片能力边界
+
+- `teamup_edit_file` 与 `teamup_run_verify` **仅适用于 `code` 卡片**；在非 `code` 卡片上调用会分别返回 403 `readonly_artifact_write_denied` 与 403 `verify_requires_code_worktree`。
+- `consult` / `research` 卡片仅通过 `teamup_list_files`、`teamup_read_file` 只读核验，并经 `teamup_submit_card` 提交（无独立 `evidence` 参数，所有核验结论与依据写入 `summary`）。
+- `file` / `controlled_op` 卡片当前远程 MCP 不提供写入或结构化回读工具：仅在可按只读/摘要能力交付时提交，若需要写入文件产物或执行受控操作，应调用 `teamup_release_card` 主动释放卡片以便重新调度。
 
 ## 导入 `teamup-worker` Gemini Skill
 
@@ -78,7 +84,7 @@ python -B -m teamupd.mcp_remote serve --public-url https://my-pc.tail12345.ts.ne
 
 10 条任务共用同一条拉单指令（直接引用 `teamup-worker` 技能或下述精简指令）：
 
-> 调用 `teamup_wait_for_card(timeout_sec=0, auto_claim=True)`；若 `claimed` 为 `false` 直接回复“无单退出”并结束。领到卡片后按 `card.summary`、`card.paths`、`card.confirmedDecisions` 与 `card.artifactType` 处理（长步骤穿插 `teamup_heartbeat`），完成后运行 `teamup_run_verify(dispatch_id)`，通过则调用 `teamup_submit_card(dispatch_id, summary, passed=True)`，失败原地修复重试（最多 3 次）；提交成功后继续调用 `teamup_wait_for_card(timeout_sec=0, auto_claim=True)` 直到无单退出。
+> 调用 `teamup_wait_for_card(timeout_sec=0, auto_claim=True)`；若 `claimed` 为 `false` 直接回复“无单退出”并结束。领到卡片后按 `card.summary`、`card.paths`、`card.confirmedDecisions` 与 `card.artifactType` 处理（长步骤穿插 `teamup_heartbeat`）；`code` 卡完成后运行 `teamup_run_verify(dispatch_id)`，通过则调用 `teamup_submit_card(dispatch_id, summary, passed=True)`，失败原地修复重试（最多 3 次）；非 `code` 卡若无法仅靠只读摘要交付则调用 `teamup_release_card` 主动释放；提交成功后继续调用 `teamup_wait_for_card(timeout_sec=0, auto_claim=True)` 直到无单退出。
 
 ## 10×10 并发与编辑上限
 

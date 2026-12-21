@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -246,7 +247,11 @@ def _safe_read_json(path: Path) -> tuple[dict[str, Any] | None, bool]:
     try:
         if not path.exists() or not path.is_file():
             return None, False
-        raw = cc_switch_engine._pinned_read_bytes(path, expected_root=path.parent)
+        raw = cc_switch_engine._pinned_read_bytes(
+            path,
+            expected_root=path.parent,
+            max_bytes=2 * 1024 * 1024,
+        )
         parsed = json.loads(raw.decode("utf-8"))
         return (parsed if isinstance(parsed, dict) else {}), False
     except (OSError, PermissionError, UnicodeDecodeError, ValueError):
@@ -1608,16 +1613,81 @@ def _probe_zcode(profile: Path, pin: object = None, *, local_direct: bool = Fals
 
 
 _CODEBUDDY_HELP_MODELS_RE = re.compile(r"Currently supported\s*:\s*\(([^)]+)\)", re.IGNORECASE)
-_CODEBUDDY_SAFE_TEXT_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,120}$")
+_CODEBUDDY_META_MAX = 120
+_CODEBUDDY_HELP_OUTPUT_LIMIT = 64 * 1024
 
 
 def _clean_codebuddy_meta_str(raw: object) -> str:
     if not isinstance(raw, str):
         return ""
-    val = raw.strip()
-    if not val or not _CODEBUDDY_SAFE_TEXT_RE.fullmatch(val) or _redact_text(val) != val:
+    cleaned = _AGY_CONTROL_RE.sub("", raw).strip()
+    if not cleaned or _redact_text(raw) != raw or _redact_text(cleaned) != cleaned:
         return ""
-    return val
+    if len(cleaned) > _CODEBUDDY_META_MAX:
+        cleaned = cleaned[:_CODEBUDDY_META_MAX].strip()
+    return cleaned
+
+
+def _is_truthy_env_flag(name: str) -> bool:
+    return str(os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_safe_codebuddy_probe_exe(raw_exe: object) -> Path | None:
+    text = str(raw_exe or "").strip()
+    if not text or "\x00" in text or text.startswith("\\\\") or text.startswith("//"):
+        return None
+    exe_file = Path(text)
+    if not exe_file.is_absolute():
+        return None
+    if exe_file.suffix.lower() in (".cmd", ".bat"):
+        return None
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    for candidate in (exe_file, *exe_file.parents):
+        if candidate == candidate.parent:
+            continue
+        try:
+            st = os.lstat(candidate)
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            return None
+        file_attrs = getattr(st, "st_file_attributes", 0)
+        if file_attrs and (file_attrs & reparse_flag):
+            return None
+        if candidate == exe_file and not stat.S_ISREG(st.st_mode):
+            return None
+    return exe_file
+
+
+def _query_codebuddy_help(exe_file: Path) -> str:
+    from .headless_job import run_headless_process
+
+    names = {
+        "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "PATHEXT", "COMSPEC",
+        "USERPROFILE", "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH",
+        "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+        "TEMP", "TMP", "HOME", "LANG", "LC_ALL",
+    }
+    env = {key: val for key, val in os.environ.items() if key.upper() in names}
+    env.update(NO_COLOR="1", TERM="dumb")
+    workspace = Path(tempfile.mkdtemp(prefix="teamup-codebuddy-help-"))
+    try:
+        result = run_headless_process(
+            [str(exe_file), "--help"],
+            workspace,
+            timeout=5,
+            output_limit=_CODEBUDDY_HELP_OUTPUT_LIMIT,
+            env=env,
+        )
+        if result.status == "exited" and result.exit_code == 0:
+            out = result.stdout.decode("utf-8", "replace")
+            err = result.stderr.decode("utf-8", "replace")
+            return out + "\n" + err
+        return ""
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return ""
+    finally:
+        _cleanup_temp_dir_best_effort(workspace)
 
 
 def _parse_codebuddy_help_models(help_text: str | None) -> list[str]:
@@ -1690,22 +1760,16 @@ def _probe_codebuddy(
                     sources.append("codebuddy_models")
 
     effective_help = help_text
-    if effective_help is None and run_subprocess and exe_path:
-        exe_file = Path(str(exe_path).strip())
-        if exe_file.is_file():
-            try:
-                proc = subprocess.run(
-                    [str(exe_file), "--help"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=5.0,
-                    **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}),
-                )
-                effective_help = (proc.stdout or "") + "\n" + (proc.stderr or "")
-            except (OSError, subprocess.SubprocessError):
-                effective_help = ""
+    if (
+        effective_help is None
+        and run_subprocess
+        and exe_path
+        and not _is_truthy_env_flag("TEAMUP_SANDBOX")
+        and not _is_truthy_env_flag("TEAMUP_SKIP_CLI_VERSION_PROBE")
+    ):
+        safe_exe = _is_safe_codebuddy_probe_exe(exe_path)
+        if safe_exe is not None:
+            effective_help = _query_codebuddy_help(safe_exe)
 
     help_models = _parse_codebuddy_help_models(effective_help)
     if help_models:

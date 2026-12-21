@@ -4,9 +4,13 @@ from __future__ import annotations
 from contextlib import closing
 from datetime import datetime, timezone
 import json
+import math
+import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import stat
 import subprocess
 import threading
 from typing import Any, Callable
@@ -22,9 +26,12 @@ __all__ = [
     "fetch_pr_metadata",
 ]
 
-_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+$")
 _HEAD_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_FULL_HEAD_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _SUMMARY_MAX_CHARS = 2000
+_GH_MAX_OUTPUT_BYTES = 512 * 1024
 
 VALID_VERDICTS: tuple[str, ...] = (
     "approved",
@@ -64,6 +71,54 @@ def _parse_utc_iso(raw: str) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _is_symlink_or_reparse_point(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if file_attrs and (file_attrs & reparse_flag):
+        return True
+    return False
+
+
+def _validate_db_path(db_path: Path | str) -> Path:
+    if not isinstance(db_path, (str, Path)):
+        raise ValueError("invalid_db_path: must be a Path or str")
+    raw = str(db_path)
+    if not raw or not raw.strip() or "\x00" in raw:
+        raise ValueError(f"invalid_db_path: {db_path!r}")
+    if raw.startswith("\\\\") or raw.startswith("//"):
+        raise ValueError(f"invalid_db_path: UNC path not allowed: {raw!r}")
+
+    path = Path(db_path)
+    # Check target path and all non-root ancestor components without following symlinks
+    # (uses lstat rather than resolve() != absolute() to avoid Windows 8.3 short-path false positives).
+    to_check = [path, *path.parents]
+    for candidate in to_check:
+        if candidate == candidate.parent:
+            continue
+        if _is_symlink_or_reparse_point(candidate):
+            raise ValueError(f"invalid_db_path: symlink or reparse point not allowed: {candidate}")
+
+    try:
+        st = os.lstat(path)
+    except OSError:
+        st = None
+    if st is not None and stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"invalid_db_path: path is a directory: {path}")
+
+    for suffix in ("-wal", "-shm"):
+        sidecar = path.with_name(path.name + suffix)
+        if _is_symlink_or_reparse_point(sidecar):
+            raise ValueError(f"invalid_db_path: symlink or reparse point not allowed: {sidecar}")
+
+    return path
+
+
 def _validate_repo(repo: object) -> str:
     if not isinstance(repo, str):
         raise ValueError("invalid_repo: must be a string in 'owner/name' format")
@@ -87,6 +142,12 @@ def _validate_head_sha(head_sha: object) -> str:
     return head_sha.lower()
 
 
+def _validate_full_head_sha(head_sha: object) -> str:
+    if not isinstance(head_sha, str) or not _FULL_HEAD_SHA_RE.fullmatch(head_sha):
+        raise ValueError(f"invalid_head_sha: must be 40 hex chars, got {head_sha!r}")
+    return head_sha.lower()
+
+
 def _validate_verdict(verdict: object) -> str:
     if not isinstance(verdict, str) or verdict not in VALID_VERDICTS:
         raise ValueError(f"invalid_verdict: must be one of {VALID_VERDICTS}, got {verdict!r}")
@@ -99,6 +160,38 @@ def _validate_findings_count(findings_count: object) -> int:
     return findings_count
 
 
+def _validate_stale_in_progress_sec(value: object) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError("invalid_stale_in_progress_sec: must be a finite non-negative number")
+    return float(value)
+
+
+def _validate_timeout(value: object) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError("invalid_timeout: must be a finite positive number")
+    return float(value)
+
+
+def _is_in_progress_stale(updated_at_raw: str, stale_sec: float, now_dt: datetime) -> bool:
+    updated_dt = _parse_utc_iso(updated_at_raw)
+    if updated_dt is None:
+        return True
+    elapsed = (now_dt - updated_dt).total_seconds()
+    if elapsed < 0:
+        return False
+    return elapsed >= stale_sec
+
+
 def _sanitize_summary(summary: object) -> str:
     raw = str(summary or "")
     redacted = redact_secrets_only(raw)
@@ -106,7 +199,7 @@ def _sanitize_summary(summary: object) -> str:
 
 
 def _sanitize_short_field(value: object, max_len: int = 128) -> str:
-    raw = str(value or "").strip()
+    raw = _CONTROL_CHARS_RE.sub(" ", str(value or "")).strip()
     if not raw:
         return ""
     return redact_secrets_only(raw)[:max_len]
@@ -116,21 +209,27 @@ class PrReviewLedger:
     """Thread-safe SQLite ledger deduplicating PR reviews by (repo, pr_number, head_sha)."""
 
     def __init__(self, db_path: Path | str) -> None:
-        self.db_path = Path(db_path)
+        self.db_path = _validate_db_path(db_path)
         self._lock = threading.RLock()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path = _validate_db_path(self.db_path)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+    def _connect(self, *, isolation_level: str | None = "") -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=10.0,
+            isolation_level=isolation_level,
+        )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=10000")
         return conn
 
     def _init_schema(self) -> None:
         with self._lock:
             with closing(self._connect()) as conn:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
                 with conn:
                     conn.execute(
                         """
@@ -171,6 +270,51 @@ class PrReviewLedger:
                         """
                     )
 
+    @staticmethod
+    def _find_matching_rows(
+        conn: sqlite3.Connection,
+        clean_repo: str,
+        clean_pr: int,
+        clean_sha: str,
+    ) -> list[sqlite3.Row]:
+        # clean_sha is strictly validated [0-9a-f]{7,40}, so LIKE has no wildcard injection.
+        return conn.execute(
+            """
+            SELECT head_sha, verdict, updated_at
+            FROM pr_reviews
+            WHERE repo = ? AND pr_number = ?
+              AND (
+                head_sha = ?
+                OR (LENGTH(head_sha) > LENGTH(?) AND head_sha LIKE (? || '%'))
+                OR (LENGTH(head_sha) < LENGTH(?) AND ? LIKE (head_sha || '%'))
+              )
+            """,
+            (clean_repo, clean_pr, clean_sha, clean_sha, clean_sha, clean_sha, clean_sha),
+        ).fetchall()
+
+    @staticmethod
+    def _evaluate_review_state(
+        row: sqlite3.Row | None,
+        *,
+        force: bool,
+        stale_sec: float,
+        now_dt: datetime,
+    ) -> tuple[bool, str, str | None]:
+        prev_verdict: str | None = str(row["verdict"]) if row is not None else None
+        if force:
+            return True, "forced", prev_verdict
+        if row is None:
+            return True, "new_head_sha", None
+        if prev_verdict in _COMPLETED_VERDICTS:
+            return False, "already_reviewed_sha", prev_verdict
+        if prev_verdict == "error":
+            return True, "retry_after_error", "error"
+        if prev_verdict == "in_progress":
+            if _is_in_progress_stale(str(row["updated_at"]), stale_sec, now_dt):
+                return True, "stale_in_progress", "in_progress"
+            return False, "review_in_progress", "in_progress"
+        return True, "unknown_previous_verdict", prev_verdict
+
     def should_review(
         self,
         repo: str,
@@ -184,64 +328,192 @@ class PrReviewLedger:
         clean_repo = _validate_repo(repo)
         clean_pr = _validate_pr_number(pr_number)
         clean_sha = _validate_head_sha(head_sha)
-        if isinstance(stale_in_progress_sec, bool) or not isinstance(stale_in_progress_sec, (int, float)) or stale_in_progress_sec < 0:
-            raise ValueError("invalid_stale_in_progress_sec: must be non-negative number")
+        stale_sec = _validate_stale_in_progress_sec(stale_in_progress_sec)
 
         with self._lock:
             with closing(self._connect()) as conn:
-                row = conn.execute(
-                    """
-                    SELECT verdict, updated_at
-                    FROM pr_reviews
-                    WHERE repo = ? AND pr_number = ? AND head_sha = ?
-                    """,
-                    (clean_repo, clean_pr, clean_sha),
-                ).fetchone()
+                rows = self._find_matching_rows(conn, clean_repo, clean_pr, clean_sha)
 
-        prev_verdict: str | None = str(row["verdict"]) if row is not None else None
-
-        if force:
-            return {
-                "shouldReview": True,
-                "reason": "forced",
-                "previousVerdict": prev_verdict,
-            }
-        if row is None:
-            return {
-                "shouldReview": True,
-                "reason": "new_head_sha",
-                "previousVerdict": None,
-            }
-        if prev_verdict in _COMPLETED_VERDICTS:
-            return {
-                "shouldReview": False,
-                "reason": "already_reviewed_sha",
-                "previousVerdict": prev_verdict,
-            }
-        if prev_verdict == "error":
-            return {
-                "shouldReview": True,
-                "reason": "retry_after_error",
-                "previousVerdict": "error",
-            }
-        if prev_verdict == "in_progress":
-            updated_dt = _parse_utc_iso(str(row["updated_at"]))
-            now_dt = _utc_now(now)
-            if updated_dt is None or (now_dt - updated_dt).total_seconds() >= float(stale_in_progress_sec):
-                return {
-                    "shouldReview": True,
-                    "reason": "stale_in_progress",
-                    "previousVerdict": "in_progress",
-                }
-            return {
-                "shouldReview": False,
-                "reason": "review_in_progress",
-                "previousVerdict": "in_progress",
-            }
+        if len(rows) > 1:
+            raise ValueError(
+                f"ambiguous_head_sha: {clean_sha!r} matches {len(rows)} recorded SHAs for {clean_repo}#{clean_pr}"
+            )
+        row = rows[0] if rows else None
+        should, reason, prev_verdict = self._evaluate_review_state(
+            row,
+            force=bool(force),
+            stale_sec=stale_sec,
+            now_dt=_utc_now(now),
+        )
         return {
-            "shouldReview": True,
-            "reason": "unknown_previous_verdict",
+            "shouldReview": should,
+            "reason": reason,
             "previousVerdict": prev_verdict,
+        }
+
+    def claim_review(
+        self,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        *,
+        reviewer_role: str = "",
+        summary: str = "",
+        review_id: str = "",
+        force: bool = False,
+        stale_in_progress_sec: int | float = 1800,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Atomically claim a (repo, pr_number, head_sha) review slot using BEGIN IMMEDIATE."""
+        clean_repo = _validate_repo(repo)
+        clean_pr = _validate_pr_number(pr_number)
+        clean_sha = _validate_head_sha(head_sha)
+        stale_sec = _validate_stale_in_progress_sec(stale_in_progress_sec)
+        clean_role = _sanitize_short_field(reviewer_role, 64)
+        clean_summary = _sanitize_summary(summary)
+        clean_review_id = _sanitize_short_field(review_id, 128)
+        now_dt = _utc_now(now)
+        ts_iso = _format_utc_iso(now_dt)
+
+        with self._lock:
+            with closing(self._connect(isolation_level=None)) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    rows = self._find_matching_rows(conn, clean_repo, clean_pr, clean_sha)
+                    if len(rows) > 1:
+                        raise ValueError(
+                            f"ambiguous_head_sha: {clean_sha!r} matches {len(rows)} recorded SHAs for {clean_repo}#{clean_pr}"
+                        )
+                    row = rows[0] if rows else None
+                    should, reason, prev_verdict = self._evaluate_review_state(
+                        row,
+                        force=bool(force),
+                        stale_sec=stale_sec,
+                        now_dt=now_dt,
+                    )
+                    if not should:
+                        existing_sha = str(row["head_sha"]) if row is not None else clean_sha
+                        conn.execute("COMMIT")
+                        return {
+                            "claimed": False,
+                            "reason": reason,
+                            "previousVerdict": prev_verdict,
+                            "repo": clean_repo,
+                            "prNumber": clean_pr,
+                            "headSha": existing_sha,
+                        }
+
+                    store_sha = clean_sha
+                    if row is not None:
+                        existing_sha = str(row["head_sha"])
+                        if len(existing_sha) > len(clean_sha):
+                            store_sha = existing_sha
+                        elif existing_sha != store_sha:
+                            conn.execute(
+                                "DELETE FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?",
+                                (clean_repo, clean_pr, existing_sha),
+                            )
+
+                    if force:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO pr_reviews (
+                                repo, pr_number, head_sha, verdict, reviewer_role,
+                                summary, findings_count, review_id, updated_at
+                            )
+                            VALUES (?, ?, ?, 'in_progress', ?, ?, 0, ?, ?)
+                            ON CONFLICT(repo, pr_number, head_sha) DO UPDATE SET
+                                verdict = 'in_progress',
+                                reviewer_role = excluded.reviewer_role,
+                                summary = excluded.summary,
+                                findings_count = 0,
+                                review_id = excluded.review_id,
+                                updated_at = excluded.updated_at
+                            """,
+                            (
+                                clean_repo,
+                                clean_pr,
+                                store_sha,
+                                clean_role,
+                                clean_summary,
+                                clean_review_id,
+                                ts_iso,
+                            ),
+                        )
+                    else:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO pr_reviews (
+                                repo, pr_number, head_sha, verdict, reviewer_role,
+                                summary, findings_count, review_id, updated_at
+                            )
+                            VALUES (?, ?, ?, 'in_progress', ?, ?, 0, ?, ?)
+                            ON CONFLICT(repo, pr_number, head_sha) DO UPDATE SET
+                                verdict = 'in_progress',
+                                reviewer_role = excluded.reviewer_role,
+                                summary = excluded.summary,
+                                findings_count = 0,
+                                review_id = excluded.review_id,
+                                updated_at = excluded.updated_at
+                            WHERE pr_reviews.verdict NOT IN ('approved', 'changes_requested', 'commented')
+                            """,
+                            (
+                                clean_repo,
+                                clean_pr,
+                                store_sha,
+                                clean_role,
+                                clean_summary,
+                                clean_review_id,
+                                ts_iso,
+                            ),
+                        )
+
+                    if cur.rowcount != 1:
+                        conn.execute("ROLLBACK")
+                        return {
+                            "claimed": False,
+                            "reason": "already_reviewed_sha",
+                            "previousVerdict": prev_verdict,
+                            "repo": clean_repo,
+                            "prNumber": clean_pr,
+                            "headSha": store_sha,
+                        }
+
+                    conn.execute(
+                        """
+                        INSERT INTO pr_review_events (
+                            repo, pr_number, head_sha, verdict, reviewer_role,
+                            summary, findings_count, review_id, created_at
+                        )
+                        VALUES (?, ?, ?, 'in_progress', ?, ?, 0, ?, ?)
+                        """,
+                        (
+                            clean_repo,
+                            clean_pr,
+                            store_sha,
+                            clean_role,
+                            clean_summary,
+                            clean_review_id,
+                            ts_iso,
+                        ),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+
+        return {
+            "claimed": True,
+            "reason": reason,
+            "previousVerdict": prev_verdict,
+            "repo": clean_repo,
+            "prNumber": clean_pr,
+            "headSha": store_sha,
+            "verdict": "in_progress",
+            "reviewerRole": clean_role,
+            "summary": clean_summary,
+            "reviewId": clean_review_id,
+            "updatedAt": ts_iso,
         }
 
     def record_review(
@@ -256,6 +528,7 @@ class PrReviewLedger:
         findings_count: int = 0,
         review_id: str = "",
         updated_at: datetime | None = None,
+        force: bool = False,
     ) -> dict[str, Any]:
         clean_repo = _validate_repo(repo)
         clean_pr = _validate_pr_number(pr_number)
@@ -268,8 +541,37 @@ class PrReviewLedger:
         ts_iso = _format_utc_iso(_utc_now(updated_at))
 
         with self._lock:
-            with closing(self._connect()) as conn:
-                with conn:
+            with closing(self._connect(isolation_level=None)) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    rows = self._find_matching_rows(conn, clean_repo, clean_pr, clean_sha)
+                    if len(rows) > 1:
+                        raise ValueError(
+                            f"ambiguous_head_sha: {clean_sha!r} matches {len(rows)} recorded SHAs for {clean_repo}#{clean_pr}"
+                        )
+                    row = rows[0] if rows else None
+                    if (
+                        row is not None
+                        and str(row["verdict"]) in _COMPLETED_VERDICTS
+                        and clean_verdict not in _COMPLETED_VERDICTS
+                        and not force
+                    ):
+                        raise ValueError(
+                            f"cannot_overwrite_completed_verdict: {row['verdict']!r} cannot be "
+                            f"overwritten by {clean_verdict!r} without force=True"
+                        )
+
+                    store_sha = clean_sha
+                    if row is not None:
+                        existing_sha = str(row["head_sha"])
+                        if len(existing_sha) > len(clean_sha):
+                            store_sha = existing_sha
+                        elif existing_sha != store_sha:
+                            conn.execute(
+                                "DELETE FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?",
+                                (clean_repo, clean_pr, existing_sha),
+                            )
+
                     conn.execute(
                         """
                         INSERT INTO pr_reviews (
@@ -288,7 +590,7 @@ class PrReviewLedger:
                         (
                             clean_repo,
                             clean_pr,
-                            clean_sha,
+                            store_sha,
                             clean_verdict,
                             clean_role,
                             clean_summary,
@@ -308,7 +610,7 @@ class PrReviewLedger:
                         (
                             clean_repo,
                             clean_pr,
-                            clean_sha,
+                            store_sha,
                             clean_verdict,
                             clean_role,
                             clean_summary,
@@ -317,11 +619,15 @@ class PrReviewLedger:
                             ts_iso,
                         ),
                     )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
 
         return {
             "repo": clean_repo,
             "prNumber": clean_pr,
-            "headSha": clean_sha,
+            "headSha": store_sha,
             "verdict": clean_verdict,
             "reviewerRole": clean_role,
             "summary": clean_summary,
@@ -377,6 +683,8 @@ def parse_gh_pr_json(raw_json: str) -> dict[str, Any]:
     """Parse and validate `gh pr view --json ...` payload."""
     if not isinstance(raw_json, str) or not raw_json.strip():
         raise ValueError("invalid_gh_pr_json: empty input")
+    if len(raw_json.encode("utf-8", errors="replace")) > _GH_MAX_OUTPUT_BYTES:
+        raise ValueError(f"invalid_gh_pr_json: payload exceeds {_GH_MAX_OUTPUT_BYTES} bytes")
     try:
         data = json.loads(raw_json)
     except ValueError as exc:
@@ -385,15 +693,15 @@ def parse_gh_pr_json(raw_json: str) -> dict[str, Any]:
         raise ValueError("invalid_gh_pr_json: top-level JSON must be an object")
 
     pr_num = _validate_pr_number(data.get("number"))
-    head_sha = _validate_head_sha(data.get("headRefOid"))
+    head_sha = _validate_full_head_sha(data.get("headRefOid"))
     return {
         "prNumber": pr_num,
-        "title": str(data.get("title") or ""),
+        "title": _sanitize_short_field(data.get("title"), 300),
         "headSha": head_sha,
-        "baseBranch": str(data.get("baseRefName") or ""),
-        "headBranch": str(data.get("headRefName") or ""),
-        "url": str(data.get("url") or ""),
-        "state": str(data.get("state") or ""),
+        "baseBranch": _sanitize_short_field(data.get("baseRefName"), 256),
+        "headBranch": _sanitize_short_field(data.get("headRefName"), 256),
+        "url": _sanitize_short_field(data.get("url"), 512),
+        "state": _sanitize_short_field(data.get("state"), 64),
     }
 
 
@@ -407,13 +715,22 @@ def fetch_pr_metadata(
     """Fetch PR metadata via `gh pr view` (or injected runner for offline tests)."""
     clean_repo = _validate_repo(repo)
     clean_pr = _validate_pr_number(pr_number)
+    clean_timeout = _validate_timeout(timeout)
+
+    if runner is None:
+        gh_exe = shutil.which("gh")
+        if not gh_exe:
+            raise RuntimeError(f"gh CLI not found in PATH for {clean_repo}#{clean_pr}")
+        gh_bin = str(Path(gh_exe).resolve())
+    else:
+        gh_bin = "gh"
+
     argv = [
-        "gh",
+        gh_bin,
         "pr",
         "view",
         str(clean_pr),
-        "--repo",
-        clean_repo,
+        f"--repo={clean_repo}",
         "--json",
         _GH_PR_JSON_FIELDS,
     ]
@@ -425,7 +742,7 @@ def fetch_pr_metadata(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=timeout,
+                timeout=clean_timeout,
                 **windows_no_window_kwargs(),
             )
         else:
@@ -441,7 +758,27 @@ def fetch_pr_metadata(
         raise RuntimeError(
             f"gh pr view exited with code {returncode} for {clean_repo}#{clean_pr}: {err_detail}"
         )
+
+    if isinstance(stdout, bytes):
+        if len(stdout) > _GH_MAX_OUTPUT_BYTES:
+            raise RuntimeError(
+                f"gh pr view output exceeded {_GH_MAX_OUTPUT_BYTES} bytes for {clean_repo}#{clean_pr}"
+            )
+        stdout_text = stdout.decode("utf-8", errors="replace")
+    else:
+        stdout_text = str(stdout or "")
+        if len(stdout_text.encode("utf-8", errors="replace")) > _GH_MAX_OUTPUT_BYTES:
+            raise RuntimeError(
+                f"gh pr view output exceeded {_GH_MAX_OUTPUT_BYTES} bytes for {clean_repo}#{clean_pr}"
+            )
+
     try:
-        return parse_gh_pr_json(str(stdout or ""))
+        parsed = parse_gh_pr_json(stdout_text)
     except ValueError as exc:
         raise RuntimeError(f"invalid gh pr view JSON for {clean_repo}#{clean_pr}: {exc}") from exc
+
+    if parsed["prNumber"] != clean_pr:
+        raise RuntimeError(
+            f"gh pr view PR number mismatch for {clean_repo}#{clean_pr}: got #{parsed['prNumber']}"
+        )
+    return parsed

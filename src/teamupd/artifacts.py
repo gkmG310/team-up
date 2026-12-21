@@ -512,7 +512,54 @@ def evaluate_artifact_evidence(
     required_level: str = "L0",
 ) -> dict[str, Any]:
     """Evaluate L0-L4 evidence ladder and gate status for a delivery or artifact."""
-    from .evidence_gates import check_evidence_gate, evaluate_evidence_ladder
+    from collections.abc import Iterable, Mapping
+    from .evidence_gates import check_evidence_gate, evaluate_evidence_ladder, format_evidence_badge
+
+    if (
+        checks is not None
+        and not isinstance(checks, (str, bytes, bytearray, Mapping))
+        and isinstance(checks, Iterable)
+    ):
+        checks_list = list(checks)
+        legacy_failed: list[dict[str, Any]] = []
+        legacy_kinds: list[str] = []
+        for item in checks_list:
+            if (
+                isinstance(item, Mapping)
+                and "kind" in item
+                and not item.get("name")
+                and not item.get("checkName")
+                and not item.get("argv")
+            ):
+                kind = str(item.get("kind") or "").strip() or "artifact_acceptance_check"
+                legacy_kinds.append(kind)
+                legacy_failed.append(
+                    {
+                        "name": kind,
+                        "level": "L0",
+                        "passed": False,
+                        "reason": "legacy_artifact_acceptance_check_not_code_evidence",
+                    }
+                )
+        if legacy_failed:
+            tiers = {"L1": False, "L2": False, "L3": False, "L4": False}
+            blockers = [
+                f"拒绝混用旧产物验收检查记录 ({', '.join(legacy_kinds)})，其缺少 name/argv 且不可映射为 L1-L4 代码证据"
+            ]
+            gate = check_evidence_gate("L0", required_level)
+            return {
+                "level": "L0",
+                "badge": format_evidence_badge("L0"),
+                "tiers": tiers,
+                "failedChecks": legacy_failed,
+                "blockers": blockers,
+                "details": {
+                    "tiers": dict(tiers),
+                    "failedChecks": list(legacy_failed),
+                },
+                "gate": gate,
+            }
+        checks = checks_list
 
     result = evaluate_evidence_ladder(
         checks=checks,

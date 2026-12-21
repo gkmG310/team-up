@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
 
 from teamupd.pr_review_loop import (
@@ -172,10 +173,11 @@ class TestPrReviewLoop(unittest.TestCase):
             self.assertNotIn("MIIEpAIBAAKCAQEA", stored)
 
     def test_parse_gh_pr_json_and_fetch_pr_metadata(self) -> None:
+        full_sha = "ABCDEF1234567890abcdef1234567890ABCDEF12"
         payload = json.dumps({
             "number": 128,
             "title": "Add PR SHA dedup loop",
-            "headRefOid": "ABCDEF1234567890",
+            "headRefOid": full_sha,
             "baseRefName": "main",
             "headRefName": "feat/pr-loop",
             "url": "https://github.com/acme/team-up/pull/128",
@@ -183,10 +185,23 @@ class TestPrReviewLoop(unittest.TestCase):
         })
         parsed = parse_gh_pr_json(payload)
         self.assertEqual(parsed["prNumber"], 128)
-        self.assertEqual(parsed["headSha"], "abcdef1234567890")
+        self.assertEqual(parsed["headSha"], full_sha.lower())
         self.assertEqual(parsed["baseBranch"], "main")
         self.assertEqual(parsed["headBranch"], "feat/pr-loop")
         self.assertEqual(parsed["state"], "OPEN")
+
+        # Short headRefOid must be rejected by parse_gh_pr_json
+        short_payload = json.dumps({
+            "number": 128,
+            "title": "Short SHA",
+            "headRefOid": "abcdef1234567890",
+            "baseRefName": "main",
+            "headRefName": "feat/pr-loop",
+            "url": "https://github.com/acme/team-up/pull/128",
+            "state": "OPEN",
+        })
+        with self.assertRaises(ValueError):
+            parse_gh_pr_json(short_payload)
 
         seen_argv: list[list[str]] = []
 
@@ -196,14 +211,251 @@ class TestPrReviewLoop(unittest.TestCase):
 
         meta = fetch_pr_metadata("acme/team-up", 128, runner=ok_runner)
         self.assertEqual(meta["prNumber"], 128)
-        self.assertEqual(meta["headSha"], "abcdef1234567890")
-        self.assertEqual(seen_argv[0][:4], ["gh", "pr", "view", "128"])
+        self.assertEqual(meta["headSha"], full_sha.lower())
+        self.assertEqual(seen_argv[0][:5], ["gh", "pr", "view", "128", "--repo=acme/team-up"])
 
         def fail_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
             return subprocess.CompletedProcess(argv, 1, stdout="", stderr="not found")
 
         with self.assertRaises(RuntimeError):
             fetch_pr_metadata("acme/team-up", 128, runner=fail_runner)
+
+    def test_short_and_full_sha_dedup_and_ambiguity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger = PrReviewLedger(Path(tmpdir) / "pr_reviews.db")
+            full_sha = "1234567890abcdef1234567890abcdef12345678"
+            short_sha = full_sha[:10]
+
+            # Record full SHA -> short SHA query must skip
+            ledger.record_review("acme/repo", 1, full_sha, verdict="approved", summary="done")
+            check_short = ledger.should_review("acme/repo", 1, short_sha)
+            self.assertFalse(check_short["shouldReview"])
+            self.assertEqual(check_short["reason"], "already_reviewed_sha")
+            self.assertEqual(check_short["previousVerdict"], "approved")
+
+            # Record short SHA -> full SHA query must skip
+            full_sha2 = "abcdef1234567890abcdef1234567890abcdef12"
+            short_sha2 = full_sha2[:8]
+            ledger.record_review("acme/repo", 2, short_sha2, verdict="changes_requested", summary="fix")
+            check_full = ledger.should_review("acme/repo", 2, full_sha2)
+            self.assertFalse(check_full["shouldReview"])
+            self.assertEqual(check_full["reason"], "already_reviewed_sha")
+            self.assertEqual(check_full["previousVerdict"], "changes_requested")
+
+            # Ambiguous short SHA matching two recorded full SHAs must raise ValueError
+            sha_a = "deadbeef00" + "0" * 30
+            sha_b = "deadbeef11" + "1" * 30
+            ledger.record_review("acme/repo", 3, sha_a, verdict="approved", summary="a")
+            ledger.record_review("acme/repo", 3, sha_b, verdict="approved", summary="b")
+            with self.assertRaises(ValueError):
+                ledger.should_review("acme/repo", 3, "deadbeef")
+            with self.assertRaises(ValueError):
+                ledger.claim_review("acme/repo", 3, "deadbeef")
+
+    def test_concurrent_claim_review_single_winner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "pr_reviews.db"
+            # Initialize schema once before concurrent workers open separate instances
+            PrReviewLedger(db_path)
+            sha = "a" * 40
+            workers = 6
+            barrier = threading.Barrier(workers)
+            results: list[dict[str, object]] = []
+            errors: list[Exception] = []
+            res_lock = threading.Lock()
+
+            def worker(idx: int) -> None:
+                try:
+                    local_ledger = PrReviewLedger(db_path)
+                    barrier.wait(timeout=5.0)
+                    r = local_ledger.claim_review(
+                        "acme/repo",
+                        77,
+                        sha,
+                        reviewer_role=f"worker-{idx}",
+                        review_id=f"rev-{idx}",
+                    )
+                    with res_lock:
+                        results.append(r)
+                except Exception as exc:  # pragma: no cover
+                    with res_lock:
+                        errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(workers)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), workers)
+            claimed_count = sum(1 for r in results if r["claimed"] is True)
+            rejected_count = sum(1 for r in results if r["claimed"] is False)
+            self.assertEqual(claimed_count, 1)
+            self.assertEqual(rejected_count, workers - 1)
+            for r in results:
+                if not r["claimed"]:
+                    self.assertEqual(r["reason"], "review_in_progress")
+
+    def test_terminal_verdict_protected_from_error_and_in_progress_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger = PrReviewLedger(Path(tmpdir) / "pr_reviews.db")
+            sha = "b" * 40
+            ledger.record_review("acme/repo", 50, sha, verdict="approved", summary="LGTM")
+
+            # Without force=True, error and in_progress cannot overwrite completed verdict
+            with self.assertRaises(ValueError):
+                ledger.record_review("acme/repo", 50, sha, verdict="error", summary="late crash")
+            with self.assertRaises(ValueError):
+                ledger.record_review("acme/repo", 50, sha, verdict="in_progress", summary="restart")
+
+            # Terminal state remains intact
+            check = ledger.should_review("acme/repo", 50, sha)
+            self.assertFalse(check["shouldReview"])
+            self.assertEqual(check["previousVerdict"], "approved")
+
+            # With force=True, overwrite succeeds
+            forced = ledger.record_review("acme/repo", 50, sha, verdict="error", summary="manual reset", force=True)
+            self.assertEqual(forced["verdict"], "error")
+            check_after = ledger.should_review("acme/repo", 50, sha)
+            self.assertTrue(check_after["shouldReview"])
+            self.assertEqual(check_after["reason"], "retry_after_error")
+
+    def test_stale_in_progress_nan_inf_and_future_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger = PrReviewLedger(Path(tmpdir) / "pr_reviews.db")
+            sha = "c" * 40
+            t0 = datetime(2026, 12, 21, 15, 0, 0, tzinfo=timezone.utc)
+            ledger.record_review("acme/repo", 60, sha, verdict="in_progress", summary="running", updated_at=t0)
+
+            # NaN and inf must raise ValueError
+            for bad_stale in (float("nan"), float("inf"), float("-inf"), -1, True):
+                with self.assertRaises(ValueError):
+                    ledger.should_review("acme/repo", 60, sha, stale_in_progress_sec=bad_stale)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    ledger.claim_review("acme/repo", 60, sha, stale_in_progress_sec=bad_stale)  # type: ignore[arg-type]
+
+            # Future updated_at (now < updated_at) must NOT be treated as stale even with stale_in_progress_sec=0
+            future_check = ledger.should_review(
+                "acme/repo",
+                60,
+                sha,
+                stale_in_progress_sec=0,
+                now=t0 - timedelta(minutes=10),
+            )
+            self.assertFalse(future_check["shouldReview"])
+            self.assertEqual(future_check["reason"], "review_in_progress")
+
+    def test_leading_dash_repo_and_unc_db_path_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger = PrReviewLedger(Path(tmpdir) / "pr_reviews.db")
+            for bad_repo in ("-evil/repo", ".evil/repo", "_evil/repo", "--flag/repo"):
+                with self.assertRaises(ValueError):
+                    ledger.should_review(bad_repo, 1, "d" * 40)
+                with self.assertRaises(ValueError):
+                    fetch_pr_metadata(bad_repo, 1, runner=lambda argv: subprocess.CompletedProcess(argv, 0, stdout="", stderr=""))
+
+        for unc_path in (r"\\server\share\pr_reviews.db", "//server/share/pr_reviews.db"):
+            with self.assertRaises(ValueError):
+                PrReviewLedger(unc_path)
+
+    def test_fetch_pr_metadata_mismatch_timeout_and_sanitization(self) -> None:
+        full_sha = "e" * 40
+        mismatch_payload = json.dumps({
+            "number": 999,
+            "title": "Wrong PR",
+            "headRefOid": full_sha,
+            "baseRefName": "main",
+            "headRefName": "feat/wrong",
+            "url": "https://github.com/acme/repo/pull/999",
+            "state": "OPEN",
+        })
+
+        # PR number mismatch must raise RuntimeError
+        with self.assertRaises(RuntimeError):
+            fetch_pr_metadata(
+                "acme/repo",
+                128,
+                runner=lambda argv: subprocess.CompletedProcess(argv, 0, stdout=mismatch_payload, stderr=""),
+            )
+
+        # Invalid timeout values must raise ValueError
+        for bad_timeout in (0, -5.0, float("nan"), float("inf"), float("-inf"), True):
+            with self.assertRaises(ValueError):
+                fetch_pr_metadata(
+                    "acme/repo",
+                    128,
+                    runner=lambda argv: subprocess.CompletedProcess(argv, 0, stdout=mismatch_payload, stderr=""),
+                    timeout=bad_timeout,  # type: ignore[arg-type]
+                )
+
+        # Subprocess timeout exception must be wrapped in RuntimeError
+        def timeout_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            raise subprocess.TimeoutExpired(argv, timeout=1.0)
+
+        with self.assertRaises(RuntimeError):
+            fetch_pr_metadata("acme/repo", 128, runner=timeout_runner, timeout=1.0)
+
+        # Oversized stdout must be rejected
+        huge_payload = json.dumps({
+            "number": 128,
+            "title": "x" * (600 * 1024),
+            "headRefOid": full_sha,
+            "baseRefName": "main",
+            "headRefName": "feat/huge",
+            "url": "https://github.com/acme/repo/pull/128",
+            "state": "OPEN",
+        })
+        with self.assertRaises(RuntimeError):
+            fetch_pr_metadata(
+                "acme/repo",
+                128,
+                runner=lambda argv: subprocess.CompletedProcess(argv, 0, stdout=huge_payload, stderr=""),
+            )
+
+        # Sanitization and truncation on title/headBranch/url/state
+        long_payload = json.dumps({
+            "number": 128,
+            "title": "Line1\nLine2\t" + ("T" * 400),
+            "headRefOid": full_sha,
+            "baseRefName": "main",
+            "headRefName": "feat/\n" + ("b" * 300),
+            "url": "https://github.com/acme/repo/pull/128?" + ("q" * 600),
+            "state": "OPEN\r\n" + ("S" * 100),
+        })
+        sanitized = parse_gh_pr_json(long_payload)
+        self.assertNotIn("\n", sanitized["title"])
+        self.assertLessEqual(len(sanitized["title"]), 300)
+        self.assertNotIn("\n", sanitized["headBranch"])
+        self.assertLessEqual(len(sanitized["headBranch"]), 256)
+        self.assertLessEqual(len(sanitized["url"]), 512)
+        self.assertNotIn("\r", sanitized["state"])
+        self.assertLessEqual(len(sanitized["state"]), 64)
+
+    def test_list_pr_history_limit_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger = PrReviewLedger(Path(tmpdir) / "pr_reviews.db")
+            base_t = datetime(2026, 12, 21, 16, 0, 0, tzinfo=timezone.utc)
+            for idx in range(5):
+                sha = f"{idx:040x}"
+                ledger.record_review(
+                    "acme/repo",
+                    88,
+                    sha,
+                    verdict="approved",
+                    summary=f"run-{idx}",
+                    updated_at=base_t + timedelta(seconds=idx),
+                )
+
+            # limit <= 0 clamps to 1
+            self.assertEqual(len(ledger.list_pr_history("acme/repo", 88, limit=0)), 1)
+            self.assertEqual(len(ledger.list_pr_history("acme/repo", 88, limit=-10)), 1)
+            # limit > 100 clamps to 100 (returns all 5 available)
+            self.assertEqual(len(ledger.list_pr_history("acme/repo", 88, limit=500)), 5)
+            # bool / non-int raises ValueError
+            for bad_limit in (True, False, "10", 1.5):
+                with self.assertRaises(ValueError):
+                    ledger.list_pr_history("acme/repo", 88, limit=bad_limit)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

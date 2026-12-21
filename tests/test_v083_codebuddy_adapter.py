@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import stat
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from teamupd.adapters.base import HostCliInfo
 from teamupd.adapters.codebuddy import CodeBuddyAdapter
@@ -14,7 +18,7 @@ from teamupd.adapters.registry import (
     CORE_BUILTIN_ROLES,
 )
 from teamupd.cli_versions import CLI_MIN_VERSIONS, evaluate_cli_version
-from trisession.model_probe import _probe_codebuddy, probe_host_models
+from trisession.model_probe import _clean_codebuddy_meta_str, _probe_codebuddy, probe_host_models
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -31,20 +35,21 @@ class TestCodeBuddyAdapter(unittest.TestCase):
             argv_rw,
             [
                 "/usr/local/bin/codebuddy",
-                "-p",
-                "fix bug",
                 "--output-format",
                 "stream-json",
                 "--verbose",
                 "--permission-mode",
                 "bypassPermissions",
+                "-p",
+                "--",
+                "fix bug",
             ],
         )
 
         argv_ro = adapter.build_argv(
             cli,
             workspace=ws,
-            prompt="review code",
+            prompt="--review code",
             model="claude-4.5-sonnet",
             resume_session_id="sess-42",
             read_only=True,
@@ -53,8 +58,6 @@ class TestCodeBuddyAdapter(unittest.TestCase):
             argv_ro,
             [
                 "/usr/local/bin/codebuddy",
-                "-p",
-                "review code",
                 "--output-format",
                 "stream-json",
                 "--verbose",
@@ -64,6 +67,9 @@ class TestCodeBuddyAdapter(unittest.TestCase):
                 "claude-4.5-sonnet",
                 "--resume",
                 "sess-42",
+                "-p",
+                "--",
+                "--review code",
             ],
         )
 
@@ -208,13 +214,217 @@ class TestCodeBuddyAdapter(unittest.TestCase):
             self.assertNotIn("apiKey", serialized)
             self.assertNotIn("headers", serialized)
 
-            # Also verify probe_host_models exposes "codebuddy"
-            full_probe = probe_host_models(home_dir=home, cc_switch_dir=home / ".cc-switch")
+            # Also verify probe_host_models exposes "codebuddy" without invoking real agy.exe
+            fake_agy = {
+                "defaultModel": None,
+                "defaultDisplayName": None,
+                "availableModels": [],
+                "supportsCliOverride": False,
+                "supportsEffortOverride": False,
+                "cliFlag": None,
+                "source": "unavailable",
+                "stale": True,
+            }
+            with mock.patch("trisession.model_probe._probe_antigravity", return_value=fake_agy):
+                full_probe = probe_host_models(home_dir=home, cc_switch_dir=home / ".cc-switch")
             self.assertIn("codebuddy", full_probe["roles"])
             self.assertEqual(full_probe["roles"]["codebuddy"]["defaultModel"], "glm-4.7-cb")
             full_serialized = json.dumps(full_probe["roles"]["codebuddy"], ensure_ascii=False)
             self.assertNotIn(secret_key, full_serialized)
             self.assertNotIn(secret_url, full_serialized)
+
+    def test_parse_output_preserves_earlier_system_session_id_and_rejects_error_subtypes(self) -> None:
+        adapter = CodeBuddyAdapter()
+        stdout = "\n".join([
+            json.dumps({"type": "system", "subtype": "init", "session_id": "sys-sess-99"}),
+            json.dumps({"type": "assistant", "message": {"model": "claude-4.5-sonnet", "content": []}}),
+            json.dumps({"type": "result", "subtype": "success", "result": "completed cleanly"}),
+        ]).encode("utf-8")
+        completed, sid, model, summary = adapter.parse_output(stdout)
+        self.assertTrue(completed)
+        self.assertEqual(sid, "sys-sess-99")
+        self.assertEqual(model, "claude-4.5-sonnet")
+        self.assertEqual(summary, "completed cleanly")
+
+        for bad_subtype in ("error_budget", "error_unknown", "cancelled", "aborted", "timeout"):
+            err_stdout = "\n".join([
+                json.dumps({"type": "system", "session_id": f"sys-{bad_subtype}"}),
+                json.dumps({"type": "result", "subtype": bad_subtype, "result": "partial"}),
+            ]).encode("utf-8")
+            done, err_sid, _m, err_summary = adapter.parse_output(err_stdout)
+            self.assertFalse(done, f"subtype {bad_subtype!r} must not be treated as completed")
+            self.assertEqual(err_sid, f"sys-{bad_subtype}")
+            self.assertEqual(err_summary, "")
+
+    def test_build_argv_rejects_option_injection_and_invalid_entry_js(self) -> None:
+        adapter = CodeBuddyAdapter()
+        cli = HostCliInfo(role="codebuddy", configured=True, exe="/usr/local/bin/codebuddy", status="ready")
+        ws = Path("/tmp/demo-ws")
+
+        with self.assertRaises(ValueError):
+            adapter.build_argv(cli, workspace=ws, prompt="hi", model="--evil-flag")
+        with self.assertRaises(ValueError):
+            adapter.build_argv(cli, workspace=ws, prompt="hi", resume_session_id="-r")
+
+        for bad_entry in (
+            "relative/cli.js",
+            r"\\server\share\cli.js",
+            "/usr/local/bin/not-js.py",
+            "/usr/local/bin/../evil/cli.js",
+        ):
+            bad_cli = HostCliInfo(
+                role="codebuddy",
+                configured=True,
+                exe="/usr/bin/node",
+                status="ready",
+                extra={"entry_js": bad_entry},
+            )
+            with self.assertRaises(ValueError):
+                adapter.build_argv(bad_cli, workspace=ws, prompt="hi")
+            with self.assertRaises(ValueError):
+                adapter.build_version_argv(bad_cli)
+
+        # Reject symlink / reparse point entry_js
+        with tempfile.TemporaryDirectory() as tmpdir:
+            real_js = Path(tmpdir) / "real.js"
+            real_js.write_text("console.log('ok');\n", encoding="utf-8")
+            fake_lstat = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+            orig_lstat = os.lstat
+
+            def patched_lstat(path: Path | str, *args: object, **kwargs: object) -> os.stat_result:
+                if Path(path) == real_js:
+                    return fake_lstat
+                return orig_lstat(path, *args, **kwargs)
+
+            sym_cli = HostCliInfo(
+                role="codebuddy",
+                configured=True,
+                exe="/usr/bin/node",
+                status="ready",
+                extra={"entry_js": str(real_js)},
+            )
+            with mock.patch("teamupd.adapters.codebuddy.os.lstat", side_effect=patched_lstat):
+                with self.assertRaises(ValueError):
+                    adapter.build_argv(sym_cli, workspace=ws, prompt="hi")
+
+    def test_discover_exe_skips_symlink_and_reparse_point(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            if os.name == "nt":
+                cand = home / ".local" / "bin" / "codebuddy.exe"
+            else:
+                cand = home / ".local" / "bin" / "codebuddy"
+            cand.parent.mkdir(parents=True, exist_ok=True)
+            cand.write_text("fake", encoding="utf-8")
+
+            fake_reparse = SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o755,
+                st_file_attributes=getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400),
+            )
+            orig_lstat = os.lstat
+
+            def patched_lstat(path: Path | str, *args: object, **kwargs: object) -> object:
+                if Path(path) == cand:
+                    return fake_reparse
+                return orig_lstat(path, *args, **kwargs)
+
+            adapter = CodeBuddyAdapter()
+            with (
+                mock.patch("teamupd.adapters.codebuddy.Path.home", return_value=home),
+                mock.patch("teamupd.adapters.codebuddy.os.lstat", side_effect=patched_lstat),
+                mock.patch("teamupd.adapters.codebuddy.resolve_executable", return_value=""),
+            ):
+                exe, extra, reason = adapter.discover_exe()
+            self.assertEqual(exe, "")
+            self.assertEqual(extra, {})
+            self.assertIn("codebuddy", reason.lower())
+
+    def test_probe_codebuddy_subprocess_isolation_and_c1_bom_cleaning(self) -> None:
+        # C1 control chars and U+2028/U+2029/U+FEFF must be stripped
+        dirty = "\ufeffDeepSeek\x85 V3.2\u2028\u2029\x9b"
+        self.assertEqual(_clean_codebuddy_meta_str(dirty), "DeepSeek V3.2")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            exe_path = Path(tmpdir) / ("codebuddy.exe" if os.name == "nt" else "codebuddy")
+            exe_path.write_text("binary", encoding="utf-8")
+            cmd_path = Path(tmpdir) / "codebuddy.cmd"
+            cmd_path.write_text("@echo off", encoding="utf-8")
+
+            captured_calls: list[dict[str, object]] = []
+
+            def fake_run_ok(argv: list[str], cwd: Path, **kwargs: object) -> SimpleNamespace:
+                captured_calls.append({"argv": argv, "cwd": cwd, "kwargs": kwargs})
+                return SimpleNamespace(
+                    status="exited",
+                    exit_code=0,
+                    stdout=b"Currently supported: (deepseek-v3.2, gpt-5.3)\n",
+                    stderr=b"",
+                )
+
+            def fake_run_fail(argv: list[str], cwd: Path, **kwargs: object) -> SimpleNamespace:
+                captured_calls.append({"argv": argv, "cwd": cwd, "kwargs": kwargs})
+                return SimpleNamespace(
+                    status="exited",
+                    exit_code=1,
+                    stdout=b"Currently supported: (should-be-ignored)\n",
+                    stderr=b"boom",
+                )
+
+            # Respect TEAMUP_SANDBOX / TEAMUP_SKIP_CLI_VERSION_PROBE
+            with (
+                mock.patch.dict(os.environ, {"TEAMUP_SANDBOX": "1"}, clear=False),
+                mock.patch("trisession.headless_job.run_headless_process", side_effect=fake_run_ok),
+            ):
+                res_sb = _probe_codebuddy(None, exe_path=str(exe_path), run_subprocess=True)
+            self.assertEqual(res_sb["availableModels"], [])
+            self.assertEqual(captured_calls, [])
+
+            with (
+                mock.patch.dict(os.environ, {"TEAMUP_SKIP_CLI_VERSION_PROBE": "true"}, clear=False),
+                mock.patch("trisession.headless_job.run_headless_process", side_effect=fake_run_ok),
+            ):
+                res_skip = _probe_codebuddy(None, exe_path=str(exe_path), run_subprocess=True)
+            self.assertEqual(res_skip["availableModels"], [])
+            self.assertEqual(captured_calls, [])
+
+            # Reject relative, UNC, and .cmd/.bat paths
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("TEAMUP_SANDBOX", "TEAMUP_SKIP_CLI_VERSION_PROBE")}
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch("trisession.headless_job.run_headless_process", side_effect=fake_run_ok),
+            ):
+                for bad_exe in ("codebuddy.exe", r"\\server\share\codebuddy.exe", str(cmd_path)):
+                    res_bad = _probe_codebuddy(None, exe_path=bad_exe, run_subprocess=True)
+                    self.assertEqual(res_bad["availableModels"], [])
+            self.assertEqual(captured_calls, [])
+
+            # Non-zero exit discards stdout
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch("trisession.headless_job.run_headless_process", side_effect=fake_run_fail),
+            ):
+                res_fail = _probe_codebuddy(None, exe_path=str(exe_path), run_subprocess=True)
+            self.assertEqual(res_fail["availableModels"], [])
+            self.assertEqual(len(captured_calls), 1)
+
+            # Exit code 0 succeeds with whitelisted env, isolated temp cwd, and output_limit
+            captured_calls.clear()
+            env_with_secret = {**clean_env, "MY_SECRET_TOKEN": "super-secret-value"}
+            with (
+                mock.patch.dict(os.environ, env_with_secret, clear=True),
+                mock.patch("trisession.headless_job.run_headless_process", side_effect=fake_run_ok),
+            ):
+                res_ok = _probe_codebuddy(None, exe_path=str(exe_path), run_subprocess=True)
+            self.assertEqual([m["id"] for m in res_ok["availableModels"]], ["deepseek-v3.2", "gpt-5.3"])
+            self.assertEqual(len(captured_calls), 1)
+            call_kwargs = captured_calls[0]["kwargs"]
+            assert isinstance(call_kwargs, dict)
+            passed_env = call_kwargs.get("env")
+            assert isinstance(passed_env, dict)
+            self.assertNotIn("MY_SECRET_TOKEN", passed_env)
+            self.assertEqual(passed_env.get("NO_COLOR"), "1")
+            self.assertGreater(int(call_kwargs.get("output_limit", 0)), 0)
+            self.assertNotEqual(captured_calls[0]["cwd"], Path.cwd())
 
     def test_workbench_js_contains_codebuddy_metadata(self) -> None:
         js_path = REPO_ROOT / "window" / "kimi_vendor" / "workbench.js"
