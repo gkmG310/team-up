@@ -16,6 +16,7 @@ Security invariants:
 """
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 import re
@@ -173,8 +174,40 @@ def probe_docker_verify_runtime(
     image: str | None = None,
     *,
     timeout: float = 5.0,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Probe whether a Linux Docker daemon and the sandbox verify image are ready."""
+    try:
+        t_val = float(timeout)
+    except (TypeError, ValueError):
+        t_val = float("nan")
+    if not math.isfinite(t_val):
+        return {
+            "ok": False,
+            "dockerExe": "",
+            "image": str(image).strip() if image is not None else "",
+            "osType": "",
+            "reason": "docker_info_failed: TimeoutExpired",
+            "timedOut": True,
+        }
+    local_deadline = time.monotonic() + max(0.0, t_val)
+    if deadline is not None:
+        try:
+            d_val = float(deadline)
+        except (TypeError, ValueError):
+            d_val = float("nan")
+        if math.isnan(d_val) or d_val == float("-inf"):
+            return {
+                "ok": False,
+                "dockerExe": "",
+                "image": str(image).strip() if image is not None else "",
+                "osType": "",
+                "reason": "docker_info_failed: TimeoutExpired",
+                "timedOut": True,
+            }
+        probe_deadline = local_deadline if d_val == float("inf") else min(local_deadline, d_val)
+    else:
+        probe_deadline = local_deadline
     try:
         eff_image = str(image).strip() if image is not None else configured_docker_verify_image()
         if not _IMAGE_RE.fullmatch(eff_image) or ".." in eff_image:
@@ -194,6 +227,16 @@ def probe_docker_verify_runtime(
             "reason": str(exc),
         }
 
+    if probe_deadline - time.monotonic() <= 0.0:
+        return {
+            "ok": False,
+            "dockerExe": "",
+            "image": eff_image,
+            "osType": "",
+            "reason": "docker_info_failed: TimeoutExpired",
+            "timedOut": True,
+        }
+
     docker_exe = resolve_docker_exe()
     if not docker_exe:
         return {
@@ -203,9 +246,6 @@ def probe_docker_verify_runtime(
             "osType": "",
             "reason": "docker_cli_not_found",
         }
-
-    probe_deadline = time.monotonic() + max(0.0, float(timeout))
-    host_env = _minimal_host_docker_env()
     rem_info = probe_deadline - time.monotonic()
     if rem_info <= 0.0:
         return {
@@ -216,6 +256,8 @@ def probe_docker_verify_runtime(
             "reason": "docker_info_failed: TimeoutExpired",
             "timedOut": True,
         }
+
+    host_env = _minimal_host_docker_env()
     try:
         info_proc = subprocess.run(
             [docker_exe, "info", "--format", "{{.OSType}}"],
@@ -575,7 +617,7 @@ def run_isolated_docker_verification(
                         "outputPreview": "verification total timeout budget exceeded",
                     },
                 )
-            probe = probe_docker_verify_runtime(image, timeout=min(5.0, rem_probe))
+            probe = probe_docker_verify_runtime(image, timeout=min(5.0, rem_probe), deadline=deadline)
         else:
             probe = probe_docker_verify_runtime(image)
         if cancel_check and cancel_check():

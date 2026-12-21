@@ -2787,6 +2787,61 @@ class McpLeaseManager:
                 status=503,
             )
 
+    def _settle_expired_if_eligible(self, lease: McpLease, *, reason: str) -> None:
+        """Expire a lease only after confirming it is neither drain-held nor cancelled."""
+        self._guard_not_drain_held(lease, settle_if_held=True)
+        cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
+        if cancel_state is True:
+            raise StoreError("dispatch_cancelled", "任务已取消，已中止验证", status=409)
+        if cancel_state is None:
+            raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
+        self._settle_expired(lease)
+        raise StoreError("mcp_lease_expired", reason, status=409)
+
+    def _prepare_verify_lease_budget(self, lease: McpLease) -> float:
+        """Reserve bounded lease headroom before blocking verification; never revive expired leases."""
+        self._guard_not_drain_held(lease, settle_if_held=True)
+        cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
+        if cancel_state is True:
+            raise StoreError("dispatch_cancelled", "任务已取消，已中止验证", status=409)
+        if cancel_state is None:
+            raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，已中止验证", status=503)
+        requested = max(0.0, float(self.verify_total_timeout_sec))
+        retry_headroom = min(60.0, max(1.0, requested * 0.25))
+        expired = False
+        effective_timeout = requested
+        with self._lock:
+            now = time.time()
+            if self._leases.get(lease.dispatch_id) is not lease:
+                raise StoreError(
+                    "mcp_lease_not_found",
+                    f"未找到 MCP 领单租约: {lease.dispatch_id}",
+                    status=404,
+                )
+            cur_exp = float(lease.lease_expires_at or 0.0)
+            base_created = lease.created_at if lease.created_at > 0 else now
+            cap = base_created + _LEASE_EXTEND_CAP_SEC
+            if now >= cur_exp or now >= cap:
+                expired = True
+            else:
+                next_exp = min(cap, max(cur_exp, now + requested + retry_headroom))
+                rem_lease = next_exp - now
+                if rem_lease >= requested + retry_headroom:
+                    effective_timeout = requested
+                else:
+                    effective_timeout = max(
+                        0.0,
+                        min(requested, rem_lease - min(retry_headroom, rem_lease * 0.25)),
+                    )
+                if requested > 0.0 and effective_timeout <= 0.0:
+                    expired = True
+                else:
+                    lease.lease_expires_at = next_exp
+                    lease.last_heartbeat_at = now
+        if expired:
+            self._settle_expired_if_eligible(lease, reason="MCP 领单租约已过期，无法继续验证")
+        return effective_timeout
+
     def _run_verify(
         self,
         handle: Any,
@@ -2796,6 +2851,7 @@ class McpLeaseManager:
         lease: McpLease | None = None,
         dispatch_id: str = "",
         isolated: bool = False,
+        total_timeout_override: float | None = None,
     ) -> Any:
         did = lease.dispatch_id if lease is not None else str(dispatch_id or "")
         need_isolated = bool(isolated) or (
@@ -2866,10 +2922,15 @@ class McpLeaseManager:
                 return dict(values)
             return {k: v for k, v in values.items() if k in params}
 
+        effective_total_timeout = (
+            self.verify_total_timeout_sec
+            if total_timeout_override is None
+            else float(total_timeout_override)
+        )
         verify_kwargs: dict[str, Any] = {
             "cancel_check": _cancel_check,
             "on_proc_meta": _on_proc_meta,
-            "total_timeout": self.verify_total_timeout_sec,
+            "total_timeout": effective_total_timeout,
         }
         if need_isolated:
             verify_kwargs["isolated"] = True
@@ -3064,6 +3125,12 @@ class McpLeaseManager:
             if verify_commands:
                 if self._requires_isolated_verify(lease.role, lease.job):
                     self._require_isolated_verify_ready()
+                try:
+                    verify_timeout = self._prepare_verify_lease_budget(lease)
+                except StoreError as exc:
+                    if exc.code == "dispatch_cancelled":
+                        return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
+                    raise
                 self._mark_status(lease, "verifying")
                 lease.phase = "verifying"
                 self._write_live_progress(
@@ -3073,7 +3140,13 @@ class McpLeaseManager:
                     notify=True,
                 )
                 try:
-                    verify_res = self._run_verify(handle, verify_commands, verify_python_path, lease=lease)
+                    verify_res = self._run_verify(
+                        handle,
+                        verify_commands,
+                        verify_python_path,
+                        lease=lease,
+                        total_timeout_override=verify_timeout,
+                    )
                 except JobDrainUnverified as exc:
                     pending_meta = getattr(exc, "pending_meta", None)
                     if not isinstance(pending_meta, dict) or not pending_meta:
@@ -3185,6 +3258,13 @@ class McpLeaseManager:
                 if verify_rc_raw == "mcp_state_unavailable" or verify_cancel_state is None:
                     raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
                 if verify_rc_raw == "isolated_verify_unavailable":
+                    if time.time() >= float(lease.lease_expires_at or 0.0):
+                        try:
+                            self._settle_expired_if_eligible(lease, reason="MCP 领单租约已过期，无法继续重试验证")
+                        except StoreError as exc:
+                            if exc.code == "dispatch_cancelled":
+                                return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
+                            raise
                     vf_raw = getattr(verify_res, "failure", None)
                     msg = (
                         "Docker 隔离验证槽位正忙，请稍后重试"
@@ -3260,7 +3340,8 @@ class McpLeaseManager:
                 return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
         except StoreError as exc:
             if exc.code in ("isolated_verify_unavailable", "mcp_state_unavailable"):
-                if self._query_dispatch_drain_held(lease.dispatch_id) is True:
+                drain_held_exc = self._query_dispatch_drain_held(lease.dispatch_id)
+                if drain_held_exc is True:
                     conclusion = "旧执行容器或进程排空未确认，已冻结现场，禁止继续提交"
                     settled_fail = self._settle_drain_held(
                         lease,
@@ -3274,6 +3355,14 @@ class McpLeaseManager:
                         conclusion=conclusion,
                         settled=settled_fail is not None,
                     )
+                if (
+                    exc.code == "isolated_verify_unavailable"
+                    and drain_held_exc is False
+                    and self._query_dispatch_cancelled(lease.dispatch_id) is False
+                    and time.time() >= float(lease.lease_expires_at or 0.0)
+                ):
+                    self._settle_expired(lease)
+                    raise StoreError("mcp_lease_expired", "MCP 领单租约已过期，无法继续重试验证", status=409) from exc
                 _restore_editing()
             raise
 
@@ -4226,8 +4315,15 @@ class McpLeaseManager:
                 raise StoreError("dispatch_cancelled", "任务已取消，已中止验证", status=409)
             if cancel_before is None:
                 raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，已中止验证", status=503)
+            verify_timeout = self._prepare_verify_lease_budget(lease)
             try:
-                vres = self._run_verify(lease.handle, commands, python_paths, lease=lease)
+                vres = self._run_verify(
+                    lease.handle,
+                    commands,
+                    python_paths,
+                    lease=lease,
+                    total_timeout_override=verify_timeout,
+                )
             except JobDrainUnverified as exc:
                 pending_meta = getattr(exc, "pending_meta", None)
                 if not isinstance(pending_meta, dict) or not pending_meta:
@@ -4280,6 +4376,8 @@ class McpLeaseManager:
             if vrc == "mcp_state_unavailable" or cancel_after is None:
                 raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
             if vrc == "isolated_verify_unavailable":
+                if time.time() >= float(lease.lease_expires_at or 0.0):
+                    self._settle_expired_if_eligible(lease, reason="MCP 领单租约已过期，无法继续重试验证")
                 vf_raw = getattr(vres, "failure", None)
                 msg = (
                     "Docker 隔离验证槽位正忙，请稍后重试"
@@ -4320,6 +4418,15 @@ class McpLeaseManager:
                 if not isinstance(exc, StoreError) or exc.code != "orphan_process_drain_unverified":
                     self._settle_drain_held(lease, summary=f"隔离验证异常后检测到排空未确认，已冻结现场：{exc}")
                 raise
+            if (
+                held_now is False
+                and isinstance(exc, StoreError)
+                and exc.code == "isolated_verify_unavailable"
+                and self._query_dispatch_cancelled(lease.dispatch_id) is False
+                and time.time() >= float(lease.lease_expires_at or 0.0)
+            ):
+                self._settle_expired(lease)
+                raise StoreError("mcp_lease_expired", "MCP 领单租约已过期，无法继续重试验证", status=409) from exc
             if held_now is False:
                 with self._lock:
                     if self._leases.get(lease.dispatch_id) is lease and lease.phase == "verifying":
