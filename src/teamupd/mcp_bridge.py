@@ -1565,7 +1565,10 @@ class McpLeaseManager:
         except (TypeError, ValueError):
             return seq, tick
 
-    def _role_project_active_counts(self, role: str) -> dict[str, int]:
+    def _role_active_accounting(self, role: str) -> tuple[int, dict[str, int]]:
+        """Return (total_active, project_active_counts) matching store.py without double-counting SQL and memory."""
+        seen_dids: set[str] = set()
+        total = 0
         counts: dict[str, int] = {}
         read_fn = getattr(self.store, "_read", None)
         if callable(read_fn):
@@ -1582,28 +1585,34 @@ class McpLeaseManager:
                         f"   OR (d.status IN ('cancelled','failed') AND {held_pred}))",
                         (role,),
                     ).fetchall()
-                seen: set[str] = set()
+                sql_seen: set[str] = set()
+                sql_total = 0
+                sql_counts: dict[str, int] = {}
                 for row in rows:
                     did = str(row["dispatch_id"])
-                    if did in seen:
+                    if did in sql_seen:
                         continue
                     if row["status"] in ("cancelled", "failed") and (
                         not callable(is_held_fn) or not is_held_fn(row)
                     ):
                         continue
-                    seen.add(did)
+                    sql_seen.add(did)
+                    sql_total += 1
                     pid = str(row["project_id"] or "")
                     if pid:
-                        counts[pid] = counts.get(pid, 0) + 1
-                return counts
+                        sql_counts[pid] = sql_counts.get(pid, 0) + 1
+                seen_dids.update(sql_seen)
+                total += sql_total
+                for pid, cnt in sql_counts.items():
+                    counts[pid] = counts.get(pid, 0) + cnt
             except Exception:
                 pass
         with self._lock:
-            seen_dids: set[str] = set()
             for lease in self._leases.values():
                 if lease.role != role or lease.dispatch_id in seen_dids:
                     continue
                 seen_dids.add(lease.dispatch_id)
+                total += 1
                 job = lease.job if isinstance(lease.job, dict) else {}
                 proj = job.get("project") if isinstance(job.get("project"), dict) else {}
                 pid = str(proj.get("project_id") or job.get("projectId") or "")
@@ -1613,12 +1622,16 @@ class McpLeaseManager:
                 if entry.get("role") != role or did in seen_dids:
                     continue
                 seen_dids.add(did)
+                total += 1
                 job = entry.get("job") if isinstance(entry.get("job"), dict) else {}
                 proj = job.get("project") if isinstance(job.get("project"), dict) else {}
                 pid = str(proj.get("project_id") or job.get("projectId") or "")
                 if pid:
                     counts[pid] = counts.get(pid, 0) + 1
-        return counts
+        return total, counts
+
+    def _role_project_active_counts(self, role: str) -> dict[str, int]:
+        return self._role_active_accounting(role)[1]
 
     def _filter_claimable_cards(
         self,
@@ -1626,9 +1639,14 @@ class McpLeaseManager:
         cards: list[dict[str, Any]],
         limits: dict[str, int],
     ) -> list[dict[str, Any]]:
-        if role not in REMOTE_ISOLATED_VERIFY_ROLES or not cards:
+        if not cards:
             return cards
-        proj_counts = self._role_project_active_counts(role)
+        max_total = max(1, int(limits["maxTotal"]))
+        total_active, proj_counts = self._role_active_accounting(role)
+        if total_active >= max_total:
+            return []
+        if role not in REMOTE_ISOLATED_VERIFY_ROLES:
+            return cards
         per_proj = max(1, int(limits["perProject"]))
         max_projs = max(1, int(limits["maxProjects"]))
         active_projs = {p for p, c in proj_counts.items() if c > 0}
@@ -3167,7 +3185,13 @@ class McpLeaseManager:
                 if verify_rc_raw == "mcp_state_unavailable" or verify_cancel_state is None:
                     raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
                 if verify_rc_raw == "isolated_verify_unavailable":
-                    raise StoreError("isolated_verify_unavailable", "Docker 隔离验证运行时不可用，请稍后重试", status=503)
+                    vf_raw = getattr(verify_res, "failure", None)
+                    msg = (
+                        "Docker 隔离验证槽位正忙，请稍后重试"
+                        if isinstance(vf_raw, dict) and vf_raw.get("checkName") == "isolated-docker-slot"
+                        else "Docker 隔离验证运行时不可用，请稍后重试"
+                    )
+                    raise StoreError("isolated_verify_unavailable", msg, status=503)
                 if getattr(verify_res, "ok", False):
                     verified_count = int(getattr(verify_res, "passed_count", 0) or 0)
                 else:
@@ -4256,7 +4280,13 @@ class McpLeaseManager:
             if vrc == "mcp_state_unavailable" or cancel_after is None:
                 raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
             if vrc == "isolated_verify_unavailable":
-                raise StoreError("isolated_verify_unavailable", "Docker 隔离验证运行时不可用，请稍后重试", status=503)
+                vf_raw = getattr(vres, "failure", None)
+                msg = (
+                    "Docker 隔离验证槽位正忙，请稍后重试"
+                    if isinstance(vf_raw, dict) and vf_raw.get("checkName") == "isolated-docker-slot"
+                    else "Docker 隔离验证运行时不可用，请稍后重试"
+                )
+                raise StoreError("isolated_verify_unavailable", msg, status=503)
             passed = bool(getattr(vres, "ok", False))
             passed_count = int(getattr(vres, "passed_count", 0) or 0)
             total_count = int(getattr(vres, "total_count", len(commands)) or 0)

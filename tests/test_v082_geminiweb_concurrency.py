@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -15,6 +16,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
+from trisession.headless_job import HeadlessProcessResult
 from teamupd.adapters.base import HostCliInfo
 from teamupd.diagnostics import DiagnosticsTracker
 from teamupd.docker_verify import (
@@ -33,7 +35,7 @@ from teamupd.mcp_bridge import (
     pull_role_concurrency_limits,
 )
 from teamupd.mcp_remote import RemoteMcpServer
-from teamupd.runtime import WorktreeHandle
+from teamupd.runtime import ScopedDiffResult, WorktreeHandle
 from teamupd.scheduler import DispatchScheduler
 from teamupd.server import EventBroadcaster, TeamUpApp, TeamUpHTTPServer
 from teamupd.store import DEFAULT_PER_ROLE_CONCURRENCY, StoreError, TeamUpStore
@@ -408,14 +410,14 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
         self.assertIsNone(_acquire_docker_verify_slot(sem, deadline=time.monotonic() + 5.0, cancel_check=lambda: False))
         self.assertIsNone(_acquire_docker_verify_slot(sem, deadline=time.monotonic() + 5.0, cancel_check=lambda: False))
 
-        # Deadline expiry returns "verify_hook_timeout" promptly.
+        # Deadline expiry returns "isolated_verify_unavailable" promptly.
         t_start = time.monotonic()
         err_timeout = _acquire_docker_verify_slot(
             sem,
             deadline=t_start + 0.15,
             cancel_check=lambda: False,
         )
-        self.assertEqual(err_timeout, "verify_hook_timeout")
+        self.assertEqual(err_timeout, "isolated_verify_unavailable")
         self.assertLess(time.monotonic() - t_start, 1.5)
 
         # Cancellation callback returns "task_cancelled".
@@ -466,7 +468,7 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
         self.assertLessEqual(active["peak"], 4)
         self.assertGreaterEqual(active["peak"], 2)
 
-        # run_isolated_docker_verification propagates slot timeout without invoking docker CLI.
+        # run_isolated_docker_verification propagates slot busy as retryable isolated_verify_unavailable without invoking docker CLI.
         exhausted = threading.BoundedSemaphore(1)
         self.assertTrue(exhausted.acquire(blocking=False))
         try:
@@ -478,7 +480,9 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
                 semaphore=exhausted,
             )
             self.assertFalse(vres.ok)
-            self.assertEqual(vres.reason_code, "verify_hook_timeout")
+            self.assertEqual(vres.reason_code, "isolated_verify_unavailable")
+            self.assertIsInstance(vres.failure, dict)
+            self.assertEqual(vres.failure["checkName"], "isolated-docker-slot")
         finally:
             exhausted.release()
 
@@ -684,6 +688,463 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
                 replacement="H",
             )
         self.assertEqual(cm_huge.exception.code, "file_too_large")
+
+    def test_r12_p1_1_slot_busy_refunds_attempts_and_succeeds_after_release(self) -> None:
+        class _IsolatedFakeRuntime(_FakeRuntime):
+            def ensure_repo_map_file(self, handle: WorktreeHandle, paths: list[str]) -> None:
+                del paths
+                mp = handle.worktree_dir / ".teamup" / "repo-map.md"
+                mp.parent.mkdir(parents=True, exist_ok=True)
+                mp.write_text("# repo map\n", encoding="utf-8")
+
+            def detach_repo_map(self, handle: WorktreeHandle) -> bool:
+                mp = handle.worktree_dir / ".teamup" / "repo-map.md"
+                if mp.exists():
+                    mp.unlink()
+                return True
+
+            def check_scoped_changes(self, handle: WorktreeHandle, paths: list[str]) -> ScopedDiffResult:
+                del handle
+                return ScopedDiffResult(ok=True, changed_paths=list(paths))
+
+            def run_verification(
+                self,
+                handle: WorktreeHandle,
+                commands: list[object],
+                extra_pythonpath: list[str],
+                *,
+                cancel_check: object = None,
+                on_proc_meta: object = None,
+                total_timeout: float | None = None,
+                isolated: bool = False,
+            ) -> object:
+                del isolated
+                return run_isolated_docker_verification(
+                    handle.worktree_dir,
+                    commands,
+                    extra_pythonpath,
+                    cancel_check=cancel_check,  # type: ignore[arg-type]
+                    on_proc_meta=on_proc_meta,  # type: ignore[arg-type]
+                    total_timeout=total_timeout,
+                )
+
+            def commit_scoped_changes(
+                self,
+                handle: WorktreeHandle,
+                paths: list[str],
+                message: str,
+            ) -> ScopedDiffResult:
+                del handle, message
+                return ScopedDiffResult(
+                    ok=True,
+                    commit_sha="c" * 40,
+                    changed_paths=list(paths),
+                    diff_stats={"files": len(paths), "added": 1, "deleted": 0},
+                )
+
+        rt = _IsolatedFakeRuntime()
+        scheduler = DispatchScheduler(
+            store=self.store,
+            runtime=rt,
+            data_root=self.root / "r12-p1-sched",
+            quota_bridge=_QuotaStub(),
+            clis={},
+        )
+        self.addCleanup(scheduler.stop)
+        mgr = McpLeaseManager(
+            store=self.store,
+            runtime=rt,
+            scheduler=scheduler,
+            broadcaster=_CountingBroadcaster(),
+            data_root=self.root / "r12-p1-data",
+            verify_total_timeout_sec=0.065,
+        )
+        ws = self.root / "proj_r12_p1"
+        ws.mkdir(parents=True, exist_ok=True)
+        self.store.create_project(name="ProjR12P1", workspace_path=str(ws), project_id="proj-r12-p1")
+        self.store.create_run(
+            project_id="proj-r12-p1",
+            title="SlotBusyRefundRun",
+            base_commit="a" * 40,
+            cards=[
+                {
+                    "cardId": "card-1",
+                    "title": "Slot Busy Card",
+                    "paths": ["app.py"],
+                    "eligibleRoles": ["geminiweb"],
+                    "verifyCommands": [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}],
+                }
+            ],
+            artifact_type="code",
+        )
+        claimed = mgr.claim_next("geminiweb")
+        self.assertTrue(claimed["claimed"])
+        did = str(claimed["card"]["dispatchId"])
+        lease = mgr._leases[did]
+        wt = Path(str(claimed["card"]["worktreePath"]))
+        mgr.edit_workspace_file(did, role="geminiweb", path="app.py", mode="write", content="x = 1\n")
+
+        # Occupy all 4 slots of _DOCKER_VERIFY_SEMAPHORE.
+        full_sem = threading.BoundedSemaphore(4)
+        for _ in range(4):
+            self.assertTrue(full_sem.acquire(blocking=False))
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+
+        held_slots = 4
+        try:
+            with (
+                mock.patch("teamupd.docker_verify._DOCKER_VERIFY_SEMAPHORE", full_sem),
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe) as inner_probe,
+                mock.patch("teamupd.docker_verify.run_headless_process") as runner_mock,
+                mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+            ):
+                # 3 consecutive submits under full 4-slot contention must refund attempts/telemetry and keep lease alive.
+                for idx in range(3):
+                    with self.assertRaises(StoreError) as cm:
+                        mgr.submit(
+                            did,
+                            role="geminiweb",
+                            summary=f"try {idx + 1}",
+                            passed=True,
+                            model="gemini-2.5-pro",
+                            usage={"input_tokens": 10, "output_tokens": 20},
+                        )
+                    self.assertEqual(cm.exception.code, "isolated_verify_unavailable")
+                    self.assertEqual(cm.exception.status, 503)
+                    self.assertIn("槽位正忙", str(cm.exception))
+                    self.assertEqual(lease.submit_attempts, 0)
+                    self.assertEqual(lease.actual_model, "")
+                    self.assertIsNone(lease.reported_usage)
+                    self.assertIs(mgr._leases.get(did), lease)
+                    self.assertEqual(lease.phase, "editing")
+                    with self.store._read() as conn:
+                        row = conn.execute("SELECT status FROM dispatches WHERE dispatch_id = ?", (did,)).fetchone()
+                    self.assertEqual(str(row["status"]), "running")
+                    self.assertTrue((wt / ".teamup" / "repo-map.md").is_file())
+                self.assertEqual(inner_probe.call_count, 0)
+                self.assertEqual(runner_mock.call_count, 0)
+
+                # run_workspace_verify under full slots also returns 503 isolated_verify_unavailable and restores prev phase ("editing" & "ready").
+                with self.assertRaises(StoreError) as cm_mv:
+                    mgr.run_workspace_verify(did, role="geminiweb")
+                self.assertEqual(cm_mv.exception.code, "isolated_verify_unavailable")
+                self.assertEqual(cm_mv.exception.status, 503)
+                self.assertEqual(lease.phase, "editing")
+
+                lease.phase = "ready"
+                with self.assertRaises(StoreError) as cm_mv_ready:
+                    mgr.run_workspace_verify(did, role="geminiweb")
+                self.assertEqual(cm_mv_ready.exception.code, "isolated_verify_unavailable")
+                self.assertEqual(cm_mv_ready.exception.status, 503)
+                self.assertEqual(lease.phase, "ready")
+
+                # Release 1 slot -> same card & lease submits cleanly.
+                full_sem.release()
+                held_slots -= 1
+                runner_mock.return_value = HeadlessProcessResult("exited", 0, b"ok", b"")
+                sub_ok = mgr.submit(did, role="geminiweb", summary="slot freed", passed=True)
+                self.assertTrue(sub_ok["ok"])
+                self.assertTrue(sub_ok["accepted"])
+                self.assertTrue(sub_ok["settled"])
+                self.assertEqual(sub_ok["commitSha"], "c" * 40)
+                self.assertGreaterEqual(runner_mock.call_count, 1)
+        finally:
+            for _ in range(held_slots):
+                full_sem.release()
+
+        # Actual command execution timeout MUST still consume submit_attempts and settle failed/verify_hook_timeout.
+        self.store.create_run(
+            project_id="proj-r12-p1",
+            title="RealTimeoutRun",
+            base_commit="a" * 40,
+            cards=[
+                {
+                    "cardId": "card-timeout",
+                    "title": "Real Timeout Card",
+                    "paths": ["slow.py"],
+                    "eligibleRoles": ["geminiweb"],
+                    "verifyCommands": [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}],
+                }
+            ],
+            artifact_type="code",
+        )
+        claimed_to = mgr.claim_next("geminiweb")
+        self.assertTrue(claimed_to["claimed"])
+        did_to = str(claimed_to["card"]["dispatchId"])
+        lease_to = mgr._leases[did_to]
+        mgr.edit_workspace_file(did_to, role="geminiweb", path="slow.py", mode="write", content="y = 2\n")
+        with (
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch(
+                "teamupd.docker_verify.run_headless_process",
+                return_value=HeadlessProcessResult("timeout", None, b"", b"timed out"),
+            ),
+            mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+        ):
+            max_att = int(lease_to.max_submit_attempts)
+            last_res: dict[str, object] = {}
+            for _ in range(max_att):
+                last_res = mgr.submit(did_to, role="geminiweb", summary="cmd timeout", passed=True)
+        self.assertFalse(last_res.get("accepted"))
+        self.assertTrue(last_res.get("settled"))
+        self.assertEqual(last_res.get("reasonCode"), "verify_hook_timeout")
+        with self.store._read() as conn:
+            row_to = conn.execute(
+                "SELECT status, reason_code FROM dispatches WHERE dispatch_id = ?", (did_to,)
+            ).fetchone()
+        self.assertEqual(str(row_to["status"]), "failed")
+        self.assertEqual(str(row_to["reason_code"]), "verify_hook_timeout")
+
+    def test_r12_p2_1_probe_shared_deadline_and_post_launching_recheck(self) -> None:
+        # Subtest A: probe shares monotonic deadline with no 1.0s floor.
+        seen_timeouts: list[float] = []
+
+        def _slow_info_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            seen_timeouts.append(float(kwargs.get("timeout", -1.0)))  # type: ignore[arg-type]
+            time.sleep(0.08)
+            return subprocess.CompletedProcess(argv, 0, stdout="linux\n", stderr="")
+
+        sem_a = threading.BoundedSemaphore(1)
+        with (
+            mock.patch("teamupd.docker_verify.resolve_docker_exe", return_value="docker"),
+            mock.patch("teamupd.docker_verify.subprocess.run", side_effect=_slow_info_run) as sub_mock,
+        ):
+            res_a = run_isolated_docker_verification(
+                self.root,
+                [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}],
+                [],
+                total_timeout=0.05,
+                semaphore=sem_a,
+            )
+        self.assertFalse(res_a.ok)
+        self.assertEqual(res_a.reason_code, "verify_hook_timeout")
+        # docker info consumed budget, so docker image inspect MUST NOT be spawned.
+        self.assertEqual(sub_mock.call_count, 1)
+        self.assertLess(seen_timeouts[0], 0.06)
+        self.assertTrue(sem_a.acquire(blocking=False))
+        sem_a.release()
+
+        # TimeoutExpired in second probe with total_timeout exhausted -> verify_hook_timeout.
+        def _inspect_timeout_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            del kwargs
+            if "info" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout="linux\n", stderr="")
+            time.sleep(0.06)
+            raise subprocess.TimeoutExpired(argv, timeout=0.05)
+
+        sem_a2 = threading.BoundedSemaphore(1)
+        with (
+            mock.patch("teamupd.docker_verify.resolve_docker_exe", return_value="docker"),
+            mock.patch("teamupd.docker_verify.subprocess.run", side_effect=_inspect_timeout_run),
+        ):
+            res_a2 = run_isolated_docker_verification(
+                self.root,
+                [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}],
+                [],
+                total_timeout=0.05,
+                semaphore=sem_a2,
+            )
+        self.assertFalse(res_a2.ok)
+        self.assertEqual(res_a2.reason_code, "verify_hook_timeout")
+        self.assertTrue(sem_a2.acquire(blocking=False))
+        sem_a2.release()
+
+        # TimeoutExpired in probe when plenty of total budget remains -> isolated_verify_unavailable.
+        def _daemon_hang_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            del kwargs
+            raise subprocess.TimeoutExpired(argv, timeout=5.0)
+
+        sem_a3 = threading.BoundedSemaphore(1)
+        with (
+            mock.patch("teamupd.docker_verify.resolve_docker_exe", return_value="docker"),
+            mock.patch("teamupd.docker_verify.subprocess.run", side_effect=_daemon_hang_run),
+        ):
+            res_a3 = run_isolated_docker_verification(
+                self.root,
+                [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}],
+                [],
+                total_timeout=30.0,
+                semaphore=sem_a3,
+            )
+        self.assertFalse(res_a3.ok)
+        self.assertEqual(res_a3.reason_code, "isolated_verify_unavailable")
+        self.assertTrue(sem_a3.acquire(blocking=False))
+        sem_a3.release()
+
+        # Subtest B: launching callback latency exceeds total_timeout -> runner NOT called, drained meta emitted.
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+        meta_events: list[dict[str, object]] = []
+
+        def _slow_launching_meta(meta: dict[str, object]) -> None:
+            meta_events.append(dict(meta))
+            if meta.get("state") == "launching":
+                time.sleep(0.15)
+
+        sem_b = threading.BoundedSemaphore(1)
+        with (
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch("teamupd.docker_verify.run_headless_process") as runner_b,
+        ):
+            res_b = run_isolated_docker_verification(
+                self.root,
+                [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}],
+                [],
+                on_proc_meta=_slow_launching_meta,
+                total_timeout=0.10,
+                semaphore=sem_b,
+            )
+        self.assertFalse(res_b.ok)
+        self.assertEqual(res_b.reason_code, "verify_hook_timeout")
+        self.assertEqual(runner_b.call_count, 0)
+        self.assertEqual([e.get("state") for e in meta_events], ["launching", "drained"])
+        self.assertEqual(meta_events[0].get("runToken"), meta_events[1].get("runToken"))
+        self.assertEqual(meta_events[0].get("containerName"), meta_events[1].get("containerName"))
+        self.assertTrue(sem_b.acquire(blocking=False))
+        sem_b.release()
+
+        # Subtest B2: if post-launching "drained" persistence fails, escalate to cleanup_pending / orphan_process_drain_unverified.
+        b2_states: list[str] = []
+
+        def _failing_drained_meta(meta: dict[str, object]) -> None:
+            st = str(meta.get("state") or "")
+            b2_states.append(st)
+            if st == "launching":
+                time.sleep(0.15)
+            elif st == "drained":
+                raise RuntimeError("sqlite locked")
+
+        sem_b2 = threading.BoundedSemaphore(1)
+        with (
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch("teamupd.docker_verify.run_headless_process") as runner_b2,
+        ):
+            res_b2 = run_isolated_docker_verification(
+                self.root,
+                [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}],
+                [],
+                on_proc_meta=_failing_drained_meta,
+                total_timeout=0.10,
+                semaphore=sem_b2,
+            )
+        self.assertFalse(res_b2.ok)
+        self.assertEqual(res_b2.reason_code, "orphan_process_drain_unverified")
+        self.assertIsInstance(res_b2.pending_proc_meta, dict)
+        self.assertEqual(res_b2.pending_proc_meta.get("state"), "cleanup_pending")
+        self.assertTrue(res_b2.pending_proc_meta.get("drainHeld"))
+        self.assertEqual(runner_b2.call_count, 0)
+        self.assertIn("cleanup_pending", b2_states)
+        self.assertTrue(sem_b2.acquire(blocking=False))
+        sem_b2.release()
+
+        # Subtest C: launching consumes partial budget -> runner receives reduced post-launching timeout.
+        recorded_runner_timeouts: list[float] = []
+
+        def _partial_launching_meta(meta: dict[str, object]) -> None:
+            if meta.get("state") == "launching":
+                time.sleep(0.08)
+
+        def _capture_runner(argv: list[str], cwd: Path, **kwargs: object) -> HeadlessProcessResult:
+            del argv, cwd
+            recorded_runner_timeouts.append(float(kwargs.get("timeout", -1.0)))  # type: ignore[arg-type]
+            return HeadlessProcessResult("exited", 0, b"ok", b"")
+
+        sem_c = threading.BoundedSemaphore(1)
+        with (
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch("teamupd.docker_verify.run_headless_process", side_effect=_capture_runner),
+            mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+        ):
+            res_c = run_isolated_docker_verification(
+                self.root,
+                [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}],
+                [],
+                on_proc_meta=_partial_launching_meta,
+                total_timeout=0.25,
+                semaphore=sem_c,
+            )
+        self.assertTrue(res_c.ok)
+        self.assertEqual(len(recorded_runner_timeouts), 1)
+        self.assertLessEqual(recorded_runner_timeouts[0], 0.18)
+        self.assertTrue(sem_c.acquire(blocking=False))
+        sem_c.release()
+
+    def test_r12_p2_2_rebuilt_manager_respects_sql_drain_held_max_total(self) -> None:
+        self._create_project_with_cards(0, card_count=2, roles=("geminiweb",))
+        self._create_project_with_cards(1, card_count=2, roles=("geminiweb",))
+        custom_limits = {"geminiweb": {"maxTotal": 1, "perProject": 2, "maxProjects": 2}}
+
+        scheduler = DispatchScheduler(
+            store=self.store,
+            runtime=self.runtime,
+            data_root=self.root / "r12-p2-sched",
+            quota_bridge=_QuotaStub(),
+            clis={},
+        )
+        self.addCleanup(scheduler.stop)
+        mgr1 = McpLeaseManager(
+            store=self.store,
+            runtime=self.runtime,
+            scheduler=scheduler,
+            broadcaster=_CountingBroadcaster(),
+            data_root=self.root / "r12-p2-data1",
+            role_limits=custom_limits,
+        )
+
+        # Claim 1 card on proj-00, register live pid runtime, then cancel to leave SQL drain-held.
+        claimed = mgr1.claim_next("geminiweb")
+        self.assertTrue(claimed["claimed"])
+        did = str(claimed["card"]["dispatchId"])
+        task_ref = str(claimed["card"]["taskRef"])
+        card_id = str(claimed["card"]["cardId"])
+        self.store.mark_dispatch_runtime(
+            did,
+            pid=999999,
+            proc_meta={"state": "running", "pid": 999999, "runToken": "tok-r12-p2-2"},
+        )
+        self.store.retry_card(task_ref, card_id=card_id)
+
+        # Rebuild a fresh manager with empty in-memory leases & pending claims.
+        mgr2 = McpLeaseManager(
+            store=self.store,
+            runtime=self.runtime,
+            scheduler=scheduler,
+            broadcaster=_CountingBroadcaster(),
+            data_root=self.root / "r12-p2-data2",
+            role_limits=custom_limits,
+        )
+        self.assertEqual(len(mgr2._leases), 0)
+        self.assertEqual(len(mgr2._pending_claim_verifications), 0)
+
+        peek_held = mgr2.wait_for_card("geminiweb", timeout_sec=0, auto_claim=False)
+        self.assertEqual(peek_held, {"ok": True, "claimed": False, "timeout": True, "role": "geminiweb"})
+        claim_held = mgr2.claim_next("geminiweb")
+        self.assertFalse(claim_held["claimed"])
+
+        # Clear drain-held in SQL -> peek and claim immediately unlock.
+        self.store.mark_dispatch_runtime(
+            did,
+            proc_meta={"state": "drained", "pid": 999999, "runToken": "tok-r12-p2-2"},
+            clear_pid=True,
+        )
+        peek_freed = mgr2.wait_for_card("geminiweb", timeout_sec=0, auto_claim=False)
+        self.assertTrue(peek_freed.get("available"))
+        claim_freed = mgr2.claim_next("geminiweb")
+        self.assertTrue(claim_freed["claimed"])
+
+        # Non-double-counting check: finish claim_freed so only 1 active lease (in BOTH SQL and memory) exists vs maxTotal=2.
+        self.store.finish_dispatch(str(claim_freed["card"]["dispatchId"]), passed=True, commit_sha="b" * 40)
+        mgr_dedup = McpLeaseManager(
+            store=self.store,
+            runtime=self.runtime,
+            scheduler=scheduler,
+            broadcaster=_CountingBroadcaster(),
+            data_root=self.root / "r12-p2-data3",
+            role_limits={"geminiweb": {"maxTotal": 2, "perProject": 2, "maxProjects": 2}},
+        )
+        c1 = mgr_dedup.claim_next("geminiweb")
+        self.assertTrue(c1["claimed"])
+        peek_dedup = mgr_dedup.wait_for_card("geminiweb", timeout_sec=0, auto_claim=False)
+        self.assertTrue(peek_dedup.get("available"))
 
 
 if __name__ == "__main__":

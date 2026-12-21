@@ -45,6 +45,10 @@ def _acquire_docker_verify_slot(
     cancel_check: Callable[[], bool] | None = None,
 ) -> str | None:
     """Acquire a bounded Docker verification slot while honoring cancellation and total deadline."""
+    if cancel_check is not None and cancel_check():
+        return "task_cancelled"
+    if semaphore.acquire(blocking=False):
+        return None
     while True:
         if cancel_check is not None and cancel_check():
             return "task_cancelled"
@@ -52,14 +56,24 @@ def _acquire_docker_verify_slot(
         if deadline is not None:
             rem = deadline - time.monotonic()
             if rem <= 0.0:
-                return "verify_hook_timeout"
+                return "isolated_verify_unavailable"
             wait_s = min(0.1, rem)
         if semaphore.acquire(timeout=wait_s):
-            return None
+            try:
+                if cancel_check is not None and cancel_check():
+                    semaphore.release()
+                    return "task_cancelled"
+                if deadline is not None and time.monotonic() >= deadline:
+                    semaphore.release()
+                    return "isolated_verify_unavailable"
+                return None
+            except BaseException:
+                semaphore.release()
+                raise
         if cancel_check is not None and cancel_check():
             return "task_cancelled"
         if deadline is not None and time.monotonic() >= deadline:
-            return "verify_hook_timeout"
+            return "isolated_verify_unavailable"
 
 _IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/:@-]{0,200}$")
 _CONTAINER_NAME_RE = re.compile(r"^teamup-verify-[a-f0-9]{8,32}$")
@@ -190,7 +204,18 @@ def probe_docker_verify_runtime(
             "reason": "docker_cli_not_found",
         }
 
+    probe_deadline = time.monotonic() + max(0.0, float(timeout))
     host_env = _minimal_host_docker_env()
+    rem_info = probe_deadline - time.monotonic()
+    if rem_info <= 0.0:
+        return {
+            "ok": False,
+            "dockerExe": docker_exe,
+            "image": eff_image,
+            "osType": "",
+            "reason": "docker_info_failed: TimeoutExpired",
+            "timedOut": True,
+        }
     try:
         info_proc = subprocess.run(
             [docker_exe, "info", "--format", "{{.OSType}}"],
@@ -198,7 +223,7 @@ def probe_docker_verify_runtime(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=max(1.0, float(timeout)),
+            timeout=rem_info,
             env=host_env,
             **windows_no_window_kwargs(),
         )
@@ -209,6 +234,7 @@ def probe_docker_verify_runtime(
             "image": eff_image,
             "osType": "",
             "reason": f"docker_info_failed: {type(exc).__name__}",
+            "timedOut": isinstance(exc, subprocess.TimeoutExpired),
         }
     os_type = (info_proc.stdout or "").strip().lower()
     if info_proc.returncode != 0:
@@ -229,6 +255,16 @@ def probe_docker_verify_runtime(
             "reason": f"docker_linux_engine_required (got {os_type or 'unknown'})",
         }
 
+    rem_img = probe_deadline - time.monotonic()
+    if rem_img <= 0.0:
+        return {
+            "ok": False,
+            "dockerExe": docker_exe,
+            "image": eff_image,
+            "osType": os_type,
+            "reason": "docker_image_inspect_failed: TimeoutExpired",
+            "timedOut": True,
+        }
     try:
         img_proc = subprocess.run(
             [docker_exe, "image", "inspect", "--format", "{{.Id}}", eff_image],
@@ -236,7 +272,7 @@ def probe_docker_verify_runtime(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=max(1.0, float(timeout)),
+            timeout=rem_img,
             env=host_env,
             **windows_no_window_kwargs(),
         )
@@ -247,6 +283,7 @@ def probe_docker_verify_runtime(
             "image": eff_image,
             "osType": os_type,
             "reason": f"docker_image_inspect_failed: {type(exc).__name__}",
+            "timedOut": isinstance(exc, subprocess.TimeoutExpired),
         }
     if img_proc.returncode != 0:
         return {
@@ -499,9 +536,9 @@ def run_isolated_docker_verification(
             {
                 "checkName": "isolated-docker-slot",
                 "exitCode": None,
-                "outputPreview": "timed out waiting for isolated docker verification slot",
+                "outputPreview": "isolated docker verification slot busy: timed out waiting for slot",
             }
-            if slot_err == "verify_hook_timeout"
+            if slot_err == "isolated_verify_unavailable"
             else None
         )
         return VerifyResult(
@@ -523,6 +560,7 @@ def run_isolated_docker_verification(
                 total_count=len(commands),
                 reason_code="task_cancelled",
             )
+        rem_probe: float | None = None
         if deadline is not None:
             rem_probe = deadline - time.monotonic()
             if rem_probe <= 0.0:
@@ -540,7 +578,32 @@ def run_isolated_docker_verification(
             probe = probe_docker_verify_runtime(image, timeout=min(5.0, rem_probe))
         else:
             probe = probe_docker_verify_runtime(image)
+        if cancel_check and cancel_check():
+            return VerifyResult(
+                ok=False,
+                passed_count=0,
+                total_count=len(commands),
+                reason_code="task_cancelled",
+            )
         if not probe["ok"]:
+            if (
+                deadline is not None
+                and rem_probe is not None
+                and rem_probe < 5.0
+                and bool(probe.get("timedOut"))
+                and (deadline - time.monotonic()) <= 0.0
+            ):
+                return VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=len(commands),
+                    reason_code="verify_hook_timeout",
+                    failure={
+                        "checkName": "isolated-docker-preflight",
+                        "exitCode": None,
+                        "outputPreview": "verification total timeout budget exceeded during docker preflight",
+                    },
+                )
             return VerifyResult(
                 ok=False,
                 passed_count=0,
@@ -746,6 +809,10 @@ def run_isolated_docker_verification(
                             "orphan_process_drain_unverified",
                         ):
                             break
+                        if cancel_check and cancel_check():
+                            break
+                        if deadline is not None and time.monotonic() >= deadline:
+                            break
                         time.sleep(0.05)
                 if not v_launch_saved:
                     err_code = str(getattr(last_v_err, "code", "") or "")
@@ -768,6 +835,25 @@ def run_isolated_docker_verification(
                             total_count=len(commands),
                             reason_code="task_cancelled",
                         )
+                    if cancel_check and cancel_check():
+                        return VerifyResult(
+                            ok=False,
+                            passed_count=passed,
+                            total_count=len(commands),
+                            reason_code="task_cancelled",
+                        )
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return VerifyResult(
+                            ok=False,
+                            passed_count=passed,
+                            total_count=len(commands),
+                            reason_code="verify_hook_timeout",
+                            failure={
+                                "checkName": name,
+                                "exitCode": None,
+                                "outputPreview": "verification total timeout budget exceeded before container launch",
+                            },
+                        )
                     return VerifyResult(
                         ok=False,
                         passed_count=passed,
@@ -779,6 +865,80 @@ def run_isolated_docker_verification(
                             "outputPreview": f"failed to persist pre-launch verify state: {last_v_err}",
                         },
                     )
+
+            pre_start_abort: str | None = None
+            if cancel_check and cancel_check():
+                pre_start_abort = "task_cancelled"
+            elif deadline is not None:
+                rem_after_launch = deadline - time.monotonic()
+                if rem_after_launch <= 0.0:
+                    pre_start_abort = "verify_hook_timeout"
+                else:
+                    effective_timeout = min(float(timeout_s), rem_after_launch)
+            if pre_start_abort is not None:
+                if on_proc_meta is not None:
+                    drained_persisted = False
+                    for _pm_attempt in range(3):
+                        try:
+                            on_proc_meta({
+                                "state": "drained",
+                                "runToken": run_token,
+                                "workspace": str(snap_root),
+                                "phase": "verify",
+                                "checkName": name,
+                                "isolated": True,
+                                "containerName": container_name,
+                            })
+                            drained_persisted = True
+                            break
+                        except Exception:
+                            if _pm_attempt < 2:
+                                time.sleep(0.05)
+                    if not drained_persisted:
+                        pending_abort_meta = {
+                            "state": "cleanup_pending",
+                            "drainHeld": True,
+                            "runToken": run_token,
+                            "workspace": str(snap_root),
+                            "phase": "verify",
+                            "checkName": name,
+                            "isolated": True,
+                            "containerName": container_name,
+                        }
+                        try:
+                            on_proc_meta(dict(pending_abort_meta))
+                        except Exception:
+                            pass
+                        return VerifyResult(
+                            ok=False,
+                            passed_count=passed,
+                            total_count=len(commands),
+                            reason_code="orphan_process_drain_unverified",
+                            failure={
+                                "checkName": name,
+                                "exitCode": None,
+                                "outputPreview": f"failed to persist drained state after aborting unstarted container {container_name}",
+                            },
+                            pending_proc_meta=pending_abort_meta,
+                        )
+                if pre_start_abort == "task_cancelled":
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=passed,
+                        total_count=len(commands),
+                        reason_code="task_cancelled",
+                    )
+                return VerifyResult(
+                    ok=False,
+                    passed_count=passed,
+                    total_count=len(commands),
+                    reason_code="verify_hook_timeout",
+                    failure={
+                        "checkName": name,
+                        "exitCode": None,
+                        "outputPreview": "verification total timeout budget exceeded before container launch",
+                    },
+                )
 
             last_reported_proc: dict[str, Any] = {}
 
