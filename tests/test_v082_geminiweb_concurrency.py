@@ -931,7 +931,7 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
             del kwargs
             if "info" in argv:
                 return subprocess.CompletedProcess(argv, 0, stdout="linux\n", stderr="")
-            time.sleep(0.06)
+            time.sleep(0.12)
             raise subprocess.TimeoutExpired(argv, timeout=0.05)
 
         sem_a2 = threading.BoundedSemaphore(1)
@@ -1782,17 +1782,23 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
         lease4.created_at = cap4 - _LEASE_EXTEND_CAP_SEC
         lease4.lease_expires_at = cap4 - 0.05
         orig_dh = mgr._query_dispatch_drain_held
-        dh_calls = [0]
+        orig_vc = mgr._verify_conclusion
+        in_retry_stage = [False]
+        retry_dh_flipped = [False]
+
+        def _spy_verify_conclusion(rc: str, vf: dict[str, object] | None = None) -> str:
+            if rc != "orphan_process_drain_unverified":
+                in_retry_stage[0] = True
+            return orig_vc(rc, vf)
 
         def _flip_drain_on_retry(d_id: str) -> bool | None:
-            if d_id == did4:
-                dh_calls[0] += 1
-                # Calls: submit entry/guard/post-verify=False; retry branch checks -> True.
-                if dh_calls[0] >= 4:
-                    return True
+            if d_id == did4 and in_retry_stage[0]:
+                retry_dh_flipped[0] = True
+                return True
             return orig_dh(d_id)
 
         with (
+            mock.patch.object(mgr, "_verify_conclusion", side_effect=_spy_verify_conclusion),
             mock.patch.object(mgr, "_query_dispatch_drain_held", side_effect=_flip_drain_on_retry),
             mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
             mock.patch(
@@ -1802,8 +1808,14 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
             mock.patch("teamupd.docker_verify._force_remove_container", side_effect=_slow_rm_ok),
         ):
             res4 = mgr.submit(did4, role="geminiweb", summary="exit 1 flip drain on retry", passed=True)
+        self.assertTrue(in_retry_stage[0])
+        self.assertTrue(retry_dh_flipped[0])
         self.assertEqual(res4.get("reasonCode"), "orphan_process_drain_unverified")
         self.assertFalse(res4.get("retryInPlace"))
+        with self.store._read() as conn:
+            row4 = conn.execute("SELECT status, reason_code FROM dispatches WHERE dispatch_id = ?", (did4,)).fetchone()
+        self.assertEqual(str(row4["status"]), "failed")
+        self.assertEqual(str(row4["reason_code"]), "orphan_process_drain_unverified")
 
         # Subcase 5: slow _write_live_progress that does NOT expire deducts elapsed time and extend=False does not extend lease_expires_at.
         did5 = self._claim_verify_card(mgr, proj_id, "card-r13-b5")
@@ -1931,6 +1943,179 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
         self.assertTrue(res_nc["ok"])
         self.assertTrue(res_nc["skipped"])
         self.assertEqual(res_nc["reason"], "no_verify_commands")
+
+    def test_r14_p1_1_retry_guard_after_recovery_lock_contention(self) -> None:
+        import sqlite3
+
+        mgr, proj_id = self._make_isolated_verify_manager(
+            "r14-p1-1",
+            verify_total_timeout_sec=5.0,
+        )
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+
+        def _hold_sqlite_write_lock(ready_evt: threading.Event, hold_sec: float = 0.65) -> None:
+            conn = sqlite3.connect(str(self.store.db_path), timeout=5.0)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                ready_evt.set()
+                time.sleep(hold_sec)
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                conn.close()
+
+        # Subcase A1: verify exit 1, _mark_status("running") hits real SQLite BEGIN IMMEDIATE lock (650ms) crossing cap -> 409 mcp_lease_expired.
+        did_a1 = self._claim_verify_card(mgr, proj_id, "card-r14-a1")
+        lease_a1 = mgr._leases[did_a1]
+        cap_a1 = time.time() + 0.50
+        lease_a1.created_at = cap_a1 - _LEASE_EXTEND_CAP_SEC
+        lease_a1.lease_expires_at = cap_a1 - 0.05
+        orig_ms_a1 = mgr._mark_status
+        lock_threads: list[threading.Thread] = []
+        a1_blocked_secs: list[float] = []
+
+        def _ms_with_lock_a1(l_obj: object, status: str) -> None:
+            if status == "running" and l_obj is lease_a1:
+                ready = threading.Event()
+                t = threading.Thread(target=_hold_sqlite_write_lock, args=(ready, 0.65), daemon=True)
+                lock_threads.append(t)
+                t.start()
+                self.assertTrue(ready.wait(timeout=2.0))
+                t0 = time.monotonic()
+                orig_ms_a1(l_obj, status)  # type: ignore[arg-type]
+                a1_blocked_secs.append(time.monotonic() - t0)
+                return
+            orig_ms_a1(l_obj, status)  # type: ignore[arg-type]
+
+        with (
+            mock.patch.object(mgr, "_mark_status", side_effect=_ms_with_lock_a1),
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch(
+                "teamupd.docker_verify.run_headless_process",
+                return_value=HeadlessProcessResult("exited", 1, b"", b"test failed"),
+            ),
+            mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+        ):
+            with self.assertRaises(StoreError) as cm_a1:
+                mgr.submit(did_a1, role="geminiweb", summary="r14 a1 lock crossing cap", passed=True)
+        for t in lock_threads:
+            t.join(timeout=3.0)
+        self.assertEqual(len(a1_blocked_secs), 1)
+        self.assertGreaterEqual(a1_blocked_secs[0], 0.45)
+        self.assertEqual(cm_a1.exception.code, "mcp_lease_expired")
+        self.assertEqual(cm_a1.exception.status, 409)
+        self.assertNotIn(did_a1, mgr._leases)
+        with self.store._read() as conn:
+            row_a1 = conn.execute("SELECT status, reason_code FROM dispatches WHERE dispatch_id = ?", (did_a1,)).fetchone()
+        self.assertEqual(str(row_a1["status"]), "failed")
+        self.assertEqual(str(row_a1["reason_code"]), "headless_timed_out")
+        self.store.cancel_run(lease_a1.task_ref)
+
+        # Control A1: no lock, ample cap -> still returns retryInPlace=True.
+        did_a1_ctrl = self._claim_verify_card(mgr, proj_id, "card-r14-a1-ctrl")
+        lease_a1_ctrl = mgr._leases[did_a1_ctrl]
+        with (
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch(
+                "teamupd.docker_verify.run_headless_process",
+                return_value=HeadlessProcessResult("exited", 1, b"", b"test failed"),
+            ),
+            mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+        ):
+            res_a1_ctrl = mgr.submit(did_a1_ctrl, role="geminiweb", summary="r14 a1 ctrl", passed=True)
+        self.assertTrue(res_a1_ctrl.get("retryInPlace"))
+        self.store.cancel_run(lease_a1_ctrl.task_ref)
+
+        # Subcase A2: _write_live_progress(phase="thinking") delays crossing cap -> 409 mcp_lease_expired.
+        did_a2 = self._claim_verify_card(mgr, proj_id, "card-r14-a2")
+        lease_a2 = mgr._leases[did_a2]
+        cap_a2 = time.time() + 0.50
+        lease_a2.created_at = cap_a2 - _LEASE_EXTEND_CAP_SEC
+        lease_a2.lease_expires_at = cap_a2 - 0.05
+        orig_wl_a2 = mgr._write_live_progress
+
+        def _wl_delay_a2(l_obj: object, **kwargs: object) -> None:
+            if kwargs.get("phase") == "thinking" and l_obj is lease_a2:
+                time.sleep(0.65)
+            orig_wl_a2(l_obj, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            mock.patch.object(mgr, "_write_live_progress", side_effect=_wl_delay_a2),
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch(
+                "teamupd.docker_verify.run_headless_process",
+                return_value=HeadlessProcessResult("exited", 1, b"", b"test failed"),
+            ),
+            mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+        ):
+            with self.assertRaises(StoreError) as cm_a2:
+                mgr.submit(did_a2, role="geminiweb", summary="r14 a2 write_live crossing cap", passed=True)
+        self.assertEqual(cm_a2.exception.code, "mcp_lease_expired")
+        self.assertEqual(cm_a2.exception.status, 409)
+        self.assertNotIn(did_a2, mgr._leases)
+        with self.store._read() as conn:
+            row_a2 = conn.execute("SELECT status, reason_code FROM dispatches WHERE dispatch_id = ?", (did_a2,)).fetchone()
+        self.assertEqual(str(row_a2["status"]), "failed")
+        self.assertEqual(str(row_a2["reason_code"]), "headless_timed_out")
+        self.store.cancel_run(lease_a2.task_ref)
+
+        # Subcase B: slot busy (503), runner called 0 times, _restore_editing()'s _mark_status("running") hits real SQLite lock crossing cap -> 409.
+        did_b = self._claim_verify_card(mgr, proj_id, "card-r14-b")
+        lease_b = mgr._leases[did_b]
+        cap_b = time.time() + 0.50
+        lease_b.created_at = cap_b - _LEASE_EXTEND_CAP_SEC
+        lease_b.lease_expires_at = cap_b - 0.05
+        orig_ms_b = mgr._mark_status
+        lock_threads_b: list[threading.Thread] = []
+        b_blocked_secs: list[float] = []
+
+        def _ms_with_lock_b(l_obj: object, status: str) -> None:
+            if status == "running" and l_obj is lease_b:
+                ready = threading.Event()
+                t = threading.Thread(target=_hold_sqlite_write_lock, args=(ready, 0.65), daemon=True)
+                lock_threads_b.append(t)
+                t.start()
+                self.assertTrue(ready.wait(timeout=2.0))
+                t0 = time.monotonic()
+                orig_ms_b(l_obj, status)  # type: ignore[arg-type]
+                b_blocked_secs.append(time.monotonic() - t0)
+                return
+            orig_ms_b(l_obj, status)  # type: ignore[arg-type]
+
+        busy_err = StoreError("isolated_verify_unavailable", "Docker 隔离验证槽位正忙，请稍后重试", status=503)
+        with (
+            mock.patch.object(mgr, "_mark_status", side_effect=_ms_with_lock_b),
+            mock.patch.object(mgr, "_run_verify", side_effect=busy_err),
+            mock.patch("teamupd.docker_verify.run_headless_process") as runner_b,
+        ):
+            with self.assertRaises(StoreError) as cm_b:
+                mgr.submit(did_b, role="geminiweb", summary="r14 b slot busy lock crossing cap", passed=True)
+        for t in lock_threads_b:
+            t.join(timeout=3.0)
+        self.assertEqual(len(b_blocked_secs), 1)
+        self.assertGreaterEqual(b_blocked_secs[0], 0.45)
+        self.assertEqual(runner_b.call_count, 0)
+        self.assertEqual(cm_b.exception.code, "mcp_lease_expired")
+        self.assertEqual(cm_b.exception.status, 409)
+        self.assertNotIn(did_b, mgr._leases)
+        with self.store._read() as conn:
+            row_b = conn.execute("SELECT status, reason_code FROM dispatches WHERE dispatch_id = ?", (did_b,)).fetchone()
+        self.assertEqual(str(row_b["status"]), "failed")
+        self.assertEqual(str(row_b["reason_code"]), "headless_timed_out")
+        self.store.cancel_run(lease_b.task_ref)
+
+        # Control B: slot busy without lock -> still raises 503 isolated_verify_unavailable.
+        did_b_ctrl = self._claim_verify_card(mgr, proj_id, "card-r14-b-ctrl")
+        lease_b_ctrl = mgr._leases[did_b_ctrl]
+        with mock.patch.object(mgr, "_run_verify", side_effect=busy_err):
+            with self.assertRaises(StoreError) as cm_b_ctrl:
+                mgr.submit(did_b_ctrl, role="geminiweb", summary="r14 b ctrl", passed=True)
+        self.assertEqual(cm_b_ctrl.exception.code, "isolated_verify_unavailable")
+        self.assertEqual(cm_b_ctrl.exception.status, 503)
+        self.assertIs(mgr._leases.get(did_b_ctrl), lease_b_ctrl)
+        self.store.cancel_run(lease_b_ctrl.task_ref)
 
 
 if __name__ == "__main__":

@@ -2514,12 +2514,13 @@ class McpLeaseManager:
             usage_snapshot=usage_snapshot,
         )
 
-    def _settle_expired(self, lease: McpLease) -> dict[str, Any] | None:
+    def _settle_expired(self, lease: McpLease, *, usage_snapshot: Any = _UNSET) -> dict[str, Any] | None:
         return self._settle_failure(
             lease,
             reason_code="headless_timed_out",
             summary="MCP 租约超时未续约，已回收隔离工作树",
             capture_handoff=True,
+            usage_snapshot=usage_snapshot,
         )
 
     def _settle_drain_held(
@@ -2983,6 +2984,69 @@ class McpLeaseManager:
             return _map_unknown(verify_fn(handle, commands, python_paths, **kw))
         raise RuntimeError("runtime_missing_verify_entrypoint")
 
+    def _assert_retry_still_eligible(
+        self,
+        lease: McpLease,
+        *,
+        usage_snapshot: Any = _UNSET,
+        conclusion: str = "",
+        verify_failure: dict[str, Any] | None = None,
+        attempt_no: int = 0,
+        max_attempts: int = 0,
+    ) -> dict[str, Any] | None:
+        """恢复动作完成后、返回原地重试或 503 之前统一复核最终重试资格（不续租、不重复记费）。"""
+        with self._lock:
+            if self._leases.get(lease.dispatch_id) is not lease:
+                raise StoreError(
+                    "mcp_lease_not_found",
+                    f"未找到 MCP 领单租约: {lease.dispatch_id}",
+                    status=404,
+                )
+        drain_held = self._query_dispatch_drain_held(lease.dispatch_id)
+        if drain_held is True:
+            drain_conclusion = conclusion or "旧执行容器或进程排空未确认，已冻结现场，禁止继续重试"
+            settled_fail = self._settle_drain_held(
+                lease,
+                summary=drain_conclusion,
+                verify_failure=verify_failure,
+                usage_snapshot=usage_snapshot,
+            )
+            return self._settled_failure_response(
+                submit_attempt=attempt_no,
+                max_submit_attempts=max_attempts,
+                reason_code="orphan_process_drain_unverified",
+                conclusion=drain_conclusion,
+                verify_failure=verify_failure,
+                settled=settled_fail is not None,
+            )
+        if drain_held is None:
+            raise StoreError("mcp_state_unavailable", "暂无法读取派发排空状态，请稍后重试", status=503)
+        cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
+        if cancel_state is True:
+            return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
+        if cancel_state is None:
+            raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
+        with self._lock:
+            if self._leases.get(lease.dispatch_id) is not lease:
+                raise StoreError(
+                    "mcp_lease_not_found",
+                    f"未找到 MCP 领单租约: {lease.dispatch_id}",
+                    status=404,
+                )
+            now_check = time.time()
+            cur_exp = float(lease.lease_expires_at or 0.0)
+            base_created = lease.created_at if lease.created_at > 0 else now_check
+            cap = base_created + _LEASE_EXTEND_CAP_SEC
+            expired = now_check >= cur_exp or now_check >= cap
+        if expired:
+            self._settle_expired(lease, usage_snapshot=usage_snapshot)
+            raise StoreError(
+                "mcp_lease_expired",
+                "MCP 领单租约已过期，无法继续原地重试",
+                status=409,
+            )
+        return None
+
     def _submit_code(
         self,
         lease: McpLease,
@@ -3351,6 +3415,16 @@ class McpLeaseManager:
                             message=conclusion,
                             notify=True,
                         )
+                        terminal_res = self._assert_retry_still_eligible(
+                            lease,
+                            usage_snapshot=usage_snapshot,
+                            conclusion=conclusion,
+                            verify_failure=sanitized_failure,
+                            attempt_no=attempt_no,
+                            max_attempts=max_attempts,
+                        )
+                        if terminal_res is not None:
+                            return terminal_res
                         return self._retry_in_place_response(
                             submit_attempt=attempt_no,
                             max_submit_attempts=max_attempts,
@@ -3412,15 +3486,30 @@ class McpLeaseManager:
                         conclusion=conclusion,
                         settled=settled_fail is not None,
                     )
-                if (
-                    exc.code == "isolated_verify_unavailable"
-                    and drain_held_exc is False
-                    and self._query_dispatch_cancelled(lease.dispatch_id) is False
-                    and time.time() >= float(lease.lease_expires_at or 0.0)
-                ):
-                    self._settle_expired(lease)
+                pre_expired = False
+                if exc.code == "isolated_verify_unavailable" and drain_held_exc is False:
+                    with self._lock:
+                        now_pre = time.time()
+                        base_pre = lease.created_at if lease.created_at > 0 else now_pre
+                        cap_pre = base_pre + _LEASE_EXTEND_CAP_SEC
+                        pre_expired = (
+                            self._leases.get(lease.dispatch_id) is lease
+                            and (now_pre >= float(lease.lease_expires_at or 0.0) or now_pre >= cap_pre)
+                        )
+                if pre_expired and self._query_dispatch_cancelled(lease.dispatch_id) is False:
+                    self._settle_expired(lease, usage_snapshot=usage_snapshot)
                     raise StoreError("mcp_lease_expired", "MCP 领单租约已过期，无法继续重试验证", status=409) from exc
                 _restore_editing()
+                if exc.code == "isolated_verify_unavailable":
+                    terminal_res = self._assert_retry_still_eligible(
+                        lease,
+                        usage_snapshot=usage_snapshot,
+                        conclusion="旧执行容器或进程排空未确认，已冻结现场，禁止继续提交",
+                        attempt_no=attempt_no,
+                        max_attempts=max_attempts,
+                    )
+                    if terminal_res is not None:
+                        return terminal_res
             raise
 
         card_title = str((lease.job or {}).get("cardTitle") or lease.card_id or "")
