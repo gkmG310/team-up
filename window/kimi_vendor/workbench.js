@@ -16305,7 +16305,7 @@
     try {
       const host = String(window.location && window.location.hostname || "");
       const proto = String(window.location && window.location.protocol || "");
-      const safeOrigin = proto === "https:" || host === "127.0.0.1" || host === "localhost";
+      const safeOrigin = proto === "https:" || host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
       if (safeOrigin && "serviceWorker" in navigator && typeof navigator.serviceWorker.register === "function") {
         navigator.serviceWorker.register("/sw.js").catch(() => {});
       }
@@ -16357,9 +16357,12 @@
     const logoutBtn = document.getElementById("remote-auth-logout-btn");
 
     const showAuthOverlay = (msg) => {
+      const keepExistingMsg = Boolean(
+        !msg && overlay && !overlay.hidden && authErr && String(authErr.textContent || "").trim()
+      );
       if (overlay) overlay.hidden = false;
       if (logoutBtn) logoutBtn.hidden = true;
-      if (authErr) authErr.textContent = msg ? String(msg) : "";
+      if (authErr && !keepExistingMsg) authErr.textContent = msg ? String(msg) : "";
       if (pinInput && typeof pinInput.focus === "function") {
         try { pinInput.focus(); } catch (_) {}
       }
@@ -16381,7 +16384,12 @@
         const isRemote = Boolean(data.remote || data.isRemote);
         const authed = Boolean(data.authenticated);
         if (isRemote && !authed) {
-          showAuthOverlay("");
+          const alreadyVisibleWithMsg = Boolean(
+            overlay && !overlay.hidden && authErr && String(authErr.textContent || "").trim()
+          );
+          if (!alreadyVisibleWithMsg) {
+            showAuthOverlay("");
+          }
         } else {
           hideAuthOverlay(isRemote && authed);
         }
@@ -16426,12 +16434,27 @@
           });
           const data = await res.json().catch(() => ({}));
           if (!res.ok) {
-            if (authErr) authErr.textContent = String(data.message || data.error || "配对 PIN 校验失败");
+            const errCode = String(data.code || data.error || "");
+            let errText = "";
+            if (errCode === "pin_locked_out") {
+              const retrySec = Number(data.retryAfter ?? data.retry_after);
+              errText = Number.isFinite(retrySec) && retrySec > 0
+                ? `配对 PIN 连续输错次数过多，已锁定，请在 ${Math.ceil(retrySec)} 秒后重试。`
+                : "配对 PIN 连续输错次数过多，已暂时锁定，请稍后重试。";
+            } else if (errCode === "pin_not_configured") {
+              errText = "服务端尚未配置配对 PIN，请先在本机完成 PIN 初始化。";
+            } else {
+              errText = String(data.message || data.error || "配对 PIN 校验失败");
+            }
+            if (authErr) authErr.textContent = errText;
             return;
           }
           hideAuthOverlay(true);
           void loadProjects();
           void loadOpsStatus();
+          connectEventStream();
+          void refreshQuotasApi();
+          void loadHostsCatalog();
         } catch (_) {
           if (authErr) authErr.textContent = "网络异常，请稍后重试。";
         } finally {
@@ -16442,13 +16465,33 @@
 
     if (logoutBtn) {
       logoutBtn.addEventListener("click", async () => {
+        const showLogoutError = (msg) => {
+          if (typeof showToast === "function") {
+            showToast(msg, "error");
+            return;
+          }
+          const toastEl = document.getElementById("v4-toast");
+          if (toastEl) {
+            toastEl.textContent = msg;
+            toastEl.hidden = false;
+          } else if (authErr) {
+            authErr.textContent = msg;
+          }
+        };
         try {
-          await window.fetch("/api/auth/logout", {
+          const res = await window.fetch("/api/auth/logout", {
             method: "POST",
             credentials: "same-origin",
           });
-        } catch (_) {}
-        showAuthOverlay("已注销当前远端会话，如需继续请重新配对。");
+          if (!res || !res.ok) {
+            const data = res ? await res.json().catch(() => ({})) : {};
+            showLogoutError(String(data.message || data.error || "注销远端会话失败，请稍后重试。"));
+            return;
+          }
+          showAuthOverlay("已注销当前远端会话，如需继续请重新配对。");
+        } catch (_) {
+          showLogoutError("网络异常，注销远端会话失败，请稍后重试。");
+        }
       });
     }
 

@@ -26,7 +26,13 @@ function isNetworkOnlyPath(pathname) {
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(Array.from(STATIC_SHELL_PATHS))).catch(() => undefined)
+    caches.open(CACHE_NAME).then((cache) =>
+      Promise.all(
+        Array.from(STATIC_SHELL_PATHS).map((path) =>
+          cache.add(path).catch(() => undefined)
+        )
+      )
+    ).catch(() => undefined)
   );
   self.skipWaiting();
 });
@@ -66,15 +72,16 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  const cacheKey = url.pathname;
   event.respondWith(
     fetch(req)
       .then((res) => {
         if (res && res.status === 200 && res.type === "basic") {
           const clone = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => undefined);
+          caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, clone)).catch(() => undefined);
         }
         return res;
       })
-      .catch(() => caches.match(req))
+      .catch(() => caches.match(cacheKey))
   );
 });

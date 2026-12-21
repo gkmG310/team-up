@@ -108,15 +108,24 @@
 }
 
 @media (max-width: 768px) {
-  /* Hide the two 7px desktop drag splitters */
+  /* Hide the two 7px desktop drag splitters and legacy mobile pane toggle */
   .sidebar-splitter,
-  .todos-splitter {
+  .todos-splitter,
+  .mobile-pane-toggle {
     display: none !important;
   }
 
   /* Leave room for fixed bottom 4-tab navigation + safe area */
   #teamup-workbench.v4-shell {
     padding-bottom: calc(58px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .v4-toast {
+    bottom: calc(68px + env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  .workbench-drawer {
+    padding-bottom: calc(68px + env(safe-area-inset-bottom, 0px));
   }
 
   /* Fixed bottom 4-tab navigation */

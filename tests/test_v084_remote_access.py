@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from email.message import Message
 import io
 import json
 from pathlib import Path
@@ -20,6 +21,13 @@ from teamupd.remote_access import (
     is_remote_request,
     main,
 )
+
+
+def _http_headers(*pairs: tuple[str, str]) -> Message:
+    msg = Message()
+    for k, v in pairs:
+        msg.add_header(k, v)
+    return msg
 
 
 class TestV084RemoteAccess(unittest.TestCase):
@@ -46,27 +54,41 @@ class TestV084RemoteAccess(unittest.TestCase):
             mgr = RemoteAccessManager(Path(tmpdir))
             mgr.configure(enabled=True, allowed_hosts=["my-pc.tail12345.ts.net"])
 
-            # Proxy headers mark loopback IP as remote
+            # Proxy headers mark loopback IP as remote (including forwarded, x-real-ip, x-forwarded-proto)
             self.assertTrue(is_remote_request("127.0.0.1", {"X-Forwarded-For": "100.64.0.10"}))
             self.assertTrue(is_remote_request("127.0.0.1", {"X-Forwarded-Host": "my-pc.tail12345.ts.net"}))
+            self.assertTrue(is_remote_request("127.0.0.1", {"X-Forwarded-Proto": "https"}))
+            self.assertTrue(is_remote_request("127.0.0.1", {"Forwarded": "for=100.64.0.10;proto=https"}))
+            self.assertTrue(is_remote_request("127.0.0.1", {"X-Real-IP": "100.64.0.10"}))
             self.assertTrue(is_remote_request("127.0.0.1", {"Tailscale-User-Login": "alice@example.com"}))
             self.assertTrue(is_remote_request("100.64.0.10", {}))
 
-            # Wildcards and non-ts.net hosts are rejected by configure
+            # Wildcards, non-ts.net, and loopback hosts are rejected by configure
             with self.assertRaises(ValueError):
                 mgr.configure(allowed_hosts=["*.ts.net"])
             with self.assertRaises(ValueError):
                 mgr.configure(allowed_hosts=["evil.example.com"])
+            with self.assertRaises(ValueError):
+                mgr.configure(allowed_hosts=["127.0.0.1"])
+            with self.assertRaises(ValueError):
+                mgr.configure(allowed_hosts=["localhost"])
 
             # Host/Origin checks
             self.assertTrue(mgr.is_allowed_host("my-pc.tail12345.ts.net"))
             self.assertFalse(mgr.is_allowed_host("other.tail12345.ts.net"))
             self.assertFalse(mgr.is_allowed_host("*.ts.net"))
+            self.assertFalse(mgr.is_allowed_host("127.0.0.1", allow_loopback=False))
+            self.assertFalse(mgr.is_allowed_origin("http://127.0.0.1:8766", allow_loopback=False))
+            self.assertFalse(mgr.is_allowed_origin("https://127.0.0.1:8766", allow_loopback=False))
 
             self.assertTrue(mgr.is_allowed_origin("https://my-pc.tail12345.ts.net"))
             self.assertFalse(mgr.is_allowed_origin("http://my-pc.tail12345.ts.net"))
             self.assertFalse(mgr.is_allowed_origin("https://evil.tail12345.ts.net"))
             self.assertFalse(mgr.is_allowed_origin("*"))
+            # Malformed / out-of-range ports rejected cleanly without raising
+            self.assertFalse(mgr.is_allowed_origin("https://my-pc.tail12345.ts.net:99999"))
+            self.assertFalse(mgr.is_allowed_origin("https://my-pc.tail12345.ts.net:abc"))
+            self.assertFalse(mgr.is_allowed_host("my-pc.tail12345.ts.net:99999"))
 
             # Disallowed Host -> 403 remote_origin_denied
             ok_bad_host, code_bad_host, reason_bad_host = mgr.authorize_request(
@@ -87,6 +109,119 @@ class TestV084RemoteAccess(unittest.TestCase):
             self.assertFalse(ok_bad_orig)
             self.assertEqual(code_bad_orig, 403)
             self.assertEqual(reason_bad_orig, "remote_origin_denied")
+
+    def test_duplicate_and_empty_proxy_headers_and_remote_origin_enforcement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = RemoteAccessManager(Path(tmpdir))
+            mgr.configure(enabled=True, allowed_hosts=["a.tail1.ts.net", "b.tail1.ts.net"])
+
+            # Empty proxy header key STILL classifies loopback IP as remote (fail-closed)
+            for hdr in ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded", "X-Real-IP", "Tailscale-User-Login"):
+                self.assertTrue(is_remote_request("127.0.0.1", _http_headers((hdr, ""))))
+
+            # Duplicate headers via HTTPMessage -> immediate 403 remote_origin_denied
+            dup_xff = _http_headers(
+                ("Host", "a.tail1.ts.net"),
+                ("X-Forwarded-For", ""),
+                ("X-Forwarded-For", "100.64.0.10"),
+            )
+            self.assertEqual(
+                mgr.authorize_request("127.0.0.1", "/", dup_xff),
+                (False, 403, "remote_origin_denied"),
+            )
+
+            dup_origin = _http_headers(
+                ("Host", "a.tail1.ts.net"),
+                ("Origin", "https://a.tail1.ts.net"),
+                ("Origin", "https://evil.com"),
+                ("X-Real-IP", "100.64.0.10"),
+            )
+            self.assertEqual(
+                mgr.authorize_request("127.0.0.1", "/", dup_origin),
+                (False, 403, "remote_origin_denied"),
+            )
+
+            dup_cookie = _http_headers(
+                ("Host", "a.tail1.ts.net"),
+                ("Cookie", f"{COOKIE_NAME}=aaa"),
+                ("Cookie", f"{COOKIE_NAME}=bbb"),
+            )
+            self.assertEqual(
+                mgr.authorize_request("100.64.0.10", "/api/projects", dup_cookie),
+                (False, 403, "remote_origin_denied"),
+            )
+
+            # Remote request with loopback Host or loopback Origin -> 403 remote_origin_denied
+            self.assertEqual(
+                mgr.authorize_request("100.64.0.10", "/", {"Host": "127.0.0.1:8766"}),
+                (False, 403, "remote_origin_denied"),
+            )
+            self.assertEqual(
+                mgr.authorize_request(
+                    "100.64.0.10",
+                    "/",
+                    {"Host": "a.tail1.ts.net", "Origin": "http://127.0.0.1:8766"},
+                ),
+                (False, 403, "remote_origin_denied"),
+            )
+            self.assertEqual(
+                mgr.authorize_request(
+                    "100.64.0.10",
+                    "/",
+                    {"Host": "a.tail1.ts.net", "X-Forwarded-Proto": "http"},
+                ),
+                (False, 403, "remote_origin_denied"),
+            )
+
+            # Cross-host Origin (even if both hosts are in allowedHosts) -> 403 remote_origin_denied
+            self.assertEqual(
+                mgr.authorize_request(
+                    "100.64.0.10",
+                    "/",
+                    {"Host": "a.tail1.ts.net", "Origin": "https://b.tail1.ts.net"},
+                ),
+                (False, 403, "remote_origin_denied"),
+            )
+
+    def test_configure_validation_failure_does_not_mutate_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = RemoteAccessManager(Path(tmpdir))
+            self.assertFalse(mgr.enabled)
+            with self.assertRaises(ValueError):
+                mgr.configure(enabled=True, allowed_hosts=["127.0.0.1"])
+            self.assertFalse(mgr.enabled)
+            self.assertEqual(mgr.allowed_hosts, [])
+
+    def test_hot_reload_across_dual_instances_cli_revoke_and_pin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            server_mgr = RemoteAccessManager(root)
+            server_mgr.configure(enabled=True, allowed_hosts=["my-pc.tail12345.ts.net"])
+            server_mgr.set_pin("111111")
+            token, _ = server_mgr.create_session("iPhone", is_https=True)
+            self.assertTrue(server_mgr.validate_session(f"{COOKIE_NAME}={token}"))
+
+            # Second instance (simulating CLI `revoke` + `pin`) updates disk independently
+            cli_mgr = RemoteAccessManager(root)
+            new_gen = cli_mgr.revoke_all_sessions()
+            self.assertEqual(new_gen, 2)
+            cli_mgr.set_pin("222222")
+
+            # Running server_mgr must hot-reload: old cookie is rejected and new PIN works
+            self.assertFalse(server_mgr.validate_session(f"{COOKIE_NAME}={token}"))
+            self.assertEqual(server_mgr.device_generation, 2)
+            self.assertFalse(server_mgr.verify_pin("111111")["ok"])
+            self.assertTrue(server_mgr.verify_pin("222222")["ok"])
+
+            # Subsequent write from server_mgr must NOT clobber CLI's deviceGeneration
+            token2, _ = server_mgr.create_session("iPad", is_https=True)
+            self.assertEqual(server_mgr.device_generation, 2)
+            self.assertTrue(cli_mgr.validate_session(f"{COOKIE_NAME}={token2}"))
+
+            # Deleting config file resets to default disabled state on next read
+            (root / "remote_access.json").unlink()
+            self.assertFalse(server_mgr.enabled)
+            self.assertFalse(server_mgr.validate_session(f"{COOKIE_NAME}={token2}"))
 
     def test_disabled_remote_access_returns_403(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

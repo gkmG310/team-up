@@ -81,9 +81,9 @@ tailscale serve --https=443 off
 
 ### 3.2 首次配对 PIN 登录与注销
 
-1. 打开手机端 PWA 后，若当前会话未认证，工作台会自动弹出 **「远程配对登录」** 浮层。
-2. 输入第 2 步在本机设置的 **Pairing PIN** 并点击 **「验证并进入」**（调用 `POST /api/auth/pair` 签发 `HttpOnly; SameSite=Strict; Secure` Cookie）。
-3. 认证成功后，顶部操作栏会显示 **「注销」** 按钮；点击即可调用 `POST /api/auth/logout` 销毁当前设备会话并重新锁定界面。
+1. 打开手机端 PWA 后，若当前会话未认证，工作台会自动弹出 **「远端访问配对验证」** 浮层。
+2. 输入第 2 步在本机设置的 **Pairing PIN** 并点击 **「配对登录」**（调用 `POST /api/auth/pair` 签发 `HttpOnly; SameSite=Strict; Secure` Cookie）。
+3. 认证成功后，顶部操作栏会显示 **「注销远端」** 按钮；点击即可调用 `POST /api/auth/logout` 销毁当前设备会话并重新锁定界面。
 
 ### 3.3 移动端底部 4 Tab 导航说明
 

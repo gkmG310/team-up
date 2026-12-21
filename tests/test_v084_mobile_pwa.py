@@ -13,6 +13,7 @@ SW_PATH = VENDOR / "sw.js"
 MOBILE_CSS_PATH = VENDOR / "mobile.css"
 INDEX_HTML_PATH = VENDOR / "index.html"
 WORKBENCH_JS_PATH = VENDOR / "workbench.js"
+DOCS_PATH = REPO / "docs" / "REMOTE-MOBILE-FEISHU.md"
 
 
 def _check_balanced_js_delimiters(source: str) -> None:
@@ -141,6 +142,58 @@ class TestV084MobilePwa(unittest.TestCase):
         idx = js.index("function initMobilePwaAndRemoteAuth()")
         helper = js[idx:]
         self.assertNotRegex(helper, r'(?i)(api_key|secret_key|bearer\s+[a-z0-9\-_]{12,})')
+        helper_fn = helper[: helper.index("\n  initMobilePwaAndRemoteAuth();")]
+        _check_balanced_js_delimiters(helper_fn)
+
+    def test_v084_review_hardening_pwa_auth_sw_css_and_docs(self) -> None:
+        # 1) index.html: PIN input allows 64 chars and drops numeric-only inputmode.
+        html = INDEX_HTML_PATH.read_text(encoding="utf-8")
+        pin_match = re.search(r'<input[^>]*id="remote-auth-pin"[^>]*>', html)
+        self.assertIsNotNone(pin_match)
+        pin_tag = pin_match.group(0) if pin_match else ""
+        self.assertIn('maxlength="64"', pin_tag)
+        self.assertNotIn('inputmode="numeric"', pin_tag)
+
+        # 2) workbench.js: error codes, retryAfter, IPv6 loopback, race guard, post-pair hooks, logout failure branch.
+        js = WORKBENCH_JS_PATH.read_text(encoding="utf-8")
+        helper = js[js.index("function initMobilePwaAndRemoteAuth()") :]
+        self.assertIn("pin_locked_out", helper)
+        self.assertIn("retryAfter", helper)
+        self.assertIn("pin_not_configured", helper)
+        self.assertIn('"[::1]"', helper)
+        self.assertIn('"::1"', helper)
+        self.assertIn("connectEventStream()", helper)
+        self.assertIn("refreshQuotasApi()", helper)
+        self.assertIn("loadHostsCatalog()", helper)
+        self.assertIn("alreadyVisibleWithMsg", helper)
+        logout_idx = helper.index("/api/auth/logout")
+        logout_block = helper[logout_idx : logout_idx + 500]
+        self.assertIn("!res.ok", logout_block)
+        self.assertIn("showLogoutError", logout_block)
+
+        # 3) sw.js: normalized url.pathname cache key, resilient per-item cache.add, network-only /snapshot.js.
+        sw = SW_PATH.read_text(encoding="utf-8")
+        self.assertIn("const cacheKey = url.pathname", sw)
+        self.assertIn("cache.put(cacheKey", sw)
+        self.assertIn("caches.match(cacheKey)", sw)
+        self.assertIn("cache.add(path)", sw)
+        self.assertNotIn("cache.addAll(", sw)
+        self.assertIn('pathname === "/snapshot.js"', sw)
+
+        # 4) mobile.css: <=768px hides legacy .mobile-pane-toggle and pads .v4-toast & .workbench-drawer.
+        css = MOBILE_CSS_PATH.read_text(encoding="utf-8")
+        mobile_part = css[css.index("@media (max-width: 768px)") :]
+        self.assertIn(".mobile-pane-toggle", mobile_part)
+        self.assertIn(".v4-toast", mobile_part)
+        self.assertIn(".workbench-drawer", mobile_part)
+
+        # 5) docs/REMOTE-MOBILE-FEISHU.md matches index.html button text.
+        doc = DOCS_PATH.read_text(encoding="utf-8")
+        self.assertIn("配对登录", html)
+        self.assertIn("注销远端", html)
+        self.assertIn("配对登录", doc)
+        self.assertIn("注销远端", doc)
+        self.assertNotIn("验证并进入", doc)
 
 
 if __name__ == "__main__":

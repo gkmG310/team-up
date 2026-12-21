@@ -3,8 +3,9 @@
 Pure-stdlib, fail-closed remote access gate:
 - Pure loopback requests pass through unchanged.
 - Remote requests require explicit opt-in (`enabled=True`), strict Host/Origin allowlist
-  (`*.ts.net` over HTTPS only; no wildcards), and a device-generation-bound HttpOnly session cookie
-  paired via PBKDF2-HMAC-SHA256 PIN (with 5-attempt / 300s lockout).
+  (`*.ts.net` over HTTPS only; no wildcards; no loopback Host/Origin remotely), and a
+  device-generation-bound HttpOnly session cookie paired via PBKDF2-HMAC-SHA256 PIN
+  (with 5-attempt / 300s lockout).
 - `/api/cli/*` and `/api/mcp/worker/*` are unconditionally denied for remote requests even with a
   valid session cookie.
 """
@@ -55,8 +56,22 @@ _LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
 _PROXY_HEADERS = frozenset((
     "x-forwarded-for",
     "x-forwarded-host",
+    "x-forwarded-proto",
+    "forwarded",
+    "x-real-ip",
     "tailscale-user-login",
 ))
+_SINGLE_VALUE_HEADERS = (
+    "host",
+    "origin",
+    "x-forwarded-host",
+    "x-forwarded-for",
+    "tailscale-user-login",
+    "x-forwarded-proto",
+    "forwarded",
+    "x-real-ip",
+    "cookie",
+)
 _TS_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.ts\.net$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
@@ -112,14 +127,31 @@ def _parse_utc_iso(raw: object) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _header_get(headers: Mapping[str, str] | None, name: str) -> str:
+def _header_get_all(headers: Any, name: str) -> list[str]:
+    """Return all header values matching `name` (case-insensitive), supporting HTTPMessage and Mappings."""
     if not headers:
-        return ""
+        return []
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        raw_vals = get_all(name)
+        if not raw_vals:
+            return []
+        return [str(v or "").strip() for v in raw_vals]
     target = name.lower()
-    for key, val in headers.items():
-        if str(key).lower() == target:
-            return str(val or "").strip()
-    return ""
+    out: list[str] = []
+    if hasattr(headers, "items") and callable(headers.items):
+        for key, val in headers.items():
+            if str(key).lower() == target:
+                if isinstance(val, (list, tuple)):
+                    out.extend(str(item or "").strip() for item in val)
+                else:
+                    out.append(str(val or "").strip())
+    return out
+
+
+def _header_get(headers: Any, name: str) -> str:
+    vals = _header_get_all(headers, name)
+    return vals[0] if vals else ""
 
 
 def _extract_hostname(raw_host: str) -> str:
@@ -132,12 +164,19 @@ def _extract_hostname(raw_host: str) -> str:
             return ""
         inner = text[1:end]
         rest = text[end + 1:]
-        if rest and not (rest.startswith(":") and rest[1:].isdigit()):
-            return ""
+        if rest:
+            if not (rest.startswith(":") and rest[1:].isdigit()):
+                return ""
+            port = int(rest[1:])
+            if not (1 <= port <= 65535):
+                return ""
         return inner
     if ":" in text:
         host_part, port_part = text.rsplit(":", 1)
         if not port_part.isdigit():
+            return ""
+        port = int(port_part)
+        if not (1 <= port <= 65535):
             return ""
         return host_part
     return text
@@ -150,16 +189,16 @@ def _normalize_allowed_host(raw: object) -> str:
     if not host or "*" in host:
         raise ValueError(f"invalid_allowed_host: wildcards or malformed host not allowed: {raw!r}")
     if host in _LOOPBACK_HOSTS:
-        return host
+        raise ValueError(f"invalid_allowed_host: loopback host not allowed in remote allowedHosts: {raw!r}")
     if not _TS_HOST_RE.fullmatch(host):
-        raise ValueError(f"invalid_allowed_host: only loopback or *.ts.net hosts are allowed: {raw!r}")
+        raise ValueError(f"invalid_allowed_host: only *.ts.net hosts are allowed: {raw!r}")
     return host
 
 
 def _is_symlink_or_reparse(path: Path) -> bool:
     try:
         st = os.lstat(path)
-    except OSError:
+    except FileNotFoundError:
         return False
     if stat.S_ISLNK(st.st_mode):
         return True
@@ -172,12 +211,13 @@ def _validate_safe_path(path: Path) -> Path:
     raw = str(path)
     if not raw or "\x00" in raw or raw.startswith("\\\\") or raw.startswith("//"):
         raise ValueError(f"invalid_data_root: {raw!r}")
-    for cand in (path, *path.parents):
+    abs_path = Path(os.path.abspath(path))
+    for cand in (abs_path, *abs_path.parents):
         if cand == cand.parent:
             continue
         if _is_symlink_or_reparse(cand):
             raise ValueError(f"invalid_data_root: symlink or reparse point not allowed: {cand}")
-    return path
+    return abs_path
 
 
 def _sanitize_user_agent(user_agent: object) -> str:
@@ -212,7 +252,7 @@ def _normalize_request_path(path: str) -> str:
     return raw
 
 
-def is_remote_request(client_ip: str, headers: Mapping[str, str] | None = None) -> bool:
+def is_remote_request(client_ip: str, headers: Any = None) -> bool:
     """Return False ONLY for pure loopback requests without proxy headers or remote Host."""
     ip_norm = str(client_ip or "").strip().lower()
     if ip_norm.startswith("[") and ip_norm.endswith("]"):
@@ -221,13 +261,17 @@ def is_remote_request(client_ip: str, headers: Mapping[str, str] | None = None) 
         return True
     if headers:
         for hdr in _PROXY_HEADERS:
-            if _header_get(headers, hdr):
+            if len(_header_get_all(headers, hdr)) > 0:
                 return True
-        raw_host = _header_get(headers, "host")
-        if raw_host:
-            hostname = _extract_hostname(raw_host)
-            if not hostname or hostname not in _LOOPBACK_HOSTS:
-                return True
+        host_vals = _header_get_all(headers, "host")
+        if len(host_vals) > 1:
+            return True
+        if host_vals:
+            raw_host = host_vals[0]
+            if raw_host:
+                hostname = _extract_hostname(raw_host)
+                if not hostname or hostname not in _LOOPBACK_HOSTS:
+                    return True
     return False
 
 
@@ -272,6 +316,7 @@ class RemoteAccessManager:
         self.config_path = root / "remote_access.json"
         self._lock = threading.RLock()
         self._state: dict[str, Any] = self._default_state()
+        self._config_sig: tuple[int, int, int] | None = None
         self._load()
 
     @staticmethod
@@ -288,12 +333,32 @@ class RemoteAccessManager:
             "failCount": 0,
         }
 
+    def _stat_sig(self) -> tuple[int, int, int] | None:
+        try:
+            st = os.stat(self.config_path)
+        except FileNotFoundError:
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+    def _reload_if_changed_locked(self) -> None:
+        """Hot-reload remote_access.json if modified or deleted on disk by another process/CLI."""
+        current_sig = self._stat_sig()
+        if current_sig is None:
+            if self._config_sig is not None:
+                self._state = self._default_state()
+                self._config_sig = None
+            return
+        if current_sig != self._config_sig:
+            self._load()
+
     def _load(self) -> None:
         with self._lock:
             if not self.config_path.exists():
                 self._state = self._default_state()
+                self._config_sig = None
                 return
             _validate_safe_path(self.config_path)
+            sig = self._stat_sig()
             raw = self.config_path.read_text(encoding="utf-8")
             parsed = json.loads(raw)
             if not isinstance(parsed, dict):
@@ -323,6 +388,7 @@ class RemoteAccessManager:
             fc = parsed.get("failCount", 0)
             state["failCount"] = int(fc) if isinstance(fc, int) and fc >= 0 else 0
             self._state = state
+            self._config_sig = sig
 
     def _save(self) -> None:
         self.data_root.mkdir(parents=True, exist_ok=True)
@@ -340,6 +406,7 @@ class RemoteAccessManager:
             except OSError:
                 pass
             os.replace(tmp_path, self.config_path)
+            self._config_sig = self._stat_sig()
         except Exception:
             try:
                 tmp_path.unlink(missing_ok=True)
@@ -350,16 +417,19 @@ class RemoteAccessManager:
     @property
     def enabled(self) -> bool:
         with self._lock:
+            self._reload_if_changed_locked()
             return bool(self._state["enabled"])
 
     @property
     def allowed_hosts(self) -> list[str]:
         with self._lock:
+            self._reload_if_changed_locked()
             return list(self._state["allowedHosts"])
 
     @property
     def device_generation(self) -> int:
         with self._lock:
+            self._reload_if_changed_locked()
             return int(self._state["deviceGeneration"])
 
     def configure(
@@ -368,15 +438,18 @@ class RemoteAccessManager:
         enabled: bool | None = None,
         allowed_hosts: Iterable[str] | None = None,
     ) -> dict[str, Any]:
+        normalized: list[str] | None = None
+        if allowed_hosts is not None:
+            normalized = []
+            for h in allowed_hosts:
+                nh = _normalize_allowed_host(h)
+                if nh not in normalized:
+                    normalized.append(nh)
         with self._lock:
+            self._reload_if_changed_locked()
             if enabled is not None:
                 self._state["enabled"] = bool(enabled)
-            if allowed_hosts is not None:
-                normalized: list[str] = []
-                for h in allowed_hosts:
-                    nh = _normalize_allowed_host(h)
-                    if nh not in normalized:
-                        normalized.append(nh)
+            if normalized is not None:
                 self._state["allowedHosts"] = normalized
             self._save()
             return self.redacted_status()
@@ -391,6 +464,7 @@ class RemoteAccessManager:
         iterations = DEFAULT_PIN_ITERATIONS
         digest = hashlib.pbkdf2_hmac("sha256", clean_pin.encode("utf-8"), salt_bytes, iterations)
         with self._lock:
+            self._reload_if_changed_locked()
             self._state["pinSalt"] = salt_bytes.hex()
             self._state["pinHash"] = digest.hex()
             self._state["pinIterations"] = iterations
@@ -411,6 +485,7 @@ class RemoteAccessManager:
     def verify_pin(self, pin: str, *, now: datetime | None = None) -> dict[str, Any]:
         now_dt = _utc_now(now)
         with self._lock:
+            self._reload_if_changed_locked()
             locked, retry_after = self._is_locked_out(now_dt)
             if locked:
                 return {
@@ -435,15 +510,33 @@ class RemoteAccessManager:
                     "retryAfter": 0,
                 }
 
-            candidate = pin.strip() if isinstance(pin, str) else ""
-            matched = False
-            if candidate:
-                try:
-                    salt_bytes = bytes.fromhex(pin_salt)
-                    computed = hashlib.pbkdf2_hmac("sha256", candidate.encode("utf-8"), salt_bytes, iterations).hex()
-                    matched = hmac.compare_digest(computed, pin_hash)
-                except ValueError:
-                    matched = False
+        # Run expensive 200k-iteration PBKDF2 outside self._lock to avoid blocking concurrent requests.
+        candidate = pin.strip() if isinstance(pin, str) else ""
+        matched = False
+        if candidate:
+            try:
+                salt_bytes = bytes.fromhex(pin_salt)
+                computed = hashlib.pbkdf2_hmac("sha256", candidate.encode("utf-8"), salt_bytes, iterations).hex()
+                matched = hmac.compare_digest(computed, pin_hash)
+            except ValueError:
+                matched = False
+
+        with self._lock:
+            self._reload_if_changed_locked()
+            locked, retry_after = self._is_locked_out(now_dt)
+            if locked:
+                return {
+                    "ok": False,
+                    "status": 429,
+                    "reason": "pin_locked_out",
+                    "retryAfter": retry_after,
+                }
+            # Guard against concurrent PIN rotation while PBKDF2 was running.
+            if (
+                str(self._state.get("pinHash") or "") != pin_hash
+                or str(self._state.get("pinSalt") or "") != pin_salt
+            ):
+                matched = False
 
             if matched:
                 self._state["failCount"] = 0
@@ -507,6 +600,7 @@ class RemoteAccessManager:
         token_hash = _hash_token(token)
         expires_dt = now_dt + timedelta(seconds=ttl_sec)
         with self._lock:
+            self._reload_if_changed_locked()
             self._prune_sessions_locked(now_dt)
             self._state["sessions"].append({
                 "tokenHash": token_hash,
@@ -536,6 +630,7 @@ class RemoteAccessManager:
         token_hash = _hash_token(token)
         now_dt = _utc_now(now)
         with self._lock:
+            self._reload_if_changed_locked()
             current_gen = int(self._state["deviceGeneration"])
             for entry in self._state.get("sessions", []):
                 if not isinstance(entry, dict):
@@ -556,6 +651,7 @@ class RemoteAccessManager:
             return False
         token_hash = _hash_token(token)
         with self._lock:
+            self._reload_if_changed_locked()
             before = len(self._state.get("sessions", []))
             self._state["sessions"] = [
                 entry for entry in self._state.get("sessions", [])
@@ -572,23 +668,25 @@ class RemoteAccessManager:
 
     def revoke_all_sessions(self) -> int:
         with self._lock:
+            self._reload_if_changed_locked()
             self._state["deviceGeneration"] = int(self._state.get("deviceGeneration") or 1) + 1
             self._state["sessions"] = []
             self._save()
             return int(self._state["deviceGeneration"])
 
-    def is_allowed_host(self, host: str) -> bool:
+    def is_allowed_host(self, host: str, *, allow_loopback: bool = True) -> bool:
         hostname = _extract_hostname(host)
         if not hostname:
             return False
         if hostname in _LOOPBACK_HOSTS:
-            return True
+            return bool(allow_loopback)
         if not _TS_HOST_RE.fullmatch(hostname):
             return False
         with self._lock:
+            self._reload_if_changed_locked()
             return hostname in self._state["allowedHosts"]
 
-    def is_allowed_origin(self, origin: str) -> bool:
+    def is_allowed_origin(self, origin: str, *, allow_loopback: bool = True) -> bool:
         if not isinstance(origin, str) or not origin.strip():
             return False
         text = origin.strip()
@@ -597,21 +695,29 @@ class RemoteAccessManager:
         parsed = urlsplit(text)
         if parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
             return False
+        try:
+            port = parsed.port
+        except ValueError:
+            return False
+        if port is not None and not (1 <= port <= 65535):
+            return False
         scheme = parsed.scheme.lower()
         hostname = (parsed.hostname or "").lower()
         if not hostname:
             return False
         if hostname in _LOOPBACK_HOSTS:
+            if not allow_loopback:
+                return False
             return scheme in ("http", "https")
         if scheme != "https":
             return False
-        return self.is_allowed_host(hostname)
+        return self.is_allowed_host(hostname, allow_loopback=allow_loopback)
 
     def authorize_request(
         self,
         client_ip: str,
         path: str,
-        headers: Mapping[str, str] | None = None,
+        headers: Any = None,
         *,
         now: datetime | None = None,
     ) -> tuple[bool, int, str]:
@@ -619,21 +725,36 @@ class RemoteAccessManager:
             return True, 200, "loopback"
 
         with self._lock:
+            self._reload_if_changed_locked()
             is_enabled = bool(self._state["enabled"])
         if not is_enabled:
             return False, 403, "remote_access_disabled"
 
+        if headers:
+            for hdr in _SINGLE_VALUE_HEADERS:
+                if len(_header_get_all(headers, hdr)) > 1:
+                    return False, 403, "remote_origin_denied"
+
+        fwd_proto = _header_get(headers, "x-forwarded-proto").lower()
+        if fwd_proto and fwd_proto != "https":
+            return False, 403, "remote_origin_denied"
+
         fwd_host = _header_get(headers, "x-forwarded-host")
         raw_host = _header_get(headers, "host")
         effective_host = fwd_host or raw_host
-        if not effective_host or not self.is_allowed_host(effective_host):
+        if not effective_host or not self.is_allowed_host(effective_host, allow_loopback=False):
             return False, 403, "remote_origin_denied"
-        if fwd_host and raw_host and not self.is_allowed_host(raw_host):
+        if fwd_host and raw_host and not self.is_allowed_host(raw_host, allow_loopback=True):
             return False, 403, "remote_origin_denied"
 
         origin = _header_get(headers, "origin")
-        if origin and not self.is_allowed_origin(origin):
-            return False, 403, "remote_origin_denied"
+        if origin:
+            if not self.is_allowed_origin(origin, allow_loopback=False):
+                return False, 403, "remote_origin_denied"
+            origin_host = (urlsplit(origin.strip()).hostname or "").lower()
+            effective_hostname = _extract_hostname(effective_host)
+            if not origin_host or origin_host != effective_hostname:
+                return False, 403, "remote_origin_denied"
 
         if is_cli_or_mcp_path(path):
             return False, 403, "remote_cli_denied"
@@ -649,6 +770,7 @@ class RemoteAccessManager:
     def redacted_status(self, *, now: datetime | None = None) -> dict[str, Any]:
         now_dt = _utc_now(now)
         with self._lock:
+            self._reload_if_changed_locked()
             locked, _ = self._is_locked_out(now_dt)
             current_gen = int(self._state["deviceGeneration"])
             active_count = 0
