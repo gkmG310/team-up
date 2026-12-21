@@ -805,7 +805,7 @@ def run_isolated_docker_verification(
                         except Exception:
                             cleanup_ok = False
                     finally:
-                        drain_unverified = (not cleanup_ok) or (drain_exc is not None)
+                        drain_unverified = (not cleanup_ok) or (drain_exc is not None) or (run_exc is not None)
                         if drain_unverified:
                             keep_snap_root = True
                             pending_meta_out = {
@@ -818,7 +818,7 @@ def run_isolated_docker_verification(
                                 "isolated": True,
                                 "containerName": container_name,
                             }
-                            if drain_exc is not None:
+                            if drain_exc is not None or run_exc is not None:
                                 pending_meta_out["procDrainUnverified"] = True
                             if on_proc_meta is not None:
                                 for _pm_attempt in range(3):

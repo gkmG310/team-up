@@ -511,6 +511,14 @@ def _drain_orphaned_dispatch_process_core(item: dict[str, Any]) -> tuple[bool, l
     if proc_meta.get("identityConflict") is True:
         # Conflicting cross-generation identity recorded: fail closed, never kill PID.
         return False, []
+    meta_pid = proc_meta.get("pid")
+    if pid is not None and meta_pid not in (None, "") and str(meta_pid) != str(pid):
+        # SQL/JSON PID conflict: never probe or unlock using either conflicting side.
+        return False, []
+    meta_pgid = proc_meta.get("pgid")
+    if pgid is not None and meta_pgid not in (None, "") and str(meta_pgid) != str(pgid):
+        # SQL/JSON PGID conflict: never probe or unlock using either conflicting side.
+        return False, []
     if proc_meta.get("isolated") is True and meta_state != "drained" and not (os.name == "nt" and pid_int is not None):
         from .docker_verify import cleanup_isolated_container, is_valid_isolated_container_name
 
@@ -537,6 +545,9 @@ def _drain_orphaned_dispatch_process_core(item: dict[str, Any]) -> tuple[bool, l
     if meta_state == "drained" and pid_int is None and pgid_int is None:
         return True, []
     if pid_int is None and pgid_int is None:
+        if proc_meta.get("pid") not in (None, "") or proc_meta.get("pgid") not in (None, ""):
+            # JSON-only process identity with NULL SQL pid/pgid: fail closed instead of assuming gone.
+            return False, []
         return True, []
 
     if os.name == "nt":
@@ -1148,7 +1159,8 @@ class DispatchScheduler:
             runtime=self.runtime,
         )
         for item in orphan_jobs:
-            if str(item.get("dispatchId") or "") in unverified_dispatch_ids:
+            did_item = str(item.get("dispatchId") or "")
+            if did_item in unverified_dispatch_ids or (did_item and self.store.is_dispatch_drain_held(did_item)):
                 continue
             try:
                 wt_raw = str(item.get("worktreePath") or "").strip()

@@ -1273,6 +1273,9 @@ def run_worker_cli(
         except JobDrainUnverified:
             drain_unverified = True
             raise
+        except BaseException:
+            drain_unverified = True
+            raise
         proc_finished_at = time.monotonic()
 
         if on_proc_meta is not None:

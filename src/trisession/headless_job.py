@@ -565,6 +565,34 @@ def _job_entry_strong_match(
     return False
 
 
+def _evaluate_completed_job_receipts(
+    *,
+    pid_val: int | None,
+    ticks_val: int | None,
+    tok: str,
+) -> str:
+    """Evaluate completed receipts (caller must hold `_ACTIVE_JOBS_LOCK`)."""
+    best_ok_id = -1
+    for entry in _RECENT_JOB_RECEIPTS:
+        if entry.drained_ok is True and _job_entry_strong_match(
+            entry, pid=pid_val, start_ticks=ticks_val, run_token=tok
+        ):
+            if entry.entry_id > best_ok_id:
+                best_ok_id = entry.entry_id
+    best_bad_id = -1
+    for entry in _UNVERIFIED_JOB_RECEIPTS:
+        if entry.drained_ok is False and _job_entry_matches(
+            entry, pid=pid_val, start_ticks=ticks_val, run_token=tok
+        ):
+            if entry.entry_id > best_bad_id:
+                best_bad_id = entry.entry_id
+    if best_ok_id > best_bad_id and best_ok_id >= 0:
+        return "drained"
+    if best_bad_id >= 0:
+        return "unverified"
+    return "not_found"
+
+
 def wait_in_process_headless_job_drain(
     *,
     pid: int | None,
@@ -575,6 +603,8 @@ def wait_in_process_headless_job_drain(
     """Wait for an in-process Windows Job Object's authoritative `_stop_and_wait` receipt.
 
     Returns 'drained' | 'unverified' | 'not_found'.
+    Weak active matches may only defer/wait; unlocking ALWAYS requires a strong receipt match
+    evaluated via `_evaluate_completed_job_receipts` after any wait completes.
     """
     if os.name != "nt":
         return "not_found"
@@ -583,41 +613,36 @@ def wait_in_process_headless_job_drain(
     ticks_val = start_ticks if type(start_ticks) is int and start_ticks > 0 else None
     if pid_val is None and not tok:
         return "not_found"
-    wait_budget = max(0.0, float(timeout_sec))
-    with _ACTIVE_JOBS_LOCK:
-        active_matches = [
-            entry
-            for entry in _ACTIVE_JOBS.values()
-            if _job_entry_matches(entry, pid=pid_val, start_ticks=ticks_val, run_token=tok)
-        ]
-        if len(active_matches) > 1:
-            return "unverified"
-        if len(active_matches) == 1:
-            target = active_matches[0]
-        else:
-            target = None
-            best_ok_id = -1
-            for entry in _RECENT_JOB_RECEIPTS:
-                if entry.drained_ok is True and _job_entry_strong_match(
-                    entry, pid=pid_val, start_ticks=ticks_val, run_token=tok
-                ):
-                    if entry.entry_id > best_ok_id:
-                        best_ok_id = entry.entry_id
-            best_bad_id = -1
-            for entry in _UNVERIFIED_JOB_RECEIPTS:
-                if entry.drained_ok is False and _job_entry_matches(
-                    entry, pid=pid_val, start_ticks=ticks_val, run_token=tok
-                ):
-                    if entry.entry_id > best_bad_id:
-                        best_bad_id = entry.entry_id
-            if best_ok_id > best_bad_id and best_ok_id >= 0:
-                return "drained"
-            if best_bad_id >= 0:
+    raw_wait = max(0.0, float(timeout_sec))
+    if not math.isfinite(raw_wait):
+        raw_wait = 86400.0
+    deadline = time.monotonic() + min(raw_wait, 86400.0)
+    waited_on_active = False
+    while True:
+        with _ACTIVE_JOBS_LOCK:
+            active_matches = [
+                entry
+                for entry in _ACTIVE_JOBS.values()
+                if _job_entry_matches(entry, pid=pid_val, start_ticks=ticks_val, run_token=tok)
+            ]
+            if len(active_matches) > 1:
                 return "unverified"
-            return "not_found"
-    if not target.done_event.wait(wait_budget):
-        return "unverified"
-    return "drained" if target.drained_ok is True else "unverified"
+            if len(active_matches) == 1:
+                target = active_matches[0]
+                waited_on_active = True
+            else:
+                res = _evaluate_completed_job_receipts(
+                    pid_val=pid_val,
+                    ticks_val=ticks_val,
+                    tok=tok,
+                )
+                if res == "not_found" and waited_on_active:
+                    # Never fall through from a weak-matched wait into bare-PID gone unlock.
+                    return "unverified"
+                return res
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not target.done_event.wait(remaining):
+            return "unverified"
 
 
 def _stop_and_wait(api, job, process):
@@ -1445,6 +1470,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
     job = None
     stop_attempted = False
     stop_verified = False
+    exc_in_flight = False
     active_entry: _ActiveHeadlessJob | None = None
     start_ticks: int | None = None
     change_watch = None
@@ -1728,32 +1754,44 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                 elapsed_sec=child_elapsed, grace_entered=grace_ever_entered,
             )
     except OSError as exc:
+        exc_in_flight = True
         if not process.process and str(exc) != "verifier_job_already_exists":
             raise JobLaunchUnstarted(exc) from exc
         raise
+    except BaseException:
+        exc_in_flight = True
+        raise
     finally:
         close_ok = True
+        close_exc: BaseException | None = None
         try:
             if process.process and not stop_attempted:
                 # The deadline or cancellation can fire while the initial
                 # process is suspended. Job close alone only requests exit.
                 _stop_and_wait(api, job, process.process)
                 stop_verified = True
+        except BaseException:
+            exc_in_flight = True
+            raise
         finally:
             try:
                 if change_watch:
                     try:
                         if not api.FindCloseChangeNotification(change_watch):
                             close_ok = False
-                    except BaseException:
+                    except BaseException as exc:
                         close_ok = False
+                        if close_exc is None or (isinstance(close_exc, Exception) and not isinstance(exc, Exception)):
+                            close_exc = exc
                 for handle in (process.thread, process.process, job):
                     if handle:
                         try:
                             if not api.CloseHandle(handle):
                                 close_ok = False
-                        except BaseException:
+                        except BaseException as exc:
                             close_ok = False
+                            if close_exc is None or (isinstance(close_exc, Exception) and not isinstance(exc, Exception)):
+                                close_exc = exc
             finally:
                 if active_entry is not None:
                     with _ACTIVE_JOBS_LOCK:
@@ -1765,3 +1803,9 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                         else:
                             _UNVERIFIED_JOB_RECEIPTS.append(active_entry)
                     active_entry.done_event.set()
+            if not close_ok and not exc_in_flight and active_entry is not None:
+                if close_exc is not None and not isinstance(close_exc, Exception):
+                    raise close_exc
+                if close_exc is not None:
+                    raise JobDrainUnverified("headless handle close failed") from close_exc
+                raise JobDrainUnverified("headless handle close failed")

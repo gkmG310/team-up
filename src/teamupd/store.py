@@ -2268,13 +2268,14 @@ class TeamUpStore(StoreTelemetryMixin):
                     merged_meta["drainHeld"] = True
                     if merged_meta.get("state") == "drained":
                         merged_meta["state"] = "running"
-                    if clear_pid and not is_strict_hold:
-                        c_updates.extend(["pid = NULL", "pgid = NULL"])
+                    if clear_pid and not is_strict_hold and not self._has_sql_json_proc_conflict(existing_meta, pid=row["pid"], pgid=row["pgid"]):
+                        if existing_meta.get("pid") in (None, "") and existing_meta.get("pgid") in (None, ""):
+                            c_updates.extend(["pid = NULL", "pgid = NULL"])
                     elif same_gen:
-                        if pid is not None and (not is_strict_hold or row["pid"] is None):
+                        if pid is not None and row["pid"] is None:
                             c_updates.append("pid = ?")
                             c_params.append(int(pid))
-                        if pgid is not None and (not is_strict_hold or row["pgid"] is None):
+                        if pgid is not None and row["pgid"] is None:
                             c_updates.append("pgid = ?")
                             c_params.append(int(pgid))
                     c_updates.append("proc_meta_json = ?")
@@ -2924,6 +2925,24 @@ class TeamUpStore(StoreTelemetryMixin):
         return True
 
     @staticmethod
+    def _has_sql_json_proc_conflict(
+        proc_meta: dict[str, Any],
+        *,
+        pid: int | None,
+        pgid: int | None,
+    ) -> bool:
+        """True iff SQL pid/pgid conflicts with a recorded JSON proc_meta pid/pgid."""
+        if not isinstance(proc_meta, dict):
+            return False
+        json_pid = proc_meta.get("pid")
+        if pid is not None and json_pid not in (None, "") and str(json_pid) != str(pid):
+            return True
+        json_pgid = proc_meta.get("pgid")
+        if pgid is not None and json_pgid not in (None, "") and str(json_pgid) != str(pgid):
+            return True
+        return False
+
+    @staticmethod
     def _identity_matches_for_drain_clear(
         existing_meta: dict[str, Any],
         incoming_meta: dict[str, Any],
@@ -2938,11 +2957,7 @@ class TeamUpStore(StoreTelemetryMixin):
         isolation flag, or process identity (JSON or SQL pid/pgid) is recorded.
         """
         # P2-1: Reject if SQL pid/pgid conflicts with JSON proc_meta pid/pgid or incoming pid/pgid.
-        json_pid = existing_meta.get("pid")
-        if existing_pid is not None and json_pid not in (None, "") and str(json_pid) != str(existing_pid):
-            return False
-        json_pgid = existing_meta.get("pgid")
-        if existing_pgid is not None and json_pgid not in (None, "") and str(json_pgid) != str(existing_pgid):
+        if TeamUpStore._has_sql_json_proc_conflict(existing_meta, pid=existing_pid, pgid=existing_pgid):
             return False
         in_pid = incoming_meta.get("pid")
         if existing_pid is not None and in_pid not in (None, "") and str(in_pid) != str(existing_pid):
@@ -3120,7 +3135,9 @@ class TeamUpStore(StoreTelemetryMixin):
             if not isinstance(meta, dict):
                 meta = {}
             drained = False
-            if drain_orphan is not None:
+            if self._has_sql_json_proc_conflict(meta, pid=pid, pgid=pgid):
+                drained = False
+            elif drain_orphan is not None:
                 drained, _ = drain_orphan({
                     "dispatchId": str(r["dispatch_id"]),
                     "pid": pid,
@@ -3276,13 +3293,18 @@ class TeamUpStore(StoreTelemetryMixin):
                 meta = _json_loads(snap_meta_raw, {})
                 if not isinstance(meta, dict):
                     meta = {}
-                drained, _ = drain_orphan({
-                    "dispatchId": did,
-                    "pid": int(snap_pid) if snap_pid is not None else None,
-                    "pgid": int(snap_pgid) if snap_pgid is not None else None,
-                    "procMeta": meta,
-                    "worktreePath": str(row["worktree_path"] or ""),
-                })
+                snap_pid_int = int(snap_pid) if snap_pid is not None else None
+                snap_pgid_int = int(snap_pgid) if snap_pgid is not None else None
+                if self._has_sql_json_proc_conflict(meta, pid=snap_pid_int, pgid=snap_pgid_int):
+                    drained = False
+                else:
+                    drained, _ = drain_orphan({
+                        "dispatchId": did,
+                        "pid": snap_pid_int,
+                        "pgid": snap_pgid_int,
+                        "procMeta": meta,
+                        "worktreePath": str(row["worktree_path"] or ""),
+                    })
                 with self._tx() as (conn, pending):
                     cur = conn.execute(
                         "SELECT dispatch_id, run_id, card_id, status, pid, pgid, reason_code, proc_meta_json "
@@ -3377,13 +3399,16 @@ class TeamUpStore(StoreTelemetryMixin):
             if was_settled_held and not self._is_dispatch_drain_held(row):
                 continue
             if drain_orphan is not None:
-                drained, killed_ids = drain_orphan({
-                    "dispatchId": str(row["dispatch_id"]),
-                    "pid": pid,
-                    "pgid": pgid,
-                    "procMeta": proc_meta,
-                    "worktreePath": str(row["worktree_path"] or ""),
-                })
+                if self._has_sql_json_proc_conflict(proc_meta, pid=pid, pgid=pgid):
+                    drained, killed_ids = False, []
+                else:
+                    drained, killed_ids = drain_orphan({
+                        "dispatchId": str(row["dispatch_id"]),
+                        "pid": pid,
+                        "pgid": pgid,
+                        "procMeta": proc_meta,
+                        "worktreePath": str(row["worktree_path"] or ""),
+                    })
                 orphan_pids.extend(int(x) for x in killed_ids if type(x) is int and x > 0)
                 if was_settled_held:
                     if drained:

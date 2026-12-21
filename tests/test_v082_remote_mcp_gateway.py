@@ -3834,5 +3834,424 @@ class RemoteMcpR6CodexRegressionTests(unittest.TestCase):
             )
 
 
+class RemoteMcpR7CodexRegressionTests(unittest.TestCase):
+    @staticmethod
+    def _dispatch_row(harness: _Harness, dispatch_id: str):
+        with harness.app.store._read() as conn:
+            return conn.execute("SELECT * FROM dispatches WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+
+    def test_r7_p1_1_sql_json_pid_pgid_conflict_blocked_across_all_drain_paths(self) -> None:
+        from unittest import mock
+
+        from teamupd import scheduler as sched_mod
+        from teamupd.store import StoreError
+
+        cname = "teamup-verify-1111222233334444"
+        for label, field, old_val, new_val in (
+            ("pid_conflict", "pid", 11001, 22002),
+            ("pgid_conflict", "pgid", 11001, 22002),
+        ):
+            with self.subTest(case=label), _Harness() as harness:
+                (harness.repo / "src").mkdir(exist_ok=True)
+                (harness.repo / "src" / "r7p11.py").write_text("x = 1\n", encoding="utf-8")
+                harness.base_commit = _git_commit_repo(harness.repo, "seed r7p11.py", "src/r7p11.py")
+                run = harness.create_run(role="codex", artifact_type="code", paths=["src/r7p11.py"])
+                job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+                did = job["dispatchId"]
+                card_id = job["cardId"]
+
+                if field == "pid":
+                    harness.app.store.mark_dispatch_runtime(did, pid=old_val, proc_meta={"state": "running", "pid": old_val})
+                    harness.app.store.mark_dispatch_runtime(did, pid=new_val)
+                else:
+                    harness.app.store.mark_dispatch_runtime(did, pgid=old_val, proc_meta={"state": "running", "pgid": old_val})
+                    harness.app.store.mark_dispatch_runtime(did, pgid=new_val)
+
+                harness.app.store.retry_card(run["taskRef"], card_id=card_id, drain_orphan=lambda _item: (False, []))
+
+                # (a) Callback matching stale JSON value rejected.
+                harness.app.store.mark_dispatch_runtime(did, clear_pid=True, proc_meta={"state": "drained", field: old_val})
+                self.assertEqual(self._dispatch_row(harness, did)[field], new_val)
+                self.assertTrue(harness.app.store._is_dispatch_drain_held(self._dispatch_row(harness, did)))
+
+                # (a2) Non-drained clear_pid or overwrite cannot erase SQL/JSON conflict on a held cancelled row.
+                if field == "pid":
+                    harness.app.store.mark_dispatch_runtime(did, clear_pid=True, proc_meta={"state": "running"})
+                    harness.app.store.mark_dispatch_runtime(did, pid=old_val)
+                else:
+                    harness.app.store.mark_dispatch_runtime(did, clear_pid=True, proc_meta={"state": "running"})
+                    harness.app.store.mark_dispatch_runtime(did, pgid=old_val)
+                self.assertEqual(self._dispatch_row(harness, did)[field], new_val)
+                self.assertTrue(harness.app.store._is_dispatch_drain_held(self._dispatch_row(harness, did)))
+
+                # (b) Online drain_dispatches blocks without invoking drain_orphan.
+                drain_calls = 0
+
+                def _always_gone(_item):
+                    nonlocal drain_calls
+                    drain_calls += 1
+                    return True, []
+
+                ok_d, unv_d = harness.app.store.drain_dispatches([did], drain_orphan=_always_gone)
+                self.assertFalse(ok_d)
+                self.assertEqual(unv_d, [did])
+                self.assertEqual(drain_calls, 0)
+                self.assertEqual(self._dispatch_row(harness, did)[field], new_val)
+
+                # (c) Startup recover_orphaned_dispatches blocks without invoking drain_orphan.
+                rec_cnt, _ = harness.app.store.recover_orphaned_dispatches(drain_orphan=_always_gone)
+                self.assertEqual(rec_cnt, 0)
+                self.assertEqual(drain_calls, 0)
+                self.assertTrue(harness.app.store._is_dispatch_drain_held(self._dispatch_row(harness, did)))
+
+                # (d) retry_card / _verify_and_clear_card_drain_holds blocks with 409 without invoking drain_orphan.
+                with self.assertRaises(StoreError) as ctx:
+                    harness.app.store.retry_card(run["taskRef"], card_id=card_id, drain_orphan=_always_gone)
+                self.assertEqual(ctx.exception.code, "orphan_process_drain_unverified")
+                self.assertEqual(drain_calls, 0)
+                self.assertIsNone(harness.app.store.claim_next_dispatch(available_roles={"codex"}, per_role_concurrency=4))
+
+                # (e) Direct scheduler drain_orphaned_dispatch_process refuses before Win32 OpenProcess or container cleanup.
+                fake_k32, kstate = _make_fake_win_k32(open_error=87)
+                with (
+                    mock.patch.object(sched_mod.os, "name", "nt"),
+                    mock.patch.object(sched_mod, "_win_kernel32", return_value=fake_k32),
+                    mock.patch("teamupd.docker_verify.cleanup_isolated_container", return_value=True) as mock_cleanup,
+                    mock.patch("ctypes.get_last_error", return_value=87),
+                ):
+                    ok_direct, killed_direct = sched_mod.drain_orphaned_dispatch_process({
+                        field: new_val,
+                        "procMeta": {"state": "running", "isolated": True, "containerName": cname, field: old_val},
+                    })
+                self.assertFalse(ok_direct)
+                self.assertEqual(killed_direct, [])
+                self.assertEqual(kstate["open_calls"], 0)
+                self.assertEqual(mock_cleanup.call_count, 0)
+
+        # JSON-only legacy record (SQL pid/pgid NULL, JSON pid present) must fail closed, never return (True, []).
+        self.assertEqual(
+            sched_mod.drain_orphaned_dispatch_process({"pid": None, "pgid": None, "procMeta": {"state": "running", "pid": 11001}}),
+            (False, []),
+        )
+
+        # Contrasts: single-sided SQL-only legacy record and matching SQL==JSON record both probe and unlock cleanly.
+        for label, meta_payload in (
+            ("sql_only", {"state": "running"}),
+            ("sql_json_match", {"state": "running", "pid": 44004}),
+        ):
+            with self.subTest(contrast=label), _Harness() as harness:
+                (harness.repo / "src").mkdir(exist_ok=True)
+                (harness.repo / "src" / "r7ok.py").write_text("x = 1\n", encoding="utf-8")
+                harness.base_commit = _git_commit_repo(harness.repo, "seed r7ok.py", "src/r7ok.py")
+                run = harness.create_run(role="codex", artifact_type="code", paths=["src/r7ok.py"])
+                job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+                did = job["dispatchId"]
+                harness.app.store.mark_dispatch_runtime(did, pid=44004, proc_meta=meta_payload)
+                harness.app.store.retry_card(run["taskRef"], card_id=job["cardId"], drain_orphan=lambda _item: (False, []))
+                called = 0
+
+                def _confirm(_item):
+                    nonlocal called
+                    called += 1
+                    return True, []
+
+                ok_c, _ = harness.app.store.drain_dispatches([did], drain_orphan=_confirm)
+                self.assertTrue(ok_c)
+                self.assertEqual(called, 1)
+                self.assertIsNone(self._dispatch_row(harness, did)["pid"])
+
+    def test_r7_p1_2_weak_active_wait_never_overrides_prior_failure_or_unlocks_without_strong_proof(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows in-process Job receipt semantics run on nt")
+        from unittest import mock
+
+        from teamupd import scheduler as sched_mod
+        from trisession import headless_job
+
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "r7p12.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r7p12.py", "src/r7p12.py")
+            run = harness.create_run(role="codex", artifact_type="code", paths=["src/r7p12.py"])
+            job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did = job["dispatchId"]
+            card_id = job["cardId"]
+
+            harness.app.store.mark_dispatch_runtime(
+                did,
+                pid=94001,
+                proc_meta={"state": "running", "pid": 94001, "runToken": "tok-old"},
+            )
+            harness.app.store.retry_card(run["taskRef"], card_id=card_id, drain_orphan=lambda _item: (False, []))
+
+            old_bad = headless_job._ActiveHeadlessJob(
+                entry_id=9100001,
+                pid=94001,
+                start_ticks=None,
+                run_token="tok-old",
+                done_event=threading.Event(),
+                drained_ok=False,
+            )
+            old_bad.done_event.set()
+            new_active = headless_job._ActiveHeadlessJob(
+                entry_id=9100002,
+                pid=94001,
+                start_ticks=1234,
+                run_token="",
+                done_event=threading.Event(),
+                drained_ok=None,
+            )
+            with headless_job._ACTIVE_JOBS_LOCK:
+                headless_job._UNVERIFIED_JOB_RECEIPTS.append(old_bad)
+                headless_job._ACTIVE_JOBS[new_active.entry_id] = new_active
+
+            finisher = None
+            try:
+                # Before new_active finishes, old generation is unverified.
+                self.assertEqual(
+                    headless_job.wait_in_process_headless_job_drain(pid=94001, start_ticks=None, run_token="tok-old", timeout_sec=0.1),
+                    "unverified",
+                )
+
+                # Finish new_active mid-wait into _RECENT_JOB_RECEIPTS (drained_ok=True).
+                def _finish_new():
+                    time.sleep(0.05)
+                    with headless_job._ACTIVE_JOBS_LOCK:
+                        headless_job._ACTIVE_JOBS.pop(new_active.entry_id, None)
+                        new_active.drained_ok = True
+                        headless_job._RECENT_JOB_RECEIPTS.append(new_active)
+                    new_active.done_event.set()
+
+                finisher = threading.Thread(target=_finish_new, daemon=True)
+                finisher.start()
+                with mock.patch.object(sched_mod, "_drain_windows_owned_process", side_effect=AssertionError("must not fall through")):
+                    ok_d, unv_d = harness.app.store.drain_dispatches(
+                        [did],
+                        drain_orphan=sched_mod.drain_orphaned_dispatch_process,
+                    )
+                finisher.join(timeout=5.0)
+                self.assertFalse(ok_d)
+                self.assertEqual(unv_d, [did])
+                self.assertIsNone(harness.app.store.claim_next_dispatch(available_roles={"codex"}, per_role_concurrency=4))
+                # After new_active completes, old generation is STILL unverified, while strong new generation is drained.
+                self.assertEqual(
+                    headless_job.wait_in_process_headless_job_drain(pid=94001, start_ticks=None, run_token="tok-old", timeout_sec=0.1),
+                    "unverified",
+                )
+                self.assertEqual(
+                    headless_job.wait_in_process_headless_job_drain(pid=94001, start_ticks=1234, run_token="", timeout_sec=0.1),
+                    "drained",
+                )
+            finally:
+                if finisher is not None:
+                    finisher.join(timeout=5.0)
+                with headless_job._ACTIVE_JOBS_LOCK:
+                    headless_job._ACTIVE_JOBS.pop(new_active.entry_id, None)
+                    if old_bad in headless_job._UNVERIFIED_JOB_RECEIPTS:
+                        headless_job._UNVERIFIED_JOB_RECEIPTS.remove(old_bad)
+                    if new_active in headless_job._RECENT_JOB_RECEIPTS:
+                        headless_job._RECENT_JOB_RECEIPTS.remove(new_active)
+
+        # Weak-matched wait with NO prior unverified receipt must also return 'unverified' (never 'not_found').
+        weak_active = headless_job._ActiveHeadlessJob(
+            entry_id=9100003,
+            pid=94002,
+            start_ticks=None,
+            run_token="",
+            done_event=threading.Event(),
+            drained_ok=None,
+        )
+        orig_wait = weak_active.done_event.wait
+        entered_wait = threading.Event()
+        def _sync_wait(timeout=None):
+            entered_wait.set()
+            return orig_wait(timeout)
+        weak_active.done_event.wait = _sync_wait  # type: ignore[method-assign]
+        with headless_job._ACTIVE_JOBS_LOCK:
+            headless_job._ACTIVE_JOBS[weak_active.entry_id] = weak_active
+        fin2 = None
+        try:
+            def _finish_weak():
+                entered_wait.wait(timeout=2.0)
+                with headless_job._ACTIVE_JOBS_LOCK:
+                    headless_job._ACTIVE_JOBS.pop(weak_active.entry_id, None)
+                    weak_active.drained_ok = True
+                    headless_job._RECENT_JOB_RECEIPTS.append(weak_active)
+                weak_active.done_event.set()
+
+            fin2 = threading.Thread(target=_finish_weak, daemon=True)
+            fin2.start()
+            res_w = headless_job.wait_in_process_headless_job_drain(pid=94002, start_ticks=None, run_token="", timeout_sec=1.0)
+            fin2.join(timeout=5.0)
+            self.assertEqual(res_w, "unverified")
+            self.assertEqual(
+                headless_job.wait_in_process_headless_job_drain(pid=94002, start_ticks=None, run_token="", timeout_sec=float("inf")),
+                "not_found",
+            )
+        finally:
+            if fin2 is not None:
+                fin2.join(timeout=5.0)
+            with headless_job._ACTIVE_JOBS_LOCK:
+                headless_job._ACTIVE_JOBS.pop(weak_active.entry_id, None)
+                if weak_active in headless_job._RECENT_JOB_RECEIPTS:
+                    headless_job._RECENT_JOB_RECEIPTS.remove(weak_active)
+
+    def test_r7_p2_1_close_handle_failure_and_exception_propagate_consistently(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows CloseHandle propagation runs on nt")
+        from unittest import mock
+
+        from teamupd.runtime import WorktreeHandle
+        from trisession import headless_job
+
+        real_kernel = headless_job._kernel
+        real_stop_and_wait = headless_job._stop_and_wait
+
+        def _make_proxy_kernel(mode: str):
+            def _proxy():
+                api = real_kernel()
+                real_close = api.CloseHandle
+                real_create_job = api.CreateJobObjectW
+                job_handles: set[int] = set()
+
+                def _create_job(*args, **kwargs):
+                    h = real_create_job(*args, **kwargs)
+                    if h:
+                        job_handles.add(int(h))
+                    return h
+
+                def _close(h):
+                    # Always genuinely close the real Win32 handle so zero real handles leak.
+                    ok = real_close(h)
+                    if h and int(h) in job_handles:
+                        if mode == "return_zero":
+                            return 0
+                        if mode == "raise_oserror":
+                            raise OSError("simulated close error")
+                    return ok
+
+                api.CreateJobObjectW = _create_job
+                api.CloseHandle = _close
+                return api
+
+            return _proxy
+
+        for mode, expect_exc in (
+            ("return_zero", True),
+            ("raise_oserror", True),
+            ("normal", False),
+        ):
+            with self.subTest(mode=mode), _Harness() as harness:
+                (harness.repo / "src").mkdir(exist_ok=True)
+                (harness.repo / "src" / "r7p21.py").write_text("x = 1\n", encoding="utf-8")
+                harness.base_commit = _git_commit_repo(harness.repo, "seed r7p21.py", "src/r7p21.py")
+                run = harness.create_run(role="codex", artifact_type="code", paths=["src/r7p21.py"])
+                job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+                did = job["dispatchId"]
+                events: list[dict] = []
+
+                def _on_meta(m: dict) -> None:
+                    events.append(dict(m))
+                    harness.app.store.mark_dispatch_runtime(
+                        did,
+                        pid=m.get("pid"),
+                        clear_pid=(m.get("state") == "drained"),
+                        proc_meta=m,
+                    )
+
+                wt = WorktreeHandle(
+                    repo_path=harness.repo,
+                    worktree_dir=harness.repo,
+                    branch_name="HEAD",
+                    base_commit=harness.base_commit,
+                )
+                with mock.patch.object(headless_job, "_kernel", side_effect=_make_proxy_kernel(mode)):
+                    if expect_exc:
+                        with self.assertRaises(headless_job.JobDrainUnverified):
+                            harness.app.runtime.run_verification(
+                                wt,
+                                [{"name": "ver", "argv": ["python", "--version"]}],
+                                [],
+                                on_proc_meta=_on_meta,
+                            )
+                    else:
+                        vr = harness.app.runtime.run_verification(
+                            wt,
+                            [{"name": "ver", "argv": ["python", "--version"]}],
+                            [],
+                            on_proc_meta=_on_meta,
+                        )
+                        self.assertTrue(vr.ok)
+
+                states = [e.get("state") for e in events]
+                running_ev = next(e for e in events if e.get("state") == "running")
+                if expect_exc:
+                    self.assertNotIn("drained", states)
+                    self.assertEqual(
+                        headless_job.wait_in_process_headless_job_drain(
+                            pid=running_ev.get("pid"),
+                            start_ticks=running_ev.get("startTicks"),
+                            run_token=str(running_ev.get("runToken") or ""),
+                            timeout_sec=0.2,
+                        ),
+                        "unverified",
+                    )
+                    harness.app.store.retry_card(run["taskRef"], card_id=job["cardId"], drain_orphan=lambda _item: (False, []))
+                    self.assertTrue(harness.app.store._is_dispatch_drain_held(self._dispatch_row(harness, did)))
+                    self.assertIsNone(harness.app.store.claim_next_dispatch(available_roles={"codex"}, per_role_concurrency=4))
+                else:
+                    self.assertIn("drained", states)
+                    self.assertEqual(
+                        headless_job.wait_in_process_headless_job_drain(
+                            pid=running_ev.get("pid"),
+                            start_ticks=running_ev.get("startTicks"),
+                            run_token=str(running_ev.get("runToken") or ""),
+                            timeout_sec=0.2,
+                        ),
+                        "drained",
+                    )
+
+        # In-flight exception preservation: stop_and_wait error must NOT be replaced by CloseHandle error.
+        with _Harness() as harness:
+            def _stop_err(api, j_handle, proc_handle):
+                real_stop_and_wait(api, j_handle, proc_handle)
+                raise headless_job.JobDrainUnverified("stop-origin")
+
+            with (
+                mock.patch.object(headless_job, "_kernel", side_effect=_make_proxy_kernel("return_zero")),
+                mock.patch.object(headless_job, "_stop_and_wait", side_effect=_stop_err),
+            ):
+                with self.assertRaises(headless_job.JobDrainUnverified) as ctx:
+                    headless_job.run_headless_process([sys.executable, "--version"], harness.repo, timeout=10.0)
+                self.assertIn("stop-origin", str(ctx.exception))
+
+        # P2-A1: non-Exception BaseException during CloseHandle supersedes an earlier Exception in close_exc.
+        with _Harness() as harness:
+            def _make_mixed_close_kernel():
+                def _proxy():
+                    api = real_kernel()
+                    real_close = api.CloseHandle
+                    calls = 0
+
+                    def _close(h):
+                        nonlocal calls
+                        calls += 1
+                        real_close(h)
+                        if calls == 1:
+                            raise OSError("first close error")
+                        if calls == 2:
+                            raise KeyboardInterrupt("second base exception")
+                        return 1
+
+                    api.CloseHandle = _close
+                    return api
+
+                return _proxy
+
+            with mock.patch.object(headless_job, "_kernel", side_effect=_make_mixed_close_kernel()):
+                with self.assertRaises(KeyboardInterrupt):
+                    headless_job.run_headless_process([sys.executable, "--version"], harness.repo, timeout=10.0)
+
+
 if __name__ == "__main__":
     unittest.main()
