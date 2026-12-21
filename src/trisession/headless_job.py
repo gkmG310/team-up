@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 import ctypes
 from dataclasses import dataclass
+import itertools
 import math
 import os
 from pathlib import Path
@@ -323,6 +324,14 @@ def _kernel():
         "ResumeThread": (word, handle),
         "WaitForSingleObject": (word, handle, word),
         "GetExitCodeProcess": (win.BOOL, handle, ctypes.POINTER(word)),
+        "GetProcessTimes": (
+            win.BOOL,
+            handle,
+            ctypes.POINTER(win.FILETIME),
+            ctypes.POINTER(win.FILETIME),
+            ctypes.POINTER(win.FILETIME),
+            ctypes.POINTER(win.FILETIME),
+        ),
         "TerminateJobObject": (win.BOOL, handle, word),
         "CloseHandle": (win.BOOL, handle),
         "FindFirstChangeNotificationW": (handle, win.LPCWSTR, win.BOOL, word),
@@ -479,6 +488,136 @@ def _drain_observed_output(
             drained += len(chunk)
             observer(label, chunk)
     return True
+
+
+@dataclass
+class _ActiveHeadlessJob:
+    entry_id: int
+    pid: int
+    start_ticks: int | None
+    run_token: str
+    done_event: threading.Event
+    drained_ok: bool | None = None
+
+
+_ACTIVE_JOBS_LOCK = threading.Lock()
+_ACTIVE_JOBS: dict[int, _ActiveHeadlessJob] = {}
+_RECENT_JOB_RECEIPTS: deque[_ActiveHeadlessJob] = deque(maxlen=256)
+_UNVERIFIED_JOB_RECEIPTS: deque[_ActiveHeadlessJob] = deque(maxlen=2048)
+_NEXT_JOB_ENTRY_ID = itertools.count(1)
+
+
+def _read_process_start_ticks_from_handle(api: Any, process_handle: Any) -> int | None:
+    if os.name != "nt" or not process_handle:
+        return None
+    try:
+        ct = win.FILETIME()
+        et = win.FILETIME()
+        kt = win.FILETIME()
+        ut = win.FILETIME()
+        if not api.GetProcessTimes(
+            process_handle,
+            ctypes.byref(ct),
+            ctypes.byref(et),
+            ctypes.byref(kt),
+            ctypes.byref(ut),
+        ):
+            return None
+        ticks = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+        return ticks if ticks > 0 else None
+    except Exception:
+        return None
+
+
+def _job_entry_matches(
+    entry: _ActiveHeadlessJob,
+    *,
+    pid: int | None,
+    start_ticks: int | None,
+    run_token: str,
+) -> bool:
+    if run_token and entry.run_token and run_token != entry.run_token:
+        return False
+    if start_ticks is not None and entry.start_ticks is not None and start_ticks != entry.start_ticks:
+        return False
+    if run_token and entry.run_token == run_token:
+        return True
+    if pid is not None and entry.pid == pid:
+        return True
+    return False
+
+
+def _job_entry_strong_match(
+    entry: _ActiveHeadlessJob,
+    *,
+    pid: int | None,
+    start_ticks: int | None,
+    run_token: str,
+) -> bool:
+    if run_token and entry.run_token and run_token != entry.run_token:
+        return False
+    if start_ticks is not None and entry.start_ticks is not None and start_ticks != entry.start_ticks:
+        return False
+    if run_token and entry.run_token == run_token and (pid is None or entry.pid == pid):
+        return True
+    if pid is not None and entry.pid == pid and start_ticks is not None and entry.start_ticks == start_ticks:
+        return True
+    return False
+
+
+def wait_in_process_headless_job_drain(
+    *,
+    pid: int | None,
+    start_ticks: int | None = None,
+    run_token: str = "",
+    timeout_sec: float = 2.0,
+) -> str:
+    """Wait for an in-process Windows Job Object's authoritative `_stop_and_wait` receipt.
+
+    Returns 'drained' | 'unverified' | 'not_found'.
+    """
+    if os.name != "nt":
+        return "not_found"
+    tok = str(run_token or "").strip()
+    pid_val = pid if type(pid) is int and pid > 0 else None
+    ticks_val = start_ticks if type(start_ticks) is int and start_ticks > 0 else None
+    if pid_val is None and not tok:
+        return "not_found"
+    wait_budget = max(0.0, float(timeout_sec))
+    with _ACTIVE_JOBS_LOCK:
+        active_matches = [
+            entry
+            for entry in _ACTIVE_JOBS.values()
+            if _job_entry_matches(entry, pid=pid_val, start_ticks=ticks_val, run_token=tok)
+        ]
+        if len(active_matches) > 1:
+            return "unverified"
+        if len(active_matches) == 1:
+            target = active_matches[0]
+        else:
+            target = None
+            best_ok_id = -1
+            for entry in _RECENT_JOB_RECEIPTS:
+                if entry.drained_ok is True and _job_entry_strong_match(
+                    entry, pid=pid_val, start_ticks=ticks_val, run_token=tok
+                ):
+                    if entry.entry_id > best_ok_id:
+                        best_ok_id = entry.entry_id
+            best_bad_id = -1
+            for entry in _UNVERIFIED_JOB_RECEIPTS:
+                if entry.drained_ok is False and _job_entry_matches(
+                    entry, pid=pid_val, start_ticks=ticks_val, run_token=tok
+                ):
+                    if entry.entry_id > best_bad_id:
+                        best_bad_id = entry.entry_id
+            if best_ok_id > best_bad_id and best_ok_id >= 0:
+                return "drained"
+            if best_bad_id >= 0:
+                return "unverified"
+            return "not_found"
+    if not target.done_event.wait(wait_budget):
+        return "unverified"
+    return "drained" if target.drained_ok is True else "unverified"
 
 
 def _stop_and_wait(api, job, process):
@@ -1305,6 +1444,9 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
     process = _ProcessInfo()
     job = None
     stop_attempted = False
+    stop_verified = False
+    active_entry: _ActiveHeadlessJob | None = None
+    start_ticks: int | None = None
     change_watch = None
     try:
         ctypes.set_last_error(0)
@@ -1331,6 +1473,17 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                 launch_options["use_default_desktop"] = True
             _create_suspended(api, job, argv, workspace, (stdin, stdout, stderr), process, env=env,
                               **launch_options)
+            start_ticks = _read_process_start_ticks_from_handle(api, process.process)
+            run_token_val = str((env or {}).get("TEAMUP_RUN_TOKEN") or "").strip() if isinstance(env, Mapping) else ""
+            active_entry = _ActiveHeadlessJob(
+                entry_id=next(_NEXT_JOB_ENTRY_ID),
+                pid=int(process.pid),
+                start_ticks=start_ticks,
+                run_token=run_token_val,
+                done_event=threading.Event(),
+            )
+            with _ACTIVE_JOBS_LOCK:
+                _ACTIVE_JOBS[active_entry.entry_id] = active_entry
             if readers:
                 stdout.close()
                 stderr.close()
@@ -1345,7 +1498,16 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                 raise ctypes.WinError(ctypes.get_last_error())
             if on_progress is not None:
                 try:
-                    on_progress({"pid": int(process.pid), "cpuSeconds": 0.0, "fsChanges": 0, "outputBytes": 0, "elapsedSec": 0.0})
+                    init_progress: dict[str, Any] = {
+                        "pid": int(process.pid),
+                        "cpuSeconds": 0.0,
+                        "fsChanges": 0,
+                        "outputBytes": 0,
+                        "elapsedSec": 0.0,
+                    }
+                    if start_ticks is not None:
+                        init_progress["startTicks"] = int(start_ticks)
+                    on_progress(init_progress)
                 except Exception:
                     pass
             status = "exited"
@@ -1475,6 +1637,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                                     "fsChanges": fs_changes,
                                     "outputBytes": output_size,
                                     "elapsedSec": round(now - loop_started, 1),
+                                    **({"startTicks": int(start_ticks)} if start_ticks is not None else {}),
                                     **({"zeroProgressWarning": True} if zero_progress_warned and fs_changes == 0 else {}),
                                     **_grace_progress_fields(grace_active, hard_deadline, now),
                                 })
@@ -1541,6 +1704,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             child_elapsed = round(max(0.0, child_ended_at - loop_started), 1)
             stop_attempted = True
             _stop_and_wait(api, job, process.process)
+            stop_verified = True
             code = win.DWORD()
             _checked(api.GetExitCodeProcess(process.process, ctypes.byref(code)))
             if readers:
@@ -1568,14 +1732,36 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             raise JobLaunchUnstarted(exc) from exc
         raise
     finally:
+        close_ok = True
         try:
             if process.process and not stop_attempted:
                 # The deadline or cancellation can fire while the initial
                 # process is suspended. Job close alone only requests exit.
                 _stop_and_wait(api, job, process.process)
+                stop_verified = True
         finally:
-            if change_watch:
-                api.FindCloseChangeNotification(change_watch)
-            for handle in (process.thread, process.process, job):
-                if handle:
-                    api.CloseHandle(handle)
+            try:
+                if change_watch:
+                    try:
+                        if not api.FindCloseChangeNotification(change_watch):
+                            close_ok = False
+                    except BaseException:
+                        close_ok = False
+                for handle in (process.thread, process.process, job):
+                    if handle:
+                        try:
+                            if not api.CloseHandle(handle):
+                                close_ok = False
+                        except BaseException:
+                            close_ok = False
+            finally:
+                if active_entry is not None:
+                    with _ACTIVE_JOBS_LOCK:
+                        _ACTIVE_JOBS.pop(active_entry.entry_id, None)
+                        ok_flag = bool(stop_verified and close_ok)
+                        active_entry.drained_ok = ok_flag
+                        if ok_flag:
+                            _RECENT_JOB_RECEIPTS.append(active_entry)
+                        else:
+                            _UNVERIFIED_JOB_RECEIPTS.append(active_entry)
+                    active_entry.done_event.set()

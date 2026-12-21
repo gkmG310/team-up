@@ -544,6 +544,25 @@ def _drain_orphaned_dispatch_process_core(item: dict[str, Any]) -> tuple[bool, l
             # Partial legacy record (pid missing, pgid set): fail closed instead of assuming gone.
             return False, []
         expected_start_ticks = proc_meta.get("startTicks") if type(proc_meta.get("startTicks")) is int else None
+        run_token = str(proc_meta.get("runToken") or "").strip()
+        from trisession.headless_job import wait_in_process_headless_job_drain
+
+        job_state = wait_in_process_headless_job_drain(
+            pid=pid_int,
+            start_ticks=expected_start_ticks,
+            run_token=run_token,
+        )
+        if job_state == "unverified":
+            return False, []
+        if job_state == "drained":
+            if proc_meta.get("isolated") is True:
+                from .docker_verify import cleanup_isolated_container, is_valid_isolated_container_name
+
+                if not is_valid_isolated_container_name(proc_meta.get("containerName")):
+                    return False, []
+                if not cleanup_isolated_container(str(proc_meta["containerName"])):
+                    return False, []
+            return True, []
         win_outcome, killed = _drain_windows_owned_process(pid_int, expected_start_ticks=expected_start_ticks)
         if win_outcome in ("gone", "drained"):
             if proc_meta.get("isolated") is True:

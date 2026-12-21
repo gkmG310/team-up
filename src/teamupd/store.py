@@ -1819,13 +1819,7 @@ class TeamUpStore(StoreTelemetryMixin):
                     "SELECT dispatch_id, role, status, reason_code, proc_meta_json, pid, pgid "
                     "FROM dispatches "
                     "WHERE status IN ('running','verifying') "
-                    "   OR (status IN ('cancelled','failed') AND ("
-                    "       reason_code = 'orphan_process_drain_unverified' "
-                    "       OR proc_meta_json LIKE '%\"drainHeld\":true%' "
-                    "       OR proc_meta_json LIKE '%\"state\":\"cleanup_pending\"%' "
-                    "       OR proc_meta_json LIKE '%\"procDrainUnverified\":true%' "
-                    "       OR proc_meta_json LIKE '%\"identityConflict\":true%' "
-                    "       OR (status = 'cancelled' AND (pid IS NOT NULL OR pgid IS NOT NULL))))"
+                    f"   OR (status IN ('cancelled','failed') AND {self._drain_held_sql_predicate()})"
                 ).fetchall()
                 counted_ids: set[str] = set()
                 role_active_counts: dict[str, int] = {}
@@ -1918,13 +1912,8 @@ class TeamUpStore(StoreTelemetryMixin):
                     return ordered
 
                 run_held_rows = conn.execute(
-                    "SELECT card_id, reason_code, proc_meta_json FROM dispatches "
-                    "WHERE run_id = ? "
-                    "AND (reason_code = 'orphan_process_drain_unverified' "
-                    "OR proc_meta_json LIKE '%\"drainHeld\":true%' "
-                    "OR proc_meta_json LIKE '%\"state\":\"cleanup_pending\"%' "
-                    "OR proc_meta_json LIKE '%\"procDrainUnverified\":true%' "
-                    "OR proc_meta_json LIKE '%\"identityConflict\":true%')",
+                    "SELECT card_id, status, pid, pgid, reason_code, proc_meta_json FROM dispatches "
+                    f"WHERE run_id = ? AND {self._drain_held_sql_predicate()}",
                     (run_id,),
                 ).fetchall()
                 held_card_ids = {str(hr["card_id"]) for hr in run_held_rows if self._is_dispatch_drain_held(hr)}
@@ -2948,6 +2937,19 @@ class TeamUpStore(StoreTelemetryMixin):
         completion clearing MUST present matching identity proof whenever any token, container,
         isolation flag, or process identity (JSON or SQL pid/pgid) is recorded.
         """
+        # P2-1: Reject if SQL pid/pgid conflicts with JSON proc_meta pid/pgid or incoming pid/pgid.
+        json_pid = existing_meta.get("pid")
+        if existing_pid is not None and json_pid not in (None, "") and str(json_pid) != str(existing_pid):
+            return False
+        json_pgid = existing_meta.get("pgid")
+        if existing_pgid is not None and json_pgid not in (None, "") and str(json_pgid) != str(existing_pgid):
+            return False
+        in_pid = incoming_meta.get("pid")
+        if existing_pid is not None and in_pid not in (None, "") and str(in_pid) != str(existing_pid):
+            return False
+        in_pgid = incoming_meta.get("pgid")
+        if existing_pgid is not None and in_pgid not in (None, "") and str(in_pgid) != str(existing_pgid):
+            return False
         ex_tok = str(existing_meta.get("runToken") or "").strip()
         in_tok = str(incoming_meta.get("runToken") or "").strip()
         if ex_tok and in_tok != ex_tok:
@@ -3035,17 +3037,25 @@ class TeamUpStore(StoreTelemetryMixin):
             return True
         return False
 
+    @staticmethod
+    def _drain_held_sql_predicate(alias: str = "") -> str:
+        """Canonical SQL pre-filter matching `_is_dispatch_drain_held` across all store queries."""
+        p = str(alias or "")
+        return (
+            f"({p}reason_code = 'orphan_process_drain_unverified' "
+            f"OR {p}proc_meta_json LIKE '%\"drainHeld\":true%' "
+            f"OR {p}proc_meta_json LIKE '%\"state\":\"cleanup_pending\"%' "
+            f"OR {p}proc_meta_json LIKE '%\"procDrainUnverified\":true%' "
+            f"OR {p}proc_meta_json LIKE '%\"identityConflict\":true%' "
+            f"OR ({p}status = 'cancelled' AND ({p}pid IS NOT NULL OR {p}pgid IS NOT NULL)))"
+        )
+
     def _collect_drain_held_sets(self, conn: sqlite3.Connection) -> tuple[set[tuple[str, str]], set[str]]:
         """Single shared source of truth for unverified drain holds across startup recovery and terminal pruning."""
         held_rows = conn.execute(
             "SELECT run_id, card_id, status, pid, pgid, worktree_path, reason_code, proc_meta_json "
             "FROM dispatches "
-            "WHERE reason_code = 'orphan_process_drain_unverified' "
-            "   OR proc_meta_json LIKE '%\"drainHeld\":true%' "
-            "   OR proc_meta_json LIKE '%\"state\":\"cleanup_pending\"%' "
-            "   OR proc_meta_json LIKE '%\"procDrainUnverified\":true%' "
-            "   OR proc_meta_json LIKE '%\"identityConflict\":true%' "
-            "   OR (status = 'cancelled' AND (pid IS NOT NULL OR pgid IS NOT NULL))"
+            f"WHERE {self._drain_held_sql_predicate()}"
         ).fetchall()
         held_cards: set[tuple[str, str]] = set()
         held_wts: set[str] = set()
@@ -3075,12 +3085,7 @@ class TeamUpStore(StoreTelemetryMixin):
     def _card_has_unverified_drain(self, conn: sqlite3.Connection, run_id: str, card_id: str) -> bool:
         rows = conn.execute(
             "SELECT status, pid, pgid, reason_code, proc_meta_json FROM dispatches "
-            "WHERE run_id = ? AND card_id = ? "
-            "AND (reason_code = 'orphan_process_drain_unverified' "
-            "OR proc_meta_json LIKE '%\"drainHeld\":true%' "
-            "OR proc_meta_json LIKE '%\"state\":\"cleanup_pending\"%' "
-            "OR proc_meta_json LIKE '%\"procDrainUnverified\":true%' "
-            "OR proc_meta_json LIKE '%\"identityConflict\":true%')",
+            f"WHERE run_id = ? AND card_id = ? AND {self._drain_held_sql_predicate()}",
             (run_id, card_id),
         ).fetchall()
         return any(self._is_dispatch_drain_held(r) for r in rows)
@@ -3103,11 +3108,7 @@ class TeamUpStore(StoreTelemetryMixin):
         rows = conn.execute(
             f"SELECT dispatch_id, card_id, status, pid, pgid, reason_code, proc_meta_json, worktree_path "
             f"FROM dispatches WHERE run_id = ? AND card_id IN ({placeholders}) "
-            f"AND (reason_code = 'orphan_process_drain_unverified' "
-            f"OR proc_meta_json LIKE '%\"drainHeld\":true%' "
-            f"OR proc_meta_json LIKE '%\"state\":\"cleanup_pending\"%' "
-            f"OR proc_meta_json LIKE '%\"procDrainUnverified\":true%' "
-            f"OR proc_meta_json LIKE '%\"identityConflict\":true%')",
+            f"AND {self._drain_held_sql_predicate()}",
             [run_id, *cids],
         ).fetchall()
         for r in rows:
@@ -3156,7 +3157,7 @@ class TeamUpStore(StoreTelemetryMixin):
         verifies physical process-group drain.
         """
         row = conn.execute(
-            "SELECT dispatch_id, pid, pgid, reason_code, proc_meta_json FROM dispatches "
+            "SELECT dispatch_id, status, pid, pgid, reason_code, proc_meta_json FROM dispatches "
             "WHERE dispatch_id = ? AND status IN ('running','verifying')",
             (dispatch_id,),
         ).fetchone()
@@ -3262,7 +3263,7 @@ class TeamUpStore(StoreTelemetryMixin):
             for _attempt in range(3):
                 with self._read() as conn:
                     row = conn.execute(
-                        "SELECT dispatch_id, run_id, card_id, pid, pgid, reason_code, proc_meta_json, worktree_path "
+                        "SELECT dispatch_id, run_id, card_id, status, pid, pgid, reason_code, proc_meta_json, worktree_path "
                         "FROM dispatches WHERE dispatch_id = ?",
                         (did,),
                     ).fetchone()
@@ -3284,7 +3285,7 @@ class TeamUpStore(StoreTelemetryMixin):
                 })
                 with self._tx() as (conn, pending):
                     cur = conn.execute(
-                        "SELECT dispatch_id, run_id, card_id, pid, pgid, reason_code, proc_meta_json "
+                        "SELECT dispatch_id, run_id, card_id, status, pid, pgid, reason_code, proc_meta_json "
                         "FROM dispatches WHERE dispatch_id = ?",
                         (did,),
                     ).fetchone()
@@ -3311,7 +3312,7 @@ class TeamUpStore(StoreTelemetryMixin):
                 if not recorded_unverified:
                     with self._tx() as (conn, pending):
                         cur = conn.execute(
-                            "SELECT dispatch_id, run_id, card_id, pid, pgid, reason_code, proc_meta_json "
+                            "SELECT dispatch_id, run_id, card_id, status, pid, pgid, reason_code, proc_meta_json "
                             "FROM dispatches WHERE dispatch_id = ?",
                             (did,),
                         ).fetchone()
@@ -3334,7 +3335,7 @@ class TeamUpStore(StoreTelemetryMixin):
         with self._tx() as (conn, pending):
             for did in ids:
                 row = conn.execute(
-                    "SELECT dispatch_id, run_id, card_id, pid, pgid, reason_code, proc_meta_json "
+                    "SELECT dispatch_id, run_id, card_id, status, pid, pgid, reason_code, proc_meta_json "
                     "FROM dispatches WHERE dispatch_id = ?",
                     (did,),
                 ).fetchone()
@@ -3358,11 +3359,7 @@ class TeamUpStore(StoreTelemetryMixin):
                 "FROM dispatches d "
                 "LEFT JOIN runs r ON r.run_id = d.run_id "
                 "WHERE d.status IN ('running','verifying') "
-                "   OR d.reason_code = 'orphan_process_drain_unverified' "
-                "   OR d.proc_meta_json LIKE '%\"drainHeld\":true%' "
-                "   OR d.proc_meta_json LIKE '%\"state\":\"cleanup_pending\"%' "
-                "   OR d.proc_meta_json LIKE '%\"procDrainUnverified\":true%' "
-                "   OR d.proc_meta_json LIKE '%\"identityConflict\":true%'"
+                f"   OR {self._drain_held_sql_predicate('d.')}"
             ).fetchall()
         recovered = 0
         orphan_pids: list[int] = []
@@ -3393,7 +3390,7 @@ class TeamUpStore(StoreTelemetryMixin):
                         cleared_ok = False
                         with self._tx() as (conn, _):
                             cur = conn.execute(
-                                "SELECT pid, pgid, reason_code, proc_meta_json FROM dispatches WHERE dispatch_id = ?",
+                                "SELECT status, pid, pgid, reason_code, proc_meta_json FROM dispatches WHERE dispatch_id = ?",
                                 (row["dispatch_id"],),
                             ).fetchone()
                             if (
@@ -5115,7 +5112,7 @@ class TeamUpStore(StoreTelemetryMixin):
             seen_cids.add(cid)
             att = int(t["attempt"] or 0)
             latest_disp = conn.execute(
-                "SELECT dispatch_id, attempt, status, reason_code, proc_meta_json FROM dispatches "
+                "SELECT dispatch_id, attempt, status, pid, pgid, reason_code, proc_meta_json FROM dispatches "
                 "WHERE run_id = ? AND card_id = ? ORDER BY rowid DESC LIMIT 1",
                 (run_id, cid),
             ).fetchone()
@@ -5293,7 +5290,7 @@ class TeamUpStore(StoreTelemetryMixin):
                     status=409,
                 )
             latest_disp = conn.execute(
-                "SELECT dispatch_id, attempt, status, reason_code, proc_meta_json FROM dispatches "
+                "SELECT dispatch_id, attempt, status, pid, pgid, reason_code, proc_meta_json FROM dispatches "
                 "WHERE run_id = ? AND card_id = ? ORDER BY rowid DESC LIMIT 1",
                 (row["run_id"], eff_cid),
             ).fetchone()
