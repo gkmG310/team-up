@@ -1021,6 +1021,73 @@ def run_isolated_docker_verification(
                 except Exception:
                     pass
 
+            if deadline is not None:
+                rem_before_run = deadline - time.monotonic()
+                if rem_before_run <= 0.0:
+                    if on_proc_meta is not None:
+                        drained_persisted_final = False
+                        for _pm_attempt in range(3):
+                            try:
+                                on_proc_meta({
+                                    "state": "drained",
+                                    "runToken": run_token,
+                                    "workspace": str(snap_root),
+                                    "phase": "verify",
+                                    "checkName": name,
+                                    "isolated": True,
+                                    "containerName": container_name,
+                                })
+                                drained_persisted_final = True
+                                break
+                            except Exception as exc:
+                                if getattr(exc, "code", "") in (
+                                    "dispatch_already_cancelled",
+                                    "orphan_process_drain_unverified",
+                                ):
+                                    break
+                                if _pm_attempt < 2:
+                                    time.sleep(0.05)
+                        if not drained_persisted_final:
+                            keep_snap_root = True
+                            pending_final_meta = {
+                                "state": "cleanup_pending",
+                                "drainHeld": True,
+                                "runToken": run_token,
+                                "workspace": str(snap_root),
+                                "phase": "verify",
+                                "checkName": name,
+                                "isolated": True,
+                                "containerName": container_name,
+                            }
+                            try:
+                                on_proc_meta(dict(pending_final_meta))
+                            except Exception:
+                                pass
+                            return VerifyResult(
+                                ok=False,
+                                passed_count=passed,
+                                total_count=len(commands),
+                                reason_code="orphan_process_drain_unverified",
+                                failure={
+                                    "checkName": name,
+                                    "exitCode": None,
+                                    "outputPreview": f"failed to persist drained state after aborting unstarted container {container_name}",
+                                },
+                                pending_proc_meta=pending_final_meta,
+                            )
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=passed,
+                        total_count=len(commands),
+                        reason_code="verify_hook_timeout",
+                        failure={
+                            "checkName": name,
+                            "exitCode": None,
+                            "outputPreview": "verification total timeout budget exceeded before runner start",
+                        },
+                    )
+                effective_timeout = min(effective_timeout, rem_before_run)
+
             res: Any = None
             drain_exc: JobDrainUnverified | None = None
             run_exc: BaseException | None = None

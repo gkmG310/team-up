@@ -1638,6 +1638,300 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
         self.assertLessEqual(seen_timeouts[0], 0.55)
         self.assertLessEqual(seen_timeouts[2], 0.55)
 
+    def test_r13_p1_1_a_slow_write_live_progress_crosses_cap_blocks_runner_and_commit(self) -> None:
+        mgr, proj_id = self._make_isolated_verify_manager(
+            "r13-p1-1a",
+            verify_total_timeout_sec=5.0,
+        )
+        did = self._claim_verify_card(mgr, proj_id, "card-r13-a")
+        lease = mgr._leases[did]
+        now = time.time()
+        cap = now + 0.50
+        lease.created_at = cap - _LEASE_EXTEND_CAP_SEC
+        lease.lease_expires_at = cap - 0.05
+
+        orig_write_live = mgr._write_live_progress
+
+        def _slow_write_live(l_obj: object, **kwargs: object) -> None:
+            if kwargs.get("phase") == "verifying":
+                time.sleep(0.65)
+            orig_write_live(l_obj, **kwargs)  # type: ignore[arg-type]
+
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+        with (
+            mock.patch.object(mgr, "_write_live_progress", side_effect=_slow_write_live),
+            mock.patch.object(mgr.runtime, "commit_scoped_changes", wraps=mgr.runtime.commit_scoped_changes) as commit_spy,
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch("teamupd.docker_verify.run_headless_process") as runner_mock,
+            mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+        ):
+            with self.assertRaises(StoreError) as cm:
+                mgr.submit(did, role="geminiweb", summary="slow verifying status write", passed=True)
+        self.assertEqual(cm.exception.code, "mcp_lease_expired")
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(runner_mock.call_count, 0)
+        self.assertEqual(commit_spy.call_count, 0)
+        self.assertNotIn(did, mgr._leases)
+        with self.store._read() as conn:
+            row = conn.execute("SELECT status, reason_code FROM dispatches WHERE dispatch_id = ?", (did,)).fetchone()
+        self.assertEqual(str(row["status"]), "failed")
+        self.assertEqual(str(row["reason_code"]), "headless_timed_out")
+
+    def test_r13_p1_1_b_verify_fail_cleanup_crosses_cap_no_retry_in_place_and_drain_held(self) -> None:
+        mgr, proj_id = self._make_isolated_verify_manager(
+            "r13-p1-1b",
+            verify_total_timeout_sec=5.0,
+        )
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+
+        # Subcase 1: process exits 1, _force_remove_container sleeps 0.65s crossing cap -> 409 / failed / headless_timed_out.
+        did1 = self._claim_verify_card(mgr, proj_id, "card-r13-b1")
+        lease1 = mgr._leases[did1]
+        now1 = time.time()
+        cap1 = now1 + 0.45
+        lease1.created_at = cap1 - _LEASE_EXTEND_CAP_SEC
+        lease1.lease_expires_at = cap1 - 0.05
+
+        def _slow_rm_ok(*args: object, **kwargs: object) -> bool:
+            del args, kwargs
+            time.sleep(0.65)
+            return True
+
+        with (
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch(
+                "teamupd.docker_verify.run_headless_process",
+                return_value=HeadlessProcessResult("exited", 1, b"", b"test failed"),
+            ),
+            mock.patch("teamupd.docker_verify._force_remove_container", side_effect=_slow_rm_ok),
+        ):
+            with self.assertRaises(StoreError) as cm1:
+                mgr.submit(did1, role="geminiweb", summary="exit 1 crossing cap", passed=True)
+        self.assertEqual(cm1.exception.code, "mcp_lease_expired")
+        self.assertEqual(cm1.exception.status, 409)
+        self.assertNotIn(did1, mgr._leases)
+        with self.store._read() as conn:
+            row1 = conn.execute("SELECT status, reason_code FROM dispatches WHERE dispatch_id = ?", (did1,)).fetchone()
+        self.assertEqual(str(row1["status"]), "failed")
+        self.assertEqual(str(row1["reason_code"]), "headless_timed_out")
+        self.store.cancel_run(lease1.task_ref)
+
+        # Subcase 2: _force_remove_container returns False -> still settles orphan_process_drain_unverified.
+        did2 = self._claim_verify_card(mgr, proj_id, "card-r13-b2")
+        lease2 = mgr._leases[did2]
+        now2 = time.time()
+        cap2 = now2 + 0.45
+        lease2.created_at = cap2 - _LEASE_EXTEND_CAP_SEC
+        lease2.lease_expires_at = cap2 - 0.05
+
+        def _slow_rm_fail(*args: object, **kwargs: object) -> bool:
+            del args, kwargs
+            time.sleep(0.65)
+            return False
+
+        with (
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch(
+                "teamupd.docker_verify.run_headless_process",
+                return_value=HeadlessProcessResult("exited", 1, b"", b"test failed"),
+            ),
+            mock.patch("teamupd.docker_verify._force_remove_container", side_effect=_slow_rm_fail),
+        ):
+            res2 = mgr.submit(did2, role="geminiweb", summary="exit 1 drain fail", passed=True)
+        self.assertFalse(res2.get("accepted"))
+        self.assertFalse(res2.get("retryInPlace"))
+        self.assertEqual(res2.get("reasonCode"), "orphan_process_drain_unverified")
+        with self.store._read() as conn:
+            row2 = conn.execute("SELECT status, reason_code FROM dispatches WHERE dispatch_id = ?", (did2,)).fetchone()
+        self.assertEqual(str(row2["status"]), "failed")
+        self.assertEqual(str(row2["reason_code"]), "orphan_process_drain_unverified")
+
+        # Subcase 3: cleanup crosses lease_expires_at while still below cap -> must NOT revive lease or mutate timestamps.
+        did3 = self._claim_verify_card(mgr, proj_id, "card-r13-b3")
+        lease3 = mgr._leases[did3]
+        orig_exp3 = lease3.lease_expires_at = time.time() + 1.5
+        orig_hb3 = lease3.last_heartbeat_at
+        # Keep cap well above now so only lease_expires_at is crossed during cleanup.
+        lease3.created_at = time.time()
+        with (
+            mock.patch.object(mgr, "_prepare_verify_lease_budget", return_value=5.0),
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch(
+                "teamupd.docker_verify.run_headless_process",
+                return_value=HeadlessProcessResult("exited", 1, b"", b"test failed"),
+            ),
+            mock.patch(
+                "teamupd.docker_verify._force_remove_container",
+                side_effect=lambda *a, **kw: (setattr(lease3, "lease_expires_at", time.time() - 0.1), setattr(lease3, "last_heartbeat_at", orig_hb3), True)[-1],
+            ),
+        ):
+            with self.assertRaises(StoreError) as cm3:
+                mgr.submit(did3, role="geminiweb", summary="exit 1 crosses lease_expires_at below cap", passed=True)
+        self.assertEqual(cm3.exception.code, "mcp_lease_expired")
+        self.assertEqual(cm3.exception.status, 409)
+        self.assertEqual(lease3.last_heartbeat_at, orig_hb3)
+        self.assertLess(lease3.lease_expires_at, time.time())
+        self.assertNotIn(did3, mgr._leases)
+        self.store.cancel_run(lease3.task_ref)
+
+        # Subcase 4: when retry check sees expired lease AND drainHeld=True -> orphan_process_drain_unverified wins over 409.
+        did4 = self._claim_verify_card(mgr, proj_id, "card-r13-b4")
+        lease4 = mgr._leases[did4]
+        now4 = time.time()
+        cap4 = now4 + 0.45
+        lease4.created_at = cap4 - _LEASE_EXTEND_CAP_SEC
+        lease4.lease_expires_at = cap4 - 0.05
+        orig_dh = mgr._query_dispatch_drain_held
+        dh_calls = [0]
+
+        def _flip_drain_on_retry(d_id: str) -> bool | None:
+            if d_id == did4:
+                dh_calls[0] += 1
+                # Calls: submit entry/guard/post-verify=False; retry branch checks -> True.
+                if dh_calls[0] >= 4:
+                    return True
+            return orig_dh(d_id)
+
+        with (
+            mock.patch.object(mgr, "_query_dispatch_drain_held", side_effect=_flip_drain_on_retry),
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch(
+                "teamupd.docker_verify.run_headless_process",
+                return_value=HeadlessProcessResult("exited", 1, b"", b"test failed"),
+            ),
+            mock.patch("teamupd.docker_verify._force_remove_container", side_effect=_slow_rm_ok),
+        ):
+            res4 = mgr.submit(did4, role="geminiweb", summary="exit 1 flip drain on retry", passed=True)
+        self.assertEqual(res4.get("reasonCode"), "orphan_process_drain_unverified")
+        self.assertFalse(res4.get("retryInPlace"))
+
+        # Subcase 5: slow _write_live_progress that does NOT expire deducts elapsed time and extend=False does not extend lease_expires_at.
+        did5 = self._claim_verify_card(mgr, proj_id, "card-r13-b5")
+        lease5 = mgr._leases[did5]
+        cap5 = time.time() + 4.0
+        lease5.created_at = cap5 - _LEASE_EXTEND_CAP_SEC
+        lease5.lease_expires_at = cap5 - 0.1
+        seen_override: list[float | None] = []
+        orig_run_v = mgr._run_verify
+
+        def _spy_run_v(*args: object, **kwargs: object) -> object:
+            seen_override.append(kwargs.get("total_timeout_override"))  # type: ignore[arg-type]
+            return orig_run_v(*args, **kwargs)  # type: ignore[arg-type]
+
+        orig_wl5 = mgr._write_live_progress
+        exp_after_first: list[float] = []
+
+        def _wl5_sleep(l_obj: object, **kwargs: object) -> None:
+            if kwargs.get("phase") == "verifying":
+                exp_after_first.append(lease5.lease_expires_at)
+                time.sleep(0.35)
+            orig_wl5(l_obj, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            mock.patch.object(mgr, "_write_live_progress", side_effect=_wl5_sleep),
+            mock.patch.object(mgr, "_run_verify", side_effect=_spy_run_v),
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch(
+                "teamupd.docker_verify.run_headless_process",
+                return_value=HeadlessProcessResult("exited", 0, b"ok", b""),
+            ),
+            mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+        ):
+            res5 = mgr.submit(did5, role="geminiweb", summary="deduct write_live time", passed=True)
+        self.assertTrue(res5.get("accepted"))
+        self.assertTrue(exp_after_first)
+        self.assertLessEqual(lease5.lease_expires_at, exp_after_first[0])
+        self.assertIsNotNone(seen_override[0])
+        self.assertLess(float(seen_override[0] or 999.0), 3.0)
+
+    def test_r13_p2_1_run_workspace_verify_preflight_inside_lock_and_controls(self) -> None:
+        mgr, proj_id = self._make_isolated_verify_manager(
+            "r13-p2-1",
+            verify_total_timeout_sec=5.0,
+        )
+
+        # 1) Remaining 0.25s, is_isolated_verify_ready sleeps 0.40s returning (False, "unavailable") -> 409 / failed / headless_timed_out.
+        did_exp = self._claim_verify_card(mgr, proj_id, "card-r13-p2-exp")
+        lease_exp = mgr._leases[did_exp]
+        lease_exp.lease_expires_at = time.time() + 0.25
+
+        def _slow_unavail() -> tuple[bool, str]:
+            time.sleep(0.40)
+            return False, "unavailable"
+
+        with mock.patch.object(mgr.runtime, "is_isolated_verify_ready", side_effect=_slow_unavail):
+            with self.assertRaises(StoreError) as cm_exp:
+                mgr.run_workspace_verify(did_exp, role="geminiweb")
+        self.assertEqual(cm_exp.exception.code, "mcp_lease_expired")
+        self.assertEqual(cm_exp.exception.status, 409)
+        self.assertNotIn(did_exp, mgr._leases)
+        with self.store._read() as conn:
+            row_exp = conn.execute(
+                "SELECT status, reason_code FROM dispatches WHERE dispatch_id = ?", (did_exp,)
+            ).fetchone()
+        self.assertEqual(str(row_exp["status"]), "failed")
+        self.assertEqual(str(row_exp["reason_code"]), "headless_timed_out")
+        self.store.cancel_run(lease_exp.task_ref)
+
+        # 2) Control: remaining 20s -> still returns 503 isolated_verify_unavailable and keeps lease alive.
+        did_ok = self._claim_verify_card(mgr, proj_id, "card-r13-p2-ok")
+        lease_ok = mgr._leases[did_ok]
+        lease_ok.lease_expires_at = time.time() + 20.0
+        with mock.patch.object(mgr.runtime, "is_isolated_verify_ready", return_value=(False, "unavailable")):
+            with self.assertRaises(StoreError) as cm_503:
+                mgr.run_workspace_verify(did_ok, role="geminiweb")
+        self.assertEqual(cm_503.exception.code, "isolated_verify_unavailable")
+        self.assertEqual(cm_503.exception.status, 503)
+        self.assertIs(mgr._leases.get(did_ok), lease_ok)
+
+        # 3) Control: concurrent submit_lock held -> 409 mcp_lease_busy without invoking preflight.
+        self.assertTrue(lease_ok.submit_lock.acquire(blocking=False))
+        try:
+            with mock.patch.object(mgr.runtime, "is_isolated_verify_ready") as probe_busy:
+                with self.assertRaises(StoreError) as cm_busy:
+                    mgr.run_workspace_verify(did_ok, role="geminiweb")
+            self.assertEqual(cm_busy.exception.code, "mcp_lease_busy")
+            self.assertEqual(cm_busy.exception.status, 409)
+            self.assertEqual(probe_busy.call_count, 0)
+        finally:
+            lease_ok.submit_lock.release()
+
+        # 4) Control: unreadable cancel state -> 503 mcp_state_unavailable without invoking preflight.
+        with (
+            mock.patch.object(mgr, "_query_dispatch_cancelled", side_effect=[False, None]),
+            mock.patch.object(mgr.runtime, "is_isolated_verify_ready") as probe_unk,
+        ):
+            with self.assertRaises(StoreError) as cm_unk:
+                mgr.run_workspace_verify(did_ok, role="geminiweb")
+        self.assertEqual(cm_unk.exception.code, "mcp_state_unavailable")
+        self.assertEqual(cm_unk.exception.status, 503)
+        self.assertEqual(probe_unk.call_count, 0)
+        self.store.cancel_run(lease_ok.task_ref)
+
+        # 5) Control: no verifyCommands -> skipped=True cleanly.
+        self.store.create_run(
+            project_id=proj_id,
+            title="Run-nocmd",
+            base_commit="a" * 40,
+            cards=[
+                {
+                    "cardId": "card-nocmd",
+                    "title": "No Verify Cmd",
+                    "paths": ["nocmd.py"],
+                    "eligibleRoles": ["geminiweb"],
+                    "verifyCommands": [],
+                }
+            ],
+            artifact_type="code",
+        )
+        claimed_nc = mgr.claim_next("geminiweb")
+        self.assertTrue(claimed_nc["claimed"])
+        did_nc = str(claimed_nc["card"]["dispatchId"])
+        res_nc = mgr.run_workspace_verify(did_nc, role="geminiweb")
+        self.assertTrue(res_nc["ok"])
+        self.assertTrue(res_nc["skipped"])
+        self.assertEqual(res_nc["reason"], "no_verify_commands")
+
 
 if __name__ == "__main__":
     unittest.main()
