@@ -153,14 +153,65 @@ class TestV084Integration(unittest.TestCase):
         for denied_path in ("/api/cli/tasks", "/api/cli/proof?challenge=" + "0" * 64, "/api/mcp/worker/wait"):
             st_deny, p_deny, _ = self._req("GET" if "wait" not in denied_path else "POST", denied_path, headers=authed_hdrs)
             self.assertEqual(st_deny, 403, (denied_path, p_deny))
+        # Remote PIN overwrite & configure denied even with a valid remote Cookie (must be tested BEFORE revoke_all!)
+        st_pin_deny, p_pin_deny, _ = self._req("POST", "/api/ops/remote-access", body={"action": "set_pin", "pin": "999999"}, headers=authed_hdrs)
+        self.assertEqual(st_pin_deny, 403)
+        self.assertEqual(p_pin_deny.get("code"), "remote_admin_denied")
+        st_cfg_deny, p_cfg_deny, _ = self._req("POST", "/api/ops/remote-access", body={"action": "configure", "enabled": False}, headers=authed_hdrs)
+        self.assertEqual(st_cfg_deny, 403)
+        self.assertEqual(p_cfg_deny.get("code"), "remote_admin_denied")
+        # Remote /api/cli/proof is denied (403) even when Host looks loopback
+        st_proof_deny, _, _ = self._req(
+            "GET",
+            "/api/cli/proof?challenge=" + "0" * 64,
+            headers={"Host": f"127.0.0.1:{self.port}", "X-Forwarded-For": "100.64.0.10"},
+        )
+        self.assertEqual(st_proof_deny, 403)
+        # POST /api/auth/status must NOT exist (404)
+        st_post_auth, _, _ = self._req("POST", "/api/auth/status", body={}, headers=base_hdrs)
+        self.assertEqual(st_post_auth, 404)
+        # Unauthenticated GET /api/auth/status does not leak allowedHosts/deviceGeneration/activeSessionCount
+        st_pub_auth, p_pub_auth, _ = self._req("GET", "/api/auth/status", headers=base_hdrs)
+        self.assertEqual(st_pub_auth, 200)
+        self.assertFalse(p_pub_auth["authenticated"])
+        self.assertNotIn("allowedHosts", p_pub_auth)
+        self.assertNotIn("deviceGeneration", p_pub_auth)
+        self.assertNotIn("activeSessionCount", p_pub_auth)
         # Revoke all via remote endpoint invalidates cookie immediately
         st_rev, _, _ = self._req("POST", "/api/ops/remote-access", body={"action": "revoke_all"}, headers=authed_hdrs)
         self.assertEqual(st_rev, 200)
         st_after, _, _ = self._req("GET", "/api/ops/status", headers=authed_hdrs)
         self.assertEqual(st_after, 401)
-        # Remote PIN overwrite denied
-        st_pin_deny, _, _ = self._req("POST", "/api/ops/remote-access", body={"action": "set_pin", "pin": "999999"}, headers=authed_hdrs)
-        self.assertIn(st_pin_deny, (401, 403))
+        # Pair without X-Forwarded-Proto still emits Secure cookie for remote requests
+        st_pair2, _, hdrs_pair2 = self._req(
+            "POST",
+            "/api/auth/pair",
+            body={"pin": "135790"},
+            headers={"Host": "demo.tail000000.ts.net", "X-Forwarded-Host": "demo.tail000000.ts.net", "Origin": "https://demo.tail000000.ts.net"},
+        )
+        self.assertEqual(st_pair2, 200)
+        self.assertIn("Secure", hdrs_pair2.get("set-cookie", ""))
+        # Duplicate proxy header is rejected with 403 even when first is blank
+        conn_dup = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn_dup.putrequest("GET", "/api/ops/status")
+            conn_dup.putheader("Host", f"127.0.0.1:{self.port}")
+            conn_dup.putheader("X-Forwarded-Host", "")
+            conn_dup.putheader("X-Forwarded-Host", "demo.tail000000.ts.net")
+            conn_dup.endheaders()
+            dup_resp = conn_dup.getresponse()
+            dup_resp.read()
+            self.assertEqual(dup_resp.status, 403)
+        finally:
+            conn_dup.close()
+        # Loopback invalid configure/set_pin returns 400 (not 500)
+        st_bad_cfg, _, _ = self._req(
+            "POST",
+            "/api/ops/remote-access",
+            body={"action": "configure", "allowedHosts": ["evil.example.com"]},
+            headers={"Host": f"127.0.0.1:{self.port}", "Origin": f"http://127.0.0.1:{self.port}"},
+        )
+        self.assertEqual(st_bad_cfg, 400)
 
     def test_store_event_forwards_to_feishu_bot_redacted(self) -> None:
         self.app._on_store_event({

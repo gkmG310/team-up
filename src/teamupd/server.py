@@ -1601,35 +1601,47 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return True, False
         return False, False
 
-    def _is_remote(self) -> bool:
-        return is_remote_request(self.client_address[0], self.headers)
-
     def _remote_headers_valid(self) -> bool:
-        for hdr in ("Host", "Origin", "X-Forwarded-Host"):
+        for hdr in (
+            "Host",
+            "Origin",
+            "X-Forwarded-Host",
+            "X-Forwarded-For",
+            "Tailscale-User-Login",
+            "X-Forwarded-Proto",
+            "Forwarded",
+            "X-Real-IP",
+            "Cookie",
+        ):
             vals = self.headers.get_all(hdr) or []
             if len(vals) > 1:
                 return False
         return True
 
-    def _is_remote_https(self) -> bool:
-        proto = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
-        if proto == "https":
+    def _is_remote(self) -> bool:
+        if any(
+            (self.headers.get_all(hdr) or [])
+            for hdr in ("X-Forwarded-For", "X-Forwarded-Host", "Tailscale-User-Login", "X-Forwarded-Proto", "Forwarded", "X-Real-IP")
+        ):
             return True
-        if self.headers.get("Tailscale-User-Login"):
-            return True
-        origin = (self.headers.get("Origin") or "").strip().lower()
-        return origin.startswith("https://")
+        return is_remote_request(self.client_address[0], self.headers)
 
     def _authorize_request(self, path: str, *, write: bool) -> tuple[bool, bool, int, str]:
         """Return (authorized, is_cli, http_status, reason_code)."""
+        if not self._remote_headers_valid():
+            return False, False, 403, "remote_origin_denied"
         if not self._is_remote():
             ok_local, is_cli = self._authorize(write=write)
             return ok_local, is_cli, (200 if ok_local else 403), ("ok" if ok_local else "unauthorized")
-        if not self._remote_headers_valid():
-            return False, False, 403, "remote_origin_denied"
-        sec_sites = self.headers.get_all("Sec-Fetch-Site") or []
-        if write and sec_sites and any(s.strip().lower() not in ("same-origin", "none") for s in sec_sites):
-            return False, False, 403, "remote_origin_denied"
+        if write:
+            sec_sites = self.headers.get_all("Sec-Fetch-Site") or []
+            if sec_sites and any(s.strip().lower() != "same-origin" for s in sec_sites):
+                return False, False, 403, "remote_origin_denied"
+            origins = self.headers.get_all("Origin") or []
+            if not origins:
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    return False, False, 403, "remote_origin_denied"
         ok_rem, status_rem, code_rem = self.app.remote_access.authorize_request(
             self.client_address[0], path, self.headers
         )
@@ -1790,7 +1802,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
         # CLI identity challenge-response proof (pre-auth on same keep-alive socket)
         if path == "/api/cli/proof":
-            if not self._local_host_ok() or self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
+            if self._is_remote() or not self._remote_headers_valid() or not self._local_host_ok() or self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
                 self._send_json({"ok": False, "code": "cli_access_denied"}, status=403, close=True)
                 return
             chal = (qs.get("challenge") or [""])[0].strip()
@@ -1876,11 +1888,22 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             authenticated = (not is_rem) or self.app.remote_access.validate_session(
                 self.headers.get("Cookie") or ""
             )
+            full_st = self.app.remote_access.redacted_status()
+            if is_rem and not authenticated:
+                self._send_json({
+                    "ok": True,
+                    "isRemote": True,
+                    "authenticated": False,
+                    "enabled": bool(full_st.get("enabled")),
+                    "hasPin": bool(full_st.get("hasPin")),
+                    "lockedOut": bool(full_st.get("lockedOut")),
+                }, close=is_cli)
+                return
             self._send_json({
                 "ok": True,
                 "isRemote": is_rem,
                 "authenticated": authenticated,
-                **self.app.remote_access.redacted_status(),
+                **full_st,
             }, close=is_cli)
             return
 
@@ -2357,7 +2380,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     close=True,
                 )
                 return
-            is_https = self._is_remote_https()
+            is_https = True if self._is_remote() else False
             _tok, cookie_hdr = self.app.remote_access.create_session(
                 self.headers.get("User-Agent") or "",
                 is_https=is_https,
@@ -2376,7 +2399,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/auth/logout":
             self.app.remote_access.revoke_session(self.headers.get("Cookie") or "")
             clear_hdr = f"{REMOTE_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
-            if self._is_remote_https():
+            if self._is_remote():
                 clear_hdr += "; Secure"
             self._send_json(
                 {"ok": True, "authenticated": False},
@@ -2399,15 +2422,21 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if action == "configure":
                 enabled_arg = body.get("enabled") if "enabled" in body else None
                 hosts_arg = body.get("allowedHosts") if "allowedHosts" in body else None
-                self.app.remote_access.configure(
-                    enabled=bool(enabled_arg) if enabled_arg is not None else None,
-                    allowed_hosts=list(hosts_arg) if isinstance(hosts_arg, list) else None,
-                )
+                try:
+                    self.app.remote_access.configure(
+                        enabled=bool(enabled_arg) if enabled_arg is not None else None,
+                        allowed_hosts=list(hosts_arg) if isinstance(hosts_arg, list) else None,
+                    )
+                except ValueError as exc:
+                    raise StoreError("invalid_remote_access_config", str(exc), status=400) from exc
                 self._send_json({"ok": True, **self.app.remote_access.redacted_status()}, close=is_cli)
                 return
             if action == "set_pin":
                 pin_val = str(body.get("pin") or "")
-                res = self.app.remote_access.set_pin(pin_val)
+                try:
+                    res = self.app.remote_access.set_pin(pin_val)
+                except ValueError as exc:
+                    raise StoreError("invalid_pin", str(exc), status=400) from exc
                 self._send_json({"ok": True, **res, **self.app.remote_access.redacted_status()}, close=is_cli)
                 return
             raise StoreError("invalid_remote_access_action", f"不支持的操作: {action}", status=400)
@@ -2861,26 +2890,6 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                             tokens.discard(inflight_token)
                             if not tokens:
                                 self.app._inflight_propose.pop(req_id_str, None)
-            return
-
-        if path == "/api/auth/status":
-            is_rem = self._is_remote()
-            authenticated = (not is_rem) or self.app.remote_access.validate_session(
-                self.headers.get("Cookie") or ""
-            )
-            self._send_json({
-                "ok": True,
-                "isRemote": is_rem,
-                "authenticated": authenticated,
-                **self.app.remote_access.redacted_status(),
-            }, close=is_cli)
-            return
-
-        if path == "/api/ops/remote-access":
-            self._send_json({
-                "ok": True,
-                **self.app.remote_access.redacted_status(),
-            }, close=is_cli)
             return
 
         if path == "/api/ops/credential-dialog":
