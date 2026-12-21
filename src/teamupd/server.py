@@ -37,7 +37,12 @@ from .cli_versions import evaluate_all_cli_versions
 from .context_budget import compact_task_inspect_payload
 from .diagnostics import DiagnosticsTracker
 from .kimi_auth import KimiRenewalManager
-from .mcp_bridge import McpLeaseManager, parse_mcp_usage, pull_worker_roles, sanitize_mcp_model
+from .mcp_bridge import (
+    McpLeaseManager,
+    parse_mcp_usage,
+    pull_worker_roles,
+    sanitize_mcp_model,
+)
 from .quota_bridge import QuotaAndModelBridge
 from .reloader import read_release_state, validate_snapshot_dir
 from .review_committee import (
@@ -1092,7 +1097,11 @@ class TeamUpApp:
         active_tasks, running_roles = self.store.get_active_summary(
             per_role_concurrency=getattr(
                 self.scheduler, "per_role_concurrency", DEFAULT_PER_ROLE_CONCURRENCY
-            )
+            ),
+            role_max_concurrency={
+                r: self.mcp_leases.role_concurrency_limits(r)["maxTotal"]
+                for r in pull_worker_roles()
+            },
         )
         policy = self.store.get_setting("approval_policy", "auto") or "auto"
         ctrl = self.store.get_setting("control_role", "codex") or "codex"
@@ -1356,7 +1365,11 @@ class TeamUpApp:
         active_tasks, running_roles = self.store.get_active_summary(
             per_role_concurrency=getattr(
                 self.scheduler, "per_role_concurrency", DEFAULT_PER_ROLE_CONCURRENCY
-            )
+            ),
+            role_max_concurrency={
+                r: self.mcp_leases.role_concurrency_limits(r)["maxTotal"]
+                for r in pull_worker_roles()
+            },
         )
         policy = self.store.get_setting("approval_policy", "auto") or "auto"
         ctrl = self.store.get_setting("control_role", "codex") or "codex"
@@ -1439,7 +1452,7 @@ class TeamUpApp:
 class TeamUpHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
-    request_queue_size = 64
+    request_queue_size = 128
 
     def __init__(self, server_address: tuple[str, int], app: TeamUpApp):
         self.app = app

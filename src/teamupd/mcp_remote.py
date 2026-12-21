@@ -137,14 +137,23 @@ def _sha256_hex(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _sanitize_diag_value(val: Any, max_len: int = 128) -> str:
+    text = str(val)
+    if len(text) > max_len:
+        text = text[:max_len] + "..."
+    text = re.sub(r"[\x00-\x1f\x7f]", "?", text)
+    return text.encode("ascii", "backslashreplace").decode("ascii")
+
+
 def _diag_log(event: str, **fields: Any) -> None:
     try:
         ts = time.strftime("%H:%M:%S")
-        parts = " ".join(f"{k}={v}" for k, v in fields.items())
-        line = f"[teamup-mcp-remote] {ts} {event}" + (f" {parts}" if parts else "") + "\n"
+        safe_event = _sanitize_diag_value(event, 64)
+        parts = " ".join(f"{k}={_sanitize_diag_value(v)}" for k, v in fields.items())
+        line = f"[teamup-mcp-remote] {ts} {safe_event}" + (f" {parts}" if parts else "") + "\n"
         sys.stderr.write(line)
         sys.stderr.flush()
-    except OSError:
+    except (OSError, UnicodeError):
         pass
 
 
@@ -757,7 +766,7 @@ class RemoteOAuthStore:
         if method != "S256" or not _PKCE_CHALLENGE_RE.fullmatch(challenge):
             return "invalid_request", None
         state = str(params.get("state") or "")
-        if len(state) > _SAFE_STATE_MAX_LEN:
+        if len(state) > _SAFE_STATE_MAX_LEN or re.search(r"[\x00-\x1f\x7f]", state) or len(urlencode({"state": state})) > 8192:
             return "invalid_request", None
         scope_ok, scope = _is_valid_scope(str(params.get("scope") or ""))
         if not scope_ok:
@@ -1371,6 +1380,7 @@ button{{width:100%;padding:10px 14px;border:0;border-radius:10px;background:#256
 
 
 class RemoteMcpServer(ThreadingHTTPServer):
+    request_queue_size = 128
     allow_reuse_address = True
     daemon_threads = True
 
@@ -1414,7 +1424,7 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
             return False
         if self.headers.get_all("Transfer-Encoding"):
             return True
-        cl_vals = [str(v).strip() for v in (self.headers.get_all("Content-Length") or []) if str(v).strip()]
+        cl_vals = [str(v).strip() for v in (self.headers.get_all("Content-Length") or [])]
         if not cl_vals or cl_vals == ["0"]:
             return False
         return True
@@ -1463,8 +1473,8 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
         self._send_bytes(status, raw, content_type="application/json; charset=utf-8", extra_headers=headers)
 
     def _read_body(self) -> bytes | None:
-        te_vals = [str(v).strip().lower() for v in (self.headers.get_all("Transfer-Encoding") or []) if str(v).strip()]
-        cl_vals = [str(v).strip() for v in (self.headers.get_all("Content-Length") or []) if str(v).strip()]
+        te_vals = [str(v).strip().lower() for v in (self.headers.get_all("Transfer-Encoding") or [])]
+        cl_vals = [str(v).strip() for v in (self.headers.get_all("Content-Length") or [])]
         if te_vals:
             if cl_vals:
                 self._send_json(400, {"error": "invalid_framing"}, no_store=True, extra_headers={"Connection": "close"})
@@ -1750,7 +1760,9 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
                 cl=str(self.headers.get("Content-Length") or ""),
                 te=str(self.headers.get("Transfer-Encoding") or ""),
                 raw_len=len(raw),
-                keys=",".join(sorted(form.keys())),
+                has_csrf=("csrf" in form),
+                has_pin=("pin" in form),
+                key_count=len(form),
                 csrf_len=len(csrf),
                 csrf_hash=(_sha256_hex(csrf)[:8] if csrf else ""),
                 pin_len=len(pin),

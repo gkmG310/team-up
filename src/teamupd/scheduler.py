@@ -37,6 +37,7 @@ from .advisor import (
 from .cli_versions import evaluate_cli_version
 from .context_budget import summarize_handoff_context
 from .diagnostics import DiagnosticsTracker
+from .docker_verify import REMOTE_ISOLATED_VERIFY_ROLES
 from .mcp_bridge import pull_worker_roles
 from .quota_bridge import QuotaAndModelBridge
 from .review_committee import run_review_committee, select_review_roles, should_auto_review_turbo
@@ -1748,6 +1749,7 @@ class DispatchScheduler:
                     per_role_concurrency=self.per_role_concurrency,
                     max_concurrency=self.max_concurrency,
                     extra_active_dispatches=extra_active_dispatches,
+                    exclude_global_cap_roles=REMOTE_ISOLATED_VERIFY_ROLES,
                 )
             except Exception:
                 if claim_reserved["yes"]:

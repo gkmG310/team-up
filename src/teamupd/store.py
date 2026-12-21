@@ -1808,21 +1808,33 @@ class TeamUpStore(StoreTelemetryMixin):
         max_concurrency: int | None = None,
         extra_active_dispatches: dict[str, str] | None = None,
         exclude_artifact_types: Any = None,
+        per_project_concurrency: int | None = None,
+        max_active_projects: int | None = None,
+        exclude_global_cap_roles: set[str] | frozenset[str] | None = None,
     ) -> dict[str, Any] | None:
         """Atomically pick one ready DAG task and the least-active eligible role."""
         now = utcnow()
+        excluded_global = {
+            str(item).strip().lower()
+            for item in (exclude_global_cap_roles or ())
+            if str(item or "").strip()
+        }
         with self._tx() as (conn, pending):
             with (tx_fence() if tx_fence is not None else nullcontext(True)) as fence_ok:
                 if not fence_ok:
                     return None
                 active_rows = conn.execute(
-                    "SELECT dispatch_id, role, status, reason_code, proc_meta_json, pid, pgid "
-                    "FROM dispatches "
-                    "WHERE status IN ('running','verifying') "
-                    f"   OR (status IN ('cancelled','failed') AND {self._drain_held_sql_predicate()})"
+                    "SELECT d.dispatch_id, d.role, d.status, d.reason_code, d.proc_meta_json, d.pid, d.pgid, "
+                    "r.project_id "
+                    "FROM dispatches d "
+                    "JOIN runs r ON r.run_id = d.run_id "
+                    "WHERE d.status IN ('running','verifying') "
+                    f"   OR (d.status IN ('cancelled','failed') AND {self._drain_held_sql_predicate('d.')})"
                 ).fetchall()
                 counted_ids: set[str] = set()
+                global_counted_ids: set[str] = set()
                 role_active_counts: dict[str, int] = {}
+                role_project_active_counts: dict[str, dict[str, int]] = {}
                 for r in active_rows:
                     did = str(r["dispatch_id"])
                     if did in counted_ids:
@@ -1831,15 +1843,33 @@ class TeamUpStore(StoreTelemetryMixin):
                         continue
                     counted_ids.add(did)
                     role = str(r["role"])
+                    if role.strip().lower() not in excluded_global:
+                        global_counted_ids.add(did)
                     role_active_counts[role] = role_active_counts.get(role, 0) + 1
+                    proj_id = str(r["project_id"] or "")
+                    if proj_id:
+                        by_proj = role_project_active_counts.setdefault(role, {})
+                        by_proj[proj_id] = by_proj.get(proj_id, 0) + 1
                 for did_raw, role_raw in (extra_active_dispatches or {}).items():
                     did = str(did_raw)
                     role = str(role_raw)
                     if not did or not role or did in counted_ids:
                         continue
                     counted_ids.add(did)
+                    if role.strip().lower() not in excluded_global:
+                        global_counted_ids.add(did)
                     role_active_counts[role] = role_active_counts.get(role, 0) + 1
-                if max_concurrency is not None and len(counted_ids) >= max(1, int(max_concurrency)):
+                    if per_project_concurrency is not None or max_active_projects is not None:
+                        extra_proj_row = conn.execute(
+                            "SELECT r.project_id FROM dispatches d JOIN runs r ON r.run_id = d.run_id "
+                            "WHERE d.dispatch_id = ?",
+                            (did,),
+                        ).fetchone()
+                        if extra_proj_row and extra_proj_row["project_id"]:
+                            proj_id = str(extra_proj_row["project_id"])
+                            by_proj = role_project_active_counts.setdefault(role, {})
+                            by_proj[proj_id] = by_proj.get(proj_id, 0) + 1
+                if max_concurrency is not None and len(global_counted_ids) >= max(1, int(max_concurrency)):
                     return None
                 role_limit = max(1, int(per_role_concurrency))
                 free_roles = {
@@ -1858,6 +1888,9 @@ class TeamUpStore(StoreTelemetryMixin):
                     role_priority=role_priority,
                     incarnation_id=incarnation_id,
                     exclude_artifact_types=exclude_artifact_types,
+                    role_project_active_counts=role_project_active_counts,
+                    per_project_concurrency=per_project_concurrency,
+                    max_active_projects=max_active_projects,
                 )
 
     def _claim_next_dispatch_locked(
@@ -1872,18 +1905,50 @@ class TeamUpStore(StoreTelemetryMixin):
         role_priority: Callable[[str], tuple[Any, ...]] | None,
         incarnation_id: str,
         exclude_artifact_types: Any = None,
+        role_project_active_counts: dict[str, dict[str, int]] | None = None,
+        per_project_concurrency: int | None = None,
+        max_active_projects: int | None = None,
     ) -> dict[str, Any] | None:
             excluded_artifacts = {
                 normalize_artifact_type(a) for a in (exclude_artifact_types or ()) if str(a or "").strip()
             }
-            running_runs = conn.execute(
-                "SELECT * FROM runs WHERE status = 'running' AND deleted = 0 ORDER BY created_at ASC"
-            ).fetchall()
+            role_proj_counts = role_project_active_counts or {}
+            proj_cap = max(1, int(per_project_concurrency)) if per_project_concurrency is not None else None
+            active_proj_cap = max(1, int(max_active_projects)) if max_active_projects is not None else None
+
+            def _role_allowed_for_project(role_name: str, project_id: str) -> bool:
+                by_proj = role_proj_counts.get(role_name) or {}
+                cur_in_proj = int(by_proj.get(project_id, 0) or 0)
+                if proj_cap is not None and cur_in_proj >= proj_cap:
+                    return False
+                if active_proj_cap is not None and cur_in_proj <= 0:
+                    active_proj_num = sum(1 for cnt in by_proj.values() if int(cnt or 0) > 0)
+                    if active_proj_num >= active_proj_cap:
+                        return False
+                return True
+
+            running_runs = list(conn.execute(
+                "SELECT * FROM runs WHERE status = 'running' AND deleted = 0 ORDER BY created_at ASC, rowid ASC"
+            ).fetchall())
+            if (proj_cap is not None or active_proj_cap is not None) and len(available_roles) == 1:
+                sole_role = next(iter(available_roles))
+                sole_by_proj = role_proj_counts.get(sole_role) or {}
+                running_runs.sort(
+                    key=lambda r: (
+                        int(sole_by_proj.get(str(r["project_id"]), 0) or 0),
+                        str(r["created_at"]),
+                    )
+                )
             for run in running_runs:
                 run_artifact_type = normalize_artifact_type(
                     run["artifact_type"] if "artifact_type" in run.keys() else "code"
                 )
                 if excluded_artifacts and run_artifact_type in excluded_artifacts:
+                    continue
+                run_project_id = str(run["project_id"] or "")
+                if (proj_cap is not None or active_proj_cap is not None) and not any(
+                    _role_allowed_for_project(r, run_project_id) for r in free_roles
+                ):
                     continue
                 run_id = run["run_id"]
                 all_tasks = conn.execute(
@@ -1936,7 +2001,12 @@ class TeamUpStore(StoreTelemetryMixin):
                         continue
                     eligible = _json_loads(task["eligible_roles_json"], list(_active_roles()))
                     excluded = set(_json_loads(task["excluded_roles_json"], []))
-                    candidates = [r for r in eligible if r in free_roles and r not in excluded]
+                    candidates = [
+                        r for r in eligible
+                        if r in free_roles
+                        and r not in excluded
+                        and _role_allowed_for_project(r, run_project_id)
+                    ]
                     if not candidates:
                         continue
 
@@ -6003,7 +6073,20 @@ class TeamUpStore(StoreTelemetryMixin):
         self,
         *,
         per_role_concurrency: int = DEFAULT_PER_ROLE_CONCURRENCY,
+        role_max_concurrency: dict[str, int] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        role_caps: dict[str, int] = {}
+        if isinstance(role_max_concurrency, dict):
+            for raw_role, raw_cap in role_max_concurrency.items():
+                r_key = str(raw_role or "").strip().lower()
+                if not r_key or raw_cap is None or isinstance(raw_cap, bool):
+                    continue
+                try:
+                    cap_val = int(raw_cap)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if cap_val >= 1:
+                    role_caps[r_key] = cap_val
         with self._read() as conn:
             runs = conn.execute(
                 "SELECT * FROM runs WHERE deleted = 0 AND archived = 0 "
@@ -6042,9 +6125,15 @@ class TeamUpStore(StoreTelemetryMixin):
                 }
                 role = str(d["role"])
                 if role not in running_roles:
+                    override_cap = role_caps.get(role.strip().lower())
+                    eff_cap = (
+                        override_cap
+                        if (override_cap is not None and override_cap >= 1)
+                        else max(1, int(per_role_concurrency))
+                    )
                     running_roles[role] = {
                         "count": 0,
-                        "maxConcurrency": max(1, int(per_role_concurrency)),
+                        "maxConcurrency": eff_cap,
                         "items": [],
                     }
                 running_roles[role]["count"] += 1

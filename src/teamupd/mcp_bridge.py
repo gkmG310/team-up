@@ -45,6 +45,10 @@ _RESERVED_PULL_ROLES = frozenset((
     "user", "lead", "coordinator", "system", "all", "default", "none", "worker", "advisor",
 ))
 _DEFAULT_PULL_ROLES = frozenset(BUILTIN_PULL_ROLES)
+GEMINIWEB_MAX_PROJECTS = 10
+GEMINIWEB_PER_PROJECT_CONCURRENCY = 10
+GEMINIWEB_MAX_CONCURRENCY = 100
+DEFAULT_PULL_ROLE_CONCURRENCY = 1
 _MAX_SUBMIT_ATTEMPTS = 3
 _LEASE_EXTEND_CAP_SEC = 5400.0
 _ROLE_CONNECT_WINDOW_SEC = 90.0
@@ -233,6 +237,22 @@ def pull_worker_roles() -> frozenset[str]:
     return frozenset(roles)
 
 
+def pull_role_concurrency_limits(role: str) -> dict[str, int]:
+    """Return canonical concurrency limits (`maxTotal`, `perProject`, `maxProjects`) for a pull role."""
+    clean = str(role or "").strip().lower()
+    if clean == "geminiweb":
+        return {
+            "maxTotal": GEMINIWEB_MAX_CONCURRENCY,
+            "perProject": GEMINIWEB_PER_PROJECT_CONCURRENCY,
+            "maxProjects": GEMINIWEB_MAX_PROJECTS,
+        }
+    return {
+        "maxTotal": DEFAULT_PULL_ROLE_CONCURRENCY,
+        "perProject": DEFAULT_PULL_ROLE_CONCURRENCY,
+        "maxProjects": DEFAULT_PULL_ROLE_CONCURRENCY,
+    }
+
+
 def _utc_iso(ts: float | None) -> str | None:
     if ts is None or ts <= 0:
         return None
@@ -378,6 +398,7 @@ class McpLeaseManager:
         verify_total_timeout_sec: float = _MCP_VERIFY_TOTAL_TIMEOUT_SEC,
         settlement_retry_interval_sec: float = _SETTLEMENT_RETRY_INTERVAL_SEC,
         monotonic_fn: Callable[[], float] | None = None,
+        role_limits: dict[str, dict[str, int]] | None = None,
     ) -> None:
         self.store = store
         self.runtime = runtime
@@ -394,6 +415,21 @@ class McpLeaseManager:
         else:
             self.settlement_retry_interval_sec = max(0.0, float(settlement_retry_interval_sec))
         self._monotonic: Callable[[], float] = monotonic_fn if callable(monotonic_fn) else time.monotonic
+        self._role_limits: dict[str, dict[str, int]] = {}
+        if isinstance(role_limits, dict):
+            for raw_role, raw_cfg in role_limits.items():
+                norm_role = self._normalize_role(raw_role)
+                if not norm_role or not isinstance(raw_cfg, dict):
+                    continue
+                base = pull_role_concurrency_limits(norm_role)
+                self._role_limits[norm_role] = {
+                    key: (
+                        max(1, int(raw_cfg[key]))
+                        if key in raw_cfg and raw_cfg[key] is not None and not isinstance(raw_cfg[key], bool)
+                        else int(base[key])
+                    )
+                    for key in ("maxTotal", "perProject", "maxProjects")
+                }
         self._lock = threading.RLock()
         self._leases: dict[str, McpLease] = {}
         self._inflight_claims: int = 0
@@ -419,6 +455,13 @@ class McpLeaseManager:
     @staticmethod
     def _normalize_role(role: Any) -> str:
         return str(role or "").strip().lower()
+
+    def role_concurrency_limits(self, role: str) -> dict[str, int]:
+        clean = self._normalize_role(role)
+        custom = self._role_limits.get(clean)
+        if custom is not None:
+            return dict(custom)
+        return pull_role_concurrency_limits(clean)
 
     def _require_pull_role(self, role: Any) -> str:
         clean = self._normalize_role(role)
@@ -448,13 +491,26 @@ class McpLeaseManager:
 
     def role_status(self, role: str) -> dict[str, Any]:
         clean = self._normalize_role(role)
+        limits = self.role_concurrency_limits(clean)
         now = time.time()
+        active_project_ids: set[str] = set()
         with self._lock:
             watchers = int(self._watchers.get(clean, 0) or 0)
-            active_leases = sum(
-                1 for lease in self._leases.values()
-                if lease.role == clean and float(lease.lease_expires_at or 0.0) > now
-            )
+            active_leases = 0
+            for lease in self._leases.values():
+                if lease.role == clean and float(lease.lease_expires_at or 0.0) > now:
+                    active_leases += 1
+                    job = lease.job if isinstance(lease.job, dict) else {}
+                    proj = job.get("project") if isinstance(job.get("project"), dict) else {}
+                    pid = str(
+                        proj.get("project_id")
+                        or proj.get("projectId")
+                        or job.get("projectId")
+                        or job.get("project_id")
+                        or ""
+                    ).strip()
+                    if pid:
+                        active_project_ids.add(pid)
             last_seen = self._last_seen.get(clean)
         connected = (
             watchers > 0
@@ -465,6 +521,10 @@ class McpLeaseManager:
             "mcpConnected": bool(connected),
             "activeWatchers": watchers,
             "activeLeases": active_leases,
+            "activeProjects": len(active_project_ids),
+            "maxConcurrency": int(limits["maxTotal"]),
+            "perProjectConcurrency": int(limits["perProject"]),
+            "maxActiveProjects": int(limits["maxProjects"]),
             "lastSeenAt": _utc_iso(float(last_seen)) if last_seen is not None else None,
         }
 
@@ -1151,7 +1211,17 @@ class McpLeaseManager:
                 )
             if not candidates:
                 if in_progress:
-                    raise StoreError("mcp_state_unavailable", "待核实领单正在确认状态，请稍后重试", status=503)
+                    limits = self.role_concurrency_limits(role)
+                    max_total = max(1, int(limits["maxTotal"]))
+                    with self._lock:
+                        unsettled_role_leases = sum(1 for l in self._leases.values() if l.role == role)
+                        role_pending_claims = sum(
+                            1 for e in self._pending_claim_verifications.values()
+                            if e.get("role") == role
+                        )
+                    if (unsettled_role_leases + role_pending_claims) >= max_total:
+                        raise StoreError("mcp_state_unavailable", "待核实领单正在确认状态，请稍后重试", status=503)
+                    return None
                 return None
             did = candidates[0]
             with self._lock:
@@ -1270,18 +1340,31 @@ class McpLeaseManager:
         try:
             iso_ready = True
             iso_reason = ""
-            claim_kwargs: dict[str, Any] = {
-                "available_roles": {clean},
-                "role_priority": lambda _r: (0.0, 0),
-                "incarnation_id": str(getattr(self.scheduler, "incarnation_id", "") or ""),
-                "tx_fence": _claim_fence,
-                "per_role_concurrency": 1,
-                "max_concurrency": int(getattr(self.scheduler, "max_concurrency", 12) or 12),
-            }
+            limits = self.role_concurrency_limits(clean)
             if clean in REMOTE_ISOLATED_VERIFY_ROLES:
+                claim_kwargs: dict[str, Any] = {
+                    "available_roles": {clean},
+                    "role_priority": lambda _r: (0.0, 0),
+                    "incarnation_id": str(getattr(self.scheduler, "incarnation_id", "") or ""),
+                    "tx_fence": _claim_fence,
+                    "per_role_concurrency": int(limits["maxTotal"]),
+                    "max_concurrency": None,
+                    "per_project_concurrency": int(limits["perProject"]),
+                    "max_active_projects": int(limits["maxProjects"]),
+                }
                 iso_ready, iso_reason = self._check_isolated_verify_ready()
                 if not iso_ready:
                     claim_kwargs["exclude_artifact_types"] = {"code"}
+            else:
+                claim_kwargs = {
+                    "available_roles": {clean},
+                    "role_priority": lambda _r: (0.0, 0),
+                    "incarnation_id": str(getattr(self.scheduler, "incarnation_id", "") or ""),
+                    "tx_fence": _claim_fence,
+                    "per_role_concurrency": int(limits["maxTotal"]),
+                    "max_concurrency": int(getattr(self.scheduler, "max_concurrency", 12) or 12),
+                    "exclude_global_cap_roles": REMOTE_ISOLATED_VERIFY_ROLES,
+                }
             job = self.store.claim_next_dispatch(**claim_kwargs)
             if not job:
                 return {"ok": True, "claimed": False, "card": None}
@@ -1481,6 +1564,83 @@ class McpLeaseManager:
         except (TypeError, ValueError):
             return seq, tick
 
+    def _role_project_active_counts(self, role: str) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        read_fn = getattr(self.store, "_read", None)
+        if callable(read_fn):
+            try:
+                held_pred_fn = getattr(self.store, "_drain_held_sql_predicate", None)
+                is_held_fn = getattr(self.store, "_is_dispatch_drain_held", None)
+                held_pred = held_pred_fn("d.") if callable(held_pred_fn) else "0"
+                with read_fn() as conn:
+                    rows = conn.execute(
+                        "SELECT d.dispatch_id, r.project_id, d.status, d.reason_code, d.proc_meta_json, d.pid, d.pgid "
+                        "FROM dispatches d JOIN runs r ON r.run_id = d.run_id "
+                        "WHERE d.role = ? "
+                        "  AND (d.status IN ('running','verifying') "
+                        f"   OR (d.status IN ('cancelled','failed') AND {held_pred}))",
+                        (role,),
+                    ).fetchall()
+                seen: set[str] = set()
+                for row in rows:
+                    did = str(row["dispatch_id"])
+                    if did in seen:
+                        continue
+                    if row["status"] in ("cancelled", "failed") and (
+                        not callable(is_held_fn) or not is_held_fn(row)
+                    ):
+                        continue
+                    seen.add(did)
+                    pid = str(row["project_id"] or "")
+                    if pid:
+                        counts[pid] = counts.get(pid, 0) + 1
+                return counts
+            except Exception:
+                pass
+        with self._lock:
+            seen_dids: set[str] = set()
+            for lease in self._leases.values():
+                if lease.role != role or lease.dispatch_id in seen_dids:
+                    continue
+                seen_dids.add(lease.dispatch_id)
+                job = lease.job if isinstance(lease.job, dict) else {}
+                proj = job.get("project") if isinstance(job.get("project"), dict) else {}
+                pid = str(proj.get("project_id") or job.get("projectId") or "")
+                if pid:
+                    counts[pid] = counts.get(pid, 0) + 1
+            for did, entry in self._pending_claim_verifications.items():
+                if entry.get("role") != role or did in seen_dids:
+                    continue
+                seen_dids.add(did)
+                job = entry.get("job") if isinstance(entry.get("job"), dict) else {}
+                proj = job.get("project") if isinstance(job.get("project"), dict) else {}
+                pid = str(proj.get("project_id") or job.get("projectId") or "")
+                if pid:
+                    counts[pid] = counts.get(pid, 0) + 1
+        return counts
+
+    def _filter_claimable_cards(
+        self,
+        role: str,
+        cards: list[dict[str, Any]],
+        limits: dict[str, int],
+    ) -> list[dict[str, Any]]:
+        if role not in REMOTE_ISOLATED_VERIFY_ROLES or not cards:
+            return cards
+        proj_counts = self._role_project_active_counts(role)
+        per_proj = max(1, int(limits["perProject"]))
+        max_projs = max(1, int(limits["maxProjects"]))
+        active_projs = {p for p, c in proj_counts.items() if c > 0}
+        out: list[dict[str, Any]] = []
+        for card in cards:
+            pid = str(card.get("projectId") or "")
+            if proj_counts.get(pid, 0) >= per_proj:
+                continue
+            if pid not in active_projs and len(active_projs) >= max_projs:
+                continue
+            out.append(card)
+        return out
+
     def wait_for_card(
         self,
         role: str,
@@ -1521,30 +1681,36 @@ class McpLeaseManager:
                 if not first_pass and remaining <= 0:
                     return {"ok": True, "claimed": False, "timeout": True, "role": clean}
                 first_pass = False
+                limits = self.role_concurrency_limits(clean)
+                max_total = max(1, int(limits["maxTotal"]))
                 with self._lock:
-                    role_has_lease = any(lease.role == clean for lease in self._leases.values())
-                    has_pending_claim = any(
-                        entry.get("role") == clean for entry in self._pending_claim_verifications.values()
+                    active_lease_count = sum(
+                        1 for lease in self._leases.values()
+                        if lease.role == clean
                     )
-                if not role_has_lease:
-                    if auto_claim and has_pending_claim:
-                        try:
-                            res = self.claim_next(clean)
-                        except StoreError as exc:
-                            if exc.code == "draining_or_paused":
-                                return {
-                                    "ok": True,
-                                    "claimed": False,
-                                    "timeout": False,
-                                    "draining": True,
-                                    "role": clean,
-                                }
-                            raise
-                        if isinstance(res, dict) and res.get("ok") is False:
-                            return res
-                        if isinstance(res, dict) and res.get("claimed"):
-                            return res
-                    cards = self._queued_cards(clean)
+                    pending_claim_count = sum(
+                        1 for entry in self._pending_claim_verifications.values()
+                        if entry.get("role") == clean
+                    )
+                if auto_claim and pending_claim_count > 0 and active_lease_count < max_total:
+                    try:
+                        res = self.claim_next(clean)
+                    except StoreError as exc:
+                        if exc.code == "draining_or_paused":
+                            return {
+                                "ok": True,
+                                "claimed": False,
+                                "timeout": False,
+                                "draining": True,
+                                "role": clean,
+                            }
+                        raise
+                    if isinstance(res, dict) and res.get("ok") is False:
+                        return res
+                    if isinstance(res, dict) and res.get("claimed"):
+                        return res
+                if (active_lease_count + pending_claim_count) < max_total:
+                    cards = self._filter_claimable_cards(clean, self._queued_cards(clean), limits)
                     if cards:
                         if (
                             auto_claim

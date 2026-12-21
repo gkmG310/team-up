@@ -541,6 +541,58 @@ class RemoteMcpOAuthSecurityTests(unittest.TestCase):
             })
             self.assertEqual(err_state, "invalid_request")
 
+            # B-P2-2: control chars or >8192 percent-encoded bytes in state must be rejected.
+            for bad_state in ("ok\r\nX-Evil: 1", "ok\x00bad", "\U0001f600" * 1000):
+                err_bs, _ = gw.oauth.validate_authorize_params({
+                    "response_type": "code",
+                    "client_id": gw.creds["clientId"],
+                    "redirect_uri": redir,
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": bad_state,
+                })
+                self.assertEqual(err_bs, "invalid_request", repr(bad_state[:24]))
+
+            # B-P1-1 & B-P1-2: non-form JSON body to /oauth/authorize must never leak raw PIN/CSRF,
+            # and CRLF / non-ASCII diagnostic values are safely escaped without crashing.
+            import io
+            from unittest import mock
+
+            secret_pin = "87654321"
+            secret_csrf = "RAW_CSRF_SHOULD_NEVER_LOG_12345"
+            stderr_buf = io.StringIO()
+            with mock.patch("sys.stderr", stderr_buf):
+                st_json, _hj, _bj = _http_req(
+                    gw.port, "POST", "/oauth/authorize",
+                    body=json.dumps({"csrf": secret_csrf, "pin": secret_pin}).encode("utf-8"),
+                    headers={"Content-Type": "application/json; charset=utf-8"},
+                )
+            self.assertEqual(st_json, 400)
+            logged = stderr_buf.getvalue()
+            self.assertNotIn(secret_pin, logged)
+            self.assertNotIn(secret_csrf, logged)
+            self.assertIn("has_csrf=False", logged)
+            self.assertIn("has_pin=False", logged)
+            self.assertNotIn("\r", logged)
+
+            # B-P2-1: blank Transfer-Encoding or Content-Length headers fail closed with 400 + Connection: close.
+            for bad_hdrs in (
+                {"Transfer-Encoding": " ", "Content-Length": "2"},
+                {"Content-Length": " "},
+            ):
+                conn_b = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=5)
+                try:
+                    conn_b.putrequest("POST", "/oauth/authorize", skip_accept_encoding=True)
+                    for hk, hv in bad_hdrs.items():
+                        conn_b.putheader(hk, hv)
+                    conn_b.endheaders(b"{}" if "2" in bad_hdrs.values() else b"")
+                    resp_b = conn_b.getresponse()
+                    resp_b.read()
+                    self.assertEqual(resp_b.status, 400, bad_hdrs)
+                    self.assertIn("close", (resp_b.getheader("Connection") or "").lower(), bad_hdrs)
+                finally:
+                    conn_b.close()
+
             # Explicit redirect list without /r/ sentinel still rejects /r/<id>.
             with tempfile.TemporaryDirectory() as td:
                 strict_store = RemoteOAuthStore(

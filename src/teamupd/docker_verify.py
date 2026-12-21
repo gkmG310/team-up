@@ -23,6 +23,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any, Callable
 import uuid
@@ -34,6 +35,31 @@ from .env_sync import windows_no_window_kwargs
 
 REMOTE_ISOLATED_VERIFY_ROLES = frozenset(("geminiweb",))
 DEFAULT_DOCKER_VERIFY_IMAGE = "python:3.12-slim"
+DEFAULT_DOCKER_VERIFY_CONCURRENCY = 4
+_DOCKER_VERIFY_SEMAPHORE = threading.BoundedSemaphore(DEFAULT_DOCKER_VERIFY_CONCURRENCY)
+
+
+def _acquire_docker_verify_slot(
+    semaphore: threading.BoundedSemaphore,
+    deadline: float | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> str | None:
+    """Acquire a bounded Docker verification slot while honoring cancellation and total deadline."""
+    while True:
+        if cancel_check is not None and cancel_check():
+            return "task_cancelled"
+        wait_s = 0.1
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return "verify_hook_timeout"
+            wait_s = min(0.1, rem)
+        if semaphore.acquire(timeout=wait_s):
+            return None
+        if cancel_check is not None and cancel_check():
+            return "task_cancelled"
+        if deadline is not None and time.monotonic() >= deadline:
+            return "verify_hook_timeout"
 
 _IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/:@-]{0,200}$")
 _CONTAINER_NAME_RE = re.compile(r"^teamup-verify-[a-f0-9]{8,32}$")
@@ -452,6 +478,7 @@ def run_isolated_docker_verification(
     total_timeout: float | None = None,
     image: str | None = None,
     is_sensitive_fn: Callable[[str], bool] | None = None,
+    semaphore: threading.BoundedSemaphore | None = None,
 ) -> Any:
     """Execute preset `verifyCommands` against a sealed worktree snapshot inside a hardened container."""
     from .runtime import VerifyResult, parse_verify_command
@@ -461,28 +488,97 @@ def run_isolated_docker_verification(
     if not commands:
         return VerifyResult(ok=True, passed_count=0, total_count=0)
 
-    probe = probe_docker_verify_runtime(image)
-    if not probe["ok"]:
+    deadline: float | None = None
+    if total_timeout is not None:
+        deadline = time.monotonic() + max(0.0, float(total_timeout))
+
+    eff_sem = _DOCKER_VERIFY_SEMAPHORE if semaphore is None else semaphore
+    slot_err = _acquire_docker_verify_slot(eff_sem, deadline, cancel_check)
+    if slot_err is not None:
+        failure = (
+            {
+                "checkName": "isolated-docker-slot",
+                "exitCode": None,
+                "outputPreview": "timed out waiting for isolated docker verification slot",
+            }
+            if slot_err == "verify_hook_timeout"
+            else None
+        )
         return VerifyResult(
             ok=False,
             passed_count=0,
             total_count=len(commands),
-            reason_code="isolated_verify_unavailable",
-            failure={
-                "checkName": "isolated-docker-preflight",
-                "exitCode": -1,
-                "outputPreview": redact_secrets_only(f"isolated docker verify unavailable: {probe['reason']}")[:1200],
-            },
+            reason_code=slot_err,
+            failure=failure,
         )
 
-    docker_exe = str(probe["dockerExe"])
-    eff_image = str(probe["image"])
-    host_env = _minimal_host_docker_env()
-
-    snap_root = Path(tempfile.mkdtemp(prefix="teamup-iso-snap-")).resolve()
-    meta_root = Path(tempfile.mkdtemp(prefix="teamup-iso-meta-")).resolve()
+    snap_root: Path | None = None
+    meta_root: Path | None = None
     keep_snap_root = False
     try:
+        if cancel_check and cancel_check():
+            return VerifyResult(
+                ok=False,
+                passed_count=0,
+                total_count=len(commands),
+                reason_code="task_cancelled",
+            )
+        if deadline is not None:
+            rem_probe = deadline - time.monotonic()
+            if rem_probe <= 0.0:
+                return VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=len(commands),
+                    reason_code="verify_hook_timeout",
+                    failure={
+                        "checkName": "isolated-docker-preflight",
+                        "exitCode": None,
+                        "outputPreview": "verification total timeout budget exceeded",
+                    },
+                )
+            probe = probe_docker_verify_runtime(image, timeout=min(5.0, rem_probe))
+        else:
+            probe = probe_docker_verify_runtime(image)
+        if not probe["ok"]:
+            return VerifyResult(
+                ok=False,
+                passed_count=0,
+                total_count=len(commands),
+                reason_code="isolated_verify_unavailable",
+                failure={
+                    "checkName": "isolated-docker-preflight",
+                    "exitCode": -1,
+                    "outputPreview": redact_secrets_only(f"isolated docker verify unavailable: {probe['reason']}")[:1200],
+                },
+            )
+
+        docker_exe = str(probe["dockerExe"])
+        eff_image = str(probe["image"])
+        host_env = _minimal_host_docker_env()
+
+        if cancel_check and cancel_check():
+            return VerifyResult(
+                ok=False,
+                passed_count=0,
+                total_count=len(commands),
+                reason_code="task_cancelled",
+            )
+        if deadline is not None and (deadline - time.monotonic()) <= 0.0:
+            return VerifyResult(
+                ok=False,
+                passed_count=0,
+                total_count=len(commands),
+                reason_code="verify_hook_timeout",
+                failure={
+                    "checkName": "isolated-docker-snapshot",
+                    "exitCode": None,
+                    "outputPreview": "verification total timeout budget exceeded",
+                },
+            )
+
+        snap_root = Path(tempfile.mkdtemp(prefix="teamup-iso-snap-")).resolve()
+        meta_root = Path(tempfile.mkdtemp(prefix="teamup-iso-meta-")).resolve()
         if "," in str(snap_root):
             return VerifyResult(
                 ok=False,
@@ -526,10 +622,6 @@ def run_isolated_docker_verification(
                 if c_entry not in py_entries:
                     py_entries.append(c_entry)
         container_pythonpath = ":".join(py_entries)
-
-        deadline: float | None = None
-        if total_timeout is not None:
-            deadline = time.monotonic() + max(0.0, float(total_timeout))
 
         passed = 0
         for idx, raw in enumerate(commands):
@@ -925,6 +1017,10 @@ def run_isolated_docker_verification(
 
         return VerifyResult(ok=True, passed_count=passed, total_count=len(commands))
     finally:
-        shutil.rmtree(meta_root, ignore_errors=True)
-        if not keep_snap_root:
-            shutil.rmtree(snap_root, ignore_errors=True)
+        try:
+            if meta_root is not None:
+                shutil.rmtree(meta_root, ignore_errors=True)
+            if not keep_snap_root and snap_root is not None:
+                shutil.rmtree(snap_root, ignore_errors=True)
+        finally:
+            eff_sem.release()
