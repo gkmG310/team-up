@@ -822,7 +822,7 @@ def run_isolated_docker_verification(
                                 "checkName": name,
                                 "isolated": True,
                                 "containerName": container_name,
-                                **last_reported_proc,
+                                **(last_reported_proc if (drain_exc is not None or run_exc is not None) else {}),
                             }
                             if drain_exc is not None or run_exc is not None:
                                 pending_meta_out["procDrainUnverified"] = True

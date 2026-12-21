@@ -4499,6 +4499,84 @@ class RemoteMcpR8CodexRegressionTests(unittest.TestCase):
                 if ki_snap is not None and ki_snap.exists():
                     shutil.rmtree(ki_snap, ignore_errors=True)
 
+    def test_r9_p1_1_normal_exit_container_pending_with_failed_running_write_recovers_cleanly(self) -> None:
+        import shutil
+        from unittest import mock
+
+        from teamupd import scheduler as sched_mod
+        from trisession.headless_job import HeadlessProcessResult
+
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+        fake_ok_res = HeadlessProcessResult("exited", 0, b"ok\n", b"")
+
+        for entry_mode in ("submit", "manual_verify"):
+            kept_snap: Path | None = None
+            with self.subTest(entry_mode=entry_mode), _Harness() as harness:
+                (harness.repo / "src").mkdir(exist_ok=True)
+                (harness.repo / "src" / "r9p11.py").write_text("x = 1\n", encoding="utf-8")
+                harness.base_commit = _git_commit_repo(harness.repo, "seed r9p11.py", "src/r9p11.py")
+                created = harness.create_run(
+                    role="geminiweb",
+                    artifact_type="code",
+                    paths=["src/r9p11.py"],
+                    verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+                )
+                task_ref = str(created.get("taskRef") or created.get("task_ref") or "")
+                cl = harness.app.mcp_leases.claim_next("geminiweb")
+                did = cl["card"]["dispatchId"]
+                card_id = cl["card"]["cardId"]
+                harness.app.mcp_leases.edit_workspace_file(did, role="geminiweb", path="src/r9p11.py", mode="write", content="x = 2\n")
+
+                orig_mark = harness.app.store.mark_dispatch_runtime
+
+                def _fail_running_only(dispatch_id, *args, **kwargs):
+                    pm = kwargs.get("proc_meta")
+                    if isinstance(pm, dict) and pm.get("state") == "running":
+                        raise OSError("transient running write failure")
+                    return orig_mark(dispatch_id, *args, **kwargs)
+
+                def _ok_run_with_pid(*_a, on_progress=None, **_kw):
+                    if on_progress is not None:
+                        on_progress({"pid": 33860, "cpuSeconds": 0.0, "fsChanges": 0, "outputBytes": 0, "elapsedSec": 0.0})
+                    return fake_ok_res
+
+                try:
+                    with (
+                        mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                        mock.patch("teamupd.docker_verify.run_headless_process", side_effect=_ok_run_with_pid),
+                        mock.patch("teamupd.docker_verify._force_remove_container", return_value=False),
+                        mock.patch.object(harness.app.store, "mark_dispatch_runtime", side_effect=_fail_running_only),
+                    ):
+                        if entry_mode == "submit":
+                            res1 = harness.app.mcp_leases.submit(did, role="geminiweb", summary="first", passed=True)
+                            self.assertEqual(res1.get("reasonCode"), "orphan_process_drain_unverified")
+                        else:
+                            from teamupd.store import StoreError
+
+                            with self.assertRaises(StoreError) as ctx_mv:
+                                harness.app.mcp_leases.run_workspace_verify(did, role="geminiweb")
+                            self.assertEqual(ctx_mv.exception.code, "orphan_process_drain_unverified")
+
+                    row1 = self._dispatch_row(harness, did)
+                    meta1 = json.loads(row1["proc_meta_json"])
+                    kept_snap = Path(meta1["workspace"]) if meta1.get("workspace") else None
+                    # Normal host exit + cleanup_pending only: must NOT inject cached PID without SQL PID.
+                    self.assertIsNone(row1["pid"])
+                    self.assertNotIn("pid", meta1)
+                    self.assertEqual(meta1["state"], "cleanup_pending")
+                    self.assertFalse(bool(meta1.get("procDrainUnverified")))
+
+                    with mock.patch("teamupd.docker_verify.cleanup_isolated_container", return_value=True):
+                        rec1, _ = harness.app.store.recover_orphaned_dispatches(drain_orphan=sched_mod.drain_orphaned_dispatch_process)
+                        rec2, _ = harness.app.store.recover_orphaned_dispatches(drain_orphan=sched_mod.drain_orphaned_dispatch_process)
+                    self.assertEqual(rec1, 1)
+                    self.assertEqual(rec2, 0)
+                    self.assertFalse(harness.app.store._is_dispatch_drain_held(self._dispatch_row(harness, did)))
+                    harness.app.store.retry_card(task_ref, card_id=card_id, drain_orphan=sched_mod.drain_orphaned_dispatch_process)
+                finally:
+                    if kept_snap is not None and kept_snap.exists():
+                        shutil.rmtree(kept_snap, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
