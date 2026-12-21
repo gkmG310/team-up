@@ -2788,7 +2788,13 @@ class McpLeaseManager:
                 status=503,
             )
 
-    def _settle_expired_if_eligible(self, lease: McpLease, *, reason: str) -> None:
+    def _settle_expired_if_eligible(
+        self,
+        lease: McpLease,
+        *,
+        reason: str,
+        usage_snapshot: Any = _UNSET,
+    ) -> None:
         """Expire a lease only after confirming it is neither drain-held nor cancelled."""
         self._guard_not_drain_held(lease, settle_if_held=True)
         cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
@@ -2796,10 +2802,16 @@ class McpLeaseManager:
             raise StoreError("dispatch_cancelled", "任务已取消，已中止验证", status=409)
         if cancel_state is None:
             raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
-        self._settle_expired(lease)
+        self._settle_expired(lease, usage_snapshot=usage_snapshot)
         raise StoreError("mcp_lease_expired", reason, status=409)
 
-    def _prepare_verify_lease_budget(self, lease: McpLease, *, extend: bool = True) -> float:
+    def _prepare_verify_lease_budget(
+        self,
+        lease: McpLease,
+        *,
+        extend: bool = True,
+        usage_snapshot: Any = _UNSET,
+    ) -> float:
         """Reserve bounded lease headroom before blocking verification; never revive expired leases.
 
         When `extend=False`, re-validates lease identity/expiry/cap and recomputes the remaining
@@ -2849,7 +2861,11 @@ class McpLeaseManager:
                     lease.lease_expires_at = next_exp
                     lease.last_heartbeat_at = now
         if expired:
-            self._settle_expired_if_eligible(lease, reason="MCP 领单租约已过期，无法继续验证")
+            self._settle_expired_if_eligible(
+                lease,
+                reason="MCP 领单租约已过期，无法继续验证",
+                usage_snapshot=usage_snapshot,
+            )
         return effective_timeout
 
     def _run_verify(
@@ -2993,6 +3009,7 @@ class McpLeaseManager:
         verify_failure: dict[str, Any] | None = None,
         attempt_no: int = 0,
         max_attempts: int = 0,
+        attempt_committed: bool = False,
     ) -> dict[str, Any] | None:
         """恢复动作完成后、返回原地重试或 503 之前统一复核最终重试资格（不续租、不重复记费）。"""
         with self._lock:
@@ -3020,12 +3037,22 @@ class McpLeaseManager:
                 settled=settled_fail is not None,
             )
         if drain_held is None:
-            raise StoreError("mcp_state_unavailable", "暂无法读取派发排空状态，请稍后重试", status=503)
+            raise StoreError(
+                "mcp_state_unavailable",
+                "暂无法读取派发排空状态，请稍后重试",
+                status=503,
+                details={"attemptCommitted": True} if attempt_committed else None,
+            )
         cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
         if cancel_state is True:
             return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
         if cancel_state is None:
-            raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
+            raise StoreError(
+                "mcp_state_unavailable",
+                "暂无法读取派发状态，请稍后重试",
+                status=503,
+                details={"attemptCommitted": True} if attempt_committed else None,
+            )
         with self._lock:
             if self._leases.get(lease.dispatch_id) is not lease:
                 raise StoreError(
@@ -3199,7 +3226,7 @@ class McpLeaseManager:
                 if self._requires_isolated_verify(lease.role, lease.job):
                     self._require_isolated_verify_ready()
                 try:
-                    verify_timeout = self._prepare_verify_lease_budget(lease)
+                    verify_timeout = self._prepare_verify_lease_budget(lease, usage_snapshot=usage_snapshot)
                 except StoreError as exc:
                     if exc.code == "dispatch_cancelled":
                         return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
@@ -3213,7 +3240,11 @@ class McpLeaseManager:
                     notify=True,
                 )
                 try:
-                    verify_timeout = self._prepare_verify_lease_budget(lease, extend=False)
+                    verify_timeout = self._prepare_verify_lease_budget(
+                        lease,
+                        extend=False,
+                        usage_snapshot=usage_snapshot,
+                    )
                 except StoreError as exc:
                     if exc.code == "dispatch_cancelled":
                         return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
@@ -3339,7 +3370,11 @@ class McpLeaseManager:
                 if verify_rc_raw == "isolated_verify_unavailable":
                     if time.time() >= float(lease.lease_expires_at or 0.0):
                         try:
-                            self._settle_expired_if_eligible(lease, reason="MCP 领单租约已过期，无法继续重试验证")
+                            self._settle_expired_if_eligible(
+                                lease,
+                                reason="MCP 领单租约已过期，无法继续重试验证",
+                                usage_snapshot=usage_snapshot,
+                            )
                         except StoreError as exc:
                             if exc.code == "dispatch_cancelled":
                                 return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
@@ -3396,13 +3431,23 @@ class McpLeaseManager:
                                     settled=settled_fail is not None,
                                 )
                             if drain_held_r is None:
-                                raise StoreError("mcp_state_unavailable", "暂无法读取派发排空状态，请稍后重试", status=503)
+                                raise StoreError(
+                                    "mcp_state_unavailable",
+                                    "暂无法读取派发排空状态，请稍后重试",
+                                    status=503,
+                                    details={"attemptCommitted": True},
+                                )
                             cancel_r = self._query_dispatch_cancelled(lease.dispatch_id)
                             if cancel_r is True:
                                 return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
                             if cancel_r is None:
-                                raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
-                            self._settle_expired(lease)
+                                raise StoreError(
+                                    "mcp_state_unavailable",
+                                    "暂无法读取派发状态，请稍后重试",
+                                    status=503,
+                                    details={"attemptCommitted": True},
+                                )
+                            self._settle_expired(lease, usage_snapshot=usage_snapshot)
                             raise StoreError("mcp_lease_expired", "MCP 领单租约已达续约上限且已过期，无法继续原地重试", status=409)
                         self._record_retry_attempt_usage(lease, None if usage_snapshot is _UNSET else usage_snapshot)
                         self._mark_status(lease, "running")
@@ -3422,6 +3467,7 @@ class McpLeaseManager:
                             verify_failure=sanitized_failure,
                             attempt_no=attempt_no,
                             max_attempts=max_attempts,
+                            attempt_committed=True,
                         )
                         if terminal_res is not None:
                             return terminal_res
@@ -3816,16 +3862,18 @@ class McpLeaseManager:
                     )
                 except StoreError as exc:
                     if exc.code in ("mcp_state_unavailable", "isolated_verify_unavailable"):
+                        attempt_committed = bool((exc.details or {}).get("attemptCommitted"))
                         can_restore_phase = (
                             self._query_dispatch_drain_held(lease.dispatch_id) is False
                             and self._query_dispatch_cancelled(lease.dispatch_id) is False
                         )
                         with self._lock:
                             if can_restore_phase:
-                                if lease.submit_attempts > 0:
-                                    lease.submit_attempts -= 1
-                                lease.actual_model = ""
-                                lease.reported_usage = None
+                                if not attempt_committed:
+                                    if lease.submit_attempts > 0:
+                                        lease.submit_attempts -= 1
+                                    lease.actual_model = ""
+                                    lease.reported_usage = None
                                 if (
                                     self._leases.get(lease.dispatch_id) is lease
                                     and lease.phase == "thinking"
