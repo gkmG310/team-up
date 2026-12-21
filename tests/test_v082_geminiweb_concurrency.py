@@ -2695,6 +2695,322 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
         _run_expired_sweep_case("card-r16-exp-drain", "drain")
         _run_expired_sweep_case("card-r16-exp-cancel", "cancel")
 
+    def _r18_usage_rows(self, did: str) -> list[tuple[str, int | None]]:
+        with self.store._read() as conn:
+            rows = conn.execute(
+                "SELECT call_id, input_tokens FROM usage_records WHERE dispatch_id = ? ORDER BY call_id ASC",
+                (did,),
+            ).fetchall()
+        return [(str(r["call_id"]), r["input_tokens"]) for r in rows]
+
+    def _r18_dispatch_row(self, did: str):
+        with self.store._read() as conn:
+            return conn.execute(
+                "SELECT status, reason_code, summary FROM dispatches WHERE dispatch_id = ?",
+                (did,),
+            ).fetchone()
+
+    def _r18_usage_payload(self, input_tokens: int) -> dict[str, object]:
+        return {
+            "input_tokens": input_tokens,
+            "output_tokens": 10,
+            "cache_read_tokens": 0,
+            "input_includes_cache": False,
+        }
+
+    def _prepare_pending_ok_replay(
+        self,
+        tag: str,
+        card_id: str,
+        *,
+        max_attempts: int = 3,
+        usage_in: int = 100,
+        summary: str = "original summary",
+        model: str = "model-1",
+    ):
+        mgr, proj_id = self._make_isolated_verify_manager(tag, verify_total_timeout_sec=5.0)
+        did = self._claim_verify_card(mgr, proj_id, card_id)
+        lease = mgr._leases[did]
+        lease.max_submit_attempts = max_attempts
+        wt = Path(str(lease.handle.worktree_dir))
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+        orig_drain = mgr._query_dispatch_drain_held
+        after_verify = [False]
+        injected = [False]
+
+        def _drain(d_id: str) -> bool | None:
+            if after_verify[0] and d_id == did and not injected[0]:
+                injected[0] = True
+                return None
+            return orig_drain(d_id)
+
+        orig_run_verify = mgr._run_verify
+
+        def _run_v(*args: object, **kwargs: object) -> object:
+            res = orig_run_verify(*args, **kwargs)  # type: ignore[arg-type]
+            after_verify[0] = True
+            return res
+
+        runner_mock = mock.MagicMock(return_value=HeadlessProcessResult("exited", 0, b"ok", b""))
+        with (
+            mock.patch.object(mgr, "_query_dispatch_drain_held", side_effect=_drain),
+            mock.patch.object(mgr, "_run_verify", side_effect=_run_v),
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch("teamupd.docker_verify.run_headless_process", runner_mock),
+            mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+            mock.patch.object(mgr.runtime, "commit_scoped_changes", wraps=mgr.runtime.commit_scoped_changes) as commit_spy,
+        ):
+            with self.assertRaises(StoreError) as cm:
+                mgr.submit(
+                    did,
+                    role="geminiweb",
+                    summary=summary,
+                    passed=True,
+                    model=model,
+                    usage=self._r18_usage_payload(usage_in),
+                )
+        self.assertEqual(cm.exception.code, "mcp_state_unavailable")
+        self.assertEqual(cm.exception.status, 503)
+        self.assertEqual(runner_mock.call_count, 1)
+        self.assertEqual(commit_spy.call_count, 0)
+        pending = lease.pending_verify_result
+        self.assertIsNotNone(pending)
+        assert pending is not None
+        self.assertTrue(bool(pending.get("ok")))
+        self.assertEqual(pending.get("summary"), summary)
+        self.assertTrue(str(pending.get("verified_fingerprint") or ""))
+        self.assertIsNotNone(lease.pending_usage_snapshot)
+        self.assertEqual(lease.submit_attempts, 1)
+        self.assertEqual(self._r18_usage_rows(did), [])
+        return mgr, did, lease, wt, runner_mock
+
+    def test_r18_p1_1_state_unknown_preserves_real_result_and_fail_closed_mid_commands(self) -> None:
+        root = self.root / "r18-p1-1"
+        root.mkdir(parents=True, exist_ok=True)
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+        one_cmd = [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}]
+        two_cmds = [
+            {"name": "first", "argv": ["python", "-c", "pass"], "timeoutSec": 5},
+            {"name": "second", "argv": ["python", "-c", "pass"], "timeoutSec": 5},
+        ]
+
+        def _run_case(result: HeadlessProcessResult, commands: list[dict[str, object]], *, state_unknown: bool = True):
+            state = {"cancel": False}
+
+            def cancel_check() -> bool:
+                return state["cancel"]
+
+            cancel_check._state_unknown = False  # type: ignore[attr-defined]
+            calls = {"n": 0}
+
+            def _runner(*args: object, **kwargs: object) -> HeadlessProcessResult:
+                del args, kwargs
+                calls["n"] += 1
+                state["cancel"] = True
+                cancel_check._state_unknown = state_unknown  # type: ignore[attr-defined]
+                return result
+
+            with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch("teamupd.docker_verify.run_headless_process", side_effect=_runner),
+                mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+            ):
+                vres = run_isolated_docker_verification(
+                    root,
+                    commands,
+                    [],
+                    cancel_check=cancel_check,
+                    semaphore=threading.BoundedSemaphore(1),
+                )
+            return vres, calls["n"]
+
+        vres_timeout, timeout_calls = _run_case(HeadlessProcessResult("timeout", None, b"", b"timed out"), one_cmd)
+        self.assertFalse(vres_timeout.ok)
+        self.assertEqual(vres_timeout.reason_code, "verify_hook_timeout")
+        self.assertEqual(timeout_calls, 1)
+
+        vres_ok, ok_calls = _run_case(HeadlessProcessResult("exited", 0, b"ok", b""), one_cmd)
+        self.assertTrue(vres_ok.ok)
+        self.assertEqual(vres_ok.passed_count, 1)
+        self.assertEqual(ok_calls, 1)
+
+        vres_mid, mid_calls = _run_case(HeadlessProcessResult("exited", 0, b"ok", b""), two_cmds)
+        self.assertFalse(vres_mid.ok)
+        self.assertEqual(vres_mid.reason_code, "task_cancelled")
+        self.assertEqual(vres_mid.passed_count, 0)
+        self.assertEqual(mid_calls, 1)
+
+        vres_real_cancel, cancel_calls = _run_case(
+            HeadlessProcessResult("exited", 0, b"ok", b""),
+            one_cmd,
+            state_unknown=False,
+        )
+        self.assertFalse(vres_real_cancel.ok)
+        self.assertEqual(vres_real_cancel.reason_code, "task_cancelled")
+        self.assertEqual(cancel_calls, 1)
+
+    def test_r18_p1_2_replay_passed_false_conflict_and_original_summary(self) -> None:
+        mgr, did, lease, _wt, runner_mock = self._prepare_pending_ok_replay(
+            "r18-p1-2", "card-r18-p12", summary="original summary", usage_in=100, model="model-1",
+        )
+        with mock.patch.object(mgr.runtime, "commit_scoped_changes", wraps=mgr.runtime.commit_scoped_changes) as commit_spy:
+            with self.assertRaises(StoreError) as cm:
+                mgr.submit(
+                    did,
+                    role="geminiweb",
+                    summary="conflict summary",
+                    passed=False,
+                    model="model-2",
+                    usage=self._r18_usage_payload(200),
+                )
+            self.assertEqual(cm.exception.code, "mcp_submit_replay_conflict")
+            self.assertEqual(cm.exception.status, 409)
+            self.assertEqual(dict(cm.exception.details or {}), {"attemptCommitted": True})
+            self.assertIsNotNone(lease.pending_verify_result)
+            assert lease.pending_verify_result is not None
+            self.assertEqual(lease.pending_verify_result.get("summary"), "original summary")
+            self.assertIsNotNone(lease.pending_usage_snapshot)
+            self.assertEqual(lease.submit_attempts, 1)
+            self.assertEqual(self._r18_usage_rows(did), [])
+            self.assertEqual(commit_spy.call_count, 0)
+
+            res = mgr.submit(
+                did,
+                role="geminiweb",
+                summary="new summary",
+                passed=True,
+                model="model-2",
+                usage=self._r18_usage_payload(200),
+            )
+            self.assertTrue(res.get("accepted"))
+            self.assertTrue(res.get("settled"))
+            self.assertEqual(res.get("commitSha"), "c" * 40)
+            self.assertEqual(commit_spy.call_count, 1)
+        self.assertEqual(runner_mock.call_count, 1)
+        self.assertEqual(self._r18_usage_rows(did), [("mcp:submit-1", 100)])
+        self.assertEqual(lease.actual_model, "model-1")
+        self.assertEqual(int((lease.reported_usage or {}).get("input_tokens") or 0), 100)
+        row = self._r18_dispatch_row(did)
+        self.assertEqual(str(row["status"]), "passed")
+        self.assertEqual(str(row["summary"]), "original summary")
+
+    def test_r18_p1_3_drift_rejects_retry_and_settles_at_max_attempts(self) -> None:
+        # Drift before replay with attempts remaining: 409, zero commit, preserve attempt & usage.
+        mgr, did, lease, wt, runner_mock = self._prepare_pending_ok_replay(
+            "r18-p1-3-retry", "card-r18-drift", max_attempts=3, usage_in=100, summary="original summary",
+        )
+        card_file = wt / "card-r18-drift.py"
+        self.assertIn("x = 1", card_file.read_text(encoding="utf-8"))
+        card_file.write_text("x = 2\n", encoding="utf-8")
+        with mock.patch.object(mgr.runtime, "commit_scoped_changes", wraps=mgr.runtime.commit_scoped_changes) as commit_spy:
+            with self.assertRaises(StoreError) as cm:
+                mgr.submit(
+                    did,
+                    role="geminiweb",
+                    summary="tampered",
+                    passed=True,
+                    usage=self._r18_usage_payload(200),
+                )
+        self.assertEqual(cm.exception.code, "mcp_verify_content_drift")
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(dict(cm.exception.details or {}), {"attemptCommitted": True})
+        self.assertEqual(commit_spy.call_count, 0)
+        self.assertEqual(lease.submit_attempts, 1)
+        self.assertIsNone(lease.pending_verify_result)
+        self.assertIsNone(lease.pending_usage_snapshot)
+        self.assertIs(mgr._leases.get(did), lease)
+        self.assertEqual(self._r18_usage_rows(did), [("mcp:submit-1", 100)])
+        self.assertEqual(runner_mock.call_count, 1)
+
+        # Drift when attempt_no >= max_attempts: settle failure directly, never start a 4th attempt.
+        mgr_max, did_max, lease_max, wt_max, runner_max = self._prepare_pending_ok_replay(
+            "r18-p1-3-max", "card-r18-max", max_attempts=1, usage_in=100, summary="original summary",
+        )
+        (wt_max / "card-r18-max.py").write_text("x = 2\n", encoding="utf-8")
+        with mock.patch.object(mgr_max.runtime, "commit_scoped_changes", wraps=mgr_max.runtime.commit_scoped_changes) as commit_max:
+            res_max = mgr_max.submit(
+                did_max,
+                role="geminiweb",
+                summary="tampered at max",
+                passed=True,
+                usage=self._r18_usage_payload(200),
+            )
+        self.assertFalse(res_max.get("accepted"))
+        self.assertFalse(res_max.get("retryInPlace"))
+        self.assertTrue(res_max.get("settled"))
+        self.assertEqual(res_max.get("reasonCode"), "mcp_verify_content_drift")
+        self.assertEqual(res_max.get("submitAttempt"), 1)
+        self.assertEqual(commit_max.call_count, 0)
+        self.assertEqual(runner_max.call_count, 1)
+        self.assertNotIn(did_max, mgr_max._leases)
+        row_max = self._r18_dispatch_row(did_max)
+        self.assertEqual(str(row_max["status"]), "failed")
+        self.assertEqual(str(row_max["reason_code"]), "mcp_verify_content_drift")
+        self.assertEqual(self._r18_usage_rows(did_max), [("mcp:submit-1", 100)])
+        self.assertIsNone(lease_max.pending_verify_result)
+        self.assertIsNone(lease_max.pending_usage_snapshot)
+
+    def test_r18_p1_3_no_change_replay_commits_once_and_mid_verify_tamper_rejected(self) -> None:
+        # No-change replay commits verified x=1 once without rerunning verification.
+        mgr, did, lease, wt, runner_mock = self._prepare_pending_ok_replay(
+            "r18-p1-3-ok", "card-r18-ok", max_attempts=3, usage_in=100, summary="original summary",
+        )
+        self.assertEqual((wt / "card-r18-ok.py").read_text(encoding="utf-8"), "x = 1\n")
+        with mock.patch.object(mgr.runtime, "commit_scoped_changes", wraps=mgr.runtime.commit_scoped_changes) as commit_spy:
+            res = mgr.submit(
+                did,
+                role="geminiweb",
+                summary="replay summary",
+                passed=True,
+                usage=self._r18_usage_payload(200),
+            )
+        self.assertTrue(res.get("accepted"))
+        self.assertTrue(res.get("settled"))
+        self.assertEqual(commit_spy.call_count, 1)
+        self.assertEqual(runner_mock.call_count, 1)
+        self.assertEqual(self._r18_usage_rows(did), [("mcp:submit-1", 100)])
+        row = self._r18_dispatch_row(did)
+        self.assertEqual(str(row["status"]), "passed")
+        self.assertEqual(str(row["summary"]), "original summary")
+
+        # Tamper during the first verify run (ok=True result arrives after workspace changed) is rejected immediately.
+        mgr_mid, proj_mid = self._make_isolated_verify_manager("r18-p1-3-mid", verify_total_timeout_sec=5.0)
+        did_mid = self._claim_verify_card(mgr_mid, proj_mid, "card-r18-mid")
+        lease_mid = mgr_mid._leases[did_mid]
+        lease_mid.max_submit_attempts = 3
+        wt_mid = Path(str(lease_mid.handle.worktree_dir))
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+
+        def _tamper_runner(*args: object, **kwargs: object) -> HeadlessProcessResult:
+            del args, kwargs
+            (wt_mid / "card-r18-mid.py").write_text("x = 2\n", encoding="utf-8")
+            return HeadlessProcessResult("exited", 0, b"ok", b"")
+
+        with (
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch("teamupd.docker_verify.run_headless_process", side_effect=_tamper_runner) as runner_mid,
+            mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+            mock.patch.object(mgr_mid.runtime, "commit_scoped_changes", wraps=mgr_mid.runtime.commit_scoped_changes) as commit_mid,
+        ):
+            with self.assertRaises(StoreError) as cm_mid:
+                mgr_mid.submit(
+                    did_mid,
+                    role="geminiweb",
+                    summary="mid verify tamper",
+                    passed=True,
+                    usage=self._r18_usage_payload(100),
+                )
+        self.assertEqual(cm_mid.exception.code, "mcp_verify_content_drift")
+        self.assertEqual(cm_mid.exception.status, 409)
+        self.assertEqual(dict(cm_mid.exception.details or {}), {"attemptCommitted": True})
+        self.assertEqual(runner_mid.call_count, 1)
+        self.assertEqual(commit_mid.call_count, 0)
+        self.assertEqual(lease_mid.submit_attempts, 1)
+        self.assertIsNone(lease_mid.pending_verify_result)
+        self.assertIsNone(lease_mid.pending_usage_snapshot)
+        self.assertIs(mgr_mid._leases.get(did_mid), lease_mid)
+        self.assertEqual(self._r18_usage_rows(did_mid), [("mcp:submit-1", 100)])
+
 
 if __name__ == "__main__":
     unittest.main()

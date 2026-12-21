@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import inspect
 import json
 import math
@@ -159,6 +160,160 @@ def _resolve_jailed_relpath(
     except OSError as exc:
         raise StoreError("invalid_workspace_path", f"无法解析父目录: {rel_clean}", status=400) from exc
     return rel_clean, full_path
+
+
+_FP_SKIP_DIRS = frozenset((".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".teamup"))
+
+
+def _is_link_or_reparse_stat(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _fingerprint_scoped_worktree(
+    worktree_path: str,
+    paths: list[str],
+    linked_mounts: Any = None,
+) -> str:
+    """Deterministic stdlib-only SHA-256 fingerprint over scoped worktree paths."""
+    root = str(worktree_path or "")
+    records: dict[str, list[Any]] = {}
+    skip_mounts: set[str] = set()
+    if isinstance(linked_mounts, (list, tuple, set)):
+        for m in linked_mounts:
+            rel_m = str(m or "").strip().replace("\\", "/").strip("/")
+            if rel_m:
+                skip_mounts.add(rel_m.lower())
+
+    def _is_skipped_mount(rel: str) -> bool:
+        low = rel.lower()
+        return any(low == m or low.startswith(m + "/") for m in skip_mounts)
+
+    def _norm_parts(raw: str) -> tuple[list[str], bool, bool]:
+        text = str(raw or "").strip().replace("\\", "/")
+        if text in ("*", ".", "./", "**", "/**"):
+            return [], True, True
+        recursive = text.endswith("/**")
+        dir_hint = text.endswith("/")
+        if text.endswith("/**"):
+            text = text[:-3]
+        parts = [seg for seg in text.split("/") if seg not in ("", ".")]
+        return parts, recursive, dir_hint
+
+    def _record_link(rel: str, full: str, st: os.stat_result) -> None:
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                records[rel] = ["link", os.readlink(full)]
+            except OSError:
+                records[rel] = ["missing"]
+        else:
+            records[rel] = ["reparse", int(getattr(st, "st_file_attributes", 0) & 0x400)]
+
+    def _record_entry(rel: str, full: str) -> None:
+        try:
+            st = os.lstat(full)
+        except OSError:
+            records[rel] = ["missing"]
+            return
+        if _is_link_or_reparse_stat(st):
+            _record_link(rel, full, st)
+            return
+        if stat.S_ISDIR(st.st_mode):
+            records[rel] = ["dir"]
+            return
+        if stat.S_ISREG(st.st_mode):
+            h = hashlib.sha256()
+            try:
+                with open(full, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                        h.update(chunk)
+            except OSError:
+                records[rel] = ["missing"]
+                return
+            records[rel] = ["file", int(st.st_mode & 0o111), h.hexdigest()]
+            return
+        records[rel] = ["other", int(stat.S_IFMT(st.st_mode))]
+
+    def _walk(rel_base: str, full_dir: str) -> None:
+        try:
+            with os.scandir(full_dir) as it:
+                entries = sorted(list(it), key=lambda e: e.name)
+        except OSError:
+            if rel_base:
+                records[rel_base] = ["missing"]
+            return
+        for entry in entries:
+            name = entry.name
+            if name in _FP_SKIP_DIRS or name.lower().endswith(".pyc"):
+                continue
+            rel = f"{rel_base}/{name}" if rel_base else name
+            if _is_skipped_mount(rel):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+                if _is_link_or_reparse_stat(st):
+                    _record_link(rel, entry.path, st)
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    records[rel] = ["dir"]
+                    _walk(rel, entry.path)
+                    continue
+            except OSError:
+                records[rel] = ["missing"]
+                continue
+            _record_entry(rel, entry.path)
+
+    for raw in paths or []:
+        parts, _recursive, _dir_hint = _norm_parts(str(raw))
+        rel = "/".join(parts)
+        if not parts:
+            _walk("", root)
+            continue
+        if _is_skipped_mount(rel):
+            continue
+        # Guard every ancestor prefix against symlink/NTFS reparse escape before descending.
+        blocked_ancestor = False
+        cur_full = root
+        cur_rel = ""
+        for idx, seg in enumerate(parts[:-1]):
+            cur_full = os.path.join(cur_full, seg)
+            cur_rel = f"{cur_rel}/{seg}" if cur_rel else seg
+            try:
+                anc_st = os.lstat(cur_full)
+            except OSError:
+                records[rel] = ["missing"]
+                blocked_ancestor = True
+                break
+            if _is_link_or_reparse_stat(anc_st):
+                _record_link(cur_rel, cur_full, anc_st)
+                records[rel] = ["ancestor_link", cur_rel]
+                blocked_ancestor = True
+                break
+        if blocked_ancestor:
+            continue
+        full = os.path.join(root, *parts)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            records[rel] = ["missing"]
+            continue
+        if _is_link_or_reparse_stat(st):
+            _record_link(rel, full, st)
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            records[rel] = ["dir"]
+            _walk(rel, full)
+            continue
+        # Record regular/other files even if the pattern had a trailing / or /**.
+        _record_entry(rel, full)
+
+    canonical = json.dumps(
+        [[rel, records[rel]] for rel in sorted(records)],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 _SETTLEMENT_RETRY_MAX_INTERVAL_SEC = 30.0
 _USAGE_RETRY_MAX_ATTEMPTS = 10
 _MAX_PENDING_USAGE_RECORDS = 256
@@ -3138,6 +3293,58 @@ class McpLeaseManager:
             except Exception:
                 pass
 
+        def _reject_content_drift() -> dict[str, Any]:
+            conclusion = "待重放的工作区内容已发生变更，拒绝使用旧验证结果提交"
+            if attempt_no >= max_attempts:
+                settled_fail = self._settle_failure(
+                    lease,
+                    reason_code="mcp_verify_content_drift",
+                    summary=conclusion,
+                    capture_handoff=True,
+                    usage_snapshot=usage_snapshot,
+                )
+                return self._settled_failure_response(
+                    submit_attempt=attempt_no,
+                    max_submit_attempts=max_attempts,
+                    reason_code="mcp_verify_content_drift",
+                    conclusion=conclusion,
+                    settled=settled_fail is not None,
+                )
+            self._record_retry_attempt_usage(lease, None if usage_snapshot is _UNSET else usage_snapshot)
+            with self._lock:
+                lease.pending_verify_result = None
+                lease.pending_usage_snapshot = None
+                lease.phase = "thinking"
+            try:
+                self._mark_status(lease, "running")
+            except Exception:
+                pass
+            try:
+                self._reattach_repo_map(handle, paths)
+            except Exception:
+                pass
+            raise StoreError(
+                "mcp_verify_content_drift",
+                conclusion,
+                status=409,
+                details={"attemptCommitted": True},
+            )
+
+        def _replay_content_unchanged(expected_fingerprint: str) -> bool:
+            try:
+                scope_res_check = self.runtime.check_scoped_changes(handle, paths)
+            except Exception as exc:
+                raise StoreError(
+                    "mcp_state_unavailable",
+                    f"暂无法校验工作区写域，请稍后重试: {exc}",
+                    status=503,
+                    details={"attemptCommitted": True},
+                ) from exc
+            if not bool(getattr(scope_res_check, "ok", False)):
+                return False
+            linked = getattr(handle, "linked_mounts", None)
+            return _fingerprint_scoped_worktree(worktree_path, paths, linked_mounts=linked) == expected_fingerprint
+
         try:
             if replay_verify is None and self._requires_isolated_verify(lease.role, lease.job):
                 self._require_isolated_verify_ready()
@@ -3241,8 +3448,10 @@ class McpLeaseManager:
             verify_commands = list((lease.job or {}).get("verifyCommands") or [])
             verify_python_path = [str(p) for p in ((lease.job or {}).get("verifyPythonPath") or [])]
             verified_count = 0
+            verified_fp = ""
             if verify_commands:
                 if replay_verify is not None:
+                    verified_fp = str(replay_verify.get("verified_fingerprint") or "")
                     verify_res = VerifyResult(
                         ok=bool(replay_verify.get("ok", False)),
                         passed_count=int(replay_verify.get("passed_count", 0) or 0),
@@ -3282,6 +3491,11 @@ class McpLeaseManager:
                         if exc.code == "dispatch_cancelled":
                             return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
                         raise
+                    verified_fp = _fingerprint_scoped_worktree(
+                        worktree_path,
+                        paths,
+                        linked_mounts=getattr(handle, "linked_mounts", None),
+                    )
                     try:
                         verify_res = self._run_verify(
                             handle,
@@ -3370,6 +3584,16 @@ class McpLeaseManager:
                                 "outputPreview": _redact_bounded(str(exc), 1200),
                             },
                         )
+                if replay_verify is None and bool(getattr(verify_res, "ok", False)):
+                    if (
+                        _fingerprint_scoped_worktree(
+                            worktree_path,
+                            paths,
+                            linked_mounts=getattr(handle, "linked_mounts", None),
+                        )
+                        != verified_fp
+                    ):
+                        return _reject_content_drift()
                 verify_rc_raw = str(getattr(verify_res, "reason_code", "") or "")
                 verify_executed = verify_rc_raw not in ("isolated_verify_unavailable", "mcp_state_unavailable")
                 if verify_executed:
@@ -3392,6 +3616,8 @@ class McpLeaseManager:
                             "pending_proc_meta": getattr(verify_res, "pending_proc_meta", None),
                             "attempt_no": attempt_no,
                             "max_attempts": max_attempts,
+                            "summary": summary,
+                            "verified_fingerprint": verified_fp,
                         }
                 drain_held_after = self._query_dispatch_drain_held(lease.dispatch_id)
                 if verify_rc_raw == "orphan_process_drain_unverified" or drain_held_after is True:
@@ -3564,6 +3790,9 @@ class McpLeaseManager:
                         settled=settled_fail is not None,
                     )
 
+            if replay_verify is not None and bool(replay_verify.get("ok", False)):
+                if not _replay_content_unchanged(str(replay_verify.get("verified_fingerprint") or "")):
+                    return _reject_content_drift()
             drain_before_commit = self._query_dispatch_drain_held(lease.dispatch_id)
             if drain_before_commit is True:
                 conclusion = "旧执行容器或进程排空未确认，已冻结现场，禁止提交"
@@ -3644,6 +3873,18 @@ class McpLeaseManager:
                         return terminal_res
             raise
 
+        linked_for_fp = getattr(handle, "linked_mounts", None)
+        expected_commit_fp = (
+            str(replay_verify.get("verified_fingerprint") or "")
+            if replay_verify is not None and bool(replay_verify.get("ok", False))
+            else ""
+        )
+        if expected_commit_fp:
+            if not _replay_content_unchanged(expected_commit_fp):
+                return _reject_content_drift()
+        elif verify_commands and locals().get("verified_fp"):
+            if _fingerprint_scoped_worktree(worktree_path, paths, linked_mounts=linked_for_fp) != str(locals()["verified_fp"]):
+                return _reject_content_drift()
         with self._lock:
             lease.pending_verify_result = None
             lease.pending_usage_snapshot = None
@@ -3902,10 +4143,23 @@ class McpLeaseManager:
                     else None
                 )
                 if replay_verify is not None:
+                    if not bool(passed):
+                        raise StoreError(
+                            "mcp_submit_replay_conflict",
+                            "上次提交已完成验证待状态确认，不能以 passed=False 覆盖重放",
+                            status=409,
+                            details={"attemptCommitted": True},
+                        )
+                    call_summary = str(
+                        replay_verify.get("summary")
+                        if replay_verify.get("summary") is not None
+                        else summary_clean
+                    )
                     call_attempt_no = int(replay_verify["attempt_no"])
                     call_max_attempts = int(replay_verify["max_attempts"])
                     call_usage_snapshot = pending_usage_snapshot
                 else:
+                    call_summary = summary_clean
                     attempt_model = clean_model
                     attempt_usage = dict(clean_usage) if clean_usage is not None else None
                     with self._lock:
@@ -3953,7 +4207,7 @@ class McpLeaseManager:
                         return self._submit_code(
                             lease,
                             role=lease.role,
-                            summary=summary_clean,
+                            summary=call_summary,
                             attempt_no=call_attempt_no,
                             max_attempts=call_max_attempts,
                             usage_snapshot=call_usage_snapshot,

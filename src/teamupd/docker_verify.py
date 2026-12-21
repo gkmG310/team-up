@@ -1251,7 +1251,20 @@ def run_isolated_docker_verification(
             if res.status == "cancelled":
                 return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
             if cancel_check and cancel_check():
-                if not (getattr(cancel_check, "_state_unknown", False) and res.status == "exited" and res.exit_code != 0):
+                if getattr(cancel_check, "_state_unknown", False):
+                    is_final_ok = (
+                        res.status == "exited"
+                        and res.exit_code == 0
+                        and (passed + 1 >= len(commands))
+                    )
+                    is_terminal_fail = (
+                        res.status in ("timeout", "timed_out")
+                        or (res.status == "exited" and res.exit_code != 0)
+                        or res.status not in ("exited", "cancelled")
+                    )
+                    if not (is_final_ok or is_terminal_fail):
+                        return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
+                else:
                     return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
             if res.status in ("timeout", "timed_out"):
                 return VerifyResult(
