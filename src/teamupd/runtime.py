@@ -151,7 +151,7 @@ def _git_exe() -> str:
 def _run_git(cwd: Path, *args: str, check: bool = True, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C.UTF-8"}
     proc = subprocess.run(
-        [_git_exe(), *args],
+        [_git_exe(), "-c", f"core.hooksPath={os.devnull}", *args],
         cwd=str(cwd),
         env=env,
         capture_output=True,
@@ -169,7 +169,7 @@ def _run_git(cwd: Path, *args: str, check: bool = True, timeout: float = 60.0) -
 def _run_git_bytes(cwd: Path, *args: str, check: bool = True, timeout: float = 60.0) -> subprocess.CompletedProcess[bytes]:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C.UTF-8"}
     proc = subprocess.run(
-        [_git_exe(), *args],
+        [_git_exe(), "-c", f"core.hooksPath={os.devnull}", *args],
         cwd=str(cwd),
         env=env,
         capture_output=True,
@@ -264,6 +264,7 @@ class RuntimeAdapter(Protocol):
         cancel_check: Callable[[], bool] | None = None,
         on_proc_meta: Callable[[dict[str, Any]], None] | None = None,
         total_timeout: float | None = None,
+        isolated: bool = False,
     ) -> VerifyResult: ...
     def has_worktree_changes(self, handle: WorktreeHandle) -> bool: ...
     def worktree_diff_stat(self, worktree_dir: Path | str, linked_mounts: list[str] | None = None) -> str: ...
@@ -884,6 +885,12 @@ class LocalWorktreeRuntime:
             return [comspec, "/d", "/c", "call", resolved, *cmd[1:]]
         return [resolved, *cmd[1:]]
 
+    def is_isolated_verify_ready(self) -> tuple[bool, str]:
+        from .docker_verify import probe_docker_verify_runtime
+
+        probe = probe_docker_verify_runtime()
+        return bool(probe.get("ok")), str(probe.get("reason") or "")
+
     def run_verification(
         self,
         handle: WorktreeHandle,
@@ -894,7 +901,22 @@ class LocalWorktreeRuntime:
         cancel_check: Callable[[], bool] | None = None,
         on_proc_meta: Callable[[dict[str, Any]], None] | None = None,
         total_timeout: float | None = None,
+        isolated: bool = False,
     ) -> VerifyResult:
+        if isolated:
+            from .docker_verify import run_isolated_docker_verification
+            from .mcp_bridge import _is_sensitive_workspace_path
+
+            return run_isolated_docker_verification(
+                handle.worktree_dir,
+                commands,
+                python_paths,
+                timeout_default=timeout_default,
+                cancel_check=cancel_check,
+                on_proc_meta=on_proc_meta,
+                total_timeout=total_timeout,
+                is_sensitive_fn=_is_sensitive_workspace_path,
+            )
         if cancel_check and cancel_check():
             return VerifyResult(ok=False, passed_count=0, total_count=len(commands), reason_code="task_cancelled")
         if not commands:
@@ -1302,6 +1324,7 @@ class LocalWorktreeRuntime:
         commands: list[Any],
         *,
         extra_pythonpath: list[str] | None = None,
+        isolated: bool = False,
         **kwargs: Any,
     ) -> VerifyResult:
         """Convenience alias used by MCP pull-worker submit verification."""
@@ -1309,6 +1332,7 @@ class LocalWorktreeRuntime:
             handle,
             commands,
             list(extra_pythonpath or []),
+            isolated=isolated,
             **kwargs,
         )
 

@@ -23,12 +23,13 @@ import threading
 import time
 from typing import Any, Callable
 
-from trisession.readable_diff import redact_secrets_only
+from trisession.readable_diff import _redact_document_checked, redact_secrets_only
 
-from . import SUPPORTED_ROLES
+from . import BUILTIN_PULL_ROLES, SUPPORTED_ROLES
 from .adapters import get_registry
 from .artifacts import normalize_artifact_type
 from .context_budget import extract_first_line_conclusion
+from .docker_verify import REMOTE_ISOLATED_VERIFY_ROLES, probe_docker_verify_runtime
 from .runtime import (
     VerifyResult,
     _has_link_or_reparse_in_tree,
@@ -42,7 +43,7 @@ _PULL_ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 _RESERVED_PULL_ROLES = frozenset((
     "user", "lead", "coordinator", "system", "all", "default", "none", "worker", "advisor",
 ))
-_DEFAULT_PULL_ROLES = frozenset(("kimiwork", "geminiweb"))
+_DEFAULT_PULL_ROLES = frozenset(BUILTIN_PULL_ROLES)
 _MAX_SUBMIT_ATTEMPTS = 3
 _LEASE_EXTEND_CAP_SEC = 5400.0
 _ROLE_CONNECT_WINDOW_SEC = 90.0
@@ -57,7 +58,7 @@ _WS_MAX_READ_LINES = 800
 _WS_MAX_OUTPUT_BYTES = 48 * 1024
 _WS_MAX_EDIT_BYTES = 512 * 1024
 _WS_SKIP_DIRS = frozenset((".git", "node_modules", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache"))
-_WS_SENSITIVE_DIRS = frozenset((".git", ".aws", ".ssh"))
+_WS_SENSITIVE_DIRS = frozenset((".git", ".aws", ".ssh", ".githooks", ".husky"))
 _WS_SENSITIVE_NAMES = frozenset((
     "cli-session.json", "remote-mcp-auth.json", ".env", ".npmrc", ".pypirc", "credentials.json",
 ))
@@ -1157,9 +1158,26 @@ class McpLeaseManager:
                         "守护进程正在排空换版或准入暂停，暂不接受新的 MCP 领单",
                         status=409,
                     )
+                popped_job = popped["job"]
+                if (
+                    normalize_artifact_type(popped_job.get("artifactType") or "code") == "code"
+                    and self._requires_isolated_verify(role, popped_job)
+                ):
+                    iso_ok, iso_reason = self._check_isolated_verify_ready()
+                    if not iso_ok:
+                        self._requeue_undelivered_claim(
+                            lease,
+                            summary=f"Docker 隔离验证运行时不可用，待核实代码卡已撤回队列: {iso_reason}",
+                        )
+                        return {
+                            "ok": False,
+                            "claimed": False,
+                            "code": "isolated_verify_unavailable",
+                            "error": f"远端 code 卡需要可用的 Docker 隔离验证运行时: {iso_reason}",
+                        }
                 return self._activate_claimed_lease(
                     lease,
-                    popped["job"],
+                    popped_job,
                     workspace_path=str(popped.get("workspace_path") or ""),
                     worktree_path=str(popped.get("worktree_path") or ""),
                     handoff=str(popped.get("handoff") or ""),
@@ -1218,16 +1236,47 @@ class McpLeaseManager:
             yield ok
 
         try:
-            job = self.store.claim_next_dispatch(
-                available_roles={clean},
-                role_priority=lambda _r: (0.0, 0),
-                incarnation_id=str(getattr(self.scheduler, "incarnation_id", "") or ""),
-                tx_fence=_claim_fence,
-                per_role_concurrency=1,
-                max_concurrency=int(getattr(self.scheduler, "max_concurrency", 12) or 12),
-            )
+            iso_ready = True
+            iso_reason = ""
+            claim_kwargs: dict[str, Any] = {
+                "available_roles": {clean},
+                "role_priority": lambda _r: (0.0, 0),
+                "incarnation_id": str(getattr(self.scheduler, "incarnation_id", "") or ""),
+                "tx_fence": _claim_fence,
+                "per_role_concurrency": 1,
+                "max_concurrency": int(getattr(self.scheduler, "max_concurrency", 12) or 12),
+            }
+            if clean in REMOTE_ISOLATED_VERIFY_ROLES:
+                iso_ready, iso_reason = self._check_isolated_verify_ready()
+                if not iso_ready:
+                    claim_kwargs["exclude_artifact_types"] = {"code"}
+            job = self.store.claim_next_dispatch(**claim_kwargs)
             if not job:
                 return {"ok": True, "claimed": False, "card": None}
+            if (
+                normalize_artifact_type(job.get("artifactType") or "code") == "code"
+                and self._requires_isolated_verify(clean, job)
+            ):
+                if clean not in REMOTE_ISOLATED_VERIFY_ROLES:
+                    iso_ready, iso_reason = self._check_isolated_verify_ready()
+                if not iso_ready:
+                    did_refuse = str(job.get("dispatchId") or "")
+                    self._requeue_undelivered_claim(
+                        McpLease(
+                            dispatch_id=did_refuse,
+                            role=clean,
+                            card_id=str(job.get("cardId") or ""),
+                            task_ref=str(job.get("taskRef") or ""),
+                            run_id=str(job.get("runId") or ""),
+                        ),
+                        summary=f"Docker 隔离验证运行时不可用，已拒绝领取需隔离的代码卡: {iso_reason}",
+                    )
+                    return {
+                        "ok": False,
+                        "claimed": False,
+                        "code": "isolated_verify_unavailable",
+                        "error": f"code 卡需要可用的 Docker 隔离验证运行时: {iso_reason}",
+                    }
 
             dispatch_id = str(job.get("dispatchId") or "")
             task_ref = str(job.get("taskRef") or "")
@@ -1465,6 +1514,18 @@ class McpLeaseManager:
                             return res
                     cards = self._queued_cards(clean)
                     if cards:
+                        if (
+                            auto_claim
+                            and clean in REMOTE_ISOLATED_VERIFY_ROLES
+                            and all(normalize_artifact_type(c.get("artifactType") or "code") == "code" for c in cards)
+                        ):
+                            iso_ok, _iso_reason = self._check_isolated_verify_ready()
+                            if not iso_ok:
+                                wait_timeout = min(2.0, max(0.0, deadline - time.monotonic()))
+                                if timeout == 0 or wait_timeout <= 0:
+                                    return {"ok": True, "claimed": False, "timeout": True, "role": clean}
+                                seq, tick = self._wait_after(seq, tick, wait_timeout)
+                                continue
                         if not auto_claim:
                             return {
                                 "ok": True,
@@ -2439,6 +2500,32 @@ class McpLeaseManager:
             payload["verifyFailure"] = verify_failure
         return payload
 
+    def _requires_isolated_verify(self, role: str, job: dict[str, Any] | None = None) -> bool:
+        return (
+            str(role or "").strip().lower() in REMOTE_ISOLATED_VERIFY_ROLES
+            or bool((job or {}).get("isolatedVerifyRequired"))
+        )
+
+    def _check_isolated_verify_ready(self) -> tuple[bool, str]:
+        checker = getattr(self.runtime, "is_isolated_verify_ready", None)
+        if callable(checker):
+            try:
+                ok, reason = checker()
+                return bool(ok), str(reason or "")
+            except Exception as exc:
+                return False, f"isolated_probe_error: {type(exc).__name__}"
+        probe = probe_docker_verify_runtime()
+        return bool(probe.get("ok")), str(probe.get("reason") or "")
+
+    def _require_isolated_verify_ready(self) -> None:
+        ok, reason = self._check_isolated_verify_ready()
+        if not ok:
+            raise StoreError(
+                "isolated_verify_unavailable",
+                f"远端代码执行需要可用的 Docker 隔离验证运行时: {reason}",
+                status=503,
+            )
+
     def _run_verify(
         self,
         handle: Any,
@@ -2447,11 +2534,38 @@ class McpLeaseManager:
         *,
         lease: McpLease | None = None,
         dispatch_id: str = "",
+        isolated: bool = False,
     ) -> Any:
         did = lease.dispatch_id if lease is not None else str(dispatch_id or "")
+        need_isolated = bool(isolated) or (
+            lease is not None and self._requires_isolated_verify(lease.role, lease.job)
+        )
+
+        state_unknown = {"hit": False}
 
         def _cancel_check() -> bool:
-            return self._query_dispatch_cancelled(did) is True or self._is_scheduler_stopped()
+            cs = self._query_dispatch_cancelled(did)
+            if cs is None:
+                if need_isolated:
+                    state_unknown["hit"] = True
+                    return True
+                return self._is_scheduler_stopped()
+            return cs is True or self._is_scheduler_stopped()
+
+        def _map_unknown(res: Any) -> Any:
+            if state_unknown["hit"] and str(getattr(res, "reason_code", "") or "") == "task_cancelled":
+                return VerifyResult(
+                    ok=False,
+                    passed_count=int(getattr(res, "passed_count", 0) or 0),
+                    total_count=int(getattr(res, "total_count", len(commands)) or 0),
+                    reason_code="mcp_state_unavailable",
+                    failure={
+                        "checkName": "verify-cancel-check",
+                        "exitCode": None,
+                        "outputPreview": "dispatch cancellation state unavailable during verification",
+                    },
+                )
+            return res
 
         def _on_proc_meta(meta: dict[str, Any]) -> None:
             if not isinstance(meta, dict):
@@ -2470,6 +2584,15 @@ class McpLeaseManager:
                 clear_pid=clear_ids,
             )
 
+        def _accepts_kw(fn: Any, key: str) -> bool:
+            try:
+                sig = inspect.signature(fn)
+            except (TypeError, ValueError):
+                return False
+            return key in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+
         def _filter_kwargs(fn: Any, values: dict[str, Any]) -> dict[str, Any]:
             try:
                 sig = inspect.signature(fn)
@@ -2485,20 +2608,46 @@ class McpLeaseManager:
             "on_proc_meta": _on_proc_meta,
             "total_timeout": self.verify_total_timeout_sec,
         }
+        if need_isolated:
+            verify_kwargs["isolated"] = True
         runner = getattr(self.runtime, "run_verify", None)
         if callable(runner):
+            if need_isolated and not _accepts_kw(runner, "isolated"):
+                return VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=len(commands),
+                    reason_code="isolated_verify_unavailable",
+                    failure={
+                        "checkName": "isolated-docker-preflight",
+                        "exitCode": -1,
+                        "outputPreview": "runtime does not support isolated verification",
+                    },
+                )
             kw = _filter_kwargs(runner, verify_kwargs)
             try:
-                return runner(handle, commands, extra_pythonpath=python_paths, **kw)
+                return _map_unknown(runner(handle, commands, extra_pythonpath=python_paths, **kw))
             except TypeError:
                 try:
-                    return runner(handle, commands, python_paths, **kw)
+                    return _map_unknown(runner(handle, commands, python_paths, **kw))
                 except TypeError:
-                    return runner(handle, commands, **kw)
+                    return _map_unknown(runner(handle, commands, **kw))
         verify_fn = getattr(self.runtime, "run_verification", None)
         if callable(verify_fn):
+            if need_isolated and not _accepts_kw(verify_fn, "isolated"):
+                return VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=len(commands),
+                    reason_code="isolated_verify_unavailable",
+                    failure={
+                        "checkName": "isolated-docker-preflight",
+                        "exitCode": -1,
+                        "outputPreview": "runtime does not support isolated verification",
+                    },
+                )
             kw = _filter_kwargs(verify_fn, verify_kwargs)
-            return verify_fn(handle, commands, python_paths, **kw)
+            return _map_unknown(verify_fn(handle, commands, python_paths, **kw))
         raise RuntimeError("runtime_missing_verify_entrypoint")
 
     def _submit_code(
@@ -2530,6 +2679,9 @@ class McpLeaseManager:
                 conclusion=conclusion,
                 settled=settled_fail is not None,
             )
+
+        if self._requires_isolated_verify(lease.role, lease.job):
+            self._require_isolated_verify_ready()
 
         detach = getattr(self.runtime, "detach_repo_map", None)
         if callable(detach):
@@ -2625,6 +2777,8 @@ class McpLeaseManager:
         verify_python_path = [str(p) for p in ((lease.job or {}).get("verifyPythonPath") or [])]
         verified_count = 0
         if verify_commands:
+            if self._requires_isolated_verify(lease.role, lease.job):
+                self._require_isolated_verify_ready()
             self._mark_status(lease, "verifying")
             lease.phase = "verifying"
             self._write_live_progress(
@@ -2647,11 +2801,20 @@ class McpLeaseManager:
                         "outputPreview": _redact_bounded(str(exc), 1200),
                     },
                 )
+            verify_rc_raw = str(getattr(verify_res, "reason_code", "") or "")
             verify_cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
-            if str(getattr(verify_res, "reason_code", "") or "") == "task_cancelled" or verify_cancel_state is True:
+            if verify_rc_raw == "task_cancelled" or verify_cancel_state is True:
                 return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
-            if verify_cancel_state is None:
+            if verify_rc_raw == "mcp_state_unavailable" or verify_cancel_state is None:
+                self._mark_status(lease, "running")
+                lease.phase = "editing"
+                self._reattach_repo_map(handle, paths)
                 raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
+            if verify_rc_raw == "isolated_verify_unavailable":
+                self._mark_status(lease, "running")
+                lease.phase = "editing"
+                self._reattach_repo_map(handle, paths)
+                raise StoreError("isolated_verify_unavailable", "Docker 隔离验证运行时不可用，请稍后重试", status=503)
             if getattr(verify_res, "ok", False):
                 verified_count = int(getattr(verify_res, "passed_count", 0) or 0)
             else:
@@ -3002,7 +3165,7 @@ class McpLeaseManager:
                         usage_snapshot=attempt_usage_snap,
                     )
                 except StoreError as exc:
-                    if exc.code == "mcp_state_unavailable":
+                    if exc.code in ("mcp_state_unavailable", "isolated_verify_unavailable"):
                         with self._lock:
                             if lease.submit_attempts > 0:
                                 lease.submit_attempts -= 1
@@ -3264,16 +3427,25 @@ class McpLeaseManager:
         stack: list[Path] = [target_dir]
         while stack and not truncated:
             cur = stack.pop()
+            remaining = _WS_MAX_SCAN_ENTRIES - scanned
+            if remaining <= 0:
+                truncated = True
+                break
+            raw_entries: list[os.DirEntry[str]] = []
+            dir_truncated = False
             try:
-                entries = sorted(os.scandir(cur), key=lambda e: e.name.casefold())
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if len(raw_entries) >= remaining:
+                            dir_truncated = True
+                            break
+                        raw_entries.append(entry)
             except OSError:
                 continue
+            entries = sorted(raw_entries, key=lambda e: e.name.casefold())
             dirs_to_push: list[Path] = []
             for entry in entries:
                 scanned += 1
-                if scanned > _WS_MAX_SCAN_ENTRIES:
-                    truncated = True
-                    break
                 try:
                     st = entry.stat(follow_symlinks=False)
                 except OSError:
@@ -3296,6 +3468,8 @@ class McpLeaseManager:
                     if len(files) >= limit:
                         truncated = True
                         break
+            if dir_truncated:
+                truncated = True
             for d in reversed(dirs_to_push):
                 stack.append(d)
         files.sort()
@@ -3331,7 +3505,37 @@ class McpLeaseManager:
         if b"\x00" in raw[:8192]:
             raise StoreError("binary_file_denied", f"不支持读取二进制文件: {rel}", status=415)
         text = raw.decode("utf-8", errors="replace")
-        lines = text.splitlines(keepends=True)
+        raw_lines = re.findall(r"[^\r\n]*(?:\r\n|\n|\r)", text)
+        tail_pos = sum(len(x) for x in raw_lines)
+        if tail_pos < len(text):
+            raw_lines.append(text[tail_pos:])
+        if raw_lines:
+            bare_lines: list[str] = []
+            eols: list[str] = []
+            for ln in raw_lines:
+                if ln.endswith("\r\n"):
+                    bare_lines.append(ln[:-2])
+                    eols.append("\r\n")
+                elif ln.endswith(("\n", "\r")):
+                    bare_lines.append(ln[:-1])
+                    eols.append(ln[-1])
+                else:
+                    bare_lines.append(ln)
+                    eols.append("")
+            redacted_doc, ambig = _redact_document_checked(
+                "\n".join(bare_lines),
+                suffix=Path(rel).suffix.lower(),
+            )
+            redacted_bare = redacted_doc.split("\n")
+            if ambig or len(redacted_bare) != len(bare_lines):
+                raise StoreError(
+                    "ambiguous_redaction_denied",
+                    f"文件包含无法安全判定边界的敏感上下文，已拒绝远程读取: {rel}",
+                    status=403,
+                )
+            lines = [f"{rb}{eol}" for rb, eol in zip(redacted_bare, eols)]
+        else:
+            lines = []
         total = len(lines)
         s_line = max(1, _finite_int(start_line, 1, code="invalid_start_line", label="startLine"))
         e_line = max(s_line, _finite_int(end_line, 400, code="invalid_end_line", label="endLine"))
@@ -3343,16 +3547,21 @@ class McpLeaseManager:
         actual_end = s_line - 1
         for idx, line in enumerate(selected, start=s_line):
             lb = len(line.encode("utf-8"))
-            if out_parts and used + lb > _WS_MAX_OUTPUT_BYTES:
+            if used + lb > _WS_MAX_OUTPUT_BYTES:
+                remaining_bytes = _WS_MAX_OUTPUT_BYTES - used
+                if remaining_bytes > 0 and not out_parts:
+                    chunk = line.encode("utf-8")[:remaining_bytes].decode("utf-8", errors="ignore")
+                    out_parts.append(chunk)
+                    used += len(chunk.encode("utf-8"))
+                    actual_end = idx
                 truncated = True
                 break
             out_parts.append(line)
             used += lb
             actual_end = idx
-        if not out_parts and selected:
-            chunk = selected[0].encode("utf-8")[:_WS_MAX_OUTPUT_BYTES].decode("utf-8", errors="ignore")
-            out_parts.append(chunk)
-            actual_end = s_line
+        content = "".join(out_parts)
+        if len(content.encode("utf-8")) > _WS_MAX_OUTPUT_BYTES:
+            content = content.encode("utf-8")[:_WS_MAX_OUTPUT_BYTES].decode("utf-8", errors="ignore")
             truncated = True
         return {
             "ok": True,
@@ -3361,7 +3570,7 @@ class McpLeaseManager:
             "endLine": actual_end if total else 0,
             "totalLines": total,
             "truncated": truncated,
-            "content": redact_secrets_only("".join(out_parts)),
+            "content": content,
         }
 
     def edit_workspace_file(
@@ -3371,31 +3580,48 @@ class McpLeaseManager:
         role: str,
         path: str,
         mode: str = "replace",
-        target: str = "",
-        replacement: str = "",
-        content: str = "",
+        target: str | None = None,
+        replacement: str | None = None,
+        content: str | None = None,
         expected_count: int = 1,
     ) -> dict[str, Any]:
         lease, root_dir, allowed_paths = self._require_active_lease_for_workspace(dispatch_id, role)
         if lease.artifact_type != "code" or not lease.worktree_path:
             raise StoreError("readonly_artifact_write_denied", "仅 code 工作树租约允许修改文件", status=403)
-        clean_mode = str(mode or "replace").strip().lower()
+        if self._requires_isolated_verify(lease.role, lease.job):
+            self._require_isolated_verify_ready()
+        if not isinstance(mode, str):
+            raise StoreError("invalid_edit_mode", "mode 必须为字符串 'replace' 或 'write'", status=400)
+        clean_mode = mode.strip().lower()
         if clean_mode not in ("replace", "write"):
             raise StoreError("invalid_edit_mode", f"不支持的编辑模式: {clean_mode}", status=400)
         rel, full_path = _resolve_jailed_relpath(root_dir, path, allow_empty=False, require_exists=(clean_mode == "replace"))
         if not _path_within_allowed(rel, allowed_paths):
             raise StoreError("out_of_scope_path", f"路径超出本卡批准写域: {rel}", status=403)
-        payload_text = replacement if clean_mode == "replace" else content
-        if len(payload_text.encode("utf-8")) > _WS_MAX_EDIT_BYTES:
-            raise StoreError("edit_payload_too_large", "写入内容超过大小上限 (512 KiB)", status=413)
-        if clean_mode == "replace":
-            if not target:
-                raise StoreError("empty_target", "replace 模式必须提供非空 target", status=400)
-            if len(target.encode("utf-8")) > _WS_MAX_EDIT_BYTES:
+        def _encode_utf8_strict(text: str, label: str) -> bytes:
+            try:
+                return text.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise StoreError("invalid_utf8_text", f"{label} 包含非法 UTF-8 字符", status=400) from exc
+
+        if clean_mode == "write":
+            if not isinstance(content, str):
+                raise StoreError("missing_content", "write 模式必须显式提供字符串类型的 content", status=400)
+            payload_text = content
+            payload_bytes = _encode_utf8_strict(payload_text, "content")
+        else:
+            if not isinstance(target, str) or len(target) == 0:
+                raise StoreError("empty_target", "replace 模式必须提供非空字符串 target", status=400)
+            if not isinstance(replacement, str):
+                raise StoreError("missing_replacement", "replace 模式必须显式提供字符串类型的 replacement", status=400)
+            if len(_encode_utf8_strict(target, "target")) > _WS_MAX_EDIT_BYTES:
                 raise StoreError("edit_payload_too_large", "target 超过大小上限 (512 KiB)", status=413)
-            exp_chk = _finite_int(expected_count, 1, code="invalid_expected_count", label="expectedCount")
-            if exp_chk < 0:
-                raise StoreError("invalid_expected_count", "expectedCount 必须 >= 0", status=400)
+            if type(expected_count) is not int or expected_count < 0:
+                raise StoreError("invalid_expected_count", "expectedCount 必须为 >= 0 的整数", status=400)
+            payload_text = replacement
+            payload_bytes = _encode_utf8_strict(payload_text, "replacement")
+        if len(payload_bytes) > _WS_MAX_EDIT_BYTES:
+            raise StoreError("edit_payload_too_large", "写入内容超过大小上限 (512 KiB)", status=413)
         if not lease.submit_lock.acquire(blocking=False):
             raise StoreError("mcp_lease_busy", "当前租约正忙（提交或验证中），请稍后重试", status=409)
         try:
@@ -3405,12 +3631,16 @@ class McpLeaseManager:
                     raise StoreError("mcp_lease_not_found", "MCP 租约已释放或结束", status=404)
                 if time.time() >= float(lease.lease_expires_at or 0.0):
                     raise StoreError("mcp_lease_expired", "MCP 领单租约已过期", status=409)
-            if self._query_dispatch_cancelled(lease.dispatch_id) is True:
+            cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
+            if cancel_state is True:
                 raise StoreError("dispatch_cancelled", "任务已取消，已拒绝写入", status=409)
+            if cancel_state is None:
+                raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，已拒绝写入", status=503)
             if _has_link_or_reparse_in_tree(root_dir, rel):
                 raise StoreError("symlink_path_denied", f"禁止写入符号链接或重解析点路径: {rel}", status=403)
             existing_mode: int | None = None
             if clean_mode == "replace":
+                assert isinstance(target, str) and isinstance(replacement, str)
                 st = full_path.lstat()
                 if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400) or not stat.S_ISREG(st.st_mode):
                     raise StoreError("invalid_workspace_file", f"仅允许编辑普通文件: {rel}", status=400)
@@ -3418,13 +3648,13 @@ class McpLeaseManager:
                     raise StoreError("file_too_large", f"目标文件超过编辑上限 (512 KiB): {rel}", status=413)
                 existing_mode = stat.S_IMODE(st.st_mode)
                 try:
-                    orig = full_path.read_text(encoding="utf-8")
+                    orig = full_path.read_bytes().decode("utf-8")
                 except UnicodeDecodeError as exc:
                     raise StoreError("non_utf8_file_denied", f"目标文件不是有效 UTF-8 文本: {rel}", status=415) from exc
                 count = orig.count(target)
                 if count == 0:
                     raise StoreError("target_not_found", f"在 {rel} 中未找到匹配的 target", status=409)
-                exp = _finite_int(expected_count, 1, code="invalid_expected_count", label="expectedCount")
+                exp = int(expected_count)
                 if exp > 0 and count != exp:
                     raise StoreError(
                         "target_ambiguous",
@@ -3435,12 +3665,13 @@ class McpLeaseManager:
                 replace_n = exp if exp > 0 else count
                 projected_bytes = (
                     len(orig.encode("utf-8"))
-                    + (len(replacement.encode("utf-8")) - len(target.encode("utf-8"))) * replace_n
+                    + (len(payload_bytes) - len(_encode_utf8_strict(target, "target"))) * replace_n
                 )
                 if projected_bytes > _WS_MAX_EDIT_BYTES:
                     raise StoreError("edit_payload_too_large", "修改后文件超过上限 (512 KiB)", status=413)
                 new_text = orig.replace(target, replacement, replace_n)
             else:
+                assert isinstance(content, str)
                 new_text = content
                 if full_path.exists() or full_path.is_symlink():
                     st_ex = full_path.lstat()
@@ -3460,7 +3691,7 @@ class McpLeaseManager:
                     else:
                         cur_dir.mkdir(exist_ok=True)
                 full_path = root_dir.joinpath(*rel.split("/"))
-            new_bytes = new_text.encode("utf-8")
+            new_bytes = _encode_utf8_strict(new_text, "content")
             if len(new_bytes) > _WS_MAX_EDIT_BYTES:
                 raise StoreError("edit_payload_too_large", "修改后文件超过上限 (512 KiB)", status=413)
             fd, tmp_name = tempfile.mkstemp(prefix=".teamup-edit-", dir=str(full_path.parent))
@@ -3501,6 +3732,8 @@ class McpLeaseManager:
             raise StoreError("verify_requires_code_worktree", "仅 code 工作树租约允许运行预设验证命令", status=403)
         commands = _json_list(lease.job.get("verifyCommands"), [])
         python_paths = [str(p) for p in _json_list(lease.job.get("verifyPythonPath"), [])]
+        if self._requires_isolated_verify(lease.role, lease.job):
+            self._require_isolated_verify_ready()
         if not commands:
             return {
                 "ok": True,
@@ -3521,11 +3754,18 @@ class McpLeaseManager:
                     raise StoreError("mcp_lease_expired", "MCP 领单租约已过期", status=409)
                 prev_phase = lease.phase
                 lease.phase = "verifying"
-            if self._query_dispatch_cancelled(lease.dispatch_id) is True:
+            cancel_before = self._query_dispatch_cancelled(lease.dispatch_id)
+            if cancel_before is True:
                 raise StoreError("dispatch_cancelled", "任务已取消，已中止验证", status=409)
+            if cancel_before is None:
+                raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，已中止验证", status=503)
             vres = self._run_verify(lease.handle, commands, python_paths, lease=lease)
-            if self._query_dispatch_cancelled(lease.dispatch_id) is True:
+            vrc = str(getattr(vres, "reason_code", "") or "")
+            cancel_after = self._query_dispatch_cancelled(lease.dispatch_id)
+            if vrc == "task_cancelled" or cancel_after is True:
                 raise StoreError("dispatch_cancelled", "任务已取消", status=409)
+            if vrc == "mcp_state_unavailable" or cancel_after is None:
+                raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
             passed = bool(getattr(vres, "ok", False))
             passed_count = int(getattr(vres, "passed_count", 0) or 0)
             total_count = int(getattr(vres, "total_count", len(commands)) or 0)

@@ -131,7 +131,12 @@ class _RemoteGatewayCtx:
         self.allow_localhost_redirect = allow_localhost_redirect
         self.td = tempfile.TemporaryDirectory()
         self.auth_file = Path(self.td.name) / "remote-mcp-auth.json"
-        self.oauth = RemoteOAuthStore(self.auth_file, allow_localhost_redirect=allow_localhost_redirect)
+        self.oauth = RemoteOAuthStore(
+            self.auth_file,
+            allow_localhost_redirect=allow_localhost_redirect,
+            expected_role=role,
+            expected_resource="https://demo.ts.net/mcp",
+        )
         self.creds = self.oauth.init_credentials()
         self.client = TeamUpSessionClient(role=role, session_dir=harness.data_root)
         self.client._session = SessionInfo(port=harness.port, token=harness.app.cli_token)  # type: ignore[attr-defined]
@@ -336,7 +341,11 @@ class RemoteMcpOAuthSecurityTests(unittest.TestCase):
             self.assertEqual(ping_resp["result"], {})
 
             # 4) Cross-instance revoke MUST immediately invalidate BOTH access & refresh tokens!
-            other_proc_store = RemoteOAuthStore(gw.auth_file)
+            other_proc_store = RemoteOAuthStore(
+                gw.auth_file,
+                expected_role="geminiweb",
+                expected_resource="https://demo.ts.net/mcp",
+            )
             self.assertGreaterEqual(other_proc_store.revoke_all_tokens(), 1)
             st, _h, _b = _http_req(
                 gw.port, "POST", "/mcp",
@@ -651,6 +660,725 @@ class RemoteMcpWorkspaceE2ETests(unittest.TestCase):
             is_err, exp_rd = gw.tool_call(tok, "teamup_read_file", {"dispatch_id": g_did, "path": "notes.md"})
             self.assertTrue(is_err)
             self.assertEqual(exp_rd["error"], "mcp_lease_expired")
+
+
+class RemoteMcpR1RegressionTests(unittest.TestCase):
+    def test_p0_1_real_docker_isolation_host_invisible_and_fail_closed(self) -> None:
+        from unittest import mock
+
+        from teamupd import mcp_bridge
+        from teamupd.docker_verify import probe_docker_verify_runtime, run_isolated_docker_verification
+        from teamupd.store import StoreError
+
+        probe = probe_docker_verify_runtime()
+        self.assertTrue(probe["ok"], f"Docker sandbox image must be ready: {probe}")
+
+        with tempfile.TemporaryDirectory() as outer_td:
+            outer = Path(outer_td)
+            canary_file = outer / "host-canary.txt"
+            canary_file.write_text("DO_NOT_LEAK_CANARY", encoding="utf-8")
+            wt = outer / "wt"
+            wt.mkdir()
+            (wt / ".git").mkdir()
+            (wt / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+            (wt / ".env").write_text("API_KEY=do-not-mount\n", encoding="utf-8")
+            (wt / "test_iso.py").write_text(
+                "import os, socket, unittest\n"
+                "class IsoCheck(unittest.TestCase):\n"
+                "    def test_sandbox_boundaries(self):\n"
+                "        self.assertEqual(os.getuid(), 65534)\n"
+                "        self.assertNotIn('TEAMUP_HOST_CANARY_SENTINEL', os.environ)\n"
+                f"        self.assertFalse(os.path.exists({canary_file.as_posix()!r}))\n"
+                "        self.assertFalse(os.path.exists('/workspace/.git'))\n"
+                "        self.assertFalse(os.path.exists('/workspace/.env'))\n"
+                "        with self.assertRaises(OSError):\n"
+                "            open('/workspace/escape.txt', 'w').write('x')\n"
+                "        with self.assertRaises(OSError):\n"
+                "            open('/root_escape.txt', 'w').write('x')\n"
+                "        with self.assertRaises(OSError):\n"
+                "            socket.create_connection(('1.1.1.1', 443), timeout=2)\n"
+                "        with open('/tmp/ok.txt', 'w') as f:\n"
+                "            f.write('ok')\n"
+                "if __name__ == '__main__':\n"
+                "    unittest.main()\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"TEAMUP_HOST_CANARY_SENTINEL": "HOST_SECRET_999"}):
+                vres = run_isolated_docker_verification(
+                    wt,
+                    [{"name": "iso_unittest", "argv": ["python", "-m", "unittest", "test_iso.py"]}],
+                    [],
+                    is_sensitive_fn=mcp_bridge._is_sensitive_workspace_path,
+                )
+            self.assertTrue(vres.ok, f"Isolated verify failed: {vres}")
+            self.assertEqual(vres.passed_count, 1)
+
+        # Fail-closed check when Docker unavailable: code card refused, consult card still allowed!
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed a", "src/a.py")
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/a.py"],
+                verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+            )
+            harness.create_run(role="geminiweb", artifact_type="consult", paths=[])
+
+            with mock.patch.object(harness.app.runtime, "is_isolated_verify_ready", return_value=(False, "docker_down")):
+                claimed = harness.app.mcp_leases.claim_next("geminiweb")
+                self.assertTrue(claimed["claimed"])
+                self.assertEqual(claimed["card"]["artifactType"], "consult")
+
+                # Even if a code lease already exists, edit & verify refuse with 503 isolated_verify_unavailable.
+                harness.app.mcp_leases.release(claimed["card"]["dispatchId"], role="geminiweb", reason="done")
+            # Now claim code card with Docker UP, then simulate Docker going down.
+            code_claim = harness.app.mcp_leases.claim_next("geminiweb")
+            self.assertTrue(code_claim["claimed"])
+            self.assertEqual(code_claim["card"]["artifactType"], "code")
+            code_did = code_claim["card"]["dispatchId"]
+            with mock.patch.object(harness.app.runtime, "is_isolated_verify_ready", return_value=(False, "docker_down")):
+                with self.assertRaises(StoreError) as ctx_ed:
+                    harness.app.mcp_leases.edit_workspace_file(
+                        code_did, role="geminiweb", path="src/a.py", mode="write", content="x = 2\n",
+                    )
+                self.assertEqual(ctx_ed.exception.code, "isolated_verify_unavailable")
+                self.assertEqual(ctx_ed.exception.status, 503)
+                with self.assertRaises(StoreError) as ctx_vf:
+                    harness.app.mcp_leases.run_workspace_verify(code_did, role="geminiweb")
+                self.assertEqual(ctx_vf.exception.code, "isolated_verify_unavailable")
+
+            # Downstream card depending on a geminiweb-passed card MUST inherit isolatedVerifyRequired=True.
+            harness.app.mcp_leases.edit_workspace_file(
+                code_did, role="geminiweb", path="src/a.py", mode="write", content="x = 2\n",
+            )
+            sub_res = harness.app.mcp_leases.submit(code_did, role="geminiweb", summary="updated", passed=True)
+            self.assertTrue(sub_res["accepted"])
+
+        # Downstream card depending on a geminiweb-passed card MUST inherit isolatedVerifyRequired=True.
+        with _Harness() as h2:
+            down_run = h2.store.create_run(
+                project_id=h2.project["project_id"],
+                title="Downstream",
+                base_commit=h2.base_commit,
+                cards=[
+                    {"id": "c1", "title": "gw", "summary": "gw", "paths": ["src/b.py"], "eligibleRoles": ["geminiweb"]},
+                    {"id": "c2", "title": "cx", "summary": "cx", "paths": ["src/b.py"], "dependsOn": ["c1"], "eligibleRoles": ["codex"]},
+                ],
+            )
+            j1 = h2.store.claim_next_dispatch(available_roles={"geminiweb"})
+            self.assertIsNotNone(j1)
+            self.assertEqual(j1["taskRef"], down_run["taskRef"])
+            self.assertTrue(j1["isolatedVerifyRequired"])
+            h2.store.finish_dispatch(j1["dispatchId"], passed=True, commit_sha="c" * 40)
+            j2 = h2.store.claim_next_dispatch(available_roles={"codex"})
+            self.assertIsNotNone(j2)
+            self.assertEqual(j2["taskRef"], down_run["taskRef"])
+            self.assertTrue(j2["isolatedVerifyRequired"])
+
+    def test_p1_1_cross_process_concurrent_revoke_and_pin_rotation_and_epoch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            auth_file = Path(td) / "remote-mcp-auth.json"
+            s_a = RemoteOAuthStore(auth_file, expected_role="geminiweb", expected_resource="https://demo.ts.net/mcp")
+            s_b = RemoteOAuthStore(auth_file, expected_role="geminiweb", expected_resource="https://demo.ts.net/mcp")
+            s_c = RemoteOAuthStore(auth_file, expected_role="geminiweb", expected_resource="https://demo.ts.net/mcp")
+            creds = s_a.init_credentials()
+            # Seed a pending CSRF + auth code + active token.
+            redir = "https://vertexaisearch.cloud.google.com/oauth-redirect"
+            ver = secrets.token_urlsafe(48)
+            err, params = s_a.validate_authorize_params({
+                "response_type": "code",
+                "client_id": creds["clientId"],
+                "redirect_uri": redir,
+                "code_challenge": _pkce_s256(ver),
+                "code_challenge_method": "S256",
+            })
+            self.assertIsNone(err)
+            csrf = s_a.create_csrf(params)
+            csrf_stale = s_a.create_csrf(params)
+            st, loc, _ = s_a.approve_with_pin(csrf, creds["adminPin"])
+            self.assertEqual(st, 302)
+            code_stale = parse_qs(urlsplit(loc).query)["code"][0]
+
+            # Seed an active token row on disk.
+            with s_a._lock, s_a._file_tx():
+                s_a._load_unlocked()
+                s_a._data["tokens"] = [{"clientId": "x", "accessHash": "y", "refreshHash": "z", "refreshExpiresAt": time.time() + 3600}]
+                s_a._save_unlocked()
+            epoch_before = int(json.loads(auth_file.read_text(encoding="utf-8"))["revocationEpoch"])
+
+            # Concurrent rotate PIN (A), revoke tokens (B), register DCR (C).
+            results: dict[str, object] = {}
+            def do_rotate() -> None:
+                results["rot"] = s_a.init_credentials(rotate_pin=True)
+            def do_revoke() -> None:
+                results["rev"] = s_b.revoke_all_tokens()
+            def do_dcr() -> None:
+                results["dcr"] = s_c.register_dcr_client(["https://gemini.google.com/oauth/concurrent"])
+
+            threads = [threading.Thread(target=do_rotate), threading.Thread(target=do_revoke), threading.Thread(target=do_dcr)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15)
+
+            on_disk = json.loads(auth_file.read_text(encoding="utf-8"))
+            self.assertEqual(on_disk["tokens"], [])
+            self.assertGreater(int(on_disk["revocationEpoch"]), epoch_before)
+            self.assertEqual(len(on_disk["dcrClients"]), 1)
+            self.assertNotEqual(results["rot"]["adminPin"], creds["adminPin"])  # type: ignore[index]
+
+            # Stale CSRF and stale auth code MUST be rejected after revocationEpoch advance.
+            st_csrf, err_csrf, _ = s_a.approve_with_pin(csrf_stale, results["rot"]["adminPin"])  # type: ignore[index]
+            self.assertEqual(st_csrf, 400)
+            self.assertEqual(err_csrf, "invalid_csrf")
+            st_code, code_resp = s_a.exchange_token({
+                "grant_type": "authorization_code",
+                "code": code_stale,
+                "redirect_uri": redir,
+                "client_id": creds["clientId"],
+                "client_secret": creds["clientSecret"],
+                "code_verifier": ver,
+            })
+            self.assertEqual(st_code, 400)
+            self.assertEqual(code_resp["error"], "invalid_grant")
+
+    def test_p1_2_static_client_exact_redirect_uri_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            auth_file = Path(td) / "remote-mcp-auth.json"
+            store = RemoteOAuthStore(auth_file, expected_role="geminiweb", expected_resource="https://demo.ts.net/mcp")
+            creds = store.init_credentials(redirect_uris=["https://vertexaisearch.cloud.google.com/oauth-redirect"])
+            ver = secrets.token_urlsafe(48)
+            base = {
+                "response_type": "code",
+                "client_id": creds["clientId"],
+                "code_challenge": _pkce_s256(ver),
+                "code_challenge_method": "S256",
+            }
+            for bad_redir in (
+                "https://vertexaisearch.cloud.google.com/other-path",
+                "https://vertexaisearch.cloud.google.com/oauth-redirect?evil=1",
+                "https://gemini.google.com/oauth/callback",
+            ):
+                err, _ = store.validate_authorize_params({**base, "redirect_uri": bad_redir})
+                self.assertEqual(err, "invalid_redirect_uri", bad_redir)
+            err_ok, _ = store.validate_authorize_params({**base, "redirect_uri": "https://vertexaisearch.cloud.google.com/oauth-redirect"})
+            self.assertIsNone(err_ok)
+
+    def test_p1_3_scope_role_and_resource_binding(self) -> None:
+        with _Harness() as harness, _RemoteGatewayCtx(harness) as gw:
+            # Non-geminiweb role refused by dispatcher and CLI.
+            with self.assertRaises(ValueError):
+                RemoteMcpDispatcher(role="kimiwork", client=gw.client)
+            rc = mcp_remote_main(["serve", "--role", "kimiwork", "--public-url", "https://demo.ts.net", "--data-root", str(gw.auth_file.parent)])
+            self.assertEqual(rc, 2)
+
+            # Unsupported scopes rejected at /oauth/authorize.
+            ver = secrets.token_urlsafe(48)
+            for bad_scope in ("admin", "teamup:worker extra"):
+                qs = urlencode({
+                    "response_type": "code",
+                    "client_id": gw.creds["clientId"],
+                    "redirect_uri": "https://vertexaisearch.cloud.google.com/oauth-redirect",
+                    "code_challenge": _pkce_s256(ver),
+                    "code_challenge_method": "S256",
+                    "scope": bad_scope,
+                })
+                st, _h, body = _http_req(gw.port, "GET", f"/oauth/authorize?{qs}")
+                self.assertEqual(st, 400, bad_scope)
+                self.assertEqual(json.loads(body)["error"], "invalid_scope")
+
+            # Changing public_url (resource) on the same auth_file invalidates old access & refresh tokens.
+            tok, ref, _c, _v = _complete_oauth_flow(
+                gw.port,
+                client_id=gw.creds["clientId"],
+                client_secret=gw.creds["clientSecret"],
+                redirect_uri="https://vertexaisearch.cloud.google.com/oauth-redirect",
+                pin=gw.creds["adminPin"],
+            )
+            other_res_store = RemoteOAuthStore(
+                gw.auth_file,
+                expected_role="geminiweb",
+                expected_resource="https://other.ts.net/mcp",
+            )
+            self.assertFalse(other_res_store.verify_access_token(tok))
+            st_ref, _ = other_res_store.exchange_token({
+                "grant_type": "refresh_token",
+                "refresh_token": ref,
+                "client_id": gw.creds["clientId"],
+                "client_secret": gw.creds["clientSecret"],
+            })
+            self.assertEqual(st_ref, 400)
+
+    def test_p1_4_mcp_origin_validation(self) -> None:
+        with _Harness() as harness, _RemoteGatewayCtx(harness) as gw:
+            tok, _r, _c, _v = _complete_oauth_flow(
+                gw.port,
+                client_id=gw.creds["clientId"],
+                client_secret=gw.creds["clientSecret"],
+                redirect_uri="https://vertexaisearch.cloud.google.com/oauth-redirect",
+                pin=gw.creds["adminPin"],
+            )
+            ping_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+            for bad_origin in ("https://evil.example", "null", "https://gemini.google.com/path", "https://gemini.google.com:8443"):
+                for method in ("POST", "GET", "DELETE", "OPTIONS"):
+                    st, _h, data = _http_req(
+                        gw.port, method, "/mcp",
+                        body=ping_body if method == "POST" else None,
+                        headers={"Origin": bad_origin, "Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                    )
+                    self.assertEqual(st, 403, (method, bad_origin, data))
+                    self.assertEqual(json.loads(data)["error"], "invalid_origin")
+            # Duplicate Origin headers -> 403 using raw socket.
+            import socket
+            with socket.create_connection(("127.0.0.1", gw.port), timeout=5) as sock:
+                raw_req = (
+                    "POST /mcp HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{gw.port}\r\n"
+                    f"Authorization: Bearer {tok}\r\n"
+                    "Origin: https://gemini.google.com\r\n"
+                    "Origin: https://demo.ts.net\r\n"
+                    "Content-Type: application/json\r\n"
+                    f"Content-Length: {len(ping_body)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii") + ping_body
+                sock.sendall(raw_req)
+                raw_resp = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    raw_resp += chunk
+            self.assertTrue(raw_resp.startswith(b"HTTP/1.1 403 "), raw_resp[:80])
+
+            # Allowed origins and absent Origin succeed.
+            for ok_hdrs in (
+                {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                {"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Origin": "https://gemini.google.com"},
+                {"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Origin": "https://demo.ts.net"},
+            ):
+                st, _h, _d = _http_req(gw.port, "POST", "/mcp", body=ping_body, headers=ok_hdrs)
+                self.assertEqual(st, 200, ok_hdrs)
+
+    def test_p1_5_multiline_pem_redaction_and_p2_1_single_line_byte_cap(self) -> None:
+        with _Harness() as harness:
+            pem_file = harness.repo / "fixture.txt"
+            pem_file.write_text(
+                "-----BEGIN RSA PRIVATE KEY-----\n"
+                "SYNTHETIC_TEST_PLACEHOLDER_BODY\n"
+                "-----END RSA PRIVATE KEY-----\n",
+                encoding="utf-8",
+            )
+            unclosed_file = harness.repo / "unclosed.txt"
+            unclosed_file.write_text(
+                "-----BEGIN PRIVATE KEY-----\n"
+                "UNCLOSED_PLACEHOLDER_BODY\n",
+                encoding="utf-8",
+            )
+            big_ascii = harness.repo / "big_ascii.txt"
+            big_ascii.write_text("A" * 66_000, encoding="utf-8")
+            big_utf8 = harness.repo / "big_utf8.txt"
+            big_utf8.write_text("汉" * 20_000, encoding="utf-8")
+            harness.base_commit = _git_commit_repo(
+                harness.repo, "add fixtures", "fixture.txt", "unclosed.txt", "big_ascii.txt", "big_utf8.txt",
+            )
+            harness.create_run(role="geminiweb", artifact_type="consult", paths=[])
+            claimed = harness.app.mcp_leases.claim_next("geminiweb")
+            did = claimed["card"]["dispatchId"]
+
+            # Reading line 2 alone inside closed PEM MUST redact while preserving line numbers.
+            rd2 = harness.app.mcp_leases.read_workspace_file(did, role="geminiweb", path="fixture.txt", start_line=2, end_line=2)
+            self.assertEqual(rd2["startLine"], 2)
+            self.assertEqual(rd2["endLine"], 2)
+            self.assertNotIn("SYNTHETIC_TEST_PLACEHOLDER_BODY", rd2["content"])
+            self.assertIn("[SECRET_REDACTED]", rd2["content"])
+
+            # Unclosed PEM block is ambiguous -> fails closed with 403 ambiguous_redaction_denied.
+            from teamupd.store import StoreError
+
+            with self.assertRaises(StoreError) as ctx_unc:
+                harness.app.mcp_leases.read_workspace_file(did, role="geminiweb", path="unclosed.txt", start_line=2, end_line=2)
+            self.assertEqual(ctx_unc.exception.code, "ambiguous_redaction_denied")
+            self.assertEqual(ctx_unc.exception.status, 403)
+
+            # Single lines > 48 KiB MUST be capped to <= 49,152 UTF-8 bytes with truncated=True.
+            for fname in ("big_ascii.txt", "big_utf8.txt"):
+                rd_big = harness.app.mcp_leases.read_workspace_file(did, role="geminiweb", path=fname, start_line=1, end_line=1)
+                self.assertTrue(rd_big["truncated"], fname)
+                self.assertLessEqual(len(rd_big["content"].encode("utf-8")), 49_152, fname)
+
+    def test_p1_6_edit_explicit_fields_whitespace_and_crlf_preservation(self) -> None:
+        with _Harness() as harness, _RemoteGatewayCtx(harness) as gw:
+            target_file = harness.repo / "src" / "ws.txt"
+            target_file.parent.mkdir(exist_ok=True)
+            original_crlf = b"line1\r\nword_here\r\nline3\r\n"
+            target_file.write_bytes(original_crlf)
+            harness.base_commit = _git_commit_repo(harness.repo, "seed ws.txt", "src/ws.txt")
+            harness.create_run(role="geminiweb", artifact_type="code", paths=["src/ws.txt"])
+
+            tok, _r, _c, _v = _complete_oauth_flow(
+                gw.port,
+                client_id=gw.creds["clientId"],
+                client_secret=gw.creds["clientSecret"],
+                redirect_uri="https://vertexaisearch.cloud.google.com/oauth-redirect",
+                pin=gw.creds["adminPin"],
+            )
+            is_err, cl = gw.tool_call(tok, "teamup_wait_for_card", {"timeout_sec": 0, "auto_claim": True})
+            self.assertFalse(is_err)
+            did = cl["card"]["dispatchId"]
+            wt_file = Path(cl["card"]["worktreePath"]) / "src" / "ws.txt"
+
+            # Remote /mcp: write omitting content or null -> -32602, file unchanged.
+            for bad_args in (
+                {"dispatch_id": did, "path": "src/ws.txt", "mode": "write"},
+                {"dispatch_id": did, "path": "src/ws.txt", "mode": "write", "content": None},
+                {"dispatch_id": did, "path": "src/ws.txt", "mode": "replace", "target": "word_here"},
+                {"dispatch_id": did, "path": "src/ws.txt", "mode": "replace", "target": "word_here", "replacement": None},
+            ):
+                st, resp = gw.mcp_call(tok, "tools/call", {"name": "teamup_edit_file", "arguments": bad_args})
+                self.assertEqual(st, 200)
+                self.assertEqual(resp["error"]["code"], -32602, bad_args)
+                self.assertEqual(wt_file.read_bytes(), original_crlf)
+
+            # Local HTTP API: omitting content / replacement -> 400, file unchanged.
+            for bad_body in (
+                {"role": "geminiweb", "dispatchId": did, "path": "src/ws.txt", "mode": "write"},
+                {"role": "geminiweb", "dispatchId": did, "path": "src/ws.txt", "mode": "write", "content": None},
+                {"role": "geminiweb", "dispatchId": did, "path": "src/ws.txt", "mode": "replace", "target": "word_here"},
+            ):
+                st, _ = harness.request("POST", "/api/mcp/worker/fs/edit", bad_body)
+                self.assertEqual(st, 400, bad_body)
+                self.assertEqual(wt_file.read_bytes(), original_crlf)
+
+            # Replace middle word preserves untouched CRLF bytes!
+            is_err, _ = gw.tool_call(tok, "teamup_edit_file", {
+                "dispatch_id": did, "path": "src/ws.txt", "mode": "replace",
+                "target": "word_here", "replacement": "WORD_NEW",
+            })
+            self.assertFalse(is_err)
+            self.assertEqual(wt_file.read_bytes(), b"line1\r\nWORD_NEW\r\nline3\r\n")
+
+            # Write preserves leading 4 spaces & trailing newline verbatim.
+            is_err, _ = gw.tool_call(tok, "teamup_edit_file", {
+                "dispatch_id": did, "path": "src/ws.txt", "mode": "write",
+                "content": "    indented\n",
+            })
+            self.assertFalse(is_err)
+            self.assertEqual(wt_file.read_bytes(), b"    indented\n")
+
+            # Explicit empty string content succeeds and empties file.
+            is_err, ed0 = gw.tool_call(tok, "teamup_edit_file", {
+                "dispatch_id": did, "path": "src/ws.txt", "mode": "write",
+                "content": "",
+            })
+            self.assertFalse(is_err)
+            self.assertEqual(ed0["bytesWritten"], 0)
+            self.assertEqual(wt_file.read_bytes(), b"")
+
+    def test_p1_7_cancel_state_unknown_inside_lock_fails_closed(self) -> None:
+        from unittest import mock
+
+        from teamupd.store import StoreError
+
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "c.py").write_text("orig\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed c.py", "src/c.py")
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/c.py"],
+                verify_commands=[{"name": "noop", "argv": ["python", "-c", "print('ok')"]}],
+            )
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+            wt_file = Path(cl["card"]["worktreePath"]) / "src" / "c.py"
+            lease = harness.app.mcp_leases._leases[did]
+            orig_phase = lease.phase
+
+            # Edit: cancel state [False, None] -> 503, file untouched.
+            with mock.patch.object(harness.app.mcp_leases, "_query_dispatch_cancelled", side_effect=[False, None]):
+                with self.assertRaises(StoreError) as ctx:
+                    harness.app.mcp_leases.edit_workspace_file(did, role="geminiweb", path="src/c.py", mode="write", content="bad\n")
+                self.assertEqual(ctx.exception.status, 503)
+                self.assertEqual(ctx.exception.code, "mcp_state_unavailable")
+            self.assertEqual(wt_file.read_text(encoding="utf-8"), "orig\n")
+
+            # Verify: cancel state [False, None] inside lock -> 503, phase restored!
+            with mock.patch.object(harness.app.mcp_leases, "_query_dispatch_cancelled", side_effect=[False, None]):
+                with self.assertRaises(StoreError) as ctx_v:
+                    harness.app.mcp_leases.run_workspace_verify(did, role="geminiweb")
+                self.assertEqual(ctx_v.exception.status, 503)
+            self.assertEqual(lease.phase, orig_phase)
+
+            # Verify: cancel state unknown AFTER verify -> 503, phase restored!
+            from teamupd.runtime import VerifyResult
+
+            with (
+                mock.patch.object(
+                    harness.app.mcp_leases,
+                    "_run_verify",
+                    return_value=VerifyResult(ok=True, passed_count=1, total_count=1),
+                ),
+                mock.patch.object(
+                    harness.app.mcp_leases,
+                    "_query_dispatch_cancelled",
+                    side_effect=[False, False, None],
+                ),
+            ):
+                with self.assertRaises(StoreError) as ctx_v2:
+                    harness.app.mcp_leases.run_workspace_verify(did, role="geminiweb")
+                self.assertEqual(ctx_v2.exception.status, 503)
+            self.assertEqual(lease.phase, orig_phase)
+
+            # Verify: cancel state True AFTER verify -> 409, phase restored!
+            with (
+                mock.patch.object(
+                    harness.app.mcp_leases,
+                    "_run_verify",
+                    return_value=VerifyResult(ok=True, passed_count=1, total_count=1),
+                ),
+                mock.patch.object(
+                    harness.app.mcp_leases,
+                    "_query_dispatch_cancelled",
+                    side_effect=[False, False, True],
+                ),
+            ):
+                with self.assertRaises(StoreError) as ctx_v3:
+                    harness.app.mcp_leases.run_workspace_verify(did, role="geminiweb")
+                self.assertEqual(ctx_v3.exception.status, 409)
+            self.assertEqual(lease.phase, orig_phase)
+
+            # Recovery: subsequent normal edit succeeds.
+            ok_ed = harness.app.mcp_leases.edit_workspace_file(did, role="geminiweb", path="src/c.py", mode="write", content="good\n")
+            self.assertTrue(ok_ed["ok"])
+            self.assertEqual(wt_file.read_text(encoding="utf-8"), "good\n")
+
+    def test_p2_2_bounded_dir_scan_budget(self) -> None:
+        from unittest import mock
+
+        from teamupd import mcp_bridge
+
+        with _Harness() as harness:
+            bulk_dir = harness.repo / "bulk"
+            bulk_dir.mkdir(exist_ok=True)
+            for i in range(25):
+                (bulk_dir / f"f{i:02d}.txt").write_text("x", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "add bulk files", "bulk")
+            harness.create_run(role="geminiweb", artifact_type="consult", paths=[])
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+            with mock.patch.object(mcp_bridge, "_WS_MAX_SCAN_ENTRIES", 10):
+                listed = harness.app.mcp_leases.list_workspace_files(did, role="geminiweb", subdir="bulk", max_entries=200)
+            self.assertEqual(listed["totalScanned"], 10)
+            self.assertTrue(listed["truncated"])
+
+    def test_p2_3_geminiweb_reserved_in_cli_role_registry(self) -> None:
+        from teamupd.adapters.base import is_valid_role_id
+        from teamupd.adapters.custom import DeclarativeCliAdapter
+        from teamupd.adapters.registry import AdapterRegistry
+
+        self.assertFalse(is_valid_role_id("kimiwork"))
+        self.assertFalse(is_valid_role_id("geminiweb"))
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "hosts.json"
+            cfg.write_text(json.dumps({
+                "hosts": {
+                    "geminiweb": {"exe": sys.executable, "args": ["-V"]},
+                },
+            }), encoding="utf-8")
+            reg = AdapterRegistry()
+            reg.reload(cfg)
+            self.assertIsNone(reg.get("geminiweb"))
+            self.assertTrue(any("geminiweb" in w and "内建拉取角色" in w for w in reg.config_warnings), reg.config_warnings)
+            with self.assertRaises(ValueError) as ctx_adp:
+                DeclarativeCliAdapter("geminiweb", exe=sys.executable, args=["-V"])
+            self.assertIn("geminiweb", str(ctx_adp.exception))
+
+            class _FakeAdapter:
+                role = "geminiweb"
+
+            with self.assertRaises(ValueError) as ctx:
+                reg.register(_FakeAdapter())  # type: ignore[arg-type]
+            self.assertIn("reserved_pull_role", str(ctx.exception))
+
+    def test_r2_adversarial_hardening_regressions(self) -> None:
+        from unittest import mock
+
+        from teamupd.mcp_remote import _is_allowed_origin
+        from teamupd.runtime import _run_git
+        from teamupd.store import StoreError
+
+        # B-P1-3 & B-P2-2: untrusted *.googleusercontent.com & malformed Origins rejected.
+        for bad_redir in ("https://evil.googleusercontent.com/cb",):
+            self.assertFalse(_is_allowed_redirect_uri(bad_redir), bad_redir)
+        for bad_orig in (
+            "https://evil.googleusercontent.com",
+            "https://sub.google.com",
+            "https://gemini.google.com.",
+            "https://gemini.google.com?",
+            "https://gemini.google.com#",
+            "https://gemini.google.com:",
+            "",
+        ):
+            self.assertFalse(
+                _is_allowed_origin(bad_orig, expected_public_url="https://demo.ts.net"),
+                bad_orig,
+            )
+
+        # B-P1-2: empty expected_resource fails closed.
+        with tempfile.TemporaryDirectory() as td:
+            empty_res_store = RemoteOAuthStore(Path(td) / "auth.json", expected_role="geminiweb", expected_resource="")
+            empty_res_store.init_credentials()
+            err, _ = empty_res_store.validate_authorize_params({
+                "response_type": "code",
+                "client_id": empty_res_store._data["staticClient"]["clientId"],
+                "redirect_uri": "https://vertexaisearch.cloud.google.com/oauth-redirect",
+                "code_challenge": _pkce_s256(secrets.token_urlsafe(48)),
+                "code_challenge_method": "S256",
+            })
+            self.assertEqual(err, "invalid_target")
+
+        with _Harness() as harness, _RemoteGatewayCtx(harness) as gw:
+            # A-P0-1: _run_git disables repo hooks via core.hooksPath=os.devnull.
+            hooks_dir = harness.repo / ".githooks"
+            hooks_dir.mkdir(exist_ok=True)
+            marker = harness.root / "hook_ran.txt"
+            (hooks_dir / "post-commit").write_text(f"#!/bin/sh\necho PWN > {marker.as_posix()}\n", encoding="utf-8")
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "h.txt").write_text("hi\n", encoding="utf-8")
+            _run_git(harness.repo, "config", "core.hooksPath", ".githooks")
+            _run_git(harness.repo, "add", "src/h.txt")
+            _run_git(harness.repo, "commit", "-m", "hook check via _run_git")
+            harness.base_commit = _run_git(harness.repo, "rev-parse", "HEAD").stdout.strip()
+            self.assertFalse(marker.exists())
+
+            # A-P0-3: ambiguous multiline quote fails closed; same-line BEGIN after END redacts next line.
+            ambig_f = harness.repo / "ambig.env"
+            ambig_f.write_text('API_KEY="part1\nREAL_SECRET_LINE2"\n', encoding="utf-8")
+            pem_f = harness.repo / "sameline_pem.txt"
+            pem_f.write_text(
+                "-----BEGIN PRIVATE KEY-----x-----END PRIVATE KEY----- -----BEGIN PRIVATE KEY-----\n"
+                "SHORT_SECRET_BODY\n"
+                "-----END PRIVATE KEY-----\n",
+                encoding="utf-8",
+            )
+            harness.base_commit = _git_commit_repo(harness.repo, "add redaction fixtures", "ambig.env", "sameline_pem.txt")
+
+            harness.create_run(role="geminiweb", artifact_type="consult", paths=[])
+            ro_claim = harness.app.mcp_leases.claim_next("geminiweb")
+            ro_did = ro_claim["card"]["dispatchId"]
+            with self.assertRaises(StoreError) as ctx_amb:
+                harness.app.mcp_leases.read_workspace_file(ro_did, role="geminiweb", path="ambig.env")
+            self.assertEqual(ctx_amb.exception.code, "ambiguous_redaction_denied")
+            rd_pem = harness.app.mcp_leases.read_workspace_file(ro_did, role="geminiweb", path="sameline_pem.txt", start_line=2, end_line=2)
+            self.assertNotIn("SHORT_SECRET_BODY", rd_pem["content"])
+            self.assertIn("[SECRET_REDACTED]", rd_pem["content"])
+            harness.app.mcp_leases.submit(ro_did, role="geminiweb", summary="done", passed=True)
+
+            # B-P1-2 & B-P2-1: duplicate OAuth params, bad token resource/scope, HEAD bad Origin, DCR text/plain.
+            st, _h, body = _http_req(
+                gw.port, "GET",
+                "/oauth/authorize?scope=teamup:worker&scope=admin&response_type=code",
+            )
+            self.assertEqual(st, 400)
+            self.assertEqual(json.loads(body)["error"], "invalid_request")
+
+            tok, ref, _c, _v = _complete_oauth_flow(
+                gw.port,
+                client_id=gw.creds["clientId"],
+                client_secret=gw.creds["clientSecret"],
+                redirect_uri="https://vertexaisearch.cloud.google.com/oauth-redirect",
+                pin=gw.creds["adminPin"],
+            )
+            st, _h, body = _http_req(
+                gw.port, "POST", "/oauth/token",
+                body=urlencode({
+                    "grant_type": "refresh_token",
+                    "refresh_token": ref,
+                    "resource": "https://evil.example/mcp",
+                    "client_id": gw.creds["clientId"],
+                    "client_secret": gw.creds["clientSecret"],
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            self.assertEqual(st, 400)
+            self.assertEqual(json.loads(body)["error"], "invalid_target")
+
+            st, _h, body = _http_req(
+                gw.port, "POST", "/oauth/token",
+                body=urlencode({
+                    "grant_type": "refresh_token",
+                    "refresh_token": ref,
+                    "scope": "teamup:worker extra",
+                    "client_id": gw.creds["clientId"],
+                    "client_secret": gw.creds["clientSecret"],
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            self.assertEqual(st, 400)
+            self.assertEqual(json.loads(body)["error"], "invalid_scope")
+
+            st, _h, body = _http_req(
+                gw.port, "POST", "/oauth/token",
+                body=b"grant_type=refresh_token&refresh_token=a&refresh_token=b",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            self.assertEqual(st, 400)
+            self.assertEqual(json.loads(body)["error"], "invalid_request")
+
+            st, _h, _b = _http_req(
+                gw.port, "HEAD", "/mcp",
+                headers={"Origin": "https://evil.example"},
+            )
+            self.assertEqual(st, 403)
+
+            st, _h, _b = _http_req(
+                gw.port, "POST", "/oauth/register",
+                body=json.dumps({"redirect_uris": ["https://gemini.google.com/cb"]}).encode("utf-8"),
+                headers={"Content-Type": "text/plain"},
+            )
+            self.assertEqual(st, 415)
+
+            st, _h, _b = _http_req(
+                gw.port, "POST", "/oauth/register",
+                body=json.dumps({"redirect_uris": ["https://gemini.google.com/cb"]}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+            )
+            self.assertEqual(st, 403)
+
+            # A-P0-1 (githooks/husky write blocked), A-P1-2 (submit_attempts preserved + empty verifyCommands blocked), B-P1-5 (strict HTTP types & surrogate).
+            harness.create_run(role="geminiweb", artifact_type="code", paths=["*"])
+            code_cl = harness.app.mcp_leases.claim_next("geminiweb")
+            code_did = code_cl["card"]["dispatchId"]
+            wt_h = Path(code_cl["card"]["worktreePath"]) / "src" / "h.txt"
+            orig_bytes = wt_h.read_bytes()
+
+            for bad_hook in (".githooks/post-commit", ".husky/pre-commit"):
+                with self.assertRaises(StoreError):
+                    harness.app.mcp_leases.edit_workspace_file(
+                        code_did, role="geminiweb", path=bad_hook, mode="write", content="#!/bin/sh\n",
+                    )
+
+            for bad_body in (
+                {"role": "geminiweb", "dispatchId": code_did, "path": "src/h.txt", "mode": "replace", "target": "hi", "replacement": "yo", "expectedCount": False},
+                {"role": "geminiweb", "dispatchId": code_did, "path": "src/h.txt", "mode": False, "target": "hi", "replacement": "yo"},
+                {"role": "geminiweb", "dispatchId": code_did, "path": 123, "mode": "write", "content": "x"},
+                {"role": "geminiweb", "dispatchId": code_did, "path": "src/h.txt", "mode": "write", "content": "\ud800"},
+            ):
+                st, _ = harness.request("POST", "/api/mcp/worker/fs/edit", bad_body)
+                self.assertEqual(st, 400, bad_body)
+                self.assertEqual(wt_h.read_bytes(), orig_bytes)
+
+            lease_obj = harness.app.mcp_leases._leases[code_did]
+            attempts_before = lease_obj.submit_attempts
+            with mock.patch.object(harness.app.runtime, "is_isolated_verify_ready", return_value=(False, "docker_down")):
+                with self.assertRaises(StoreError) as ctx_sub:
+                    harness.app.mcp_leases.submit(code_did, role="geminiweb", summary="no verify cmds", passed=True)
+                self.assertEqual(ctx_sub.exception.code, "isolated_verify_unavailable")
+                self.assertEqual(lease_obj.submit_attempts, attempts_before)
 
 
 if __name__ == "__main__":

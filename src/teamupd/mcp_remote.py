@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -50,9 +51,15 @@ from .mcp_worker import (
 DEFAULT_REMOTE_HOST = "127.0.0.1"
 DEFAULT_REMOTE_PORT = 8767
 DEFAULT_REMOTE_ROLE = "geminiweb"
+ALLOWED_REMOTE_ROLES = frozenset((DEFAULT_REMOTE_ROLE,))
 AUTH_STORE_FILENAME = "remote-mcp-auth.json"
 AUTH_STORE_SCHEMA = "teamup.remote_mcp_auth.v1"
 SCOPE_WORKER = "teamup:worker"
+SUPPORTED_SCOPES = frozenset((SCOPE_WORKER,))
+DEFAULT_STATIC_REDIRECT_URIS = (
+    "https://gemini.google.com/oauth/callback",
+    "https://vertexaisearch.cloud.google.com/oauth-redirect",
+)
 SERVER_NAME = "teamup-remote-mcp"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
@@ -79,7 +86,7 @@ _GOOGLE_EXACT_HOSTS = frozenset((
     "oauth.googleusercontent.com",
     "accounts.google.com",
 ))
-_GOOGLE_HOST_SUFFIXES = (".google.com", ".googleusercontent.com")
+_GOOGLE_HOST_SUFFIXES = (".google.com",)
 _DNS_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
 _PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
 _SAFE_STATE_MAX_LEN = 1024
@@ -202,6 +209,66 @@ def _is_allowed_redirect_uri(uri: str, *, allow_localhost: bool = False) -> bool
     return any(host.endswith(suffix) and len(host) > len(suffix) for suffix in _GOOGLE_HOST_SUFFIXES)
 
 
+def _is_valid_scope(raw_scope: str) -> tuple[bool, str]:
+    text = str(raw_scope or "").strip()
+    if not text:
+        return True, SCOPE_WORKER
+    if len(text) > 200:
+        return False, ""
+    tokens = [tok for tok in text.split() if tok]
+    if not tokens or any(tok not in SUPPORTED_SCOPES for tok in tokens):
+        return False, ""
+    dedup = list(dict.fromkeys(tokens))
+    return True, " ".join(dedup)
+
+
+def _normalize_origin(raw_origin: str) -> tuple[str, str, int | None] | None:
+    if not isinstance(raw_origin, str) or not raw_origin or len(raw_origin) > 512:
+        return None
+    if raw_origin.lower() == "null":
+        return None
+    if re.search(r'[\x00-\x1f\x7f\s\\"?#]', raw_origin):
+        return None
+    try:
+        parsed = urlsplit(raw_origin)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.path != "" or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        return None
+    if "%" in (parsed.netloc or "") or (parsed.netloc or "").endswith(":"):
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    raw_host = (parsed.hostname or "").strip().lower()
+    if not raw_host or raw_host.endswith("."):
+        return None
+    return scheme, raw_host, port
+
+
+def _is_allowed_origin(origin_header: str, *, expected_public_url: str, allow_localhost: bool = False) -> bool:
+    norm = _normalize_origin(origin_header)
+    if norm is None:
+        return False
+    scheme, host, port = norm
+    pub = urlsplit(expected_public_url)
+    pub_scheme = pub.scheme.lower()
+    pub_host = (pub.hostname or "").strip().lower()
+    pub_port = pub.port
+    eff_port = port if port is not None else (443 if scheme == "https" else 80)
+    eff_pub_port = pub_port if pub_port is not None else (443 if pub_scheme == "https" else 80)
+    if scheme == pub_scheme and host == pub_host and eff_port == eff_pub_port:
+        return True
+    if scheme == "http":
+        return bool(allow_localhost and _is_loopback_host(host))
+    if scheme != "https" or eff_port != 443:
+        return False
+    if not _DNS_HOSTNAME_RE.fullmatch(host):
+        return False
+    return host in _GOOGLE_EXACT_HOSTS
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
@@ -214,7 +281,18 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             os.chmod(tmp_name, 0o600)
         except OSError:
             pass
-        os.replace(tmp_name, path)
+        last_err: Exception | None = None
+        for attempt in range(25):
+            try:
+                os.replace(tmp_name, path)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                if attempt < 24:
+                    time.sleep(0.02)
+        if last_err is not None:
+            raise last_err
     except BaseException:
         try:
             os.unlink(tmp_name)
@@ -294,9 +372,9 @@ def remote_tool_definitions(role: str) -> list[dict[str, Any]]:
                     "dispatch_id": {"type": "string", "description": "当前持有租约的 dispatch_id。"},
                     "path": {"type": "string", "description": "相对工作区的文件路径（须在 card.paths 批准范围内）。"},
                     "mode": {"type": "string", "enum": ["replace", "write"], "default": "replace"},
-                    "target": {"type": "string", "default": "", "description": "replace 模式必需：要匹配的精确原文本。"},
-                    "replacement": {"type": "string", "default": "", "description": "replace 模式替换后的新文本。"},
-                    "content": {"type": "string", "default": "", "description": "write 模式的完整 UTF-8 文件内容。"},
+                    "target": {"type": "string", "description": "replace 模式必需：要匹配的精确原文本（不裁剪空白）。"},
+                    "replacement": {"type": "string", "description": "replace 模式必需：替换后的新文本（可为空串，不裁剪空白）。"},
+                    "content": {"type": "string", "description": "write 模式必需：完整 UTF-8 文件内容（可为空串，不裁剪空白）。"},
                     "expected_count": {"type": "integer", "minimum": 0, "default": 1, "description": "replace 模式预期命中次数（默认 1，0 表示全部替换）。"},
                 },
                 "required": ["dispatch_id", "path"],
@@ -329,6 +407,9 @@ class _AuthCodeRecord:
     redirect_uri: str
     code_challenge: str
     scope: str
+    role: str
+    resource: str
+    revocation_epoch: int
     expires_at: float
 
 
@@ -339,27 +420,107 @@ class _CsrfRecord:
     code_challenge: str
     state: str
     scope: str
+    role: str
+    resource: str
+    revocation_epoch: int
     expires_at: float
 
 
 class RemoteOAuthStore:
-    """Thread-safe OAuth 2.0 + PKCE state backed by hashed credentials in remote-mcp-auth.json."""
+    """Thread- and process-safe OAuth 2.0 + PKCE state backed by remote-mcp-auth.json."""
 
-    def __init__(self, auth_file: Path, *, allow_localhost_redirect: bool = False) -> None:
+    def __init__(
+        self,
+        auth_file: Path,
+        *,
+        allow_localhost_redirect: bool = False,
+        expected_role: str = DEFAULT_REMOTE_ROLE,
+        expected_resource: str = "",
+    ) -> None:
         self.auth_file = Path(auth_file)
+        self.lock_file = self.auth_file.with_suffix(self.auth_file.suffix + ".lock")
         self.allow_localhost_redirect = bool(allow_localhost_redirect)
+        self.expected_role = str(expected_role or DEFAULT_REMOTE_ROLE).strip().lower()
+        self.expected_resource = str(expected_resource or "").strip().rstrip("/")
         self._lock = threading.RLock()
         self._data: dict[str, Any] = {}
         self._auth_codes: dict[str, _AuthCodeRecord] = {}
         self._csrf: dict[str, _CsrfRecord] = {}
         self._pin_failures: list[float] = []
+        self._pin_inflight: int = 0
         self._pin_locked_until: float = 0.0
         self._dcr_requests: list[float] = []
         self._load_unlocked()
 
+    @contextmanager
+    def _file_tx(self, timeout_sec: float = 10.0):
+        """Serialize cross-process read-modify-write transactions with an OS advisory lock."""
+        self.lock_file.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        handle = open(self.lock_file, "a+b")
+        locked = False
+        try:
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        handle.seek(0)
+                        if handle.read(1) == b"":
+                            handle.write(b"\x00")
+                            handle.flush()
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"Timed out acquiring lock for {self.auth_file}")
+                    time.sleep(0.02)
+            yield
+        finally:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+    def _current_epoch_unlocked(self) -> int:
+        raw = self._data.get("revocationEpoch", 1)
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            val = 1
+        return max(1, val)
+
+    def _bump_version_unlocked(self) -> None:
+        raw = self._data.get("version", 0)
+        try:
+            ver = int(raw)
+        except (TypeError, ValueError):
+            ver = 0
+        self._data["version"] = ver + 1
+        self._data["revocationEpoch"] = self._current_epoch_unlocked()
+
     def _load_unlocked(self) -> None:
         last_err: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(25):
             try:
                 text = self.auth_file.read_text(encoding="utf-8")
             except FileNotFoundError:
@@ -367,7 +528,7 @@ class RemoteOAuthStore:
                 return
             except PermissionError as exc:
                 last_err = exc
-                if attempt < 2:
+                if attempt < 24:
                     time.sleep(0.02)
                     continue
                 raise RuntimeError(f"Unable to read {self.auth_file}: {exc}") from exc
@@ -383,59 +544,95 @@ class RemoteOAuthStore:
             raise RuntimeError(f"Unable to read {self.auth_file}: {last_err}") from last_err
 
     def _save_unlocked(self) -> None:
+        self._bump_version_unlocked()
         _atomic_write_json(self.auth_file, self._data)
 
     def is_initialized(self) -> bool:
         with self._lock:
             self._load_unlocked()
             sc = self._data.get("staticClient")
-            return bool(isinstance(sc, dict) and sc.get("clientId") and sc.get("secretHash") and self._data.get("pinHash"))
+            return bool(
+                isinstance(sc, dict)
+                and sc.get("clientId")
+                and sc.get("secretHash")
+                and isinstance(sc.get("redirectUris"), list)
+                and sc.get("redirectUris")
+                and self._data.get("pinHash")
+            )
 
-    def init_credentials(self, *, rotate_secret: bool = False, rotate_pin: bool = False) -> dict[str, str]:
-        with self._lock:
+    def init_credentials(
+        self,
+        *,
+        rotate_secret: bool = False,
+        rotate_pin: bool = False,
+        redirect_uris: list[str] | None = None,
+    ) -> dict[str, Any]:
+        validated_uris: list[str] | None = None
+        if redirect_uris is not None:
+            if not isinstance(redirect_uris, list) or not redirect_uris or len(redirect_uris) > 8:
+                raise ValueError("redirect_uris must be 1..8 entries")
+            validated_uris = []
+            for uri in redirect_uris:
+                if not isinstance(uri, str) or not _is_allowed_redirect_uri(uri, allow_localhost=self.allow_localhost_redirect):
+                    raise ValueError(f"disallowed static redirect_uri: {uri}")
+                validated_uris.append(uri)
+
+        # Pre-compute PBKDF2 hashes outside locks so slow hashing never holds the file lock.
+        new_secret_plain = secrets.token_urlsafe(32)
+        new_secret_hash = _hash_secret_pbkdf2(new_secret_plain)
+        new_pin_plain = f"{secrets.randbelow(10**8):08d}"
+        new_pin_hash = _hash_secret_pbkdf2(new_pin_plain)
+
+        with self._lock, self._file_tx():
             self._load_unlocked()
             now = time.time()
-            out: dict[str, str] = {"authFile": str(self.auth_file)}
-            sc = self._data.get("staticClient") if isinstance(self._data.get("staticClient"), dict) else {}
+            out: dict[str, Any] = {"authFile": str(self.auth_file)}
+            sc = dict(self._data["staticClient"]) if isinstance(self._data.get("staticClient"), dict) else {}
             need_secret = rotate_secret or not sc.get("clientId") or not sc.get("secretHash")
             if need_secret:
-                cid = sc.get("clientId") or f"teamup-{secrets.token_hex(6)}"
-                csec = secrets.token_urlsafe(32)
-                sc = {
-                    "clientId": cid,
-                    "secretHash": _hash_secret_pbkdf2(csec),
-                    "updatedAt": now,
-                }
-                self._data["staticClient"] = sc
+                cid = str(sc.get("clientId") or f"teamup-{secrets.token_hex(6)}")
+                sc["clientId"] = cid
+                sc["secretHash"] = new_secret_hash
+                sc["updatedAt"] = now
                 out["clientId"] = cid
-                out["clientSecret"] = csec
+                out["clientSecret"] = new_secret_plain
             else:
                 out["clientId"] = str(sc["clientId"])
                 out["clientSecret"] = "(unchanged; pass --rotate-secret to regenerate)"
 
+            if validated_uris is not None:
+                sc["redirectUris"] = list(validated_uris)
+                sc["updatedAt"] = now
+            elif not isinstance(sc.get("redirectUris"), list) or not sc.get("redirectUris"):
+                sc["redirectUris"] = list(DEFAULT_STATIC_REDIRECT_URIS)
+                sc["updatedAt"] = now
+            self._data["staticClient"] = sc
+            out["redirectUris"] = list(sc["redirectUris"])
+
             need_pin = rotate_pin or not isinstance(self._data.get("pinHash"), dict)
             if need_pin:
-                pin = f"{secrets.randbelow(10**8):08d}"
-                self._data["pinHash"] = _hash_secret_pbkdf2(pin)
-                out["adminPin"] = pin
+                self._data["pinHash"] = new_pin_hash
+                out["adminPin"] = new_pin_plain
             else:
                 out["adminPin"] = "(unchanged; pass --rotate-pin to regenerate)"
 
             self._data.setdefault("schema", AUTH_STORE_SCHEMA)
+            self._data.setdefault("revocationEpoch", 1)
             self._data.setdefault("dcrClients", [])
             self._data.setdefault("tokens", [])
             self._save_unlocked()
             return out
 
     def revoke_all_tokens(self) -> int:
-        with self._lock:
+        with self._lock, self._file_tx():
             self._load_unlocked()
             tokens = self._data.get("tokens")
             count = len(tokens) if isinstance(tokens, list) else 0
             self._data["tokens"] = []
+            self._data["revocationEpoch"] = self._current_epoch_unlocked() + 1
             self._auth_codes.clear()
             self._csrf.clear()
-            if self.auth_file.is_file():
+            if self.auth_file.is_file() or self._data:
                 self._save_unlocked()
             return count
 
@@ -447,7 +644,8 @@ class RemoteOAuthStore:
             self._load_unlocked()
             sc = self._data.get("staticClient")
             if isinstance(sc, dict) and hmac.compare_digest(str(sc.get("clientId") or ""), cid):
-                return {"type": "static", "clientId": cid, "secretHash": sc.get("secretHash")}
+                uris = list(sc.get("redirectUris") or []) if isinstance(sc.get("redirectUris"), list) else []
+                return {"type": "static", "clientId": cid, "secretHash": sc.get("secretHash"), "redirectUris": uris}
             for item in self._data.get("dcrClients") or []:
                 if isinstance(item, dict) and hmac.compare_digest(str(item.get("clientId") or ""), cid):
                     return {"type": "dcr", "clientId": cid, "redirectUris": list(item.get("redirectUris") or [])}
@@ -455,7 +653,7 @@ class RemoteOAuthStore:
 
     def register_dcr_client(self, redirect_uris: list[str], client_name: str = "") -> tuple[int, dict[str, Any]]:
         now = time.time()
-        with self._lock:
+        with self._lock, self._file_tx():
             self._load_unlocked()
             self._dcr_requests = [t for t in self._dcr_requests if now - t < DCR_WINDOW_SEC]
             if len(self._dcr_requests) >= DCR_MAX_REQUESTS:
@@ -515,7 +713,8 @@ class RemoteOAuthStore:
         redirect_uri = str(params.get("redirect_uri") or "").strip()
         if not _is_allowed_redirect_uri(redirect_uri, allow_localhost=self.allow_localhost_redirect):
             return "invalid_redirect_uri", None
-        if client["type"] == "dcr" and redirect_uri not in client["redirectUris"]:
+        registered_uris = client.get("redirectUris") or []
+        if not registered_uris or redirect_uri not in registered_uris:
             return "invalid_redirect_uri", None
         challenge = str(params.get("code_challenge") or "").strip()
         method = str(params.get("code_challenge_method") or "").strip()
@@ -524,21 +723,30 @@ class RemoteOAuthStore:
         state = str(params.get("state") or "")
         if len(state) > _SAFE_STATE_MAX_LEN:
             return "invalid_request", None
-        scope = str(params.get("scope") or SCOPE_WORKER).strip() or SCOPE_WORKER
-        if len(scope) > 200:
+        scope_ok, scope = _is_valid_scope(str(params.get("scope") or ""))
+        if not scope_ok:
             return "invalid_scope", None
+        if not self.expected_resource:
+            return "invalid_target", None
+        req_resource = str(params.get("resource") or "").strip().rstrip("/")
+        if req_resource and req_resource != self.expected_resource:
+            return "invalid_target", None
         return None, {
             "client_id": client_id,
             "redirect_uri": redirect_uri,
             "code_challenge": challenge,
             "state": state,
             "scope": scope,
+            "role": self.expected_role,
+            "resource": self.expected_resource,
         }
 
     def create_csrf(self, auth_params: dict[str, Any]) -> str:
         now = time.time()
         token = secrets.token_urlsafe(24)
         with self._lock:
+            self._load_unlocked()
+            epoch = self._current_epoch_unlocked()
             self._csrf = {k: v for k, v in self._csrf.items() if v.expires_at > now}
             if len(self._csrf) >= 64:
                 self._csrf.pop(next(iter(self._csrf)))
@@ -548,26 +756,59 @@ class RemoteOAuthStore:
                 code_challenge=auth_params["code_challenge"],
                 state=auth_params["state"],
                 scope=auth_params["scope"],
+                role=str(auth_params.get("role") or self.expected_role),
+                resource=str(auth_params.get("resource") or self.expected_resource),
+                revocation_epoch=epoch,
                 expires_at=now + CSRF_TTL_SEC,
             )
         return token
 
+    def _client_has_redirect_unlocked(self, client_id: str, redirect_uri: str) -> bool:
+        sc = self._data.get("staticClient")
+        if isinstance(sc, dict) and hmac.compare_digest(str(sc.get("clientId") or ""), client_id):
+            uris = sc.get("redirectUris") if isinstance(sc.get("redirectUris"), list) else []
+            return redirect_uri in uris
+        for item in self._data.get("dcrClients") or []:
+            if isinstance(item, dict) and hmac.compare_digest(str(item.get("clientId") or ""), client_id):
+                uris = item.get("redirectUris") if isinstance(item.get("redirectUris"), list) else []
+                return redirect_uri in uris
+        return False
+
     def approve_with_pin(self, csrf_token: str, pin: str) -> tuple[int, str, str]:
-        """Verify CSRF + rate-limited Admin PIN (PBKDF2 runs outside lock); return (status, error_or_redirect_url, detail)."""
+        """Verify CSRF + concurrency-bounded rate-limited Admin PIN (PBKDF2 runs outside lock)."""
         now = time.time()
         with self._lock:
             self._load_unlocked()
+            cur_epoch = self._current_epoch_unlocked()
             self._csrf = {k: v for k, v in self._csrf.items() if v.expires_at > now}
             rec = self._csrf.pop(str(csrf_token or ""), None)
-            if rec is None:
+            if rec is None or rec.revocation_epoch != cur_epoch:
                 return 400, "invalid_csrf", "授权会话已过期或无效，请重新从 Gemini 发起关联。"
-            if now < self._pin_locked_until:
-                wait_s = max(1, int(self._pin_locked_until - now))
-                return 429, "rate_limited", f"失败次数过多，请 {wait_s} 秒后重试。"
+            if not self.expected_resource or rec.role != self.expected_role or rec.resource != self.expected_resource:
+                return 400, "invalid_csrf", "授权目标身份或资源已变更，请重新发起关联。"
+            if not self._client_has_redirect_unlocked(rec.client_id, rec.redirect_uri):
+                return 400, "invalid_csrf", "客户端回调地址已变更，请重新发起关联。"
+            self._pin_failures = [t for t in self._pin_failures if now - t < PIN_LOCKOUT_SEC]
+            if now < self._pin_locked_until or (len(self._pin_failures) + self._pin_inflight) >= PIN_MAX_FAILURES:
+                wait_s = max(1, int(self._pin_locked_until - now)) if now < self._pin_locked_until else PIN_LOCKOUT_SEC
+                return 429, "rate_limited", f"失败次数过多或并发请求过多，请 {wait_s} 秒后重试。"
             pin_hash_rec = dict(self._data["pinHash"]) if isinstance(self._data.get("pinHash"), dict) else None
-        pin_ok = _verify_secret_pbkdf2(str(pin or "").strip(), pin_hash_rec)
-        now2 = time.time()
+            self._pin_inflight += 1
+        try:
+            pin_ok = _verify_secret_pbkdf2(str(pin or "").strip(), pin_hash_rec)
+        finally:
+            now2 = time.time()
+            with self._lock:
+                self._pin_inflight = max(0, self._pin_inflight - 1)
         with self._lock:
+            self._load_unlocked()
+            cur_epoch2 = self._current_epoch_unlocked()
+            if rec.revocation_epoch != cur_epoch2:
+                return 400, "invalid_csrf", "授权会话已因撤销失效，请重新发起关联。"
+            if self._data.get("pinHash") != pin_hash_rec:
+                return 400, "invalid_csrf", "授权 PIN 已轮换，请重新从 Gemini 发起关联。"
+            if not self._client_has_redirect_unlocked(rec.client_id, rec.redirect_uri):
+                return 400, "invalid_csrf", "客户端回调地址已变更，请重新发起关联。"
             if now2 < self._pin_locked_until:
                 wait_s = max(1, int(self._pin_locked_until - now2))
                 return 429, "rate_limited", f"失败次数过多，请 {wait_s} 秒后重试。"
@@ -589,6 +830,9 @@ class RemoteOAuthStore:
                 redirect_uri=rec.redirect_uri,
                 code_challenge=rec.code_challenge,
                 scope=rec.scope,
+                role=rec.role,
+                resource=rec.resource,
+                revocation_epoch=cur_epoch2,
                 expires_at=now2 + AUTH_CODE_TTL_SEC,
             )
             query = {"code": code}
@@ -621,17 +865,44 @@ class RemoteOAuthStore:
                     return {"type": "dcr", "clientId": client_id}
         return None
 
-    def _verify_client_outside_lock(self, client_id: str, client_secret: str) -> bool:
+    def _verify_client_outside_lock(self, client_id: str, client_secret: str) -> tuple[bool, str | None, dict[str, Any] | None]:
         client = self._client_lookup_for_auth(client_id)
         if client is None:
-            return False
+            return False, None, None
         if client["type"] == "static":
-            return bool(client_secret and _verify_secret_pbkdf2(client_secret, client.get("secretHash")))
-        return True
+            sh = client.get("secretHash")
+            ok = bool(client_secret and _verify_secret_pbkdf2(client_secret, sh))
+            return ok, "static", sh
+        return True, "dcr", None
 
-    def _issue_token_pair_unlocked(self, client_id: str, scope: str, now: float) -> dict[str, Any]:
+    def _entry_matches_binding(self, entry: dict[str, Any], *, current_epoch: int) -> bool:
+        if not self.expected_resource:
+            return False
+        try:
+            epoch = int(entry.get("revocationEpoch", 0))
+        except (TypeError, ValueError):
+            return False
+        if epoch != current_epoch:
+            return False
+        if str(entry.get("role") or "") != self.expected_role:
+            return False
+        if str(entry.get("resource") or "") != self.expected_resource:
+            return False
+        scope_ok, _ = _is_valid_scope(str(entry.get("scope") or ""))
+        return scope_ok and bool(str(entry.get("scope") or "").strip())
+
+    def _issue_token_pair_unlocked(
+        self,
+        client_id: str,
+        scope: str,
+        now: float,
+        *,
+        role: str,
+        resource: str,
+    ) -> dict[str, Any]:
         access_token = f"tma_{secrets.token_urlsafe(32)}"
         refresh_token = f"tmr_{secrets.token_urlsafe(32)}"
+        epoch = self._current_epoch_unlocked()
         tokens = [
             t for t in (self._data.get("tokens") or [])
             if isinstance(t, dict) and float(t.get("refreshExpiresAt") or 0.0) > now
@@ -639,6 +910,9 @@ class RemoteOAuthStore:
         tokens.append({
             "clientId": client_id,
             "scope": scope,
+            "role": role,
+            "resource": resource,
+            "revocationEpoch": epoch,
             "accessHash": _sha256_hex(access_token),
             "accessExpiresAt": now + ACCESS_TOKEN_TTL_SEC,
             "refreshHash": _sha256_hex(refresh_token),
@@ -668,6 +942,11 @@ class RemoteOAuthStore:
             cid = b_cid
             csec = b_sec
         now = time.time()
+        if not self.expected_resource:
+            return 400, {"error": "invalid_target", "error_description": "Server resource binding missing"}
+        req_resource = str(params.get("resource") or "").strip().rstrip("/")
+        if req_resource and req_resource != self.expected_resource:
+            return 400, {"error": "invalid_target", "error_description": "Requested resource mismatch"}
         if grant_type == "authorization_code":
             code = str(params.get("code") or "").strip()
             redirect_uri = str(params.get("redirect_uri") or "").strip()
@@ -678,31 +957,59 @@ class RemoteOAuthStore:
             if rec is None or rec.expires_at <= now:
                 return 400, {"error": "invalid_grant", "error_description": "Authorization code invalid or expired"}
             effective_cid = cid or rec.client_id
-            if effective_cid != rec.client_id or not self._verify_client_outside_lock(effective_cid, csec):
+            if effective_cid != rec.client_id:
+                return 401, {"error": "invalid_client"}
+            client_ok, client_type, secret_snap = self._verify_client_outside_lock(effective_cid, csec)
+            if not client_ok:
                 return 401, {"error": "invalid_client"}
             if redirect_uri != rec.redirect_uri:
                 return 400, {"error": "invalid_grant", "error_description": "redirect_uri mismatch"}
+            if rec.role != self.expected_role or rec.resource != self.expected_resource:
+                return 400, {"error": "invalid_grant", "error_description": "Authorization binding mismatch"}
             if not _PKCE_CHALLENGE_RE.fullmatch(verifier):
                 return 400, {"error": "invalid_grant", "error_description": "Missing or malformed code_verifier"}
             if not hmac.compare_digest(_pkce_s256(verifier), rec.code_challenge):
                 return 400, {"error": "invalid_grant", "error_description": "PKCE verification failed"}
-            with self._lock:
+            with self._lock, self._file_tx():
                 self._load_unlocked()
-                return 200, self._issue_token_pair_unlocked(rec.client_id, rec.scope, time.time())
+                if rec.revocation_epoch != self._current_epoch_unlocked():
+                    return 400, {"error": "invalid_grant", "error_description": "Authorization code revoked"}
+                if not self._client_has_redirect_unlocked(rec.client_id, rec.redirect_uri):
+                    return 401, {"error": "invalid_client"}
+                if client_type == "static":
+                    sc = self._data.get("staticClient")
+                    if not isinstance(sc, dict) or sc.get("secretHash") != secret_snap:
+                        return 401, {"error": "invalid_client"}
+                return 200, self._issue_token_pair_unlocked(
+                    rec.client_id,
+                    rec.scope,
+                    time.time(),
+                    role=rec.role,
+                    resource=rec.resource,
+                )
 
         if grant_type == "refresh_token":
             refresh_tok = str(params.get("refresh_token") or "").strip()
             if not refresh_tok:
                 return 400, {"error": "invalid_request"}
+            req_scope_raw = str(params.get("scope") or "").strip()
+            if req_scope_raw:
+                sc_ok, req_scope_clean = _is_valid_scope(req_scope_raw)
+                if not sc_ok:
+                    return 400, {"error": "invalid_scope", "error_description": "Unsupported scope requested"}
+            else:
+                req_scope_clean = ""
             ref_hash = _sha256_hex(refresh_tok)
             with self._lock:
                 self._load_unlocked()
+                cur_epoch = self._current_epoch_unlocked()
                 tokens = self._data.get("tokens") if isinstance(self._data.get("tokens"), list) else []
                 matched_entry = next(
                     (
                         entry for entry in tokens
                         if isinstance(entry, dict)
                         and float(entry.get("refreshExpiresAt") or 0.0) > now
+                        and self._entry_matches_binding(entry, current_epoch=cur_epoch)
                         and hmac.compare_digest(str(entry.get("refreshHash") or ""), ref_hash)
                     ),
                     None,
@@ -710,29 +1017,55 @@ class RemoteOAuthStore:
             if matched_entry is None:
                 return 400, {"error": "invalid_grant", "error_description": "Refresh token invalid or expired"}
             effective_cid = cid or str(matched_entry.get("clientId") or "")
-            if effective_cid != str(matched_entry.get("clientId") or "") or not self._verify_client_outside_lock(effective_cid, csec):
+            if effective_cid != str(matched_entry.get("clientId") or ""):
                 return 401, {"error": "invalid_client"}
-            with self._lock:
+            client_ok, client_type, secret_snap = self._verify_client_outside_lock(effective_cid, csec)
+            if not client_ok:
+                return 401, {"error": "invalid_client"}
+            with self._lock, self._file_tx():
                 self._load_unlocked()
                 now2 = time.time()
+                cur_epoch2 = self._current_epoch_unlocked()
+                if client_type == "static":
+                    sc = self._data.get("staticClient")
+                    if not isinstance(sc, dict) or not hmac.compare_digest(str(sc.get("clientId") or ""), effective_cid) or sc.get("secretHash") != secret_snap:
+                        return 401, {"error": "invalid_client"}
+                else:
+                    if not any(
+                        isinstance(c, dict) and hmac.compare_digest(str(c.get("clientId") or ""), effective_cid)
+                        for c in (self._data.get("dcrClients") or [])
+                    ):
+                        return 401, {"error": "invalid_client"}
                 tokens = self._data.get("tokens") if isinstance(self._data.get("tokens"), list) else []
                 matched_idx = next(
                     (
                         idx for idx, entry in enumerate(tokens)
                         if isinstance(entry, dict)
                         and float(entry.get("refreshExpiresAt") or 0.0) > now2
+                        and self._entry_matches_binding(entry, current_epoch=cur_epoch2)
                         and hmac.compare_digest(str(entry.get("refreshHash") or ""), ref_hash)
                     ),
                     -1,
                 )
                 if matched_idx < 0:
                     return 400, {"error": "invalid_grant", "error_description": "Refresh token invalid or expired"}
-                cur_entry = tokens.pop(matched_idx)
+                cur_entry = tokens[matched_idx]
+                granted_scope = str(cur_entry.get("scope") or SCOPE_WORKER)
+                if req_scope_clean:
+                    granted_set = set(granted_scope.split())
+                    if not set(req_scope_clean.split()).issubset(granted_set):
+                        return 400, {"error": "invalid_scope", "error_description": "Requested scope exceeds grant"}
+                    final_scope = req_scope_clean
+                else:
+                    final_scope = granted_scope
+                tokens.pop(matched_idx)
                 self._data["tokens"] = tokens
                 return 200, self._issue_token_pair_unlocked(
                     str(cur_entry["clientId"]),
-                    str(cur_entry.get("scope") or SCOPE_WORKER),
+                    final_scope,
                     now2,
+                    role=str(cur_entry["role"]),
+                    resource=str(cur_entry["resource"]),
                 )
 
         return 400, {"error": "unsupported_grant_type"}
@@ -745,6 +1078,7 @@ class RemoteOAuthStore:
         now = time.time()
         with self._lock:
             self._load_unlocked()
+            cur_epoch = self._current_epoch_unlocked()
             tokens = self._data.get("tokens")
             if not isinstance(tokens, list):
                 return False
@@ -752,6 +1086,7 @@ class RemoteOAuthStore:
                 if (
                     isinstance(entry, dict)
                     and float(entry.get("accessExpiresAt") or 0.0) > now
+                    and self._entry_matches_binding(entry, current_epoch=cur_epoch)
                     and hmac.compare_digest(str(entry.get("accessHash") or ""), tok_hash)
                 ):
                     return True
@@ -762,7 +1097,10 @@ class RemoteMcpDispatcher:
     """Stateless JSON-RPC 2.0 Streamable HTTP dispatcher bound to one pull-worker role."""
 
     def __init__(self, *, role: str, client: TeamUpSessionClient) -> None:
-        self.role = validate_role(role)
+        validated = validate_role(role)
+        if validated not in ALLOWED_REMOTE_ROLES:
+            raise ValueError(f"unsupported remote MCP role: {validated} (allowed: {', '.join(sorted(ALLOWED_REMOTE_ROLES))})")
+        self.role = validated
         self.client = client
 
     def _scrub(self, text: str, extra_secrets: tuple[str, ...] = ()) -> str:
@@ -833,17 +1171,32 @@ class RemoteMcpDispatcher:
                 end_line=_integer_argument(args, "end_line", default=400, minimum=1, maximum=_SQLITE_INT64_MAX),
             )
         if name == "teamup_edit_file":
-            _check_arguments(args, {"dispatch_id", "path", "mode", "target", "replacement", "content", "expected_count"})
             mode = _string_argument(args, "mode", required=False, default="replace", max_length=16)
             if mode not in ("replace", "write"):
                 raise InvalidParams("mode must be 'replace' or 'write'")
+            target_val: str | None = None
+            replacement_val: str | None = None
+            content_val: str | None = None
+            if mode == "write":
+                _check_arguments(args, {"dispatch_id", "path", "mode", "content"})
+                if "content" not in args:
+                    raise InvalidParams("missing required argument: content")
+                content_val = _string_argument(args, "content", required=True, max_length=524288, allow_empty=True, strip=False)
+            else:
+                _check_arguments(args, {"dispatch_id", "path", "mode", "target", "replacement", "expected_count"})
+                if "target" not in args:
+                    raise InvalidParams("missing required argument: target")
+                if "replacement" not in args:
+                    raise InvalidParams("missing required argument: replacement")
+                target_val = _string_argument(args, "target", required=True, max_length=524288, allow_empty=False, strip=False)
+                replacement_val = _string_argument(args, "replacement", required=True, max_length=524288, allow_empty=True, strip=False)
             return self.client.edit_file(
                 dispatch_id=_string_argument(args, "dispatch_id", max_length=256),
                 path=_string_argument(args, "path", max_length=512),
                 mode=mode,
-                target=_string_argument(args, "target", required=False, default="", max_length=524288, allow_empty=True),
-                replacement=_string_argument(args, "replacement", required=False, default="", max_length=524288, allow_empty=True),
-                content=_string_argument(args, "content", required=False, default="", max_length=524288, allow_empty=True),
+                target=target_val,
+                replacement=replacement_val,
+                content=content_val,
                 expected_count=_integer_argument(args, "expected_count", default=1, minimum=0, maximum=10000),
             )
         if name == "teamup_run_verify":
@@ -940,8 +1293,12 @@ class RemoteMcpDispatcher:
         return 200, {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
-def _render_consent_html(*, csrf_token: str, role: str, client_id: str, error_msg: str = "") -> bytes:
+def _render_consent_html(*, csrf_token: str, role: str, client_id: str, redirect_uri: str = "", error_msg: str = "") -> bytes:
     err_block = f'<p class="err">{html.escape(error_msg)}</p>' if error_msg else ""
+    redir_block = (
+        f'<p>授权完成后将跳转至：<code>{html.escape(redirect_uri)}</code></p>'
+        if redirect_uri else ""
+    )
     body = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -952,7 +1309,7 @@ def _render_consent_html(*, csrf_token: str, role: str, client_id: str, error_ms
 body{{font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}}
 .card{{background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:28px;max-width:420px;width:100%;box-shadow:0 10px 30px rgba(15,23,42,.08)}}
 h1{{font-size:18px;margin:0 0 8px}}
-p{{font-size:13px;line-height:1.5;color:#475569;margin:0 0 14px}}
+p{{font-size:13px;line-height:1.5;color:#475569;margin:0 0 14px;word-break:break-all}}
 .err{{color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;padding:8px 10px;border-radius:8px}}
 label{{display:block;font-size:12px;font-weight:600;margin-bottom:6px}}
 input[type=password]{{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #cbd5e1;border-radius:10px;font-size:15px;letter-spacing:2px;margin-bottom:16px}}
@@ -962,7 +1319,8 @@ button{{width:100%;padding:10px 14px;border:0;border-radius:10px;background:#256
 <body>
 <div class="card">
 <h1>授权远程 MCP 接入</h1>
-<p>客户端 <code>{html.escape(client_id)}</code> 请求以角色 <code>{html.escape(role)}</code> 接入 Team Up 远程 MCP 网关（仅允许操作已领卡片工作区与预设自测命令）。</p>
+<p>客户端 <code>{html.escape(client_id)}</code> 请求以角色 <code>{html.escape(role)}</code> 接入 Team Up 远程 MCP 网关（仅允许操作已领卡片工作区，并在隔离 Docker 容器中运行预设验证）。</p>
+{redir_block}
 {err_block}
 <form method="post" action="/oauth/authorize">
 <input type="hidden" name="csrf" value="{html.escape(csrf_token)}">
@@ -990,6 +1348,13 @@ class RemoteMcpServer(ThreadingHTTPServer):
         trust_proxy_headers: bool = False,
     ) -> None:
         self.public_url = public_url.rstrip("/")
+        expected_resource = f"{self.public_url}/mcp"
+        if oauth_store.expected_role != dispatcher.role:
+            raise ValueError(f"oauth_store expected_role ({oauth_store.expected_role}) != dispatcher role ({dispatcher.role})")
+        if oauth_store.expected_resource != expected_resource:
+            raise ValueError(
+                f"oauth_store expected_resource ({oauth_store.expected_resource}) != {expected_resource}"
+            )
         self.oauth_store = oauth_store
         self.dispatcher = dispatcher
         self.trust_proxy_headers = bool(trust_proxy_headers)
@@ -1127,6 +1492,49 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _validate_mcp_origin(self) -> bool:
+        origins = self.headers.get_all("Origin") or []
+        if not origins:
+            return True
+        if len(origins) > 1:
+            self._send_json(403, {"error": "invalid_origin", "error_description": "Duplicate Origin headers"}, no_store=True)
+            return False
+        if not _is_allowed_origin(
+            str(origins[0]),
+            expected_public_url=self._effective_public_url(),
+            allow_localhost=self.server.oauth_store.allow_localhost_redirect,
+        ):
+            self._send_json(403, {"error": "invalid_origin", "error_description": "Origin not allowed"}, no_store=True)
+            return False
+        return True
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        parsed = urlsplit(self.path)
+        if parsed.path != "/mcp":
+            self._send_json(404, {"error": "not_found"}, no_store=True)
+            return
+        if not self._validate_mcp_origin():
+            return
+        self._send_bytes(405, b"", content_type="text/plain", extra_headers={"Allow": "POST, DELETE"})
+
+    def _reject_unsupported_method(self) -> None:
+        parsed = urlsplit(self.path)
+        if parsed.path != "/mcp":
+            self._send_json(404, {"error": "not_found"}, no_store=True)
+            return
+        if not self._validate_mcp_origin():
+            return
+        self._send_bytes(405, b"", content_type="text/plain", extra_headers={"Allow": "POST, DELETE"})
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._reject_unsupported_method()
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._reject_unsupported_method()
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._reject_unsupported_method()
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlsplit(self.path)
         path = parsed.path
@@ -1169,6 +1577,9 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
 
         if path == "/oauth/authorize":
             qs = parse_qs(parsed.query, keep_blank_values=True)
+            if any(len(v) > 1 for v in qs.values()):
+                self._send_json(400, {"error": "invalid_request", "error_description": "Duplicate query parameters"}, no_store=True)
+                return
             params = {k: (v[0] if v else "") for k, v in qs.items()}
             err, validated = self.server.oauth_store.validate_authorize_params(params)
             if err or validated is None:
@@ -1179,6 +1590,7 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
                 csrf_token=csrf,
                 role=self.server.dispatcher.role,
                 client_id=validated["client_id"],
+                redirect_uri=validated["redirect_uri"],
             )
             self._send_bytes(
                 200,
@@ -1194,6 +1606,8 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/mcp":
+            if not self._validate_mcp_origin():
+                return
             self._send_bytes(405, b"", content_type="text/plain", extra_headers={"Allow": "POST, DELETE"})
             return
 
@@ -1203,6 +1617,8 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         if parsed.path != "/mcp":
             self._send_json(404, {"error": "not_found"}, no_store=True)
+            return
+        if not self._validate_mcp_origin():
             return
         if not self.server.oauth_store.verify_access_token(self._extract_bearer()):
             self._send_unauthorized()
@@ -1214,6 +1630,12 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/oauth/register":
+            if not self._validate_mcp_origin():
+                return
+            ctype_reg = str(self.headers.get("Content-Type") or "").lower()
+            if "application/json" not in ctype_reg:
+                self._send_json(415, {"error": "unsupported_media_type"}, no_store=True)
+                return
             raw = self._read_body()
             if raw is None:
                 return
@@ -1269,12 +1691,17 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
                 params = {str(k): str(v) for k, v in parsed_json.items() if v is not None}
             else:
                 form = parse_qs(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
+                if any(len(v) > 1 for v in form.values()):
+                    self._send_json(400, {"error": "invalid_request", "error_description": "Duplicate form parameters"}, no_store=True)
+                    return
                 params = {k: (v[0] if v else "") for k, v in form.items()}
             st, resp = self.server.oauth_store.exchange_token(params, basic_auth=self._extract_basic_auth())
             self._send_json(st, resp, no_store=True)
             return
 
         if path == "/mcp":
+            if not self._validate_mcp_origin():
+                return
             token = self._extract_bearer()
             if not self.server.oauth_store.verify_access_token(token):
                 self._send_unauthorized()
@@ -1318,6 +1745,9 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--port", type=int, default=DEFAULT_REMOTE_PORT)
     p_init.add_argument("--rotate-secret", action="store_true")
     p_init.add_argument("--rotate-pin", action="store_true")
+    p_init.add_argument("--redirect-uri", action="append", dest="redirect_uris", default=None,
+                        help="Exact redirect URI(s) bound to the static OAuth client (repeatable).")
+    p_init.add_argument("--allow-localhost-redirect", action="store_true")
 
     p_rev = sub.add_parser("revoke", help="Revoke all issued OAuth access/refresh tokens immediately.")
     p_rev.add_argument("--data-root", default=str(DEFAULT_DATA_ROOT))
@@ -1338,8 +1768,16 @@ def main(argv: list[str] | None = None) -> int:
     auth_file = _auth_file_path(data_root)
 
     if args.command == "init":
-        store = RemoteOAuthStore(auth_file)
-        info = store.init_credentials(rotate_secret=bool(args.rotate_secret), rotate_pin=bool(args.rotate_pin))
+        store = RemoteOAuthStore(auth_file, allow_localhost_redirect=bool(args.allow_localhost_redirect))
+        try:
+            info = store.init_credentials(
+                rotate_secret=bool(args.rotate_secret),
+                rotate_pin=bool(args.rotate_pin),
+                redirect_uris=args.redirect_uris,
+            )
+        except ValueError as exc:
+            sys.stderr.write(f"Invalid --redirect-uri: {exc}\n")
+            return 2
         print(json.dumps({
             "ok": True,
             **info,
@@ -1355,6 +1793,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         role = validate_role(args.role)
+        if role not in ALLOWED_REMOTE_ROLES:
+            raise ValueError(f"remote gateway only supports role(s): {', '.join(sorted(ALLOWED_REMOTE_ROLES))}")
     except ValueError as exc:
         sys.stderr.write(f"Invalid --role: {exc}\n")
         return 2
@@ -1371,7 +1811,12 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         sys.stderr.write(f"Invalid --public-url: {exc}\n")
         return 2
-    oauth_store = RemoteOAuthStore(auth_file, allow_localhost_redirect=bool(args.allow_localhost_redirect))
+    oauth_store = RemoteOAuthStore(
+        auth_file,
+        allow_localhost_redirect=bool(args.allow_localhost_redirect),
+        expected_role=role,
+        expected_resource=f"{public_url}/mcp",
+    )
     if not oauth_store.is_initialized():
         sys.stderr.write(f"OAuth credentials not initialized at {auth_file}; run: python -m teamupd.mcp_remote init\n")
         return 2

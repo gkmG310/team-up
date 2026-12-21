@@ -471,12 +471,17 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
     for line in lines:
         if in_pem:
             out_lines.append(_REDACTED)
-            if _PEM_END_RE.search(line):
-                in_pem = False
+            end_matches = list(_PEM_END_RE.finditer(line))
+            if end_matches:
+                begin_matches = list(_PEM_BEGIN_RE.finditer(line))
+                if not begin_matches or begin_matches[-1].start() < end_matches[-1].start():
+                    in_pem = False
             continue
-        if _PEM_BEGIN_RE.search(line):
+        begin_matches = list(_PEM_BEGIN_RE.finditer(line))
+        if begin_matches:
             out_lines.append(_REDACTED)
-            in_pem = not bool(_PEM_END_RE.search(line))
+            end_matches = list(_PEM_END_RE.finditer(line))
+            in_pem = (not end_matches) or (begin_matches[-1].start() > end_matches[-1].start())
             continue
 
         if triple_quote is not None:

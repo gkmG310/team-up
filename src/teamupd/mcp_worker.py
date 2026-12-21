@@ -517,22 +517,25 @@ class TeamUpSessionClient:
         dispatch_id: str,
         path: str,
         mode: str = "replace",
-        target: str = "",
-        replacement: str = "",
-        content: str = "",
+        target: str | None = None,
+        replacement: str | None = None,
+        content: str | None = None,
         expected_count: int = 1,
     ) -> dict:
-        payload = {
+        payload: dict = {
             "role": self.role,
             "dispatchId": dispatch_id,
             "dispatch_id": dispatch_id,
             "path": path,
             "mode": mode,
-            "target": target,
-            "replacement": replacement,
-            "content": content,
             "expectedCount": int(expected_count),
         }
+        if target is not None:
+            payload["target"] = target
+        if replacement is not None:
+            payload["replacement"] = replacement
+        if content is not None:
+            payload["content"] = content
         return self.call("POST", ROUTE_FS_EDIT, data=payload)
 
     def run_verify(self, *, dispatch_id: str) -> dict:
@@ -742,7 +745,7 @@ def _validate_usage_argument(raw) -> dict | None:
 
 
 def _string_argument(arguments: dict, name: str, *, required: bool = True, default: str = "",
-                     max_length: int = 4096, allow_empty: bool = False) -> str:
+                     max_length: int = 4096, allow_empty: bool = False, strip: bool = True) -> str:
     if name not in arguments:
         if required:
             raise InvalidParams(f"missing required argument: {name}")
@@ -752,7 +755,7 @@ def _string_argument(arguments: dict, name: str, *, required: bool = True, defau
         raise InvalidParams(f"{name} must be a string")
     if len(value) > max_length:
         raise InvalidParams(f"{name} exceeds maximum length {max_length}")
-    text = value.strip()
+    text = value.strip() if strip else value
     if not text and not allow_empty:
         raise InvalidParams(f"{name} must be a non-empty string")
     return text

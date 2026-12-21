@@ -4,7 +4,7 @@
 
 - **合规**：仅使用 Google 官方自定义 MCP 连接器，不抓 Cookie、不逆向前端接口。
 - **免费且固定域名**：Tailscale Funnel 免费提供固定 `https://<machine>.<tailnet>.ts.net` 与自动续期证书。
-- **严格隔离**：公网只暴露网关端口 `8767`（不暴露 `teamupd` 主端口 `8766`）；写入锁死在已领卡片 `worktreePath` + `paths` 白名单内；`teamup_run_verify` 仅运行卡片预设 `verifyCommands`，不开放任意 shell。
+- **严格隔离**：公网只暴露网关端口 `8767`（不暴露 `teamupd` 主端口 `8766`）；网关角色固定为 `geminiweb`；写入锁死在已领卡片 `worktreePath` + `paths` 白名单内；`teamup_run_verify` 与提交验测（含下游继承该提交的自动验测）统一在断网、只读根文件系统、低权限（`65534:65534`）的 **Docker 容器**中对封存快照执行（默认镜像 `python:3.12-slim`，可用 `TEAMUP_DOCKER_VERIFY_IMAGE` 覆盖）。Docker 不可用时 `geminiweb` 自动 **fail-closed** 拒绝领取与执行 `code` 卡，仅保留只读任务（`consult` / `research`）。
 
 ## 第 1 步：开启 Tailscale Funnel（一次配置）
 
@@ -24,9 +24,10 @@ cd C:\Users\Administrator\.codex\worktrees\v24-multitask\team-up
 $env:PYTHONPATH = "src"
 
 # 首次初始化（生成的 clientId / clientSecret / adminPin 仅明文打印一次；磁盘只存 PBKDF2 哈希）
+# 可重复传 --redirect-uri 精确绑定静态 OAuth 客户端的完整回调地址（默认登记 Google 官方回调）
 python -B -m teamupd.mcp_remote init --port 8767
 
-# 启动回环网关（默认监听 127.0.0.1:8767，绑定角色 geminiweb）
+# 启动回环网关（默认监听 127.0.0.1:8767，角色固定为 geminiweb）
 python -B -m teamupd.mcp_remote serve --public-url https://my-pc.tail12345.ts.net
 ```
 

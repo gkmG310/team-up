@@ -1,0 +1,756 @@
+"""Hardened Docker container verification runtime for remote pull workers (v0.8.2 P0-1).
+
+Provides an isolated, fail-closed Linux container sandbox for executing card `verifyCommands`
+when code may have been authored or modified by a remote pull-worker end (`geminiweb`, or any
+downstream card inheriting a commit from such a role).
+
+Security invariants:
+- No host execution fallback: if Docker Engine (Linux) or the configured image is unavailable,
+  verification fails closed with `reason_code="isolated_verify_unavailable"`.
+- Sealed snapshot only: copies regular non-sensitive files from the worktree into a fresh temp
+  directory (skipping `.git`, symlinks, NTFS reparse points `0x400`, linked dependency mounts,
+  and sensitive filenames) so no `.git` pointer, junction, or secret file enters the container.
+- Container hardening: `--rm --init --network=none --read-only --user 65534:65534 --cap-drop=ALL
+  --security-opt=no-new-privileges:true --pids-limit=128 --memory=512m --cpus=1.0`, read-only
+  `/workspace` bind mount, `noexec,nosuid,nodev` tmpfs for `/tmp` & `/var/tmp`, minimal env only.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+from typing import Any, Callable
+import uuid
+
+from trisession.headless_job import JobLaunchUnstarted, run_headless_process
+from trisession.readable_diff import redact_secrets_only
+
+from .env_sync import windows_no_window_kwargs
+
+REMOTE_ISOLATED_VERIFY_ROLES = frozenset(("geminiweb",))
+DEFAULT_DOCKER_VERIFY_IMAGE = "python:3.12-slim"
+
+_IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/:@-]{0,200}$")
+_SNAP_MAX_FILES = 20_000
+_SNAP_MAX_SCANNED = 50_000
+_SNAP_MAX_BYTES = 256 * 1024 * 1024
+_SNAP_SKIP_DIRS = frozenset((".git", "node_modules", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache"))
+_DEFAULT_WIN_DOCKER_PATHS = (
+    r"C:\Program Files\Docker\Docker\resources\bin\docker.exe",
+)
+_HOST_DOCKER_ENV_KEYS = (
+    "SYSTEMROOT",
+    "PATH",
+    "USERPROFILE",
+    "HOME",
+    "DOCKER_HOST",
+    "DOCKER_CONFIG",
+    "TEMP",
+    "TMP",
+    "COMSPEC",
+)
+
+_CONTAINER_EXE_MAP: dict[str, str] = {
+    "python": "python",
+    "python.exe": "python",
+    "python3": "python3",
+    "pytest": "pytest",
+    "pytest.exe": "pytest",
+    "node": "node",
+    "node.exe": "node",
+    "npm": "npm",
+    "npm.cmd": "npm",
+    "pnpm": "pnpm",
+    "pnpm.cmd": "pnpm",
+    "yarn": "yarn",
+    "yarn.cmd": "yarn",
+    "npx": "npx",
+    "npx.cmd": "npx",
+    "tsc": "tsc",
+    "tsc.cmd": "tsc",
+    "vite": "vite",
+    "vite.cmd": "vite",
+    "vitest": "vitest",
+    "vitest.cmd": "vitest",
+    "jest": "jest",
+    "jest.cmd": "jest",
+    "ruff": "ruff",
+    "ruff.exe": "ruff",
+    "mypy": "mypy",
+    "mypy.exe": "mypy",
+    "flake8": "flake8",
+    "flake8.exe": "flake8",
+    "cargo": "cargo",
+    "cargo.exe": "cargo",
+    "go": "go",
+    "go.exe": "go",
+    "git": "git",
+    "git.exe": "git",
+}
+
+
+def resolve_docker_exe() -> str | None:
+    """Locate the `docker` CLI binary on PATH or standard Windows install path."""
+    found = shutil.which("docker")
+    if found:
+        return found
+    if os.name == "nt":
+        for cand in _DEFAULT_WIN_DOCKER_PATHS:
+            if Path(cand).is_file():
+                return cand
+    return None
+
+
+def configured_docker_verify_image() -> str:
+    """Return the validated Docker sandbox image configured via env or default."""
+    raw = str(os.environ.get("TEAMUP_DOCKER_VERIFY_IMAGE") or DEFAULT_DOCKER_VERIFY_IMAGE).strip()
+    if not _IMAGE_RE.fullmatch(raw) or ".." in raw:
+        raise ValueError(f"invalid TEAMUP_DOCKER_VERIFY_IMAGE: {raw!r}")
+    return raw
+
+
+def _minimal_host_docker_env() -> dict[str, str]:
+    """Build a minimal environment for invoking `docker.exe` itself (never passed into container)."""
+    out: dict[str, str] = {}
+    for key in _HOST_DOCKER_ENV_KEYS:
+        val = os.environ.get(key)
+        if val is not None and "\x00" not in val:
+            out[key] = val
+    return out
+
+
+def _is_link_or_reparse(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def probe_docker_verify_runtime(
+    image: str | None = None,
+    *,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Probe whether a Linux Docker daemon and the sandbox verify image are ready."""
+    try:
+        eff_image = str(image).strip() if image is not None else configured_docker_verify_image()
+        if not _IMAGE_RE.fullmatch(eff_image) or ".." in eff_image:
+            return {
+                "ok": False,
+                "dockerExe": "",
+                "image": eff_image,
+                "osType": "",
+                "reason": "invalid_docker_verify_image",
+            }
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "dockerExe": "",
+            "image": "",
+            "osType": "",
+            "reason": str(exc),
+        }
+
+    docker_exe = resolve_docker_exe()
+    if not docker_exe:
+        return {
+            "ok": False,
+            "dockerExe": "",
+            "image": eff_image,
+            "osType": "",
+            "reason": "docker_cli_not_found",
+        }
+
+    host_env = _minimal_host_docker_env()
+    try:
+        info_proc = subprocess.run(
+            [docker_exe, "info", "--format", "{{.OSType}}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(1.0, float(timeout)),
+            env=host_env,
+            **windows_no_window_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "ok": False,
+            "dockerExe": docker_exe,
+            "image": eff_image,
+            "osType": "",
+            "reason": f"docker_info_failed: {type(exc).__name__}",
+        }
+    os_type = (info_proc.stdout or "").strip().lower()
+    if info_proc.returncode != 0:
+        err = (info_proc.stderr or info_proc.stdout or "").strip()[:160]
+        return {
+            "ok": False,
+            "dockerExe": docker_exe,
+            "image": eff_image,
+            "osType": os_type,
+            "reason": f"docker_engine_unavailable: {err or info_proc.returncode}",
+        }
+    if os_type != "linux":
+        return {
+            "ok": False,
+            "dockerExe": docker_exe,
+            "image": eff_image,
+            "osType": os_type,
+            "reason": f"docker_linux_engine_required (got {os_type or 'unknown'})",
+        }
+
+    try:
+        img_proc = subprocess.run(
+            [docker_exe, "image", "inspect", "--format", "{{.Id}}", eff_image],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(1.0, float(timeout)),
+            env=host_env,
+            **windows_no_window_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "ok": False,
+            "dockerExe": docker_exe,
+            "image": eff_image,
+            "osType": os_type,
+            "reason": f"docker_image_inspect_failed: {type(exc).__name__}",
+        }
+    if img_proc.returncode != 0:
+        return {
+            "ok": False,
+            "dockerExe": docker_exe,
+            "image": eff_image,
+            "osType": os_type,
+            "reason": f"docker_image_missing: {eff_image}",
+        }
+
+    return {
+        "ok": True,
+        "dockerExe": docker_exe,
+        "image": eff_image,
+        "osType": os_type,
+        "reason": "",
+    }
+
+
+def seal_worktree_snapshot(
+    worktree_dir: Path,
+    snapshot_dir: Path,
+    *,
+    is_sensitive_fn: Callable[[str], bool] | None = None,
+    max_files: int = _SNAP_MAX_FILES,
+    max_bytes: int = _SNAP_MAX_BYTES,
+    max_scanned: int = _SNAP_MAX_SCANNED,
+) -> dict[str, int]:
+    """Copy regular, non-sensitive, non-link files from `worktree_dir` into `snapshot_dir`.
+
+    Guarantees no `.git` pointer to the host repository, no Windows junctions / linked mounts,
+    no symlinks/reparse points, and no sensitive credential files are mounted into the container.
+    """
+    if is_sensitive_fn is None:
+        from .mcp_bridge import _is_sensitive_workspace_path
+
+        is_sensitive_fn = _is_sensitive_workspace_path
+    src_root = Path(worktree_dir).resolve()
+    dst_root = Path(snapshot_dir).resolve()
+    dst_root.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(dst_root, 0o755)
+        except OSError:
+            pass
+    files_copied = 0
+    bytes_copied = 0
+    skipped = 0
+    scanned = 0
+    stack: list[tuple[Path, str]] = [(src_root, "")]
+    while stack:
+        cur_dir, rel_prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    scanned += 1
+                    if scanned > max_scanned:
+                        raise ValueError(f"snapshot_scan_limit_exceeded ({max_scanned})")
+                    name = entry.name
+                    if not name or name in (".", ".."):
+                        continue
+                    rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                    rel_cf = name.rstrip(". ").casefold()
+                    if rel_cf == ".git":
+                        skipped += 1
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        skipped += 1
+                        continue
+                    if _is_link_or_reparse(st):
+                        skipped += 1
+                        continue
+                    try:
+                        if is_sensitive_fn(rel):
+                            skipped += 1
+                            continue
+                    except Exception:
+                        skipped += 1
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        if rel_cf in _SNAP_SKIP_DIRS:
+                            skipped += 1
+                            continue
+                        target_dir = dst_root.joinpath(*rel.split("/"))
+                        target_dir_res = target_dir.resolve(strict=False)
+                        try:
+                            target_dir_res.relative_to(dst_root)
+                        except ValueError as exc:
+                            raise ValueError(f"snapshot_path_escape: {rel}") from exc
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        if os.name != "nt":
+                            try:
+                                os.chmod(target_dir, 0o755)
+                            except OSError:
+                                pass
+                        stack.append((Path(entry.path), rel))
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        skipped += 1
+                        continue
+                    if files_copied + 1 > max_files:
+                        raise ValueError(f"snapshot_file_limit_exceeded ({max_files})")
+                    if bytes_copied + int(st.st_size) > max_bytes:
+                        raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
+                    target_path = dst_root.joinpath(*rel.split("/"))
+                    target_resolved = target_path.resolve(strict=False)
+                    try:
+                        target_resolved.relative_to(dst_root)
+                    except ValueError as exc:
+                        raise ValueError(f"snapshot_path_escape: {rel}") from exc
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    copied_this = 0
+                    if os.name != "nt":
+                        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                        try:
+                            src_fd = os.open(entry.path, flags)
+                        except OSError:
+                            skipped += 1
+                            continue
+                        try:
+                            fst = os.fstat(src_fd)
+                            if not stat.S_ISREG(fst.st_mode):
+                                skipped += 1
+                                continue
+                            with os.fdopen(src_fd, "rb", closefd=False) as src_f, open(target_path, "wb") as dst_f:
+                                while True:
+                                    chunk = src_f.read(65536)
+                                    if not chunk:
+                                        break
+                                    copied_this += len(chunk)
+                                    if bytes_copied + copied_this > max_bytes:
+                                        raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
+                                    dst_f.write(chunk)
+                        finally:
+                            os.close(src_fd)
+                        try:
+                            os.chmod(target_path, 0o644)
+                        except OSError:
+                            pass
+                    else:
+                        with open(entry.path, "rb") as src_f, open(target_path, "wb") as dst_f:
+                            while True:
+                                chunk = src_f.read(65536)
+                                if not chunk:
+                                    break
+                                copied_this += len(chunk)
+                                if bytes_copied + copied_this > max_bytes:
+                                    raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
+                                dst_f.write(chunk)
+                    files_copied += 1
+                    bytes_copied += copied_this
+        except OSError:
+            skipped += 1
+            continue
+    return {"filesCopied": files_copied, "bytesCopied": bytes_copied, "skipped": skipped, "scanned": scanned}
+
+
+def _container_relpath(raw_rel: str) -> str | None:
+    """Validate and normalize a relative path for mapping under `/workspace`."""
+    norm = str(raw_rel or "").strip().replace("\\", "/")
+    if not norm or norm in (".", "./"):
+        return ""
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm) or "\x00" in norm:
+        return None
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if any(p == ".." or ":" in p for p in parts):
+        return None
+    return "/".join(parts)
+
+
+def _force_remove_container(docker_exe: str, container_name: str, host_env: dict[str, str], *, timeout: float = 15.0) -> bool:
+    clean_name = str(container_name or "").strip()
+    if not clean_name or not re.fullmatch(r"teamup-verify-[a-f0-9]{8,32}", clean_name):
+        return True
+    for attempt in range(2):
+        try:
+            subprocess.run(
+                [docker_exe, "rm", "-f", clean_name],
+                capture_output=True,
+                timeout=max(2.0, float(timeout)),
+                env=host_env,
+                **windows_no_window_kwargs(),
+            )
+        except Exception:
+            pass
+        try:
+            chk = subprocess.run(
+                [docker_exe, "inspect", "--format", "{{.Id}}", clean_name],
+                capture_output=True,
+                timeout=5.0,
+                env=host_env,
+                **windows_no_window_kwargs(),
+            )
+            if chk.returncode != 0:
+                return True
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(0.2)
+    return False
+
+
+def cleanup_isolated_container(container_name: str, *, timeout: float = 15.0) -> bool:
+    """Force-remove a named Team Up verification container and confirm it is gone."""
+    clean_name = str(container_name or "").strip()
+    if not clean_name or not re.fullmatch(r"teamup-verify-[a-f0-9]{8,32}", clean_name):
+        return True
+    docker_exe = resolve_docker_exe()
+    if not docker_exe:
+        return False
+    return _force_remove_container(docker_exe, clean_name, _minimal_host_docker_env(), timeout=timeout)
+
+
+def run_isolated_docker_verification(
+    worktree_dir: Path,
+    commands: list[Any],
+    python_paths: list[str],
+    *,
+    timeout_default: int = 180,
+    cancel_check: Callable[[], bool] | None = None,
+    on_proc_meta: Callable[[dict[str, Any]], None] | None = None,
+    total_timeout: float | None = None,
+    image: str | None = None,
+    is_sensitive_fn: Callable[[str], bool] | None = None,
+) -> Any:
+    """Execute preset `verifyCommands` against a sealed worktree snapshot inside a hardened container."""
+    from .runtime import VerifyResult, parse_verify_command
+
+    if cancel_check and cancel_check():
+        return VerifyResult(ok=False, passed_count=0, total_count=len(commands), reason_code="task_cancelled")
+    if not commands:
+        return VerifyResult(ok=True, passed_count=0, total_count=0)
+
+    probe = probe_docker_verify_runtime(image)
+    if not probe["ok"]:
+        return VerifyResult(
+            ok=False,
+            passed_count=0,
+            total_count=len(commands),
+            reason_code="isolated_verify_unavailable",
+            failure={
+                "checkName": "isolated-docker-preflight",
+                "exitCode": -1,
+                "outputPreview": redact_secrets_only(f"isolated docker verify unavailable: {probe['reason']}")[:1200],
+            },
+        )
+
+    docker_exe = str(probe["dockerExe"])
+    eff_image = str(probe["image"])
+    host_env = _minimal_host_docker_env()
+
+    snap_root = Path(tempfile.mkdtemp(prefix="teamup-iso-snap-")).resolve()
+    try:
+        if "," in str(snap_root):
+            return VerifyResult(
+                ok=False,
+                passed_count=0,
+                total_count=len(commands),
+                reason_code="isolated_verify_unavailable",
+                failure={
+                    "checkName": "isolated-docker-snapshot",
+                    "exitCode": -1,
+                    "outputPreview": "temp snapshot path contains comma incompatible with docker --mount",
+                },
+            )
+        try:
+            seal_worktree_snapshot(worktree_dir, snap_root, is_sensitive_fn=is_sensitive_fn)
+        except Exception as exc:
+            return VerifyResult(
+                ok=False,
+                passed_count=0,
+                total_count=len(commands),
+                reason_code="isolated_verify_unavailable",
+                failure={
+                    "checkName": "isolated-docker-snapshot",
+                    "exitCode": -1,
+                    "outputPreview": redact_secrets_only(f"failed to seal worktree snapshot: {exc}")[:1200],
+                },
+            )
+
+        # Build strictly container-relative PYTHONPATH (never leaks host absolute paths).
+        py_entries: list[str] = ["/workspace"]
+        for raw_pp in python_paths or []:
+            rel_pp = _container_relpath(str(raw_pp))
+            if rel_pp is None or not rel_pp:
+                continue
+            cand = (snap_root / rel_pp).resolve(strict=False)
+            try:
+                cand.relative_to(snap_root)
+            except ValueError:
+                continue
+            if cand.exists():
+                c_entry = f"/workspace/{rel_pp}"
+                if c_entry not in py_entries:
+                    py_entries.append(c_entry)
+        container_pythonpath = ":".join(py_entries)
+
+        deadline: float | None = None
+        if total_timeout is not None:
+            deadline = time.monotonic() + max(0.0, float(total_timeout))
+
+        passed = 0
+        for idx, raw in enumerate(commands):
+            if cancel_check and cancel_check():
+                return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
+            try:
+                name, argv, cwd_rel, timeout_s = parse_verify_command(raw, idx=idx, timeout_default=timeout_default)
+            except ValueError as exc:
+                return VerifyResult(
+                    ok=False, passed_count=passed, total_count=len(commands),
+                    reason_code="verify_hook_config_invalid",
+                    failure={"checkName": f"verify-{idx + 1}", "exitCode": -1, "outputPreview": str(exc)},
+                )
+            norm_cwd_rel = _container_relpath(cwd_rel)
+            if norm_cwd_rel is None:
+                return VerifyResult(
+                    ok=False, passed_count=passed, total_count=len(commands),
+                    reason_code="verify_hook_config_invalid",
+                    failure={"checkName": name, "exitCode": -1, "outputPreview": f"cwd outside worktree: {cwd_rel}"},
+                )
+            snap_cwd = (snap_root / norm_cwd_rel).resolve(strict=False) if norm_cwd_rel else snap_root
+            try:
+                snap_cwd.relative_to(snap_root)
+            except ValueError:
+                return VerifyResult(
+                    ok=False, passed_count=passed, total_count=len(commands),
+                    reason_code="verify_hook_config_invalid",
+                    failure={"checkName": name, "exitCode": -1, "outputPreview": f"cwd outside worktree: {cwd_rel}"},
+                )
+            if not snap_cwd.is_dir():
+                return VerifyResult(
+                    ok=False, passed_count=passed, total_count=len(commands),
+                    reason_code="verify_hook_config_invalid",
+                    failure={"checkName": name, "exitCode": -1, "outputPreview": f"cwd not found: {cwd_rel}"},
+                )
+            container_cwd = f"/workspace/{norm_cwd_rel}" if norm_cwd_rel else "/workspace"
+
+            exe_base = argv[0].strip().lower()
+            container_exe = _CONTAINER_EXE_MAP.get(exe_base)
+            if not container_exe:
+                return VerifyResult(
+                    ok=False, passed_count=passed, total_count=len(commands),
+                    reason_code="verify_hook_config_invalid",
+                    failure={"checkName": name, "exitCode": -1, "outputPreview": f"disallowed executable in container: {argv[0]}"},
+                )
+
+            effective_timeout = float(timeout_s)
+            if deadline is not None:
+                remaining_budget = deadline - time.monotonic()
+                if remaining_budget <= 0.0:
+                    return VerifyResult(
+                        ok=False, passed_count=passed, total_count=len(commands),
+                        reason_code="verify_hook_timeout",
+                        failure={
+                            "checkName": name,
+                            "exitCode": None,
+                            "outputPreview": "verification total timeout budget exceeded",
+                        },
+                    )
+                effective_timeout = min(effective_timeout, remaining_budget)
+
+            run_token = uuid.uuid4().hex
+            container_name = f"teamup-verify-{run_token[:16]}"
+            docker_argv = [
+                docker_exe, "run",
+                "--rm",
+                "--init",
+                "--name", container_name,
+                "--network=none",
+                "--read-only",
+                "--user", "65534:65534",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges:true",
+                "--pids-limit=128",
+                "--memory=512m",
+                "--cpus=1.0",
+                "--mount", f"type=bind,source={snap_root},target=/workspace,readonly",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,mode=1777,size=128m",
+                "--tmpfs", "/var/tmp:rw,noexec,nosuid,nodev,mode=1777,size=64m",
+                "-w", container_cwd,
+                "-e", "PATH=/usr/local/bin:/usr/bin:/bin",
+                "-e", "HOME=/tmp",
+                "-e", "TMPDIR=/tmp",
+                "-e", "TEMP=/tmp",
+                "-e", "TMP=/tmp",
+                "-e", "PYTHONUTF8=1",
+                "-e", "PYTHONIOENCODING=utf-8",
+                "-e", "PYTHONDONTWRITEBYTECODE=1",
+                "-e", "PYTHONPYCACHEPREFIX=/tmp/pycache",
+                "-e", "NO_COLOR=1",
+                "-e", "FORCE_COLOR=0",
+                "-e", "PYTEST_ADDOPTS=-p no:xonsh -p no:cacheprovider",
+                "-e", f"PYTHONPATH={container_pythonpath}",
+                eff_image,
+                container_exe,
+                *argv[1:],
+            ]
+
+            verify_reported = {"done": False}
+            if on_proc_meta is not None:
+                last_v_err: Exception | None = None
+                v_launch_saved = False
+                for _attempt in range(3):
+                    try:
+                        on_proc_meta({
+                            "state": "launching",
+                            "runToken": run_token,
+                            "workspace": str(snap_root),
+                            "phase": "verify",
+                            "checkName": name,
+                            "isolated": True,
+                            "containerName": container_name,
+                        })
+                        v_launch_saved = True
+                        break
+                    except Exception as exc:
+                        last_v_err = exc
+                        if getattr(exc, "code", "") == "dispatch_already_cancelled":
+                            break
+                        time.sleep(0.05)
+                if not v_launch_saved:
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=passed,
+                        total_count=len(commands),
+                        reason_code="headless_launch_failed",
+                        failure={
+                            "checkName": name,
+                            "exitCode": -1,
+                            "outputPreview": f"failed to persist pre-launch verify state: {last_v_err}",
+                        },
+                    )
+
+            def _verify_progress(info: dict[str, Any]) -> None:
+                if on_proc_meta is None or verify_reported["done"] or not info.get("pid"):
+                    return
+                pid_val = int(info["pid"])
+                pgid_val = int(info["pgid"]) if info.get("pgid") else (pid_val if os.name != "nt" else None)
+                meta_payload: dict[str, Any] = {
+                    "state": "running",
+                    "pid": pid_val,
+                    "pgid": pgid_val,
+                    "sid": pgid_val,
+                    "runToken": str(info.get("runToken") or run_token),
+                    "workspace": str(snap_root),
+                    "phase": "verify",
+                    "checkName": name,
+                    "isolated": True,
+                    "containerName": container_name,
+                }
+                if info.get("startTicks") is not None:
+                    meta_payload["startTicks"] = int(info["startTicks"])
+                try:
+                    on_proc_meta(meta_payload)
+                    verify_reported["done"] = True
+                except Exception:
+                    pass
+
+            container_started = False
+            try:
+                container_started = True
+                res = run_headless_process(
+                    docker_argv,
+                    snap_root,
+                    timeout=effective_timeout,
+                    stall_timeout=effective_timeout,
+                    output_limit=2 * 1024 * 1024,
+                    env=host_env,
+                    on_progress=_verify_progress if on_proc_meta is not None else None,
+                    cancelled=cancel_check,
+                )
+            except JobLaunchUnstarted:
+                container_started = False
+                if on_proc_meta is not None:
+                    try:
+                        on_proc_meta({
+                            "state": "drained",
+                            "runToken": run_token,
+                            "workspace": str(snap_root),
+                            "phase": "verify",
+                            "checkName": name,
+                            "isolated": True,
+                        })
+                    except Exception:
+                        pass
+                raise
+            finally:
+                if container_started:
+                    _force_remove_container(docker_exe, container_name, host_env)
+
+            if on_proc_meta is not None:
+                try:
+                    on_proc_meta({
+                        "state": "drained",
+                        "runToken": run_token,
+                        "workspace": str(snap_root),
+                        "phase": "verify",
+                        "checkName": name,
+                        "isolated": True,
+                    })
+                except Exception:
+                    pass
+
+            combined = ((res.stdout or b"") + b"\n" + (res.stderr or b"")).decode("utf-8", errors="replace").strip()
+            preview = redact_secrets_only(combined[-16384:])[-1200:] if combined else ""
+            if res.status == "cancelled" or (cancel_check and cancel_check()):
+                return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
+            if res.status in ("timeout", "timed_out"):
+                return VerifyResult(
+                    ok=False,
+                    passed_count=passed,
+                    total_count=len(commands),
+                    reason_code="verify_hook_timeout",
+                    failure={"checkName": name, "exitCode": None, "outputPreview": preview or f"status={res.status}"},
+                )
+            if res.status != "exited" or res.exit_code != 0:
+                return VerifyResult(
+                    ok=False,
+                    passed_count=passed,
+                    total_count=len(commands),
+                    reason_code="verify_hook_failed",
+                    failure={
+                        "checkName": name,
+                        "exitCode": res.exit_code,
+                        "outputPreview": preview or f"exit={res.exit_code}",
+                    },
+                )
+            passed += 1
+
+        return VerifyResult(ok=True, passed_count=passed, total_count=len(commands))
+    finally:
+        shutil.rmtree(snap_root, ignore_errors=True)

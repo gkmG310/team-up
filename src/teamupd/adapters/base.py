@@ -13,13 +13,15 @@ from typing import Any
 
 from trisession.readable_diff import redact_secrets_only
 
+from .. import BUILTIN_PULL_ROLES
 from ..cli_versions import detect_cli_version
 from ..env_sync import strip_parent_agent_session_env
 
 
 _ROLE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 _RESERVED_ROLE_IDS = frozenset((
-    "user", "lead", "coordinator", "system", "all", "default", "none", "worker", "advisor", "kimiwork",
+    "user", "lead", "coordinator", "system", "all", "default", "none", "worker", "advisor",
+    *BUILTIN_PULL_ROLES,
 ))
 
 _TEST_CMD_RE = re.compile(

@@ -22,4 +22,5 @@ def _resolve_default_data_root() -> Path:
 DEFAULT_DATA_ROOT = _resolve_default_data_root()
 # Core built-in roles kept for backwards compatibility; dynamic role validation uses `adapters.get_registry()`.
 SUPPORTED_ROLES = ("codex", "antigravity", "opencode", "kimicode", "zcode", "dsh")
-ALL_ROLES = SUPPORTED_ROLES + ("kimiwork", "geminiweb")
+BUILTIN_PULL_ROLES = ("kimiwork", "geminiweb")
+ALL_ROLES = SUPPORTED_ROLES + BUILTIN_PULL_ROLES

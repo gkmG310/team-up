@@ -23,10 +23,11 @@ import uuid
 from trisession.dispatch_spec import normalize_exclusive_path, paths_overlap
 from trisession.readable_diff import redact_secrets_only
 
-from . import SUPPORTED_ROLES
+from . import BUILTIN_PULL_ROLES, SUPPORTED_ROLES
 from .adapters import get_registry
 from .artifacts import evaluate_artifact_acceptance, normalize_artifact_type, requires_git_workspace
 from .diagnostics import DiagnosticsTracker
+from .docker_verify import REMOTE_ISOLATED_VERIFY_ROLES
 from .runtime import ALLOWED_VERIFY_EXECUTABLES, LocalWorktreeRuntime, validate_verify_commands
 from .store_telemetry import StoreTelemetryMixin
 
@@ -43,7 +44,7 @@ def _pull_worker_roles() -> frozenset[str]:
         from .mcp_bridge import pull_worker_roles
         return frozenset(pull_worker_roles())
     except Exception:
-        return frozenset(("kimiwork", "geminiweb"))
+        return frozenset(BUILTIN_PULL_ROLES)
 
 
 def _known_roles() -> tuple[str, ...]:
@@ -1806,6 +1807,7 @@ class TeamUpStore(StoreTelemetryMixin):
         per_role_concurrency: int = DEFAULT_PER_ROLE_CONCURRENCY,
         max_concurrency: int | None = None,
         extra_active_dispatches: dict[str, str] | None = None,
+        exclude_artifact_types: Any = None,
     ) -> dict[str, Any] | None:
         """Atomically pick one ready DAG task and the least-active eligible role."""
         now = utcnow()
@@ -1858,6 +1860,7 @@ class TeamUpStore(StoreTelemetryMixin):
                     role_active_counts=role_active_counts,
                     role_priority=role_priority,
                     incarnation_id=incarnation_id,
+                    exclude_artifact_types=exclude_artifact_types,
                 )
 
     def _claim_next_dispatch_locked(
@@ -1871,11 +1874,20 @@ class TeamUpStore(StoreTelemetryMixin):
         role_active_counts: dict[str, int],
         role_priority: Callable[[str], tuple[Any, ...]] | None,
         incarnation_id: str,
+        exclude_artifact_types: Any = None,
     ) -> dict[str, Any] | None:
+            excluded_artifacts = {
+                normalize_artifact_type(a) for a in (exclude_artifact_types or ()) if str(a or "").strip()
+            }
             running_runs = conn.execute(
                 "SELECT * FROM runs WHERE status = 'running' AND deleted = 0 ORDER BY created_at ASC"
             ).fetchall()
             for run in running_runs:
+                run_artifact_type = normalize_artifact_type(
+                    run["artifact_type"] if "artifact_type" in run.keys() else "code"
+                )
+                if excluded_artifacts and run_artifact_type in excluded_artifacts:
+                    continue
                 run_id = run["run_id"]
                 all_tasks = conn.execute(
                     "SELECT * FROM tasks WHERE run_id = ? ORDER BY ordinal ASC", (run_id,)
@@ -1995,6 +2007,38 @@ class TeamUpStore(StoreTelemetryMixin):
                     self._settle_unreachable_queued_mentions_conn(
                         conn, pending, run_id, run["task_ref"], now=now, reason_override="role_not_selected_for_card",
                     )
+                    isolated_verify_required = chosen_role in REMOTE_ISOLATED_VERIFY_ROLES
+                    if not isolated_verify_required and REMOTE_ISOLATED_VERIFY_ROLES:
+                        iso_roles = tuple(sorted(REMOTE_ISOLATED_VERIFY_ROLES))
+                        placeholders = ",".join("?" for _ in iso_roles)
+                        upstream_cids: set[str] = set()
+                        stack_deps = list(deps)
+                        while stack_deps:
+                            d_cid = str(stack_deps.pop())
+                            if d_cid in upstream_cids:
+                                continue
+                            upstream_cids.add(d_cid)
+                            t_row = task_by_id.get(d_cid)
+                            if t_row is not None:
+                                stack_deps.extend(_json_loads(t_row["depends_on_json"], []))
+                        if upstream_cids:
+                            up_list = tuple(sorted(upstream_cids))
+                            up_ph = ",".join("?" for _ in up_list)
+                            hit_up = conn.execute(
+                                f"SELECT 1 FROM dispatches WHERE run_id = ? AND card_id IN ({up_ph}) "
+                                f"AND role IN ({placeholders}) AND (status = 'passed' OR COALESCE(commit_sha, '') != '') LIMIT 1",
+                                (run_id, *up_list, *iso_roles),
+                            ).fetchone()
+                            if hit_up is not None:
+                                isolated_verify_required = True
+                        if not isolated_verify_required:
+                            hit_self = conn.execute(
+                                f"SELECT 1 FROM dispatches WHERE run_id = ? AND card_id = ? "
+                                f"AND role IN ({placeholders}) AND (COALESCE(commit_sha, '') != '' OR COALESCE(worktree_path, '') != '') LIMIT 1",
+                                (run_id, task["card_id"], *iso_roles),
+                            ).fetchone()
+                            if hit_self is not None:
+                                isolated_verify_required = True
                     return {
                         "dispatchId": dispatch_id,
                         "runId": run_id,
@@ -2026,6 +2070,7 @@ class TeamUpStore(StoreTelemetryMixin):
                         "modelOverride": _json_loads(task["model_overrides_json"], {}).get(chosen_role),
                         "effortOverride": _json_loads(task["effort_overrides_json"], {}).get(chosen_role),
                         "reviewFeedback": str(task["review_feedback"] or ""),
+                        "isolatedVerifyRequired": isolated_verify_required,
                     }
             return None
 

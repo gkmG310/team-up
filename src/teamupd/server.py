@@ -2297,15 +2297,26 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(payload, close=is_cli)
                 return
             if path == "/api/mcp/worker/fs/edit":
+                raw_path = body.get("path") if "path" in body else None
+                raw_mode = body.get("mode") if "mode" in body else "replace"
+                raw_target = body.get("target") if "target" in body else None
+                raw_replacement = body.get("replacement") if "replacement" in body else None
+                raw_content = body.get("content") if "content" in body else None
+                if "expectedCount" in body:
+                    raw_exp = body.get("expectedCount")
+                elif "expected_count" in body:
+                    raw_exp = body.get("expected_count")
+                else:
+                    raw_exp = 1
                 payload = self.app.mcp_leases.edit_workspace_file(
                     dispatch_id,
                     role=role,
-                    path=str(body.get("path") or ""),
-                    mode=str(body.get("mode") or "replace"),
-                    target=str(body.get("target") or ""),
-                    replacement=str(body.get("replacement") or ""),
-                    content=str(body.get("content") or ""),
-                    expected_count=body.get("expectedCount", body.get("expected_count", 1)),
+                    path=raw_path,  # type: ignore[arg-type]
+                    mode=raw_mode,  # type: ignore[arg-type]
+                    target=raw_target,
+                    replacement=raw_replacement,
+                    content=raw_content,
+                    expected_count=raw_exp,  # type: ignore[arg-type]
                 )
                 self._send_json(payload, close=is_cli)
                 return

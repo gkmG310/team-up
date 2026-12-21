@@ -9,6 +9,7 @@ import stat
 import threading
 from typing import Any
 
+from .. import BUILTIN_PULL_ROLES
 from .antigravity import AntigravityAdapter
 from .base import CliAdapter, HostCliInfo, is_valid_role_id, sanitize_user_extra
 from .claude_code import ClaudeCodeAdapter
@@ -269,6 +270,11 @@ class AdapterRegistry:
                 if not isinstance(entry, dict):
                     warnings.append(f"忽略无效主机配置: {raw_role}")
                     continue
+                if role in BUILTIN_PULL_ROLES:
+                    warnings.append(
+                        f"自定义主机角色 {raw_role} 与内建拉取角色冲突，已跳过（请重命名迁移自定义角色，或直接使用内建 {role} MCP 通道）"
+                    )
+                    continue
                 if not is_valid_role_id(role):
                     warnings.append(f"忽略非法主机角色名: {raw_role}")
                     continue
@@ -313,6 +319,10 @@ class AdapterRegistry:
             return self._generation
 
     def register(self, adapter: CliAdapter) -> None:
+        if str(adapter.role or "").strip().lower() in BUILTIN_PULL_ROLES:
+            raise ValueError(
+                f"reserved_pull_role: {adapter.role} 与内建拉取角色冲突，请重命名迁移自定义 CLI 角色"
+            )
         if not is_valid_role_id(adapter.role):
             raise ValueError(f"invalid_role_id: {adapter.role}")
         with self._lock:

@@ -392,10 +392,17 @@ def _drain_orphaned_dispatch_process_core(item: dict[str, Any]) -> tuple[bool, l
         return True, []
 
     if os.name == "nt":
-        if pid_int is None or not _is_pid_alive(pid_int):
-            return True, []
-        drained = terminate_pids([pid_int])
-        return drained, [pid_int]
+        proc_ok = True
+        killed: list[int] = []
+        if pid_int is not None and _is_pid_alive(pid_int):
+            proc_ok = terminate_pids([pid_int])
+            killed = [pid_int]
+        if proc_meta.get("isolated") and proc_meta.get("containerName"):
+            from .docker_verify import cleanup_isolated_container
+
+            if not cleanup_isolated_container(str(proc_meta["containerName"])):
+                return False, killed
+        return proc_ok, killed
 
     own_pid = os.getpid()
     parent_pid = os.getppid() if hasattr(os, "getppid") else -1
@@ -422,9 +429,19 @@ def _drain_orphaned_dispatch_process_core(item: dict[str, Any]) -> tuple[bool, l
     if state == "gone":
         if pid_int is not None and pid_int != target_pgid and _is_pid_alive(pid_int):
             return False, []
+        if proc_meta.get("isolated") and proc_meta.get("containerName"):
+            from .docker_verify import cleanup_isolated_container
+
+            if not cleanup_isolated_container(str(proc_meta["containerName"])):
+                return False, []
         return True, []
     if state == "owned_active":
         drained = terminate_pids([pid_int] if pid_int else [], pgids=[target_pgid])
+        if proc_meta.get("isolated") and proc_meta.get("containerName"):
+            from .docker_verify import cleanup_isolated_container
+
+            if not cleanup_isolated_container(str(proc_meta["containerName"])):
+                return False, [target_pgid]
         return drained, [target_pgid]
     # Unverified active process (e.g. recycled PID in unrelated session or no ownership proof):
     # Do NOT blindly kill; keep dispatch held for manual verification.
@@ -453,14 +470,14 @@ def _cleanup_orphaned_isolated_cwd(item: dict[str, Any]) -> None:
             proc_meta = None
     if not isinstance(proc_meta, dict):
         return
-    if not str(proc_meta.get("targetWorkspace") or "").strip():
+    if not str(proc_meta.get("targetWorkspace") or "").strip() and not proc_meta.get("isolated"):
         return
     ws_raw = str(proc_meta.get("workspace") or "").strip()
     if not ws_raw:
         return
     try:
         ws_path = Path(ws_raw)
-        if not ws_path.name.startswith("teamup-cwd-") or ws_path.is_symlink():
+        if not ws_path.name.startswith(("teamup-cwd-", "teamup-iso-snap-")) or ws_path.is_symlink():
             return
         tmp_root = Path(tempfile.gettempdir()).resolve()
         if ws_path.resolve().parent != tmp_root:
@@ -2174,6 +2191,25 @@ class DispatchScheduler:
                 mention_pairs_code = list(zip(included_mention_ids, mention_texts))
                 mentions_confirmed = {"done": False}
 
+                need_isolated_job = bool(job.get("isolatedVerifyRequired"))
+                if need_isolated_job:
+                    iso_checker = getattr(self.runtime, "is_isolated_verify_ready", None)
+                    if callable(iso_checker):
+                        iso_ok, iso_reason = iso_checker()
+                    else:
+                        from .docker_verify import probe_docker_verify_runtime
+
+                        probe = probe_docker_verify_runtime()
+                        iso_ok, iso_reason = bool(probe.get("ok")), str(probe.get("reason") or "")
+                    if not iso_ok:
+                        self._finish_dispatch(
+                            dispatch_id,
+                            passed=False,
+                            reason_code="isolated_verify_unavailable",
+                            summary=f"下游卡片继承远端提交，需 Docker 隔离验证运行时: {iso_reason}",
+                        )
+                        return
+
                 code_sections = build_worker_prompt_sections(
                     task_ref=job["taskRef"],
                     card_id=job["cardId"],
@@ -2181,7 +2217,7 @@ class DispatchScheduler:
                     card_summary=job["cardSummary"],
                     workspace=handle.worktree_dir,
                     exclusive_paths=job["paths"],
-                    verify_commands=job["verifyCommands"],
+                    verify_commands=[] if need_isolated_job else job["verifyCommands"],
                     rework_feedback=rework_feedback,
                     targeted_mention_entries=mention_pairs_code,
                     confirmed_decisions=job.get("confirmedDecisions") or [],
@@ -2277,17 +2313,37 @@ class DispatchScheduler:
                         _confirm_mentions_once_code(tx_prompt, tx_mids)
 
                 def _run_verify_tracked() -> Any:
+                    need_isolated = bool(job.get("isolatedVerifyRequired"))
                     v_kwargs: dict[str, Any] = {
                         "cancel_check": lambda: self._is_cancelled(dispatch_id, cancel_ev),
                     }
+                    accepts_isolated = False
                     try:
                         v_sig = inspect.signature(self.runtime.run_verification)
-                        if "on_proc_meta" in v_sig.parameters or any(
+                        has_varkw = any(
                             p.kind == inspect.Parameter.VAR_KEYWORD for p in v_sig.parameters.values()
-                        ):
+                        )
+                        if "on_proc_meta" in v_sig.parameters or has_varkw:
                             v_kwargs["on_proc_meta"] = _record_proc_meta
+                        accepts_isolated = "isolated" in v_sig.parameters or has_varkw
                     except (TypeError, ValueError):
                         pass
+                    if need_isolated:
+                        if not accepts_isolated:
+                            from .runtime import VerifyResult
+
+                            return VerifyResult(
+                                ok=False,
+                                passed_count=0,
+                                total_count=len(job.get("verifyCommands") or []),
+                                reason_code="isolated_verify_unavailable",
+                                failure={
+                                    "checkName": "isolated-docker-preflight",
+                                    "exitCode": -1,
+                                    "outputPreview": "runtime does not support isolated verification",
+                                },
+                            )
+                        v_kwargs["isolated"] = True
                     return self.runtime.run_verification(
                         handle,
                         job["verifyCommands"],
@@ -2495,7 +2551,11 @@ class DispatchScheduler:
                         # Preserve task_cancelled (or daemon shutdown interruption) and non-retryable verify_hook_config_invalid!
                         fail_code = (
                             salvage_verify.reason_code
-                            if salvage_verify.reason_code in ("task_cancelled", "verify_hook_config_invalid")
+                            if salvage_verify.reason_code in (
+                                "task_cancelled",
+                                "verify_hook_config_invalid",
+                                "isolated_verify_unavailable",
+                            )
                             else (out_rc or "headless_timed_out")
                         )
                         if fail_code == "task_cancelled":
