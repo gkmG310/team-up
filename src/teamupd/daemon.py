@@ -36,6 +36,7 @@ else:
 from . import DEFAULT_DATA_ROOT, DEFAULT_PORT, DEPLOYMENT_ID, VERSION
 from .diagnostics import DiagnosticsTracker
 from .env_sync import sync_login_path
+from .feishu_bot import FeishuBotConfig, FeishuBotService
 try:
     from .env_sync import sanitize_process_env_inplace
 except Exception:
@@ -481,6 +482,17 @@ def run_daemon(
                     raise
             return None
 
+        feishu_bot: FeishuBotService | None = None
+        if not sandbox_mode:
+            try:
+                feishu_cfg = FeishuBotConfig.load(data_root)
+                feishu_bot = FeishuBotService(config=feishu_cfg)
+                if feishu_cfg.enabled:
+                    feishu_bot.start()
+            except Exception as exc:
+                print(f"[teamupd] feishu bot init skipped: {exc}", file=sys.stderr)
+                feishu_bot = None
+
         app = TeamUpApp(
             store=store,
             runtime=runtime,
@@ -501,6 +513,7 @@ def run_daemon(
             keep_awake=keep_awake,
             diagnostics=diagnostics,
             sandbox_mode=sandbox_mode,
+            feishu_bot=feishu_bot,
         )
         httpd = TeamUpHTTPServer(("127.0.0.1", int(port)), app)
 
@@ -549,6 +562,11 @@ def run_daemon(
             sighup_pipe = None
         if app is not None:
             app.kimi_renewal.stop()
+            if getattr(app, "feishu_bot", None) is not None:
+                try:
+                    app.feishu_bot.stop()
+                except Exception:
+                    pass
         if scheduler is not None:
             scheduler.stop()
         if httpd is not None:
