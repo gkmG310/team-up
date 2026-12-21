@@ -4253,5 +4253,252 @@ class RemoteMcpR7CodexRegressionTests(unittest.TestCase):
                     headless_job.run_headless_process([sys.executable, "--version"], harness.repo, timeout=10.0)
 
 
+class RemoteMcpR8CodexRegressionTests(unittest.TestCase):
+    @staticmethod
+    def _dispatch_row(harness: _Harness, dispatch_id: str):
+        with harness.app.store._read() as conn:
+            return conn.execute("SELECT * FROM dispatches WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+
+    def test_r8_p1_1_held_cancelled_late_running_never_erases_conflict_or_sql_pid(self) -> None:
+        from unittest import mock
+
+        from teamupd import scheduler as sched_mod
+
+        cname = "teamup-verify-abcdef1234567890"
+
+        # (a) SQL pid=22002 vs JSON pid=11001, same runToken/containerName, late running with pid=None.
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "r8p11a.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r8p11a.py", "src/r8p11a.py")
+            run = harness.create_run(role="codex", artifact_type="code", paths=["src/r8p11a.py"])
+            job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did = job["dispatchId"]
+            harness.app.store.mark_dispatch_runtime(
+                did,
+                pid=11001,
+                proc_meta={"state": "running", "pid": 11001, "runToken": "t1", "isolated": True, "containerName": cname},
+            )
+            harness.app.store.mark_dispatch_runtime(did, pid=22002)
+            harness.app.store.retry_card(run["taskRef"], card_id=job["cardId"], drain_orphan=lambda _item: (False, []))
+            harness.app.store.mark_dispatch_runtime(
+                did,
+                proc_meta={"state": "running", "runToken": "t1", "isolated": True, "containerName": cname, "pid": None},
+            )
+            r = self._dispatch_row(harness, did)
+            m = json.loads(r["proc_meta_json"])
+            self.assertEqual(r["pid"], 22002)
+            self.assertEqual(m["pid"], 11001)
+            self.assertTrue(m["identityConflict"])
+            fake_k32, _ = _make_fake_win_k32(open_error=87)
+            with (
+                mock.patch.object(sched_mod.os, "name", "nt"),
+                mock.patch.object(sched_mod, "_win_kernel32", return_value=fake_k32),
+                mock.patch("teamupd.docker_verify.cleanup_isolated_container", return_value=True),
+                mock.patch("ctypes.get_last_error", return_value=87, create=True),
+            ):
+                ok_d, unv_d = harness.app.store.drain_dispatches([did], drain_orphan=sched_mod.drain_orphaned_dispatch_process)
+                rec_cnt, _ = harness.app.store.recover_orphaned_dispatches(drain_orphan=sched_mod.drain_orphaned_dispatch_process)
+            self.assertFalse(ok_d)
+            self.assertEqual(unv_d, [did])
+            self.assertEqual(rec_cnt, 0)
+            self.assertIsNone(harness.app.store.claim_next_dispatch(available_roles={"codex"}, per_role_concurrency=4))
+
+        # (b) No-token SQL pid=22002 vs JSON pid=11001, late running with pid=22002 must NOT overwrite JSON pid.
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "r8p11b.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r8p11b.py", "src/r8p11b.py")
+            run = harness.create_run(role="codex", artifact_type="code", paths=["src/r8p11b.py"])
+            job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did = job["dispatchId"]
+            harness.app.store.mark_dispatch_runtime(did, pid=11001, proc_meta={"state": "running", "pid": 11001})
+            harness.app.store.mark_dispatch_runtime(did, pid=22002)
+            harness.app.store.retry_card(run["taskRef"], card_id=job["cardId"], drain_orphan=lambda _item: (False, []))
+            harness.app.store.mark_dispatch_runtime(did, proc_meta={"state": "running", "pid": 22002})
+            r = self._dispatch_row(harness, did)
+            m = json.loads(r["proc_meta_json"])
+            self.assertEqual(r["pid"], 22002)
+            self.assertEqual(m["pid"], 11001)
+            self.assertTrue(m["identityConflict"])
+            ok_d, unv_d = harness.app.store.drain_dispatches([did], drain_orphan=lambda _item: (True, []))
+            rec_cnt, _ = harness.app.store.recover_orphaned_dispatches(drain_orphan=lambda _item: (True, []))
+            self.assertFalse(ok_d)
+            self.assertEqual(unv_d, [did])
+            self.assertEqual(rec_cnt, 0)
+            self.assertIsNone(harness.app.store.claim_next_dispatch(available_roles={"codex"}, per_role_concurrency=4))
+
+        # (c) SQL-only variant: SQL pid=11001 + JSON running/token, late running with clear_pid=True must NOT wipe SQL pid.
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "r8p11c.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r8p11c.py", "src/r8p11c.py")
+            run = harness.create_run(role="codex", artifact_type="code", paths=["src/r8p11c.py"])
+            job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did = job["dispatchId"]
+            harness.app.store.mark_dispatch_runtime(did, pid=11001, proc_meta={"state": "running", "runToken": "t2"})
+            harness.app.store.retry_card(run["taskRef"], card_id=job["cardId"], drain_orphan=lambda _item: (False, []))
+            harness.app.store.mark_dispatch_runtime(did, clear_pid=True, proc_meta={"state": "running", "runToken": "t2"})
+            self.assertEqual(self._dispatch_row(harness, did)["pid"], 11001)
+            ok_d, _ = harness.app.store.drain_dispatches([did], drain_orphan=lambda _item: (False, []))
+            self.assertFalse(ok_d)
+            self.assertTrue(harness.app.store._is_dispatch_drain_held(self._dispatch_row(harness, did)))
+
+        # (d) Positive contrast: same-generation backfill fills missing SQL & JSON pid without identityConflict.
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "r8p11d.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r8p11d.py", "src/r8p11d.py")
+            run = harness.create_run(role="codex", artifact_type="code", paths=["src/r8p11d.py"])
+            job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did = job["dispatchId"]
+            harness.app.store.mark_dispatch_runtime(did, proc_meta={"state": "launching", "runToken": "t3"})
+            harness.app.store.retry_card(run["taskRef"], card_id=job["cardId"], drain_orphan=lambda _item: (False, []))
+            harness.app.store.mark_dispatch_runtime(did, pid=33003, proc_meta={"state": "running", "runToken": "t3", "pid": 33003})
+            r = self._dispatch_row(harness, did)
+            m = json.loads(r["proc_meta_json"])
+            self.assertEqual(r["pid"], 33003)
+            self.assertEqual(m["pid"], 33003)
+            self.assertFalse(bool(m.get("identityConflict")))
+
+    def test_r8_p1_2_isolated_verify_ordinary_exc_with_failed_cleanup_meta_writes_still_settles_drain_held(self) -> None:
+        import shutil
+        from unittest import mock
+
+        from teamupd import docker_verify
+        from teamupd.store import StoreError
+
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+
+        kept_snap: Path | None = None
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "r8p12.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r8p12.py", "src/r8p12.py")
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/r8p12.py"],
+                verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+            )
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+            harness.app.mcp_leases.edit_workspace_file(did, role="geminiweb", path="src/r8p12.py", mode="write", content="x = 2\n")
+
+            orig_mark = harness.app.store.mark_dispatch_runtime
+            cleanup_write_fails = {"n": 0}
+            run_calls = {"n": 0}
+
+            def _failing_cleanup_mark(dispatch_id, *args, **kwargs):
+                pm = kwargs.get("proc_meta")
+                if isinstance(pm, dict) and pm.get("state") == "cleanup_pending":
+                    cleanup_write_fails["n"] += 1
+                    if cleanup_write_fails["n"] <= 3:
+                        raise OSError("db busy during cleanup_pending write")
+                return orig_mark(dispatch_id, *args, **kwargs)
+
+            def _fake_run(*_a, on_progress=None, **_kw):
+                run_calls["n"] += 1
+                if on_progress is not None:
+                    on_progress({"pid": 77777, "cpuSeconds": 0.0, "fsChanges": 0, "outputBytes": 0, "elapsedSec": 0.0})
+                raise OSError("simulated runner io fail")
+
+            try:
+                with (
+                    mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                    mock.patch("teamupd.docker_verify.run_headless_process", side_effect=_fake_run),
+                    mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+                    mock.patch.object(harness.app.store, "mark_dispatch_runtime", side_effect=_failing_cleanup_mark),
+                ):
+                    res1 = harness.app.mcp_leases.submit(did, role="geminiweb", summary="first", passed=True)
+                    row = self._dispatch_row(harness, did)
+                    meta = json.loads(row["proc_meta_json"])
+                    kept_snap = Path(meta["workspace"]) if meta.get("workspace") else None
+                    self.assertFalse(res1.get("accepted"))
+                    self.assertFalse(res1.get("retryInPlace"))
+                    self.assertEqual(res1.get("reasonCode"), "orphan_process_drain_unverified")
+                    self.assertTrue(res1.get("settled"))
+                    self.assertEqual(cleanup_write_fails["n"], 3)
+                    self.assertEqual(run_calls["n"], 1)
+
+                    self.assertTrue(harness.app.store._is_dispatch_drain_held(row))
+                    self.assertEqual(meta["state"], "cleanup_pending")
+                    self.assertTrue(meta["procDrainUnverified"])
+                    self.assertTrue(meta["drainHeld"])
+                    self.assertEqual(row["pid"], 77777)
+
+                    with self.assertRaises(StoreError):
+                        harness.app.mcp_leases.submit(did, role="geminiweb", summary="second", passed=True)
+                    self.assertEqual(run_calls["n"], 1)
+            finally:
+                if kept_snap is not None and kept_snap.exists():
+                    shutil.rmtree(kept_snap, ignore_errors=True)
+
+            # Direct JobDrainUnverified chaining check: preserves __cause__ and caches pid even when running write also failed.
+            dir_events: list[dict] = []
+            dir_snap: Path | None = None
+            def _fail_all_writes(m: dict) -> None:
+                dir_events.append(dict(m))
+                if m.get("state") in ("running", "cleanup_pending"):
+                    raise OSError("post-launch write failed")
+            def _io_run(*_a, on_progress=None, **_kw):
+                if on_progress is not None:
+                    on_progress({"pid": 66666, "cpuSeconds": 0.0, "fsChanges": 0, "outputBytes": 0, "elapsedSec": 0.0})
+                raise OSError("runner boom")
+            try:
+                from trisession.headless_job import JobDrainUnverified
+
+                with (
+                    mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                    mock.patch("teamupd.docker_verify.run_headless_process", side_effect=_io_run),
+                    mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+                ):
+                    with self.assertRaises(JobDrainUnverified) as ctx_dir:
+                        docker_verify.run_isolated_docker_verification(
+                            harness.repo,
+                            [{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+                            [],
+                            on_proc_meta=_fail_all_writes,
+                        )
+                pmeta = getattr(ctx_dir.exception, "pending_meta", None) or {}
+                dir_snap = Path(pmeta["workspace"]) if pmeta.get("workspace") else None
+                self.assertIsInstance(ctx_dir.exception.__cause__, OSError)
+                self.assertEqual(pmeta.get("pid"), 66666)
+                self.assertTrue(pmeta.get("procDrainUnverified"))
+            finally:
+                if dir_snap is not None and dir_snap.exists():
+                    shutil.rmtree(dir_snap, ignore_errors=True)
+
+            # Contrast: KeyboardInterrupt propagates directly (not wrapped in JobDrainUnverified) while keeping snap_root.
+            snap_events: list[dict] = []
+            def _ki_run(*_a, on_progress=None, **_kw):
+                if on_progress is not None:
+                    on_progress({"pid": 88888, "cpuSeconds": 0.0, "fsChanges": 0, "outputBytes": 0, "elapsedSec": 0.0})
+                raise KeyboardInterrupt("user interrupt")
+
+            ki_snap: Path | None = None
+            try:
+                with (
+                    mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                    mock.patch("teamupd.docker_verify.run_headless_process", side_effect=_ki_run),
+                    mock.patch("teamupd.docker_verify._force_remove_container", return_value=True) as mock_rm,
+                ):
+                    with self.assertRaises(KeyboardInterrupt):
+                        docker_verify.run_isolated_docker_verification(
+                            harness.repo,
+                            [{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+                            [],
+                            on_proc_meta=lambda m: snap_events.append(dict(m)),
+                        )
+                cp_ev = next(e for e in snap_events if e.get("state") == "cleanup_pending")
+                ki_snap = Path(cp_ev["workspace"])
+                self.assertEqual(mock_rm.call_count, 1)
+                self.assertTrue(cp_ev.get("procDrainUnverified"))
+                self.assertTrue(ki_snap.is_dir())
+            finally:
+                if ki_snap is not None and ki_snap.exists():
+                    shutil.rmtree(ki_snap, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

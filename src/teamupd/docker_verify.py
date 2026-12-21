@@ -688,6 +688,8 @@ def run_isolated_docker_verification(
                         },
                     )
 
+            last_reported_proc: dict[str, Any] = {}
+
             def _verify_progress(info: dict[str, Any]) -> None:
                 if on_proc_meta is None or verify_reported["done"] or not info.get("pid"):
                     return
@@ -716,6 +718,9 @@ def run_isolated_docker_verification(
                             meta_payload["startTicks"] = int(win_ticks)
                     except Exception:
                         pass
+                for pk in ("pid", "pgid", "sid", "startTicks"):
+                    if meta_payload.get(pk) is not None and pk not in last_reported_proc:
+                        last_reported_proc[pk] = meta_payload[pk]
                 try:
                     on_proc_meta(meta_payload)
                     verify_reported["done"] = True
@@ -817,6 +822,7 @@ def run_isolated_docker_verification(
                                 "checkName": name,
                                 "isolated": True,
                                 "containerName": container_name,
+                                **last_reported_proc,
                             }
                             if drain_exc is not None or run_exc is not None:
                                 pending_meta_out["procDrainUnverified"] = True
@@ -849,18 +855,23 @@ def run_isolated_docker_verification(
                     except Exception:
                         pass
                 raise drain_exc
+            if run_exc is not None:
+                if not isinstance(run_exc, Exception):
+                    raise run_exc
+                detail = (
+                    f"unable to confirm removal of isolated container {container_name} "
+                    if not cleanup_ok
+                    else "isolated verify aborted with unverified host process drain "
+                )
+                safe_err = redact_secrets_only(f"{type(run_exc).__name__}: {run_exc}")[:600]
+                drain_err = JobDrainUnverified(f"{detail}after {safe_err}")
+                if pending_meta_out is not None:
+                    try:
+                        setattr(drain_err, "pending_meta", dict(pending_meta_out))
+                    except Exception:
+                        pass
+                raise drain_err from run_exc
             if not cleanup_ok:
-                if run_exc is not None:
-                    drain_err = JobDrainUnverified(
-                        f"unable to confirm removal of isolated container {container_name} "
-                        f"after {type(run_exc).__name__}: {run_exc}"
-                    )
-                    if pending_meta_out is not None:
-                        try:
-                            setattr(drain_err, "pending_meta", dict(pending_meta_out))
-                        except Exception:
-                            pass
-                    raise drain_err from run_exc
                 return VerifyResult(
                     ok=False,
                     passed_count=passed,
@@ -873,8 +884,6 @@ def run_isolated_docker_verification(
                     },
                     pending_proc_meta=dict(pending_meta_out) if pending_meta_out is not None else None,
                 )
-            if run_exc is not None:
-                raise run_exc
 
             combined = ((res.stdout or b"") + b"\n" + (res.stderr or b"")).decode("utf-8", errors="replace").strip()
             preview = redact_secrets_only(combined[-16384:])[-1200:] if combined else ""
