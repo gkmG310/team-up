@@ -381,6 +381,8 @@ class McpLease:
     actual_model: str = ""
     reported_usage: dict[str, Any] | None = None
     usage_recorded: bool = False
+    pending_usage_snapshot: dict[str, Any] | None = None
+    pending_verify_result: dict[str, Any] | None = None
     submitting: bool = False
     submit_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
@@ -2217,7 +2219,10 @@ class McpLeaseManager:
         if undelivered_requeue:
             usage_snap = None
         elif usage_snapshot is _UNSET:
-            usage_snap = self._build_usage_snapshot(lease)
+            if lease is not None and isinstance(lease.pending_usage_snapshot, dict):
+                usage_snap = dict(lease.pending_usage_snapshot)
+            else:
+                usage_snap = self._build_usage_snapshot(lease)
         else:
             usage_snap = dict(usage_snapshot) if isinstance(usage_snapshot, dict) else None
         frozen: dict[str, Any] = {
@@ -2238,6 +2243,9 @@ class McpLeaseManager:
             "next_retry_at": 0.0,
         }
         with self._lock:
+            if lease is not None:
+                lease.pending_verify_result = None
+                lease.pending_usage_snapshot = None
             self._pending_settlements[dispatch_id] = frozen
             self._flushing_settlements.add(dispatch_id)
             self._inflight_settlements = int(self._inflight_settlements or 0) + 1
@@ -2887,13 +2895,17 @@ class McpLeaseManager:
         state_unknown = {"hit": False}
 
         def _cancel_check() -> bool:
+            _cancel_check._state_unknown = False  # type: ignore[attr-defined]
             cs = self._query_dispatch_cancelled(did)
             if cs is None:
                 if need_isolated:
                     state_unknown["hit"] = True
+                    _cancel_check._state_unknown = True  # type: ignore[attr-defined]
                     return True
                 return self._is_scheduler_stopped()
             return cs is True or self._is_scheduler_stopped()
+
+        _cancel_check._state_unknown = False  # type: ignore[attr-defined]
 
         def _map_unknown(res: Any) -> Any:
             if state_unknown["hit"] and str(getattr(res, "reason_code", "") or "") == "task_cancelled":
@@ -3083,6 +3095,7 @@ class McpLeaseManager:
         attempt_no: int,
         max_attempts: int,
         usage_snapshot: Any = _UNSET,
+        replay_verify: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         handle = lease.handle
         paths = [str(p) for p in ((lease.job or {}).get("paths") or [])]
@@ -3126,10 +3139,14 @@ class McpLeaseManager:
                 pass
 
         try:
-            if self._requires_isolated_verify(lease.role, lease.job):
+            if replay_verify is None and self._requires_isolated_verify(lease.role, lease.job):
                 self._require_isolated_verify_ready()
 
-            detach = getattr(self.runtime, "detach_repo_map", None)
+            detach = (
+                getattr(self.runtime, "detach_repo_map", None)
+                if replay_verify is None
+                else None
+            )
             if callable(detach):
                 detached = False
                 try:
@@ -3156,11 +3173,13 @@ class McpLeaseManager:
                         settled=settled_fail is not None,
                     )
 
-            if self._require_dispatch_cancel_state(lease):
+            if replay_verify is None and self._require_dispatch_cancel_state(lease):
                 return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
 
             try:
-                scope_res = self.runtime.check_scoped_changes(handle, paths)
+                scope_res = None
+                if replay_verify is None:
+                    scope_res = self.runtime.check_scoped_changes(handle, paths)
             except Exception as exc:
                 conclusion = _redact_bounded(f"写域校验异常：{exc}", 240)
                 settled_fail = self._settle_failure(
@@ -3178,7 +3197,7 @@ class McpLeaseManager:
                     settled=settled_fail is not None,
                 )
 
-            if not getattr(scope_res, "ok", False):
+            if replay_verify is None and not getattr(scope_res, "ok", False):
                 scope_rc = str(getattr(scope_res, "reason_code", "") or "headless_write_scope_mismatch")
                 out_of_scope = [str(p) for p in (getattr(scope_res, "out_of_scope_paths", None) or [])]
                 conclusion = self._scope_conclusion(scope_res)
@@ -3223,83 +3242,58 @@ class McpLeaseManager:
             verify_python_path = [str(p) for p in ((lease.job or {}).get("verifyPythonPath") or [])]
             verified_count = 0
             if verify_commands:
-                if self._requires_isolated_verify(lease.role, lease.job):
-                    self._require_isolated_verify_ready()
-                try:
-                    verify_timeout = self._prepare_verify_lease_budget(lease, usage_snapshot=usage_snapshot)
-                except StoreError as exc:
-                    if exc.code == "dispatch_cancelled":
-                        return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
-                    raise
-                self._mark_status(lease, "verifying")
-                lease.phase = "verifying"
-                self._write_live_progress(
-                    lease,
-                    phase="verifying",
-                    current_action="运行门禁验收命令",
-                    notify=True,
-                )
-                try:
-                    verify_timeout = self._prepare_verify_lease_budget(
-                        lease,
-                        extend=False,
-                        usage_snapshot=usage_snapshot,
-                    )
-                except StoreError as exc:
-                    if exc.code == "dispatch_cancelled":
-                        return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
-                    raise
-                try:
-                    verify_res = self._run_verify(
-                        handle,
-                        verify_commands,
-                        verify_python_path,
-                        lease=lease,
-                        total_timeout_override=verify_timeout,
-                    )
-                except JobDrainUnverified as exc:
-                    pending_meta = getattr(exc, "pending_meta", None)
-                    if not isinstance(pending_meta, dict) or not pending_meta:
-                        pending_meta = {"procDrainUnverified": True, "drainHeld": True}
+                if replay_verify is not None:
                     verify_res = VerifyResult(
-                        ok=False,
-                        passed_count=0,
+                        ok=bool(replay_verify.get("ok", False)),
+                        passed_count=int(replay_verify.get("passed_count", 0) or 0),
                         total_count=len(verify_commands),
-                        reason_code="orphan_process_drain_unverified",
-                        failure={
-                            "checkName": "isolated-docker-drain",
-                            "exitCode": None,
-                            "outputPreview": _redact_bounded(str(exc), 1200),
-                        },
-                        pending_proc_meta=dict(pending_meta),
+                        reason_code=str(replay_verify.get("reason_code", "") or ""),
+                        failure=(
+                            dict(replay_verify["failure"])
+                            if isinstance(replay_verify.get("failure"), dict)
+                            else None
+                        ),
+                        pending_proc_meta=replay_verify.get("pending_proc_meta"),
                     )
-                except JobLaunchUnstarted as exc:
+                else:
                     if self._requires_isolated_verify(lease.role, lease.job):
-                        verify_res = VerifyResult(
-                            ok=False,
-                            passed_count=0,
-                            total_count=len(verify_commands),
-                            reason_code="isolated_verify_unavailable",
-                            failure={
-                                "checkName": "isolated-docker-launch",
-                                "exitCode": -1,
-                                "outputPreview": _redact_bounded(str(exc), 1200),
-                            },
+                        self._require_isolated_verify_ready()
+                    try:
+                        verify_timeout = self._prepare_verify_lease_budget(lease, usage_snapshot=usage_snapshot)
+                    except StoreError as exc:
+                        if exc.code == "dispatch_cancelled":
+                            return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
+                        raise
+                    self._mark_status(lease, "verifying")
+                    lease.phase = "verifying"
+                    self._write_live_progress(
+                        lease,
+                        phase="verifying",
+                        current_action="运行门禁验收命令",
+                        notify=True,
+                    )
+                    try:
+                        verify_timeout = self._prepare_verify_lease_budget(
+                            lease,
+                            extend=False,
+                            usage_snapshot=usage_snapshot,
                         )
-                    else:
-                        verify_res = VerifyResult(
-                            ok=False,
-                            passed_count=0,
-                            total_count=len(verify_commands),
-                            reason_code="verify_hook_failed",
-                            failure={
-                                "checkName": "verify",
-                                "exitCode": -1,
-                                "outputPreview": _redact_bounded(str(exc), 1200),
-                            },
+                    except StoreError as exc:
+                        if exc.code == "dispatch_cancelled":
+                            return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
+                        raise
+                    try:
+                        verify_res = self._run_verify(
+                            handle,
+                            verify_commands,
+                            verify_python_path,
+                            lease=lease,
+                            total_timeout_override=verify_timeout,
                         )
-                except StoreError as exc:
-                    if exc.code == "orphan_process_drain_unverified":
+                    except JobDrainUnverified as exc:
+                        pending_meta = getattr(exc, "pending_meta", None)
+                        if not isinstance(pending_meta, dict) or not pending_meta:
+                            pending_meta = {"procDrainUnverified": True, "drainHeld": True}
                         verify_res = VerifyResult(
                             ok=False,
                             passed_count=0,
@@ -3310,10 +3304,61 @@ class McpLeaseManager:
                                 "exitCode": None,
                                 "outputPreview": _redact_bounded(str(exc), 1200),
                             },
+                            pending_proc_meta=dict(pending_meta),
                         )
-                    elif exc.code in ("isolated_verify_unavailable", "mcp_state_unavailable"):
-                        raise
-                    else:
+                    except JobLaunchUnstarted as exc:
+                        if self._requires_isolated_verify(lease.role, lease.job):
+                            verify_res = VerifyResult(
+                                ok=False,
+                                passed_count=0,
+                                total_count=len(verify_commands),
+                                reason_code="isolated_verify_unavailable",
+                                failure={
+                                    "checkName": "isolated-docker-launch",
+                                    "exitCode": -1,
+                                    "outputPreview": _redact_bounded(str(exc), 1200),
+                                },
+                            )
+                        else:
+                            verify_res = VerifyResult(
+                                ok=False,
+                                passed_count=0,
+                                total_count=len(verify_commands),
+                                reason_code="verify_hook_failed",
+                                failure={
+                                    "checkName": "verify",
+                                    "exitCode": -1,
+                                    "outputPreview": _redact_bounded(str(exc), 1200),
+                                },
+                            )
+                    except StoreError as exc:
+                        if exc.code == "orphan_process_drain_unverified":
+                            verify_res = VerifyResult(
+                                ok=False,
+                                passed_count=0,
+                                total_count=len(verify_commands),
+                                reason_code="orphan_process_drain_unverified",
+                                failure={
+                                    "checkName": "isolated-docker-drain",
+                                    "exitCode": None,
+                                    "outputPreview": _redact_bounded(str(exc), 1200),
+                                },
+                            )
+                        elif exc.code in ("isolated_verify_unavailable", "mcp_state_unavailable"):
+                            raise
+                        else:
+                            verify_res = VerifyResult(
+                                ok=False,
+                                passed_count=0,
+                                total_count=len(verify_commands),
+                                reason_code="verify_hook_failed",
+                                failure={
+                                    "checkName": "verify",
+                                    "exitCode": -1,
+                                    "outputPreview": _redact_bounded(str(exc), 1200),
+                                },
+                            )
+                    except Exception as exc:
                         verify_res = VerifyResult(
                             ok=False,
                             passed_count=0,
@@ -3325,19 +3370,29 @@ class McpLeaseManager:
                                 "outputPreview": _redact_bounded(str(exc), 1200),
                             },
                         )
-                except Exception as exc:
-                    verify_res = VerifyResult(
-                        ok=False,
-                        passed_count=0,
-                        total_count=len(verify_commands),
-                        reason_code="verify_hook_failed",
-                        failure={
-                            "checkName": "verify",
-                            "exitCode": -1,
-                            "outputPreview": _redact_bounded(str(exc), 1200),
-                        },
-                    )
                 verify_rc_raw = str(getattr(verify_res, "reason_code", "") or "")
+                verify_executed = verify_rc_raw not in ("isolated_verify_unavailable", "mcp_state_unavailable")
+                if verify_executed:
+                    with self._lock:
+                        lease.pending_usage_snapshot = (
+                            dict(usage_snapshot) if isinstance(usage_snapshot, dict) else None
+                        )
+                        lease.pending_verify_result = {
+                            "ok": bool(getattr(verify_res, "ok", False)),
+                            "passed_count": int(getattr(verify_res, "passed_count", 0) or 0),
+                            "reason_code": verify_rc_raw,
+                            "failure": (
+                                _sanitize_verify_failure(
+                                    getattr(verify_res, "failure", None),
+                                    fallback_reason=verify_rc_raw,
+                                )
+                                if not getattr(verify_res, "ok", False)
+                                else None
+                            ),
+                            "pending_proc_meta": getattr(verify_res, "pending_proc_meta", None),
+                            "attempt_no": attempt_no,
+                            "max_attempts": max_attempts,
+                        }
                 drain_held_after = self._query_dispatch_drain_held(lease.dispatch_id)
                 if verify_rc_raw == "orphan_process_drain_unverified" or drain_held_after is True:
                     sanitized_failure = _sanitize_verify_failure(
@@ -3361,12 +3416,22 @@ class McpLeaseManager:
                         settled=settled_fail is not None,
                     )
                 if drain_held_after is None:
-                    raise StoreError("mcp_state_unavailable", "暂无法读取派发排空状态，请稍后重试", status=503)
+                    raise StoreError(
+                        "mcp_state_unavailable",
+                        "暂无法读取派发排空状态，请稍后重试",
+                        status=503,
+                        details={"attemptCommitted": True} if verify_executed else None,
+                    )
                 verify_cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
                 if verify_rc_raw == "task_cancelled" or verify_cancel_state is True:
                     return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
                 if verify_rc_raw == "mcp_state_unavailable" or verify_cancel_state is None:
-                    raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
+                    raise StoreError(
+                        "mcp_state_unavailable",
+                        "暂无法读取派发状态，请稍后重试",
+                        status=503,
+                        details={"attemptCommitted": True} if verify_executed else None,
+                    )
                 if verify_rc_raw == "isolated_verify_unavailable":
                     if time.time() >= float(lease.lease_expires_at or 0.0):
                         try:
@@ -3450,6 +3515,9 @@ class McpLeaseManager:
                             self._settle_expired(lease, usage_snapshot=usage_snapshot)
                             raise StoreError("mcp_lease_expired", "MCP 领单租约已达续约上限且已过期，无法继续原地重试", status=409)
                         self._record_retry_attempt_usage(lease, None if usage_snapshot is _UNSET else usage_snapshot)
+                        with self._lock:
+                            lease.pending_verify_result = None
+                            lease.pending_usage_snapshot = None
                         self._mark_status(lease, "running")
                         lease.phase = "thinking"
                         self._reattach_repo_map(handle, paths)
@@ -3512,8 +3580,25 @@ class McpLeaseManager:
                     settled=settled_fail is not None,
                 )
             if drain_before_commit is None:
-                raise StoreError("mcp_state_unavailable", "暂无法读取派发排空状态，请稍后重试", status=503)
-            if self._require_dispatch_cancel_state(lease):
+                with self._lock:
+                    pending_attempt = lease.pending_verify_result is not None
+                raise StoreError(
+                    "mcp_state_unavailable",
+                    "暂无法读取派发排空状态，请稍后重试",
+                    status=503,
+                    details={"attemptCommitted": True} if pending_attempt else None,
+                )
+            cancel_before_commit = self._query_dispatch_cancelled(lease.dispatch_id)
+            if cancel_before_commit is None:
+                with self._lock:
+                    pending_attempt = lease.pending_verify_result is not None
+                raise StoreError(
+                    "mcp_state_unavailable",
+                    "暂无法读取派发状态，请稍后重试",
+                    status=503,
+                    details={"attemptCommitted": True} if pending_attempt else None,
+                )
+            if cancel_before_commit:
                 return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
         except StoreError as exc:
             if exc.code in ("isolated_verify_unavailable", "mcp_state_unavailable"):
@@ -3545,7 +3630,8 @@ class McpLeaseManager:
                 if pre_expired and self._query_dispatch_cancelled(lease.dispatch_id) is False:
                     self._settle_expired(lease, usage_snapshot=usage_snapshot)
                     raise StoreError("mcp_lease_expired", "MCP 领单租约已过期，无法继续重试验证", status=409) from exc
-                _restore_editing()
+                if (exc.details or {}).get("attemptCommitted") is not True:
+                    _restore_editing()
                 if exc.code == "isolated_verify_unavailable":
                     terminal_res = self._assert_retry_still_eligible(
                         lease,
@@ -3558,6 +3644,9 @@ class McpLeaseManager:
                         return terminal_res
             raise
 
+        with self._lock:
+            lease.pending_verify_result = None
+            lease.pending_usage_snapshot = None
         card_title = str((lease.job or {}).get("cardTitle") or lease.card_id or "")
         commit_msg = f"teamup({lease.task_ref}/{lease.card_id}): {card_title[:80]}"
         try:
@@ -3789,7 +3878,11 @@ class McpLeaseManager:
                     lease.submitting = True
             if expired_now:
                 self._guard_not_drain_held(lease, settle_if_held=True)
-                self._settle_expired(lease)
+                pending_usage_snapshot = lease.pending_usage_snapshot
+                if isinstance(pending_usage_snapshot, dict):
+                    self._settle_expired(lease, usage_snapshot=pending_usage_snapshot)
+                else:
+                    self._settle_expired(lease)
                 raise StoreError("mcp_lease_expired", "MCP 领单租约已过期，无法交付", status=409)
             try:
                 self._guard_not_drain_held(lease, settle_if_held=True)
@@ -3798,48 +3891,61 @@ class McpLeaseManager:
                     return self._settle_cancelled(lease)
                 if cancel_state is None:
                     raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
-                attempt_model = clean_model
-                attempt_usage = dict(clean_usage) if clean_usage is not None else None
-                with self._lock:
-                    # Atomically replace per-attempt telemetry; never splice stale values across submits.
-                    lease.actual_model = attempt_model
-                    lease.reported_usage = dict(attempt_usage) if attempt_usage is not None else None
                 summary_clean = _redact_bounded(summary, _SUMMARY_MAX_CHARS)
                 reason_text = _redact_bounded(reason, 240)
-                if not bool(passed):
-                    fail_call_id = f"mcp:submit-{max(1, int(lease.submit_attempts or 0) + 1)}"
-                    fail_usage_snap = self._build_usage_snapshot(
+                with self._lock:
+                    pending_verify_result = lease.pending_verify_result
+                    pending_usage_snapshot = lease.pending_usage_snapshot
+                replay_verify = (
+                    pending_verify_result
+                    if pending_verify_result is not None and lease.artifact_type == "code"
+                    else None
+                )
+                if replay_verify is not None:
+                    call_attempt_no = int(replay_verify["attempt_no"])
+                    call_max_attempts = int(replay_verify["max_attempts"])
+                    call_usage_snapshot = pending_usage_snapshot
+                else:
+                    attempt_model = clean_model
+                    attempt_usage = dict(clean_usage) if clean_usage is not None else None
+                    with self._lock:
+                        # Atomically replace per-attempt telemetry; never splice stale values across submits.
+                        lease.actual_model = attempt_model
+                        lease.reported_usage = dict(attempt_usage) if attempt_usage is not None else None
+                    if not bool(passed):
+                        fail_call_id = f"mcp:submit-{max(1, int(lease.submit_attempts or 0) + 1)}"
+                        fail_usage_snap = self._build_usage_snapshot(
+                            lease,
+                            call_id=fail_call_id,
+                            model=attempt_model,
+                            reported_usage=attempt_usage,
+                        )
+                        rc = _redact_bounded(reason_text, 120) or "headless_cli_failed"
+                        conclusion = extract_first_line_conclusion(summary_clean or reason_text, max_chars=220) or "执行失败"
+                        settled_fail = self._settle_failure(
+                            lease,
+                            reason_code=rc,
+                            summary=summary_clean or reason_text or conclusion,
+                            capture_handoff=True,
+                            usage_snapshot=fail_usage_snap,
+                        )
+                        return self._settled_failure_response(
+                            submit_attempt=int(lease.submit_attempts),
+                            max_submit_attempts=int(lease.max_submit_attempts),
+                            reason_code=rc,
+                            conclusion=conclusion,
+                            settled=settled_fail is not None,
+                        )
+                    with self._lock:
+                        lease.submit_attempts += 1
+                        call_attempt_no = int(lease.submit_attempts)
+                        call_max_attempts = int(lease.max_submit_attempts)
+                    call_usage_snapshot = self._build_usage_snapshot(
                         lease,
-                        call_id=fail_call_id,
+                        call_id=f"mcp:submit-{call_attempt_no}",
                         model=attempt_model,
                         reported_usage=attempt_usage,
                     )
-                    rc = _redact_bounded(reason_text, 120) or "headless_cli_failed"
-                    conclusion = extract_first_line_conclusion(summary_clean or reason_text, max_chars=220) or "执行失败"
-                    settled_fail = self._settle_failure(
-                        lease,
-                        reason_code=rc,
-                        summary=summary_clean or reason_text or conclusion,
-                        capture_handoff=True,
-                        usage_snapshot=fail_usage_snap,
-                    )
-                    return self._settled_failure_response(
-                        submit_attempt=int(lease.submit_attempts),
-                        max_submit_attempts=int(lease.max_submit_attempts),
-                        reason_code=rc,
-                        conclusion=conclusion,
-                        settled=settled_fail is not None,
-                    )
-                with self._lock:
-                    lease.submit_attempts += 1
-                    attempt_no = int(lease.submit_attempts)
-                    max_attempts = int(lease.max_submit_attempts)
-                attempt_usage_snap = self._build_usage_snapshot(
-                    lease,
-                    call_id=f"mcp:submit-{attempt_no}",
-                    model=attempt_model,
-                    reported_usage=attempt_usage,
-                )
                 prev_phase = lease.phase
                 lease.phase = "thinking"
                 try:
@@ -3848,17 +3954,18 @@ class McpLeaseManager:
                             lease,
                             role=lease.role,
                             summary=summary_clean,
-                            attempt_no=attempt_no,
-                            max_attempts=max_attempts,
-                            usage_snapshot=attempt_usage_snap,
+                            attempt_no=call_attempt_no,
+                            max_attempts=call_max_attempts,
+                            usage_snapshot=call_usage_snapshot,
+                            replay_verify=replay_verify,
                         )
                     return self._submit_non_code(
                         lease,
                         role=lease.role,
                         summary=summary_clean,
-                        attempt_no=attempt_no,
-                        max_attempts=max_attempts,
-                        usage_snapshot=attempt_usage_snap,
+                        attempt_no=call_attempt_no,
+                        max_attempts=call_max_attempts,
+                        usage_snapshot=call_usage_snapshot,
                     )
                 except StoreError as exc:
                     if exc.code in ("mcp_state_unavailable", "isolated_verify_unavailable"):
@@ -4375,6 +4482,12 @@ class McpLeaseManager:
             with self._lock:
                 if self._leases.get(lease.dispatch_id) is not lease:
                     raise StoreError("mcp_lease_not_found", "MCP 租约已释放或结束", status=404)
+                if lease.pending_verify_result is not None:
+                    raise StoreError(
+                        "mcp_submit_replay_pending",
+                        "上次提交已完成验证但状态待确认，请先重试 submit 完成结算后再编辑",
+                        status=409,
+                    )
                 if time.time() >= float(lease.lease_expires_at or 0.0):
                     raise StoreError("mcp_lease_expired", "MCP 领单租约已过期", status=409)
             cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)

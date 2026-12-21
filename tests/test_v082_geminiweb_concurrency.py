@@ -2466,6 +2466,235 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
         self.assertEqual(rows2[0]["input_tokens"], 100)
         self.store.cancel_run(lease2.task_ref)
 
+    def test_r16_post_verify_state_unavailable_replay_and_sweep_snapshot(self) -> None:
+        import sqlite3
+
+        mgr, proj_id = self._make_isolated_verify_manager(
+            "r16",
+            verify_total_timeout_sec=5.0,
+        )
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+
+        def _usage(in_tokens: int) -> dict[str, object]:
+            return {
+                "input_tokens": in_tokens,
+                "output_tokens": 10,
+                "cache_read_tokens": 0,
+                "input_includes_cache": False,
+            }
+
+        def _usage_rows(did: str) -> list[tuple[str, int | None]]:
+            with self.store._read() as conn:
+                rows = conn.execute(
+                    "SELECT call_id, input_tokens FROM usage_records WHERE dispatch_id = ? ORDER BY call_id ASC",
+                    (did,),
+                ).fetchall()
+            return [(str(r["call_id"]), r["input_tokens"]) for r in rows]
+
+        # Scenario 1: control - 3 normal verify failures, 4th submit is 404, runner never exceeds 3.
+        did_ctrl = self._claim_verify_card(mgr, proj_id, "card-r16-control")
+        lease_ctrl = mgr._leases[did_ctrl]
+        lease_ctrl.max_submit_attempts = 3
+        with (
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch(
+                "teamupd.docker_verify.run_headless_process",
+                return_value=HeadlessProcessResult("exited", 1, b"", b"test failed"),
+            ) as runner_ctrl,
+            mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+        ):
+            ctrl1 = mgr.submit(did_ctrl, role="geminiweb", summary="c1", passed=True, usage=_usage(100))
+            ctrl2 = mgr.submit(did_ctrl, role="geminiweb", summary="c2", passed=True, usage=_usage(200))
+            ctrl3 = mgr.submit(did_ctrl, role="geminiweb", summary="c3", passed=True, usage=_usage(300))
+            self.assertTrue(ctrl1.get("retryInPlace"))
+            self.assertTrue(ctrl2.get("retryInPlace"))
+            self.assertFalse(ctrl3.get("retryInPlace"))
+            self.assertTrue(ctrl3.get("settled"))
+            with self.assertRaises(StoreError) as cm_ctrl4:
+                mgr.submit(did_ctrl, role="geminiweb", summary="c4", passed=True, usage=_usage(400))
+        self.assertEqual(cm_ctrl4.exception.code, "mcp_lease_not_found")
+        self.assertEqual(cm_ctrl4.exception.status, 404)
+        self.assertEqual(runner_ctrl.call_count, 3)
+        self.assertEqual(
+            _usage_rows(did_ctrl),
+            [("mcp:submit-1", 100), ("mcp:submit-2", 200), ("mcp:submit-3", 300)],
+        )
+        self.store.cancel_run(lease_ctrl.task_ref)
+
+        # Scenarios 2 & 3: post-verify drain/cancel query raises once on the 3rd failed verify.
+        def _run_after_verify_case(card_id: str, fault_target: str) -> None:
+            did = self._claim_verify_card(mgr, proj_id, card_id)
+            lease = mgr._leases[did]
+            lease.max_submit_attempts = 3
+            orig_run_verify = mgr._run_verify
+            orig_drain = self.store.is_dispatch_drain_held
+            orig_cancel = self.store.is_dispatch_cancelled
+            after_verify = [False]
+            injected = [False]
+            run_verify_calls = [0]
+
+            def _wrapped_run_verify(*args: object, **kwargs: object) -> object:
+                run_verify_calls[0] += 1
+                res = orig_run_verify(*args, **kwargs)  # type: ignore[arg-type]
+                if runner.call_count == 3:
+                    after_verify[0] = True
+                return res
+
+            def _wrapped_drain(d_id: str) -> bool:
+                if fault_target == "drain" and after_verify[0] and d_id == did and not injected[0]:
+                    injected[0] = True
+                    raise sqlite3.OperationalError("database is locked")
+                return orig_drain(d_id)
+
+            def _wrapped_cancel(d_id: str) -> bool:
+                if fault_target == "cancel" and after_verify[0] and d_id == did and not injected[0]:
+                    injected[0] = True
+                    raise sqlite3.OperationalError("database is locked")
+                return orig_cancel(d_id)
+
+            with (
+                mock.patch.object(mgr, "_run_verify", side_effect=_wrapped_run_verify),
+                mock.patch.object(self.store, "is_dispatch_drain_held", side_effect=_wrapped_drain),
+                mock.patch.object(self.store, "is_dispatch_cancelled", side_effect=_wrapped_cancel),
+                mock.patch.object(mgr.runtime, "check_scoped_changes", wraps=mgr.runtime.check_scoped_changes) as scope_mock,
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch(
+                    "teamupd.docker_verify.run_headless_process",
+                    return_value=HeadlessProcessResult("exited", 1, b"", b"test failed"),
+                ) as runner,
+                mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+            ):
+                a1 = mgr.submit(did, role="geminiweb", summary="a1", passed=True, usage=_usage(100))
+                a2 = mgr.submit(did, role="geminiweb", summary="a2", passed=True, usage=_usage(200))
+                self.assertTrue(a1.get("retryInPlace"))
+                self.assertTrue(a2.get("retryInPlace"))
+                with self.assertRaises(StoreError) as cm3:
+                    mgr.submit(
+                        did,
+                        role="geminiweb",
+                        summary="a3",
+                        passed=True,
+                        model="model-3",
+                        usage=_usage(300),
+                    )
+                self.assertEqual(cm3.exception.code, "mcp_state_unavailable")
+                self.assertEqual(cm3.exception.status, 503)
+                self.assertTrue(bool((cm3.exception.details or {}).get("attemptCommitted")))
+                self.assertTrue(injected[0])
+                self.assertEqual(lease.submit_attempts, 3)
+                self.assertEqual(runner.call_count, 3)
+                self.assertIsNotNone(lease.pending_verify_result)
+                self.assertIsNotNone(lease.pending_usage_snapshot)
+                self.assertEqual(lease.actual_model, "model-3")
+                self.assertEqual(int((lease.reported_usage or {}).get("input_tokens") or 0), 300)
+                self.assertEqual(_usage_rows(did), [("mcp:submit-1", 100), ("mcp:submit-2", 200)])
+
+                # 4th call with usage=400 replays committed attempt 3 without overwriting telemetry or rerunning verify.
+                a4 = mgr.submit(
+                    did,
+                    role="geminiweb",
+                    summary="a4",
+                    passed=True,
+                    model="model-4",
+                    usage=_usage(400),
+                )
+                self.assertFalse(a4.get("retryInPlace"))
+                self.assertTrue(a4.get("settled"))
+                self.assertEqual(a4.get("submitAttempt"), 3)
+                self.assertEqual(lease.submit_attempts, 3)
+                self.assertEqual(lease.actual_model, "model-3")
+                self.assertEqual(int((lease.reported_usage or {}).get("input_tokens") or 0), 300)
+                self.assertIsNone(lease.pending_verify_result)
+                self.assertIsNone(lease.pending_usage_snapshot)
+                self.assertEqual(run_verify_calls[0], 3)
+                self.assertEqual(scope_mock.call_count, 3)
+                self.assertEqual(runner.call_count, 3)
+                self.assertEqual(
+                    _usage_rows(did),
+                    [("mcp:submit-1", 100), ("mcp:submit-2", 200), ("mcp:submit-3", 300)],
+                )
+            self.store.cancel_run(lease.task_ref)
+
+        _run_after_verify_case("card-r16-after-drain", "drain")
+        _run_after_verify_case("card-r16-after-cancel", "cancel")
+
+        # Scenarios 4 & 5: lease cap crossed during verify cleanup; retry_expired guard query fails once;
+        # sweep must persist the committed attempt-1 snapshot rather than rebuilding submit-2.
+        def _run_expired_sweep_case(card_id: str, fault_target: str) -> None:
+            did = self._claim_verify_card(mgr, proj_id, card_id)
+            lease = mgr._leases[did]
+            lease.max_submit_attempts = 3
+            cap = time.time() + 0.55
+            lease.created_at = cap - _LEASE_EXTEND_CAP_SEC
+            lease.lease_expires_at = cap - 0.05
+            orig_run_verify = mgr._run_verify
+            orig_drain = self.store.is_dispatch_drain_held
+            orig_cancel = self.store.is_dispatch_cancelled
+            after_verify = [False]
+            injected = [False]
+            post_verify_queries = [0]
+
+            def _wrapped_run_verify(*args: object, **kwargs: object) -> object:
+                res = orig_run_verify(*args, **kwargs)  # type: ignore[arg-type]
+                if runner.call_count == 1:
+                    after_verify[0] = True
+                return res
+
+            def _wrapped_drain(d_id: str) -> bool:
+                if fault_target == "drain" and after_verify[0] and d_id == did and not injected[0]:
+                    post_verify_queries[0] += 1
+                    if post_verify_queries[0] == 2:
+                        injected[0] = True
+                        raise sqlite3.OperationalError("database is locked")
+                return orig_drain(d_id)
+
+            def _wrapped_cancel(d_id: str) -> bool:
+                if fault_target == "cancel" and after_verify[0] and d_id == did and not injected[0]:
+                    post_verify_queries[0] += 1
+                    if post_verify_queries[0] == 2:
+                        injected[0] = True
+                        raise sqlite3.OperationalError("database is locked")
+                return orig_cancel(d_id)
+
+            def _slow_rm(*args: object, **kwargs: object) -> bool:
+                del args, kwargs
+                time.sleep(0.70)
+                return True
+
+            with (
+                mock.patch.object(mgr, "_run_verify", side_effect=_wrapped_run_verify),
+                mock.patch.object(self.store, "is_dispatch_drain_held", side_effect=_wrapped_drain),
+                mock.patch.object(self.store, "is_dispatch_cancelled", side_effect=_wrapped_cancel),
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch(
+                    "teamupd.docker_verify.run_headless_process",
+                    return_value=HeadlessProcessResult("exited", 1, b"", b"test failed"),
+                ) as runner,
+                mock.patch("teamupd.docker_verify._force_remove_container", side_effect=_slow_rm),
+            ):
+                with self.assertRaises(StoreError) as cm:
+                    mgr.submit(did, role="geminiweb", summary="exp", passed=True, usage=_usage(100))
+                self.assertEqual(cm.exception.code, "mcp_state_unavailable")
+                self.assertEqual(cm.exception.status, 503)
+                self.assertTrue(bool((cm.exception.details or {}).get("attemptCommitted")))
+                self.assertTrue(injected[0])
+                self.assertEqual(lease.submit_attempts, 1)
+                self.assertEqual(runner.call_count, 1)
+                self.assertIsNotNone(lease.pending_verify_result)
+                self.assertIsNotNone(lease.pending_usage_snapshot)
+                self.assertEqual(_usage_rows(did), [])
+
+            reclaimed = mgr.sweep_expired_leases()
+            self.assertEqual(reclaimed, 1)
+            self.assertNotIn(did, mgr._leases)
+            self.assertIsNone(lease.pending_verify_result)
+            self.assertIsNone(lease.pending_usage_snapshot)
+            self.assertEqual(_usage_rows(did), [("mcp:submit-1", 100)])
+            self.store.cancel_run(lease.task_ref)
+
+        _run_expired_sweep_case("card-r16-exp-drain", "drain")
+        _run_expired_sweep_case("card-r16-exp-cancel", "cancel")
+
 
 if __name__ == "__main__":
     unittest.main()

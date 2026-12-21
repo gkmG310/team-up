@@ -1248,8 +1248,11 @@ def run_isolated_docker_verification(
 
             combined = ((res.stdout or b"") + b"\n" + (res.stderr or b"")).decode("utf-8", errors="replace").strip()
             preview = redact_secrets_only(combined[-16384:])[-1200:] if combined else ""
-            if res.status == "cancelled" or (cancel_check and cancel_check()):
+            if res.status == "cancelled":
                 return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
+            if cancel_check and cancel_check():
+                if not (getattr(cancel_check, "_state_unknown", False) and res.status == "exited" and res.exit_code != 0):
+                    return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
             if res.status in ("timeout", "timed_out"):
                 return VerifyResult(
                     ok=False,
