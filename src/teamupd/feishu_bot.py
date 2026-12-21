@@ -1,0 +1,926 @@
+"""Feishu (Lark) enterprise self-built app outbound long-connection bot for Team Up v0.8.4.
+
+Pure-stdlib core with an optional dynamic `lark_oapi` transport adapter (zero mandatory heavy deps):
+- Strict fail-closed whitelist (`allowedOpenIds` / `allowedChatIds`).
+- Event-driven push cards for `ready_to_accept`, `approval_required`, `review_blocked`, `task_failed`
+  with mandatory secret/code redaction and `(event_kind, task_ref, attempt/request_id)` deduplication.
+- Bidirectional slash commands (`/status`, `/tasks`, `/approve <id>`, `/reject <id>`,
+  `/dispatch <project> <prompt>`) and interactive card callbacks with `event_id`/`action_id`
+  idempotency, per-actor sliding-window rate limiting, and decoupled callback injection.
+"""
+from __future__ import annotations
+
+from collections import OrderedDict, deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any, Protocol, runtime_checkable
+from urllib.parse import quote
+
+try:
+    from trisession.readable_diff import redact_secrets_only as _external_redact_secrets
+except Exception:  # pragma: no cover - fallback when trisession is absent
+    _external_redact_secrets = None
+
+__all__ = [
+    "SUBSCRIBED_EVENTS",
+    "FeishuBotConfig",
+    "FeishuTransport",
+    "LarkOapiTransport",
+    "FeishuBotService",
+    "sanitize_feishu_text",
+    "parse_command",
+    "build_event_card",
+]
+
+SUBSCRIBED_EVENTS: frozenset[str] = frozenset(
+    {"ready_to_accept", "approval_required", "review_blocked", "task_failed"}
+)
+
+_EVENT_META: dict[str, tuple[str, str]] = {
+    "ready_to_accept": ("待验收", "green"),
+    "approval_required": ("待批准", "orange"),
+    "review_blocked": ("审查阻断", "red"),
+    "task_failed": ("任务失败", "red"),
+}
+
+_MAX_DEDUP_ENTRIES = 2048
+
+# Redaction patterns for outbound Feishu payloads (never leak secrets, tokens, cookies, or source code).
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.IGNORECASE,
+)
+_PEM_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\n]*", re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
+_TOKEN_PREFIX_RE = re.compile(
+    r"(?i)\b(?:sk-(?:ant-|proj-|live-|test-)?[a-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|"
+    r"gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"cli_[A-Za-z0-9_-]{8,})\b"
+)
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b(authorization|cookie|set-cookie)\s*[:=]\s*(?:bearer\s+)?[^\s;,\"']+(?:\s+[^\s;,\"']+)?"
+)
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|app[_-]?secret|cli[_-]?token|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|session[_-]?token|secret[_-]?key|private[_-]?key|password|passwd|cookie|token)"
+    r"\s*[:=]\s*['\"]?[^\s,'\";}]+['\"]?"
+)
+_MENTION_PREFIX_RE = re.compile(r"^(?:@_user_\d+\s+|@\S+\s+)+")
+
+
+def _clean_str_tuple(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, (list, tuple, set)):
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        val = str(item or "").strip()
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return tuple(out)
+
+
+def _normalize_base_url(raw: Any) -> str:
+    val = str(raw or "").strip().rstrip("/")
+    if not val:
+        return ""
+    lower = val.lower()
+    if not (lower.startswith("https://") or lower.startswith("http://")):
+        return ""
+    return val
+
+
+def sanitize_feishu_text(text: Any, *, max_len: int = 240, first_line_only: bool = False) -> str:
+    """Strip code fences, PEM keys, API keys, CLI tokens, cookies, and secret key-value pairs."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _CODE_FENCE_RE.sub("[CODE_OMITTED]", s)
+    s = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", s)
+    s = _PEM_HEADER_RE.sub("[REDACTED_PRIVATE_KEY]", s)
+    if callable(_external_redact_secrets):
+        try:
+            s = str(_external_redact_secrets(s))
+        except Exception:
+            pass
+    s = _AUTH_HEADER_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", s)
+    s = _BEARER_RE.sub("Bearer [REDACTED]", s)
+    s = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", s)
+    s = _TOKEN_PREFIX_RE.sub("[REDACTED_TOKEN]", s)
+    if first_line_only:
+        lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+        s = lines[0] if lines else ""
+    else:
+        s = s.strip()
+    if max_len > 0 and len(s) > max_len:
+        s = s[: max(1, max_len - 1)].rstrip() + "…"
+    return s
+
+
+@dataclass(frozen=True)
+class FeishuBotConfig:
+    enabled: bool = False
+    app_id: str = ""
+    app_secret: str = ""
+    allowed_open_ids: tuple[str, ...] = ()
+    allowed_chat_ids: tuple[str, ...] = ()
+    base_url: str = ""
+    rate_limit_per_min: int = 20
+
+    @classmethod
+    def from_mapping(
+        cls,
+        data: Mapping[str, Any] | None,
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> FeishuBotConfig:
+        src = data if isinstance(data, Mapping) else {}
+        env_map = os.environ if env is None else env
+        enabled = bool(src.get("enabled", False))
+        app_id = str(src.get("appId") or src.get("app_id") or "").strip()
+        if not app_id:
+            app_id = str(env_map.get("TEAMUP_FEISHU_APP_ID") or "").strip()
+        app_secret = str(src.get("appSecret") or src.get("app_secret") or "").strip()
+        if not app_secret:
+            app_secret = str(env_map.get("TEAMUP_FEISHU_APP_SECRET") or "").strip()
+        allowed_open_ids = _clean_str_tuple(src.get("allowedOpenIds") or src.get("allowed_open_ids"))
+        allowed_chat_ids = _clean_str_tuple(src.get("allowedChatIds") or src.get("allowed_chat_ids"))
+        base_url = _normalize_base_url(src.get("baseUrl") or src.get("base_url") or "")
+        raw_rl = src.get("rateLimitPerMin", src.get("rate_limit_per_min", 20))
+        try:
+            rl = int(raw_rl)
+        except (TypeError, ValueError):
+            rl = 20
+        rl = max(1, min(600, rl))
+        return cls(
+            enabled=enabled,
+            app_id=app_id,
+            app_secret=app_secret,
+            allowed_open_ids=allowed_open_ids,
+            allowed_chat_ids=allowed_chat_ids,
+            base_url=base_url,
+            rate_limit_per_min=rl,
+        )
+
+    @classmethod
+    def load(
+        cls,
+        data_root: Path | str,
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> FeishuBotConfig:
+        cfg_path = Path(data_root) / "feishu_bot.json"
+        raw: dict[str, Any] = {}
+        if cfg_path.is_file():
+            try:
+                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    raw = loaded
+            except Exception:
+                raw = {}
+        return cls.from_mapping(raw, env=env)
+
+    def save(self, data_root: Path | str) -> Path:
+        root = Path(data_root)
+        root.mkdir(parents=True, exist_ok=True)
+        cfg_path = root / "feishu_bot.json"
+        payload = self.to_dict(include_secret=True)
+        tmp_path = root / f".feishu_bot.{os.getpid()}.tmp"
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, cfg_path)
+        return cfg_path
+
+    def to_dict(self, *, include_secret: bool = False) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "enabled": self.enabled,
+            "appId": self.app_id,
+            "allowedOpenIds": list(self.allowed_open_ids),
+            "allowedChatIds": list(self.allowed_chat_ids),
+            "baseUrl": self.base_url,
+            "rateLimitPerMin": self.rate_limit_per_min,
+        }
+        if include_secret:
+            out["appSecret"] = self.app_secret
+        return out
+
+    @property
+    def has_credentials(self) -> bool:
+        return bool(self.app_id and self.app_secret)
+
+    @property
+    def has_whitelist(self) -> bool:
+        return bool(self.allowed_open_ids or self.allowed_chat_ids)
+
+    def redacted_status(self, *, state: str = "stopped", detail: str = "") -> dict[str, Any]:
+        """Return safe status metadata. NEVER exposes `appSecret`."""
+        masked_app_id = ""
+        if self.app_id:
+            masked_app_id = (
+                f"{self.app_id[:4]}***{self.app_id[-2:]}"
+                if len(self.app_id) > 6
+                else "***"
+            )
+        return {
+            "enabled": self.enabled,
+            "state": str(state or "stopped"),
+            "detail": sanitize_feishu_text(detail, max_len=200),
+            "configured": self.has_credentials,
+            "hasAppId": bool(self.app_id),
+            "hasAppSecret": bool(self.app_secret),
+            "appIdMasked": masked_app_id,
+            "whitelistConfigured": self.has_whitelist,
+            "allowedOpenIdCount": len(self.allowed_open_ids),
+            "allowedChatIdCount": len(self.allowed_chat_ids),
+            "baseUrl": self.base_url,
+            "rateLimitPerMin": self.rate_limit_per_min,
+        }
+
+
+@runtime_checkable
+class FeishuTransport(Protocol):
+    def start(
+        self,
+        *,
+        on_message: Callable[[dict[str, Any]], Any],
+        on_card_action: Callable[[dict[str, Any]], Any],
+    ) -> tuple[bool, str]:
+        ...
+
+    def stop(self) -> None:
+        ...
+
+    def send_card(
+        self,
+        target_id: str,
+        card: dict[str, Any],
+        *,
+        receive_id_type: str = "chat_id",
+    ) -> tuple[bool, str]:
+        ...
+
+    def send_text(
+        self,
+        target_id: str,
+        text: str,
+        *,
+        receive_id_type: str = "chat_id",
+    ) -> tuple[bool, str]:
+        ...
+
+
+class LarkOapiTransport:
+    """Optional `lark-oapi` outbound WebSocket long-connection transport.
+
+    Degrades gracefully when `lark_oapi` is not installed or credentials are empty.
+    """
+
+    def __init__(
+        self,
+        app_id: str,
+        app_secret: str,
+        *,
+        importer: Callable[[str], Any] = importlib.import_module,
+    ) -> None:
+        self._app_id = str(app_id or "").strip()
+        self._app_secret = str(app_secret or "").strip()
+        self._importer = importer
+        self._lark: Any = None
+        self._api_client: Any = None
+        self._ws_client: Any = None
+        self._ws_thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+
+    def _load_sdk(self) -> tuple[Any | None, str]:
+        if not self._app_id or not self._app_secret:
+            return None, "missing_credentials"
+        if self._lark is not None:
+            return self._lark, "ok"
+        try:
+            self._lark = self._importer("lark_oapi")
+            return self._lark, "ok"
+        except ImportError:
+            return None, "dependency_missing"
+        except Exception as exc:
+            return None, f"sdk_import_error:{type(exc).__name__}"
+
+    def start(
+        self,
+        *,
+        on_message: Callable[[dict[str, Any]], Any],
+        on_card_action: Callable[[dict[str, Any]], Any],
+    ) -> tuple[bool, str]:
+        lark, reason = self._load_sdk()
+        if lark is None:
+            return False, reason
+        with self._lock:
+            if self._ws_thread is not None and self._ws_thread.is_alive():
+                return True, "already_running"
+            self._stop_event.clear()
+            try:
+                self._api_client = (
+                    lark.Client.builder()
+                    .app_id(self._app_id)
+                    .app_secret(self._app_secret)
+                    .build()
+                )
+                builder = lark.EventDispatcherHandler.builder("", "")
+                if hasattr(builder, "register_p2_im_message_receive_v1"):
+                    builder = builder.register_p2_im_message_receive_v1(
+                        lambda evt: on_message(self._extract_message_event(evt))
+                    )
+                if hasattr(builder, "register_p2_card_action_trigger"):
+                    builder = builder.register_p2_card_action_trigger(
+                        lambda evt: on_card_action(self._extract_card_event(evt))
+                    )
+                handler = builder.build()
+                self._ws_client = lark.ws.Client(
+                    self._app_id,
+                    self._app_secret,
+                    event_handler=handler,
+                )
+                self._ws_thread = threading.Thread(
+                    target=self._run_ws_loop,
+                    name="teamup-feishu-ws",
+                    daemon=True,
+                )
+                self._ws_thread.start()
+                return True, "started"
+            except Exception as exc:
+                return False, f"transport_start_failed:{type(exc).__name__}"
+
+    def _run_ws_loop(self) -> None:
+        ws = self._ws_client
+        if ws is None:
+            return
+        try:
+            ws.start()
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop_event.set()
+            ws = self._ws_client
+            self._ws_client = None
+            if ws is not None and hasattr(ws, "stop"):
+                try:
+                    ws.stop()
+                except Exception:
+                    pass
+
+    def _send_im_message(
+        self,
+        target_id: str,
+        msg_type: str,
+        content_json: str,
+        *,
+        receive_id_type: str = "chat_id",
+    ) -> tuple[bool, str]:
+        lark, reason = self._load_sdk()
+        if lark is None:
+            return False, reason
+        if self._api_client is None:
+            try:
+                self._api_client = (
+                    lark.Client.builder()
+                    .app_id(self._app_id)
+                    .app_secret(self._app_secret)
+                    .build()
+                )
+            except Exception as exc:
+                return False, f"client_init_failed:{type(exc).__name__}"
+        try:
+            im_v1 = self._importer("lark_oapi.api.im.v1")
+            req = (
+                im_v1.CreateMessageRequest.builder()
+                .receive_id_type(receive_id_type)
+                .request_body(
+                    im_v1.CreateMessageRequestBody.builder()
+                    .receive_id(target_id)
+                    .msg_type(msg_type)
+                    .content(content_json)
+                    .build()
+                )
+                .build()
+            )
+            resp = self._api_client.im.v1.message.create(req)
+            if callable(getattr(resp, "success", None)) and resp.success():
+                return True, "sent"
+            code = getattr(resp, "code", "unknown")
+            return False, f"feishu_api_error:{code}"
+        except Exception as exc:
+            return False, f"send_failed:{type(exc).__name__}"
+
+    def send_card(
+        self,
+        target_id: str,
+        card: dict[str, Any],
+        *,
+        receive_id_type: str = "chat_id",
+    ) -> tuple[bool, str]:
+        return self._send_im_message(
+            target_id,
+            "interactive",
+            json.dumps(card, ensure_ascii=False),
+            receive_id_type=receive_id_type,
+        )
+
+    def send_text(
+        self,
+        target_id: str,
+        text: str,
+        *,
+        receive_id_type: str = "chat_id",
+    ) -> tuple[bool, str]:
+        return self._send_im_message(
+            target_id,
+            "text",
+            json.dumps({"text": text}, ensure_ascii=False),
+            receive_id_type=receive_id_type,
+        )
+
+    @staticmethod
+    def _extract_message_event(evt: Any) -> dict[str, Any]:
+        header = getattr(evt, "header", None)
+        body = getattr(evt, "event", None)
+        sender = getattr(body, "sender", None)
+        sender_id = getattr(sender, "sender_id", None)
+        msg = getattr(body, "message", None)
+        raw_content = str(getattr(msg, "content", "") or "")
+        text = raw_content
+        try:
+            parsed = json.loads(raw_content)
+            if isinstance(parsed, dict) and "text" in parsed:
+                text = str(parsed["text"])
+        except Exception:
+            pass
+        return {
+            "event_id": str(getattr(header, "event_id", "") or ""),
+            "message_id": str(getattr(msg, "message_id", "") or ""),
+            "open_id": str(getattr(sender_id, "open_id", "") or ""),
+            "chat_id": str(getattr(msg, "chat_id", "") or ""),
+            "text": text,
+        }
+
+    @staticmethod
+    def _extract_card_event(evt: Any) -> dict[str, Any]:
+        header = getattr(evt, "header", None)
+        body = getattr(evt, "event", None)
+        operator = getattr(body, "operator", None)
+        ctx = getattr(body, "context", None)
+        action_obj = getattr(body, "action", None)
+        value = getattr(action_obj, "value", None)
+        val_dict = value if isinstance(value, dict) else {}
+        return {
+            "event_id": str(getattr(header, "event_id", "") or ""),
+            "action_id": str(val_dict.get("actionId") or getattr(body, "token", "") or ""),
+            "open_id": str(getattr(operator, "open_id", "") or ""),
+            "chat_id": str(getattr(ctx, "open_chat_id", "") or ""),
+            "action": str(val_dict.get("action") or ""),
+            "target_id": str(val_dict.get("targetId") or ""),
+        }
+
+
+def parse_command(raw_text: str) -> dict[str, Any] | None:
+    """Parse supported Team Up slash commands: /status, /tasks, /approve, /reject, /dispatch."""
+    text = _MENTION_PREFIX_RE.sub("", str(raw_text or "").strip()).strip()
+    if not text.startswith("/"):
+        return None
+    parts = text.split(None, 2)
+    cmd = parts[0].lower()
+    if cmd == "/status":
+        return {"command": "status"}
+    if cmd == "/tasks":
+        return {"command": "tasks"}
+    if cmd in ("/approve", "/reject"):
+        if len(parts) < 2 or not parts[1].strip():
+            return {"command": cmd[1:], "error": f"missing_id:{cmd}"}
+        return {"command": cmd[1:], "target_id": parts[1].strip()}
+    if cmd == "/dispatch":
+        if len(parts) < 3 or not parts[1].strip() or not parts[2].strip():
+            return {"command": "dispatch", "error": "usage:/dispatch <project> <prompt>"}
+        return {
+            "command": "dispatch",
+            "project": parts[1].strip(),
+            "prompt": parts[2].strip(),
+        }
+    return {"command": "unknown", "raw": cmd}
+
+
+def build_event_card(
+    event: Mapping[str, Any],
+    *,
+    base_url: str = "",
+) -> dict[str, Any]:
+    """Build a redacted Feishu interactive card for a subscribed Team Up event."""
+    kind = str(event.get("kind") or event.get("event") or event.get("type") or "").strip().lower()
+    label, template_color = _EVENT_META.get(kind, ("通知", "blue"))
+    task_ref = sanitize_feishu_text(
+        event.get("taskRef") or event.get("task_ref") or event.get("runId") or "unknown",
+        max_len=80,
+        first_line_only=True,
+    )
+    request_id = sanitize_feishu_text(
+        event.get("requestId") or event.get("request_id") or event.get("approvalId") or "",
+        max_len=80,
+        first_line_only=True,
+    )
+    target_id = request_id or task_ref
+    title_raw = event.get("title") or event.get("runTitle") or task_ref
+    title = sanitize_feishu_text(title_raw, max_len=120, first_line_only=True)
+    conclusion_raw = (
+        event.get("conclusion")
+        or event.get("summary")
+        or event.get("reason")
+        or event.get("message")
+        or ""
+    )
+    first_line = sanitize_feishu_text(conclusion_raw, max_len=240, first_line_only=True)
+    if not first_line:
+        first_line = f"{label}：{task_ref}"
+
+    elements: list[dict[str, Any]] = [
+        {
+            "tag": "div",
+            "text": {
+                "tag": "lark_md",
+                "content": f"**任务**：`{task_ref}`\n**结论**：{first_line}",
+            },
+        }
+    ]
+
+    approve_label = "验收通过" if kind == "ready_to_accept" else "批准"
+    reject_label = "拒绝"
+    actions: list[dict[str, Any]] = [
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": approve_label},
+            "type": "primary",
+            "value": {
+                "action": "approve",
+                "targetId": target_id,
+                "taskRef": task_ref,
+                "eventKind": kind,
+            },
+        },
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": reject_label},
+            "type": "danger",
+            "value": {
+                "action": "reject",
+                "targetId": target_id,
+                "taskRef": task_ref,
+                "eventKind": kind,
+            },
+        },
+    ]
+
+    clean_base = _normalize_base_url(base_url)
+    if clean_base:
+        deep_link = f"{clean_base}/tasks/{quote(task_ref, safe='')}"
+        actions.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "打开 Team Up"},
+                "type": "default",
+                "url": deep_link,
+            }
+        )
+
+    elements.append({"tag": "action", "actions": actions})
+
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": template_color,
+            "title": {
+                "tag": "plain_text",
+                "content": f"[{label}] {title}",
+            },
+        },
+        "elements": elements,
+    }
+
+
+class FeishuBotService:
+    """Thread-safe Feishu bot service managing lifecycle, whitelist, dedup, rate limits, and routing."""
+
+    def __init__(
+        self,
+        config: FeishuBotConfig,
+        *,
+        transport: FeishuTransport | None = None,
+        callbacks: Mapping[str, Callable[..., Any]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        importer: Callable[[str], Any] = importlib.import_module,
+    ) -> None:
+        self._config = config
+        self._transport: FeishuTransport = (
+            transport
+            if transport is not None
+            else LarkOapiTransport(config.app_id, config.app_secret, importer=importer)
+        )
+        self._callbacks: dict[str, Callable[..., Any]] = dict(callbacks or {})
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._state = "disabled" if not config.enabled else "stopped"
+        self._detail = ""
+        self._event_dedup: OrderedDict[tuple[str, str, str], float] = OrderedDict()
+        self._action_dedup: OrderedDict[str, float] = OrderedDict()
+        self._rate_windows: dict[str, deque[float]] = {}
+
+    @property
+    def config(self) -> FeishuBotConfig:
+        return self._config
+
+    @staticmethod
+    def compute_reconnect_delay(attempt: int, *, base: float = 1.0, cap: float = 60.0) -> float:
+        n = max(0, int(attempt))
+        return min(float(cap), float(base) * (2 ** min(n, 10)))
+
+    def redacted_status(self) -> dict[str, Any]:
+        with self._lock:
+            return self._config.redacted_status(state=self._state, detail=self._detail)
+
+    def start(self) -> tuple[bool, str]:
+        with self._lock:
+            if not self._config.enabled:
+                self._state = "disabled"
+                self._detail = "disabled_by_config"
+                return False, "disabled"
+            if not self._config.has_credentials:
+                self._state = "disabled"
+                self._detail = "missing_credentials"
+                return False, "missing_credentials"
+            self._stop_event.clear()
+            try:
+                ok, reason = self._transport.start(
+                    on_message=self.handle_inbound_message,
+                    on_card_action=self.handle_card_action,
+                )
+            except Exception as exc:
+                self._state = "error"
+                self._detail = f"transport_start_exception:{type(exc).__name__}"
+                return False, self._detail
+            if ok:
+                self._state = "running"
+                self._detail = reason or "started"
+                return True, self._detail
+            if reason == "dependency_missing":
+                self._state = "dependency_missing"
+            elif reason == "missing_credentials":
+                self._state = "disabled"
+            else:
+                self._state = "error"
+            self._detail = reason or "start_failed"
+            return False, self._detail
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop_event.set()
+            try:
+                self._transport.stop()
+            except Exception:
+                pass
+            if self._state == "running":
+                self._state = "stopped"
+                self._detail = "stopped"
+
+    def is_authorized(self, *, open_id: str = "", chat_id: str = "") -> bool:
+        """Strict fail-closed whitelist check. Empty whitelist denies ALL inbound traffic."""
+        oid = str(open_id or "").strip()
+        cid = str(chat_id or "").strip()
+        allowed_o = self._config.allowed_open_ids
+        allowed_c = self._config.allowed_chat_ids
+        if not allowed_o and not allowed_c:
+            return False
+        if allowed_o and oid not in allowed_o:
+            return False
+        if allowed_c and cid not in allowed_c:
+            return False
+        return True
+
+    def _remember_event_key(self, key: tuple[str, str, str]) -> bool:
+        """Return True if key is new, False if duplicate."""
+        with self._lock:
+            if key in self._event_dedup:
+                return False
+            self._event_dedup[key] = self._clock()
+            while len(self._event_dedup) > _MAX_DEDUP_ENTRIES:
+                self._event_dedup.popitem(last=False)
+            return True
+
+    def _remember_action_id(self, dedup_id: str) -> bool:
+        """Return True if dedup_id is new (or empty), False if duplicate."""
+        clean = str(dedup_id or "").strip()
+        if not clean:
+            return True
+        with self._lock:
+            if clean in self._action_dedup:
+                return False
+            self._action_dedup[clean] = self._clock()
+            while len(self._action_dedup) > _MAX_DEDUP_ENTRIES:
+                self._action_dedup.popitem(last=False)
+            return True
+
+    def _allow_rate_limit(self, actor_key: str) -> bool:
+        now = self._clock()
+        limit = self._config.rate_limit_per_min
+        with self._lock:
+            q = self._rate_windows.setdefault(actor_key, deque())
+            cutoff = now - 60.0
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                return False
+            q.append(now)
+            return True
+
+    def _outbound_targets(self) -> list[tuple[str, str]]:
+        if self._config.allowed_chat_ids:
+            return [("chat_id", cid) for cid in self._config.allowed_chat_ids]
+        if self._config.allowed_open_ids:
+            return [("open_id", oid) for oid in self._config.allowed_open_ids]
+        return []
+
+    def handle_teamup_event(self, event: Mapping[str, Any]) -> dict[str, Any]:
+        """Push a redacted interactive card for subscribed Team Up lifecycle events."""
+        if not isinstance(event, Mapping):
+            return {"ok": False, "sent": False, "reason": "invalid_event"}
+        kind = str(event.get("kind") or event.get("event") or event.get("type") or "").strip().lower()
+        if kind not in SUBSCRIBED_EVENTS:
+            return {"ok": True, "sent": False, "reason": "unsubscribed_event"}
+        targets = self._outbound_targets()
+        if not targets:
+            return {"ok": False, "sent": False, "reason": "whitelist_empty"}
+
+        task_ref = str(event.get("taskRef") or event.get("task_ref") or event.get("runId") or "").strip()
+        attempt_or_req = str(
+            event.get("requestId")
+            or event.get("request_id")
+            or event.get("approvalId")
+            or event.get("attempt")
+            or event.get("issueVersion")
+            or ""
+        ).strip()
+        dedup_key = (kind, task_ref, attempt_or_req)
+        if not self._remember_event_key(dedup_key):
+            return {
+                "ok": True,
+                "sent": False,
+                "deduplicated": True,
+                "dedupKey": list(dedup_key),
+            }
+
+        card = build_event_card(event, base_url=self._config.base_url)
+        deliveries: list[dict[str, Any]] = []
+        any_sent = False
+        for recv_type, target_id in targets:
+            try:
+                ok, reason = self._transport.send_card(target_id, card, receive_id_type=recv_type)
+            except Exception as exc:
+                ok, reason = False, f"send_exception:{type(exc).__name__}"
+            deliveries.append({"receiveIdType": recv_type, "targetId": target_id, "ok": ok, "reason": reason})
+            if ok:
+                any_sent = True
+        return {
+            "ok": any_sent,
+            "sent": any_sent,
+            "deduplicated": False,
+            "dedupKey": list(dedup_key),
+            "card": card,
+            "deliveries": deliveries,
+        }
+
+    def _invoke_callback(self, name: str, *args: Any, **kwargs: Any) -> tuple[bool, str]:
+        cb = self._callbacks.get(name)
+        if not callable(cb):
+            return False, f"未注册指令处理器: {name}"
+        try:
+            res = cb(*args, **kwargs)
+            if isinstance(res, Mapping):
+                msg = res.get("message") or res.get("summary") or json.dumps(dict(res), ensure_ascii=False)
+                return bool(res.get("ok", True)), sanitize_feishu_text(msg, max_len=600)
+            return True, sanitize_feishu_text(res, max_len=600)
+        except Exception as exc:
+            return False, sanitize_feishu_text(f"执行失败 ({type(exc).__name__}): {exc}", max_len=300)
+
+    def _reply_text(self, *, chat_id: str, open_id: str, text: str) -> None:
+        safe = sanitize_feishu_text(text, max_len=600)
+        if not safe:
+            return
+        try:
+            if chat_id:
+                self._transport.send_text(chat_id, safe, receive_id_type="chat_id")
+            elif open_id:
+                self._transport.send_text(open_id, safe, receive_id_type="open_id")
+        except Exception:
+            pass
+
+    def handle_inbound_message(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Handle an inbound Feishu text message with whitelist, dedup, rate limit, and command routing."""
+        if not isinstance(payload, Mapping):
+            return {"ok": False, "accepted": False, "reason": "invalid_payload"}
+        open_id = str(payload.get("open_id") or payload.get("openId") or "").strip()
+        chat_id = str(payload.get("chat_id") or payload.get("chatId") or "").strip()
+        if not self.is_authorized(open_id=open_id, chat_id=chat_id):
+            return {"ok": False, "accepted": False, "reason": "unauthorized"}
+
+        event_id = str(payload.get("event_id") or payload.get("eventId") or payload.get("message_id") or "").strip()
+        if event_id and not self._remember_action_id(f"msg:{event_id}"):
+            return {"ok": True, "accepted": False, "deduplicated": True, "reason": "duplicate_event"}
+
+        actor_key = open_id or chat_id
+        if not self._allow_rate_limit(actor_key):
+            return {"ok": False, "accepted": False, "reason": "rate_limited"}
+
+        parsed = parse_command(str(payload.get("text") or ""))
+        if parsed is None:
+            return {"ok": True, "accepted": False, "reason": "not_a_command"}
+        cmd = str(parsed.get("command") or "")
+        if "error" in parsed:
+            reply = f"参数错误：{parsed['error']}"
+            self._reply_text(chat_id=chat_id, open_id=open_id, text=reply)
+            return {"ok": False, "accepted": True, "command": cmd, "reply": reply}
+        if cmd == "unknown":
+            reply = "不支持的指令，可用：/status、/tasks、/approve <id>、/reject <id>、/dispatch <project> <prompt>"
+            self._reply_text(chat_id=chat_id, open_id=open_id, text=reply)
+            return {"ok": False, "accepted": True, "command": "unknown", "reply": reply}
+
+        if cmd == "status":
+            ok, reply = self._invoke_callback("status")
+        elif cmd == "tasks":
+            ok, reply = self._invoke_callback("tasks")
+        elif cmd == "approve":
+            ok, reply = self._invoke_callback("approve", parsed["target_id"], actor=open_id)
+        elif cmd == "reject":
+            ok, reply = self._invoke_callback("reject", parsed["target_id"], actor=open_id)
+        elif cmd == "dispatch":
+            ok, reply = self._invoke_callback(
+                "dispatch",
+                parsed["project"],
+                sanitize_feishu_text(parsed["prompt"], max_len=500),
+                actor=open_id,
+            )
+        else:
+            ok, reply = False, "不支持的指令"
+
+        self._reply_text(chat_id=chat_id, open_id=open_id, text=reply)
+        return {"ok": ok, "accepted": True, "command": cmd, "reply": reply}
+
+    def handle_card_action(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Handle an interactive Feishu card button callback (approve/reject) with idempotency."""
+        if not isinstance(payload, Mapping):
+            return {"ok": False, "accepted": False, "reason": "invalid_payload"}
+        open_id = str(payload.get("open_id") or payload.get("openId") or "").strip()
+        chat_id = str(payload.get("chat_id") or payload.get("chatId") or "").strip()
+        if not self.is_authorized(open_id=open_id, chat_id=chat_id):
+            return {"ok": False, "accepted": False, "reason": "unauthorized"}
+
+        action_id = str(
+            payload.get("action_id")
+            or payload.get("actionId")
+            or payload.get("event_id")
+            or payload.get("eventId")
+            or ""
+        ).strip()
+        if action_id and not self._remember_action_id(f"card:{action_id}"):
+            return {"ok": True, "accepted": False, "deduplicated": True, "reason": "duplicate_action"}
+
+        actor_key = open_id or chat_id
+        if not self._allow_rate_limit(actor_key):
+            return {"ok": False, "accepted": False, "reason": "rate_limited"}
+
+        action = str(payload.get("action") or "").strip().lower()
+        target_id = str(payload.get("target_id") or payload.get("targetId") or "").strip()
+        if action not in ("approve", "reject") or not target_id:
+            return {"ok": False, "accepted": False, "reason": "invalid_card_action"}
+
+        ok, reply = self._invoke_callback(action, target_id, actor=open_id)
+        return {
+            "ok": ok,
+            "accepted": True,
+            "action": action,
+            "targetId": target_id,
+            "reply": reply,
+            "toast": {
+                "type": "success" if ok else "error",
+                "content": reply or ("操作成功" if ok else "操作失败"),
+            },
+        }

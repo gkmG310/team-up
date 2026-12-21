@@ -1,0 +1,315 @@
+"""Offline unit tests for Feishu enterprise long-connection bot (v0.8.4)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from teamupd.feishu_bot import (
+    FeishuBotConfig,
+    FeishuBotService,
+    LarkOapiTransport,
+    SUBSCRIBED_EVENTS,
+    parse_command,
+    sanitize_feishu_text,
+)
+
+
+class _FakeTransport:
+    def __init__(self) -> None:
+        self.started = False
+        self.stopped = False
+        self.sent_cards: list[tuple[str, str, dict[str, object]]] = []
+        self.sent_texts: list[tuple[str, str, str]] = []
+
+    def start(self, *, on_message, on_card_action) -> tuple[bool, str]:  # type: ignore[no-untyped-def]
+        del on_message, on_card_action
+        self.started = True
+        return True, "started"
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    def send_card(self, target_id: str, card: dict[str, object], *, receive_id_type: str = "chat_id") -> tuple[bool, str]:
+        self.sent_cards.append((receive_id_type, target_id, card))
+        return True, "sent"
+
+    def send_text(self, target_id: str, text: str, *, receive_id_type: str = "chat_id") -> tuple[bool, str]:
+        self.sent_texts.append((receive_id_type, target_id, text))
+        return True, "sent"
+
+
+class TestFeishuBot(unittest.TestCase):
+    def test_empty_credentials_and_missing_lark_oapi_graceful_degradation(self) -> None:
+        # 1) Empty credentials degrade cleanly without raising.
+        cfg_empty = FeishuBotConfig.from_mapping({"enabled": True}, env={})
+        svc_empty = FeishuBotService(cfg_empty)
+        ok, reason = svc_empty.start()
+        self.assertFalse(ok)
+        self.assertEqual(reason, "missing_credentials")
+        self.assertEqual(svc_empty.redacted_status()["state"], "disabled")
+
+        # 2) Missing lark_oapi degrades cleanly to dependency_missing without uncaught exception.
+        def _missing_importer(name: str) -> object:
+            raise ModuleNotFoundError(f"No module named {name!r}")
+
+        cfg_creds = FeishuBotConfig.from_mapping(
+            {"enabled": True, "allowedOpenIds": ["ou_1"]},
+            env={"TEAMUP_FEISHU_APP_ID": "cli_a1b2c3d4", "TEAMUP_FEISHU_APP_SECRET": "super_secret_xyz_999"},
+        )
+        transport = LarkOapiTransport(cfg_creds.app_id, cfg_creds.app_secret, importer=_missing_importer)
+        svc_missing = FeishuBotService(cfg_creds, transport=transport)
+        ok2, reason2 = svc_missing.start()
+        self.assertFalse(ok2)
+        self.assertEqual(reason2, "dependency_missing")
+        self.assertEqual(svc_missing.redacted_status()["state"], "dependency_missing")
+
+        # send_card / send_text also fail gracefully without throwing.
+        self.assertEqual(transport.send_card("oc_1", {"header": {}}), (False, "dependency_missing"))
+        self.assertEqual(transport.send_text("oc_1", "hi"), (False, "dependency_missing"))
+
+    def test_redacted_status_and_config_load_never_leak_app_secret(self) -> None:
+        secret = "feishu_very_secret_token_987654321"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = FeishuBotConfig(
+                enabled=True,
+                app_id="cli_abcdef123456",
+                app_secret=secret,
+                allowed_open_ids=("ou_alice",),
+                allowed_chat_ids=("oc_team",),
+                base_url="https://my-host.tail1234.ts.net/",
+                rate_limit_per_min=15,
+            )
+            cfg.save(root)
+            loaded = FeishuBotConfig.load(root, env={})
+            self.assertEqual(loaded.app_id, "cli_abcdef123456")
+            self.assertEqual(loaded.app_secret, secret)
+            self.assertEqual(loaded.base_url, "https://my-host.tail1234.ts.net")
+            self.assertEqual(loaded.rate_limit_per_min, 15)
+
+            status = loaded.redacted_status(state="running")
+            serialized = json.dumps(status, ensure_ascii=False)
+            self.assertNotIn(secret, serialized)
+            self.assertNotIn("appSecret", status)
+            self.assertTrue(status["hasAppSecret"])
+            self.assertTrue(status["whitelistConfigured"])
+
+    def test_fail_closed_empty_whitelist_and_unauthorized_rejection(self) -> None:
+        calls: list[str] = []
+        transport = _FakeTransport()
+        # Empty whitelist denies all inbound messages, card callbacks, and outbound push.
+        cfg_none = FeishuBotConfig(enabled=True, app_id="cli_1", app_secret="sec_1")
+        svc_none = FeishuBotService(
+            cfg_none,
+            transport=transport,
+            callbacks={"status": lambda: calls.append("status") or "ok"},
+        )
+        r_msg = svc_none.handle_inbound_message({"open_id": "ou_any", "chat_id": "oc_any", "text": "/status"})
+        self.assertFalse(r_msg["accepted"])
+        self.assertEqual(r_msg["reason"], "unauthorized")
+        r_card = svc_none.handle_card_action(
+            {"open_id": "ou_any", "chat_id": "oc_any", "action": "approve", "target_id": "TASK-1"}
+        )
+        self.assertFalse(r_card["accepted"])
+        self.assertEqual(r_card["reason"], "unauthorized")
+        r_push = svc_none.handle_teamup_event({"kind": "ready_to_accept", "taskRef": "TASK-1"})
+        self.assertFalse(r_push["sent"])
+        self.assertEqual(r_push["reason"], "whitelist_empty")
+        self.assertEqual(calls, [])
+
+        # Non-empty whitelist rejects out-of-list open_id and out-of-list chat_id.
+        cfg_wl = FeishuBotConfig(
+            enabled=True,
+            app_id="cli_1",
+            app_secret="sec_1",
+            allowed_open_ids=("ou_allowed",),
+            allowed_chat_ids=("oc_allowed",),
+        )
+        svc_wl = FeishuBotService(
+            cfg_wl,
+            transport=transport,
+            callbacks={"status": lambda: calls.append("status") or "healthy"},
+        )
+        self.assertEqual(
+            svc_wl.handle_inbound_message({"open_id": "ou_stranger", "chat_id": "oc_allowed", "text": "/status"})["reason"],
+            "unauthorized",
+        )
+        self.assertEqual(
+            svc_wl.handle_inbound_message({"open_id": "ou_allowed", "chat_id": "oc_other", "text": "/status"})["reason"],
+            "unauthorized",
+        )
+        self.assertEqual(calls, [])
+        ok_res = svc_wl.handle_inbound_message({"open_id": "ou_allowed", "chat_id": "oc_allowed", "text": "/status"})
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual(calls, ["status"])
+
+    def test_four_subscribed_events_redaction_and_deduplication(self) -> None:
+        self.assertEqual(
+            SUBSCRIBED_EVENTS,
+            {"ready_to_accept", "approval_required", "review_blocked", "task_failed"},
+        )
+        transport = _FakeTransport()
+        cfg = FeishuBotConfig(
+            enabled=True,
+            app_id="cli_1",
+            app_secret="sec_1",
+            allowed_chat_ids=("oc_ops",),
+            base_url="https://teamup.tailnet.ts.net",
+        )
+        svc = FeishuBotService(cfg, transport=transport)
+
+        dirty_summary = (
+            "结论含敏感值 sk-proj-1234567890abcdef "
+            "cli_token=tok_secret_9999 "
+            "Cookie: session=abc12345 "
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG\n-----END PRIVATE KEY-----\n"
+            "```python\nprint('raw_source_code_leak')\n```\n"
+            "第二行不应出现在首行结论"
+        )
+        for idx, kind in enumerate(sorted(SUBSCRIBED_EVENTS), start=1):
+            ev = {
+                "kind": kind,
+                "taskRef": f"TASK-{idx}",
+                "requestId": f"req-{idx}",
+                "title": f"构建任务 sk-live-secret999999 {idx}",
+                "summary": dirty_summary,
+            }
+            res1 = svc.handle_teamup_event(ev)
+            self.assertTrue(res1["sent"])
+            self.assertFalse(res1["deduplicated"])
+            card_str = json.dumps(res1["card"], ensure_ascii=False)
+            self.assertNotIn("sk-proj-1234567890abcdef", card_str)
+            self.assertNotIn("sk-live-secret999999", card_str)
+            self.assertNotIn("tok_secret_9999", card_str)
+            self.assertNotIn("BEGIN PRIVATE KEY", card_str)
+            self.assertNotIn("MIIEvQIBADANBgkqhkiG", card_str)
+            self.assertNotIn("abc12345", card_str)
+            self.assertNotIn("raw_source_code_leak", card_str)
+            self.assertNotIn("第二行不应出现在首行结论", card_str)
+            self.assertIn(f"https://teamup.tailnet.ts.net/tasks/TASK-{idx}", card_str)
+
+            # Exact duplicate (same kind, taskRef, requestId) is deduplicated.
+            res_dup = svc.handle_teamup_event(ev)
+            self.assertFalse(res_dup["sent"])
+            self.assertTrue(res_dup["deduplicated"])
+
+        self.assertEqual(len(transport.sent_cards), 4)
+
+        # Unsubscribed event is ignored.
+        r_unsub = svc.handle_teamup_event({"kind": "heartbeat_tick", "taskRef": "TASK-9"})
+        self.assertFalse(r_unsub["sent"])
+        self.assertEqual(r_unsub["reason"], "unsubscribed_event")
+
+    def test_card_callback_approve_reject_idempotency(self) -> None:
+        actions: list[tuple[str, str, str]] = []
+        cfg = FeishuBotConfig(
+            enabled=True,
+            app_id="cli_1",
+            app_secret="sec_1",
+            allowed_open_ids=("ou_owner",),
+        )
+        svc = FeishuBotService(
+            cfg,
+            transport=_FakeTransport(),
+            callbacks={
+                "approve": lambda tid, actor="": actions.append(("approve", tid, actor)) or f"approved {tid}",
+                "reject": lambda tid, actor="": actions.append(("reject", tid, actor)) or f"rejected {tid}",
+            },
+        )
+        r1 = svc.handle_card_action(
+            {"open_id": "ou_owner", "action_id": "act-100", "action": "approve", "target_id": "TASK-10"}
+        )
+        self.assertTrue(r1["ok"])
+        self.assertTrue(r1["accepted"])
+        # Duplicate action_id is ignored idempotently.
+        r1_dup = svc.handle_card_action(
+            {"open_id": "ou_owner", "action_id": "act-100", "action": "approve", "target_id": "TASK-10"}
+        )
+        self.assertTrue(r1_dup["deduplicated"])
+        self.assertFalse(r1_dup["accepted"])
+
+        r2 = svc.handle_card_action(
+            {"open_id": "ou_owner", "action_id": "act-101", "action": "reject", "target_id": "TASK-11"}
+        )
+        self.assertTrue(r2["ok"])
+        self.assertEqual(actions, [("approve", "TASK-10", "ou_owner"), ("reject", "TASK-11", "ou_owner")])
+
+    def test_five_bidirectional_commands_dedup_and_rate_limiting(self) -> None:
+        now = [1000.0]
+        transport = _FakeTransport()
+        invoked: list[tuple[str, tuple[object, ...]]] = []
+        cfg = FeishuBotConfig(
+            enabled=True,
+            app_id="cli_1",
+            app_secret="sec_1",
+            allowed_open_ids=("ou_dev",),
+            rate_limit_per_min=5,
+        )
+        svc = FeishuBotService(
+            cfg,
+            transport=transport,
+            clock=lambda: now[0],
+            callbacks={
+                "status": lambda: invoked.append(("status", ())) or "status ok",
+                "tasks": lambda: invoked.append(("tasks", ())) or "2 active tasks",
+                "approve": lambda tid, actor="": invoked.append(("approve", (tid, actor))) or f"approved {tid}",
+                "reject": lambda tid, actor="": invoked.append(("reject", (tid, actor))) or f"rejected {tid}",
+                "dispatch": lambda proj, prompt, actor="": invoked.append(("dispatch", (proj, prompt, actor)))
+                or f"dispatched {proj}",
+            },
+        )
+        ok_start, _ = svc.start()
+        self.assertTrue(ok_start)
+        self.assertTrue(transport.started)
+
+        cmds = [
+            ("ev-1", "@_user_1 /status"),
+            ("ev-2", "/tasks"),
+            ("ev-3", "/approve TASK-1"),
+            ("ev-4", "/reject TASK-2"),
+            ("ev-5", "/dispatch proj-alpha fix unit tests"),
+        ]
+        for eid, txt in cmds:
+            res = svc.handle_inbound_message({"event_id": eid, "open_id": "ou_dev", "chat_id": "oc_dm", "text": txt})
+            self.assertTrue(res["ok"], f"failed for {txt}: {res}")
+            self.assertTrue(res["accepted"])
+
+        self.assertEqual(
+            invoked,
+            [
+                ("status", ()),
+                ("tasks", ()),
+                ("approve", ("TASK-1", "ou_dev")),
+                ("reject", ("TASK-2", "ou_dev")),
+                ("dispatch", ("proj-alpha", "fix unit tests", "ou_dev")),
+            ],
+        )
+
+        # Duplicate event_id is deduplicated (does not trigger callback).
+        r_dup = svc.handle_inbound_message({"event_id": "ev-1", "open_id": "ou_dev", "text": "/status"})
+        self.assertTrue(r_dup["deduplicated"])
+        self.assertEqual(len(invoked), 5)
+
+        # 6th command within 60s hits rate limit (limit=5).
+        r_rl = svc.handle_inbound_message({"event_id": "ev-6", "open_id": "ou_dev", "text": "/status"})
+        self.assertFalse(r_rl["accepted"])
+        self.assertEqual(r_rl["reason"], "rate_limited")
+
+        # After 61s window slides, next command succeeds.
+        now[0] += 61.0
+        r_after = svc.handle_inbound_message({"event_id": "ev-7", "open_id": "ou_dev", "text": "/status"})
+        self.assertTrue(r_after["ok"])
+        self.assertEqual(len(invoked), 6)
+
+        # Verify parse_command & sanitize_feishu_text edge cases.
+        self.assertIsNone(parse_command("hello world"))
+        self.assertIn("error", parse_command("/approve") or {})
+        self.assertNotIn("sk-secret12345678", sanitize_feishu_text("key sk-secret12345678"))
+        svc.stop()
+        self.assertTrue(transport.stopped)
+
+
+if __name__ == "__main__":
+    unittest.main()
