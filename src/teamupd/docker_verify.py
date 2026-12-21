@@ -272,97 +272,67 @@ def seal_worktree_snapshot(
     stack: list[tuple[Path, str]] = [(src_root, "")]
     while stack:
         cur_dir, rel_prefix = stack.pop()
-        try:
-            with os.scandir(cur_dir) as it:
-                for entry in it:
-                    scanned += 1
-                    if scanned > max_scanned:
-                        raise ValueError(f"snapshot_scan_limit_exceeded ({max_scanned})")
-                    name = entry.name
-                    if not name or name in (".", ".."):
-                        continue
-                    rel = f"{rel_prefix}/{name}" if rel_prefix else name
-                    rel_cf = name.rstrip(". ").casefold()
-                    if rel_cf == ".git":
+        with os.scandir(cur_dir) as it:
+            for entry in it:
+                scanned += 1
+                if scanned > max_scanned:
+                    raise ValueError(f"snapshot_scan_limit_exceeded ({max_scanned})")
+                name = entry.name
+                if not name or name in (".", ".."):
+                    continue
+                rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                rel_cf = name.rstrip(". ").casefold()
+                if rel_cf == ".git":
+                    skipped += 1
+                    continue
+                st = entry.stat(follow_symlinks=False)
+                if _is_link_or_reparse(st):
+                    skipped += 1
+                    continue
+                if is_sensitive_fn(rel):
+                    skipped += 1
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    if rel_cf in _SNAP_SKIP_DIRS:
                         skipped += 1
                         continue
+                    target_dir = dst_root.joinpath(*rel.split("/"))
+                    target_dir_res = target_dir.resolve(strict=False)
                     try:
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        skipped += 1
-                        continue
-                    if _is_link_or_reparse(st):
-                        skipped += 1
-                        continue
-                    try:
-                        if is_sensitive_fn(rel):
-                            skipped += 1
-                            continue
-                    except Exception:
-                        skipped += 1
-                        continue
-                    if stat.S_ISDIR(st.st_mode):
-                        if rel_cf in _SNAP_SKIP_DIRS:
-                            skipped += 1
-                            continue
-                        target_dir = dst_root.joinpath(*rel.split("/"))
-                        target_dir_res = target_dir.resolve(strict=False)
-                        try:
-                            target_dir_res.relative_to(dst_root)
-                        except ValueError as exc:
-                            raise ValueError(f"snapshot_path_escape: {rel}") from exc
-                        target_dir.mkdir(parents=True, exist_ok=True)
-                        if os.name != "nt":
-                            try:
-                                os.chmod(target_dir, 0o755)
-                            except OSError:
-                                pass
-                        stack.append((Path(entry.path), rel))
-                        continue
-                    if not stat.S_ISREG(st.st_mode):
-                        skipped += 1
-                        continue
-                    if files_copied + 1 > max_files:
-                        raise ValueError(f"snapshot_file_limit_exceeded ({max_files})")
-                    if bytes_copied + int(st.st_size) > max_bytes:
-                        raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
-                    target_path = dst_root.joinpath(*rel.split("/"))
-                    target_resolved = target_path.resolve(strict=False)
-                    try:
-                        target_resolved.relative_to(dst_root)
+                        target_dir_res.relative_to(dst_root)
                     except ValueError as exc:
                         raise ValueError(f"snapshot_path_escape: {rel}") from exc
-                    target_path.parent.mkdir(parents=True, exist_ok=True)
-                    copied_this = 0
+                    target_dir.mkdir(parents=True, exist_ok=True)
                     if os.name != "nt":
-                        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                         try:
-                            src_fd = os.open(entry.path, flags)
-                        except OSError:
-                            skipped += 1
-                            continue
-                        try:
-                            fst = os.fstat(src_fd)
-                            if not stat.S_ISREG(fst.st_mode):
-                                skipped += 1
-                                continue
-                            with os.fdopen(src_fd, "rb", closefd=False) as src_f, open(target_path, "wb") as dst_f:
-                                while True:
-                                    chunk = src_f.read(65536)
-                                    if not chunk:
-                                        break
-                                    copied_this += len(chunk)
-                                    if bytes_copied + copied_this > max_bytes:
-                                        raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
-                                    dst_f.write(chunk)
-                        finally:
-                            os.close(src_fd)
-                        try:
-                            os.chmod(target_path, 0o644)
+                            os.chmod(target_dir, 0o755)
                         except OSError:
                             pass
-                    else:
-                        with open(entry.path, "rb") as src_f, open(target_path, "wb") as dst_f:
+                    stack.append((Path(entry.path), rel))
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    skipped += 1
+                    continue
+                if files_copied + 1 > max_files:
+                    raise ValueError(f"snapshot_file_limit_exceeded ({max_files})")
+                if bytes_copied + int(st.st_size) > max_bytes:
+                    raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
+                target_path = dst_root.joinpath(*rel.split("/"))
+                target_resolved = target_path.resolve(strict=False)
+                try:
+                    target_resolved.relative_to(dst_root)
+                except ValueError as exc:
+                    raise ValueError(f"snapshot_path_escape: {rel}") from exc
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                copied_this = 0
+                if os.name != "nt":
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    src_fd = os.open(entry.path, flags)
+                    try:
+                        fst = os.fstat(src_fd)
+                        if not stat.S_ISREG(fst.st_mode):
+                            raise ValueError(f"snapshot_source_changed_non_regular: {rel}")
+                        with os.fdopen(src_fd, "rb", closefd=False) as src_f, open(target_path, "wb") as dst_f:
                             while True:
                                 chunk = src_f.read(65536)
                                 if not chunk:
@@ -371,11 +341,24 @@ def seal_worktree_snapshot(
                                 if bytes_copied + copied_this > max_bytes:
                                     raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
                                 dst_f.write(chunk)
-                    files_copied += 1
-                    bytes_copied += copied_this
-        except OSError:
-            skipped += 1
-            continue
+                    finally:
+                        os.close(src_fd)
+                    try:
+                        os.chmod(target_path, 0o644)
+                    except OSError:
+                        pass
+                else:
+                    with open(entry.path, "rb") as src_f, open(target_path, "wb") as dst_f:
+                        while True:
+                            chunk = src_f.read(65536)
+                            if not chunk:
+                                break
+                            copied_this += len(chunk)
+                            if bytes_copied + copied_this > max_bytes:
+                                raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
+                            dst_f.write(chunk)
+                files_copied += 1
+                bytes_copied += copied_this
     return {"filesCopied": files_copied, "bytesCopied": bytes_copied, "skipped": skipped, "scanned": scanned}
 
 
@@ -392,10 +375,25 @@ def _container_relpath(raw_rel: str) -> str | None:
     return "/".join(parts)
 
 
+def _inspect_says_absent(proc: subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]) -> bool:
+    raw_err = proc.stderr or b""
+    raw_out = proc.stdout or b""
+    if isinstance(raw_err, bytes):
+        err_text = raw_err.decode("utf-8", errors="ignore")
+    else:
+        err_text = str(raw_err)
+    if isinstance(raw_out, bytes):
+        out_text = raw_out.decode("utf-8", errors="ignore")
+    else:
+        out_text = str(raw_out)
+    combined = f"{err_text}\n{out_text}".lower()
+    return ("no such object" in combined) or ("no such container" in combined)
+
+
 def _force_remove_container(docker_exe: str, container_name: str, host_env: dict[str, str], *, timeout: float = 15.0) -> bool:
     clean_name = str(container_name or "").strip()
     if not clean_name or not re.fullmatch(r"teamup-verify-[a-f0-9]{8,32}", clean_name):
-        return True
+        return False
     for attempt in range(2):
         try:
             subprocess.run(
@@ -411,11 +409,14 @@ def _force_remove_container(docker_exe: str, container_name: str, host_env: dict
             chk = subprocess.run(
                 [docker_exe, "inspect", "--format", "{{.Id}}", clean_name],
                 capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5.0,
                 env=host_env,
                 **windows_no_window_kwargs(),
             )
-            if chk.returncode != 0:
+            if chk.returncode != 0 and _inspect_says_absent(chk):
                 return True
         except Exception:
             pass
@@ -474,6 +475,8 @@ def run_isolated_docker_verification(
     host_env = _minimal_host_docker_env()
 
     snap_root = Path(tempfile.mkdtemp(prefix="teamup-iso-snap-")).resolve()
+    meta_root = Path(tempfile.mkdtemp(prefix="teamup-iso-meta-")).resolve()
+    keep_snap_root = False
     try:
         if "," in str(snap_root):
             return VerifyResult(
@@ -585,11 +588,13 @@ def run_isolated_docker_verification(
 
             run_token = uuid.uuid4().hex
             container_name = f"teamup-verify-{run_token[:16]}"
+            cidfile_path = meta_root / f"{container_name}.cid"
             docker_argv = [
                 docker_exe, "run",
                 "--rm",
                 "--init",
                 "--name", container_name,
+                "--cidfile", str(cidfile_path),
                 "--network=none",
                 "--read-only",
                 "--user", "65534:65534",
@@ -681,6 +686,8 @@ def run_isolated_docker_verification(
                     pass
 
             container_started = False
+            container_unstarted_infra = False
+            cleanup_ok = True
             try:
                 container_started = True
                 res = run_headless_process(
@@ -710,7 +717,59 @@ def run_isolated_docker_verification(
                 raise
             finally:
                 if container_started:
-                    _force_remove_container(docker_exe, container_name, host_env)
+                    # Inspect launch evidence before force-removing the container (for P1-4).
+                    try:
+                        if "res" in locals() and res.status == "exited" and res.exit_code == 125:
+                            cid_text = (
+                                cidfile_path.read_text(encoding="utf-8", errors="ignore").strip()
+                                if cidfile_path.is_file() else ""
+                            )
+                            if not cid_text:
+                                container_unstarted_infra = True
+                            else:
+                                insp = subprocess.run(
+                                    [docker_exe, "inspect", "--format", "{{.State.StartedAt}}", container_name],
+                                    capture_output=True,
+                                    text=True,
+                                    encoding="utf-8",
+                                    errors="replace",
+                                    timeout=5.0,
+                                    env=host_env,
+                                    **windows_no_window_kwargs(),
+                                )
+                                started_at = (insp.stdout or "").strip()
+                                if insp.returncode == 0 and (not started_at or started_at.startswith("0001-01-01")):
+                                    container_unstarted_infra = True
+                    except Exception:
+                        pass
+                    cleanup_ok = _force_remove_container(docker_exe, container_name, host_env)
+
+            if not cleanup_ok:
+                keep_snap_root = True
+                if on_proc_meta is not None:
+                    try:
+                        on_proc_meta({
+                            "state": "cleanup_pending",
+                            "runToken": run_token,
+                            "workspace": str(snap_root),
+                            "phase": "verify",
+                            "checkName": name,
+                            "isolated": True,
+                            "containerName": container_name,
+                        })
+                    except Exception:
+                        pass
+                return VerifyResult(
+                    ok=False,
+                    passed_count=passed,
+                    total_count=len(commands),
+                    reason_code="orphan_process_drain_unverified",
+                    failure={
+                        "checkName": name,
+                        "exitCode": res.exit_code if res.status == "exited" else None,
+                        "outputPreview": f"unable to confirm removal of isolated container {container_name}",
+                    },
+                )
 
             if on_proc_meta is not None:
                 try:
@@ -737,6 +796,18 @@ def run_isolated_docker_verification(
                     reason_code="verify_hook_timeout",
                     failure={"checkName": name, "exitCode": None, "outputPreview": preview or f"status={res.status}"},
                 )
+            if res.status == "exited" and res.exit_code == 125 and container_unstarted_infra:
+                return VerifyResult(
+                    ok=False,
+                    passed_count=passed,
+                    total_count=len(commands),
+                    reason_code="isolated_verify_unavailable",
+                    failure={
+                        "checkName": name,
+                        "exitCode": 125,
+                        "outputPreview": preview or "docker container failed to start",
+                    },
+                )
             if res.status != "exited" or res.exit_code != 0:
                 return VerifyResult(
                     ok=False,
@@ -753,4 +824,6 @@ def run_isolated_docker_verification(
 
         return VerifyResult(ok=True, passed_count=passed, total_count=len(commands))
     finally:
-        shutil.rmtree(snap_root, ignore_errors=True)
+        shutil.rmtree(meta_root, ignore_errors=True)
+        if not keep_snap_root:
+            shutil.rmtree(snap_root, ignore_errors=True)

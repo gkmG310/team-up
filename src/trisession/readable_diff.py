@@ -76,7 +76,7 @@ _ASSIGN_START_RE = re.compile(
     re.IGNORECASE,
 )
 _URL_USERINFO_RE = re.compile(
-    r'([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s:/@"\'<>]+):([^\s/@"\'<>]+)@'
+    r'(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)([^\s:/@"\'<>]+):([^\s/@"\'<>]+)@'
 )
 _URL_QUERY_SECRET_RE = re.compile(
     rf'([?&](?:key|[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Za-z0-9_-]+[_-]key)=)'
@@ -335,9 +335,13 @@ def _redact_line_checked_ex(text: str) -> tuple[str, bool, int]:
         return text, False, 0
     out = _PEM_BEGIN_RE.sub(_REDACTED, text)
     out = _PEM_END_RE.sub(_REDACTED, out)
-    out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", out)
+    if "://" in out and "@" in out:
+        out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", out)
     out = _URL_QUERY_SECRET_RE.sub(rf"\1{_REDACTED}", out)
-    out, json_ambig, unclosed_depth = _redact_json_kv_line_ex(out)
+    if '"' in out or "'" in out:
+        out, json_ambig, unclosed_depth = _redact_json_kv_line_ex(out)
+    else:
+        json_ambig, unclosed_depth = False, 0
     out = _AUTH_HEADER_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _ASSIGN_KV_RE.sub(_redact_assignment_kv, out)
@@ -360,9 +364,10 @@ def redact(text: str) -> str:
 def _redact_secrets_in_segment(seg: str) -> str:
     if not seg:
         return seg
-    out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", seg)
+    out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", seg) if ("://" in seg and "@" in seg) else seg
     out = _URL_QUERY_SECRET_RE.sub(rf"\1{_REDACTED}", out)
-    out, _, _ = _redact_json_kv_line_ex(out)
+    if '"' in out or "'" in out:
+        out, _, _ = _redact_json_kv_line_ex(out)
     out = _AUTH_HEADER_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _ASSIGN_KV_RE.sub(_redact_assignment_kv, out)

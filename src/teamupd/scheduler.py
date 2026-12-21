@@ -382,6 +382,12 @@ def _drain_orphaned_dispatch_process_core(item: dict[str, Any]) -> tuple[bool, l
     pid_int = pid if type(pid) is int and pid > 0 else None
     pgid_int = pgid if type(pgid) is int and pgid > 0 else None
 
+    if proc_meta.get("isolated") and proc_meta.get("containerName"):
+        # Verify isolated container removal even when CLI PID is absent or cleanup_pending.
+        from .docker_verify import cleanup_isolated_container
+
+        if not cleanup_isolated_container(str(proc_meta["containerName"])):
+            return False, []
     if meta_state == "launching" and pid_int is None and pgid_int is None:
         # Subprocess launch was initiated, but PID/PGID registration never completed:
         # fail closed so recovery never resumes concurrent writes over an unknown live child.

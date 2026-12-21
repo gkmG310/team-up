@@ -2680,6 +2680,18 @@ class McpLeaseManager:
                 settled=settled_fail is not None,
             )
 
+        def _restore_editing() -> None:
+            try:
+                self._mark_status(lease, "running")
+            except Exception:
+                pass
+            with self._lock:
+                lease.phase = "editing"
+            try:
+                self._reattach_repo_map(handle, paths)
+            except Exception:
+                pass
+
         if self._requires_isolated_verify(lease.role, lease.job):
             self._require_isolated_verify_ready()
 
@@ -2777,8 +2789,13 @@ class McpLeaseManager:
         verify_python_path = [str(p) for p in ((lease.job or {}).get("verifyPythonPath") or [])]
         verified_count = 0
         if verify_commands:
-            if self._requires_isolated_verify(lease.role, lease.job):
-                self._require_isolated_verify_ready()
+            try:
+                if self._requires_isolated_verify(lease.role, lease.job):
+                    self._require_isolated_verify_ready()
+            except StoreError as exc:
+                if exc.code in ("isolated_verify_unavailable", "mcp_state_unavailable"):
+                    _restore_editing()
+                raise
             self._mark_status(lease, "verifying")
             lease.phase = "verifying"
             self._write_live_progress(
@@ -2806,14 +2823,10 @@ class McpLeaseManager:
             if verify_rc_raw == "task_cancelled" or verify_cancel_state is True:
                 return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
             if verify_rc_raw == "mcp_state_unavailable" or verify_cancel_state is None:
-                self._mark_status(lease, "running")
-                lease.phase = "editing"
-                self._reattach_repo_map(handle, paths)
+                _restore_editing()
                 raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
             if verify_rc_raw == "isolated_verify_unavailable":
-                self._mark_status(lease, "running")
-                lease.phase = "editing"
-                self._reattach_repo_map(handle, paths)
+                _restore_editing()
                 raise StoreError("isolated_verify_unavailable", "Docker 隔离验证运行时不可用，请稍后重试", status=503)
             if getattr(verify_res, "ok", False):
                 verified_count = int(getattr(verify_res, "passed_count", 0) or 0)
@@ -3505,23 +3518,17 @@ class McpLeaseManager:
         if b"\x00" in raw[:8192]:
             raise StoreError("binary_file_denied", f"不支持读取二进制文件: {rel}", status=415)
         text = raw.decode("utf-8", errors="replace")
-        raw_lines = re.findall(r"[^\r\n]*(?:\r\n|\n|\r)", text)
-        tail_pos = sum(len(x) for x in raw_lines)
-        if tail_pos < len(text):
-            raw_lines.append(text[tail_pos:])
-        if raw_lines:
+        if text:
             bare_lines: list[str] = []
             eols: list[str] = []
-            for ln in raw_lines:
-                if ln.endswith("\r\n"):
-                    bare_lines.append(ln[:-2])
-                    eols.append("\r\n")
-                elif ln.endswith(("\n", "\r")):
-                    bare_lines.append(ln[:-1])
-                    eols.append(ln[-1])
-                else:
-                    bare_lines.append(ln)
-                    eols.append("")
+            pos = 0
+            for m in re.finditer(r"\r\n|\r|\n", text):
+                bare_lines.append(text[pos : m.start()])
+                eols.append(m.group(0))
+                pos = m.end()
+            if pos < len(text):
+                bare_lines.append(text[pos:])
+                eols.append("")
             redacted_doc, ambig = _redact_document_checked(
                 "\n".join(bare_lines),
                 suffix=Path(rel).suffix.lower(),
@@ -3766,6 +3773,8 @@ class McpLeaseManager:
                 raise StoreError("dispatch_cancelled", "任务已取消", status=409)
             if vrc == "mcp_state_unavailable" or cancel_after is None:
                 raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
+            if vrc == "isolated_verify_unavailable":
+                raise StoreError("isolated_verify_unavailable", "Docker 隔离验证运行时不可用，请稍后重试", status=503)
             passed = bool(getattr(vres, "ok", False))
             passed_count = int(getattr(vres, "passed_count", 0) or 0)
             total_count = int(getattr(vres, "total_count", len(commands)) or 0)

@@ -1381,5 +1381,282 @@ class RemoteMcpR1RegressionTests(unittest.TestCase):
                 self.assertEqual(lease_obj.submit_attempts, attempts_before)
 
 
+class RemoteMcpR2CodexRegressionTests(unittest.TestCase):
+    def test_r2_p1_1_snapshot_errors_fail_closed_and_policy_exclusions_allowed(self) -> None:
+        from unittest import mock
+
+        from teamupd import docker_verify
+
+        with tempfile.TemporaryDirectory() as td:
+            wt = Path(td) / "wt"
+            checks = wt / "checks"
+            checks.mkdir(parents=True)
+            (checks / "__init__.py").write_text("", encoding="utf-8")
+            (wt / "test_root.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            (checks / "test_fail.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_bad(self): self.assertEqual(1, 2)\n",
+                encoding="utf-8",
+            )
+            # Policy exclusions (.git, .env, .githooks) must still allow snapshot to succeed.
+            (wt / ".git").mkdir()
+            (wt / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+            (wt / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            (wt / ".githooks").mkdir()
+            (wt / ".githooks" / "post-commit").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            cmd = [{"name": "disc", "argv": ["python", "-m", "unittest", "discover", "-s", "."]}]
+            # Normal run discovers both root (pass) and checks/ (fail) -> verify_hook_failed.
+            vres_norm = docker_verify.run_isolated_docker_verification(wt, cmd, [])
+            self.assertFalse(vres_norm.ok)
+            self.assertEqual(vres_norm.reason_code, "verify_hook_failed")
+
+            # Inject PermissionError on scandir(checks) -> MUST fail closed with isolated_verify_unavailable (NOT ok=True!).
+            real_scandir = os.scandir
+
+            def fail_checks_scandir(path: str | os.PathLike[str]):
+                if Path(path).name == "checks":
+                    raise PermissionError("simulated access denied on checks")
+                return real_scandir(path)
+
+            with mock.patch("teamupd.docker_verify.os.scandir", side_effect=fail_checks_scandir):
+                vres_err = docker_verify.run_isolated_docker_verification(wt, cmd, [])
+            self.assertFalse(vres_err.ok)
+            self.assertEqual(vres_err.reason_code, "isolated_verify_unavailable")
+
+            # Policy predicate raising MUST fail closed.
+            def boom_sensitive(_rel: str) -> bool:
+                raise RuntimeError("policy predicate failure")
+
+            with self.assertRaises(RuntimeError):
+                docker_verify.seal_worktree_snapshot(wt, Path(td) / "snap_boom", is_sensitive_fn=boom_sensitive)
+
+            # File read OSError MUST fail closed.
+            real_open = open
+
+            def fail_copy_open(file: object, *args: object, **kwargs: object):
+                if isinstance(file, (str, Path)) and Path(file).name == "test_fail.py":
+                    raise OSError("simulated read error")
+                return real_open(file, *args, **kwargs)  # type: ignore[arg-type]
+
+            with mock.patch("builtins.open", side_effect=fail_copy_open):
+                with self.assertRaises(OSError):
+                    docker_verify.seal_worktree_snapshot(wt, Path(td) / "snap_read_err")
+
+    def test_r2_p1_2_container_cleanup_unconfirmed_keeps_snap_and_blocks_drained(self) -> None:
+        import shutil
+        from unittest import mock
+
+        from teamupd import docker_verify
+        from teamupd.scheduler import drain_orphaned_dispatch_process
+        from trisession.headless_job import HeadlessProcessResult
+
+        cname = "teamup-verify-0123456789abcdef"
+
+        # 1) Engine offline: rm & inspect both fail with daemon error -> MUST return False.
+        offline_proc = subprocess.CompletedProcess([], 1, stdout="", stderr="Cannot connect to the Docker daemon")
+        with mock.patch("teamupd.docker_verify.subprocess.run", return_value=offline_proc):
+            self.assertFalse(docker_verify._force_remove_container("docker", cname, {}))
+
+        # 2) Container still alive: inspect returns 0 -> MUST return False.
+        ok_proc = subprocess.CompletedProcess([], 0, stdout="abc123\n", stderr="")
+        with mock.patch("teamupd.docker_verify.subprocess.run", return_value=ok_proc):
+            self.assertFalse(docker_verify._force_remove_container("docker", cname, {}))
+
+        # 3) Confirmed absent: inspect returns non-zero with "No such object" -> True.
+        absent_proc = subprocess.CompletedProcess([], 1, stdout="", stderr=f"Error response from daemon: No such object: {cname}")
+        with mock.patch("teamupd.docker_verify.subprocess.run", side_effect=[absent_proc, absent_proc]):
+            self.assertTrue(docker_verify._force_remove_container("docker", cname, {}))
+
+        # 4) Verify run_isolated_docker_verification keeps snap_root & records cleanup_pending (never drained / ok=True).
+        metas: list[dict] = []
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+        fake_res = HeadlessProcessResult("exited", 0, b"ok\n", b"")
+        with tempfile.TemporaryDirectory() as td:
+            wt = Path(td) / "wt"
+            wt.mkdir()
+            (wt / "a.py").write_text("x = 1\n", encoding="utf-8")
+            with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch("teamupd.docker_verify.run_headless_process", return_value=fake_res),
+                mock.patch("teamupd.docker_verify._force_remove_container", return_value=False),
+            ):
+                vres = docker_verify.run_isolated_docker_verification(
+                    wt,
+                    [{"name": "noop", "argv": ["python", "-c", "print(1)"]}],
+                    [],
+                    on_proc_meta=metas.append,
+                )
+            self.assertFalse(vres.ok)
+            self.assertEqual(vres.reason_code, "orphan_process_drain_unverified")
+            self.assertTrue(metas)
+            last_meta = metas[-1]
+            self.assertEqual(last_meta["state"], "cleanup_pending")
+            self.assertTrue(last_meta["isolated"])
+            self.assertTrue(last_meta["containerName"])
+            kept_snap = Path(last_meta["workspace"])
+            self.assertTrue(kept_snap.is_dir())
+            try:
+                # Restart recovery with pid=None, pgid=None MUST block while engine offline.
+                item = {"pid": None, "pgid": None, "procMeta": last_meta}
+                with mock.patch("teamupd.docker_verify.cleanup_isolated_container", return_value=False):
+                    drained, _ = drain_orphaned_dispatch_process(item)
+                    self.assertFalse(drained)
+                    self.assertTrue(kept_snap.is_dir())
+
+                # Once cleanup confirms absent, recovery drains AND deletes snap_root idempotently.
+                with mock.patch("teamupd.docker_verify.cleanup_isolated_container", return_value=True):
+                    drained2, _ = drain_orphaned_dispatch_process(item)
+                    self.assertTrue(drained2)
+                    self.assertFalse(kept_snap.exists())
+                    drained3, _ = drain_orphaned_dispatch_process(item)
+                    self.assertTrue(drained3)
+            finally:
+                if kept_snap.exists():
+                    shutil.rmtree(kept_snap, ignore_errors=True)
+
+    def test_r2_p1_3_long_line_without_trailing_newline_is_linear_and_loopback_fast(self) -> None:
+        with _Harness() as harness, _RemoteGatewayCtx(harness) as gw:
+            # 200 KiB & 1.5 MiB single lines with NO trailing newline (would hang quadratic regex backtracking).
+            (harness.repo / "long_no_nl.txt").write_text("B" * 200_000, encoding="utf-8")
+            (harness.repo / "near_cap_no_nl.txt").write_text("D" * 1_500_000, encoding="utf-8")
+            (harness.repo / "mixed_eol.txt").write_bytes(b"https://alice:secretpass@example.com/db\r\nline2\rline3\n" + b"C" * 66_000)
+            harness.base_commit = _git_commit_repo(harness.repo, "add long lines", "long_no_nl.txt", "near_cap_no_nl.txt", "mixed_eol.txt")
+            harness.create_run(role="geminiweb", artifact_type="consult", paths=[])
+
+            tok, _r, _c, _v = _complete_oauth_flow(
+                gw.port,
+                client_id=gw.creds["clientId"],
+                client_secret=gw.creds["clientSecret"],
+                redirect_uri="https://vertexaisearch.cloud.google.com/oauth-redirect",
+                pin=gw.creds["adminPin"],
+            )
+            is_err, cl = gw.tool_call(tok, "teamup_wait_for_card", {"timeout_sec": 0, "auto_claim": True})
+            self.assertFalse(is_err)
+            did = cl["card"]["dispatchId"]
+
+            for fname in ("long_no_nl.txt", "near_cap_no_nl.txt"):
+                t0 = time.monotonic()
+                is_err, rd = gw.tool_call(tok, "teamup_read_file", {"dispatch_id": did, "path": fname, "start_line": 1, "end_line": 1})
+                elapsed = time.monotonic() - t0
+                self.assertFalse(is_err, fname)
+                self.assertLess(elapsed, 3.0, fname)
+                self.assertTrue(rd["truncated"], fname)
+                self.assertLessEqual(len(rd["content"].encode("utf-8")), 49_152, fname)
+
+            t1 = time.monotonic()
+            is_err, rd2 = gw.tool_call(tok, "teamup_read_file", {"dispatch_id": did, "path": "mixed_eol.txt", "start_line": 4, "end_line": 4})
+            self.assertFalse(is_err)
+            self.assertLess(time.monotonic() - t1, 3.0)
+            self.assertTrue(rd2["truncated"])
+            self.assertLessEqual(len(rd2["content"].encode("utf-8")), 49_152)
+
+            is_err, rd_url = gw.tool_call(tok, "teamup_read_file", {"dispatch_id": did, "path": "mixed_eol.txt", "start_line": 1, "end_line": 1})
+            self.assertFalse(is_err)
+            self.assertNotIn("secretpass", rd_url["content"])
+            self.assertIn("[SECRET_REDACTED]", rd_url["content"])
+
+    def test_r2_p1_4_docker_start_failure_exit_125_vs_workload_exit_125(self) -> None:
+        from unittest import mock
+
+        from teamupd import docker_verify
+        from teamupd.store import StoreError
+        from trisession.headless_job import HeadlessProcessResult
+
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "w.py").write_text("v = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed w.py", "src/w.py")
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/w.py"],
+                verify_commands=[{
+                    "name": "fake_docker_msg",
+                    "argv": ["python", "-c", "import sys; sys.stderr.write('Cannot connect to the Docker daemon\\n'); sys.exit(125)"],
+                }],
+            )
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+            lease = harness.app.mcp_leases._leases[did]
+            harness.app.mcp_leases.edit_workspace_file(did, role="geminiweb", path="src/w.py", mode="write", content="v = 2\n")
+
+            # 1) Workload actually runs inside real Docker and spoofs exit 125 + daemon error text -> verify_hook_failed (NOT refunded!).
+            sub_spoof = harness.app.mcp_leases.submit(did, role="geminiweb", summary="spoof 125", passed=True)
+            self.assertFalse(sub_spoof.get("accepted"))
+            self.assertEqual(sub_spoof.get("reasonCode"), "verify_hook_failed")
+            self.assertEqual(lease.submit_attempts, 1)
+
+            # 2) Real pre-start infra failure (exit 125, empty cidfile, cleanup confirmed) -> 503 isolated_verify_unavailable, attempts NOT incremented!
+            infra_res = HeadlessProcessResult("exited", 125, b"", b"docker: Cannot connect to the Docker daemon.")
+            with (
+                mock.patch("teamupd.docker_verify.run_headless_process", return_value=infra_res),
+                mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+            ):
+                with self.assertRaises(StoreError) as ctx_inf:
+                    harness.app.mcp_leases.submit(did, role="geminiweb", summary="infra 125", passed=True)
+                self.assertEqual(ctx_inf.exception.status, 503)
+                self.assertEqual(ctx_inf.exception.code, "isolated_verify_unavailable")
+                self.assertEqual(lease.submit_attempts, 1)
+
+            # Also verify manual run_workspace_verify returns 503 isolated_verify_unavailable on the same infra failure.
+            with (
+                mock.patch("teamupd.docker_verify.run_headless_process", return_value=infra_res),
+                mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+            ):
+                with self.assertRaises(StoreError) as ctx_mv:
+                    harness.app.mcp_leases.run_workspace_verify(did, role="geminiweb")
+                self.assertEqual(ctx_mv.exception.status, 503)
+                self.assertEqual(ctx_mv.exception.code, "isolated_verify_unavailable")
+
+    def test_r2_p2_1_second_probe_failure_restores_repo_map_and_editing_phase(self) -> None:
+        from unittest import mock
+
+        from teamupd.store import StoreError
+
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "r2.py").write_text("val = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r2.py", "src/r2.py")
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/r2.py"],
+                verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+            )
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+            wt = Path(cl["card"]["worktreePath"])
+            repo_map = wt / ".teamup" / "repo-map.md"
+            lease = harness.app.mcp_leases._leases[did]
+            harness.app.mcp_leases.edit_workspace_file(did, role="geminiweb", path="src/r2.py", mode="write", content="val = 42\n")
+            self.assertTrue(repo_map.is_file())
+            self.assertEqual(lease.phase, "editing")
+            self.assertEqual(lease.submit_attempts, 0)
+
+            # 1st probe (before detach) passes; 2nd probe (after detach, before verify) fails!
+            with mock.patch.object(
+                harness.app.runtime,
+                "is_isolated_verify_ready",
+                side_effect=[(True, ""), (False, "docker_down")],
+            ):
+                with self.assertRaises(StoreError) as ctx:
+                    harness.app.mcp_leases.submit(did, role="geminiweb", summary="transient", passed=True)
+                self.assertEqual(ctx.exception.status, 503)
+                self.assertEqual(ctx.exception.code, "isolated_verify_unavailable")
+
+            self.assertEqual(lease.submit_attempts, 0)
+            self.assertEqual(lease.phase, "editing")
+            self.assertTrue(repo_map.is_file())
+            self.assertEqual((wt / "src" / "r2.py").read_text(encoding="utf-8"), "val = 42\n")
+
+            # Subsequent normal submit succeeds cleanly!
+            ok_sub = harness.app.mcp_leases.submit(did, role="geminiweb", summary="recovered", passed=True)
+            self.assertTrue(ok_sub.get("accepted"))
+            self.assertTrue(ok_sub.get("settled"))
+
+
 if __name__ == "__main__":
     unittest.main()
