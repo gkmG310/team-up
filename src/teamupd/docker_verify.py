@@ -16,6 +16,7 @@ Security invariants:
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -546,6 +547,75 @@ def cleanup_isolated_container(container_name: str, *, timeout: float = 15.0) ->
     return _force_remove_container(docker_exe, container_name, _minimal_host_docker_env(), timeout=timeout)
 
 
+def _snapshot_expected_mismatch(snapshot_dir: Path, expected_snapshot_files: dict[str, str]) -> str | None:
+    """Verify sealed snapshot entries against expected raw SHA-256 values or '<deleted>' markers."""
+    root = Path(snapshot_dir)
+    for raw_rel, raw_expected in expected_snapshot_files.items():
+        rel = _container_relpath(str(raw_rel))
+        if not rel:
+            return f"invalid expected snapshot path: {raw_rel!r}"
+        expected = str(raw_expected).strip().lower()
+        parts = rel.split("/")
+        cur = root
+        missing = False
+        target_st: os.stat_result | None = None
+        for idx, part in enumerate(parts):
+            try:
+                exact_names = os.listdir(cur)
+            except FileNotFoundError:
+                target_st = None
+                missing = True
+                break
+            except OSError:
+                return f"unable to list snapshot directory: {rel}"
+            if part not in exact_names:
+                target_st = None
+                missing = True
+                break
+            cur = cur / part
+            try:
+                st = cur.lstat()
+            except FileNotFoundError:
+                target_st = None
+                missing = True
+                break
+            except OSError:
+                return f"unable to stat snapshot entry: {rel}"
+            if _is_link_or_reparse(st):
+                return f"snapshot entry is link or reparse point: {rel}"
+            if idx < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
+                target_st = None
+                missing = True
+                break
+            target_st = st
+        if expected == "<deleted>":
+            if target_st is not None and stat.S_ISREG(target_st.st_mode):
+                return f"deleted path exists as regular file in snapshot: {rel}"
+            if target_st is not None and not stat.S_ISDIR(target_st.st_mode):
+                return f"deleted path has unexpected type in snapshot: {rel}"
+            continue
+        if missing or target_st is None:
+            return f"expected snapshot file missing: {rel}"
+        if stat.S_ISDIR(target_st.st_mode):
+            return f"expected snapshot file is directory: {rel}"
+        if not stat.S_ISREG(target_st.st_mode):
+            return f"expected snapshot entry is not a regular file: {rel}"
+        try:
+            digest = hashlib.sha256()
+            with open(cur, "rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+            actual = digest.hexdigest()
+        except OSError:
+            return f"unable to read snapshot file: {rel}"
+        if actual != expected:
+            return f"snapshot sha256 mismatch: {rel}"
+    return None
+
+
 def run_isolated_docker_verification(
     worktree_dir: Path,
     commands: list[Any],
@@ -558,6 +628,7 @@ def run_isolated_docker_verification(
     image: str | None = None,
     is_sensitive_fn: Callable[[str], bool] | None = None,
     semaphore: threading.BoundedSemaphore | None = None,
+    expected_snapshot_files: dict[str, str] | None = None,
 ) -> Any:
     """Execute preset `verifyCommands` against a sealed worktree snapshot inside a hardened container."""
     from .runtime import VerifyResult, parse_verify_command
@@ -710,6 +781,22 @@ def run_isolated_docker_verification(
                     "outputPreview": redact_secrets_only(f"failed to seal worktree snapshot: {exc}")[:1200],
                 },
             )
+        if isinstance(expected_snapshot_files, dict) and expected_snapshot_files:
+            snapshot_mismatch = _snapshot_expected_mismatch(snap_root, expected_snapshot_files)
+            if snapshot_mismatch is not None:
+                return VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=len(commands),
+                    reason_code="mcp_verify_content_drift",
+                    failure={
+                        "checkName": "isolated-snapshot-verify",
+                        "exitCode": None,
+                        "outputPreview": redact_secrets_only(
+                            f"sealed snapshot content verification failed: {snapshot_mismatch}"
+                        )[:1200],
+                    },
+                )
 
         # Build strictly container-relative PYTHONPATH (never leaks host absolute paths).
         py_entries: list[str] = ["/workspace"]

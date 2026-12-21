@@ -203,9 +203,11 @@ def _git_allows_crlf_normalization(worktree_path: str, rel: str) -> bool:
                 attrs[parts[1].strip().lower()] = parts[2].strip().lower()
         text_attr = attrs.get("text", "unspecified")
         eol_attr = attrs.get("eol", "unspecified")
-        if text_attr == "unset" or eol_attr == "crlf":
+        if text_attr == "unset":
             return False
-        if text_attr in ("set", "auto") or eol_attr == "lf":
+        if text_attr in ("set", "auto"):
+            return True
+        if eol_attr in ("lf", "crlf"):
             return True
         cfg_proc = subprocess.run(
             ["git", "-C", str(worktree_path), "config", "--get", "core.autocrlf"],
@@ -218,12 +220,47 @@ def _git_allows_crlf_normalization(worktree_path: str, rel: str) -> bool:
     return False
 
 
+def _git_hash_object_bytes(worktree_path: str, rel: str, raw_bytes: bytes) -> str | None:
+    """Compute Git's exact blob object id for `raw_bytes` at `rel` (applies clean filters/attrs)."""
+    try:
+        git_env = {**os.environ, "LC_ALL": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0"}
+        run_kw: dict[str, Any] = {
+            "input": raw_bytes,
+            "capture_output": True,
+            "env": git_env,
+            "timeout": 5,
+            "check": False,
+        }
+        if os.name == "nt":
+            run_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            ["git", "-C", str(worktree_path), "hash-object", "--stdin", f"--path={rel}"],
+            **run_kw,
+        )
+        if int(getattr(proc, "returncode", 1) or 0) != 0:
+            return None
+        raw_out = getattr(proc, "stdout", b"") or b""
+        if isinstance(raw_out, bytes):
+            oid = raw_out.decode("utf-8", errors="replace").strip().lower()
+        else:
+            oid = str(raw_out).strip().lower()
+        if len(oid) in (40, 64) and all(ch in "0123456789abcdef" for ch in oid):
+            return oid
+        return None
+    except Exception:
+        return None
+
+
 def _fingerprint_scoped_worktree(
     worktree_path: str,
     paths: list[str],
     linked_mounts: Any = None,
     *,
     blob_hashes_out: dict[str, set[str]] | None = None,
+    snapshot_hashes_out: dict[str, str] | None = None,
+    modes_out: dict[str, str] | None = None,
+    from_git_candidates: bool = False,
+    eff_base: str = "",
     attempt_committed: bool = False,
 ) -> str:
     """Deterministic stdlib-only SHA-256 fingerprint over scoped worktree paths."""
@@ -240,10 +277,16 @@ def _fingerprint_scoped_worktree(
         low = rel.lower()
         return any(low == m or low.startswith(m + "/") for m in skip_mounts)
 
+    root_has_git = bool(root) and os.path.exists(os.path.join(root, ".git"))
+
     def _record_missing(rel: str) -> None:
         records[rel] = ["missing"]
         if blob_hashes_out is not None:
             blob_hashes_out[rel] = {"<deleted>"}
+        if snapshot_hashes_out is not None:
+            snapshot_hashes_out[rel] = "<deleted>"
+        if modes_out is not None and root_has_git:
+            modes_out[rel] = "<deleted>"
 
     def _raise_unavailable(rel: str, exc: OSError) -> None:
         raise StoreError(
@@ -270,6 +313,55 @@ def _fingerprint_scoped_worktree(
         parts = [seg for seg in text.split("/") if seg not in ("", ".")]
         return parts, recursive, dir_hint
 
+    git_env = {**os.environ, "LC_ALL": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0"}
+    mode_cache: dict[str, Any] = {"filemode": None}
+
+    def _run_git_text(*args: str) -> str:
+        run_kw: dict[str, Any] = {
+            "capture_output": True,
+            "env": git_env,
+            "timeout": 5,
+            "check": False,
+        }
+        if os.name == "nt":
+            run_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run(["git", "-C", root, *args], **run_kw)
+        except Exception:
+            return ""
+        if int(getattr(proc, "returncode", 1) or 0) != 0:
+            return ""
+        raw_out = getattr(proc, "stdout", "") or ""
+        if isinstance(raw_out, bytes):
+            return raw_out.decode("utf-8", errors="replace")
+        return str(raw_out)
+
+    def _core_filemode() -> bool:
+        cached = mode_cache.get("filemode")
+        if isinstance(cached, bool):
+            return cached
+        value: bool | None = None
+        raw = _run_git_text("config", "--bool", "--get", "core.filemode").strip().lower()
+        if raw == "true":
+            value = True
+        elif raw == "false":
+            value = False
+        if value is None:
+            value = os.name != "nt"
+        mode_cache["filemode"] = value
+        return value
+
+    def _expected_git_mode(rel: str, st: os.stat_result) -> str:
+        if _core_filemode():
+            return "100755" if int(st.st_mode & 0o111) else "100644"
+        if eff_base:
+            out = _run_git_text("ls-tree", eff_base, "--", rel).strip()
+            if out:
+                first = out.splitlines()[0].split(None, 1)
+                if first and first[0] in ("100644", "100755"):
+                    return first[0]
+        return "100644"
+
     def _record_link(rel: str, full: str, st: os.stat_result) -> None:
         if stat.S_ISLNK(st.st_mode):
             try:
@@ -280,6 +372,10 @@ def _fingerprint_scoped_worktree(
             records[rel] = ["link", target]
         else:
             records[rel] = ["reparse", int(getattr(st, "st_file_attributes", 0) & 0x400)]
+        if snapshot_hashes_out is not None:
+            snapshot_hashes_out[rel] = "<deleted>"
+        if modes_out is not None and root_has_git:
+            modes_out[rel] = "<deleted>"
 
     def _record_entry(rel: str, full: str) -> None:
         try:
@@ -292,32 +388,41 @@ def _fingerprint_scoped_worktree(
             return
         if stat.S_ISDIR(st.st_mode):
             records[rel] = ["dir"]
+            if from_git_candidates:
+                if blob_hashes_out is not None:
+                    blob_hashes_out[rel] = {"<deleted>"}
+                if snapshot_hashes_out is not None:
+                    snapshot_hashes_out[rel] = "<deleted>"
+                if modes_out is not None and root_has_git:
+                    modes_out[rel] = "<deleted>"
             return
         if stat.S_ISREG(st.st_mode):
-            h = hashlib.sha256()
-            chunks: list[bytes] = []
             try:
                 with open(full, "rb") as fh:
-                    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                        h.update(chunk)
-                        if blob_hashes_out is not None:
-                            chunks.append(chunk)
+                    raw_bytes = fh.read()
             except OSError as exc:
                 if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
                     _record_missing(rel)
                     return
                 _raise_unavailable(rel, exc)
+            file_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if snapshot_hashes_out is not None:
+                snapshot_hashes_out[rel] = file_sha
             if blob_hashes_out is not None:
-                raw_bytes = b"".join(chunks)
-                blob_hashes = {_git_blob_sha1(raw_bytes)}
-                if (
-                    b"\r\n" in raw_bytes
-                    and b"\x00" not in raw_bytes
-                    and _git_allows_crlf_normalization(root, rel)
-                ):
-                    blob_hashes.add(_git_blob_sha1(raw_bytes.replace(b"\r\n", b"\n")))
-                blob_hashes_out[rel] = blob_hashes
-            records[rel] = ["file", int(st.st_mode & 0o111), h.hexdigest()]
+                if root_has_git:
+                    git_oid: str | None = None
+                    try:
+                        git_oid = _git_hash_object_bytes(root, rel, raw_bytes)
+                    except Exception:
+                        git_oid = None
+                    if not git_oid:
+                        _raise_unavailable(rel, OSError("git hash-object failed"))
+                    blob_hashes_out[rel] = {git_oid}
+                else:
+                    blob_hashes_out[rel] = {_git_blob_sha1(raw_bytes)}
+            if modes_out is not None and root_has_git:
+                modes_out[rel] = _expected_git_mode(rel, st)
+            records[rel] = ["file", int(st.st_mode & 0o111), file_sha]
             return
         records[rel] = ["other", int(stat.S_IFMT(st.st_mode))]
 
@@ -394,6 +499,14 @@ def _fingerprint_scoped_worktree(
             continue
         if stat.S_ISDIR(st.st_mode):
             records[rel] = ["dir"]
+            if from_git_candidates:
+                if blob_hashes_out is not None:
+                    blob_hashes_out[rel] = {"<deleted>"}
+                if snapshot_hashes_out is not None:
+                    snapshot_hashes_out[rel] = "<deleted>"
+                if modes_out is not None and root_has_git:
+                    modes_out[rel] = "<deleted>"
+                continue
             _walk(rel, full)
             continue
         # Record regular/other files even if the pattern had a trailing / or /**.
@@ -827,13 +940,23 @@ class McpLeaseManager:
         except Exception:
             return None
 
-    def _guard_not_drain_held(self, lease: McpLease, *, settle_if_held: bool = False) -> None:
+    def _guard_not_drain_held(
+        self,
+        lease: McpLease,
+        *,
+        settle_if_held: bool = False,
+        usage_snapshot: Any = _UNSET,
+    ) -> None:
         held = self._query_dispatch_drain_held(lease.dispatch_id)
         if held is None:
             raise StoreError("mcp_state_unavailable", "暂无法读取派发排空状态，请稍后重试", status=503)
         if held is True:
             if settle_if_held:
-                self._settle_drain_held(lease, summary="隔离验证进程或容器排空未确认，已冻结现场")
+                self._settle_drain_held(
+                    lease,
+                    summary="隔离验证进程或容器排空未确认，已冻结现场",
+                    usage_snapshot=usage_snapshot,
+                )
             raise StoreError(
                 "orphan_process_drain_unverified",
                 "旧执行容器或进程排空未确认，已冻结现场，禁止继续验证、修改或提交",
@@ -2506,7 +2629,11 @@ class McpLeaseManager:
                 ).strip()
                 cleaned_wt = True
                 if cleanup_worktree:
-                    cleaned_wt = self._cleanup_lease_worktree(lease)
+                    drain_now = self._query_dispatch_drain_held(dispatch_id)
+                    if drain_now is False:
+                        cleaned_wt = self._cleanup_lease_worktree(lease)
+                    else:
+                        cleaned_wt = False
                 if frozen["undelivered_requeue"]:
                     retained_wt = "" if cleaned_wt else trusted_wt
                     frozen["retained_worktree_path"] = retained_wt
@@ -2751,6 +2878,7 @@ class McpLeaseManager:
         verify_failure: dict[str, Any] | None = None,
         capture_handoff: bool = True,
         clear_handoff: bool = False,
+        cleanup_worktree: bool = True,
         usage_snapshot: Any = _UNSET,
     ) -> dict[str, Any] | None:
         rc = redact_secrets_only(str(reason_code or "").strip())[:120] or "headless_cli_failed"
@@ -2766,7 +2894,7 @@ class McpLeaseManager:
             verify_failure=verify_failure,
             lease=lease,
             clear_handoff=clear_handoff,
-            cleanup_worktree=True,
+            cleanup_worktree=cleanup_worktree,
             usage_snapshot=usage_snapshot,
         )
 
@@ -3052,7 +3180,7 @@ class McpLeaseManager:
         usage_snapshot: Any = _UNSET,
     ) -> None:
         """Expire a lease only after confirming it is neither drain-held nor cancelled."""
-        self._guard_not_drain_held(lease, settle_if_held=True)
+        self._guard_not_drain_held(lease, settle_if_held=True, usage_snapshot=usage_snapshot)
         cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
         if cancel_state is True:
             raise StoreError("dispatch_cancelled", "任务已取消，已中止验证", status=409)
@@ -3074,7 +3202,7 @@ class McpLeaseManager:
         verification budget without extending `lease_expires_at` (used right before `_run_verify`
         after potentially blocking status/progress writes).
         """
-        self._guard_not_drain_held(lease, settle_if_held=True)
+        self._guard_not_drain_held(lease, settle_if_held=True, usage_snapshot=usage_snapshot)
         cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
         if cancel_state is True:
             raise StoreError("dispatch_cancelled", "任务已取消，已中止验证", status=409)
@@ -3134,6 +3262,7 @@ class McpLeaseManager:
         dispatch_id: str = "",
         isolated: bool = False,
         total_timeout_override: float | None = None,
+        expected_snapshot_files: dict[str, str] | None = None,
     ) -> Any:
         did = lease.dispatch_id if lease is not None else str(dispatch_id or "")
         need_isolated = bool(isolated) or (
@@ -3235,6 +3364,8 @@ class McpLeaseManager:
                     },
                 )
             kw = _filter_kwargs(runner, verify_kwargs)
+            if expected_snapshot_files is not None and _accepts_kw(runner, "expected_snapshot_files"):
+                kw["expected_snapshot_files"] = expected_snapshot_files
             try:
                 return _map_unknown(runner(handle, commands, extra_pythonpath=python_paths, **kw))
             except TypeError:
@@ -3257,6 +3388,8 @@ class McpLeaseManager:
                     },
                 )
             kw = _filter_kwargs(verify_fn, verify_kwargs)
+            if expected_snapshot_files is not None and _accepts_kw(verify_fn, "expected_snapshot_files"):
+                kw["expected_snapshot_files"] = expected_snapshot_files
             return _map_unknown(verify_fn(handle, commands, python_paths, **kw))
         raise RuntimeError("runtime_missing_verify_entrypoint")
 
@@ -3386,7 +3519,7 @@ class McpLeaseManager:
             except Exception:
                 pass
 
-        def _supports_expected_blob_hashes(fn: Any) -> bool:
+        def _supports_kwarg(fn: Any, kw_name: str) -> bool:
             target = fn
             seen_ids: set[int] = set()
             sentinel = object()
@@ -3402,7 +3535,7 @@ class McpLeaseManager:
                 params = inspect.signature(target).parameters
             except (TypeError, ValueError):
                 return False
-            return "expected_blob_hashes" in params or any(
+            return kw_name in params or any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
             )
 
@@ -3507,6 +3640,7 @@ class McpLeaseManager:
                     worktree_path,
                     cur_candidates,
                     linked_mounts=linked,
+                    from_git_candidates=True,
                     attempt_committed=True,
                 )
                 == expected_fingerprint
@@ -3615,6 +3749,8 @@ class McpLeaseManager:
             candidate_paths: list[str] = []
             replay_candidate_paths: list[str] = []
             expected_blob_hashes: dict[str, set[str]] = {}
+            expected_snapshot_hashes: dict[str, str] = {}
+            expected_modes: dict[str, str] = {}
             if replay_verify is None:
                 candidate_paths = sorted(
                     str(p) for p in (getattr(scope_res, "changed_paths", None) or [])
@@ -3637,6 +3773,16 @@ class McpLeaseManager:
                             }
                         elif hash_vals is not None:
                             expected_blob_hashes[str(rel_key)] = {str(hash_vals).lower()}
+                raw_snapshot_hashes = replay_verify.get("verified_snapshot_hashes")
+                if isinstance(raw_snapshot_hashes, dict):
+                    for rel_key, sha_val in raw_snapshot_hashes.items():
+                        if sha_val is not None:
+                            expected_snapshot_hashes[str(rel_key)] = str(sha_val)
+                raw_modes = replay_verify.get("verified_modes")
+                if isinstance(raw_modes, dict):
+                    for rel_key, mode_val in raw_modes.items():
+                        if mode_val is not None:
+                            expected_modes[str(rel_key)] = str(mode_val)
 
             verify_commands = list((lease.job or {}).get("verifyCommands") or [])
             verify_python_path = [str(p) for p in ((lease.job or {}).get("verifyPythonPath") or [])]
@@ -3675,11 +3821,22 @@ class McpLeaseManager:
                         notify=True,
                     )
                     expected_blob_hashes = {}
+                    expected_snapshot_hashes = {}
+                    expected_modes = {}
+                    eff_base = str(
+                        getattr(handle, "effective_base", "")
+                        or getattr(handle, "base_commit", "")
+                        or ""
+                    )
                     verified_fp = _fingerprint_scoped_worktree(
                         worktree_path,
                         candidate_paths,
                         linked_mounts=getattr(handle, "linked_mounts", None),
                         blob_hashes_out=expected_blob_hashes,
+                        snapshot_hashes_out=expected_snapshot_hashes,
+                        modes_out=expected_modes,
+                        from_git_candidates=True,
+                        eff_base=eff_base,
                         attempt_committed=False,
                     )
                     try:
@@ -3699,6 +3856,7 @@ class McpLeaseManager:
                             verify_python_path,
                             lease=lease,
                             total_timeout_override=verify_timeout,
+                            expected_snapshot_files=dict(expected_snapshot_hashes),
                         )
                     except JobDrainUnverified as exc:
                         pending_meta = getattr(exc, "pending_meta", None)
@@ -3808,6 +3966,8 @@ class McpLeaseManager:
                             "verified_blob_hashes": {
                                 rel: set(hashes) for rel, hashes in expected_blob_hashes.items()
                             },
+                            "verified_snapshot_hashes": dict(expected_snapshot_hashes),
+                            "verified_modes": dict(expected_modes),
                         }
                 drain_held_after = self._query_dispatch_drain_held(lease.dispatch_id)
                 if verify_rc_raw == "orphan_process_drain_unverified" or drain_held_after is True:
@@ -3848,6 +4008,8 @@ class McpLeaseManager:
                         status=503,
                         details={"attemptCommitted": True} if verify_executed else None,
                     )
+                if verify_rc_raw == "mcp_verify_content_drift":
+                    return _reject_content_drift()
                 if verify_rc_raw == "isolated_verify_unavailable":
                     if time.time() >= float(lease.lease_expires_at or 0.0):
                         try:
@@ -4037,11 +4199,44 @@ class McpLeaseManager:
                         worktree_path,
                         candidate_paths,
                         linked_mounts=linked_for_fp,
+                        from_git_candidates=True,
                         attempt_committed=True,
                     )
                     != str(locals()["verified_fp"])
                 ):
                     return _reject_content_drift()
+            drain_held_final = self._query_dispatch_drain_held(lease.dispatch_id)
+            if drain_held_final is True:
+                conclusion = "旧执行容器或进程排空未确认，已冻结现场，禁止提交"
+                settled_fail = self._settle_drain_held(
+                    lease,
+                    summary=conclusion,
+                    usage_snapshot=usage_snapshot,
+                )
+                return self._settled_failure_response(
+                    submit_attempt=attempt_no,
+                    max_submit_attempts=max_attempts,
+                    reason_code="orphan_process_drain_unverified",
+                    conclusion=conclusion,
+                    settled=settled_fail is not None,
+                )
+            if drain_held_final is None:
+                raise StoreError(
+                    "mcp_state_unavailable",
+                    "暂无法读取派发排空状态，请稍后重试",
+                    status=503,
+                    details={"attemptCommitted": True},
+                )
+            cancel_final = self._query_dispatch_cancelled(lease.dispatch_id)
+            if cancel_final is True:
+                return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
+            if cancel_final is None:
+                raise StoreError(
+                    "mcp_state_unavailable",
+                    "暂无法读取派发状态，请稍后重试",
+                    status=503,
+                    details={"attemptCommitted": True},
+                )
         except StoreError as exc:
             if exc.code in ("isolated_verify_unavailable", "mcp_state_unavailable"):
                 drain_held_exc = self._query_dispatch_drain_held(lease.dispatch_id)
@@ -4091,8 +4286,10 @@ class McpLeaseManager:
         try:
             commit_fn = self.runtime.commit_scoped_changes
             commit_kwargs: dict[str, Any] = {}
-            if expected_blob_hashes and _supports_expected_blob_hashes(commit_fn):
+            if expected_blob_hashes and _supports_kwarg(commit_fn, "expected_blob_hashes"):
                 commit_kwargs["expected_blob_hashes"] = expected_blob_hashes
+            if expected_modes and _supports_kwarg(commit_fn, "expected_modes"):
+                commit_kwargs["expected_modes"] = expected_modes
             commit_res = commit_fn(handle, paths, commit_msg, **commit_kwargs)
         except Exception as exc:
             conclusion = _redact_bounded(f"写入提交失败：{exc}", 240)
@@ -4116,12 +4313,16 @@ class McpLeaseManager:
                 return _reject_content_drift()
             commit_rc = commit_rc_raw or "headless_write_scope_mismatch"
             out_of_scope = [str(p) for p in (getattr(commit_res, "out_of_scope_paths", None) or [])]
-            conclusion = self._scope_conclusion(commit_res)
+            if commit_rc == "mcp_verify_mount_restore_failed":
+                conclusion = "提交校验失败后无法恢复隔离工作树挂载，已冻结现场"
+            else:
+                conclusion = self._scope_conclusion(commit_res)
             settled_fail = self._settle_failure(
                 lease,
                 reason_code=commit_rc,
                 summary=conclusion,
                 capture_handoff=True,
+                cleanup_worktree=(commit_rc != "mcp_verify_mount_restore_failed"),
                 usage_snapshot=usage_snapshot,
             )
             return self._settled_failure_response(

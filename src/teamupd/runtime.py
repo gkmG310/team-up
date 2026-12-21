@@ -266,6 +266,7 @@ class RuntimeAdapter(Protocol):
         on_proc_meta: Callable[[dict[str, Any]], None] | None = None,
         total_timeout: float | None = None,
         isolated: bool = False,
+        expected_snapshot_files: dict[str, str] | None = None,
     ) -> VerifyResult: ...
     def has_worktree_changes(self, handle: WorktreeHandle) -> bool: ...
     def worktree_diff_stat(self, worktree_dir: Path | str, linked_mounts: list[str] | None = None) -> str: ...
@@ -276,6 +277,7 @@ class RuntimeAdapter(Protocol):
         message: str,
         *,
         expected_blob_hashes: dict[str, set[str]] | None = None,
+        expected_modes: dict[str, str] | None = None,
     ) -> ScopedDiffResult: ...
     def check_scoped_changes(
         self,
@@ -905,6 +907,7 @@ class LocalWorktreeRuntime:
         on_proc_meta: Callable[[dict[str, Any]], None] | None = None,
         total_timeout: float | None = None,
         isolated: bool = False,
+        expected_snapshot_files: dict[str, str] | None = None,
     ) -> VerifyResult:
         if isolated:
             from .docker_verify import run_isolated_docker_verification
@@ -919,6 +922,7 @@ class LocalWorktreeRuntime:
                 on_proc_meta=on_proc_meta,
                 total_timeout=total_timeout,
                 is_sensitive_fn=_is_sensitive_workspace_path,
+                expected_snapshot_files=expected_snapshot_files,
             )
         if cancel_check and cancel_check():
             return VerifyResult(ok=False, passed_count=0, total_count=len(commands), reason_code="task_cancelled")
@@ -1346,7 +1350,72 @@ class LocalWorktreeRuntime:
         message: str,
         *,
         expected_blob_hashes: dict[str, set[str]] | None = None,
+        expected_modes: dict[str, str] | None = None,
     ) -> ScopedDiffResult:
+        # 0. Snapshot existing linked mounts before detaching so failures can restore them.
+        saved_mounts: list[tuple[str, Path]] = []
+        pre_mount_corrupt = False
+        for raw_m in handle.linked_mounts:
+            rel_m = str(raw_m or "").strip()
+            if not rel_m:
+                continue
+            mount_path = handle.worktree_dir / rel_m
+            try:
+                if os.path.lexists(mount_path):
+                    st_m = os.lstat(mount_path)
+                    is_link_m = stat.S_ISLNK(st_m.st_mode) or bool(getattr(st_m, "st_file_attributes", 0) & 0x400)
+                    if not is_link_m:
+                        pre_mount_corrupt = True
+                        continue
+                    resolved = Path(os.path.realpath(mount_path))
+                    if os.path.normcase(str(resolved)) == os.path.normcase(os.path.realpath(mount_path.parent / mount_path.name)):
+                        # Guard against self-referential symlink/reparse target.
+                        if os.path.normcase(str(resolved)) == os.path.normcase(os.path.abspath(mount_path)):
+                            pre_mount_corrupt = True
+                            continue
+                    saved_mounts.append((rel_m, resolved))
+            except OSError:
+                continue
+
+        def _is_expected_mount_link(path: Path, expected_target: Path) -> bool:
+            try:
+                st = os.lstat(path)
+                is_link = stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+                if not is_link:
+                    return False
+                if os.path.normcase(os.path.realpath(expected_target)) == os.path.normcase(os.path.abspath(path)):
+                    return False
+                return os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(expected_target))
+            except OSError:
+                return False
+
+        def _reset_and_restore_mounts(res: ScopedDiffResult) -> ScopedDiffResult:
+            _run_git(handle.worktree_dir, "reset", "--quiet", check=False)
+            restore_failed = pre_mount_corrupt
+            for rel_m, target in saved_mounts:
+                dst = handle.worktree_dir / rel_m
+                try:
+                    if os.path.lexists(dst):
+                        if not _is_expected_mount_link(dst, target):
+                            restore_failed = True
+                        continue
+                    if os.path.normcase(os.path.realpath(target)) == os.path.normcase(os.path.abspath(dst)):
+                        restore_failed = True
+                        continue
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if not self._link_directory(target, dst) or not _is_expected_mount_link(dst, target):
+                        restore_failed = True
+                except Exception:
+                    restore_failed = True
+            if restore_failed:
+                return ScopedDiffResult(
+                    ok=False,
+                    changed_paths=list(res.changed_paths),
+                    out_of_scope_paths=list(res.out_of_scope_paths),
+                    reason_code="mcp_verify_mount_restore_failed",
+                )
+            return res
+
         # 1. Detach shared dependency junctions & clear any stale worktree index.lock from killed worker
         self.detach_mounts(handle)
         self._clear_stale_worktree_index_lock(handle.worktree_dir)
@@ -1361,7 +1430,9 @@ class LocalWorktreeRuntime:
 
         changed = self._collect_worktree_changes(handle)
         if not changed:
-            return ScopedDiffResult(ok=False, reason_code="headless_no_project_changes")
+            return _reset_and_restore_mounts(
+                ScopedDiffResult(ok=False, reason_code="headless_no_project_changes")
+            )
 
         out_of_scope: list[str] = []
         for rel in changed:
@@ -1373,28 +1444,33 @@ class LocalWorktreeRuntime:
                 out_of_scope.append(rel)
 
         if out_of_scope:
-            return ScopedDiffResult(
-                ok=False,
-                changed_paths=changed,
-                out_of_scope_paths=out_of_scope,
-                reason_code="headless_write_scope_mismatch",
+            return _reset_and_restore_mounts(
+                ScopedDiffResult(
+                    ok=False,
+                    changed_paths=changed,
+                    out_of_scope_paths=out_of_scope,
+                    reason_code="headless_write_scope_mismatch",
+                )
             )
 
         # Stage ONLY the verified in-scope paths
         _run_git(handle.worktree_dir, "add", "--all", "--", *changed)
         diff_check = _run_git(handle.worktree_dir, "diff", "--cached", "--quiet", check=False)
         if diff_check.returncode == 0:
-            return ScopedDiffResult(ok=False, reason_code="headless_no_project_changes")
+            return _reset_and_restore_mounts(
+                ScopedDiffResult(ok=False, reason_code="headless_no_project_changes")
+            )
 
         # Freeze an immutable tree object so verification and commit operate on the exact same bytes.
         tree_sha = _run_git(handle.worktree_dir, "write-tree").stdout.strip()
-        if expected_blob_hashes is not None:
+        if expected_blob_hashes is not None or expected_modes is not None:
             raw_proc = _run_git(
                 handle.worktree_dir,
                 "diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-abbrev",
                 eff_base, tree_sha,
             )
             staged_map: dict[str, str] = {}
+            staged_modes: dict[str, str] = {}
             tokens = (raw_proc.stdout or "").split("\0")
             token_idx = 0
             while token_idx < len(tokens):
@@ -1412,42 +1488,58 @@ class LocalWorktreeRuntime:
                 if not rel:
                     continue
                 if status[:1] != "D" and new_mode == "120000":
-                    _run_git(handle.worktree_dir, "reset", "--quiet", check=False)
-                    return ScopedDiffResult(
-                        ok=False,
-                        changed_paths=changed,
-                        out_of_scope_paths=[rel],
-                        reason_code="headless_write_scope_mismatch",
+                    return _reset_and_restore_mounts(
+                        ScopedDiffResult(
+                            ok=False,
+                            changed_paths=changed,
+                            out_of_scope_paths=[rel],
+                            reason_code="headless_write_scope_mismatch",
+                        )
                     )
+                staged_modes[rel] = new_mode
                 staged_map[rel] = "<deleted>" if status[:1] == "D" else new_sha.lower()
-            expected_map: dict[str, set[str]] = {}
-            for exp_rel, exp_tokens in expected_blob_hashes.items():
-                if isinstance(exp_tokens, (set, frozenset, list, tuple)):
-                    expected_map[_strip_dot_slash(str(exp_rel))] = {
-                        str(tok).lower() for tok in exp_tokens
-                    }
-                else:
-                    expected_map[_strip_dot_slash(str(exp_rel))] = {str(exp_tokens).lower()}
-            mismatch = set(staged_map) != set(expected_map)
-            if not mismatch:
+            mismatch = False
+            if expected_blob_hashes is not None:
+                expected_map: dict[str, set[str]] = {}
+                for exp_rel, exp_tokens in expected_blob_hashes.items():
+                    if isinstance(exp_tokens, (set, frozenset, list, tuple)):
+                        expected_map[_strip_dot_slash(str(exp_rel))] = {
+                            str(tok).lower() for tok in exp_tokens
+                        }
+                    else:
+                        expected_map[_strip_dot_slash(str(exp_rel))] = {str(exp_tokens).lower()}
+                mismatch = set(staged_map) != set(expected_map)
+                if not mismatch:
+                    oid_len = len(eff_base) if len(eff_base) in (40, 64) else 40
+                    for rel, staged_tok in staged_map.items():
+                        allowed = expected_map[rel]
+                        # Full 40/64-char object ID (or "<deleted>") exact match only — never allow prefix matches.
+                        if staged_tok != "<deleted>" and (
+                            len(staged_tok) != oid_len
+                            or not all(ch in "0123456789abcdef" for ch in staged_tok)
+                        ):
+                            mismatch = True
+                            break
+                        if staged_tok not in allowed:
+                            mismatch = True
+                            break
+            if not mismatch and expected_modes is not None:
+                exp_modes = {
+                    _strip_dot_slash(str(k)): str(v).lower() for k, v in expected_modes.items()
+                }
                 for rel, staged_tok in staged_map.items():
-                    allowed = expected_map[rel]
-                    # Full 40-char object ID (or "<deleted>") exact match only — never allow prefix matches.
-                    if staged_tok != "<deleted>" and (
-                        len(staged_tok) != 40
-                        or not all(ch in "0123456789abcdef" for ch in staged_tok)
-                    ):
-                        mismatch = True
-                        break
-                    if staged_tok not in allowed:
+                    if staged_tok == "<deleted>":
+                        continue
+                    if staged_modes.get(rel, "").lower() != exp_modes.get(rel):
                         mismatch = True
                         break
             if mismatch:
-                _run_git(handle.worktree_dir, "reset", "--quiet", check=False)
-                return ScopedDiffResult(
-                    ok=False,
-                    changed_paths=changed,
-                    reason_code="mcp_verify_content_drift",
+                return _reset_and_restore_mounts(
+                    ScopedDiffResult(
+                        ok=False,
+                        changed_paths=changed,
+                        reason_code="mcp_verify_content_drift",
+                    )
                 )
 
         sha = _run_git(
