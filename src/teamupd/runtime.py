@@ -274,6 +274,8 @@ class RuntimeAdapter(Protocol):
         handle: WorktreeHandle,
         exclusive_paths: list[str],
         message: str,
+        *,
+        expected_blob_hashes: dict[str, set[str]] | None = None,
     ) -> ScopedDiffResult: ...
     def check_scoped_changes(
         self,
@@ -1342,6 +1344,8 @@ class LocalWorktreeRuntime:
         handle: WorktreeHandle,
         exclusive_paths: list[str],
         message: str,
+        *,
+        expected_blob_hashes: dict[str, set[str]] | None = None,
     ) -> ScopedDiffResult:
         # 1. Detach shared dependency junctions & clear any stale worktree index.lock from killed worker
         self.detach_mounts(handle)
@@ -1382,13 +1386,77 @@ class LocalWorktreeRuntime:
         if diff_check.returncode == 0:
             return ScopedDiffResult(ok=False, reason_code="headless_no_project_changes")
 
-        _run_git(
+        # Freeze an immutable tree object so verification and commit operate on the exact same bytes.
+        tree_sha = _run_git(handle.worktree_dir, "write-tree").stdout.strip()
+        if expected_blob_hashes is not None:
+            raw_proc = _run_git(
+                handle.worktree_dir,
+                "diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-abbrev",
+                eff_base, tree_sha,
+            )
+            staged_map: dict[str, str] = {}
+            tokens = (raw_proc.stdout or "").split("\0")
+            token_idx = 0
+            while token_idx < len(tokens):
+                meta = tokens[token_idx]
+                token_idx += 1
+                if not meta or not meta.startswith(":"):
+                    continue
+                fields = meta[1:].split(" ")
+                new_mode = fields[1] if len(fields) > 1 else ""
+                new_sha = fields[3] if len(fields) > 3 else ""
+                status = fields[4] if len(fields) > 4 else ""
+                path_tok = tokens[token_idx] if token_idx < len(tokens) else ""
+                token_idx += 1
+                rel = _strip_dot_slash(path_tok)
+                if not rel:
+                    continue
+                if status[:1] != "D" and new_mode == "120000":
+                    _run_git(handle.worktree_dir, "reset", "--quiet", check=False)
+                    return ScopedDiffResult(
+                        ok=False,
+                        changed_paths=changed,
+                        out_of_scope_paths=[rel],
+                        reason_code="headless_write_scope_mismatch",
+                    )
+                staged_map[rel] = "<deleted>" if status[:1] == "D" else new_sha.lower()
+            expected_map: dict[str, set[str]] = {}
+            for exp_rel, exp_tokens in expected_blob_hashes.items():
+                if isinstance(exp_tokens, (set, frozenset, list, tuple)):
+                    expected_map[_strip_dot_slash(str(exp_rel))] = {
+                        str(tok).lower() for tok in exp_tokens
+                    }
+                else:
+                    expected_map[_strip_dot_slash(str(exp_rel))] = {str(exp_tokens).lower()}
+            mismatch = set(staged_map) != set(expected_map)
+            if not mismatch:
+                for rel, staged_tok in staged_map.items():
+                    allowed = expected_map[rel]
+                    # Full 40-char object ID (or "<deleted>") exact match only — never allow prefix matches.
+                    if staged_tok != "<deleted>" and (
+                        len(staged_tok) != 40
+                        or not all(ch in "0123456789abcdef" for ch in staged_tok)
+                    ):
+                        mismatch = True
+                        break
+                    if staged_tok not in allowed:
+                        mismatch = True
+                        break
+            if mismatch:
+                _run_git(handle.worktree_dir, "reset", "--quiet", check=False)
+                return ScopedDiffResult(
+                    ok=False,
+                    changed_paths=changed,
+                    reason_code="mcp_verify_content_drift",
+                )
+
+        sha = _run_git(
             handle.worktree_dir,
             "-c", "user.name=Team Up Worker",
             "-c", "user.email=teamup-worker@localhost",
-            "commit", "--no-verify", "-m", message,
-        )
-        sha = _run_git(handle.worktree_dir, "rev-parse", "HEAD").stdout.strip()
+            "commit-tree", tree_sha, "-p", eff_base, "-m", message,
+        ).stdout.strip()
+        _run_git(handle.worktree_dir, "update-ref", "HEAD", sha, eff_base)
         numstat = _run_git(handle.worktree_dir, "diff", "--numstat", eff_base, sha).stdout
         adds = dels = 0
         for line in numstat.splitlines():

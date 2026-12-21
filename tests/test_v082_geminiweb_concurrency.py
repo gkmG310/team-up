@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
 import shutil
 import subprocess
 import sys
@@ -34,10 +35,17 @@ from teamupd.mcp_bridge import (
     GEMINIWEB_PER_PROJECT_CONCURRENCY,
     McpLeaseManager,
     _LEASE_EXTEND_CAP_SEC,
+    _fingerprint_scoped_worktree,
     pull_role_concurrency_limits,
 )
 from teamupd.mcp_remote import RemoteMcpServer
-from teamupd.runtime import ScopedDiffResult, WorktreeHandle
+from teamupd.runtime import (
+    LocalWorktreeRuntime,
+    ScopedDiffResult,
+    VerifyResult,
+    WorktreeHandle,
+    _run_git as runtime_run_git,
+)
 from teamupd.scheduler import DispatchScheduler
 from teamupd.server import EventBroadcaster, TeamUpApp, TeamUpHTTPServer
 from teamupd.store import DEFAULT_PER_ROLE_CONCURRENCY, StoreError, TeamUpStore
@@ -117,6 +125,81 @@ class _QuotaStub:
     def get_quota_pools(self, *, force_refresh: bool = False) -> dict[str, object]:
         del force_refresh
         return {"ok": True, "bindings": {}, "pools": {}}
+
+
+class _R19FakeRuntime(_FakeRuntime):
+    """Configurable fake runtime for R19 candidate-blob binding and drift tests."""
+
+    def __init__(
+        self,
+        *,
+        changed_paths_fn=None,
+        commit_handler=None,
+        verify_handler=None,
+    ) -> None:
+        self.changed_paths_fn = changed_paths_fn
+        self.commit_handler = commit_handler
+        self.verify_handler = verify_handler
+        self.scope_calls = 0
+        self.verify_calls = 0
+        self.commit_calls: list[dict[str, object]] = []
+
+    def ensure_repo_map_file(self, handle: WorktreeHandle, paths: list[str]) -> None:
+        del paths
+        mp = handle.worktree_dir / ".teamup" / "repo-map.md"
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_text("# repo map\n", encoding="utf-8")
+
+    def detach_repo_map(self, handle: WorktreeHandle) -> bool:
+        mp = handle.worktree_dir / ".teamup" / "repo-map.md"
+        if mp.exists():
+            mp.unlink()
+        return True
+
+    def check_scoped_changes(self, handle: WorktreeHandle, paths: list[str]) -> ScopedDiffResult:
+        del handle
+        self.scope_calls += 1
+        if callable(self.changed_paths_fn):
+            result = self.changed_paths_fn(paths, self.scope_calls)
+            if isinstance(result, ScopedDiffResult):
+                return result
+            return ScopedDiffResult(ok=True, changed_paths=list(result))
+        return ScopedDiffResult(ok=True, changed_paths=list(paths))
+
+    def run_verification(
+        self,
+        handle: WorktreeHandle,
+        commands: list[object],
+        extra_pythonpath: list[str],
+        **kwargs: object,
+    ) -> VerifyResult:
+        del extra_pythonpath
+        self.verify_calls += 1
+        if callable(self.verify_handler):
+            self.verify_handler(handle, commands, kwargs)
+        return VerifyResult(ok=True, passed_count=len(commands), total_count=len(commands))
+
+    def commit_scoped_changes(
+        self,
+        handle: WorktreeHandle,
+        paths: list[str],
+        message: str,
+        **kwargs: object,
+    ) -> ScopedDiffResult:
+        self.commit_calls.append({
+            "handle": handle,
+            "paths": list(paths),
+            "message": message,
+            "kwargs": dict(kwargs),
+        })
+        if callable(self.commit_handler):
+            return self.commit_handler(handle, paths, message, kwargs)
+        return ScopedDiffResult(
+            ok=True,
+            commit_sha="c" * 40,
+            changed_paths=list(paths),
+            diff_stats={"files": len(paths), "added": 1, "deleted": 0},
+        )
 
 
 class _KimiRenewalStub:
@@ -3010,6 +3093,472 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
         self.assertIsNone(lease_mid.pending_usage_snapshot)
         self.assertIs(mgr_mid._leases.get(did_mid), lease_mid)
         self.assertEqual(self._r18_usage_rows(did_mid), [("mcp:submit-1", 100)])
+
+
+    def _make_r19_fake_manager(
+        self,
+        tag: str,
+        runtime: _R19FakeRuntime,
+        *,
+        verify_total_timeout_sec: float = 5.0,
+    ):
+        scheduler = DispatchScheduler(
+            store=self.store,
+            runtime=runtime,
+            data_root=self.root / f"r19-sched-{tag}",
+            quota_bridge=_QuotaStub(),
+            clis={},
+        )
+        self.addCleanup(scheduler.stop)
+        mgr = McpLeaseManager(
+            store=self.store,
+            runtime=runtime,
+            scheduler=scheduler,
+            broadcaster=_CountingBroadcaster(),
+            data_root=self.root / f"r19-data-{tag}",
+            verify_total_timeout_sec=verify_total_timeout_sec,
+        )
+        proj_id = f"proj-r19-{tag}"
+        ws = self.root / f"ws-r19-{tag}"
+        ws.mkdir(parents=True, exist_ok=True)
+        self.store.create_project(name=f"ProjR19-{tag}", workspace_path=str(ws), project_id=proj_id)
+        return mgr, proj_id
+
+    def _claim_r19_card(
+        self,
+        mgr: McpLeaseManager,
+        proj_id: str,
+        card_id: str,
+        *,
+        paths: list[str],
+        files: dict[str, str | bytes] | None = None,
+        verify_commands: bool = True,
+    ):
+        card: dict[str, object] = {
+            "cardId": card_id,
+            "title": f"R19 {card_id}",
+            "paths": list(paths),
+            "eligibleRoles": ["geminiweb"],
+        }
+        if verify_commands:
+            card["verifyCommands"] = [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}]
+        self.store.create_run(
+            project_id=proj_id,
+            title=f"RunR19-{card_id}",
+            base_commit="a" * 40,
+            cards=[card],
+            artifact_type="code",
+        )
+        claimed = mgr.claim_next("geminiweb")
+        self.assertTrue(claimed["claimed"])
+        did = str(claimed["card"]["dispatchId"])
+        lease = mgr._leases[did]
+        wt = Path(str(lease.handle.worktree_dir))
+        wt.mkdir(parents=True, exist_ok=True)
+        for rel, content in (files or {}).items():
+            target = wt / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                target.write_bytes(content)
+            else:
+                target.write_text(content, encoding="utf-8")
+        return did, lease, wt
+
+    def test_r19_p1_nested_teamup_blob_hashes_and_fail_closed_reads(self) -> None:
+        wt = self.root / "r19-fp"
+        (wt / "src" / ".teamup").mkdir(parents=True)
+        (wt / ".teamup").mkdir(parents=True)
+        (wt / "src" / "app.py").write_bytes(b"x = 1\r\n")
+        (wt / "src" / ".teamup" / "item.py").write_bytes(b"t = 1\n")
+        (wt / ".teamup" / "repo-map.md").write_text("root map\n", encoding="utf-8")
+        (wt / ".teamup" / "explicit.txt").write_text("v1\n", encoding="utf-8")
+
+        fp_explicit = _fingerprint_scoped_worktree(str(wt), ["src/.teamup/item.py"])
+        (wt / "src" / ".teamup" / "item.py").write_bytes(b"t = 2\n")
+        self.assertNotEqual(fp_explicit, _fingerprint_scoped_worktree(str(wt), ["src/.teamup/item.py"]))
+        fp_dir = _fingerprint_scoped_worktree(str(wt), ["src/**"])
+        (wt / "src" / ".teamup" / "item.py").write_bytes(b"t = 3\n")
+        self.assertNotEqual(fp_dir, _fingerprint_scoped_worktree(str(wt), ["src/**"]))
+
+        fp_root_traversal = _fingerprint_scoped_worktree(str(wt), ["**"])
+        (wt / ".teamup" / "repo-map.md").write_text("root map changed\n", encoding="utf-8")
+        self.assertEqual(fp_root_traversal, _fingerprint_scoped_worktree(str(wt), ["**"]))
+
+        fp_explicit_root_teamup = _fingerprint_scoped_worktree(str(wt), [".teamup/explicit.txt"])
+        (wt / ".teamup" / "explicit.txt").write_text("v2\n", encoding="utf-8")
+        self.assertNotEqual(
+            fp_explicit_root_teamup,
+            _fingerprint_scoped_worktree(str(wt), [".teamup/explicit.txt"]),
+        )
+
+        import subprocess as _sp
+        _sp.run(["git", "-C", str(wt), "init", "-q"], check=True)
+        _sp.run(["git", "-C", str(wt), "config", "core.autocrlf", "true"], check=True)
+        blob_hashes: dict[str, set[str]] = {}
+        _fingerprint_scoped_worktree(
+            str(wt),
+            ["src/app.py", "src/missing.py"],
+            blob_hashes_out=blob_hashes,
+        )
+        raw = b"x = 1\r\n"
+        lf = raw.replace(b"\r\n", b"\n")
+        raw_sha = hashlib.sha1(f"blob {len(raw)}\0".encode("ascii") + raw).hexdigest()
+        lf_sha = hashlib.sha1(f"blob {len(lf)}\0".encode("ascii") + lf).hexdigest()
+        self.assertEqual(blob_hashes["src/app.py"], {raw_sha, lf_sha})
+        self.assertEqual(blob_hashes["src/missing.py"], {"<deleted>"})
+
+        with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+            with self.assertRaises(StoreError) as cm:
+                _fingerprint_scoped_worktree(str(wt), ["src/app.py"])
+        self.assertEqual(cm.exception.code, "mcp_state_unavailable")
+        self.assertEqual(cm.exception.status, 503)
+        self.assertEqual(str(cm.exception), "暂无法读取候选文件以校验一致性: src/app.py")
+        self.assertEqual(dict(cm.exception.details or {}), {})
+
+        with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+            with self.assertRaises(StoreError) as cm_bind:
+                _fingerprint_scoped_worktree(str(wt), ["src/app.py"], attempt_committed=True)
+        self.assertEqual(cm_bind.exception.code, "mcp_state_unavailable")
+        self.assertEqual(cm_bind.exception.status, 503)
+        self.assertEqual(dict(cm_bind.exception.details or {}), {"attemptCommitted": True})
+
+    def test_r19_p1_permission_error_503_fail_closed_submit_no_runner_commit(self) -> None:
+        rt = _R19FakeRuntime()
+        mgr, proj_id = self._make_r19_fake_manager("perm", rt)
+        did, lease, _wt = self._claim_r19_card(
+            mgr,
+            proj_id,
+            "card-r19-perm",
+            paths=["app.py"],
+            files={"app.py": "x = 1\n"},
+        )
+        with mock.patch("teamupd.mcp_bridge.open", create=True, side_effect=PermissionError("denied")):
+            with self.assertRaises(StoreError) as cm:
+                mgr.submit(did, role="geminiweb", summary="permission fail closed", passed=True)
+        self.assertEqual(cm.exception.code, "mcp_state_unavailable")
+        self.assertEqual(cm.exception.status, 503)
+        self.assertIn("暂无法读取候选文件以校验一致性: app.py", str(cm.exception))
+        self.assertEqual(dict(cm.exception.details or {}), {})
+        self.assertEqual(rt.verify_calls, 0)
+        self.assertEqual(len(rt.commit_calls), 0)
+        self.assertIs(mgr._leases.get(did), lease)
+        self.assertEqual(lease.submit_attempts, 0)
+        self.assertIsNone(lease.pending_verify_result)
+
+    def test_r19_p1_candidate_binding_nested_teamup_and_gitignored_no_false_drift(self) -> None:
+        candidates = ["src/.teamup/item.py", "src/app.py"]
+        rt = _R19FakeRuntime(
+            changed_paths_fn=lambda _paths, _n: ScopedDiffResult(
+                ok=True, changed_paths=list(candidates),
+            ),
+        )
+        mgr, proj_id = self._make_r19_fake_manager("cand", rt)
+        did, lease, wt = self._claim_r19_card(
+            mgr,
+            proj_id,
+            "card-r19-cand",
+            paths=["src/**"],
+            files={
+                "src/.teamup/item.py": "t = 1\n",
+                "src/app.py": "x = 1\n",
+                "src/coverage/report.txt": "r1\n",
+            },
+        )
+        state = {"after_verify": False, "injected": False}
+
+        def _verify_handler(_handle: object, _commands: object, _kwargs: object) -> None:
+            state["after_verify"] = True
+
+        rt.verify_handler = _verify_handler
+        orig_drain = mgr._query_dispatch_drain_held
+
+        def _drain_freeze(d_id: str) -> bool | None:
+            if d_id == did and state["after_verify"] and not state["injected"]:
+                state["injected"] = True
+                return None
+            return orig_drain(d_id)
+
+        with mock.patch.object(mgr, "_query_dispatch_drain_held", side_effect=_drain_freeze):
+            with self.assertRaises(StoreError) as cm:
+                mgr.submit(did, role="geminiweb", summary="freeze pending", passed=True)
+        self.assertEqual(cm.exception.code, "mcp_state_unavailable")
+        self.assertEqual(cm.exception.status, 503)
+        self.assertTrue(bool((cm.exception.details or {}).get("attemptCommitted")))
+        pending = lease.pending_verify_result
+        self.assertIsNotNone(pending)
+        assert pending is not None
+        self.assertEqual(pending.get("verified_candidate_paths"), sorted(candidates))
+        blob_snapshot = pending.get("verified_blob_hashes")
+        self.assertIsInstance(blob_snapshot, dict)
+        assert isinstance(blob_snapshot, dict)
+        self.assertEqual(set(blob_snapshot), set(candidates))
+        self.assertNotIn("src/coverage/report.txt", blob_snapshot)
+
+        # Gitignored report changes while replaying must NOT be treated as drift.
+        (wt / "src" / "coverage" / "report.txt").write_text("r2 changed\n", encoding="utf-8")
+        res = mgr.submit(did, role="geminiweb", summary="replay ignores report", passed=True)
+        self.assertTrue(res.get("accepted"))
+        self.assertTrue(res.get("settled"))
+        self.assertEqual(len(rt.commit_calls), 1)
+        expected_hashes = rt.commit_calls[0]["kwargs"].get("expected_blob_hashes")
+        self.assertIsInstance(expected_hashes, dict)
+        assert isinstance(expected_hashes, dict)
+        self.assertEqual(set(expected_hashes), set(candidates))
+        self.assertNotIn("src/coverage/report.txt", expected_hashes)
+
+        # Nested .teamup candidate changes MUST be included and rejected as drift.
+        rt_drift = _R19FakeRuntime(
+            changed_paths_fn=lambda _paths, _n: ScopedDiffResult(
+                ok=True, changed_paths=list(candidates),
+            ),
+        )
+        mgr_drift, proj_drift = self._make_r19_fake_manager("cand-drift", rt_drift)
+
+        def _mutate_nested(handle: WorktreeHandle, _commands: object, _kwargs: object) -> None:
+            (handle.worktree_dir / "src" / ".teamup" / "item.py").write_text("t = 2\n", encoding="utf-8")
+
+        rt_drift.verify_handler = _mutate_nested
+        did_drift, lease_drift, _wt_drift = self._claim_r19_card(
+            mgr_drift,
+            proj_drift,
+            "card-r19-cand-drift",
+            paths=["src/**"],
+            files={
+                "src/.teamup/item.py": "t = 1\n",
+                "src/app.py": "x = 1\n",
+            },
+        )
+        with self.assertRaises(StoreError) as cm_drift:
+            mgr_drift.submit(did_drift, role="geminiweb", summary="nested drift", passed=True)
+        self.assertEqual(cm_drift.exception.code, "mcp_verify_content_drift")
+        self.assertEqual(cm_drift.exception.status, 409)
+        self.assertEqual(dict(cm_drift.exception.details or {}), {"attemptCommitted": True})
+        self.assertEqual(len(rt_drift.commit_calls), 0)
+        self.assertIsNone(lease_drift.pending_verify_result)
+
+    def test_r19_p1_hold_and_drift_preserves_frozen_worktree(self) -> None:
+        for max_attempts in (1, 3):
+            tag = f"r19-hold-{max_attempts}"
+            card_id = f"card-{tag}"
+            mgr, did, lease, wt, runner = self._prepare_pending_ok_replay(
+                tag,
+                card_id,
+                max_attempts=max_attempts,
+                usage_in=100,
+                summary="original summary",
+            )
+            card_file = wt / f"{card_id}.py"
+            card_file.write_text("x = 2\n", encoding="utf-8")
+            state = {"drift_checked": False}
+            orig_check = mgr.runtime.check_scoped_changes
+
+            def _check(handle: object, paths: list[str], _orig=orig_check, _state=state):
+                res = _orig(handle, paths)
+                _state["drift_checked"] = True
+                return res
+
+            orig_drain = mgr._query_dispatch_drain_held
+
+            def _drain(d_id: str, _orig=orig_drain, _state=state) -> bool:
+                if _state["drift_checked"]:
+                    return True
+                return bool(_orig(d_id))
+
+            with (
+                mock.patch.object(mgr.runtime, "check_scoped_changes", side_effect=_check),
+                mock.patch.object(mgr, "_query_dispatch_drain_held", side_effect=_drain),
+                mock.patch.object(
+                    mgr.runtime, "commit_scoped_changes", wraps=mgr.runtime.commit_scoped_changes,
+                ) as commit_spy,
+            ):
+                res = mgr.submit(
+                    did,
+                    role="geminiweb",
+                    summary="hold drift",
+                    passed=True,
+                    usage=self._r18_usage_payload(200),
+                )
+            self.assertFalse(res.get("accepted"))
+            self.assertFalse(res.get("retryInPlace", False))
+            self.assertTrue(res.get("settled"))
+            self.assertEqual(res.get("reasonCode"), "orphan_process_drain_unverified")
+            self.assertEqual(commit_spy.call_count, 0)
+            self.assertIsNone(lease.pending_verify_result)
+            self.assertTrue(wt.exists())
+            self.assertTrue(card_file.exists())
+            self.assertEqual(card_file.read_text(encoding="utf-8"), "x = 2\n")
+            row = self._r18_dispatch_row(did)
+            self.assertEqual(str(row["status"]), "failed")
+            self.assertEqual(str(row["reason_code"]), "orphan_process_drain_unverified")
+
+    def test_r19_p1_slow_scan_exhausts_lease_runner_zero(self) -> None:
+        from teamupd import mcp_bridge as mcp_bridge_module
+
+        mgr, proj_id = self._make_isolated_verify_manager(
+            "r19-slow-scan",
+            verify_total_timeout_sec=5.0,
+        )
+        did = self._claim_verify_card(mgr, proj_id, "card-r19-slow")
+        lease = mgr._leases[did]
+        now = time.time()
+        cap = now + 0.80
+        lease.created_at = cap - _LEASE_EXTEND_CAP_SEC
+        lease.lease_expires_at = cap - 0.05
+        orig_fp = mcp_bridge_module._fingerprint_scoped_worktree
+
+        def _slow_fp(*args: object, **kwargs: object) -> str:
+            time.sleep(0.95)
+            return orig_fp(*args, **kwargs)  # type: ignore[arg-type]
+
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+        with (
+            mock.patch.object(mcp_bridge_module, "_fingerprint_scoped_worktree", side_effect=_slow_fp),
+            mock.patch.object(
+                mgr.runtime, "commit_scoped_changes", wraps=mgr.runtime.commit_scoped_changes,
+            ) as commit_spy,
+            mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+            mock.patch("teamupd.docker_verify.run_headless_process") as runner_mock,
+            mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+        ):
+            with self.assertRaises(StoreError) as cm:
+                mgr.submit(did, role="geminiweb", summary="slow scan", passed=True)
+        self.assertEqual(cm.exception.code, "mcp_lease_expired")
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(runner_mock.call_count, 0)
+        self.assertEqual(commit_spy.call_count, 0)
+        self.assertNotIn(did, mgr._leases)
+        row = self._r18_dispatch_row(did)
+        self.assertEqual(str(row["status"]), "failed")
+        self.assertEqual(str(row["reason_code"]), "headless_timed_out")
+
+    def test_r19_p2_expected_blob_hashes_passed_and_commit_drift_routes_reject(self) -> None:
+        captured: dict[str, object] = {}
+
+        def _commit_ok(handle: object, paths: list[str], message: str, kwargs: dict[str, object]):
+            del handle, message
+            captured.update(kwargs)
+            return ScopedDiffResult(ok=True, commit_sha="c" * 40, changed_paths=list(paths))
+
+        rt = _R19FakeRuntime(
+            changed_paths_fn=lambda _paths, _n: ScopedDiffResult(ok=True, changed_paths=["app.py"]),
+            commit_handler=_commit_ok,
+        )
+        mgr, proj_id = self._make_r19_fake_manager("blob-pass", rt)
+        did, lease, wt = self._claim_r19_card(
+            mgr,
+            proj_id,
+            "card-r19-blob-pass",
+            paths=["app.py"],
+            files={"app.py": b"x = 2\r\n"},
+        )
+        import subprocess as _sp
+        _sp.run(["git", "-C", str(wt), "init", "-q"], check=True)
+        _sp.run(["git", "-C", str(wt), "config", "core.autocrlf", "true"], check=True)
+        raw = (wt / "app.py").read_bytes()
+        res = mgr.submit(did, role="geminiweb", summary="pass expected blobs", passed=True)
+        self.assertTrue(res.get("accepted"))
+        expected_hashes = captured.get("expected_blob_hashes")
+        self.assertIsInstance(expected_hashes, dict)
+        assert isinstance(expected_hashes, dict)
+        lf = raw.replace(b"\r\n", b"\n")
+        want = {
+            hashlib.sha1(f"blob {len(raw)}\0".encode("ascii") + raw).hexdigest(),
+            hashlib.sha1(f"blob {len(lf)}\0".encode("ascii") + lf).hexdigest(),
+        }
+        self.assertEqual(expected_hashes.get("app.py"), want)
+        self.assertIsNone(lease.pending_verify_result)
+
+        rt_drift = _R19FakeRuntime(
+            changed_paths_fn=lambda _paths, _n: ScopedDiffResult(ok=True, changed_paths=["app.py"]),
+            commit_handler=lambda _h, paths, _m, _k: ScopedDiffResult(
+                ok=False,
+                changed_paths=list(paths),
+                reason_code="mcp_verify_content_drift",
+            ),
+        )
+        mgr_drift, proj_drift = self._make_r19_fake_manager("blob-drift", rt_drift)
+        did_drift, lease_drift, _wt_drift = self._claim_r19_card(
+            mgr_drift,
+            proj_drift,
+            "card-r19-blob-drift",
+            paths=["app.py"],
+            files={"app.py": "x = 1\n"},
+        )
+        with self.assertRaises(StoreError) as cm:
+            mgr_drift.submit(did_drift, role="geminiweb", summary="commit drift", passed=True)
+        self.assertEqual(cm.exception.code, "mcp_verify_content_drift")
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(dict(cm.exception.details or {}), {"attemptCommitted": True})
+        self.assertEqual(len(rt_drift.commit_calls), 1)
+        self.assertIsNone(lease_drift.pending_verify_result)
+        self.assertIs(mgr_drift._leases.get(did_drift), lease_drift)
+
+    def test_r19_p2_save_at_stage_runtime_rejects_staged_blob_drift_and_resets(self) -> None:
+        if not shutil.which("git") and not Path(r"C:\Program Files\Git\cmd\git.exe").is_file():
+            self.skipTest("git executable unavailable")
+        repo = self.root / "r19-save-at-stage"
+        repo.mkdir()
+        runtime_run_git(repo, "init")
+        runtime_run_git(
+            repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--allow-empty", "-m", "init",
+        )
+        (repo / "app.py").write_bytes(b"x = 1\r\n")
+        (repo / "old.py").write_bytes(b"y = 1\n")
+        runtime_run_git(repo, "add", "--", "app.py", "old.py")
+        runtime_run_git(
+            repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--no-verify", "-m", "base",
+        )
+        base = runtime_run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        (repo / "app.py").write_bytes(b"x = 2\r\n")
+        (repo / "old.py").unlink()
+        expected_hashes: dict[str, set[str]] = {}
+        _fingerprint_scoped_worktree(
+            str(repo),
+            ["app.py", "old.py"],
+            blob_hashes_out=expected_hashes,
+            attempt_committed=True,
+        )
+        self.assertEqual(expected_hashes["old.py"], {"<deleted>"})
+
+        # Simulate the worker saving app.py again after verification snapshot, right at commit stage.
+        (repo / "app.py").write_bytes(b"x = 3\r\n")
+        runtime = LocalWorktreeRuntime()
+        handle = WorktreeHandle(
+            repo_path=repo,
+            worktree_dir=repo,
+            branch_name="r19-save-stage",
+            base_commit=base,
+            effective_base=base,
+            linked_mounts=[],
+        )
+        drift_res = runtime.commit_scoped_changes(
+            handle,
+            ["app.py", "old.py"],
+            "r19 save at stage",
+            expected_blob_hashes=expected_hashes,
+        )
+        self.assertFalse(drift_res.ok)
+        self.assertEqual(drift_res.reason_code, "mcp_verify_content_drift")
+        self.assertEqual(sorted(drift_res.changed_paths), ["app.py", "old.py"])
+        self.assertEqual(runtime_run_git(repo, "rev-parse", "HEAD").stdout.strip(), base)
+        self.assertEqual(
+            runtime_run_git(repo, "diff", "--cached", "--quiet", check=False).returncode,
+            0,
+        )
+
+        (repo / "app.py").write_bytes(b"x = 2\r\n")
+        ok_res = runtime.commit_scoped_changes(
+            handle,
+            ["app.py", "old.py"],
+            "r19 save at stage",
+            expected_blob_hashes=expected_hashes,
+        )
+        self.assertTrue(ok_res.ok, ok_res.reason_code)
+        self.assertTrue(ok_res.commit_sha)
+        self.assertNotEqual(ok_res.commit_sha, base)
+        self.assertEqual(sorted(ok_res.changed_paths), ["app.py", "old.py"])
 
 
 if __name__ == "__main__":
