@@ -16356,6 +16356,7 @@
     const authErr = document.getElementById("remote-auth-error");
     const authSubmit = document.getElementById("remote-auth-submit");
     const logoutBtn = document.getElementById("remote-auth-logout-btn");
+    let remoteAuthEpoch = 0;
 
     const showAuthOverlay = (msg) => {
       const keepExistingMsg = Boolean(
@@ -16451,7 +16452,12 @@
             return;
           }
           hideAuthOverlay(true);
-          void loadProjects().finally(() => { connectEventStream(); });
+          const pairEpoch = ++remoteAuthEpoch;
+          void loadProjects().finally(() => {
+            if (pairEpoch === remoteAuthEpoch && (!overlay || overlay.hidden)) {
+              connectEventStream();
+            }
+          });
           void loadOpsStatus();
           void refreshQuotasApi();
           void loadHostsCatalog();
@@ -16492,6 +16498,7 @@
             showLogoutError(String(data.message || data.error || "注销远端会话失败，请稍后重试。"));
             return;
           }
+          remoteAuthEpoch += 1;
           if (eventSource) {
             try { eventSource.close(); } catch (_) {}
             eventSource = null;

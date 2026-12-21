@@ -211,8 +211,12 @@ class TestV084MobilePwa(unittest.TestCase):
         pair_idx = js.index('window.fetch("/api/auth/pair"')
         pair_logout_idx = js.index('window.fetch("/api/auth/logout"', pair_idx)
         pair_block = js[pair_idx:pair_logout_idx]
-        self.assertIn("loadProjects().finally(() => { connectEventStream(); })", pair_block)
+        self.assertIn("const pairEpoch = ++remoteAuthEpoch;", pair_block)
+        self.assertIn("if (pairEpoch === remoteAuthEpoch && (!overlay || overlay.hidden))", pair_block)
+        self.assertIn("loadProjects().finally(() => {", pair_block)
+        self.assertIn("connectEventStream();", pair_block)
         self.assertNotIn("\n          connectEventStream();", pair_block)
+        self.assertIn("remoteAuthEpoch += 1;", logout_success)
         for fn_name in ("loadModelsCatalog", "loadHostModes", "loadPendingDrafts", "refreshStageCacheMeter"):
             self.assertIn(f'typeof {fn_name} === "function"', pair_block)
             self.assertIn(f"void {fn_name}();", pair_block)

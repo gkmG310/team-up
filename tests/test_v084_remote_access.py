@@ -380,6 +380,22 @@ class TestV084RemoteAccess(unittest.TestCase):
                 ),
                 (True, 200, "public_shell"),
             )
+            self.assertEqual(
+                mgr.authorize_request(
+                    "100.64.0.10",
+                    "/",
+                    {"Host": "a.tail1.ts.net", "Forwarded": 'ext="a;proto=http;b=c";proto=https;host=a.tail1.ts.net'},
+                ),
+                (True, 200, "public_shell"),
+            )
+            self.assertEqual(
+                mgr.authorize_request(
+                    "100.64.0.10",
+                    "/",
+                    {"Host": "a.tail1.ts.net", "Forwarded": 'ext="unclosed;proto=https;host=a.tail1.ts.net'},
+                ),
+                (False, 403, "remote_origin_denied"),
+            )
 
     def test_origin_and_effective_host_ports_must_match_https_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

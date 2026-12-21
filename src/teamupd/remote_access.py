@@ -196,11 +196,47 @@ def _extract_host_port(raw_host: str, default_port: int = 443) -> tuple[str, int
     return hostname, int(rest[1:]) if rest else default_port
 
 
+def _split_semicolon_outside_quotes(raw: str) -> list[str] | None:
+    parts: list[str] = []
+    cur: list[str] = []
+    in_quotes = False
+    escaped = False
+    for ch in raw:
+        if in_quotes:
+            if escaped:
+                cur.append(ch)
+                escaped = False
+            elif ch == "\\":
+                cur.append(ch)
+                escaped = True
+            elif ch == '"':
+                cur.append(ch)
+                in_quotes = False
+            else:
+                cur.append(ch)
+        else:
+            if ch == '"':
+                cur.append(ch)
+                in_quotes = True
+            elif ch == ";":
+                parts.append("".join(cur))
+                cur = []
+            else:
+                cur.append(ch)
+    if in_quotes or escaped:
+        return None
+    parts.append("".join(cur))
+    return parts
+
+
 def _parse_forwarded_header(raw: str) -> tuple[str, str] | None:
     if not isinstance(raw, str) or not raw.strip() or "," in raw:
         return None
+    parts = _split_semicolon_outside_quotes(raw)
+    if parts is None:
+        return None
     values: dict[str, str] = {}
-    for part in raw.split(";"):
+    for part in parts:
         if "=" not in part:
             return None
         key, value = part.split("=", 1)
