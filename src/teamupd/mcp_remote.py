@@ -56,9 +56,14 @@ AUTH_STORE_FILENAME = "remote-mcp-auth.json"
 AUTH_STORE_SCHEMA = "teamup.remote_mcp_auth.v1"
 SCOPE_WORKER = "teamup:worker"
 SUPPORTED_SCOPES = frozenset((SCOPE_WORKER,))
+GOOGLE_CUSTOM_MCP_REDIRECT_PREFIX = "https://oauth-redirect.googleusercontent.com/r/"
+_GOOGLE_CUSTOM_MCP_REDIRECT_RE = re.compile(
+    r"^https://oauth-redirect\.googleusercontent\.com/r/[A-Za-z0-9_-]{1,128}$"
+)
 DEFAULT_STATIC_REDIRECT_URIS = (
     "https://gemini.google.com/oauth/callback",
     "https://vertexaisearch.cloud.google.com/oauth-redirect",
+    GOOGLE_CUSTOM_MCP_REDIRECT_PREFIX,
 )
 SERVER_NAME = "teamup-remote-mcp"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
@@ -84,12 +89,13 @@ _GOOGLE_EXACT_HOSTS = frozenset((
     "gemini.google.com",
     "vertexaisearch.cloud.google.com",
     "oauth.googleusercontent.com",
+    "oauth-redirect.googleusercontent.com",
     "accounts.google.com",
 ))
 _GOOGLE_HOST_SUFFIXES = (".google.com",)
 _DNS_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
 _PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
-_SAFE_STATE_MAX_LEN = 1024
+_SAFE_STATE_MAX_LEN = 4096
 
 REMOTE_TOOL_NAMES = (
     "teamup_wait_for_card",
@@ -129,6 +135,17 @@ def _verify_secret_pbkdf2(candidate: str, record: Any) -> bool:
 
 def _sha256_hex(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _diag_log(event: str, **fields: Any) -> None:
+    try:
+        ts = time.strftime("%H:%M:%S")
+        parts = " ".join(f"{k}={v}" for k, v in fields.items())
+        line = f"[teamup-mcp-remote] {ts} {event}" + (f" {parts}" if parts else "") + "\n"
+        sys.stderr.write(line)
+        sys.stderr.flush()
+    except OSError:
+        pass
 
 
 def _pkce_s256(verifier: str) -> str:
@@ -207,6 +224,21 @@ def _is_allowed_redirect_uri(uri: str, *, allow_localhost: bool = False) -> bool
     if host in _GOOGLE_EXACT_HOSTS:
         return True
     return any(host.endswith(suffix) and len(host) > len(suffix) for suffix in _GOOGLE_HOST_SUFFIXES)
+
+
+def _matches_registered_redirect_uri(
+    redirect_uri: str,
+    registered_uris: list[str],
+    *,
+    allow_google_prefix: bool,
+) -> bool:
+    if redirect_uri == GOOGLE_CUSTOM_MCP_REDIRECT_PREFIX:
+        return False
+    if redirect_uri in registered_uris:
+        return True
+    if allow_google_prefix and GOOGLE_CUSTOM_MCP_REDIRECT_PREFIX in registered_uris:
+        return bool(_GOOGLE_CUSTOM_MCP_REDIRECT_RE.fullmatch(redirect_uri))
+    return False
 
 
 def _is_valid_scope(raw_scope: str) -> tuple[bool, str]:
@@ -714,7 +746,11 @@ class RemoteOAuthStore:
         if not _is_allowed_redirect_uri(redirect_uri, allow_localhost=self.allow_localhost_redirect):
             return "invalid_redirect_uri", None
         registered_uris = client.get("redirectUris") or []
-        if not registered_uris or redirect_uri not in registered_uris:
+        if not registered_uris or not _matches_registered_redirect_uri(
+            redirect_uri,
+            registered_uris,
+            allow_google_prefix=(client.get("type") == "static"),
+        ):
             return "invalid_redirect_uri", None
         challenge = str(params.get("code_challenge") or "").strip()
         method = str(params.get("code_challenge_method") or "").strip()
@@ -767,11 +803,11 @@ class RemoteOAuthStore:
         sc = self._data.get("staticClient")
         if isinstance(sc, dict) and hmac.compare_digest(str(sc.get("clientId") or ""), client_id):
             uris = sc.get("redirectUris") if isinstance(sc.get("redirectUris"), list) else []
-            return redirect_uri in uris
+            return _matches_registered_redirect_uri(redirect_uri, uris, allow_google_prefix=True)
         for item in self._data.get("dcrClients") or []:
             if isinstance(item, dict) and hmac.compare_digest(str(item.get("clientId") or ""), client_id):
                 uris = item.get("redirectUris") if isinstance(item.get("redirectUris"), list) else []
-                return redirect_uri in uris
+                return _matches_registered_redirect_uri(redirect_uri, uris, allow_google_prefix=False)
         return False
 
     def approve_with_pin(self, csrf_token: str, pin: str) -> tuple[int, str, str]:
@@ -1369,6 +1405,20 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
+    def parse_request(self) -> bool:
+        self._body_consumed = False
+        return super().parse_request()
+
+    def _request_has_unconsumed_body(self) -> bool:
+        if getattr(self, "_body_consumed", False) or self.headers is None:
+            return False
+        if self.headers.get_all("Transfer-Encoding"):
+            return True
+        cl_vals = [str(v).strip() for v in (self.headers.get_all("Content-Length") or []) if str(v).strip()]
+        if not cl_vals or cl_vals == ["0"]:
+            return False
+        return True
+
     def _effective_public_url(self) -> str:
         if self.server.trust_proxy_headers and _is_loopback_host(self.client_address[0]):
             expected_netloc = urlsplit(self.server.public_url).netloc.lower()
@@ -1386,13 +1436,20 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
         content_type: str,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        headers = dict(extra_headers or {})
+        force_close = self._request_has_unconsumed_body() or any(
+            k.lower() == "connection" and "close" in str(v).lower() for k, v in headers.items()
+        )
+        if force_close:
+            self.close_connection = True
+            if not any(k.lower() == "connection" for k in headers):
+                headers["Connection"] = "close"
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
+        for k, v in headers.items():
+            self.send_header(k, v)
         self.end_headers()
         if data:
             self.wfile.write(data)
@@ -1446,8 +1503,10 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
                     self._send_json(400, {"error": "invalid_chunked_body"}, no_store=True, extra_headers={"Connection": "close"})
                     return None
                 chunks.append(data)
+            self._body_consumed = True
             return b"".join(chunks)
         if not cl_vals:
+            self._body_consumed = True
             return b""
         if len(set(cl_vals)) > 1 or not re.fullmatch(r"[0-9]+", cl_vals[0]):
             self._send_json(400, {"error": "invalid_content_length"}, no_store=True, extra_headers={"Connection": "close"})
@@ -1456,7 +1515,15 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
         if length < 0 or length > MAX_HTTP_BODY_BYTES:
             self._send_json(413, {"error": "payload_too_large"}, no_store=True, extra_headers={"Connection": "close"})
             return None
-        return self.rfile.read(length) if length > 0 else b""
+        if length == 0:
+            self._body_consumed = True
+            return b""
+        data = self.rfile.read(length)
+        if len(data) != length:
+            self._send_json(400, {"error": "invalid_body"}, no_store=True, extra_headers={"Connection": "close"})
+            return None
+        self._body_consumed = True
+        return data
 
     def _extract_bearer(self) -> str:
         auth = str(self.headers.get("Authorization") or "")
@@ -1583,9 +1650,18 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
             params = {k: (v[0] if v else "") for k, v in qs.items()}
             err, validated = self.server.oauth_store.validate_authorize_params(params)
             if err or validated is None:
+                _diag_log("oauth_authorize_get_err", err=err or "invalid_request")
                 self._send_json(400, {"error": err or "invalid_request"}, no_store=True)
                 return
             csrf = self.server.oauth_store.create_csrf(validated)
+            with self.server.oauth_store._lock:
+                pending_count = len(self.server.oauth_store._csrf)
+            _diag_log(
+                "oauth_authorize_get_ok",
+                client_id=validated["client_id"],
+                csrf_hash=_sha256_hex(csrf)[:8],
+                pending=pending_count,
+            )
             page = _render_consent_html(
                 csrf_token=csrf,
                 role=self.server.dispatcher.role,
@@ -1600,7 +1676,7 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
                     "Cache-Control": "no-store",
                     "Pragma": "no-cache",
                     "X-Frame-Options": "DENY",
-                    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+                    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
                 },
             )
             return
@@ -1651,6 +1727,7 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
                 body.get("redirect_uris") or [],
                 client_name=str(body.get("client_name") or ""),
             )
+            _diag_log("oauth_register", status=st, err=(resp.get("error", "") if st != 201 else "ok"))
             self._send_json(st, resp, no_store=True)
             return
 
@@ -1661,7 +1738,28 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
             form = parse_qs(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
             csrf = (form.get("csrf") or [""])[0]
             pin = (form.get("pin") or [""])[0]
+            with self.server.oauth_store._lock:
+                in_pending = str(csrf or "") in self.server.oauth_store._csrf
+                pending_before = len(self.server.oauth_store._csrf)
             st, val, detail = self.server.oauth_store.approve_with_pin(csrf, pin)
+            with self.server.oauth_store._lock:
+                pending_after = len(self.server.oauth_store._csrf)
+            _diag_log(
+                "oauth_authorize_post",
+                ctype=str(self.headers.get("Content-Type") or ""),
+                cl=str(self.headers.get("Content-Length") or ""),
+                te=str(self.headers.get("Transfer-Encoding") or ""),
+                raw_len=len(raw),
+                keys=",".join(sorted(form.keys())),
+                csrf_len=len(csrf),
+                csrf_hash=(_sha256_hex(csrf)[:8] if csrf else ""),
+                pin_len=len(pin),
+                in_pending=in_pending,
+                pending_before=pending_before,
+                pending_after=pending_after,
+                status=st,
+                outcome=("302" if st == 302 else val),
+            )
             if st == 302:
                 self._send_bytes(
                     302,
@@ -1695,7 +1793,15 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
                     self._send_json(400, {"error": "invalid_request", "error_description": "Duplicate form parameters"}, no_store=True)
                     return
                 params = {k: (v[0] if v else "") for k, v in form.items()}
-            st, resp = self.server.oauth_store.exchange_token(params, basic_auth=self._extract_basic_auth())
+            basic_auth = self._extract_basic_auth()
+            st, resp = self.server.oauth_store.exchange_token(params, basic_auth=basic_auth)
+            _diag_log(
+                "oauth_token",
+                grant_type=params.get("grant_type", ""),
+                has_basic=bool(basic_auth),
+                status=st,
+                outcome=("ok" if st == 200 else resp.get("error", "")),
+            )
             self._send_json(st, resp, no_store=True)
             return
 
@@ -1704,6 +1810,7 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
                 return
             token = self._extract_bearer()
             if not self.server.oauth_store.verify_access_token(token):
+                _diag_log("mcp_post", status=401, outcome="unauthorized")
                 self._send_unauthorized()
                 return
             raw = self._read_body()
@@ -1719,6 +1826,11 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
                 )
                 return
             st, resp = self.server.dispatcher.handle_message(message, bearer_token=token)
+            _diag_log(
+                "mcp_post",
+                method=(message.get("method") if isinstance(message, dict) else "batch"),
+                status=st,
+            )
             if resp is None:
                 self.send_response(st)
                 self.send_header("Content-Length", "0")

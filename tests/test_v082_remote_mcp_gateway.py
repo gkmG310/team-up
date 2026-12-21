@@ -434,6 +434,131 @@ class RemoteMcpOAuthSecurityTests(unittest.TestCase):
                 statuses.append(st)
             self.assertEqual(statuses[-1], 429)
 
+    def test_gemini_custom_mcp_redirect_state_csp_and_keepalive_desync(self) -> None:
+        self.assertTrue(_is_allowed_redirect_uri("https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abc123"))
+        with _Harness() as harness, _RemoteGatewayCtx(harness) as gw:
+            # 1) Keep-alive desync prevention: unconsumed bodies on 404/401 MUST close connection.
+            gql_body = b'{"query":"query IntrospectionQuery{__schema{queryType{name} types{name} directives{name}}}"}'
+            conn = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
+            try:
+                conn.request("POST", "/graphql", body=gql_body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 404)
+                self.assertEqual((resp.getheader("Connection") or "").lower(), "close")
+            finally:
+                conn.close()
+
+            conn = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
+            try:
+                conn.request("POST", "/mcp", body=b'{"jsonrpc":"2.0","id":1,"method":"initialize"}', headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 401)
+                self.assertEqual((resp.getheader("Connection") or "").lower(), "close")
+            finally:
+                conn.close()
+
+            st, _h, body = _http_req(gw.port, "GET", "/healthz")
+            self.assertEqual(st, 200, body)
+
+            # 2) Full OAuth flow with Google custom MCP /r/<id> redirect + 1100-char state + CSP form-action.
+            redir = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-5537f9c601f655564c084fa9"
+            verifier = secrets.token_urlsafe(48)
+            challenge = _pkce_s256(verifier)
+            long_state = "S" * 1100
+            qs = urlencode({
+                "response_type": "code",
+                "client_id": gw.creds["clientId"],
+                "redirect_uri": redir,
+                "scope": "teamup:worker",
+                "resource": "https://demo.ts.net/mcp",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": long_state,
+            })
+            st, hdrs, html_body = _http_req(gw.port, "GET", f"/oauth/authorize?{qs}")
+            self.assertEqual(st, 200, html_body)
+            csp = hdrs.get("content-security-policy", "")
+            self.assertIn("default-src 'none'", csp)
+            self.assertIn("base-uri 'none'", csp)
+            self.assertIn("frame-ancestors 'none'", csp)
+            self.assertNotIn("form-action", csp)
+            csrf = _extract_csrf(html_body)
+            st, hdrs, body = _http_req(
+                gw.port, "POST", "/oauth/authorize",
+                body=urlencode({"csrf": csrf, "pin": gw.creds["adminPin"]}).encode("utf-8"),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            self.assertEqual(st, 302, (st, body))
+            loc_q = parse_qs(urlsplit(hdrs["location"]).query)
+            self.assertEqual(loc_q["state"][0], long_state)
+            code = loc_q["code"][0]
+
+            st, _h, tok_body = _http_req(
+                gw.port, "POST", "/oauth/token",
+                body=urlencode({
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": redir,
+                    "client_id": gw.creds["clientId"],
+                    "client_secret": gw.creds["clientSecret"],
+                    "code_verifier": verifier,
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            self.assertEqual(st, 200, tok_body)
+            tok = json.loads(tok_body.decode("utf-8"))["access_token"]
+            st, ping_resp = gw.mcp_call(tok, "ping")
+            self.assertEqual(st, 200)
+            self.assertEqual(ping_resp["result"], {})
+
+            # 3) Negative cases for /r/ prefix and oversized state.
+            for bad_redir in (
+                "https://oauth-redirect.googleusercontent.com/r/",
+                "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abc?evil=1",
+                "https://oauth-redirect.googleusercontent.com/r/foo/bar",
+                "https://oauth-redirect.googleusercontent.com/r/..",
+                "https://oauth-redirect.googleusercontent.com/r/a.b",
+            ):
+                err, _ = gw.oauth.validate_authorize_params({
+                    "response_type": "code",
+                    "client_id": gw.creds["clientId"],
+                    "redirect_uri": bad_redir,
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": "ok",
+                })
+                self.assertEqual(err, "invalid_redirect_uri", bad_redir)
+
+            err_state, _ = gw.oauth.validate_authorize_params({
+                "response_type": "code",
+                "client_id": gw.creds["clientId"],
+                "redirect_uri": redir,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "X" * 4097,
+            })
+            self.assertEqual(err_state, "invalid_request")
+
+            # Explicit redirect list without /r/ sentinel still rejects /r/<id>.
+            with tempfile.TemporaryDirectory() as td:
+                strict_store = RemoteOAuthStore(
+                    Path(td) / "auth.json",
+                    expected_role="geminiweb",
+                    expected_resource="https://demo.ts.net/mcp",
+                )
+                strict_creds = strict_store.init_credentials(redirect_uris=["https://vertexaisearch.cloud.google.com/oauth-redirect"])
+                err_strict, _ = strict_store.validate_authorize_params({
+                    "response_type": "code",
+                    "client_id": strict_creds["clientId"],
+                    "redirect_uri": redir,
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": "ok",
+                })
+                self.assertEqual(err_strict, "invalid_redirect_uri")
+
 
 class RemoteMcpWorkspaceE2ETests(unittest.TestCase):
     def test_full_code_loop_and_nonblocking_wait(self) -> None:
