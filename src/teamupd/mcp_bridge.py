@@ -2018,6 +2018,7 @@ class McpLeaseManager:
         clear_handoff: bool = False,
         cleanup_worktree: bool = True,
         usage_snapshot: Any = _UNSET,
+        proc_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Persist terminal state; retain a rate-limited durable retry entry + drain placeholder on store failure."""
         if undelivered_requeue:
@@ -2037,6 +2038,7 @@ class McpLeaseManager:
             "auto_accept_turbo": bool(auto_accept_turbo),
             "undelivered_requeue": bool(undelivered_requeue),
             "retained_worktree_path": "",
+            "proc_meta": dict(proc_meta) if isinstance(proc_meta, dict) and proc_meta else None,
             "usage_snapshot": usage_snap,
             "usage_recorded": False,
             "attempts": 0,
@@ -2074,16 +2076,18 @@ class McpLeaseManager:
                         worktree_path=frozen["retained_worktree_path"],
                     )
                 else:
-                    settled = self.scheduler._finish_dispatch(
-                        dispatch_id,
-                        passed=frozen["passed"],
-                        reason_code=frozen["reason_code"],
-                        commit_sha=frozen["commit_sha"],
-                        actual_model=frozen["actual_model"],
-                        summary=frozen["summary"],
-                        delivery=frozen["delivery"],
-                        verify_failure=frozen["verify_failure"],
-                    )
+                    fin_kw: dict[str, Any] = {
+                        "passed": frozen["passed"],
+                        "reason_code": frozen["reason_code"],
+                        "commit_sha": frozen["commit_sha"],
+                        "actual_model": frozen["actual_model"],
+                        "summary": frozen["summary"],
+                        "delivery": frozen["delivery"],
+                        "verify_failure": frozen["verify_failure"],
+                    }
+                    if frozen.get("proc_meta"):
+                        fin_kw["proc_meta"] = frozen["proc_meta"]
+                    settled = self.scheduler._finish_dispatch(dispatch_id, **fin_kw)
             except Exception:
                 settled = None
                 with self._lock:
@@ -2203,16 +2207,18 @@ class McpLeaseManager:
                             worktree_path=str(frozen.get("retained_worktree_path") or ""),
                         )
                     else:
-                        settled = self.scheduler._finish_dispatch(
-                            dispatch_id,
-                            passed=frozen.get("passed"),
-                            reason_code=frozen.get("reason_code", ""),
-                            commit_sha=frozen.get("commit_sha", ""),
-                            actual_model=frozen.get("actual_model", ""),
-                            summary=frozen.get("summary", ""),
-                            delivery=frozen.get("delivery"),
-                            verify_failure=frozen.get("verify_failure"),
-                        )
+                        fin_kw = {
+                            "passed": frozen.get("passed"),
+                            "reason_code": frozen.get("reason_code", ""),
+                            "commit_sha": frozen.get("commit_sha", ""),
+                            "actual_model": frozen.get("actual_model", ""),
+                            "summary": frozen.get("summary", ""),
+                            "delivery": frozen.get("delivery"),
+                            "verify_failure": frozen.get("verify_failure"),
+                        }
+                        if frozen.get("proc_meta"):
+                            fin_kw["proc_meta"] = frozen["proc_meta"]
+                        settled = self.scheduler._finish_dispatch(dispatch_id, **fin_kw)
                 except Exception:
                     with self._lock:
                         cur = self._pending_settlements.get(dispatch_id)
@@ -2330,6 +2336,7 @@ class McpLeaseManager:
         summary: str,
         verify_failure: dict[str, Any] | None = None,
         usage_snapshot: Any = _UNSET,
+        proc_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         return self._persist_settlement(
             lease.dispatch_id,
@@ -2342,6 +2349,7 @@ class McpLeaseManager:
             clear_handoff=False,
             cleanup_worktree=False,
             usage_snapshot=usage_snapshot,
+            proc_meta=proc_meta,
         )
 
     def _finish_success(
@@ -2874,6 +2882,9 @@ class McpLeaseManager:
                 try:
                     verify_res = self._run_verify(handle, verify_commands, verify_python_path, lease=lease)
                 except JobDrainUnverified as exc:
+                    pending_meta = getattr(exc, "pending_meta", None)
+                    if not isinstance(pending_meta, dict) or not pending_meta:
+                        pending_meta = {"procDrainUnverified": True, "drainHeld": True}
                     verify_res = VerifyResult(
                         ok=False,
                         passed_count=0,
@@ -2884,6 +2895,7 @@ class McpLeaseManager:
                             "exitCode": None,
                             "outputPreview": _redact_bounded(str(exc), 1200),
                         },
+                        pending_proc_meta=dict(pending_meta),
                     )
                 except JobLaunchUnstarted as exc:
                     if self._requires_isolated_verify(lease.role, lease.job):
@@ -2962,6 +2974,7 @@ class McpLeaseManager:
                         summary=conclusion,
                         verify_failure=sanitized_failure,
                         usage_snapshot=usage_snapshot,
+                        proc_meta=getattr(verify_res, "pending_proc_meta", None),
                     )
                     return self._settled_failure_response(
                         submit_attempt=attempt_no,
@@ -4015,7 +4028,14 @@ class McpLeaseManager:
             try:
                 vres = self._run_verify(lease.handle, commands, python_paths, lease=lease)
             except JobDrainUnverified as exc:
-                self._settle_drain_held(lease, summary=f"隔离验证子进程排空未确认，已冻结现场：{exc}")
+                pending_meta = getattr(exc, "pending_meta", None)
+                if not isinstance(pending_meta, dict) or not pending_meta:
+                    pending_meta = {"procDrainUnverified": True, "drainHeld": True}
+                self._settle_drain_held(
+                    lease,
+                    summary=f"隔离验证子进程排空未确认，已冻结现场：{exc}",
+                    proc_meta=dict(pending_meta),
+                )
                 raise StoreError(
                     "orphan_process_drain_unverified",
                     "隔离验证进程或容器排空未确认，已冻结现场并阻断继续操作",
@@ -4044,6 +4064,7 @@ class McpLeaseManager:
                     lease,
                     summary=self._verify_conclusion("orphan_process_drain_unverified", vf_drain),
                     verify_failure=vf_drain,
+                    proc_meta=getattr(vres, "pending_proc_meta", None),
                 )
                 raise StoreError(
                     "orphan_process_drain_unverified",

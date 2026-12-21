@@ -1824,6 +1824,7 @@ class TeamUpStore(StoreTelemetryMixin):
                     "       OR proc_meta_json LIKE '%\"drainHeld\":true%' "
                     "       OR proc_meta_json LIKE '%\"state\":\"cleanup_pending\"%' "
                     "       OR proc_meta_json LIKE '%\"procDrainUnverified\":true%' "
+                    "       OR proc_meta_json LIKE '%\"identityConflict\":true%' "
                     "       OR (status = 'cancelled' AND (pid IS NOT NULL OR pgid IS NOT NULL))))"
                 ).fetchall()
                 counted_ids: set[str] = set()
@@ -1922,7 +1923,8 @@ class TeamUpStore(StoreTelemetryMixin):
                     "AND (reason_code = 'orphan_process_drain_unverified' "
                     "OR proc_meta_json LIKE '%\"drainHeld\":true%' "
                     "OR proc_meta_json LIKE '%\"state\":\"cleanup_pending\"%' "
-                    "OR proc_meta_json LIKE '%\"procDrainUnverified\":true%')",
+                    "OR proc_meta_json LIKE '%\"procDrainUnverified\":true%' "
+                    "OR proc_meta_json LIKE '%\"identityConflict\":true%')",
                     (run_id,),
                 ).fetchall()
                 held_card_ids = {str(hr["card_id"]) for hr in run_held_rows if self._is_dispatch_drain_held(hr)}
@@ -2109,13 +2111,13 @@ class TeamUpStore(StoreTelemetryMixin):
                 incoming_state == "cleanup_pending"
                 or incoming_meta.get("drainHeld") is True
                 or incoming_meta.get("procDrainUnverified") is True
+                or incoming_meta.get("identityConflict") is True
             )
             if row["status"] == "failed":
-                if incoming_hold and not self._is_dispatch_confirmed_drained(row) and not existing_held:
+                if incoming_hold and not self._is_dispatch_confirmed_drained(row):
                     _, zh_held = reason_label("orphan_process_drain_unverified")
-                    merged_meta = {**existing_meta, **incoming_meta, "drainHeld": True}
-                    if merged_meta.get("state") == "drained":
-                        merged_meta["state"] = "running"
+                    same_gen = self._identity_matches_for_merge(existing_meta, incoming_meta)
+                    merged_meta = self._merge_hold_meta(existing_meta, incoming_meta)
                     f_updates = [
                         "reason_code = ?",
                         "reason_zh = ?",
@@ -2126,16 +2128,28 @@ class TeamUpStore(StoreTelemetryMixin):
                         zh_held,
                         _json_dumps(merged_meta),
                     ]
-                    if worktree_path:
+                    if worktree_path and same_gen:
                         f_updates.append("worktree_path = ?")
                         f_params.append(worktree_path)
-                    if clear_pid:
-                        f_updates.extend(["pid = NULL", "pgid = NULL"])
-                    else:
-                        if pid is not None:
+                    is_f_strict = (
+                        merged_meta.get("procDrainUnverified") is True
+                        or str(merged_meta.get("state") or "") == "cleanup_pending"
+                    )
+                    if not existing_held:
+                        if clear_pid and not is_f_strict:
+                            f_updates.extend(["pid = NULL", "pgid = NULL"])
+                        elif same_gen:
+                            if pid is not None:
+                                f_updates.append("pid = ?")
+                                f_params.append(int(pid))
+                            if pgid is not None:
+                                f_updates.append("pgid = ?")
+                                f_params.append(int(pgid))
+                    elif same_gen:
+                        if row["pid"] is None and pid is not None:
                             f_updates.append("pid = ?")
                             f_params.append(int(pid))
-                        if pgid is not None:
+                        if row["pgid"] is None and pgid is not None:
                             f_updates.append("pgid = ?")
                             f_params.append(int(pgid))
                     f_params.append(dispatch_id)
@@ -2148,6 +2162,7 @@ class TeamUpStore(StoreTelemetryMixin):
                         and (
                             str(existing_meta.get("state") or "") == "cleanup_pending"
                             or existing_meta.get("procDrainUnverified") is True
+                            or existing_meta.get("identityConflict") is True
                         )
                     ):
                         raise StoreError(
@@ -2160,30 +2175,31 @@ class TeamUpStore(StoreTelemetryMixin):
                     _, zh_held = reason_label("orphan_process_drain_unverified")
                     c_updates: list[str] = ["reason_code = ?", "reason_zh = ?"]
                     c_params: list[Any] = ["orphan_process_drain_unverified", zh_held]
+                    same_gen = self._identity_matches_for_merge(existing_meta, incoming_meta)
                     merged_meta = (
                         self._merge_hold_meta(existing_meta, incoming_meta)
                         if existing_held
-                        else {**existing_meta, **incoming_meta, "drainHeld": True}
+                        else ({**existing_meta, **incoming_meta, "drainHeld": True} if same_gen else self._merge_hold_meta(existing_meta, incoming_meta))
                     )
                     if merged_meta.get("state") == "drained":
                         merged_meta["state"] = "running"
                     if existing_meta.get("procDrainUnverified") is True or incoming_meta.get("procDrainUnverified") is True:
                         merged_meta["procDrainUnverified"] = True
-                    if worktree_path:
+                    if worktree_path and (not existing_held or same_gen):
                         c_updates.append("worktree_path = ?")
                         c_params.append(worktree_path)
                     if not existing_held:
                         if clear_pid and not merged_meta.get("procDrainUnverified"):
                             c_updates.extend(["pid = NULL", "pgid = NULL"])
-                        else:
+                        elif same_gen:
                             if pid is not None:
                                 c_updates.append("pid = ?")
                                 c_params.append(int(pid))
                             if pgid is not None:
                                 c_updates.append("pgid = ?")
                                 c_params.append(int(pgid))
-                    else:
-                        # Fill missing PID/PGID columns so recovery can terminate newly reported children.
+                    elif same_gen:
+                        # Fill missing PID/PGID columns ONLY when execution token & container match.
                         if row["pid"] is None and pid is not None:
                             c_updates.append("pid = ?")
                             c_params.append(int(pid))
@@ -2206,21 +2222,33 @@ class TeamUpStore(StoreTelemetryMixin):
                     return
                 # Late same-generation runtime registration or drain completion on a cancelled drain-held dispatch:
                 # update ONLY this dispatch row (never overwrite `tasks` or any newer attempt!).
+                same_gen = self._identity_matches_for_merge(existing_meta, incoming_meta)
                 if incoming_state == "drained":
                     if (
                         str(existing_meta.get("state") or "") == "cleanup_pending"
                         or existing_meta.get("procDrainUnverified") is True
+                        or existing_meta.get("identityConflict") is True
                     ):
                         # Only authoritative drain_dispatches / recover_orphaned_dispatches may clear these holds.
                         return
-                    ex_tok = str(existing_meta.get("runToken") or "")
-                    in_tok = str(incoming_meta.get("runToken") or "")
-                    if ex_tok and in_tok != ex_tok:
+                    if not same_gen:
                         return
                 is_strict_hold = (
                     str(existing_meta.get("state") or "") == "cleanup_pending"
                     or existing_meta.get("procDrainUnverified") is True
+                    or existing_meta.get("identityConflict") is True
                 )
+                has_identity = bool(
+                    str(existing_meta.get("runToken") or "").strip()
+                    or str(existing_meta.get("containerName") or "").strip()
+                )
+                if incoming_meta and incoming_state != "drained" and not same_gen and has_identity:
+                    merged_meta = self._merge_hold_meta(existing_meta, incoming_meta)
+                    conn.execute(
+                        "UPDATE dispatches SET proc_meta_json = ? WHERE dispatch_id = ?",
+                        (_json_dumps(merged_meta), dispatch_id),
+                    )
+                    return
                 merged_meta = (
                     self._merge_hold_meta(existing_meta, incoming_meta)
                     if (is_strict_hold and incoming_state != "drained")
@@ -2228,13 +2256,14 @@ class TeamUpStore(StoreTelemetryMixin):
                 )
                 c_updates = []
                 c_params = []
-                if worktree_path:
+                if worktree_path and same_gen:
                     c_updates.append("worktree_path = ?")
                     c_params.append(worktree_path)
                 if incoming_state == "drained":
                     merged_meta["state"] = "drained"
                     merged_meta["drainHeld"] = False
                     merged_meta["procDrainUnverified"] = False
+                    merged_meta["identityConflict"] = False
                     c_updates.extend(["pid = NULL", "pgid = NULL", "proc_meta_json = ?"])
                     c_params.append(_json_dumps(merged_meta))
                 else:
@@ -2243,7 +2272,7 @@ class TeamUpStore(StoreTelemetryMixin):
                         merged_meta["state"] = "running"
                     if clear_pid and not is_strict_hold:
                         c_updates.extend(["pid = NULL", "pgid = NULL"])
-                    else:
+                    elif same_gen:
                         if pid is not None and (not is_strict_hold or row["pid"] is None):
                             c_updates.append("pid = ?")
                             c_params.append(int(pid))
@@ -2265,35 +2294,40 @@ class TeamUpStore(StoreTelemetryMixin):
                     )
                 if incoming_hold and not self._is_dispatch_confirmed_drained(row):
                     _, zh_held = reason_label("orphan_process_drain_unverified")
+                    same_gen = self._identity_matches_for_merge(existing_meta, incoming_meta)
                     merged_meta = self._merge_hold_meta(existing_meta, incoming_meta)
                     h_updates = ["reason_code = ?", "reason_zh = ?", "proc_meta_json = ?"]
                     h_params = ["orphan_process_drain_unverified", zh_held, _json_dumps(merged_meta)]
-                    if row["pid"] is None and pid is not None:
-                        h_updates.append("pid = ?")
-                        h_params.append(int(pid))
-                    if row["pgid"] is None and pgid is not None:
-                        h_updates.append("pgid = ?")
-                        h_params.append(int(pgid))
+                    if same_gen:
+                        if row["pid"] is None and pid is not None:
+                            h_updates.append("pid = ?")
+                            h_params.append(int(pid))
+                        if row["pgid"] is None and pgid is not None:
+                            h_updates.append("pgid = ?")
+                            h_params.append(int(pgid))
                     h_params.append(dispatch_id)
                     conn.execute(f"UPDATE dispatches SET {', '.join(h_updates)} WHERE dispatch_id = ?", h_params)
                 return
             if incoming_hold:
                 _, zh_held = reason_label("orphan_process_drain_unverified")
-                merged_meta = {**existing_meta, **incoming_meta, "drainHeld": True}
-                if merged_meta.get("state") == "drained":
-                    merged_meta["state"] = "running"
+                same_gen = self._identity_matches_for_merge(existing_meta, incoming_meta)
+                merged_meta = self._merge_hold_meta(existing_meta, incoming_meta)
                 h_updates = ["reason_code = ?", "reason_zh = ?", "proc_meta_json = ?"]
                 h_params: list[Any] = [
                     "orphan_process_drain_unverified",
                     zh_held,
                     _json_dumps(merged_meta),
                 ]
-                if worktree_path:
+                if worktree_path and same_gen:
                     h_updates.append("worktree_path = ?")
                     h_params.append(worktree_path)
-                if clear_pid:
+                is_h_strict = (
+                    merged_meta.get("procDrainUnverified") is True
+                    or str(merged_meta.get("state") or "") == "cleanup_pending"
+                )
+                if clear_pid and not is_h_strict:
                     h_updates.extend(["pid = NULL", "pgid = NULL"])
-                else:
+                elif same_gen:
                     if pid is not None:
                         h_updates.append("pid = ?")
                         h_params.append(int(pid))
@@ -2353,6 +2387,8 @@ class TeamUpStore(StoreTelemetryMixin):
         delivery: dict[str, Any] | None = None,
         stats: dict[str, Any] | None = None,
         is_infra_crash: bool = False,
+        proc_meta: dict[str, Any] | None = None,
+        _verified_drain_cas: tuple[str, Any, Any, Any] | None = None,
     ) -> dict[str, Any]:
         """Single-transaction settlement of dispatch -> task -> downstream DAG -> run."""
         self.clear_live_progress(dispatch_id)
@@ -2382,15 +2418,18 @@ class TeamUpStore(StoreTelemetryMixin):
                 # so restart recovery still re-verifies drain, pruning skips its worktree, and any
                 # racing re-queued task is blocked until drain is confirmed.
                 # Monotonic guard (R7 P1): never flip an already-confirmed-drained dispatch back to held!
-                if disp["status"] == "cancelled" and str(reason_code or "") == "orphan_process_drain_unverified":
+                if disp["status"] in ("cancelled", "failed") and str(reason_code or "") == "orphan_process_drain_unverified":
                     if self._is_dispatch_confirmed_drained(disp):
                         return self._project_run_detail_conn(conn, run["task_ref"])
                     existing_meta = _json_loads(disp["proc_meta_json"], {})
                     if not isinstance(existing_meta, dict):
                         existing_meta = {}
-                    held_meta = {**existing_meta, "drainHeld": True}
-                    if held_meta.get("state") == "drained":
-                        held_meta["state"] = "running"
+                    if isinstance(proc_meta, dict) and proc_meta:
+                        held_meta = self._merge_hold_meta(existing_meta, proc_meta)
+                    else:
+                        held_meta = {**existing_meta, "drainHeld": True}
+                        if held_meta.get("state") == "drained":
+                            held_meta["state"] = "running"
                     _, zh_held = reason_label("orphan_process_drain_unverified")
                     conn.execute(
                         "UPDATE dispatches SET reason_code = ?, reason_zh = ?, proc_meta_json = ?, "
@@ -2409,6 +2448,16 @@ class TeamUpStore(StoreTelemetryMixin):
                 return self._project_run_detail_conn(conn, run["task_ref"])
 
             existing_held = self._is_dispatch_drain_held(disp)
+            verified_clear_now = False
+            cas_conflict = False
+            if _verified_drain_cas is not None and disp["status"] in ("running", "verifying"):
+                cur_cas = (disp["status"], disp["pid"], disp["pgid"], disp["proc_meta_json"])
+                if cur_cas == _verified_drain_cas:
+                    verified_clear_now = True
+                    existing_held = False
+                else:
+                    cas_conflict = True
+                    existing_held = True
             if existing_held and passed:
                 raise StoreError(
                     "orphan_process_drain_unverified",
@@ -2416,7 +2465,7 @@ class TeamUpStore(StoreTelemetryMixin):
                     status=409,
                 )
             code_norm, zh_norm = reason_label("completed" if passed else (reason_code or "headless_cli_failed"))
-            if existing_held:
+            if existing_held or cas_conflict:
                 code_norm, zh_norm = reason_label("orphan_process_drain_unverified")
             if run["status"] == "cancelled" or (not passed and code_norm == "task_cancelled"):
                 disp_status = "cancelled"
@@ -2426,26 +2475,53 @@ class TeamUpStore(StoreTelemetryMixin):
                 disp_status = "passed" if passed else "failed"
 
             proc_meta_upd = disp["proc_meta_json"]
-            if code_norm == "orphan_process_drain_unverified" or existing_held:
+            if verified_clear_now:
                 existing_meta = _json_loads(disp["proc_meta_json"], {})
                 if not isinstance(existing_meta, dict):
                     existing_meta = {}
-                held_meta = {**existing_meta, "drainHeld": True}
-                if held_meta.get("state") == "drained":
-                    held_meta["state"] = "running"
-                proc_meta_upd = _json_dumps(held_meta)
+                cleared_meta = {
+                    **existing_meta,
+                    "state": "drained",
+                    "drainHeld": False,
+                    "procDrainUnverified": False,
+                    "identityConflict": False,
+                }
+                proc_meta_upd = _json_dumps(cleared_meta)
+                conn.execute(
+                    "UPDATE dispatches SET status = ?, exit_code = ?, session_id = ?, actual_model = ?, "
+                    "commit_sha = ?, summary = ?, reason_code = ?, reason_zh = ?, verify_failure_json = ?, "
+                    "stats_json = ?, pid = NULL, pgid = NULL, proc_meta_json = ?, ended_at = ? WHERE dispatch_id = ?",
+                    (
+                        disp_status, exit_code, session_id or None, actual_model or None,
+                        commit_sha or None, summary or None, code_norm, zh_norm,
+                        _json_dumps(verify_failure) if verify_failure else None,
+                        _json_dumps(stats) if stats else None, proc_meta_upd, now, dispatch_id,
+                    ),
+                )
+            else:
+                if code_norm == "orphan_process_drain_unverified" or existing_held:
+                    existing_meta = _json_loads(disp["proc_meta_json"], {})
+                    if not isinstance(existing_meta, dict):
+                        existing_meta = {}
+                    if isinstance(proc_meta, dict) and proc_meta:
+                        held_meta = self._merge_hold_meta(existing_meta, proc_meta)
+                    else:
+                        held_meta = {**existing_meta, "drainHeld": True}
+                        if held_meta.get("state") == "drained":
+                            held_meta["state"] = "running"
+                    proc_meta_upd = _json_dumps(held_meta)
 
-            conn.execute(
-                "UPDATE dispatches SET status = ?, exit_code = ?, session_id = ?, actual_model = ?, "
-                "commit_sha = ?, summary = ?, reason_code = ?, reason_zh = ?, verify_failure_json = ?, "
-                "stats_json = ?, proc_meta_json = ?, ended_at = ? WHERE dispatch_id = ?",
-                (
-                    disp_status, exit_code, session_id or None, actual_model or None,
-                    commit_sha or None, summary or None, code_norm, zh_norm,
-                    _json_dumps(verify_failure) if verify_failure else None,
-                    _json_dumps(stats) if stats else None, proc_meta_upd, now, dispatch_id,
-                ),
-            )
+                conn.execute(
+                    "UPDATE dispatches SET status = ?, exit_code = ?, session_id = ?, actual_model = ?, "
+                    "commit_sha = ?, summary = ?, reason_code = ?, reason_zh = ?, verify_failure_json = ?, "
+                    "stats_json = ?, proc_meta_json = ?, ended_at = ? WHERE dispatch_id = ?",
+                    (
+                        disp_status, exit_code, session_id or None, actual_model or None,
+                        commit_sha or None, summary or None, code_norm, zh_norm,
+                        _json_dumps(verify_failure) if verify_failure else None,
+                        _json_dumps(stats) if stats else None, proc_meta_upd, now, dispatch_id,
+                    ),
+                )
 
             # Only advance task state if this dispatch is still the active dispatch
             if task["active_dispatch_id"] == dispatch_id:
@@ -2793,24 +2869,74 @@ class TeamUpStore(StoreTelemetryMixin):
         return out
 
     @staticmethod
+    def _identity_matches_for_merge(existing_meta: dict[str, Any], incoming_meta: dict[str, Any]) -> bool:
+        """True iff incoming metadata belongs to the same execution token & container identity.
+
+        Identity-less flag updates (no runToken, containerName, pid, pgid, startTicks) are allowed
+        as non-conflicting updates; any asymmetric or mismatched identity fails closed.
+        """
+        ex_tok = str(existing_meta.get("runToken") or "").strip()
+        in_tok = str(incoming_meta.get("runToken") or "").strip()
+        ex_cn = str(existing_meta.get("containerName") or "").strip()
+        in_cn = str(incoming_meta.get("containerName") or "").strip()
+        ex_has_proc = any(existing_meta.get(k) not in (None, "") for k in ("pid", "pgid", "startTicks"))
+        in_has_proc = any(incoming_meta.get(k) not in (None, "") for k in ("pid", "pgid", "startTicks"))
+        in_has_id = bool(in_tok or in_cn or in_has_proc)
+        if not in_has_id:
+            return True
+        if ex_tok and in_tok:
+            if ex_tok != in_tok:
+                return False
+        elif ex_tok and (in_cn or in_has_proc):
+            return False
+        elif in_tok and (ex_cn or ex_has_proc or existing_meta.get("isolated") is True):
+            return False
+        if ex_cn and in_cn:
+            if ex_cn != in_cn:
+                return False
+        elif ex_cn and (in_tok or in_has_proc):
+            return False
+        elif in_cn and (ex_tok or ex_has_proc):
+            return False
+        if ex_has_proc and in_has_proc:
+            for k in ("pid", "pgid", "startTicks"):
+                ev = existing_meta.get(k)
+                iv = incoming_meta.get(k)
+                if ev not in (None, "") and iv not in (None, "") and str(ev) != str(iv):
+                    return False
+        return True
+
+    @staticmethod
     def _merge_hold_meta(existing_meta: dict[str, Any], incoming_meta: dict[str, Any]) -> dict[str, Any]:
         """Monotonically merge hold metadata while freezing the first container/process identity."""
         merged = dict(existing_meta)
+        same_gen = TeamUpStore._identity_matches_for_merge(existing_meta, incoming_meta)
         frozen_keys = ("containerName", "workspace", "runToken", "isolated", "phase", "checkName", "pid", "pgid", "sid", "startTicks")
-        for k, v in incoming_meta.items():
-            if k in frozen_keys and k in merged and merged.get(k) not in (None, ""):
-                continue
-            if k == "state" and merged.get("state") == "cleanup_pending":
-                continue
-            if k == "procDrainUnverified":
-                merged[k] = bool(merged.get(k) is True or v is True)
-                continue
-            merged[k] = v
+        if same_gen:
+            for k, v in incoming_meta.items():
+                if k in frozen_keys and k in merged and merged.get(k) not in (None, ""):
+                    continue
+                if k == "state" and merged.get("state") == "cleanup_pending":
+                    continue
+                if k == "procDrainUnverified":
+                    merged[k] = bool(merged.get(k) is True or v is True)
+                    continue
+                if k == "identityConflict":
+                    merged[k] = bool(merged.get(k) is True or v is True)
+                    continue
+                merged[k] = v
+        else:
+            # Cross-generation conflict: never splice PID/PGID/container/token identity from another run.
+            merged["identityConflict"] = True
+            if incoming_meta.get("state") == "cleanup_pending" and merged.get("state") != "cleanup_pending":
+                merged["state"] = "cleanup_pending"
         merged["drainHeld"] = True
         if merged.get("state") == "drained":
             merged["state"] = "running"
         if existing_meta.get("procDrainUnverified") is True or incoming_meta.get("procDrainUnverified") is True:
             merged["procDrainUnverified"] = True
+        if existing_meta.get("identityConflict") is True:
+            merged["identityConflict"] = True
         return merged
 
     @staticmethod
@@ -2826,6 +2952,7 @@ class TeamUpStore(StoreTelemetryMixin):
             meta.get("drainHeld") is True
             or str(meta.get("state") or "") == "cleanup_pending"
             or meta.get("procDrainUnverified") is True
+            or meta.get("identityConflict") is True
         ):
             return True
         if str(row["reason_code"] or "") == "orphan_process_drain_unverified":
@@ -2847,6 +2974,7 @@ class TeamUpStore(StoreTelemetryMixin):
             "   OR proc_meta_json LIKE '%\"drainHeld\":true%' "
             "   OR proc_meta_json LIKE '%\"state\":\"cleanup_pending\"%' "
             "   OR proc_meta_json LIKE '%\"procDrainUnverified\":true%' "
+            "   OR proc_meta_json LIKE '%\"identityConflict\":true%' "
             "   OR (status = 'cancelled' AND (pid IS NOT NULL OR pgid IS NOT NULL))"
         ).fetchall()
         held_cards: set[tuple[str, str]] = set()
@@ -2868,6 +2996,8 @@ class TeamUpStore(StoreTelemetryMixin):
         return (
             str(meta.get("state") or "") == "drained"
             and not meta.get("drainHeld")
+            and not meta.get("procDrainUnverified")
+            and not meta.get("identityConflict")
             and row["pid"] is None
             and row["pgid"] is None
         )
@@ -2879,7 +3009,8 @@ class TeamUpStore(StoreTelemetryMixin):
             "AND (reason_code = 'orphan_process_drain_unverified' "
             "OR proc_meta_json LIKE '%\"drainHeld\":true%' "
             "OR proc_meta_json LIKE '%\"state\":\"cleanup_pending\"%' "
-            "OR proc_meta_json LIKE '%\"procDrainUnverified\":true%')",
+            "OR proc_meta_json LIKE '%\"procDrainUnverified\":true%' "
+            "OR proc_meta_json LIKE '%\"identityConflict\":true%')",
             (run_id, card_id),
         ).fetchall()
         return any(self._is_dispatch_drain_held(r) for r in rows)
@@ -2905,7 +3036,8 @@ class TeamUpStore(StoreTelemetryMixin):
             f"AND (reason_code = 'orphan_process_drain_unverified' "
             f"OR proc_meta_json LIKE '%\"drainHeld\":true%' "
             f"OR proc_meta_json LIKE '%\"state\":\"cleanup_pending\"%' "
-            f"OR proc_meta_json LIKE '%\"procDrainUnverified\":true%')",
+            f"OR proc_meta_json LIKE '%\"procDrainUnverified\":true%' "
+            f"OR proc_meta_json LIKE '%\"identityConflict\":true%')",
             [run_id, *cids],
         ).fetchall()
         for r in rows:
@@ -2934,7 +3066,7 @@ class TeamUpStore(StoreTelemetryMixin):
                 )
             conn.execute(
                 "UPDATE dispatches SET pid = NULL, pgid = NULL, proc_meta_json = ? WHERE dispatch_id = ?",
-                (_json_dumps({**meta, "state": "drained", "drainHeld": False, "procDrainUnverified": False}), r["dispatch_id"]),
+                (_json_dumps({**meta, "state": "drained", "drainHeld": False, "procDrainUnverified": False, "identityConflict": False}), r["dispatch_id"]),
             )
 
     def _cancel_active_dispatch_locked(
@@ -3096,7 +3228,7 @@ class TeamUpStore(StoreTelemetryMixin):
                     if drained:
                         conn.execute(
                             "UPDATE dispatches SET pid = NULL, pgid = NULL, proc_meta_json = ? WHERE dispatch_id = ?",
-                            (_json_dumps({**meta, "state": "drained", "drainHeld": False, "procDrainUnverified": False}), did),
+                            (_json_dumps({**meta, "state": "drained", "drainHeld": False, "procDrainUnverified": False, "identityConflict": False}), did),
                         )
                         verified_clean = True
                         break
@@ -3159,7 +3291,8 @@ class TeamUpStore(StoreTelemetryMixin):
                 "   OR d.reason_code = 'orphan_process_drain_unverified' "
                 "   OR d.proc_meta_json LIKE '%\"drainHeld\":true%' "
                 "   OR d.proc_meta_json LIKE '%\"state\":\"cleanup_pending\"%' "
-                "   OR d.proc_meta_json LIKE '%\"procDrainUnverified\":true%'"
+                "   OR d.proc_meta_json LIKE '%\"procDrainUnverified\":true%' "
+                "   OR d.proc_meta_json LIKE '%\"identityConflict\":true%'"
             ).fetchall()
         recovered = 0
         orphan_pids: list[int] = []
@@ -3204,7 +3337,7 @@ class TeamUpStore(StoreTelemetryMixin):
                                     cur_meta = {}
                                 conn.execute(
                                     "UPDATE dispatches SET pid = NULL, pgid = NULL, proc_meta_json = ? WHERE dispatch_id = ?",
-                                    (_json_dumps({**cur_meta, "state": "drained", "drainHeld": False, "procDrainUnverified": False}), row["dispatch_id"]),
+                                    (_json_dumps({**cur_meta, "state": "drained", "drainHeld": False, "procDrainUnverified": False, "identityConflict": False}), row["dispatch_id"]),
                                 )
                                 cleared_ok = True
                         if cleared_ok:
@@ -3228,7 +3361,21 @@ class TeamUpStore(StoreTelemetryMixin):
                     continue
                 if pid and (is_pid_alive is None or is_pid_alive(pid)):
                     orphan_pids.append(pid)
-            self.finish_dispatch(row["dispatch_id"], passed=False, reason_code="headless_runner_interrupted")
+            if drain_orphan is not None:
+                self.finish_dispatch(
+                    row["dispatch_id"],
+                    passed=False,
+                    reason_code="headless_runner_interrupted",
+                    _verified_drain_cas=(row["status"], row["pid"], row["pgid"], row["proc_meta_json"]),
+                )
+                if (
+                    not self.is_dispatch_drain_held(str(row["dispatch_id"]))
+                    and row["task_ref"]
+                    and str(row["task_ref"]) not in cleared_task_refs
+                ):
+                    cleared_task_refs.append(str(row["task_ref"]))
+            else:
+                self.finish_dispatch(row["dispatch_id"], passed=False, reason_code="headless_runner_interrupted")
             recovered += 1
         if runtime is not None:
             # Also catch terminal non-held worktrees whose drain was confirmed & persisted right before

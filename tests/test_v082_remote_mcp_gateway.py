@@ -2311,7 +2311,7 @@ class RemoteMcpR3CodexRegressionTests(unittest.TestCase):
                     "runToken": "tok-2",
                 },
             )
-            # Second hold filling missing PID/PGID MUST persist columns while preserving first container identity.
+            # Cross-generation hold (tok-3 / container C) MUST NOT splice PID/PGID into tok-1 / container A!
             harness.app.store.mark_dispatch_runtime(
                 did,
                 pid=98765,
@@ -2335,12 +2335,563 @@ class RemoteMcpR3CodexRegressionTests(unittest.TestCase):
             self.assertTrue(m["isolated"])
             self.assertTrue(m["drainHeld"])
             self.assertTrue(m["procDrainUnverified"])
-            self.assertEqual(r["pid"], 98765)
-            self.assertEqual(r["pgid"], 98765)
+            self.assertTrue(m["identityConflict"])
+            self.assertIsNone(r["pid"])
+            self.assertIsNone(r["pgid"])
 
             # Incomplete cleanup_pending (no isolated/containerName) MUST fail closed.
             drained_inc, _ = drain_orphaned_dispatch_process({"pid": None, "pgid": None, "procMeta": {"state": "cleanup_pending"}})
             self.assertFalse(drained_inc)
+
+
+class RemoteMcpR4CodexRegressionTests(unittest.TestCase):
+    @staticmethod
+    def _dispatch_row(harness: _Harness, dispatch_id: str):
+        with harness.app.store._read() as conn:
+            return conn.execute("SELECT * FROM dispatches WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+
+    def test_r4_p1_1_pending_meta_survives_mark_runtime_oserror_across_submit_manual_and_scheduler(self) -> None:
+        import shutil
+        from unittest import mock
+
+        from teamupd.adapters.base import HostCliInfo
+        from teamupd.scheduler import drain_orphaned_dispatch_process
+        from teamupd.store import StoreError
+        from teamupd.workers import WorkerRunOutcome
+        from trisession.headless_job import HeadlessProcessResult, JobDrainUnverified
+
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+
+        for entry_mode in ("submit", "manual_verify", "scheduler"):
+            kept_snap: Path | None = None
+            fake_clis = {"codex": HostCliInfo(role="codex", configured=True, exe="fake", status="ready", version="local")}
+            with self.subTest(entry_mode=entry_mode), _Harness(clis=fake_clis) as harness:
+                (harness.repo / "src").mkdir(exist_ok=True)
+                (harness.repo / "src" / "r4p11.py").write_text("x = 1\n", encoding="utf-8")
+                harness.base_commit = _git_commit_repo(harness.repo, "seed r4p11.py", "src/r4p11.py")
+
+                if entry_mode == "scheduler":
+                    harness.create_run(
+                        role="codex",
+                        artifact_type="code",
+                        paths=["src/r4p11.py"],
+                        verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+                    )
+                    job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+                    did = job["dispatchId"]
+                    job["isolatedVerifyRequired"] = True
+                    harness.app.scheduler._worker_runner = lambda _cli, workspace, **_kw: (
+                        (Path(workspace) / "src" / "r4p11.py").write_text("x = 2\n", encoding="utf-8"),
+                        WorkerRunOutcome(completed=True, exit_code=0, elapsed_sec=1.0, summary="done", session_id="s-1", actual_model="gpt-5"),
+                    )[1]
+                else:
+                    harness.create_run(
+                        role="geminiweb",
+                        artifact_type="code",
+                        paths=["src/r4p11.py"],
+                        verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+                    )
+                    cl = harness.app.mcp_leases.claim_next("geminiweb")
+                    did = cl["card"]["dispatchId"]
+                    harness.app.mcp_leases.edit_workspace_file(did, role="geminiweb", path="src/r4p11.py", mode="write", content="x = 2\n")
+
+                real_mark = harness.app.store.mark_dispatch_runtime
+
+                def _fail_cleanup_pending(dispatch_id, *args, **kwargs):
+                    pm = kwargs.get("proc_meta")
+                    if isinstance(pm, dict) and pm.get("state") == "cleanup_pending":
+                        raise OSError("simulated SQLite disk failure on cleanup_pending")
+                    return real_mark(dispatch_id, *args, **kwargs)
+
+                def _run_pid_then_drain_err(_argv, _cwd, on_progress=None, **_kw):
+                    if on_progress is not None:
+                        on_progress({"pid": 555001, "pgid": 555001, "runToken": "tok-r4p11"})
+                    raise JobDrainUnverified("simulated Job Object drain failure")
+
+                with (
+                    mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                    mock.patch("teamupd.docker_verify.run_headless_process", side_effect=_run_pid_then_drain_err),
+                    mock.patch("teamupd.docker_verify._force_remove_container", return_value=False),
+                    mock.patch.object(harness.app.store, "mark_dispatch_runtime", side_effect=_fail_cleanup_pending),
+                ):
+                    if entry_mode == "submit":
+                        res = harness.app.mcp_leases.submit(did, role="geminiweb", summary="p11", passed=True)
+                        self.assertFalse(res.get("accepted"))
+                        self.assertFalse(res.get("retryInPlace"))
+                        self.assertEqual(res.get("reasonCode"), "orphan_process_drain_unverified")
+                        self.assertTrue(res.get("settled"))
+                    elif entry_mode == "manual_verify":
+                        with self.assertRaises(StoreError) as ctx:
+                            harness.app.mcp_leases.run_workspace_verify(did, role="geminiweb")
+                        self.assertEqual(ctx.exception.status, 409)
+                        self.assertEqual(ctx.exception.code, "orphan_process_drain_unverified")
+                    else:
+                        harness.app.scheduler._execute_job(job, threading.Event())
+
+                row = self._dispatch_row(harness, did)
+                self.assertEqual(row["status"], "failed")
+                self.assertEqual(row["reason_code"], "orphan_process_drain_unverified")
+                self.assertTrue(harness.app.store._is_dispatch_drain_held(row))
+                meta = json.loads(row["proc_meta_json"])
+                self.assertEqual(meta["state"], "cleanup_pending")
+                self.assertTrue(meta["drainHeld"])
+                self.assertTrue(meta["procDrainUnverified"])
+                self.assertTrue(meta["containerName"])
+                kept_snap = Path(meta["workspace"])
+                self.assertTrue(kept_snap.is_dir())
+                try:
+                    # Restart recovery with container removed AND parent PID exited MUST stay locked!
+                    with (
+                        mock.patch("teamupd.docker_verify.cleanup_isolated_container", return_value=True),
+                        mock.patch("teamupd.scheduler._is_pid_alive", return_value=False),
+                    ):
+                        rec, _ = harness.app.store.recover_orphaned_dispatches(
+                            drain_orphan=drain_orphaned_dispatch_process,
+                        )
+                    self.assertEqual(rec, 0)
+                    row_after = self._dispatch_row(harness, did)
+                    self.assertTrue(harness.app.store._is_dispatch_drain_held(row_after))
+                    self.assertTrue(json.loads(row_after["proc_meta_json"])["procDrainUnverified"])
+                finally:
+                    if kept_snap is not None and kept_snap.exists():
+                        shutil.rmtree(kept_snap, ignore_errors=True)
+
+        # Contrast: clean exit (no JobDrainUnverified) + container removal failed + mark OSError
+        # persists cleanup_pending WITHOUT procDrainUnverified -> recovery unlocks cleanly on 1st pass!
+        kept_snap_c: Path | None = None
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "r4p11c.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r4p11c.py", "src/r4p11c.py")
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/r4p11c.py"],
+                verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+            )
+            cl = harness.app.mcp_leases.claim_next("geminiweb")
+            did = cl["card"]["dispatchId"]
+            harness.app.mcp_leases.edit_workspace_file(did, role="geminiweb", path="src/r4p11c.py", mode="write", content="x = 2\n")
+            real_mark = harness.app.store.mark_dispatch_runtime
+
+            def _fail_cp(dispatch_id, *args, **kwargs):
+                pm = kwargs.get("proc_meta")
+                if isinstance(pm, dict) and pm.get("state") == "cleanup_pending":
+                    raise OSError("transient cleanup_pending write failure")
+                return real_mark(dispatch_id, *args, **kwargs)
+
+            with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch("teamupd.docker_verify.run_headless_process", return_value=HeadlessProcessResult("exited", 0, b"ok\n", b"")),
+                mock.patch("teamupd.docker_verify._force_remove_container", return_value=False),
+                mock.patch.object(harness.app.store, "mark_dispatch_runtime", side_effect=_fail_cp),
+            ):
+                res = harness.app.mcp_leases.submit(did, role="geminiweb", summary="clean exit fail rm", passed=True)
+            self.assertEqual(res.get("reasonCode"), "orphan_process_drain_unverified")
+            row_c = self._dispatch_row(harness, did)
+            meta_c = json.loads(row_c["proc_meta_json"])
+            self.assertEqual(meta_c["state"], "cleanup_pending")
+            self.assertFalse(bool(meta_c.get("procDrainUnverified")))
+            kept_snap_c = Path(meta_c["workspace"])
+            self.assertTrue(kept_snap_c.is_dir())
+            try:
+                with mock.patch("teamupd.docker_verify.cleanup_isolated_container", return_value=True):
+                    rec_c, _ = harness.app.store.recover_orphaned_dispatches(
+                        drain_orphan=drain_orphaned_dispatch_process,
+                    )
+                self.assertEqual(rec_c, 1)
+                self.assertFalse(harness.app.store._is_dispatch_drain_held(self._dispatch_row(harness, did)))
+                self.assertFalse(kept_snap_c.exists())
+            finally:
+                if kept_snap_c is not None and kept_snap_c.exists():
+                    shutil.rmtree(kept_snap_c, ignore_errors=True)
+
+    def test_r4_p1_2_cross_gen_pid_rejected_and_windows_zero_terminate_on_unverified_or_recycled(self) -> None:
+        from unittest import mock
+
+        from teamupd import scheduler as sched_mod
+
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "r4p12.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r4p12.py", "src/r4p12.py")
+            harness.create_run(role="codex", artifact_type="code", paths=["src/r4p12.py"])
+            job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did = job["dispatchId"]
+
+            harness.app.store.mark_dispatch_runtime(
+                did,
+                proc_meta={
+                    "state": "cleanup_pending",
+                    "drainHeld": True,
+                    "isolated": True,
+                    "containerName": "teamup-verify-aaaa1111aaaa1111",
+                    "runToken": "tok-a",
+                    "workspace": "WA",
+                },
+            )
+            # Cross-generation write (tok-b / container B / PID 123456789) MUST be rejected & set identityConflict.
+            harness.app.store.mark_dispatch_runtime(
+                did,
+                pid=123456789,
+                pgid=123456789,
+                proc_meta={
+                    "state": "cleanup_pending",
+                    "drainHeld": True,
+                    "isolated": True,
+                    "containerName": "teamup-verify-bbbb2222bbbb2222",
+                    "runToken": "tok-b",
+                },
+            )
+            r_conf = self._dispatch_row(harness, did)
+            m_conf = json.loads(r_conf["proc_meta_json"])
+            self.assertIsNone(r_conf["pid"])
+            self.assertIsNone(r_conf["pgid"])
+            self.assertEqual(m_conf["runToken"], "tok-a")
+            self.assertEqual(m_conf["containerName"], "teamup-verify-aaaa1111aaaa1111")
+            self.assertTrue(m_conf["identityConflict"])
+
+            # Same-generation backfill on a fresh dispatch DOES populate missing PID/PGID/startTicks.
+            (harness.repo / "src" / "r4p12s.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r4p12s.py", "src/r4p12s.py")
+            harness.create_run(role="codex", artifact_type="code", paths=["src/r4p12s.py"])
+            job2 = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did2 = job2["dispatchId"]
+            harness.app.store.mark_dispatch_runtime(
+                did2,
+                proc_meta={
+                    "state": "cleanup_pending",
+                    "drainHeld": True,
+                    "isolated": True,
+                    "containerName": "teamup-verify-dddd4444dddd4444",
+                    "runToken": "tok-same",
+                    "workspace": "WS",
+                },
+            )
+            harness.app.store.mark_dispatch_runtime(
+                did2,
+                pid=44444,
+                pgid=44444,
+                proc_meta={
+                    "state": "cleanup_pending",
+                    "drainHeld": True,
+                    "isolated": True,
+                    "containerName": "teamup-verify-dddd4444dddd4444",
+                    "runToken": "tok-same",
+                    "startTicks": 99001122,
+                },
+            )
+            r_same = self._dispatch_row(harness, did2)
+            m_same = json.loads(r_same["proc_meta_json"])
+            self.assertEqual(r_same["pid"], 44444)
+            self.assertEqual(r_same["pgid"], 44444)
+            self.assertEqual(m_same["startTicks"], 99001122)
+            self.assertFalse(bool(m_same.get("identityConflict")))
+
+        # Windows PID termination guard checks (0 terminate_pids calls on conflict/procDrainUnverified/unknown/recycled).
+        valid_cn = "teamup-verify-12345678"
+        for label, meta, actual_ticks, expect_drained, expect_kills in (
+            ("identity_conflict", {"state": "cleanup_pending", "identityConflict": True, "isolated": True, "containerName": valid_cn, "startTicks": 100}, 100, False, 0),
+            ("proc_drain_unverified", {"state": "cleanup_pending", "procDrainUnverified": True, "isolated": True, "containerName": valid_cn, "startTicks": 100}, 100, False, 0),
+            ("missing_start_ticks", {"state": "running", "isolated": True, "containerName": valid_cn}, 100, False, 0),
+            ("recycled_pid", {"state": "running", "isolated": True, "containerName": valid_cn, "startTicks": 100}, 200, False, 0),
+            ("verified_owned", {"state": "running", "isolated": True, "containerName": valid_cn, "startTicks": 100}, 100, True, 1),
+        ):
+            with self.subTest(win_case=label):
+                with (
+                    mock.patch.object(sched_mod.os, "name", "nt"),
+                    mock.patch("teamupd.docker_verify.cleanup_isolated_container", return_value=True),
+                    mock.patch.object(sched_mod, "_is_pid_alive", return_value=True),
+                    mock.patch.object(sched_mod, "_read_windows_start_ticks", return_value=actual_ticks),
+                    mock.patch.object(sched_mod, "terminate_pids", return_value=True) as mock_term,
+                ):
+                    ok, killed = sched_mod.drain_orphaned_dispatch_process({"pid": 123456789, "pgid": 123456789, "procMeta": meta})
+                self.assertEqual(ok, expect_drained)
+                self.assertEqual(mock_term.call_count, expect_kills)
+                if expect_kills == 0:
+                    self.assertEqual(killed, [])
+                else:
+                    self.assertEqual(killed, [123456789])
+
+    def test_r4_p1_3_invalid_container_name_fails_closed(self) -> None:
+        from unittest import mock
+
+        from teamupd import docker_verify
+        from teamupd.scheduler import drain_orphaned_dispatch_process
+
+        for bad_name in ("", "   ", "teamup-verify-bad", " teamup-verify-12345678 ", None):
+            with self.subTest(bad_name=repr(bad_name)):
+                with mock.patch("teamupd.docker_verify.subprocess.run") as mock_run:
+                    self.assertFalse(docker_verify.cleanup_isolated_container(bad_name))  # type: ignore[arg-type]
+                    drained, killed = drain_orphaned_dispatch_process({
+                        "pid": None,
+                        "pgid": None,
+                        "procMeta": {
+                            "state": "cleanup_pending",
+                            "drainHeld": True,
+                            "isolated": True,
+                            "containerName": bad_name,
+                        },
+                    })
+                    self.assertFalse(drained)
+                    self.assertEqual(killed, [])
+                    mock_run.assert_not_called()
+
+        # Valid name fails when rm/inspect fails, succeeds only when inspect confirms absent.
+        valid_name = "teamup-verify-12345678"
+        fail_proc = subprocess.CompletedProcess([], 1, stdout="", stderr="Cannot connect to Docker daemon")
+        absent_proc = subprocess.CompletedProcess([], 1, stdout="", stderr=f"Error response from daemon: No such object: {valid_name}")
+        with mock.patch("teamupd.docker_verify.resolve_docker_exe", return_value="docker"):
+            with mock.patch("teamupd.docker_verify.subprocess.run", return_value=fail_proc):
+                self.assertFalse(docker_verify.cleanup_isolated_container(valid_name))
+            with mock.patch("teamupd.docker_verify.subprocess.run", side_effect=[absent_proc, absent_proc]):
+                self.assertTrue(docker_verify.cleanup_isolated_container(valid_name))
+
+    def test_r4_p2_1_crash_before_settlement_active_held_row_unlocks_on_first_recovery(self) -> None:
+        from unittest import mock
+
+        from teamupd.scheduler import drain_orphaned_dispatch_process
+
+        for active_status in ("running", "verifying"):
+            with self.subTest(active_status=active_status), _Harness() as harness:
+                (harness.repo / "src").mkdir(exist_ok=True)
+                (harness.repo / "src" / "r4p21.py").write_text("x = 1\n", encoding="utf-8")
+                harness.base_commit = _git_commit_repo(harness.repo, "seed r4p21.py", "src/r4p21.py")
+                harness.create_run(role="codex", artifact_type="code", paths=["src/r4p21.py"])
+                job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+                did = job["dispatchId"]
+                snap = Path(tempfile.mkdtemp(prefix="teamup-iso-snap-"))
+                try:
+                    cname = "teamup-verify-feedface12345678"
+                    harness.app.store.mark_dispatch_runtime(
+                        did,
+                        status=active_status,
+                        proc_meta={
+                            "state": "cleanup_pending",
+                            "drainHeld": True,
+                            "isolated": True,
+                            "containerName": cname,
+                            "runToken": "tok-p21",
+                            "workspace": str(snap),
+                        },
+                    )
+                    cleanup_calls = {"n": 0}
+
+                    def _fake_cleanup(name: str) -> bool:
+                        cleanup_calls["n"] += 1
+                        return name == cname
+
+                    with mock.patch("teamupd.docker_verify.cleanup_isolated_container", side_effect=_fake_cleanup):
+                        rec1, _ = harness.app.store.recover_orphaned_dispatches(
+                            drain_orphan=drain_orphaned_dispatch_process,
+                        )
+                        rec2, _ = harness.app.store.recover_orphaned_dispatches(
+                            drain_orphan=drain_orphaned_dispatch_process,
+                        )
+                    self.assertEqual(rec1, 1)
+                    self.assertEqual(rec2, 0)
+                    self.assertEqual(cleanup_calls["n"], 1)
+                    self.assertFalse(snap.exists())
+                    row_done = self._dispatch_row(harness, did)
+                    self.assertEqual(row_done["status"], "failed")
+                    self.assertEqual(row_done["reason_code"], "headless_runner_interrupted")
+                    self.assertFalse(harness.app.store._is_dispatch_drain_held(row_done))
+                    meta_done = json.loads(row_done["proc_meta_json"])
+                    self.assertEqual(meta_done["state"], "drained")
+                    self.assertFalse(meta_done["drainHeld"])
+                    self.assertFalse(meta_done["procDrainUnverified"])
+                    self.assertFalse(meta_done["identityConflict"])
+                finally:
+                    if snap.exists():
+                        import shutil
+
+                        shutil.rmtree(snap, ignore_errors=True)
+
+        # Contrast: CAS mismatch during probe refuses to unlock and keeps hold locked!
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "r4p21cas.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r4p21cas.py", "src/r4p21cas.py")
+            harness.create_run(role="codex", artifact_type="code", paths=["src/r4p21cas.py"])
+            job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did = job["dispatchId"]
+            harness.app.store.mark_dispatch_runtime(
+                did,
+                status="running",
+                proc_meta={
+                    "state": "cleanup_pending",
+                    "drainHeld": True,
+                    "isolated": True,
+                    "containerName": "teamup-verify-0011223344556677",
+                    "runToken": "tok-cas",
+                },
+            )
+
+            def _mutate_during_probe(_item: dict) -> tuple[bool, list[int]]:
+                harness.app.store.mark_dispatch_runtime(
+                    did,
+                    proc_meta={
+                        "state": "cleanup_pending",
+                        "drainHeld": True,
+                        "procDrainUnverified": True,
+                        "isolated": True,
+                        "containerName": "teamup-verify-0011223344556677",
+                        "runToken": "tok-cas",
+                    },
+                )
+                return True, []
+
+            harness.app.store.recover_orphaned_dispatches(drain_orphan=_mutate_during_probe)
+            row_cas = self._dispatch_row(harness, did)
+            self.assertEqual(row_cas["reason_code"], "orphan_process_drain_unverified")
+            self.assertTrue(harness.app.store._is_dispatch_drain_held(row_cas))
+            self.assertTrue(json.loads(row_cas["proc_meta_json"])["procDrainUnverified"])
+
+    def test_r5_adversarial_identity_and_win32_regressions(self) -> None:
+        from unittest import mock
+
+        from teamupd import docker_verify, scheduler as sched_mod
+        from trisession.headless_job import JobLaunchUnstarted
+
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "r5adv.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r5adv.py", "src/r5adv.py")
+            harness.create_run(role="codex", artifact_type="code", paths=["src/r5adv.py"])
+            job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did = job["dispatchId"]
+
+            # 1) Identity-less hold fallback MUST NOT falsely stamp identityConflict=True.
+            harness.app.store.mark_dispatch_runtime(
+                did,
+                proc_meta={
+                    "state": "launching",
+                    "runToken": "tok-r5",
+                    "isolated": True,
+                    "containerName": "teamup-verify-1234567890abcdef",
+                },
+            )
+            harness.app.store.finish_dispatch(
+                did,
+                passed=False,
+                reason_code="orphan_process_drain_unverified",
+                proc_meta={"procDrainUnverified": True, "drainHeld": True},
+            )
+            m1 = json.loads(self._dispatch_row(harness, did)["proc_meta_json"])
+            self.assertTrue(m1["procDrainUnverified"])
+            self.assertTrue(m1["drainHeld"])
+            self.assertFalse(bool(m1.get("identityConflict")))
+
+            # 2) Cancelled drain-held row receiving late status-only mark_dispatch_runtime (no proc_meta)
+            # MUST NOT stamp identityConflict=True.
+            (harness.repo / "src" / "r5adv2.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r5adv2.py", "src/r5adv2.py")
+            harness.create_run(role="codex", artifact_type="code", paths=["src/r5adv2.py"])
+            job2 = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did2 = job2["dispatchId"]
+            with harness.app.store._tx() as (conn, _):
+                conn.execute("UPDATE dispatches SET status = 'cancelled' WHERE dispatch_id = ?", (did2,))
+            harness.app.store.mark_dispatch_runtime(
+                did2,
+                proc_meta={
+                    "state": "running",
+                    "drainHeld": True,
+                    "runToken": "tok-c",
+                    "isolated": True,
+                    "containerName": "teamup-verify-abcdef0123456789",
+                },
+            )
+            harness.app.store.mark_dispatch_runtime(did2, status="verifying")
+            m2 = json.loads(self._dispatch_row(harness, did2)["proc_meta_json"])
+            self.assertFalse(bool(m2.get("identityConflict")))
+
+            # 3) Asymmetric merge: existing {pid, startTicks} without runToken + incoming {runToken, containerName}
+            # MUST fail closed with identityConflict=True (never splice gen-B token onto gen-A pid).
+            (harness.repo / "src" / "r5adv3.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r5adv3.py", "src/r5adv3.py")
+            harness.create_run(role="codex", artifact_type="code", paths=["src/r5adv3.py"])
+            job3 = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did3 = job3["dispatchId"]
+            harness.app.store.mark_dispatch_runtime(
+                did3,
+                pid=1111,
+                pgid=1111,
+                proc_meta={"state": "running", "pid": 1111, "pgid": 1111, "startTicks": 999},
+            )
+            harness.app.store.mark_dispatch_runtime(
+                did3,
+                pid=2222,
+                pgid=2222,
+                proc_meta={
+                    "state": "cleanup_pending",
+                    "drainHeld": True,
+                    "runToken": "tok-b",
+                    "containerName": "teamup-verify-bbbbbbbb",
+                    "isolated": True,
+                },
+            )
+            r3 = self._dispatch_row(harness, did3)
+            m3 = json.loads(r3["proc_meta_json"])
+            self.assertEqual(r3["pid"], 1111)
+            self.assertTrue(m3["identityConflict"])
+            self.assertNotIn("runToken", m3)
+            self.assertNotIn("containerName", m3)
+
+        # 4) docker_verify drained callback on JobLaunchUnstarted includes containerName so store accepts it.
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+        seen_metas: list[dict] = []
+        with tempfile.TemporaryDirectory() as td:
+            wt = Path(td) / "wt"
+            wt.mkdir()
+            (wt / "a.py").write_text("x = 1\n", encoding="utf-8")
+            with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch("teamupd.docker_verify.run_headless_process", side_effect=JobLaunchUnstarted("enoent")),
+            ):
+                res_u = docker_verify.run_isolated_docker_verification(
+                    wt, [{"name": "c", "argv": ["python", "-c", "1"]}], [], on_proc_meta=seen_metas.append,
+                )
+        self.assertEqual(res_u.reason_code, "isolated_verify_unavailable")
+        self.assertEqual(seen_metas[-1]["state"], "drained")
+        self.assertEqual(seen_metas[-1]["containerName"], seen_metas[0]["containerName"])
+
+        # 5) Windows: pid=None with pgid set fails closed; isolated=True + drained missing containerName returns (False, [pid]).
+        with mock.patch.object(sched_mod.os, "name", "nt"):
+            self.assertEqual(
+                sched_mod.drain_orphaned_dispatch_process({"pid": None, "pgid": 12345, "procMeta": {"state": "running"}}),
+                (False, []),
+            )
+            with (
+                mock.patch.object(sched_mod, "_is_pid_alive", return_value=True),
+                mock.patch.object(sched_mod, "_read_windows_start_ticks", return_value=777),
+                mock.patch.object(sched_mod, "terminate_pids", return_value=True),
+            ):
+                ok_miss, killed_miss = sched_mod.drain_orphaned_dispatch_process({
+                    "pid": 88888,
+                    "pgid": 88888,
+                    "procMeta": {"state": "drained", "isolated": True, "startTicks": 777},
+                })
+            self.assertFalse(ok_miss)
+            self.assertEqual(killed_miss, [88888])
+
+            # 6) Real _win_kernel32 ERROR_ACCESS_DENIED (5) returns alive=True; 64-bit HANDLE is never truncated.
+            fake_k32 = mock.Mock()
+            fake_k32.OpenProcess.return_value = 0
+            with (
+                mock.patch.object(sched_mod, "_win_kernel32", return_value=fake_k32),
+                mock.patch("ctypes.get_last_error", return_value=5),
+            ):
+                self.assertTrue(sched_mod._is_pid_alive(99999))
+            with (
+                mock.patch.object(sched_mod, "_win_kernel32", return_value=fake_k32),
+                mock.patch("ctypes.get_last_error", return_value=87),
+            ):
+                self.assertFalse(sched_mod._is_pid_alive(99999))
+
+            if os.name == "nt":
+                cur_ticks = sched_mod._read_windows_start_ticks(os.getpid())
+                self.assertIsInstance(cur_ticks, int)
+                self.assertGreater(cur_ticks, 0)
 
 
 if __name__ == "__main__":

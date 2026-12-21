@@ -36,6 +36,7 @@ REMOTE_ISOLATED_VERIFY_ROLES = frozenset(("geminiweb",))
 DEFAULT_DOCKER_VERIFY_IMAGE = "python:3.12-slim"
 
 _IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/:@-]{0,200}$")
+_CONTAINER_NAME_RE = re.compile(r"^teamup-verify-[a-f0-9]{8,32}$")
 _SNAP_MAX_FILES = 20_000
 _SNAP_MAX_SCANNED = 50_000
 _SNAP_MAX_BYTES = 256 * 1024 * 1024
@@ -390,10 +391,15 @@ def _inspect_says_absent(proc: subprocess.CompletedProcess[str] | subprocess.Com
     return ("no such object" in combined) or ("no such container" in combined)
 
 
+def is_valid_isolated_container_name(container_name: Any) -> bool:
+    """Strictly validate an isolated verification container name (no empty/whitespace/malformed values)."""
+    return isinstance(container_name, str) and bool(_CONTAINER_NAME_RE.fullmatch(container_name))
+
+
 def _force_remove_container(docker_exe: str, container_name: str, host_env: dict[str, str], *, timeout: float = 15.0) -> bool:
-    clean_name = str(container_name or "").strip()
-    if not clean_name or not re.fullmatch(r"teamup-verify-[a-f0-9]{8,32}", clean_name):
+    if not is_valid_isolated_container_name(container_name):
         return False
+    clean_name = container_name
     for attempt in range(2):
         try:
             subprocess.run(
@@ -427,13 +433,12 @@ def _force_remove_container(docker_exe: str, container_name: str, host_env: dict
 
 def cleanup_isolated_container(container_name: str, *, timeout: float = 15.0) -> bool:
     """Force-remove a named Team Up verification container and confirm it is gone."""
-    clean_name = str(container_name or "").strip()
-    if not clean_name or not re.fullmatch(r"teamup-verify-[a-f0-9]{8,32}", clean_name):
-        return True
+    if not is_valid_isolated_container_name(container_name):
+        return False
     docker_exe = resolve_docker_exe()
     if not docker_exe:
         return False
-    return _force_remove_container(docker_exe, clean_name, _minimal_host_docker_env(), timeout=timeout)
+    return _force_remove_container(docker_exe, container_name, _minimal_host_docker_env(), timeout=timeout)
 
 
 def run_isolated_docker_verification(
@@ -702,6 +707,15 @@ def run_isolated_docker_verification(
                 }
                 if info.get("startTicks") is not None:
                     meta_payload["startTicks"] = int(info["startTicks"])
+                elif os.name == "nt":
+                    try:
+                        from .scheduler import _read_windows_start_ticks
+
+                        win_ticks = _read_windows_start_ticks(pid_val)
+                        if win_ticks is not None:
+                            meta_payload["startTicks"] = int(win_ticks)
+                    except Exception:
+                        pass
                 try:
                     on_proc_meta(meta_payload)
                     verify_reported["done"] = True
@@ -714,6 +728,7 @@ def run_isolated_docker_verification(
             container_started = False
             container_unstarted_infra = False
             cleanup_ok = True
+            pending_meta_out: dict[str, Any] | None = None
             try:
                 container_started = True
                 res = run_headless_process(
@@ -737,6 +752,7 @@ def run_isolated_docker_verification(
                             "phase": "verify",
                             "checkName": name,
                             "isolated": True,
+                            "containerName": container_name,
                         })
                     except Exception:
                         pass
@@ -792,23 +808,26 @@ def run_isolated_docker_verification(
                         drain_unverified = (not cleanup_ok) or (drain_exc is not None)
                         if drain_unverified:
                             keep_snap_root = True
+                            pending_meta_out = {
+                                "state": "cleanup_pending",
+                                "drainHeld": True,
+                                "runToken": run_token,
+                                "workspace": str(snap_root),
+                                "phase": "verify",
+                                "checkName": name,
+                                "isolated": True,
+                                "containerName": container_name,
+                            }
+                            if drain_exc is not None:
+                                pending_meta_out["procDrainUnverified"] = True
                             if on_proc_meta is not None:
-                                pending_meta: dict[str, Any] = {
-                                    "state": "cleanup_pending",
-                                    "drainHeld": True,
-                                    "runToken": run_token,
-                                    "workspace": str(snap_root),
-                                    "phase": "verify",
-                                    "checkName": name,
-                                    "isolated": True,
-                                    "containerName": container_name,
-                                }
-                                if drain_exc is not None:
-                                    pending_meta["procDrainUnverified"] = True
-                                try:
-                                    on_proc_meta(pending_meta)
-                                except Exception:
-                                    pass
+                                for _pm_attempt in range(3):
+                                    try:
+                                        on_proc_meta(dict(pending_meta_out))
+                                        break
+                                    except Exception:
+                                        if _pm_attempt < 2:
+                                            time.sleep(0.05)
                         elif on_proc_meta is not None:
                             try:
                                 on_proc_meta({
@@ -818,18 +837,30 @@ def run_isolated_docker_verification(
                                     "phase": "verify",
                                     "checkName": name,
                                     "isolated": True,
+                                    "containerName": container_name,
                                 })
                             except Exception:
                                 pass
 
             if drain_exc is not None:
+                if pending_meta_out is not None:
+                    try:
+                        setattr(drain_exc, "pending_meta", dict(pending_meta_out))
+                    except Exception:
+                        pass
                 raise drain_exc
             if not cleanup_ok:
                 if run_exc is not None:
-                    raise JobDrainUnverified(
+                    drain_err = JobDrainUnverified(
                         f"unable to confirm removal of isolated container {container_name} "
                         f"after {type(run_exc).__name__}: {run_exc}"
-                    ) from run_exc
+                    )
+                    if pending_meta_out is not None:
+                        try:
+                            setattr(drain_err, "pending_meta", dict(pending_meta_out))
+                        except Exception:
+                            pass
+                    raise drain_err from run_exc
                 return VerifyResult(
                     ok=False,
                     passed_count=passed,
@@ -840,6 +871,7 @@ def run_isolated_docker_verification(
                         "exitCode": res.exit_code if (res is not None and res.status == "exited") else None,
                         "outputPreview": f"unable to confirm removal of isolated container {container_name}",
                     },
+                    pending_proc_meta=dict(pending_meta_out) if pending_meta_out is not None else None,
                 )
             if run_exc is not None:
                 raise run_exc

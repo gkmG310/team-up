@@ -238,6 +238,7 @@ class VerifyResult:
     total_count: int = 0
     reason_code: str = ""
     failure: dict[str, Any] | None = None
+    pending_proc_meta: dict[str, Any] | None = None
 
 
 class RuntimeAdapter(Protocol):

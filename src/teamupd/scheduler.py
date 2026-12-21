@@ -70,17 +70,43 @@ def _cap_diff_before_redaction(text: str, limit: int = 16384) -> str:
     return text
 
 
+def _win_kernel32():
+    """Return a private kernel32 WinDLL instance with explicit 64-bit-safe prototypes."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    k32.GetProcessTimes.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
 def _is_pid_alive(pid: int) -> bool:
     if type(pid) is not int or pid <= 0:
         return False
     if os.name == "nt":
         import ctypes
-        k32 = ctypes.windll.kernel32
+        from ctypes import wintypes
+
+        k32 = _win_kernel32()
         handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
-            return False
+            # ERROR_ACCESS_DENIED (5): process exists in another security context — fail closed!
+            return ctypes.get_last_error() == 5
         try:
-            code = ctypes.c_ulong(0)
+            code = wintypes.DWORD(0)
             if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
                 return code.value == 259  # STILL_ACTIVE
             return False
@@ -103,6 +129,50 @@ def _is_pid_alive(pid: int) -> bool:
     except OSError:
         pass
     return True
+
+
+def _read_windows_start_ticks(pid: int) -> int | None:
+    """Read Windows process creation FILETIME as an integer token for PID-reuse detection."""
+    if os.name != "nt" or type(pid) is not int or pid <= 0:
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = _win_kernel32()
+    handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        code = wintypes.DWORD(0)
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:
+            return None
+        ct = wintypes.FILETIME()
+        et = wintypes.FILETIME()
+        kt = wintypes.FILETIME()
+        ut = wintypes.FILETIME()
+        if not k32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+            return None
+        return (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+    except Exception:
+        return None
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _windows_pid_inspect(pid: int | None, *, expected_start_ticks: int | None = None) -> str:
+    """Inspect a Windows PID and return 'gone' | 'owned_active' | 'unverified_active'."""
+    if type(pid) is not int or pid <= 0 or not _is_pid_alive(pid):
+        return "gone"
+    own_pid = os.getpid()
+    parent_pid = os.getppid() if hasattr(os, "getppid") else -1
+    if pid in (own_pid, parent_pid):
+        return "unverified_active"
+    if type(expected_start_ticks) is not int or expected_start_ticks <= 0:
+        return "unverified_active"
+    actual = _read_windows_start_ticks(pid)
+    if actual is None:
+        return "gone" if not _is_pid_alive(pid) else "unverified_active"
+    return "owned_active" if actual == expected_start_ticks else "unverified_active"
 
 
 def _posix_group_inspect(
@@ -382,42 +452,57 @@ def _drain_orphaned_dispatch_process_core(item: dict[str, Any]) -> tuple[bool, l
     pid_int = pid if type(pid) is int and pid > 0 else None
     pgid_int = pgid if type(pgid) is int and pgid > 0 else None
 
-    if proc_meta.get("isolated") and proc_meta.get("containerName"):
-        # Verify isolated container removal even when CLI PID is absent or cleanup_pending.
-        from .docker_verify import cleanup_isolated_container
+    if proc_meta.get("identityConflict") is True:
+        # Conflicting cross-generation identity recorded: fail closed, never kill PID.
+        return False, []
+    if proc_meta.get("isolated") is True and meta_state != "drained":
+        from .docker_verify import cleanup_isolated_container, is_valid_isolated_container_name
 
+        if not is_valid_isolated_container_name(proc_meta.get("containerName")):
+            return False, []
         if not cleanup_isolated_container(str(proc_meta["containerName"])):
             return False, []
-    if meta_state == "cleanup_pending" and not (proc_meta.get("isolated") and proc_meta.get("containerName")):
-        # Incomplete cleanup_pending record without container identity: fail closed.
-        return False, []
+    if meta_state == "cleanup_pending":
+        from .docker_verify import is_valid_isolated_container_name
+
+        if not (proc_meta.get("isolated") is True and is_valid_isolated_container_name(proc_meta.get("containerName"))):
+            return False, []
     if meta_state == "launching" and pid_int is None and pgid_int is None:
         # Subprocess launch was initiated, but PID/PGID registration never completed:
         # fail closed so recovery never resumes concurrent writes over an unknown live child.
         return False, []
-    if proc_meta.get("procDrainUnverified") and pid_int is None and pgid_int is None:
-        # Host child process drain failed before PID/PGID registration: fail closed.
-        return False, []
+    if proc_meta.get("procDrainUnverified") is True:
+        if pid_int is None and pgid_int is None:
+            # Host child process drain failed before PID/PGID registration: fail closed.
+            return False, []
+        if os.name == "nt":
+            # Windows Job Object drain failure cannot be disproven or blindly killed by parent PID alone.
+            return False, []
     if meta_state == "drained" and pid_int is None and pgid_int is None:
         return True, []
     if pid_int is None and pgid_int is None:
         return True, []
 
     if os.name == "nt":
-        proc_ok = True
-        killed: list[int] = []
-        if pid_int is not None and _is_pid_alive(pid_int):
+        if pid_int is None:
+            # Partial legacy record (pid missing, pgid set): fail closed instead of assuming gone.
+            return False, []
+        expected_start_ticks = proc_meta.get("startTicks") if type(proc_meta.get("startTicks")) is int else None
+        win_state = _windows_pid_inspect(pid_int, expected_start_ticks=expected_start_ticks)
+        if win_state == "gone":
+            return True, []
+        if win_state == "owned_active":
             proc_ok = terminate_pids([pid_int])
-            killed = [pid_int]
-        if proc_meta.get("procDrainUnverified") is True:
-            # Windows Job Object drain failure cannot be disproven by checking direct parent PID alone.
-            return False, killed
-        if proc_meta.get("isolated") and proc_meta.get("containerName"):
-            from .docker_verify import cleanup_isolated_container
+            if proc_meta.get("isolated") is True:
+                from .docker_verify import cleanup_isolated_container, is_valid_isolated_container_name
 
-            if not cleanup_isolated_container(str(proc_meta["containerName"])):
-                return False, killed
-        return proc_ok, killed
+                if not is_valid_isolated_container_name(proc_meta.get("containerName")):
+                    return False, [pid_int]
+                if not cleanup_isolated_container(str(proc_meta["containerName"])):
+                    return False, [pid_int]
+            return proc_ok, [pid_int]
+        # Unverified active PID (missing startTicks or recycled PID): never kill blindly!
+        return False, []
 
     own_pid = os.getpid()
     parent_pid = os.getppid() if hasattr(os, "getppid") else -1
@@ -2594,6 +2679,7 @@ class DispatchScheduler:
                                 summary=self._best_summary(outcome),
                                 verify_failure=salvage_verify.failure,
                                 stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                                proc_meta=getattr(salvage_verify, "pending_proc_meta", None),
                             )
                             return
                         if salvage_verify.ok:
@@ -2716,6 +2802,7 @@ class DispatchScheduler:
                         summary=self._best_summary(outcome),
                         verify_failure=verify_res.failure,
                         stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                        proc_meta=getattr(verify_res, "pending_proc_meta", None),
                     )
                     return
                 if verify_res.ok:
@@ -3100,12 +3187,20 @@ class DispatchScheduler:
             # Process group drain could not be verified: freeze worktree mounts (do NOT detach while
             # surviving children may still read/write) and hold card non-retryable until verified drained.
             keep_worktree_mounts_detached = True
+            pending_meta = getattr(exc, "pending_meta", None)
+            if not isinstance(pending_meta, dict) or not pending_meta:
+                pending_meta = (
+                    {"procDrainUnverified": True, "drainHeld": True}
+                    if bool(job.get("isolatedVerifyRequired"))
+                    else None
+                )
             self._finish_dispatch(
                 dispatch_id,
                 passed=False,
                 reason_code="orphan_process_drain_unverified",
                 summary=f"子进程组排空未确认，已冻结现场并阻断续派：{redact_secrets_only(str(exc))[:300]}",
                 stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                proc_meta=pending_meta,
             )
         except Exception as exc:
             if self._is_dispatch_fenced(dispatch_id, cancel_ev):
