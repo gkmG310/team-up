@@ -8428,11 +8428,15 @@
       }
       if (pool.provider === "geminiweb") {
         card.append(node("p", "Gemini 网页端通过官方自定义远程 MCP 接入（Tailscale Funnel + OAuth 2.0）。", "chat-msg-meta"));
+        const usageLink = node("a", "查看官方额度页", "button button-secondary");
+        usageLink.href = "https://gemini.google.com/usage";
+        usageLink.target = "_blank";
+        usageLink.rel = "noopener noreferrer";
         const connectorLink = node("a", "打开 Gemini 自定义连接器", "button button-secondary");
         connectorLink.href = "https://gemini.google.com/customize/connectors";
         connectorLink.target = "_blank";
         connectorLink.rel = "noopener noreferrer";
-        choices.append(connectorLink);
+        choices.append(usageLink, connectorLink);
       }
       if (reauthRoles.has(pool.reauthRole) && (kimiLogin ? canShowKimiRenewal : canUseLegacyOpsDialogs)) {
         if (kimiLogin) {

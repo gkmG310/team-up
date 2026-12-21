@@ -57,6 +57,8 @@ _ENDPOINT_OPENCODE_GO_USAGE = "https://opencode.ai/zen/go/v1/usage"
 _QUOTA_USER_AGENT = "teamup/2.0"
 _ENDPOINT_DSH_ACCOUNT = "https://platform.deepseek.com/api/v0/users/get_user_summary"
 _ENDPOINT_DEEPSEEK_BALANCE = "https://api.deepseek.com/user/balance"
+GEMINIWEB_USAGE_URL = "https://gemini.google.com/usage"
+GEMINIWEB_CONNECTORS_URL = "https://gemini.google.com/customize/connectors"
 
 _FORBIDDEN_KEY_NAMES: frozenset[str] = frozenset({
     "access_token", "refresh_token", "id_token", "token", "tokens",
@@ -1553,6 +1555,22 @@ def _collect_all_pools(
     }
     bindings["kimiwork"] = "kimiwork-desktop"
 
+    pools["geminiweb-remote"] = {
+        "id": "geminiweb-remote",
+        "provider": "geminiweb",
+        "title": "Gemini Web",
+        "status": "unsupported",
+        "statusText": "额度由 Gemini 官方页管理",
+        "ok": False,
+        "subPools": [],
+        "sharedByRoles": [],
+        "stale": False,
+        "source": "remote_mcp_managed",
+        "usageUrl": GEMINIWEB_USAGE_URL,
+        "connectorsUrl": GEMINIWEB_CONNECTORS_URL,
+    }
+    bindings["geminiweb"] = "geminiweb-remote"
+
     if home is not None:
         placeholders = {
             "codex": ("chatgpt_pro", "ChatGPT · 官方订阅"),
@@ -1591,8 +1609,8 @@ def _collect_all_pools(
         eligible = ("auth_expired", "refresh_pending", "no_samples", "subscription_unavailable")
         for pool in pools.values():
             provider = pool.get("provider")
-            if provider == "kimiwork":
-                pool["reauthRole"] = "kimiwork"
+            if provider in ("kimiwork", "geminiweb"):
+                pool["reauthRole"] = provider
             elif any(pool.get(field) in eligible for field in ("status", "refreshStatus")):
                 role = login_providers.get(provider)
                 if provider == "opencode_go":
