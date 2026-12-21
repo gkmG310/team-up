@@ -2588,9 +2588,9 @@ class RemoteMcpR4CodexRegressionTests(unittest.TestCase):
             self.assertEqual(m_same["startTicks"], 99001122)
             self.assertFalse(bool(m_same.get("identityConflict")))
 
-        # Windows PID termination guard checks (0 terminate_pids calls on conflict/procDrainUnverified/unknown/recycled).
+        # Windows single-handle drain guard checks (0 TerminateProcess / 0 taskkill on conflict/unverified/recycled).
         valid_cn = "teamup-verify-12345678"
-        for label, meta, actual_ticks, expect_drained, expect_kills in (
+        for label, meta, actual_ticks, expect_drained, expect_terms in (
             ("identity_conflict", {"state": "cleanup_pending", "identityConflict": True, "isolated": True, "containerName": valid_cn, "startTicks": 100}, 100, False, 0),
             ("proc_drain_unverified", {"state": "cleanup_pending", "procDrainUnverified": True, "isolated": True, "containerName": valid_cn, "startTicks": 100}, 100, False, 0),
             ("missing_start_ticks", {"state": "running", "isolated": True, "containerName": valid_cn}, 100, False, 0),
@@ -2598,17 +2598,19 @@ class RemoteMcpR4CodexRegressionTests(unittest.TestCase):
             ("verified_owned", {"state": "running", "isolated": True, "containerName": valid_cn, "startTicks": 100}, 100, True, 1),
         ):
             with self.subTest(win_case=label):
+                fake_k32, state = _make_fake_win_k32(start_ticks=actual_ticks)
                 with (
                     mock.patch.object(sched_mod.os, "name", "nt"),
                     mock.patch("teamupd.docker_verify.cleanup_isolated_container", return_value=True),
-                    mock.patch.object(sched_mod, "_is_pid_alive", return_value=True),
-                    mock.patch.object(sched_mod, "_read_windows_start_ticks", return_value=actual_ticks),
-                    mock.patch.object(sched_mod, "terminate_pids", return_value=True) as mock_term,
+                    mock.patch.object(sched_mod, "_win_kernel32", return_value=fake_k32),
+                    mock.patch.object(sched_mod, "terminate_pids", side_effect=AssertionError("must not call bare-PID terminate_pids")),
                 ):
                     ok, killed = sched_mod.drain_orphaned_dispatch_process({"pid": 123456789, "pgid": 123456789, "procMeta": meta})
                 self.assertEqual(ok, expect_drained)
-                self.assertEqual(mock_term.call_count, expect_kills)
-                if expect_kills == 0:
+                self.assertEqual(state["terminate_calls"], expect_terms)
+                if label in ("identity_conflict", "proc_drain_unverified"):
+                    self.assertEqual(state["open_calls"], 0)
+                if expect_terms == 0:
                     self.assertEqual(killed, [])
                 else:
                     self.assertEqual(killed, [123456789])
@@ -2861,10 +2863,10 @@ class RemoteMcpR4CodexRegressionTests(unittest.TestCase):
                 sched_mod.drain_orphaned_dispatch_process({"pid": None, "pgid": 12345, "procMeta": {"state": "running"}}),
                 (False, []),
             )
+            fake_k32_miss, st_miss = _make_fake_win_k32(start_ticks=777)
             with (
-                mock.patch.object(sched_mod, "_is_pid_alive", return_value=True),
-                mock.patch.object(sched_mod, "_read_windows_start_ticks", return_value=777),
-                mock.patch.object(sched_mod, "terminate_pids", return_value=True),
+                mock.patch.object(sched_mod, "_win_kernel32", return_value=fake_k32_miss),
+                mock.patch.object(sched_mod, "terminate_pids", side_effect=AssertionError("must not call bare-PID terminate_pids")),
             ):
                 ok_miss, killed_miss = sched_mod.drain_orphaned_dispatch_process({
                     "pid": 88888,
@@ -2873,25 +2875,531 @@ class RemoteMcpR4CodexRegressionTests(unittest.TestCase):
                 })
             self.assertFalse(ok_miss)
             self.assertEqual(killed_miss, [88888])
+            self.assertEqual(st_miss["terminate_calls"], 1)
 
-            # 6) Real _win_kernel32 ERROR_ACCESS_DENIED (5) returns alive=True; 64-bit HANDLE is never truncated.
+            # 6) Real _win_kernel32 error codes: 5/8/query-fail -> alive=True; only 87 -> alive=False.
             fake_k32 = mock.Mock()
             fake_k32.OpenProcess.return_value = 0
-            with (
-                mock.patch.object(sched_mod, "_win_kernel32", return_value=fake_k32),
-                mock.patch("ctypes.get_last_error", return_value=5),
-            ):
-                self.assertTrue(sched_mod._is_pid_alive(99999))
-            with (
-                mock.patch.object(sched_mod, "_win_kernel32", return_value=fake_k32),
-                mock.patch("ctypes.get_last_error", return_value=87),
-            ):
-                self.assertFalse(sched_mod._is_pid_alive(99999))
+            for err_code, expect_alive in ((5, True), (8, True), (6, True), (87, False)):
+                with (
+                    mock.patch.object(sched_mod, "_win_kernel32", return_value=fake_k32),
+                    mock.patch("ctypes.get_last_error", return_value=err_code),
+                ):
+                    self.assertEqual(sched_mod._is_pid_alive(99999), expect_alive, f"err={err_code}")
 
             if os.name == "nt":
                 cur_ticks = sched_mod._read_windows_start_ticks(os.getpid())
                 self.assertIsInstance(cur_ticks, int)
                 self.assertGreater(cur_ticks, 0)
+
+
+def _make_fake_win_k32(
+    *,
+    open_error: int | None = None,
+    start_ticks: int = 1234,
+    exit_code: int = 259,
+    exit_code_ok: bool = True,
+    get_times_ok: bool = True,
+    terminate_ok: bool = True,
+    wait_result: int = 0,
+    handle_val: int = 0x1_0000_BEEF,
+    on_open=None,
+):
+    import ctypes
+    from unittest import mock
+
+    state = {
+        "open_calls": 0,
+        "close_calls": 0,
+        "terminate_calls": 0,
+        "terminate_handles": [],
+        "wait_handles": [],
+        "exit_code": exit_code,
+        "closed": False,
+    }
+    k32 = mock.Mock()
+
+    def _open(_access, _inherit, _pid):
+        state["open_calls"] += 1
+        if on_open is not None:
+            on_open(state["open_calls"])
+        if open_error is not None:
+            return 0
+        return handle_val
+
+    def _get_exit(h, code_ptr):
+        if not exit_code_ok:
+            return 0
+        obj = ctypes.cast(code_ptr, ctypes.POINTER(ctypes.c_ulong))
+        obj[0] = state["exit_code"]
+        return 1
+
+    def _get_times(h, ct_ptr, _et, _kt, _ut):
+        if not get_times_ok:
+            return 0
+        ct = ct_ptr._obj
+        ct.dwLowDateTime = start_ticks & 0xFFFFFFFF
+        ct.dwHighDateTime = (start_ticks >> 32) & 0xFFFFFFFF
+        return 1
+
+    def _terminate(h, _code):
+        state["terminate_calls"] += 1
+        state["terminate_handles"].append(h)
+        if not terminate_ok:
+            return 0
+        state["exit_code"] = 1
+        return 1
+
+    def _wait(h, _ms):
+        state["wait_handles"].append(h)
+        return wait_result
+
+    def _close(h):
+        state["close_calls"] += 1
+        state["closed"] = True
+        return 1
+
+    k32.OpenProcess.side_effect = _open
+    k32.GetExitCodeProcess.side_effect = _get_exit
+    k32.GetProcessTimes.side_effect = _get_times
+    k32.TerminateProcess.side_effect = _terminate
+    k32.WaitForSingleObject.side_effect = _wait
+    k32.CloseHandle.side_effect = _close
+    return k32, state
+
+
+class RemoteMcpR5CodexRegressionTests(unittest.TestCase):
+    @staticmethod
+    def _dispatch_row(harness: _Harness, dispatch_id: str):
+        with harness.app.store._read() as conn:
+            return conn.execute("SELECT * FROM dispatches WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+
+    def test_r5_p1_1_cancelled_drain_clear_requires_exact_identity(self) -> None:
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "r5p11.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r5p11.py", "src/r5p11.py")
+            run = harness.create_run(role="codex", artifact_type="code", paths=["src/r5p11.py"])
+            job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did = job["dispatchId"]
+            cname = "teamup-verify-aaaa2222bbbb3333"
+            harness.app.store.mark_dispatch_runtime(
+                did,
+                pid=77701,
+                pgid=77701,
+                proc_meta={
+                    "state": "running",
+                    "isolated": True,
+                    "runToken": "t",
+                    "containerName": cname,
+                    "pid": 77701,
+                    "pgid": 77701,
+                    "startTicks": 12345,
+                },
+            )
+            harness.app.store.cancel_run(run["taskRef"], prune=False)
+
+            # Missing token, empty token, wrong token, missing containerName -> ALL stay held!
+            for bad_meta in (
+                {"state": "drained"},
+                {"state": "drained", "runToken": ""},
+                {"state": "drained", "runToken": "wrong"},
+                {"state": "drained", "runToken": "t"},
+                {"state": "drained", "runToken": "t", "containerName": "teamup-verify-99999999"},
+            ):
+                with self.subTest(bad_meta=bad_meta):
+                    harness.app.store.mark_dispatch_runtime(did, proc_meta=bad_meta, clear_pid=True)
+                    r = self._dispatch_row(harness, did)
+                    self.assertTrue(harness.app.store._is_dispatch_drain_held(r))
+                    self.assertEqual(r["pid"], 77701)
+
+            # Exact matching runToken + containerName clears cleanly on non-strict cancelled hold.
+            harness.app.store.mark_dispatch_runtime(
+                did,
+                proc_meta={"state": "drained", "runToken": "t", "containerName": cname},
+                clear_pid=True,
+            )
+            r_ok = self._dispatch_row(harness, did)
+            self.assertFalse(harness.app.store._is_dispatch_drain_held(r_ok))
+            self.assertIsNone(r_ok["pid"])
+
+            # Anonymous hold-flag addition still works WITHOUT setting identityConflict.
+            (harness.repo / "src" / "r5p11f.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r5p11f.py", "src/r5p11f.py")
+            harness.create_run(role="codex", artifact_type="code", paths=["src/r5p11f.py"])
+            job_f = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did_f = job_f["dispatchId"]
+            harness.app.store.mark_dispatch_runtime(
+                did_f,
+                proc_meta={"state": "launching", "runToken": "tf", "isolated": True, "containerName": cname},
+            )
+            harness.app.store.finish_dispatch(
+                did_f,
+                passed=False,
+                reason_code="orphan_process_drain_unverified",
+                proc_meta={"procDrainUnverified": True, "drainHeld": True},
+            )
+            mf = json.loads(self._dispatch_row(harness, did_f)["proc_meta_json"])
+            self.assertTrue(mf["procDrainUnverified"])
+            self.assertFalse(bool(mf.get("identityConflict")))
+
+    def test_r5_p1_2_windows_query_errors_fail_closed_in_recovery(self) -> None:
+        from unittest import mock
+
+        from teamupd import scheduler as sched_mod
+
+        cname = "teamup-verify-11223344aabbccdd"
+        for label, open_err, exit_ok, exit_code, expect_alive, expect_unlocked in (
+            ("open_err_8", 8, True, 259, True, False),
+            ("open_err_5", 5, True, 259, True, False),
+            ("exit_code_query_fail", None, False, 259, True, False),
+            ("open_err_87_absent", 87, True, 0, False, True),
+            ("confirmed_exited", None, True, 0, False, True),
+        ):
+            with self.subTest(case=label), _Harness() as harness:
+                (harness.repo / "src").mkdir(exist_ok=True)
+                (harness.repo / "src" / "r5p12.py").write_text("x = 1\n", encoding="utf-8")
+                harness.base_commit = _git_commit_repo(harness.repo, "seed r5p12.py", "src/r5p12.py")
+                harness.create_run(role="codex", artifact_type="code", paths=["src/r5p12.py"])
+                job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+                did = job["dispatchId"]
+                harness.app.store.mark_dispatch_runtime(
+                    did,
+                    pid=55555,
+                    pgid=55555,
+                    proc_meta={
+                        "state": "running",
+                        "isolated": True,
+                        "containerName": cname,
+                        "runToken": "tok-q",
+                        "startTicks": 1234,
+                    },
+                )
+                fake_k32, state = _make_fake_win_k32(
+                    open_error=open_err,
+                    exit_code_ok=exit_ok,
+                    exit_code=exit_code,
+                    start_ticks=1234,
+                )
+                with (
+                    mock.patch.object(sched_mod.os, "name", "nt"),
+                    mock.patch("teamupd.docker_verify.cleanup_isolated_container", return_value=True) as mock_cleanup,
+                    mock.patch.object(sched_mod, "_win_kernel32", return_value=fake_k32),
+                    mock.patch("ctypes.get_last_error", return_value=open_err or 0),
+                ):
+                    self.assertEqual(sched_mod._is_pid_alive(55555), expect_alive)
+                    harness.app.store.recover_orphaned_dispatches(
+                        drain_orphan=sched_mod.drain_orphaned_dispatch_process,
+                    )
+                self.assertEqual(state["terminate_calls"], 0)
+                self.assertEqual(mock_cleanup.call_count, 1 if expect_unlocked else 0)
+                row = self._dispatch_row(harness, did)
+                if expect_unlocked:
+                    self.assertFalse(harness.app.store._is_dispatch_drain_held(row))
+                    self.assertEqual(row["reason_code"], "headless_runner_interrupted")
+                    self.assertIsNone(row["pid"])
+                else:
+                    self.assertTrue(harness.app.store._is_dispatch_drain_held(row))
+                    self.assertEqual(row["reason_code"], "orphan_process_drain_unverified")
+                    self.assertEqual(row["pid"], 55555)
+
+    def test_r5_p1_3_windows_verify_and_terminate_bound_to_single_handle(self) -> None:
+        from unittest import mock
+
+        from teamupd import scheduler as sched_mod
+
+        # 1) Pre-check reuse (startTicks mismatch) -> unverified, 0 TerminateProcess calls.
+        k_pre, st_pre = _make_fake_win_k32(start_ticks=6789)
+        with (
+            mock.patch.object(sched_mod.os, "name", "nt"),
+            mock.patch.object(sched_mod, "_win_kernel32", return_value=k_pre),
+        ):
+            self.assertEqual(sched_mod._drain_windows_owned_process(43210, expected_start_ticks=1234), ("unverified", []))
+        self.assertEqual(st_pre["open_calls"], 1)
+        self.assertEqual(st_pre["terminate_calls"], 0)
+        self.assertEqual(st_pre["close_calls"], 1)
+
+        # 2) Same-handle guarantee: even if a hypothetical 2nd OpenProcess would see PID switch to 6789,
+        # OpenProcess is called EXACTLY once and TerminateProcess+WaitForSingleObject bind to that exact handle.
+        k_mid, st_mid = _make_fake_win_k32(start_ticks=1234, handle_val=0x1_0000_CAFE)
+        with (
+            mock.patch.object(sched_mod.os, "name", "nt"),
+            mock.patch.object(sched_mod, "_win_kernel32", return_value=k_mid),
+            mock.patch.object(sched_mod, "terminate_pids", side_effect=AssertionError("must not call bare-PID terminate_pids")),
+        ):
+            outcome, killed = sched_mod._drain_windows_owned_process(43210, expected_start_ticks=1234)
+        self.assertEqual((outcome, killed), ("drained", [43210]))
+        self.assertEqual(st_mid["open_calls"], 1)
+        self.assertEqual(st_mid["terminate_handles"], [0x1_0000_CAFE])
+        self.assertEqual(st_mid["wait_handles"], [0x1_0000_CAFE])
+        self.assertEqual(st_mid["close_calls"], 1)
+
+        # 3) WaitForSingleObject timeout (258) -> unverified, handle still closed.
+        k_to, st_to = _make_fake_win_k32(start_ticks=1234, wait_result=258)
+        with (
+            mock.patch.object(sched_mod.os, "name", "nt"),
+            mock.patch.object(sched_mod, "_win_kernel32", return_value=k_to),
+        ):
+            self.assertEqual(sched_mod._drain_windows_owned_process(43210, expected_start_ticks=1234), ("unverified", []))
+        self.assertEqual(st_to["close_calls"], 1)
+
+        # 4) Access denied (err=5) -> unverified, 0 TerminateProcess calls, 0 CloseHandle calls.
+        k_den, st_den = _make_fake_win_k32(open_error=5)
+        with (
+            mock.patch.object(sched_mod.os, "name", "nt"),
+            mock.patch.object(sched_mod, "_win_kernel32", return_value=k_den),
+            mock.patch("ctypes.get_last_error", return_value=5),
+        ):
+            self.assertEqual(sched_mod._drain_windows_owned_process(43210, expected_start_ticks=1234), ("unverified", []))
+        self.assertEqual(st_den["terminate_calls"], 0)
+        self.assertEqual(st_den["close_calls"], 0)
+
+        # 5) TerminateProcess==0: still active (259) -> unverified; already exited (0) -> gone.
+        k_t_live, st_tl = _make_fake_win_k32(start_ticks=1234, terminate_ok=False, exit_code=259)
+        with (
+            mock.patch.object(sched_mod.os, "name", "nt"),
+            mock.patch.object(sched_mod, "_win_kernel32", return_value=k_t_live),
+        ):
+            self.assertEqual(sched_mod._drain_windows_owned_process(43210, expected_start_ticks=1234), ("unverified", []))
+        self.assertEqual(st_tl["close_calls"], 1)
+
+        k_t_gone, st_tg = _make_fake_win_k32(start_ticks=1234, terminate_ok=False, exit_code=259)
+        orig_get_exit = k_t_gone.GetExitCodeProcess.side_effect
+        def _flip_exit_after_term(h, code_ptr):
+            if st_tg["terminate_calls"] > 0:
+                st_tg["exit_code"] = 0
+            return orig_get_exit(h, code_ptr)
+        k_t_gone.GetExitCodeProcess.side_effect = _flip_exit_after_term
+        with (
+            mock.patch.object(sched_mod.os, "name", "nt"),
+            mock.patch.object(sched_mod, "_win_kernel32", return_value=k_t_gone),
+        ):
+            self.assertEqual(sched_mod._drain_windows_owned_process(43210, expected_start_ticks=1234), ("gone", []))
+        self.assertEqual(st_tg["close_calls"], 1)
+
+        # 6) WAIT_FAILED (0xFFFFFFFF), GetProcessTimes failure, post-wait exit query fail, and DWORD overflow bounds.
+        k_wf, st_wf = _make_fake_win_k32(start_ticks=1234, wait_result=0xFFFFFFFF)
+        with (
+            mock.patch.object(sched_mod.os, "name", "nt"),
+            mock.patch.object(sched_mod, "_win_kernel32", return_value=k_wf),
+        ):
+            self.assertEqual(sched_mod._drain_windows_owned_process(43210, expected_start_ticks=1234), ("unverified", []))
+        self.assertEqual(st_wf["close_calls"], 1)
+
+        k_gt, st_gt = _make_fake_win_k32(start_ticks=1234, get_times_ok=False)
+        with (
+            mock.patch.object(sched_mod.os, "name", "nt"),
+            mock.patch.object(sched_mod, "_win_kernel32", return_value=k_gt),
+        ):
+            self.assertEqual(sched_mod._drain_windows_owned_process(43210, expected_start_ticks=1234), ("unverified", []))
+        self.assertEqual(st_gt["terminate_calls"], 0)
+        self.assertEqual(st_gt["close_calls"], 1)
+
+        k_pw, st_pw = _make_fake_win_k32(start_ticks=1234)
+        orig_pw_exit = k_pw.GetExitCodeProcess.side_effect
+        def _fail_post_wait_exit(h, code_ptr):
+            if st_pw["wait_handles"]:
+                return 0
+            return orig_pw_exit(h, code_ptr)
+        k_pw.GetExitCodeProcess.side_effect = _fail_post_wait_exit
+        with (
+            mock.patch.object(sched_mod.os, "name", "nt"),
+            mock.patch.object(sched_mod, "_win_kernel32", return_value=k_pw),
+        ):
+            self.assertEqual(sched_mod._drain_windows_owned_process(43210, expected_start_ticks=1234), ("unverified", []))
+        self.assertEqual(st_pw["close_calls"], 1)
+
+        k_ov, st_ov = _make_fake_win_k32(start_ticks=1234)
+        with (
+            mock.patch.object(sched_mod.os, "name", "nt"),
+            mock.patch.object(sched_mod, "_win_kernel32", return_value=k_ov),
+        ):
+            self.assertEqual(sched_mod._drain_windows_owned_process((1 << 32) + 43210, expected_start_ticks=1234), ("unverified", []))
+            self.assertEqual(sched_mod._drain_windows_owned_process(43210, expected_start_ticks=1234, wait_ms=0xFFFFFFFF), ("unverified", []))
+            self.assertEqual(sched_mod._drain_windows_owned_process(43210, expected_start_ticks=1234, wait_ms=1 << 32), ("unverified", []))
+            self.assertEqual(sched_mod._drain_windows_owned_process(43210, expected_start_ticks=1234, wait_ms=-1), ("unverified", []))
+            self.assertTrue(sched_mod._is_pid_alive((1 << 32) + 43210))
+        self.assertEqual(st_ov["open_calls"], 0)
+
+    def test_r5_p2_1_conflict_flags_override_drained_shortcut(self) -> None:
+        from teamupd.scheduler import drain_orphaned_dispatch_process
+        from teamupd.store import StoreError
+
+        for bad_flag in ("identityConflict", "procDrainUnverified"):
+            with self.subTest(bad_flag=bad_flag), _Harness() as harness:
+                (harness.repo / "src").mkdir(exist_ok=True)
+                (harness.repo / "src" / "r5p21.py").write_text("x = 1\n", encoding="utf-8")
+                harness.base_commit = _git_commit_repo(harness.repo, "seed r5p21.py", "src/r5p21.py")
+                run = harness.create_run(role="codex", artifact_type="code", paths=["src/r5p21.py"])
+                job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+                did = job["dispatchId"]
+                card_id = job["cardId"]
+                inconsistent_meta = {
+                    "state": "drained",
+                    "drainHeld": False,
+                    bad_flag: True,
+                }
+                with harness.app.store._tx() as (conn, _):
+                    conn.execute(
+                        "UPDATE dispatches SET status = 'cancelled', pid = NULL, pgid = NULL, proc_meta_json = ? "
+                        "WHERE dispatch_id = ?",
+                        (json.dumps(inconsistent_meta, separators=(",", ":")), did),
+                    )
+                row = self._dispatch_row(harness, did)
+                self.assertTrue(harness.app.store._is_dispatch_drain_held(row))
+                self.assertFalse(harness.app.store._is_dispatch_confirmed_drained(row))
+                harness.app.store.recover_orphaned_dispatches(drain_orphan=drain_orphaned_dispatch_process)
+                self.assertTrue(harness.app.store._is_dispatch_drain_held(self._dispatch_row(harness, did)))
+                with self.assertRaises(StoreError) as ctx:
+                    harness.app.store.retry_card(run["taskRef"], card_id=card_id, drain_orphan=drain_orphaned_dispatch_process)
+                self.assertEqual(ctx.exception.code, "orphan_process_drain_unverified")
+
+        # Contrast: normal confirmed-drained historical row with legacy reason_code stays UNLOCKED.
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "r5p21ok.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r5p21ok.py", "src/r5p21ok.py")
+            harness.create_run(role="codex", artifact_type="code", paths=["src/r5p21ok.py"])
+            job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did = job["dispatchId"]
+            clean_meta = {
+                "state": "drained",
+                "drainHeld": False,
+                "procDrainUnverified": False,
+                "identityConflict": False,
+            }
+            with harness.app.store._tx() as (conn, _):
+                conn.execute(
+                    "UPDATE dispatches SET status = 'cancelled', reason_code = 'orphan_process_drain_unverified', "
+                    "pid = NULL, pgid = NULL, proc_meta_json = ? WHERE dispatch_id = ?",
+                    (json.dumps(clean_meta, separators=(",", ":")), did),
+                )
+            row_ok = self._dispatch_row(harness, did)
+            self.assertFalse(harness.app.store._is_dispatch_drain_held(row_ok))
+            self.assertTrue(harness.app.store._is_dispatch_confirmed_drained(row_ok))
+
+    def test_r6_adversarial_active_drain_legacy_pid_isolated_and_mcp_flags(self) -> None:
+        from unittest import mock
+
+        from teamupd import mcp_bridge, scheduler as sched_mod
+
+        cname = "teamup-verify-aabbccdd11223344"
+
+        # 1) P1-A1: active (running) mark_dispatch_runtime(state='drained') requires exact identity & preserves fields.
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "r6a1.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r6a1.py", "src/r6a1.py")
+            harness.create_run(role="codex", artifact_type="code", paths=["src/r6a1.py"])
+            job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did = job["dispatchId"]
+            harness.app.store.mark_dispatch_runtime(
+                did,
+                pid=11111,
+                pgid=11111,
+                proc_meta={"state": "running", "isolated": True, "containerName": cname, "runToken": "tok-live", "startTicks": 99},
+            )
+            for bad_meta in (
+                {"state": "drained"},
+                {"state": "drained", "runToken": "tok-wrong", "containerName": cname},
+                {"state": "drained", "runToken": "tok-live"},
+            ):
+                harness.app.store.mark_dispatch_runtime(did, clear_pid=True, proc_meta=bad_meta)
+                r = self._dispatch_row(harness, did)
+                m = json.loads(r["proc_meta_json"])
+                self.assertEqual(r["pid"], 11111)
+                self.assertEqual(m["runToken"], "tok-live")
+                self.assertEqual(m["containerName"], cname)
+                self.assertEqual(m["state"], "running")
+            harness.app.store.mark_dispatch_runtime(
+                did,
+                clear_pid=True,
+                proc_meta={"state": "drained", "runToken": "tok-live", "containerName": cname},
+            )
+            r_ok = self._dispatch_row(harness, did)
+            m_ok = json.loads(r_ok["proc_meta_json"])
+            self.assertIsNone(r_ok["pid"])
+            self.assertEqual(m_ok["state"], "drained")
+            self.assertTrue(m_ok["isolated"])
+            self.assertEqual(m_ok["containerName"], cname)
+
+        # 2) P1-A2 & P1-A3: anonymous drained cannot clear PID-only / SQL-PID-only / isolated-no-containerName rows.
+        for label, sql_pid, meta, bad_in in (
+            ("json_pid_only", 22222, {"state": "running", "pid": 22222, "pgid": 22222, "startTicks": 555}, {"state": "drained"}),
+            ("sql_pid_only", 33333, {"state": "launching", "workerEntered": True}, {"state": "drained"}),
+            ("isolated_no_cn", None, {"state": "launching", "isolated": True, "runToken": "t-iso"}, {"state": "drained", "runToken": "t-iso"}),
+        ):
+            with self.subTest(case=label), _Harness() as harness:
+                (harness.repo / "src").mkdir(exist_ok=True)
+                (harness.repo / "src" / "r6a2.py").write_text("x = 1\n", encoding="utf-8")
+                harness.base_commit = _git_commit_repo(harness.repo, "seed r6a2.py", "src/r6a2.py")
+                harness.create_run(role="codex", artifact_type="code", paths=["src/r6a2.py"])
+                job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+                did = job["dispatchId"]
+                with harness.app.store._tx() as (conn, _):
+                    conn.execute(
+                        "UPDATE dispatches SET status = 'cancelled', pid = ?, pgid = ?, proc_meta_json = ? WHERE dispatch_id = ?",
+                        (sql_pid, sql_pid, json.dumps({**meta, "drainHeld": True}, separators=(",", ":")), did),
+                    )
+                harness.app.store.mark_dispatch_runtime(did, clear_pid=True, proc_meta=bad_in)
+                r = self._dispatch_row(harness, did)
+                self.assertTrue(harness.app.store._is_dispatch_drain_held(r))
+
+        # 3) P2-A5: cancelled row with state='drained' AND non-NULL SQL pid remains drain-held.
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "r6a5.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _git_commit_repo(harness.repo, "seed r6a5.py", "src/r6a5.py")
+            harness.create_run(role="codex", artifact_type="code", paths=["src/r6a5.py"])
+            job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            did = job["dispatchId"]
+            with harness.app.store._tx() as (conn, _):
+                conn.execute(
+                    "UPDATE dispatches SET status = 'cancelled', pid = 44444, pgid = NULL, proc_meta_json = ? WHERE dispatch_id = ?",
+                    (json.dumps({"state": "drained", "drainHeld": False}, separators=(",", ":")), did),
+                )
+            r = self._dispatch_row(harness, did)
+            self.assertTrue(harness.app.store._is_dispatch_drain_held(r))
+            self.assertFalse(harness.app.store._is_dispatch_confirmed_drained(r))
+
+        # 4) P1-B1 & P1-B3: Windows isolated=True + state='drained' + pid!=None + gone still cleans container ONCE;
+        # live PID cleans container ONCE (after terminate).
+        for label, exit_code, meta_state, expect_terms in (
+            ("drained_state_but_pid_gone", 0, "drained", 0),
+            ("live_pid_terminated_once", 259, "running", 1),
+        ):
+            with self.subTest(win_iso=label):
+                fake_k32, state = _make_fake_win_k32(exit_code=exit_code, start_ticks=777)
+                with (
+                    mock.patch.object(sched_mod.os, "name", "nt"),
+                    mock.patch("teamupd.docker_verify.cleanup_isolated_container", return_value=True) as mock_cleanup,
+                    mock.patch.object(sched_mod, "_win_kernel32", return_value=fake_k32),
+                ):
+                    ok, _ = sched_mod.drain_orphaned_dispatch_process({
+                        "pid": 55555,
+                        "pgid": 55555,
+                        "procMeta": {"state": meta_state, "isolated": True, "containerName": cname, "startTicks": 777},
+                    })
+                self.assertTrue(ok)
+                self.assertEqual(state["terminate_calls"], expect_terms)
+                self.assertEqual(mock_cleanup.call_count, 1)
+
+        # 5) P2-A6: mcp_bridge.McpLeaseManager._detail_card_drain_held honors identityConflict, procDrainUnverified, cleanup_pending.
+        for bad_meta in (
+            {"state": "drained", "drainHeld": False, "identityConflict": True},
+            {"state": "drained", "drainHeld": False, "procDrainUnverified": True},
+            {"state": "cleanup_pending", "drainHeld": False},
+        ):
+            card = {
+                "cardId": "C1",
+                "runs": [{"reasonCode": "orphan_process_drain_unverified", "procMeta": bad_meta}],
+            }
+            self.assertTrue(mcp_bridge.McpLeaseManager._detail_card_drain_held(card, {}, "C1", set()))
+        clean_card = {
+            "cardId": "C1",
+            "runs": [{"reasonCode": "orphan_process_drain_unverified", "procMeta": {"state": "drained", "drainHeld": False}}],
+        }
+        self.assertFalse(mcp_bridge.McpLeaseManager._detail_card_drain_held(clean_card, {}, "C1", set()))
 
 
 if __name__ == "__main__":

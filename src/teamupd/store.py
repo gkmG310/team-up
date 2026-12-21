@@ -2231,7 +2231,12 @@ class TeamUpStore(StoreTelemetryMixin):
                     ):
                         # Only authoritative drain_dispatches / recover_orphaned_dispatches may clear these holds.
                         return
-                    if not same_gen:
+                    if not self._identity_matches_for_drain_clear(
+                        existing_meta,
+                        incoming_meta,
+                        existing_pid=row["pid"],
+                        existing_pgid=row["pgid"],
+                    ):
                         return
                 is_strict_hold = (
                     str(existing_meta.get("state") or "") == "cleanup_pending"
@@ -2254,6 +2259,10 @@ class TeamUpStore(StoreTelemetryMixin):
                     if (is_strict_hold and incoming_state != "drained")
                     else {**existing_meta, **incoming_meta}
                 )
+                if incoming_state == "drained":
+                    for id_key in ("isolated", "containerName", "runToken"):
+                        if id_key in existing_meta and existing_meta.get(id_key) not in (None, ""):
+                            merged_meta[id_key] = existing_meta[id_key]
                 c_updates = []
                 c_params = []
                 if worktree_path and same_gen:
@@ -2337,6 +2346,22 @@ class TeamUpStore(StoreTelemetryMixin):
                 h_params.append(dispatch_id)
                 conn.execute(f"UPDATE dispatches SET {', '.join(h_updates)} WHERE dispatch_id = ?", h_params)
                 return
+            if incoming_state == "drained":
+                if not self._identity_matches_for_drain_clear(
+                    existing_meta,
+                    incoming_meta,
+                    existing_pid=row["pid"],
+                    existing_pgid=row["pgid"],
+                ):
+                    return
+                active_drained_meta = {**existing_meta, **incoming_meta}
+                for id_key in ("isolated", "containerName", "runToken"):
+                    if id_key in existing_meta and existing_meta.get(id_key) not in (None, ""):
+                        active_drained_meta[id_key] = existing_meta[id_key]
+                active_drained_meta["state"] = "drained"
+                active_drained_meta["drainHeld"] = False
+                active_drained_meta["procDrainUnverified"] = False
+                active_drained_meta["identityConflict"] = False
             updates = []
             params: list[Any] = []
             if worktree_path:
@@ -2352,7 +2377,10 @@ class TeamUpStore(StoreTelemetryMixin):
                 if pgid is not None:
                     updates.append("pgid = ?")
                     params.append(int(pgid))
-            if isinstance(proc_meta, dict) and proc_meta:
+            if incoming_state == "drained":
+                updates.append("proc_meta_json = ?")
+                params.append(_json_dumps(active_drained_meta))
+            elif isinstance(proc_meta, dict) and proc_meta:
                 updates.append("proc_meta_json = ?")
                 params.append(_json_dumps(proc_meta))
             if status in ("running", "verifying"):
@@ -2907,6 +2935,48 @@ class TeamUpStore(StoreTelemetryMixin):
         return True
 
     @staticmethod
+    def _identity_matches_for_drain_clear(
+        existing_meta: dict[str, Any],
+        incoming_meta: dict[str, Any],
+        *,
+        existing_pid: int | None = None,
+        existing_pgid: int | None = None,
+    ) -> bool:
+        """Strict authorization check before a `state='drained'` callback may clear a hold.
+
+        Unlike `_identity_matches_for_merge` (which allows anonymous hold-flag additions),
+        completion clearing MUST present matching identity proof whenever any token, container,
+        isolation flag, or process identity (JSON or SQL pid/pgid) is recorded.
+        """
+        ex_tok = str(existing_meta.get("runToken") or "").strip()
+        in_tok = str(incoming_meta.get("runToken") or "").strip()
+        if ex_tok and in_tok != ex_tok:
+            return False
+        ex_cn = str(existing_meta.get("containerName") or "").strip()
+        in_cn = str(incoming_meta.get("containerName") or "").strip()
+        if existing_meta.get("isolated") is True and not ex_cn:
+            return False
+        if ex_cn and in_cn != ex_cn:
+            return False
+        if not ex_tok and not ex_cn:
+            # Legacy or process-only record: require every recorded pid/pgid/startTicks to match exactly.
+            required_proc: dict[str, Any] = {}
+            for k in ("pid", "pgid", "startTicks"):
+                ev = existing_meta.get(k)
+                if ev not in (None, ""):
+                    required_proc[k] = ev
+            if "pid" not in required_proc and existing_pid is not None:
+                required_proc["pid"] = existing_pid
+            if "pgid" not in required_proc and existing_pgid is not None:
+                required_proc["pgid"] = existing_pgid
+            if required_proc:
+                for k, ev in required_proc.items():
+                    iv = incoming_meta.get(k)
+                    if iv in (None, "") or str(iv) != str(ev):
+                        return False
+        return TeamUpStore._identity_matches_for_merge(existing_meta, incoming_meta)
+
+    @staticmethod
     def _merge_hold_meta(existing_meta: dict[str, Any], incoming_meta: dict[str, Any]) -> dict[str, Any]:
         """Monotonically merge hold metadata while freezing the first container/process identity."""
         merged = dict(existing_meta)
@@ -2946,8 +3016,6 @@ class TeamUpStore(StoreTelemetryMixin):
         meta = _json_loads(row["proc_meta_json"], {})
         if not isinstance(meta, dict):
             meta = {}
-        if str(meta.get("state") or "") == "drained" and not meta.get("drainHeld"):
-            return False
         if (
             meta.get("drainHeld") is True
             or str(meta.get("state") or "") == "cleanup_pending"
@@ -2955,14 +3023,16 @@ class TeamUpStore(StoreTelemetryMixin):
             or meta.get("identityConflict") is True
         ):
             return True
-        if str(row["reason_code"] or "") == "orphan_process_drain_unverified":
-            return True
         keys = row.keys()
         if "status" in keys and str(row["status"] or "") == "cancelled":
             has_pid = "pid" in keys and row["pid"] is not None
             has_pgid = "pgid" in keys and row["pgid"] is not None
             if has_pid or has_pgid:
                 return True
+        if str(meta.get("state") or "") == "drained":
+            return False
+        if str(row["reason_code"] or "") == "orphan_process_drain_unverified":
+            return True
         return False
 
     def _collect_drain_held_sets(self, conn: sqlite3.Connection) -> tuple[set[tuple[str, str]], set[str]]:

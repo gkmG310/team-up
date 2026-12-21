@@ -637,7 +637,9 @@ class DshReadOnlyIsolationTests(unittest.TestCase):
                 # While orphan PID is still alive and cannot be terminated, retry_card rejects 409 AND preserves iso_dir
                 with patch("teamupd.scheduler._is_pid_alive", return_value=True), patch(
                     "teamupd.scheduler.terminate_pids", return_value=False
-                ), patch("teamupd.scheduler._posix_group_inspect", return_value="unverified_active"):
+                ), patch("teamupd.scheduler._drain_windows_owned_process", return_value=("unverified", [])), patch(
+                    "teamupd.scheduler._posix_group_inspect", return_value="unverified_active"
+                ):
                     with self.assertRaises(StoreError) as cm:
                         store.retry_card(task_ref, card_id="c1", drain_orphan=drain_orphaned_dispatch_process)
                     self.assertEqual(cm.exception.code, "orphan_process_drain_unverified")
@@ -645,8 +647,8 @@ class DshReadOnlyIsolationTests(unittest.TestCase):
 
                 # Once orphan PID is gone, online retry_card drains AND removes iso_dir without restart!
                 with patch("teamupd.scheduler._is_pid_alive", return_value=False), patch(
-                    "teamupd.scheduler._posix_group_inspect", return_value="gone"
-                ):
+                    "teamupd.scheduler._drain_windows_owned_process", return_value=("gone", [])
+                ), patch("teamupd.scheduler._posix_group_inspect", return_value="gone"):
                     store.retry_card(task_ref, card_id="c1", drain_orphan=drain_orphaned_dispatch_process)
                 self.assertFalse(iso_dir.exists(), "online retry_card must clean isolated_cwd once drain is verified")
             finally:

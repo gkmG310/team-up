@@ -700,8 +700,16 @@ class McpLeaseManager:
             return True
         if card.get("drainHeld") is True:
             return True
+        def _meta_is_held(m: Any) -> bool:
+            return isinstance(m, dict) and (
+                m.get("drainHeld") is True
+                or str(m.get("state") or "") == "cleanup_pending"
+                or m.get("procDrainUnverified") is True
+                or m.get("identityConflict") is True
+            )
+
         meta = card.get("procMeta")
-        if isinstance(meta, dict) and meta.get("drainHeld") is True:
+        if _meta_is_held(meta):
             return True
         for key in ("drainHeldCardIds", "drainHeldCards"):
             val = card.get(key)
@@ -713,13 +721,13 @@ class McpLeaseManager:
             if run.get("drainHeld") is True:
                 return True
             rmeta = run.get("procMeta")
-            if isinstance(rmeta, dict) and rmeta.get("drainHeld") is True:
+            if _meta_is_held(rmeta):
                 return True
             if str(run.get("reasonCode") or "") == "orphan_process_drain_unverified":
                 drained = (
                     isinstance(rmeta, dict)
                     and str(rmeta.get("state") or "") == "drained"
-                    and rmeta.get("drainHeld") is not True
+                    and not _meta_is_held(rmeta)
                 )
                 if not drained:
                     return True

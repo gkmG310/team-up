@@ -88,6 +88,10 @@ def _win_kernel32():
         ctypes.POINTER(wintypes.FILETIME),
     ]
     k32.GetProcessTimes.restype = wintypes.BOOL
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.TerminateProcess.restype = wintypes.BOOL
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
     return k32
@@ -97,19 +101,22 @@ def _is_pid_alive(pid: int) -> bool:
     if type(pid) is not int or pid <= 0:
         return False
     if os.name == "nt":
+        if pid > 0xFFFFFFFF:
+            return True
         import ctypes
         from ctypes import wintypes
 
         k32 = _win_kernel32()
         handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
-            # ERROR_ACCESS_DENIED (5): process exists in another security context — fail closed!
-            return ctypes.get_last_error() == 5
+            # Only ERROR_INVALID_PARAMETER (87) proves the PID does not exist; fail closed on 5/8/other.
+            return ctypes.get_last_error() != 87
         try:
             code = wintypes.DWORD(0)
-            if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return code.value == 259  # STILL_ACTIVE
-            return False
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                # Query failure is indeterminate — never treat as exited.
+                return True
+            return code.value == 259  # STILL_ACTIVE
         finally:
             k32.CloseHandle(handle)
     try:
@@ -133,7 +140,7 @@ def _is_pid_alive(pid: int) -> bool:
 
 def _read_windows_start_ticks(pid: int) -> int | None:
     """Read Windows process creation FILETIME as an integer token for PID-reuse detection."""
-    if os.name != "nt" or type(pid) is not int or pid <= 0:
+    if os.name != "nt" or type(pid) is not int or pid <= 0 or pid > 0xFFFFFFFF:
         return None
     import ctypes
     from ctypes import wintypes
@@ -159,20 +166,69 @@ def _read_windows_start_ticks(pid: int) -> int | None:
         k32.CloseHandle(handle)
 
 
-def _windows_pid_inspect(pid: int | None, *, expected_start_ticks: int | None = None) -> str:
-    """Inspect a Windows PID and return 'gone' | 'owned_active' | 'unverified_active'."""
-    if type(pid) is not int or pid <= 0 or not _is_pid_alive(pid):
-        return "gone"
-    own_pid = os.getpid()
-    parent_pid = os.getppid() if hasattr(os, "getppid") else -1
-    if pid in (own_pid, parent_pid):
-        return "unverified_active"
-    if type(expected_start_ticks) is not int or expected_start_ticks <= 0:
-        return "unverified_active"
-    actual = _read_windows_start_ticks(pid)
-    if actual is None:
-        return "gone" if not _is_pid_alive(pid) else "unverified_active"
-    return "owned_active" if actual == expected_start_ticks else "unverified_active"
+def _drain_windows_owned_process(
+    pid: int | None,
+    *,
+    expected_start_ticks: int | None = None,
+    wait_ms: int = 5000,
+) -> tuple[str, list[int]]:
+    """Verify creation time, terminate, and confirm exit on the SAME Windows process HANDLE.
+
+    Returns ('gone', []) | ('drained', [pid]) | ('unverified', []).
+    Never re-opens by bare PID or invokes taskkill after verification, closing the PID-reuse race.
+    """
+    if type(pid) is not int or pid <= 0:
+        return "gone", []
+    if pid > 0xFFFFFFFF:
+        return "unverified", []
+    if type(wait_ms) is not int or wait_ms < 0 or wait_ms >= 0xFFFFFFFF:
+        return "unverified", []
+    if pid in (os.getpid(), os.getppid() if hasattr(os, "getppid") else -1):
+        return "unverified", []
+    if os.name != "nt":
+        return "unverified", []
+    import ctypes
+    from ctypes import wintypes
+
+    # PROCESS_TERMINATE (0x0001) | PROCESS_QUERY_LIMITED_INFORMATION (0x1000) | SYNCHRONIZE (0x00100000)
+    access = 0x00101001
+    k32 = _win_kernel32()
+    handle = k32.OpenProcess(access, False, pid)
+    if not handle:
+        return ("gone", []) if ctypes.get_last_error() == 87 else ("unverified", [])
+    try:
+        code = wintypes.DWORD(0)
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return "unverified", []
+        if code.value != 259:
+            return "gone", []
+        if type(expected_start_ticks) is not int or expected_start_ticks <= 0:
+            return "unverified", []
+        ct = wintypes.FILETIME()
+        et = wintypes.FILETIME()
+        kt = wintypes.FILETIME()
+        ut = wintypes.FILETIME()
+        if not k32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+            return "unverified", []
+        actual = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+        if actual != expected_start_ticks:
+            return "unverified", []
+        if not k32.TerminateProcess(handle, 1):
+            code2 = wintypes.DWORD(0)
+            if k32.GetExitCodeProcess(handle, ctypes.byref(code2)) and code2.value != 259:
+                return "gone", []
+            return "unverified", []
+        wait_res = k32.WaitForSingleObject(handle, wait_ms)
+        if wait_res != 0:  # WAIT_OBJECT_0
+            return "unverified", []
+        code3 = wintypes.DWORD(0)
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code3)) or code3.value == 259:
+            return "unverified", []
+        return "drained", [pid]
+    except Exception:
+        return "unverified", []
+    finally:
+        k32.CloseHandle(handle)
 
 
 def _posix_group_inspect(
@@ -455,7 +511,7 @@ def _drain_orphaned_dispatch_process_core(item: dict[str, Any]) -> tuple[bool, l
     if proc_meta.get("identityConflict") is True:
         # Conflicting cross-generation identity recorded: fail closed, never kill PID.
         return False, []
-    if proc_meta.get("isolated") is True and meta_state != "drained":
+    if proc_meta.get("isolated") is True and meta_state != "drained" and not (os.name == "nt" and pid_int is not None):
         from .docker_verify import cleanup_isolated_container, is_valid_isolated_container_name
 
         if not is_valid_isolated_container_name(proc_meta.get("containerName")):
@@ -488,20 +544,17 @@ def _drain_orphaned_dispatch_process_core(item: dict[str, Any]) -> tuple[bool, l
             # Partial legacy record (pid missing, pgid set): fail closed instead of assuming gone.
             return False, []
         expected_start_ticks = proc_meta.get("startTicks") if type(proc_meta.get("startTicks")) is int else None
-        win_state = _windows_pid_inspect(pid_int, expected_start_ticks=expected_start_ticks)
-        if win_state == "gone":
-            return True, []
-        if win_state == "owned_active":
-            proc_ok = terminate_pids([pid_int])
+        win_outcome, killed = _drain_windows_owned_process(pid_int, expected_start_ticks=expected_start_ticks)
+        if win_outcome in ("gone", "drained"):
             if proc_meta.get("isolated") is True:
                 from .docker_verify import cleanup_isolated_container, is_valid_isolated_container_name
 
                 if not is_valid_isolated_container_name(proc_meta.get("containerName")):
-                    return False, [pid_int]
+                    return False, killed
                 if not cleanup_isolated_container(str(proc_meta["containerName"])):
-                    return False, [pid_int]
-            return proc_ok, [pid_int]
-        # Unverified active PID (missing startTicks or recycled PID): never kill blindly!
+                    return False, killed
+            return True, killed
+        # Unverified (access denied, query error, missing startTicks, recycled PID, or timeout): hold lock!
         return False, []
 
     own_pid = os.getpid()
