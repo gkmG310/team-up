@@ -212,6 +212,49 @@ class TestV084Integration(unittest.TestCase):
             headers={"Host": f"127.0.0.1:{self.port}", "Origin": f"http://127.0.0.1:{self.port}"},
         )
         self.assertEqual(st_bad_cfg, 400)
+        # P2-8: non-bool enabled and non-list allowedHosts must return 400 (no silent coercion/drop)
+        for bad_body in (
+            {"action": "configure", "enabled": "false"},
+            {"action": "configure", "allowedHosts": "demo.tail000000.ts.net"},
+        ):
+            st_type, _, _ = self._req(
+                "POST",
+                "/api/ops/remote-access",
+                body=bad_body,
+                headers={"Host": f"127.0.0.1:{self.port}", "Origin": f"http://127.0.0.1:{self.port}"},
+            )
+            self.assertEqual(st_type, 400, bad_body)
+        # P2-9: _do_other_write rejects loopback with spoofed proxy headers with 403 (not 501)
+        st_put_spoof, _, _ = self._req(
+            "PUT",
+            "/api/ops/status",
+            headers={"Host": f"127.0.0.1:{self.port}", "X-Forwarded-For": "100.64.0.10"},
+        )
+        self.assertEqual(st_put_spoof, 403)
+        # P1-1: open remote SSE stream exits immediately once session is revoked
+        st_pair3, _, hdrs_pair3 = self._req("POST", "/api/auth/pair", body={"pin": "135790"}, headers=base_hdrs)
+        self.assertEqual(st_pair3, 200)
+        sse_cookie = hdrs_pair3["set-cookie"].split(";", 1)[0]
+        sse_closed = threading.Event()
+        def _read_sse():
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                c.request("GET", "/api/events?stream=1", headers={**base_hdrs, "Cookie": sse_cookie})
+                r = c.getresponse()
+                while True:
+                    chunk = r.read(256)
+                    if not chunk:
+                        break
+            finally:
+                c.close()
+                sse_closed.set()
+        sse_t = threading.Thread(target=_read_sse, daemon=True)
+        sse_t.start()
+        import time
+        time.sleep(0.2)
+        self.app.remote_access.revoke_all_sessions()
+        self.app.broadcaster.notify_live_progress()
+        self.assertTrue(sse_closed.wait(timeout=3.0), "SSE stream must terminate after revoke_all")
 
     def test_store_event_forwards_to_feishu_bot_redacted(self) -> None:
         self.app._on_store_event({

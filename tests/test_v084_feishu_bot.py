@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
 from teamupd.feishu_bot import (
@@ -388,6 +389,121 @@ class TestFeishuBot(unittest.TestCase):
         self.assertTrue(r_c1["accepted"])
         self.assertTrue(r_c2["deduplicated"])
         self.assertEqual(calls, ["T-10"])
+
+    def test_post_fix_audit_redaction_url_dedup_ttl_and_inflight(self) -> None:
+        # P1-3: Authorization Basic/Token, JSON Authorization/Cookie, standalone secret, spaced quoted values, PEM hyphen.
+        samples = [
+            ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ('{"Authorization": "Basic dXNlcjpwYXNz"}', "dXNlcjpwYXNz"),
+            ("Authorization: Token tok_abc12345", "tok_abc12345"),
+            ('{"Cookie": "sid=123456; app_secret=xyz999"}', "sid=123456"),
+            ('{"password": "my secret pass"}', "secret pass"),
+            ('client_secret=super_cs_val webhook_secret=wh_val jwt_secret=jwt_val secret=bare_s_val', "bare_s_val"),
+            ("-----BEGIN AGE-SECRET-KEY-----\nAGE-SECRET-KEY-1ABCDEFGH", "AGE-SECRET-KEY-1ABCDEFGH"),
+        ]
+        for raw, secret in samples:
+            cleaned = sanitize_feishu_text(raw, max_len=500)
+            self.assertNotIn(secret, cleaned, f"{raw!r} -> {cleaned!r}")
+
+        # P2-10: _normalize_base_url rejects empty userinfo, query, fragment, backslash, control chars, port 0.
+        for bad_url in (
+            "https://@demo.tail000000.ts.net",
+            "https://demo.tail000000.ts.net?",
+            "https://demo.tail000000.ts.net#",
+            "https://demo.tail000000.ts.net\\foo",
+            "https://demo.tail000000.ts.net:0",
+            "https://demo.tail000000.ts.net:70000",
+            "https://demo.tail000000.ts.net\x01",
+        ):
+            self.assertEqual(FeishuBotConfig.from_mapping({"baseUrl": bad_url}).base_url, "", bad_url)
+
+        # P1-4: fallback dedup expires after 60s TTL; invalid/rate-limited calls do not poison valid action_id.
+        now = [500.0]
+        calls: list[str] = []
+        cfg = FeishuBotConfig.from_mapping({
+            "enabled": True,
+            "appId": "cli_1",
+            "appSecret": "sec_1",
+            "allowedOpenIds": ["ou_1"],
+            "allowedChatIds": ["oc_1"],
+            "rateLimitPerMin": 1,
+        })
+        svc = FeishuBotService(
+            cfg,
+            transport=_FakeTransport(),
+            clock=lambda: now[0],
+            callbacks={
+                "status": lambda: calls.append("status") or "ok",
+                "approve": lambda tid, actor="": calls.append(f"approve:{tid}") or "ok",
+            },
+        )
+        # Malformed card action must NOT consume action_id
+        r_bad = svc.handle_card_action({"open_id": "ou_1", "chat_id": "oc_1", "action_id": "act-reuse", "action": "bogus", "target_id": "T-1"})
+        self.assertEqual(r_bad["reason"], "invalid_card_action")
+        # Valid call with same action_id succeeds
+        r_ok = svc.handle_card_action({"open_id": "ou_1", "chat_id": "oc_1", "action_id": "act-reuse", "action": "approve", "target_id": "T-1"})
+        self.assertTrue(r_ok["ok"])
+        # Rate-limited call with new action_id must NOT poison it
+        r_rl = svc.handle_card_action({"open_id": "ou_1", "chat_id": "oc_1", "action_id": "act-rl", "action": "approve", "target_id": "T-2"})
+        self.assertEqual(r_rl["reason"], "rate_limited")
+        now[0] += 61.0
+        r_after_rl = svc.handle_card_action({"open_id": "ou_1", "chat_id": "oc_1", "action_id": "act-rl", "action": "approve", "target_id": "T-2"})
+        self.assertTrue(r_after_rl["ok"])
+        # Fallback message dedup expires after 60s
+        now[0] += 61.0
+        self.assertTrue(svc.handle_inbound_message({"open_id": "ou_1", "chat_id": "oc_1", "text": "/status"})["ok"])
+        self.assertTrue(svc.handle_inbound_message({"open_id": "ou_1", "chat_id": "oc_1", "text": "/status"})["deduplicated"])
+        now[0] += 61.0
+        self.assertTrue(svc.handle_inbound_message({"open_id": "ou_1", "chat_id": "oc_1", "text": "/status"})["ok"])
+
+        # P1-5: concurrent handle_teamup_event deduplicates via _event_inflight.
+        entered = threading.Event()
+        release = threading.Event()
+        sent_count = [0]
+
+        class _SlowTransport:
+            def start(self, *, on_message=None, on_card_action=None):
+                return True, "ok"
+            def stop(self):
+                return None
+            def send_card(self, target_id, card, *, receive_id_type="chat_id"):
+                entered.set()
+                release.wait(timeout=2.0)
+                sent_count[0] += 1
+                return True, "ok"
+            def send_text(self, target_id, text, *, receive_id_type="chat_id"):
+                return True, "ok"
+
+        svc3 = FeishuBotService(cfg, transport=_SlowTransport())
+        ev = {"kind": "ready_to_accept", "taskRef": "T-RACE", "requestId": "req-race"}
+        res1: list[dict] = []
+        t1 = threading.Thread(target=lambda: res1.append(svc3.handle_teamup_event(ev)))
+        t1.start()
+        self.assertTrue(entered.wait(timeout=2.0))
+        res2 = svc3.handle_teamup_event(ev)
+        self.assertTrue(res2["deduplicated"])
+        release.set()
+        t1.join(timeout=2.0)
+        self.assertTrue(res1[0]["sent"])
+        self.assertEqual(sent_count[0], 1)
+
+        # P2-13: _last_error surfaced in redacted_status.
+        svc3._transport._last_error = "ws_loop_failed:RuntimeError"
+        self.assertIn("ws_loop_failed:RuntimeError", svc3.redacted_status()["detail"])
+
+        # P2-11: save refuses symlink target.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            real = root / "real.json"
+            real.write_text("{}", encoding="utf-8")
+            link = root / "feishu_bot.json"
+            try:
+                link.symlink_to(real)
+            except OSError:
+                pass
+            else:
+                with self.assertRaises(ValueError):
+                    cfg.save(root)
 
 
 if __name__ == "__main__":

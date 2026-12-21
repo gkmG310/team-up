@@ -57,10 +57,10 @@ _MAX_DEDUP_ENTRIES = 2048
 
 # Redaction patterns for outbound Feishu payloads (never leak secrets, tokens, cookies, or source code).
 _PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    r"-----BEGIN [A-Z0-9 _-]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 _-]*PRIVATE KEY-----",
     re.IGNORECASE,
 )
-_PEM_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\n]*", re.IGNORECASE)
+_PEM_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 _-]*PRIVATE KEY-----[^\n]*", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
 _CODE_FENCE_UNCLOSED_RE = re.compile(r"```[\s\S]*$")
 _TOKEN_PREFIX_RE = re.compile(
@@ -69,19 +69,22 @@ _TOKEN_PREFIX_RE = re.compile(
     r"cli_[A-Za-z0-9_-]{8,})\b"
 )
 _AUTH_HEADER_RE = re.compile(
-    r"(?im)\b(cookie|set-cookie)\s*[:=][^\r\n]*"
+    r"""(?im)\b(cookie|set-cookie)['"]?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]*)"""
 )
 _AUTH_BEARER_HEADER_RE = re.compile(
-    r"(?i)\b(authorization)\s*[:=]\s*(?:bearer\s+)?[^\s;,\"']+"
+    r"""(?i)\b(authorization)['"]?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:bearer|basic|token|digest)\s+[^\s,;}"']+|[^\s,;}"']+)"""
 )
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
 _KV_SECRET_RE = re.compile(
-    r"(?i)([A-Za-z0-9_.-]*(?:api[_-]?key|app[_-]?secret|cli[_-]?token|access[_-]?token|refresh[_-]?token|"
-    r"auth[_-]?token|session[_-]?token|secret[_-]?key|private[_-]?key|password|passwd|pass|cookie|session|token))"
-    r"['\"]?\s*[:=]\s*['\"]?[^\s,'\";}]+['\"]?"
+    r"""(?i)([A-Za-z0-9_.-]*(?:api[_-]?key|app[_-]?secret|client[_-]?secret|signing[_-]?secret|webhook[_-]?secret|"""
+    r"""jwt[_-]?secret|cli[_-]?token|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|"""
+    r"""secret[_-]?key|private[_-]?key|password|passwd|pass|secret|cookie|session|token))"""
+    r"""['"]?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,'";}\r\n]+)"""
 )
 _TS_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.ts\.net$")
 _MENTION_PREFIX_RE = re.compile(r"^(?:@_user_\d+\s+|@\S+\s+)+")
+_FALLBACK_DEDUP_TTL_SEC = 60.0
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _clean_str_tuple(raw: Any) -> tuple[str, ...]:
@@ -101,19 +104,25 @@ def _normalize_base_url(raw: Any) -> str:
     val = str(raw or "").strip().rstrip("/")
     if not val:
         return ""
-    if any(ch in val for ch in (" ", "\t", "\r", "\n", '"', "'", "<", ">", "\x00")):
+    if _CONTROL_CHARS_RE.search(val):
+        return ""
+    if any(ch in val for ch in (" ", '"', "'", "<", ">", "\\", "?", "#")):
         return ""
     parsed = urlsplit(val)
     if parsed.scheme.lower() != "https":
         return ""
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return ""
+    if parsed.query or parsed.fragment:
         return ""
     hostname = (parsed.hostname or "").lower()
     if not hostname or not _TS_HOST_RE.fullmatch(hostname):
         return ""
     try:
-        _ = parsed.port
+        port = parsed.port
     except ValueError:
+        return ""
+    if port is not None and not (1 <= int(port) <= 65535):
         return ""
     return val
 
@@ -127,7 +136,7 @@ def sanitize_feishu_text(text: Any, *, max_len: int = 240, first_line_only: bool
     s = _CODE_FENCE_UNCLOSED_RE.sub("[CODE_OMITTED]", s)
     s = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", s)
     # Redact unclosed PEM base64 body from BEGIN marker to end of string before header-only strip.
-    s = re.sub(r"(?i)-----BEGIN [A-Z0-9 ]*[\s\S]*$", "[REDACTED_PRIVATE_KEY]", s)
+    s = re.sub(r"(?i)-----BEGIN [A-Z0-9 _-]*[\s\S]*$", "[REDACTED_PRIVATE_KEY]", s)
     s = _PEM_HEADER_RE.sub("[REDACTED_PRIVATE_KEY]", s)
     if callable(_external_redact_secrets):
         try:
@@ -219,17 +228,32 @@ class FeishuBotConfig:
         root = Path(data_root)
         root.mkdir(parents=True, exist_ok=True)
         cfg_path = root / "feishu_bot.json"
+        if cfg_path.is_symlink():
+            raise ValueError("feishu_bot.json must not be a symlink")
         payload = json.dumps(self.to_dict(include_secret=True), ensure_ascii=False, indent=2).encode("utf-8")
         fd, tmp_name = tempfile.mkstemp(prefix=".feishu_bot.", suffix=".tmp", dir=str(root))
+        fd_owned = True
         try:
             try:
                 os.chmod(tmp_name, 0o600)
             except OSError:
                 pass
-            with os.fdopen(fd, "wb") as fp:
+            fp = os.fdopen(fd, "wb")
+            fd_owned = False
+            with fp:
                 fp.write(payload)
+                fp.flush()
+                try:
+                    os.fsync(fp.fileno())
+                except OSError:
+                    pass
             os.replace(tmp_name, cfg_path)
         except BaseException:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 os.unlink(tmp_name)
             except OSError:
@@ -340,6 +364,7 @@ class LarkOapiTransport:
         self._ws_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
+        self._last_error: str = ""
 
     def _load_sdk(self) -> tuple[Any | None, str]:
         if not self._app_id or not self._app_secret:
@@ -681,8 +706,9 @@ class FeishuBotService:
         self._state = "disabled" if not config.enabled else "stopped"
         self._detail = ""
         self._event_dedup: OrderedDict[tuple[str, str, str], float] = OrderedDict()
+        self._event_inflight: set[tuple[str, str, str]] = set()
         self._action_dedup: OrderedDict[str, float] = OrderedDict()
-        self._rate_windows: dict[str, deque[float]] = {}
+        self._rate_windows: OrderedDict[str, deque[float]] = OrderedDict()
 
     @property
     def config(self) -> FeishuBotConfig:
@@ -695,7 +721,13 @@ class FeishuBotService:
 
     def redacted_status(self) -> dict[str, Any]:
         with self._lock:
-            return self._config.redacted_status(state=self._state, detail=self._detail)
+            detail = self._detail
+            ws_err = str(getattr(self._transport, "_last_error", "") or "")
+            if ws_err and not detail:
+                detail = ws_err
+            elif ws_err and ws_err not in detail:
+                detail = f"{detail}; {ws_err}"
+            return self._config.redacted_status(state=self._state, detail=detail)
 
     def start(self) -> tuple[bool, str]:
         with self._lock:
@@ -765,15 +797,33 @@ class FeishuBotService:
                 self._event_dedup.popitem(last=False)
             return True
 
-    def _remember_action_id(self, dedup_id: str) -> bool:
-        """Return True if dedup_id is new (or empty), False if duplicate."""
+    def _is_action_duplicate(self, dedup_id: str, *, ttl_sec: float | None = None) -> bool:
+        """Read-only check whether dedup_id is currently recorded (honoring optional TTL)."""
+        clean = str(dedup_id or "").strip()
+        if not clean:
+            return False
+        now = self._clock()
+        with self._lock:
+            ts = self._action_dedup.get(clean)
+            if ts is None:
+                return False
+            if ttl_sec is not None and (now - ts) >= ttl_sec:
+                self._action_dedup.pop(clean, None)
+                return False
+            return True
+
+    def _remember_action_id(self, dedup_id: str, *, ttl_sec: float | None = None) -> bool:
+        """Return True if dedup_id is new (or expired beyond ttl_sec), False if duplicate."""
         clean = str(dedup_id or "").strip()
         if not clean:
             return True
+        now = self._clock()
         with self._lock:
-            if clean in self._action_dedup:
+            ts = self._action_dedup.get(clean)
+            if ts is not None and (ttl_sec is None or (now - ts) < ttl_sec):
                 return False
-            self._action_dedup[clean] = self._clock()
+            self._action_dedup.pop(clean, None)
+            self._action_dedup[clean] = now
             while len(self._action_dedup) > _MAX_DEDUP_ENTRIES:
                 self._action_dedup.popitem(last=False)
             return True
@@ -790,9 +840,13 @@ class FeishuBotService:
             for k in stale_keys:
                 self._rate_windows.pop(k, None)
             if len(self._rate_windows) >= _MAX_DEDUP_ENTRIES and actor_key not in self._rate_windows:
-                oldest_key = next(iter(self._rate_windows))
-                self._rate_windows.pop(oldest_key, None)
-            q = self._rate_windows.setdefault(actor_key, deque())
+                self._rate_windows.popitem(last=False)
+            q = self._rate_windows.get(actor_key)
+            if q is None:
+                q = deque()
+                self._rate_windows[actor_key] = q
+            else:
+                self._rate_windows.move_to_end(actor_key)
             while q and q[0] <= cutoff:
                 q.popleft()
             if len(q) >= limit:
@@ -829,27 +883,32 @@ class FeishuBotService:
         ).strip()
         dedup_key = (kind, task_ref, attempt_or_req)
         with self._lock:
-            if dedup_key in self._event_dedup:
+            if dedup_key in self._event_dedup or dedup_key in self._event_inflight:
                 return {
                     "ok": True,
                     "sent": False,
                     "deduplicated": True,
                     "dedupKey": list(dedup_key),
                 }
+            self._event_inflight.add(dedup_key)
 
         card = build_event_card(event, base_url=self._config.base_url)
         deliveries: list[dict[str, Any]] = []
         any_sent = False
-        for recv_type, target_id in targets:
-            try:
-                ok, reason = self._transport.send_card(target_id, card, receive_id_type=recv_type)
-            except Exception as exc:
-                ok, reason = False, f"send_exception:{type(exc).__name__}"
-            deliveries.append({"receiveIdType": recv_type, "targetId": target_id, "ok": ok, "reason": reason})
-            if ok:
-                any_sent = True
-        if any_sent:
-            self._remember_event_key(dedup_key)
+        try:
+            for recv_type, target_id in targets:
+                try:
+                    ok, reason = self._transport.send_card(target_id, card, receive_id_type=recv_type)
+                except Exception as exc:
+                    ok, reason = False, f"send_exception:{type(exc).__name__}"
+                deliveries.append({"receiveIdType": recv_type, "targetId": target_id, "ok": ok, "reason": reason})
+                if ok:
+                    any_sent = True
+            if any_sent:
+                self._remember_event_key(dedup_key)
+        finally:
+            with self._lock:
+                self._event_inflight.discard(dedup_key)
         return {
             "ok": any_sent,
             "sent": any_sent,
@@ -896,11 +955,14 @@ class FeishuBotService:
         event_id = str(payload.get("event_id") or payload.get("eventId") or payload.get("message_id") or "").strip()
         actor_key = open_id or chat_id
         raw_text = str(payload.get("text") or "")
-        if not event_id:
-            fallback_digest = hashlib.sha256(f"msg:{actor_key}:{raw_text}".encode("utf-8")).hexdigest()[:24]
-            if not self._remember_action_id(f"msg-fb:{fallback_digest}"):
-                return {"ok": True, "accepted": False, "deduplicated": True, "reason": "duplicate_event"}
-        elif not self._remember_action_id(f"msg:{event_id}"):
+        is_fallback = not event_id
+        dedup_key = (
+            f"msg-fb:{hashlib.sha256(f'msg:{actor_key}:{raw_text}'.encode('utf-8')).hexdigest()[:24]}"
+            if is_fallback
+            else f"msg:{event_id}"
+        )
+        dedup_ttl = _FALLBACK_DEDUP_TTL_SEC if is_fallback else None
+        if self._is_action_duplicate(dedup_key, ttl_sec=dedup_ttl):
             return {"ok": True, "accepted": False, "deduplicated": True, "reason": "duplicate_event"}
 
         if not self._allow_rate_limit(actor_key):
@@ -918,6 +980,9 @@ class FeishuBotService:
             reply = "不支持的指令，可用：/status、/tasks、/approve <id>、/reject <id>、/dispatch <project> <prompt>"
             self._reply_text(chat_id=chat_id, open_id=open_id, text=reply)
             return {"ok": False, "accepted": True, "command": "unknown", "reply": reply}
+
+        if not self._remember_action_id(dedup_key, ttl_sec=dedup_ttl):
+            return {"ok": True, "accepted": False, "deduplicated": True, "reason": "duplicate_event"}
 
         if cmd == "status":
             ok, reply = self._invoke_callback("status")
@@ -951,6 +1016,9 @@ class FeishuBotService:
 
         action = str(payload.get("action") or "").strip().lower()
         target_id = str(payload.get("target_id") or payload.get("targetId") or "").strip()
+        if action not in ("approve", "reject") or not target_id:
+            return {"ok": False, "accepted": False, "reason": "invalid_card_action"}
+
         actor_key = open_id or chat_id
         action_id = str(
             payload.get("action_id")
@@ -959,18 +1027,21 @@ class FeishuBotService:
             or payload.get("eventId")
             or ""
         ).strip()
-        if not action_id:
-            fb_card = hashlib.sha256(f"card:{actor_key}:{action}:{target_id}".encode("utf-8")).hexdigest()[:24]
-            if not self._remember_action_id(f"card-fb:{fb_card}"):
-                return {"ok": True, "accepted": False, "deduplicated": True, "reason": "duplicate_action"}
-        elif not self._remember_action_id(f"card:{action_id}"):
+        is_fallback = not action_id
+        dedup_key = (
+            f"card-fb:{hashlib.sha256(f'card:{actor_key}:{action}:{target_id}'.encode('utf-8')).hexdigest()[:24]}"
+            if is_fallback
+            else f"card:{action_id}"
+        )
+        dedup_ttl = _FALLBACK_DEDUP_TTL_SEC if is_fallback else None
+        if self._is_action_duplicate(dedup_key, ttl_sec=dedup_ttl):
             return {"ok": True, "accepted": False, "deduplicated": True, "reason": "duplicate_action"}
 
         if not self._allow_rate_limit(actor_key):
             return {"ok": False, "accepted": False, "reason": "rate_limited"}
 
-        if action not in ("approve", "reject") or not target_id:
-            return {"ok": False, "accepted": False, "reason": "invalid_card_action"}
+        if not self._remember_action_id(dedup_key, ttl_sec=dedup_ttl):
+            return {"ok": True, "accepted": False, "deduplicated": True, "reason": "duplicate_action"}
 
         ok, reply = self._invoke_callback(action, target_id, actor=open_id)
         return {

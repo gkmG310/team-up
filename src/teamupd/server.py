@@ -1562,7 +1562,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         tokens = self.headers.get_all("X-TeamUp-CLI-Token") or []
         if len(tokens) != 1:
             return False
-        if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
+        if (self.headers.get_all("Origin") or []) or (self.headers.get_all("Sec-Fetch-Site") or []):
             return False
         tok = tokens[0].strip()
         return bool(_HEX64.fullmatch(tok) and hmac.compare_digest(tok.lower(), self.app.cli_token.lower()))
@@ -1767,10 +1767,22 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         cursor = since
         _, initial_latest = self.app.store.list_events(since=0, limit=1, project_id=project_id)
         live_tick = self.app.broadcaster._live_tick
+        is_remote_sse = self._is_remote()
+        sse_cookie = self.headers.get("Cookie") or ""
+        def _sse_session_ok() -> bool:
+            if not is_remote_sse:
+                return True
+            if not bool(self.app.remote_access.redacted_status().get("enabled")):
+                return False
+            return bool(self.app.remote_access.validate_session(sse_cookie))
         deadline = time.monotonic() + 300.0
         while time.monotonic() < deadline:
+            if not _sse_session_ok():
+                return
             events, latest = self.app.store.list_events(since=cursor, limit=100, project_id=project_id)
             for ev in events:
+                if not _sse_session_ok():
+                    return
                 out_ev = {**ev, "replayed": True} if int(ev.get("seq") or 0) <= initial_latest else ev
                 frame = (
                     f"retry: 3000\nid: {ev['seq']}\nevent: {ev['kind']}\n"
@@ -1784,7 +1796,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 cursor = max(cursor, latest)
             else:
                 continue
-            new_seq, new_tick = self.app.broadcaster.wait_after(cursor, live_tick, timeout=15.0)
+            sse_wait = 2.0 if is_remote_sse else 15.0
+            new_seq, new_tick = self.app.broadcaster.wait_after(cursor, live_tick, timeout=sse_wait)
+            if not _sse_session_ok():
+                return
             if new_seq <= cursor and new_tick > live_tick:
                 live_tick = new_tick
                 if not write_chunk('event: workbench_sync\ndata: {"kind":"workbench_sync","ephemeral":true}\n\n'):
@@ -1802,7 +1817,13 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
         # CLI identity challenge-response proof (pre-auth on same keep-alive socket)
         if path == "/api/cli/proof":
-            if self._is_remote() or not self._remote_headers_valid() or not self._local_host_ok() or self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
+            if (
+                self._is_remote()
+                or not self._remote_headers_valid()
+                or not self._local_host_ok()
+                or (self.headers.get_all("Origin") or [])
+                or (self.headers.get_all("Sec-Fetch-Site") or [])
+            ):
                 self._send_json({"ok": False, "code": "cli_access_denied"}, status=403, close=True)
                 return
             chal = (qs.get("challenge") or [""])[0].strip()
@@ -2326,9 +2347,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         return True
 
     def _do_other_write(self) -> None:
-        ok_auth, is_cli = self._authorize(write=True)
+        parsed = urlparse(self.path)
+        ok_auth, is_cli, auth_status, auth_code = self._authorize_request(parsed.path, write=True)
         if not ok_auth:
-            self._send_json({"ok": False, "code": "unauthorized"}, status=403, close=True)
+            self._send_json({"ok": False, "code": auth_code}, status=auth_status, close=True)
             return
         if self._reject_sandbox_write(is_cli=is_cli):
             return
@@ -2398,6 +2420,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/auth/logout":
             self.app.remote_access.revoke_session(self.headers.get("Cookie") or "")
+            self.app.broadcaster.notify_live_progress()
             clear_hdr = f"{REMOTE_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
             if self._is_remote():
                 clear_hdr += "; Secure"
@@ -2412,6 +2435,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             action = str(body.get("action") or "").strip().lower()
             if action == "revoke_all":
                 new_gen = self.app.remote_access.revoke_all_sessions()
+                self.app.broadcaster.notify_live_progress()
                 self._send_json(
                     {"ok": True, "deviceGeneration": new_gen, **self.app.remote_access.redacted_status()},
                     close=is_cli,
@@ -2420,15 +2444,23 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if self._is_remote():
                 raise StoreError("remote_admin_denied", "配置或重设配对 PIN 仅允许本机操作", status=403)
             if action == "configure":
-                enabled_arg = body.get("enabled") if "enabled" in body else None
-                hosts_arg = body.get("allowedHosts") if "allowedHosts" in body else None
+                has_enabled = "enabled" in body and body.get("enabled") is not None
+                enabled_arg = body.get("enabled") if has_enabled else None
+                if has_enabled and not isinstance(enabled_arg, bool):
+                    raise StoreError("invalid_remote_access_config", "enabled 必须为布尔值", status=400)
+                has_hosts = "allowedHosts" in body and body.get("allowedHosts") is not None
+                hosts_arg = body.get("allowedHosts") if has_hosts else None
+                if has_hosts and not isinstance(hosts_arg, list):
+                    raise StoreError("invalid_remote_access_config", "allowedHosts 必须为列表", status=400)
                 try:
                     self.app.remote_access.configure(
-                        enabled=bool(enabled_arg) if enabled_arg is not None else None,
-                        allowed_hosts=list(hosts_arg) if isinstance(hosts_arg, list) else None,
+                        enabled=enabled_arg if has_enabled else None,
+                        allowed_hosts=list(hosts_arg) if has_hosts else None,
                     )
                 except ValueError as exc:
                     raise StoreError("invalid_remote_access_config", str(exc), status=400) from exc
+                if enabled_arg is False:
+                    self.app.broadcaster.notify_live_progress()
                 self._send_json({"ok": True, **self.app.remote_access.redacted_status()}, close=is_cli)
                 return
             if action == "set_pin":
