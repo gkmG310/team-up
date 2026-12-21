@@ -914,7 +914,8 @@
   function showToast(text, tone = "info", durationMs = 5200) {
     if (!toastEl || !text) return;
     toastEl.textContent = text;
-    toastEl.className = "v4-toast" + (tone === "warn" ? " is-warn" : tone === "ok" ? " is-ok" : "");
+    const toneClass = tone === "error" ? " is-error" : tone === "warn" ? " is-warn" : tone === "ok" ? " is-ok" : "";
+    toastEl.className = "v4-toast" + toneClass;
     toastEl.hidden = false;
     if (toastTimer) window.clearTimeout(toastTimer);
     toastTimer = window.setTimeout(() => { toastEl.hidden = true; }, durationMs);
@@ -16450,11 +16451,14 @@
             return;
           }
           hideAuthOverlay(true);
-          void loadProjects();
+          void loadProjects().finally(() => { connectEventStream(); });
           void loadOpsStatus();
-          connectEventStream();
           void refreshQuotasApi();
           void loadHostsCatalog();
+          if (typeof loadModelsCatalog === "function") void loadModelsCatalog();
+          if (typeof loadHostModes === "function") void loadHostModes();
+          if (typeof loadPendingDrafts === "function") void loadPendingDrafts();
+          if (typeof refreshStageCacheMeter === "function") void refreshStageCacheMeter();
         } catch (_) {
           if (authErr) authErr.textContent = "网络异常，请稍后重试。";
         } finally {
@@ -16488,6 +16492,11 @@
             showLogoutError(String(data.message || data.error || "注销远端会话失败，请稍后重试。"));
             return;
           }
+          if (eventSource) {
+            try { eventSource.close(); } catch (_) {}
+            eventSource = null;
+          }
+          if (typeof stopEventTimers === "function") stopEventTimers();
           showAuthOverlay("已注销当前远端会话，如需继续请重新配对。");
         } catch (_) {
           showLogoutError("网络异常，注销远端会话失败，请稍后重试。");

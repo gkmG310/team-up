@@ -7,8 +7,13 @@ from email.message import Message
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO / "src") not in sys.path:
+    sys.path.insert(0, str(REPO / "src"))
 
 from teamupd.remote_access import (
     COOKIE_NAME,
@@ -332,6 +337,99 @@ class TestV084RemoteAccess(unittest.TestCase):
             self.assertFalse(ok_revoked)
             self.assertEqual(code_revoked, 401)
             self.assertEqual(reason_revoked, "remote_auth_required")
+
+    def test_expired_lockout_resets_after_disk_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            mgr = RemoteAccessManager(root)
+            mgr.configure(enabled=True, allowed_hosts=["my-pc.tail12345.ts.net"])
+            mgr.set_pin("847291")
+            t0 = datetime(2026, 12, 21, 18, 0, 0, tzinfo=timezone.utc)
+            for _ in range(MAX_PIN_FAILURES):
+                result = mgr.verify_pin("000000", now=t0)
+            self.assertEqual(result["reason"], "pin_locked_out")
+
+            other = RemoteAccessManager(root)
+            other.configure(enabled=True)
+            result = mgr.verify_pin("000000", now=t0 + timedelta(seconds=PIN_LOCKOUT_SECONDS + 1))
+            self.assertEqual(result["status"], 401)
+            self.assertEqual(result["reason"], "invalid_pin")
+            state = json.loads((root / "remote_access.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["failCount"], 1)
+            self.assertEqual(state["lockoutUntil"], "")
+
+    def test_forwarded_proto_and_host_are_enforced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = RemoteAccessManager(Path(tmpdir))
+            mgr.configure(enabled=True, allowed_hosts=["a.tail1.ts.net"])
+            for forwarded in (
+                "for=100.64.0.10;proto=http;host=a.tail1.ts.net",
+                "for=100.64.0.10;proto=https;host=evil.com",
+            ):
+                result = mgr.authorize_request(
+                    "100.64.0.10",
+                    "/",
+                    {"Host": "a.tail1.ts.net", "Forwarded": forwarded},
+                )
+                self.assertEqual(result, (False, 403, "remote_origin_denied"))
+            self.assertEqual(
+                mgr.authorize_request(
+                    "100.64.0.10",
+                    "/",
+                    {"Host": "a.tail1.ts.net", "Forwarded": "for=100.64.0.10;proto=https;host=a.tail1.ts.net"},
+                ),
+                (True, 200, "public_shell"),
+            )
+
+    def test_origin_and_effective_host_ports_must_match_https_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = RemoteAccessManager(Path(tmpdir))
+            mgr.configure(enabled=True, allowed_hosts=["a.tail1.ts.net"])
+            self.assertEqual(
+                mgr.authorize_request(
+                    "100.64.0.10",
+                    "/",
+                    {"Host": "a.tail1.ts.net", "Origin": "https://a.tail1.ts.net:8443"},
+                ),
+                (False, 403, "remote_origin_denied"),
+            )
+            self.assertEqual(
+                mgr.authorize_request("100.64.0.10", "/", {"Host": "a.tail1.ts.net:8443"}),
+                (False, 403, "remote_origin_denied"),
+            )
+            self.assertEqual(
+                mgr.authorize_request(
+                    "100.64.0.10",
+                    "/",
+                    {"Host": "a.tail1.ts.net:443", "Origin": "https://a.tail1.ts.net"},
+                ),
+                (True, 200, "public_shell"),
+            )
+
+    def test_duplicate_cookie_name_in_single_header_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = RemoteAccessManager(Path(tmpdir))
+            token, _ = mgr.create_session()
+            self.assertTrue(mgr.validate_session(f"{COOKIE_NAME}={token}"))
+            duplicate = f"other=1; {COOKIE_NAME}={token}; {COOKIE_NAME}={token}"
+            self.assertFalse(mgr.validate_session(duplicate))
+
+    def test_pbkdf2_semaphore_exhaustion_returns_pin_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = RemoteAccessManager(Path(tmpdir))
+            mgr.set_pin("847291")
+            for _ in range(4):
+                self.assertTrue(mgr._pbkdf2_sem.acquire(timeout=0))
+            try:
+                result = mgr.verify_pin("847291")
+            finally:
+                for _ in range(4):
+                    mgr._pbkdf2_sem.release()
+            self.assertEqual(
+                result,
+                {"ok": False, "status": 429, "reason": "pin_busy", "retryAfter": 1},
+            )
+            self.assertTrue(mgr.verify_pin("847291")["ok"])
 
     def test_redacted_status_and_tailscale_cmd_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

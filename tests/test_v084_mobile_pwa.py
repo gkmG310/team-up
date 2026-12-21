@@ -195,6 +195,44 @@ class TestV084MobilePwa(unittest.TestCase):
         self.assertIn("注销远端", doc)
         self.assertNotIn("验证并进入", doc)
 
+    def test_v084_card2_hardening_logout_sse_reorder_toast_error_sw_redirect_docs(self) -> None:
+        js = WORKBENCH_JS_PATH.read_text(encoding="utf-8")
+
+        # 1) Logout success path closes active SSE and stops event timers before showing overlay.
+        logout_idx = js.index('window.fetch("/api/auth/logout"')
+        overlay_idx = js.index('showAuthOverlay("已注销当前远端会话', logout_idx)
+        logout_success = js[logout_idx:overlay_idx]
+        self.assertIn("if (eventSource) {", logout_success)
+        self.assertIn("eventSource.close()", logout_success)
+        self.assertIn("eventSource = null", logout_success)
+        self.assertIn("stopEventTimers()", logout_success)
+
+        # 2) Pair success rehydrates with loadProjects().finally(connectEventStream) and fills other loaders.
+        pair_idx = js.index('window.fetch("/api/auth/pair"')
+        pair_logout_idx = js.index('window.fetch("/api/auth/logout"', pair_idx)
+        pair_block = js[pair_idx:pair_logout_idx]
+        self.assertIn("loadProjects().finally(() => { connectEventStream(); })", pair_block)
+        self.assertNotIn("\n          connectEventStream();", pair_block)
+        for fn_name in ("loadModelsCatalog", "loadHostModes", "loadPendingDrafts", "refreshStageCacheMeter"):
+            self.assertIn(f'typeof {fn_name} === "function"', pair_block)
+            self.assertIn(f"void {fn_name}();", pair_block)
+
+        # 3) showToast supports distinct error tone instead of falling back to neutral.
+        toast_idx = js.index("function showToast(")
+        toast_block = js[toast_idx : toast_idx + 600]
+        self.assertIn('tone === "error"', toast_block)
+        self.assertIn("is-error", toast_block)
+
+        # 4) sw.js cache version bump and redirect guard before cache.put.
+        sw = SW_PATH.read_text(encoding="utf-8")
+        self.assertIn('const CACHE_NAME = "teamup-static-shell-v084-r2";', sw)
+        self.assertIn("!res.redirected", sw)
+        self.assertLess(sw.index("!res.redirected"), sw.index("cache.put(cacheKey"))
+
+        # 5) docs include card.action.trigger callback subscription matching feishu_bot.py.
+        doc = DOCS_PATH.read_text(encoding="utf-8")
+        self.assertIn("card.action.trigger", doc)
+
 
 if __name__ == "__main__":
     unittest.main()

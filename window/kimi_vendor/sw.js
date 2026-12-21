@@ -1,7 +1,7 @@
 /* Team Up v0.8.4 Safe Service Worker (static shell only; /api/* & /events are strictly network-only). */
 "use strict";
 
-const CACHE_NAME = "teamup-static-shell-v084";
+const CACHE_NAME = "teamup-static-shell-v084-r2";
 const STATIC_SHELL_PATHS = new Set([
   "/",
   "/index.html",
@@ -76,7 +76,7 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     fetch(req)
       .then((res) => {
-        if (res && res.status === 200 && res.type === "basic") {
+        if (res && res.status === 200 && res.type === "basic" && !res.redirected) {
           const clone = res.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, clone)).catch(() => undefined);
         }

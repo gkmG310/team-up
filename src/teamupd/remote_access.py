@@ -182,6 +182,42 @@ def _extract_hostname(raw_host: str) -> str:
     return text
 
 
+def _extract_host_port(raw_host: str, default_port: int = 443) -> tuple[str, int] | None:
+    text = str(raw_host or "").strip().lower()
+    hostname = _extract_hostname(text)
+    if not hostname:
+        return None
+    if text.startswith("["):
+        rest = text[text.find("]") + 1:]
+    elif ":" in text:
+        rest = ":" + text.rsplit(":", 1)[1]
+    else:
+        rest = ""
+    return hostname, int(rest[1:]) if rest else default_port
+
+
+def _parse_forwarded_header(raw: str) -> tuple[str, str] | None:
+    if not isinstance(raw, str) or not raw.strip() or "," in raw:
+        return None
+    values: dict[str, str] = {}
+    for part in raw.split(";"):
+        if "=" not in part:
+            return None
+        key, value = part.split("=", 1)
+        key = key.strip().lower()
+        if key not in ("proto", "host"):
+            continue
+        if key in values:
+            return None
+        value = value.strip()
+        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+            value = value[1:-1]
+        if not value or '"' in value or "\\" in value:
+            return None
+        values[key] = value.lower()
+    return values.get("proto", ""), values.get("host", "")
+
+
 def _normalize_allowed_host(raw: object) -> str:
     if not isinstance(raw, str):
         raise ValueError(f"invalid_allowed_host: {raw!r}")
@@ -232,14 +268,19 @@ def _hash_token(token: str) -> str:
 def _extract_cookie_token(cookie_header: str) -> str:
     if not isinstance(cookie_header, str) or not cookie_header.strip():
         return ""
+    token = ""
+    found = False
     for part in cookie_header.split(";"):
         piece = part.strip()
         if not piece or "=" not in piece:
             continue
         k, v = piece.split("=", 1)
         if k.strip() == COOKIE_NAME:
-            return v.strip()
-    return ""
+            if found:
+                return ""
+            token = v.strip()
+            found = True
+    return token
 
 
 def _normalize_request_path(path: str) -> str:
@@ -315,6 +356,7 @@ class RemoteAccessManager:
         self.data_root = root
         self.config_path = root / "remote_access.json"
         self._lock = threading.RLock()
+        self._pbkdf2_sem = threading.BoundedSemaphore(4)
         self._state: dict[str, Any] = self._default_state()
         self._config_sig: tuple[int, int, int] | None = None
         self._load()
@@ -494,8 +536,8 @@ class RemoteAccessManager:
                     "reason": "pin_locked_out",
                     "retryAfter": retry_after,
                 }
-            # Clear expired lockout window if any
-            if self._state.get("lockoutUntil"):
+            lockout_until = _parse_utc_iso(self._state.get("lockoutUntil"))
+            if lockout_until is not None and lockout_until <= now_dt:
                 self._state["lockoutUntil"] = ""
                 self._state["failCount"] = 0
 
@@ -516,7 +558,17 @@ class RemoteAccessManager:
         if candidate:
             try:
                 salt_bytes = bytes.fromhex(pin_salt)
-                computed = hashlib.pbkdf2_hmac("sha256", candidate.encode("utf-8"), salt_bytes, iterations).hex()
+                if not self._pbkdf2_sem.acquire(timeout=2.0):
+                    return {
+                        "ok": False,
+                        "status": 429,
+                        "reason": "pin_busy",
+                        "retryAfter": 1,
+                    }
+                try:
+                    computed = hashlib.pbkdf2_hmac("sha256", candidate.encode("utf-8"), salt_bytes, iterations).hex()
+                finally:
+                    self._pbkdf2_sem.release()
                 matched = hmac.compare_digest(computed, pin_hash)
             except ValueError:
                 matched = False
@@ -531,6 +583,10 @@ class RemoteAccessManager:
                     "reason": "pin_locked_out",
                     "retryAfter": retry_after,
                 }
+            lockout_until = _parse_utc_iso(self._state.get("lockoutUntil"))
+            if lockout_until is not None and lockout_until <= now_dt:
+                self._state["lockoutUntil"] = ""
+                self._state["failCount"] = 0
             # Guard against concurrent PIN rotation while PBKDF2 was running.
             if (
                 str(self._state.get("pinHash") or "") != pin_hash
@@ -735,25 +791,42 @@ class RemoteAccessManager:
                 if len(_header_get_all(headers, hdr)) > 1:
                     return False, 403, "remote_origin_denied"
 
+        forwarded_host = ""
+        forwarded = _header_get(headers, "forwarded")
+        if forwarded:
+            parsed_forwarded = _parse_forwarded_header(forwarded)
+            if parsed_forwarded is None:
+                return False, 403, "remote_origin_denied"
+            forwarded_proto, forwarded_host = parsed_forwarded
+            if forwarded_proto != "https" or not self.is_allowed_host(forwarded_host, allow_loopback=False):
+                return False, 403, "remote_origin_denied"
+
         fwd_proto = _header_get(headers, "x-forwarded-proto").lower()
         if fwd_proto and fwd_proto != "https":
             return False, 403, "remote_origin_denied"
 
         fwd_host = _header_get(headers, "x-forwarded-host")
+        if fwd_host and not self.is_allowed_host(fwd_host, allow_loopback=False):
+            return False, 403, "remote_origin_denied"
         raw_host = _header_get(headers, "host")
-        effective_host = fwd_host or raw_host
+        effective_host = forwarded_host or fwd_host or raw_host
         if not effective_host or not self.is_allowed_host(effective_host, allow_loopback=False):
             return False, 403, "remote_origin_denied"
-        if fwd_host and raw_host and not self.is_allowed_host(raw_host, allow_loopback=True):
+        if (forwarded_host or fwd_host) and raw_host and not self.is_allowed_host(raw_host, allow_loopback=True):
             return False, 403, "remote_origin_denied"
+        effective_parts = _extract_host_port(effective_host)
+        if effective_parts is None or effective_parts[1] != 443:
+            return False, 403, "remote_origin_denied"
+        effective_hostname, effective_port = effective_parts
 
         origin = _header_get(headers, "origin")
         if origin:
             if not self.is_allowed_origin(origin, allow_loopback=False):
                 return False, 403, "remote_origin_denied"
-            origin_host = (urlsplit(origin.strip()).hostname or "").lower()
-            effective_hostname = _extract_hostname(effective_host)
-            if not origin_host or origin_host != effective_hostname:
+            parsed_origin = urlsplit(origin.strip())
+            origin_host = (parsed_origin.hostname or "").lower()
+            origin_port = parsed_origin.port or 443
+            if not origin_host or origin_host != effective_hostname or origin_port != effective_port:
                 return False, 403, "remote_origin_denied"
 
         if is_cli_or_mcp_path(path):
