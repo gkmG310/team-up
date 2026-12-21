@@ -55,6 +55,10 @@ ROUTE_CARDS = "/api/mcp/worker/cards"
 ROUTE_HEARTBEAT = "/api/mcp/worker/heartbeat"
 ROUTE_SUBMIT = "/api/mcp/worker/submit"
 ROUTE_RELEASE = "/api/mcp/worker/release"
+ROUTE_FS_LIST = "/api/mcp/worker/fs/list"
+ROUTE_FS_READ = "/api/mcp/worker/fs/read"
+ROUTE_FS_EDIT = "/api/mcp/worker/fs/edit"
+ROUTE_VERIFY = "/api/mcp/worker/verify"
 
 TOOL_NAMES = (
     "teamup_wait_for_card",
@@ -485,6 +489,59 @@ class TeamUpSessionClient:
             "reason": reason,
         }
         return self.call("POST", ROUTE_RELEASE, data=payload)
+
+    def list_files(self, *, dispatch_id: str, subdir: str = "", max_entries: int = 200) -> dict:
+        payload = {
+            "role": self.role,
+            "dispatchId": dispatch_id,
+            "dispatch_id": dispatch_id,
+            "subdir": subdir,
+            "maxEntries": int(max_entries),
+        }
+        return self.call("POST", ROUTE_FS_LIST, data=payload)
+
+    def read_file(self, *, dispatch_id: str, path: str, start_line: int = 1, end_line: int = 400) -> dict:
+        payload = {
+            "role": self.role,
+            "dispatchId": dispatch_id,
+            "dispatch_id": dispatch_id,
+            "path": path,
+            "startLine": int(start_line),
+            "endLine": int(end_line),
+        }
+        return self.call("POST", ROUTE_FS_READ, data=payload)
+
+    def edit_file(
+        self,
+        *,
+        dispatch_id: str,
+        path: str,
+        mode: str = "replace",
+        target: str = "",
+        replacement: str = "",
+        content: str = "",
+        expected_count: int = 1,
+    ) -> dict:
+        payload = {
+            "role": self.role,
+            "dispatchId": dispatch_id,
+            "dispatch_id": dispatch_id,
+            "path": path,
+            "mode": mode,
+            "target": target,
+            "replacement": replacement,
+            "content": content,
+            "expectedCount": int(expected_count),
+        }
+        return self.call("POST", ROUTE_FS_EDIT, data=payload)
+
+    def run_verify(self, *, dispatch_id: str) -> dict:
+        payload = {
+            "role": self.role,
+            "dispatchId": dispatch_id,
+            "dispatch_id": dispatch_id,
+        }
+        return self.call("POST", ROUTE_VERIFY, data=payload, timeout=SUBMIT_TIMEOUT_SEC)
 
 
 class FrameError(Exception):

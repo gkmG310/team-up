@@ -2,8 +2,8 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项、**合回 `main` 分支（确保 `main` 始终指向最新已发布稳定版）**、在 `main` 上打 tag 并推送；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.8.0`（分支 `release/v0.8.0`，最后同步日期：2026-12-20）
-> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）、热修（`v0.6.2`–`v0.6.6`）、E1 优雅换版（`v0.7.0`）、E2/E3/E5 工程底座（`v0.7.1`）、E4/E6/E7/E8 协作效率/沙箱验收/可观测诊断（`v0.7.2`）与桌面端 MCP 看门狗/Kimi Work 原生插件及动态模型目录（`v0.7.3` + `f6a15d0` + `76ee52e`）已发版；控制面信号保真（`v0.8.0`）正在收口发版**
+> **现网基线**：`v0.8.2`（分支 `release/v0.8.2`，最后同步日期：2026-12-21）
+> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）、热修（`v0.6.2`–`v0.6.6`）、E1 优雅换版（`v0.7.0`）、E2/E3/E5 工程底座（`v0.7.1`）、E4/E6/E7/E8 协作效率/沙箱验收/可观测诊断（`v0.7.2`）、桌面端 MCP 看门狗/Kimi Work 原生插件及动态模型目录（`v0.7.3` + `f6a15d0` + `76ee52e`）、控制面信号保真（`v0.8.0`）与只读 Turbo 自动结单（`v0.8.1`）已发版；Gemini Web 远程 MCP 网关（`v0.8.2`）正在收口发版**
 
 ---
 
@@ -76,17 +76,24 @@
   - **纯标准库零依赖 Stdio MCP 看门狗服务端（`src/teamupd/mcp_worker.py`）**：支持 NDJSON / `Content-Length` 双帧自适应、`/api/cli/proof` HMAC 挑战握手与热重载前自动重连（已发非幂等 POST 禁重放），内置 `teamup_wait_for_card`（无单零 Token 空转）、`teamup_list_cards`、`teamup_heartbeat`、`teamup_submit_card`、`teamup_release_card`，随 `reloader.py` 一并纳入 `releases/last-good/` 回滚快照。
   - **Kimi Work 原生插件包、一键渲染安装器与 Allegretto 订阅入口恢复**：新增 `plugins/kimiwork-teamup/kimi.plugin.json`（含 `toolTimeoutMs: 660000`）、`plugins/kimiwork-teamup/skills/teamup-watchdog/SKILL.md`（支持 `<WORKER_ROLE>` 同步渲染、按 `artifactType` 区分工作目录、遵守 `confirmedDecisions`/`issueVersion`/`artifactSpec` 及 `automation` 5–10 分钟接力提示词）与 `scripts/install_kimiwork_plugin.py`（防 symlink/NTFS 重解析点写入）；恢复工作台 Kimi Work 额度卡无条件安全外链「查看官方订阅页」（`https://www.kimi.com/settings/subscription`）并在 Ops 面板展示 `hosts.kimiwork.mcp` 实时看门狗状态。
   - **发版后热修（`57e0374` / `f6a15d0` / `76ee52e`）**：Kimi Work 插件改用 bare PATH `python`/`python3` 并显式声明 `"deferred": false` 消除 `select_tools` 循环（现网 16/16 实单通过）；Antigravity 模型探测改为动态解析 `agy models` 全部 `<id>\t<displayName>` 家族与档位（自动接入 `Gemini Helium` 及未来新模型），并补齐 `none|minimal|xhigh` 正则与前端锁滑块保护。
-- [x] **`v0.8.0`**（`release/v0.8.0`，控制面信号保真 · Control-Plane Signal Fidelity）
+- [x] **`v0.8.0`**（`refs/tags/v0.8.0` / `fdc5d54`，控制面信号保真 · Control-Plane Signal Fidelity）
   - **守护进程非阻塞、500 堆栈与 BOM 防护**：`model_probe.py` 引入 `teamup-agy-models-*` 临时目录 best-effort 清理、`stale-while-revalidate` 异步后台刷新（健康 TTL 300s / 过期 15s，锁内零子进程 I/O）及 `_clean_agy_label()` 过滤 `\ufeff` BOM；`server.py` 为 HTTP 5xx 补齐紧凑脱敏 `stackFrames` 写入 `diagnostics`。
   - **精确失败归因、`errorDetail` 去噪与活跃顺延修复**：`_cli_failure` 优先扫描 `stderr_tail`、整段剥离 `<think>` 推理块（`strip_think_tags()`）、过滤 diff/代码碎片，精准识别 `headless_provider_turn_failed` 并在 `<30s` 快速崩溃时计入熔断；`headless_job.py` 移除短超时首进宽限的 `min(60.0, idle)` 硬钳制，恢复 `180s` 慢思考任务活跃顺延并仅在真正进入顺延后透传 `extendedSec`。
   - **只读误派非阻塞强提醒与只读超时兜底回收**：Option A——当 `artifactType="code"` 携带明显只读审查意图时，`--dry-run` 与正式派单均返回非阻塞 `warnings`；`consult`/`research` 支持只读焦点 `paths` 并存并在 `headless_timed_out`/`headless_stalled` 且已有 `>=200` 字有效正文时兜底回收（标记 `salvaged=True` 与截断复核提示），绝不对写卡放宽。
   - **全端 Token/缓存精确解析与 Kimi Work 可观测**：扩展 `adapters/base.py` 解析 OpenCode `step_finish`、DSH/Z-Code camelCase `usage`（按 `totalTokens` 数学校验是否含缓存）与 Antigravity `result.usage.cache_read_tokens`，坚守未知不造假原则；`mcp_bridge.py` 结合 `active_leases > 0` 诚实反映在线态、异步节流采样 `code` worktree 进度，并支持 `teamup_submit_card` 上报可选 `model` / `usage`。
+- [x] **`v0.8.1`**（`refs/tags/v0.8.1` / `6f5011a`，只读 Turbo 自动结单与审批弹窗持久关闭）
+  - **后端 `consult`/`research` Turbo 自动验收**：写事务内逐卡绑定 `(attempt, dispatch_id)`、`approval_mode=='turbo'`、`pendingDecisions` 为空及 `delivery_json`/`stats_json` 均非 `salvaged`；拒绝空输出占位文案；`research` 严格离线校验 worker 来源 URL（防截断/内部标记污染、非法 IPv4、`/..` / 编码穿越与盘根，剥离前先解码校验 `file://` 的 `.` 与 `:`，保留成对括号与 `%20` 空格）。
+  - **前端审批弹窗关闭状态持久化**：`high-il-pending` 主动关闭按 `${ref}:${phase}:${attemptSig}` 存入 `localStorage`（上限 64 LRU），读改写防双窗互盖并监听 `storage` 同步；手动打开与重跑 `attempt` 变更仍正常弹窗。
+- [x] **`v0.8.2`**（`release/v0.8.2`，Gemini Web 远程 MCP 网关 · `geminiweb`）
+  - **新增 `geminiweb` 一等远程 MCP 执行端**：`ALL_ROLES` / `_DEFAULT_PULL_ROLES` / `/api/ops/status` `hosts.geminiweb` / `_build_binding_sessions` / 工作台 UI 全链路接入（含 Gemini 四角星图标、`docs/GEMINI-WEB-MCP.md` 与 `SKILL.md` 对齐）。
+  - **零依赖 Streamable HTTP + OAuth 2.0 PKCE 远程网关（`src/teamupd/mcp_remote.py`）**：面向 Tailscale Funnel（`127.0.0.1:8767`），支持 RFC 9728 / RFC 8414 发现、Google 域受限 DCR、PBKDF2-HMAC-SHA256 哈希凭据/PIN + 失败锁定、单次授权码与轮换刷新令牌、`init` / `revoke` / `serve` 运维命令。
+  - **沙箱化工作区工具闭环（9 个工具）**：新增 `/api/mcp/worker/fs/list|read|edit|verify`（锁死 `worktreePath` + `paths`、拦截 `.git`/`.env`/密钥/符号链接、`verify` 仅跑卡片预设命令）及 `wait_for_card(timeout_sec=0)` 无单秒退模式。
 
 ---
 
 ## 二、下一阶段工程演进路线（`v0.8.x` 分版规划）
 
-- 当前 `v0.8.0` 正在收口发版；下一阶段规划待按实际使用反馈立项。
+- 当前 `v0.8.2` 正在收口发版；下一阶段规划待按实际使用反馈立项。
 
 ---
 

@@ -43,7 +43,7 @@ def _pull_worker_roles() -> frozenset[str]:
         from .mcp_bridge import pull_worker_roles
         return frozenset(pull_worker_roles())
     except Exception:
-        return frozenset(("kimiwork",))
+        return frozenset(("kimiwork", "geminiweb"))
 
 
 def _known_roles() -> tuple[str, ...]:

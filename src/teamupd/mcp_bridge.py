@@ -16,7 +16,9 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -27,7 +29,12 @@ from . import SUPPORTED_ROLES
 from .adapters import get_registry
 from .artifacts import normalize_artifact_type
 from .context_budget import extract_first_line_conclusion
-from .runtime import VerifyResult
+from .runtime import (
+    VerifyResult,
+    _has_link_or_reparse_in_tree,
+    _path_within_allowed,
+    _strip_dot_slash,
+)
 from .store import StoreError
 
 
@@ -35,7 +42,7 @@ _PULL_ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 _RESERVED_PULL_ROLES = frozenset((
     "user", "lead", "coordinator", "system", "all", "default", "none", "worker", "advisor",
 ))
-_DEFAULT_PULL_ROLES = frozenset(("kimiwork",))
+_DEFAULT_PULL_ROLES = frozenset(("kimiwork", "geminiweb"))
 _MAX_SUBMIT_ATTEMPTS = 3
 _LEASE_EXTEND_CAP_SEC = 5400.0
 _ROLE_CONNECT_WINDOW_SEC = 90.0
@@ -43,6 +50,108 @@ _HANDOFF_MAX_CHARS = 1800
 _SUMMARY_MAX_CHARS = 600
 _MCP_VERIFY_TOTAL_TIMEOUT_SEC = 540.0
 _SETTLEMENT_RETRY_INTERVAL_SEC = 2.0
+_WS_MAX_LIST_ENTRIES = 500
+_WS_MAX_SCAN_ENTRIES = 20_000
+_WS_MAX_READ_BYTES = 2 * 1024 * 1024
+_WS_MAX_READ_LINES = 800
+_WS_MAX_OUTPUT_BYTES = 48 * 1024
+_WS_MAX_EDIT_BYTES = 512 * 1024
+_WS_SKIP_DIRS = frozenset((".git", "node_modules", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache"))
+_WS_SENSITIVE_DIRS = frozenset((".git", ".aws", ".ssh"))
+_WS_SENSITIVE_NAMES = frozenset((
+    "cli-session.json", "remote-mcp-auth.json", ".env", ".npmrc", ".pypirc", "credentials.json",
+))
+_WS_SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm", ".db", ".db-wal", ".db-shm")
+_WS_SENSITIVE_PREFIXES = (".env.", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "teamup.db")
+_WIN_RESERVED_DEVICE_RE = re.compile(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$", re.IGNORECASE)
+
+
+def _is_sensitive_workspace_path(rel: str) -> bool:
+    clean = _strip_dot_slash(str(rel or "")).replace("\\", "/")
+    parts = [p.rstrip(". ").casefold() for p in clean.split("/") if p and p != "."]
+    if not parts:
+        return False
+    if any(p in _WS_SENSITIVE_DIRS for p in parts):
+        return True
+    base = parts[-1]
+    if base in _WS_SENSITIVE_NAMES:
+        return True
+    if base.endswith(_WS_SENSITIVE_SUFFIXES):
+        return True
+    if base.startswith(_WS_SENSITIVE_PREFIXES):
+        return True
+    return False
+
+
+def _resolve_jailed_relpath(
+    root_dir: Path,
+    raw_path: str,
+    *,
+    allow_empty: bool = False,
+    require_exists: bool = False,
+) -> tuple[str, Path]:
+    if not isinstance(raw_path, str):
+        raise StoreError("invalid_workspace_path", "文件路径必须为字符串", status=400)
+    if "\x00" in raw_path or re.search(r"[\x00-\x1f\x7f]", raw_path):
+        raise StoreError("invalid_workspace_path", "文件路径包含非法控制字符", status=400)
+    norm = raw_path.strip().replace("\\", "/")
+    if norm in ("", ".", "./"):
+        if allow_empty:
+            return "", root_dir.resolve()
+        raise StoreError("invalid_workspace_path", "文件路径不能为空", status=400)
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        raise StoreError("invalid_workspace_path", "禁止使用绝对路径或盘符路径", status=400)
+    rel = _strip_dot_slash(norm).rstrip("/")
+    parts = [p for p in rel.split("/") if p and p != "."]
+    if not parts:
+        if allow_empty:
+            return "", root_dir.resolve()
+        raise StoreError("invalid_workspace_path", "文件路径不能为空", status=400)
+    if ".." in parts:
+        raise StoreError("invalid_workspace_path", "禁止使用父目录穿越路径 (..)", status=400)
+    for part in parts:
+        if ":" in part:
+            raise StoreError("invalid_workspace_path", f"禁止使用含冒号/NTFS ADS 的路径段: {part}", status=403)
+        if part.endswith((".", " ")):
+            raise StoreError("invalid_workspace_path", f"禁止使用末尾带点或空格的路径段: {part}", status=400)
+        stem = part.split(".", 1)[0]
+        if _WIN_RESERVED_DEVICE_RE.fullmatch(stem):
+            raise StoreError("invalid_workspace_path", f"禁止使用 Windows 保留设备名路径: {part}", status=403)
+    rel_clean = "/".join(parts)
+    if _is_sensitive_workspace_path(rel_clean):
+        raise StoreError("sensitive_path_denied", f"禁止访问敏感文件或目录: {rel_clean}", status=403)
+    if _has_link_or_reparse_in_tree(root_dir, rel_clean):
+        raise StoreError("symlink_path_denied", f"禁止访问符号链接或重解析点路径: {rel_clean}", status=403)
+    root_resolved = root_dir.resolve()
+    full_path = root_dir.joinpath(*parts)
+    if full_path.exists() or full_path.is_symlink():
+        try:
+            st_raw = full_path.lstat()
+        except OSError as exc:
+            raise StoreError("invalid_workspace_path", f"无法读取路径元数据: {rel_clean}", status=400) from exc
+        if stat.S_ISLNK(st_raw.st_mode) or bool(getattr(st_raw, "st_file_attributes", 0) & 0x400):
+            raise StoreError("symlink_path_denied", f"禁止访问符号链接或重解析点路径: {rel_clean}", status=403)
+        try:
+            full_resolved = full_path.resolve(strict=True)
+        except OSError as exc:
+            raise StoreError("invalid_workspace_path", f"无法解析路径: {rel_clean}", status=400) from exc
+        if not full_resolved.is_relative_to(root_resolved):
+            raise StoreError("path_outside_workspace", f"路径超出工作区范围: {rel_clean}", status=403)
+        return rel_clean, full_path
+    if require_exists:
+        raise StoreError("file_not_found", f"未找到文件: {rel_clean}", status=404)
+    # Check deepest existing ancestor stays within root_resolved.
+    probe = full_path.parent
+    while not probe.exists():
+        if probe == probe.parent:
+            break
+        probe = probe.parent
+    try:
+        if not probe.resolve(strict=True).is_relative_to(root_resolved):
+            raise StoreError("path_outside_workspace", f"路径超出工作区范围: {rel_clean}", status=403)
+    except OSError as exc:
+        raise StoreError("invalid_workspace_path", f"无法解析父目录: {rel_clean}", status=400) from exc
+    return rel_clean, full_path
 _SETTLEMENT_RETRY_MAX_INTERVAL_SEC = 30.0
 _USAGE_RETRY_MAX_ATTEMPTS = 10
 _MAX_PENDING_USAGE_RECORDS = 256
@@ -1300,7 +1409,7 @@ class McpLeaseManager:
     ) -> dict[str, Any]:
         clean = self._require_pull_role(role)
         timeout = _finite_int(timeout_sec, 300, code="invalid_timeout_sec", label="timeoutSec")
-        timeout = max(1, min(300, timeout))
+        timeout = max(0, min(300, timeout))
         self._touch_role(clean)
         with self._lock:
             self._watchers[clean] = int(self._watchers.get(clean, 0) or 0) + 1
@@ -1308,6 +1417,7 @@ class McpLeaseManager:
             deadline = time.monotonic() + float(timeout)
             seq = int(getattr(self.broadcaster, "_seq", 0) or 0)
             tick = int(getattr(self.broadcaster, "_live_tick", 0) or 0)
+            first_pass = True
             while True:
                 self._touch_role(clean)
                 if self._is_scheduler_stopped():
@@ -1327,8 +1437,9 @@ class McpLeaseManager:
                         "role": clean,
                     }
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if not first_pass and remaining <= 0:
                     return {"ok": True, "claimed": False, "timeout": True, "role": clean}
+                first_pass = False
                 with self._lock:
                     role_has_lease = any(lease.role == clean for lease in self._leases.values())
                     has_pending_claim = any(
@@ -1380,8 +1491,8 @@ class McpLeaseManager:
                         if isinstance(res, dict) and res.get("claimed"):
                             return res
                 wait_timeout = min(5.0, max(0.0, deadline - time.monotonic()))
-                if wait_timeout <= 0:
-                    continue
+                if timeout == 0 or wait_timeout <= 0:
+                    return {"ok": True, "claimed": False, "timeout": True, "role": clean}
                 seq, tick = self._wait_after(seq, tick, wait_timeout)
         finally:
             with self._lock:
@@ -3090,3 +3201,362 @@ class McpLeaseManager:
             self.flush_pending_usage_records()
         except Exception:
             pass
+
+    # ── Jailed workspace tools for remote MCP pull workers ──────────────────
+
+    def _require_active_lease_for_workspace(self, dispatch_id: str, role: str) -> tuple[McpLease, Path, list[str]]:
+        lease = self._require_lease(dispatch_id, role)
+        if time.time() >= float(lease.lease_expires_at or 0.0):
+            if lease.submit_lock.acquire(blocking=False):
+                try:
+                    with self._lock:
+                        still_live = self._leases.get(lease.dispatch_id) is lease
+                    if still_live and time.time() >= float(lease.lease_expires_at or 0.0):
+                        self._settle_expired(lease)
+                finally:
+                    lease.submit_lock.release()
+            raise StoreError("mcp_lease_expired", "MCP 领单租约已过期，无法访问工作区", status=409)
+        if lease.submitting:
+            raise StoreError("mcp_lease_busy", "当前租约正在提交验收中，请稍后重试", status=409)
+        cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
+        if cancel_state is True:
+            if lease.submit_lock.acquire(blocking=False):
+                try:
+                    with self._lock:
+                        still_live = self._leases.get(lease.dispatch_id) is lease
+                    if still_live:
+                        self._settle_cancelled(lease)
+                finally:
+                    lease.submit_lock.release()
+            raise StoreError("dispatch_cancelled", "任务已取消，已拒绝工作区操作", status=409)
+        if cancel_state is None:
+            raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
+        proj = lease.job.get("project") if isinstance(lease.job.get("project"), dict) else {}
+        root_str = str(lease.worktree_path or proj.get("workspace_path") or "").strip()
+        if not root_str:
+            raise StoreError("workspace_unavailable", "当前租约无可用工作区路径", status=409)
+        root_dir = Path(root_str)
+        if not root_dir.is_dir():
+            raise StoreError("workspace_unavailable", "工作区目录不存在或不可访问", status=409)
+        allowed_paths = _json_list(lease.job.get("paths"), [])
+        self._touch_role(lease.role)
+        with self._lock:
+            lease.last_heartbeat_at = time.time()
+        return lease, root_dir, [str(p) for p in allowed_paths]
+
+    def list_workspace_files(
+        self,
+        dispatch_id: str,
+        *,
+        role: str,
+        subdir: str = "",
+        max_entries: int = 200,
+    ) -> dict[str, Any]:
+        lease, root_dir, _allowed = self._require_active_lease_for_workspace(dispatch_id, role)
+        limit = max(1, min(_WS_MAX_LIST_ENTRIES, _finite_int(max_entries, 200, code="invalid_max_entries", label="maxEntries")))
+        rel_sub, target_dir = _resolve_jailed_relpath(root_dir, subdir, allow_empty=True, require_exists=True)
+        if not target_dir.is_dir():
+            raise StoreError("not_a_directory", f"路径不是目录: {rel_sub or '.'}", status=400)
+        root_resolved = root_dir.resolve()
+        files: list[str] = []
+        truncated = False
+        scanned = 0
+        stack: list[Path] = [target_dir]
+        while stack and not truncated:
+            cur = stack.pop()
+            try:
+                entries = sorted(os.scandir(cur), key=lambda e: e.name.casefold())
+            except OSError:
+                continue
+            dirs_to_push: list[Path] = []
+            for entry in entries:
+                scanned += 1
+                if scanned > _WS_MAX_SCAN_ENTRIES:
+                    truncated = True
+                    break
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400):
+                    continue
+                epath = Path(entry.path)
+                try:
+                    rel = epath.resolve(strict=False).relative_to(root_resolved).as_posix()
+                except ValueError:
+                    continue
+                if _is_sensitive_workspace_path(rel):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    if entry.name.casefold() in _WS_SKIP_DIRS:
+                        continue
+                    dirs_to_push.append(epath)
+                elif stat.S_ISREG(st.st_mode):
+                    files.append(rel)
+                    if len(files) >= limit:
+                        truncated = True
+                        break
+            for d in reversed(dirs_to_push):
+                stack.append(d)
+        files.sort()
+        return {
+            "ok": True,
+            "rootMode": "worktree" if lease.worktree_path else "workspace_readonly",
+            "subdir": rel_sub,
+            "files": files,
+            "truncated": truncated,
+            "totalScanned": scanned,
+        }
+
+    def read_workspace_file(
+        self,
+        dispatch_id: str,
+        *,
+        role: str,
+        path: str,
+        start_line: int = 1,
+        end_line: int = 400,
+    ) -> dict[str, Any]:
+        _lease, root_dir, _allowed = self._require_active_lease_for_workspace(dispatch_id, role)
+        rel, full_path = _resolve_jailed_relpath(root_dir, path, allow_empty=False, require_exists=True)
+        try:
+            st = full_path.lstat()
+        except OSError as exc:
+            raise StoreError("file_not_found", f"无法读取文件: {rel}", status=404) from exc
+        if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400) or not stat.S_ISREG(st.st_mode):
+            raise StoreError("invalid_workspace_file", f"仅允许读取普通文件: {rel}", status=400)
+        if st.st_size > _WS_MAX_READ_BYTES:
+            raise StoreError("file_too_large", f"文件超过只读大小上限 (2 MiB): {rel}", status=413)
+        raw = full_path.read_bytes()
+        if b"\x00" in raw[:8192]:
+            raise StoreError("binary_file_denied", f"不支持读取二进制文件: {rel}", status=415)
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines(keepends=True)
+        total = len(lines)
+        s_line = max(1, _finite_int(start_line, 1, code="invalid_start_line", label="startLine"))
+        e_line = max(s_line, _finite_int(end_line, 400, code="invalid_end_line", label="endLine"))
+        e_line = min(e_line, s_line + _WS_MAX_READ_LINES - 1, max(1, total))
+        selected = lines[s_line - 1 : e_line] if total else []
+        out_parts: list[str] = []
+        used = 0
+        truncated = e_line < total
+        actual_end = s_line - 1
+        for idx, line in enumerate(selected, start=s_line):
+            lb = len(line.encode("utf-8"))
+            if out_parts and used + lb > _WS_MAX_OUTPUT_BYTES:
+                truncated = True
+                break
+            out_parts.append(line)
+            used += lb
+            actual_end = idx
+        if not out_parts and selected:
+            chunk = selected[0].encode("utf-8")[:_WS_MAX_OUTPUT_BYTES].decode("utf-8", errors="ignore")
+            out_parts.append(chunk)
+            actual_end = s_line
+            truncated = True
+        return {
+            "ok": True,
+            "path": rel,
+            "startLine": s_line if total else 0,
+            "endLine": actual_end if total else 0,
+            "totalLines": total,
+            "truncated": truncated,
+            "content": redact_secrets_only("".join(out_parts)),
+        }
+
+    def edit_workspace_file(
+        self,
+        dispatch_id: str,
+        *,
+        role: str,
+        path: str,
+        mode: str = "replace",
+        target: str = "",
+        replacement: str = "",
+        content: str = "",
+        expected_count: int = 1,
+    ) -> dict[str, Any]:
+        lease, root_dir, allowed_paths = self._require_active_lease_for_workspace(dispatch_id, role)
+        if lease.artifact_type != "code" or not lease.worktree_path:
+            raise StoreError("readonly_artifact_write_denied", "仅 code 工作树租约允许修改文件", status=403)
+        clean_mode = str(mode or "replace").strip().lower()
+        if clean_mode not in ("replace", "write"):
+            raise StoreError("invalid_edit_mode", f"不支持的编辑模式: {clean_mode}", status=400)
+        rel, full_path = _resolve_jailed_relpath(root_dir, path, allow_empty=False, require_exists=(clean_mode == "replace"))
+        if not _path_within_allowed(rel, allowed_paths):
+            raise StoreError("out_of_scope_path", f"路径超出本卡批准写域: {rel}", status=403)
+        payload_text = replacement if clean_mode == "replace" else content
+        if len(payload_text.encode("utf-8")) > _WS_MAX_EDIT_BYTES:
+            raise StoreError("edit_payload_too_large", "写入内容超过大小上限 (512 KiB)", status=413)
+        if clean_mode == "replace":
+            if not target:
+                raise StoreError("empty_target", "replace 模式必须提供非空 target", status=400)
+            if len(target.encode("utf-8")) > _WS_MAX_EDIT_BYTES:
+                raise StoreError("edit_payload_too_large", "target 超过大小上限 (512 KiB)", status=413)
+            exp_chk = _finite_int(expected_count, 1, code="invalid_expected_count", label="expectedCount")
+            if exp_chk < 0:
+                raise StoreError("invalid_expected_count", "expectedCount 必须 >= 0", status=400)
+        if not lease.submit_lock.acquire(blocking=False):
+            raise StoreError("mcp_lease_busy", "当前租约正忙（提交或验证中），请稍后重试", status=409)
+        try:
+            # Re-verify lease still live and uncancelled under submit_lock.
+            with self._lock:
+                if self._leases.get(lease.dispatch_id) is not lease:
+                    raise StoreError("mcp_lease_not_found", "MCP 租约已释放或结束", status=404)
+                if time.time() >= float(lease.lease_expires_at or 0.0):
+                    raise StoreError("mcp_lease_expired", "MCP 领单租约已过期", status=409)
+            if self._query_dispatch_cancelled(lease.dispatch_id) is True:
+                raise StoreError("dispatch_cancelled", "任务已取消，已拒绝写入", status=409)
+            if _has_link_or_reparse_in_tree(root_dir, rel):
+                raise StoreError("symlink_path_denied", f"禁止写入符号链接或重解析点路径: {rel}", status=403)
+            existing_mode: int | None = None
+            if clean_mode == "replace":
+                st = full_path.lstat()
+                if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400) or not stat.S_ISREG(st.st_mode):
+                    raise StoreError("invalid_workspace_file", f"仅允许编辑普通文件: {rel}", status=400)
+                if st.st_size > _WS_MAX_EDIT_BYTES:
+                    raise StoreError("file_too_large", f"目标文件超过编辑上限 (512 KiB): {rel}", status=413)
+                existing_mode = stat.S_IMODE(st.st_mode)
+                try:
+                    orig = full_path.read_text(encoding="utf-8")
+                except UnicodeDecodeError as exc:
+                    raise StoreError("non_utf8_file_denied", f"目标文件不是有效 UTF-8 文本: {rel}", status=415) from exc
+                count = orig.count(target)
+                if count == 0:
+                    raise StoreError("target_not_found", f"在 {rel} 中未找到匹配的 target", status=409)
+                exp = _finite_int(expected_count, 1, code="invalid_expected_count", label="expectedCount")
+                if exp > 0 and count != exp:
+                    raise StoreError(
+                        "target_ambiguous",
+                        f"在 {rel} 中匹配到 {count} 处 target（期望 {exp} 处）",
+                        status=409,
+                        details={"matchCount": count, "expectedCount": exp},
+                    )
+                replace_n = exp if exp > 0 else count
+                projected_bytes = (
+                    len(orig.encode("utf-8"))
+                    + (len(replacement.encode("utf-8")) - len(target.encode("utf-8"))) * replace_n
+                )
+                if projected_bytes > _WS_MAX_EDIT_BYTES:
+                    raise StoreError("edit_payload_too_large", "修改后文件超过上限 (512 KiB)", status=413)
+                new_text = orig.replace(target, replacement, replace_n)
+            else:
+                new_text = content
+                if full_path.exists() or full_path.is_symlink():
+                    st_ex = full_path.lstat()
+                    if stat.S_ISLNK(st_ex.st_mode) or bool(getattr(st_ex, "st_file_attributes", 0) & 0x400):
+                        raise StoreError("symlink_path_denied", f"禁止覆盖符号链接或重解析点: {rel}", status=403)
+                    if not stat.S_ISREG(st_ex.st_mode):
+                        raise StoreError("invalid_workspace_file", f"目标路径不是普通文件: {rel}", status=400)
+                    existing_mode = stat.S_IMODE(st_ex.st_mode)
+                # Create missing parent directories step-by-step without traversing symlinks/reparse points.
+                cur_dir = root_dir
+                for part in rel.split("/")[:-1]:
+                    cur_dir = cur_dir / part
+                    if cur_dir.exists() or cur_dir.is_symlink():
+                        st_d = cur_dir.lstat()
+                        if stat.S_ISLNK(st_d.st_mode) or bool(getattr(st_d, "st_file_attributes", 0) & 0x400) or not stat.S_ISDIR(st_d.st_mode):
+                            raise StoreError("symlink_path_denied", f"父目录非法或为符号链接: {rel}", status=403)
+                    else:
+                        cur_dir.mkdir(exist_ok=True)
+                full_path = root_dir.joinpath(*rel.split("/"))
+            new_bytes = new_text.encode("utf-8")
+            if len(new_bytes) > _WS_MAX_EDIT_BYTES:
+                raise StoreError("edit_payload_too_large", "修改后文件超过上限 (512 KiB)", status=413)
+            fd, tmp_name = tempfile.mkstemp(prefix=".teamup-edit-", dir=str(full_path.parent))
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(new_bytes)
+                    handle.flush()
+                if existing_mode is not None:
+                    try:
+                        os.chmod(tmp_name, existing_mode)
+                    except OSError:
+                        pass
+                os.replace(tmp_name, full_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            now = time.time()
+            with self._lock:
+                lease.last_fs_progress_at = now
+                lease.last_heartbeat_at = now
+                lease.phase = "editing"
+            return {
+                "ok": True,
+                "path": rel,
+                "mode": clean_mode,
+                "bytesWritten": len(new_bytes),
+                "lineCount": len(new_text.splitlines()),
+            }
+        finally:
+            lease.submit_lock.release()
+
+    def run_workspace_verify(self, dispatch_id: str, *, role: str) -> dict[str, Any]:
+        lease, _root_dir, _allowed = self._require_active_lease_for_workspace(dispatch_id, role)
+        if lease.artifact_type != "code" or lease.handle is None:
+            raise StoreError("verify_requires_code_worktree", "仅 code 工作树租约允许运行预设验证命令", status=403)
+        commands = _json_list(lease.job.get("verifyCommands"), [])
+        python_paths = [str(p) for p in _json_list(lease.job.get("verifyPythonPath"), [])]
+        if not commands:
+            return {
+                "ok": True,
+                "passed": True,
+                "skipped": True,
+                "reason": "no_verify_commands",
+                "checks": [],
+                "verifyFailure": None,
+            }
+        if not lease.submit_lock.acquire(blocking=False):
+            raise StoreError("mcp_lease_busy", "当前租约正忙（提交或验证中），请稍后重试", status=409)
+        prev_phase = lease.phase
+        try:
+            with self._lock:
+                if self._leases.get(lease.dispatch_id) is not lease:
+                    raise StoreError("mcp_lease_not_found", "MCP 租约已释放或结束", status=404)
+                if time.time() >= float(lease.lease_expires_at or 0.0):
+                    raise StoreError("mcp_lease_expired", "MCP 领单租约已过期", status=409)
+                prev_phase = lease.phase
+                lease.phase = "verifying"
+            if self._query_dispatch_cancelled(lease.dispatch_id) is True:
+                raise StoreError("dispatch_cancelled", "任务已取消，已中止验证", status=409)
+            vres = self._run_verify(lease.handle, commands, python_paths, lease=lease)
+            if self._query_dispatch_cancelled(lease.dispatch_id) is True:
+                raise StoreError("dispatch_cancelled", "任务已取消", status=409)
+            passed = bool(getattr(vres, "ok", False))
+            passed_count = int(getattr(vres, "passed_count", 0) or 0)
+            total_count = int(getattr(vres, "total_count", len(commands)) or 0)
+            reason_code = str(getattr(vres, "reason_code", "") or "")
+            vf = None
+            checks_out: list[dict[str, Any]] = []
+            if not passed:
+                vf = _sanitize_verify_failure(getattr(vres, "failure", None), fallback_reason=reason_code or "verification failed")
+                checks_out.append({
+                    "name": str(vf.get("checkName") or "verify"),
+                    "ok": False,
+                    "exitCode": vf.get("exitCode"),
+                    "outputPreview": str(vf.get("outputPreview") or ""),
+                })
+            with self._lock:
+                lease.last_heartbeat_at = time.time()
+                lease.phase = "editing" if not passed else "ready"
+            return {
+                "ok": True,
+                "passed": passed,
+                "skipped": False,
+                "passedCount": passed_count,
+                "totalCount": total_count,
+                "reasonCode": reason_code,
+                "checks": checks_out,
+                "verifyFailure": vf,
+            }
+        except BaseException:
+            with self._lock:
+                if lease.phase == "verifying":
+                    lease.phase = prev_phase
+            raise
+        finally:
+            lease.submit_lock.release()

@@ -1165,6 +1165,14 @@ class TeamUpApp:
             "suggestedAction": "none",
             "mcp": self.mcp_leases.role_status("kimiwork"),
         }
+        hosts["geminiweb"] = {
+            "status": "ready",
+            "label": "Gemini Web",
+            "builtin": True,
+            "reason": "远程 MCP 协作端",
+            "suggestedAction": "none",
+            "mcp": self.mcp_leases.role_status("geminiweb"),
+        }
 
         overall_status = "degraded" if (configured_count > 0 and ready_count == 0) else "healthy"
         lead_pins = self.lead_cli_pins() if self.enable_local_lead_cli else {}
@@ -1321,10 +1329,10 @@ class TeamUpApp:
         """Report all visible collaboration ends so the members drawer and rail badge show real state."""
         clis = self.scheduler.clis()
         visible_roles = get_registry().hosts_catalog(clis=clis)["roles"]
-        ordered_roles = tuple(dict.fromkeys((*visible_roles, "kimiwork")))
+        ordered_roles = tuple(dict.fromkeys((*visible_roles, "kimiwork", "geminiweb")))
         sessions: list[dict[str, Any]] = []
         for role in ordered_roles:
-            if role == "kimiwork":
+            if role in ("kimiwork", "geminiweb"):
                 sessions.append({
                     "id": role,
                     "role": role,
@@ -2242,6 +2250,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             "/api/mcp/worker/heartbeat",
             "/api/mcp/worker/submit",
             "/api/mcp/worker/release",
+            "/api/mcp/worker/fs/list",
+            "/api/mcp/worker/fs/read",
+            "/api/mcp/worker/fs/edit",
+            "/api/mcp/worker/verify",
         ):
             if not is_cli:
                 raise StoreError("cli_access_denied", "仅允许持有 CLI 会话令牌访问", status=403)
@@ -2265,6 +2277,45 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(payload, close=is_cli)
                 return
             dispatch_id = str(body.get("dispatchId") or body.get("dispatch_id") or "").strip()
+            if path == "/api/mcp/worker/fs/list":
+                payload = self.app.mcp_leases.list_workspace_files(
+                    dispatch_id,
+                    role=role,
+                    subdir=str(body.get("subdir") or ""),
+                    max_entries=body.get("maxEntries", body.get("max_entries", 200)),
+                )
+                self._send_json(payload, close=is_cli)
+                return
+            if path == "/api/mcp/worker/fs/read":
+                payload = self.app.mcp_leases.read_workspace_file(
+                    dispatch_id,
+                    role=role,
+                    path=str(body.get("path") or ""),
+                    start_line=body.get("startLine", body.get("start_line", 1)),
+                    end_line=body.get("endLine", body.get("end_line", 400)),
+                )
+                self._send_json(payload, close=is_cli)
+                return
+            if path == "/api/mcp/worker/fs/edit":
+                payload = self.app.mcp_leases.edit_workspace_file(
+                    dispatch_id,
+                    role=role,
+                    path=str(body.get("path") or ""),
+                    mode=str(body.get("mode") or "replace"),
+                    target=str(body.get("target") or ""),
+                    replacement=str(body.get("replacement") or ""),
+                    content=str(body.get("content") or ""),
+                    expected_count=body.get("expectedCount", body.get("expected_count", 1)),
+                )
+                self._send_json(payload, close=is_cli)
+                return
+            if path == "/api/mcp/worker/verify":
+                payload = self.app.mcp_leases.run_workspace_verify(
+                    dispatch_id,
+                    role=role,
+                )
+                self._send_json(payload, close=is_cli)
+                return
             if path == "/api/mcp/worker/heartbeat":
                 extend_sec = body.get("extendSec", body.get("extend_sec", 600))
                 payload = self.app.mcp_leases.heartbeat(

@@ -1,11 +1,11 @@
 # Team Up 派单与协作规范（SKILL）
 
-- **对齐版本**：`v0.8.1`
+- **对齐版本**：`v0.8.2`
 - **单一真相源**：仓库根目录 `SKILL.md`（随版本发布；`teamup --skill` 直接输出本文原文）
 - **适用角色**：外部主控 Agent（通过 `teamup` CLI 调度 Team Up 多端并发执行）
 - **配套门禁**：`src/teamupd/cli_versions.py`（`CLI_MIN_VERSIONS` 最低兼容版本基线 / `CLI_UPGRADE_HINTS` 升级提示）
 
-> 本文只描述当前版本 `v0.8.1` 的稳定派单与协作契约。项目、任务、额度、diff 与审批状态一律以 CLI 返回的 JSON 为准，禁止凭记忆猜测。
+> 本文只描述当前版本 `v0.8.2` 的稳定派单与协作契约。项目、任务、额度、diff 与审批状态一律以 CLI 返回的 JSON 为准，禁止凭记忆猜测。
 
 ## 1. 一行拉取规范（`teamup --skill`）
 
@@ -48,7 +48,7 @@ teamup dispatch --project <PROJECT_ID> --spec-file ./cards.json --approval-mode 
 4. **执行顺序用 DAG 表达**：同批次需严格先后时用 `dependsOn` 声明前置 `cardId`；下游仍基于 `baseCommit` 工作并保持写域独占，不能依赖上游未合并改动。
 5. **按端择优而非堆单**：`eligibleRoles` 按优先级排序并保留合理后备端（例如 `["dsh", "opencode"]`），不要把全部卡片首选都填成同一端；`maxAttempts` 默认 3、`timeoutSeconds` 默认 1800，不应靠无限放大超时掩盖问题。
 6. **写清目标与边界**：`title`/`goal`/`scope`/`summary` 描述清楚交付物、禁止改动范围与验收标准，避免歧义导致返工。高风险或需要人工拍板前，先 `--dry-run` 核对规范化后的卡片与写域。
-7. **桌面端 MCP 接单**：如需派给 Kimi Work 等桌面端 MCP 接单，在 `eligibleRoles` 中显式写 `["kimiwork"]`（按端精确归属，默认池不包含 `kimiwork`）。
+7. **桌面端 MCP 接单**：如需派给 Kimi Work 等桌面端 MCP 接单，在 `eligibleRoles` 中显式写 `["kimiwork"]`（按端精确归属，默认池不包含 `kimiwork`）；派给 Gemini Web 远程 MCP 端则显式写 `["geminiweb"]`（配套接入指南见 `docs/GEMINI-WEB-MCP.md`）。
 
 ### `--approval-mode` 策略说明
 

@@ -227,9 +227,9 @@ class PullRoleAndIsolationTests(unittest.TestCase):
     def test_pull_worker_roles_env_filtering_and_defaults(self) -> None:
         old = os.environ.pop("TEAMUP_MCP_PULL_ROLES", None)
         try:
-            self.assertEqual(pull_worker_roles(), frozenset(("kimiwork",)))
+            self.assertEqual(pull_worker_roles(), frozenset(("kimiwork", "geminiweb")))
             os.environ["TEAMUP_MCP_PULL_ROLES"] = "custom_1,bad role,user,lead,ADVISOR,ok-role,x"
-            self.assertEqual(pull_worker_roles(), frozenset(("kimiwork", "custom_1", "ok-role")))
+            self.assertEqual(pull_worker_roles(), frozenset(("kimiwork", "geminiweb", "custom_1", "ok-role")))
         finally:
             if old is None:
                 os.environ.pop("TEAMUP_MCP_PULL_ROLES", None)
@@ -672,7 +672,7 @@ class LifecycleAuthAndHttpTests(unittest.TestCase):
             card = ops["statusCard"]
             self.assertEqual(
                 card["capabilities"]["mcpPullWorkers"],
-                {"wired": True, "roles": ["kimiwork"]},
+                {"wired": True, "roles": ["geminiweb", "kimiwork"]},
             )
             mcp = card["hosts"]["kimiwork"]["mcp"]
             self.assertEqual(
@@ -719,7 +719,7 @@ class RegressionFenceAndValidationTests(unittest.TestCase):
             for builtin in ("codex", "antigravity", "opencode", "kimicode", "zcode", "dsh"):
                 self.assertNotIn(builtin, roles)
             registered = set(get_registry().valid_roles(include_disabled=True))
-            self.assertFalse((roles - {"kimiwork"}) & registered)
+            self.assertFalse((roles - {"kimiwork", "geminiweb"}) & registered)
         finally:
             if old is None:
                 os.environ.pop("TEAMUP_MCP_PULL_ROLES", None)

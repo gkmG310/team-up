@@ -166,7 +166,7 @@ class UiContractProjectionTests(unittest.TestCase):
     def test_snapshot_agents_and_binding_sessions_cover_all_ends(self) -> None:
         empty = self.app.build_snapshot()
         self.assertEqual(empty["agents"], [])
-        self.assertEqual(len(empty["bindingSessions"]), 7)
+        self.assertEqual(len(empty["bindingSessions"]), 8)
 
         run = self.store.create_run(
             project_id=self.project["project_id"],
@@ -186,7 +186,7 @@ class UiContractProjectionTests(unittest.TestCase):
             self.assertIn("cardId", agent)
 
         bindings = {item["id"]: item for item in snap["bindingSessions"]}
-        self.assertEqual(set(bindings), set(SUPPORTED_ROLES) | {"kimiwork"})
+        self.assertEqual(set(bindings), set(SUPPORTED_ROLES) | {"kimiwork", "geminiweb"})
         self.assertTrue(all(item["state"] == "verified" for item in bindings.values()))
         self.assertEqual(bindings["kimiwork"]["executionMode"], "desktop")
         self.assertEqual(bindings["kimiwork"]["state"], "verified")
@@ -226,7 +226,7 @@ class UiContractProjectionTests(unittest.TestCase):
         self.assertEqual(caps["nativeVerifyHooks"]["isolatedIdentity"], "local_worktree")
 
         # Ops card iterates hosts for all 7 ends.
-        self.assertEqual(set(card["hosts"]), set(SUPPORTED_ROLES) | {"kimiwork"})
+        self.assertEqual(set(card["hosts"]), set(SUPPORTED_ROLES) | {"kimiwork", "geminiweb"})
         self.assertEqual(card["hosts"]["kimiwork"]["status"], "ready")
         self.assertEqual(set(card["cliHealth"]["roles"]), set(SUPPORTED_ROLES))
 
@@ -374,7 +374,7 @@ class UiContractHttpTests(unittest.TestCase):
         self.assertEqual(detail["status"], "accepted")
         self.assertEqual(detail["originDeployment"], "")
 
-        # Snapshot over HTTP exposes agents/interactions and all 7 binding sessions.
+        # Snapshot over HTTP exposes agents/interactions and all 8 binding sessions.
         status, snap_body = self._request("GET", f"/api/snapshot?task_ref={ready['taskRef']}")
         self.assertEqual(status, 200)
         self.assertEqual(snap_body["task"]["id"], ready["taskRef"])
@@ -382,7 +382,7 @@ class UiContractHttpTests(unittest.TestCase):
         self.assertEqual(snap_body["agents"][0]["id"], "codex")
         self.assertEqual(snap_body["agents"][0]["executionMode"], "cli")
         self.assertEqual(snap_body["agents"][0]["activity"]["state"], "returned")
-        self.assertEqual(len(snap_body["bindingSessions"]), 7)
+        self.assertEqual(len(snap_body["bindingSessions"]), 8)
 
         # Foreign origins never get write access.
         status, body = self._request(
@@ -410,7 +410,7 @@ class UiContractHttpTests(unittest.TestCase):
         self.assertEqual(caps["workerSessionReuse"]["maxReworkTurns"], 2)
         self.assertEqual(caps["workerSessionReuse"]["contextResetThreshold"], 0.7)
         self.assertEqual(caps["nativeVerifyHooks"]["isolatedIdentity"], "local_worktree")
-        self.assertEqual(set(body["hosts"]), set(SUPPORTED_ROLES) | {"kimiwork"})
+        self.assertEqual(set(body["hosts"]), set(SUPPORTED_ROLES) | {"kimiwork", "geminiweb"})
 
         # Real absolute controller binary exercises _lead_cli_pins_cache on cold TeamUpApp
         fake_codex = self.root / "codex.exe"
@@ -2808,8 +2808,8 @@ class UiContractHttpTests(unittest.TestCase):
     def test_v031_version_deployment_and_locked_discuss_telemetry_no_false_alarm(self) -> None:
         from teamupd import DEPLOYMENT_ID, VERSION
 
-        self.assertEqual(VERSION, "0.8.1")
-        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V081-LOCAL")
+        self.assertEqual(VERSION, "0.8.2")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V082-LOCAL")
 
         st_ops, ops_body = self._request("GET", "/api/ops/status")
         self.assertEqual(st_ops, 200)

@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 DEPLOYMENT_ID = f"TEAMUP-V{VERSION.replace('.', '')}-LOCAL"
 DEFAULT_PORT = 8766
 
@@ -22,4 +22,4 @@ def _resolve_default_data_root() -> Path:
 DEFAULT_DATA_ROOT = _resolve_default_data_root()
 # Core built-in roles kept for backwards compatibility; dynamic role validation uses `adapters.get_registry()`.
 SUPPORTED_ROLES = ("codex", "antigravity", "opencode", "kimicode", "zcode", "dsh")
-ALL_ROLES = SUPPORTED_ROLES + ("kimiwork",)
+ALL_ROLES = SUPPORTED_ROLES + ("kimiwork", "geminiweb")
