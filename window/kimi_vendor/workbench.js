@@ -16300,6 +16300,162 @@
     document.head.append(script);
   }
 
+  function initMobilePwaAndRemoteAuth() {
+    // 1) Safe Service Worker registration (HTTPS or loopback only).
+    try {
+      const host = String(window.location && window.location.hostname || "");
+      const proto = String(window.location && window.location.protocol || "");
+      const safeOrigin = proto === "https:" || host === "127.0.0.1" || host === "localhost";
+      if (safeOrigin && "serviceWorker" in navigator && typeof navigator.serviceWorker.register === "function") {
+        navigator.serviceWorker.register("/sw.js").catch(() => {});
+      }
+    } catch (_) {}
+
+    // 2) Mobile bottom 4-tab navigation (chat / board / approvals / ops).
+    const workbenchRoot = document.getElementById("teamup-workbench");
+    const mobileNav = document.getElementById("mobile-bottom-nav");
+    const setMobileTab = (tabName) => {
+      const next = ["chat", "board", "approvals", "ops"].includes(tabName) ? tabName : "chat";
+      if (workbenchRoot) {
+        workbenchRoot.setAttribute("data-mobile-tab", next);
+      }
+      if (mobileNav) {
+        const btns = mobileNav.querySelectorAll("[data-mobile-tab]");
+        for (const btn of btns) {
+          const isActive = btn.getAttribute("data-mobile-tab") === next;
+          btn.classList.toggle("is-active", isActive);
+          btn.setAttribute("aria-selected", isActive ? "true" : "false");
+        }
+      }
+      if (next === "approvals") {
+        const approvalsBtn = document.getElementById("nav-approvals-btn");
+        if (approvalsBtn && typeof approvalsBtn.click === "function") approvalsBtn.click();
+      } else if (next === "ops") {
+        const opsBtn = document.getElementById("nav-ops-btn");
+        if (opsBtn && typeof opsBtn.click === "function") opsBtn.click();
+      }
+    };
+    if (workbenchRoot && !workbenchRoot.getAttribute("data-mobile-tab")) {
+      workbenchRoot.setAttribute("data-mobile-tab", "chat");
+    }
+    if (mobileNav) {
+      mobileNav.addEventListener("click", (ev) => {
+        const target = ev.target && typeof ev.target.closest === "function"
+          ? ev.target.closest("[data-mobile-tab]")
+          : null;
+        if (!target) return;
+        setMobileTab(target.getAttribute("data-mobile-tab") || "chat");
+      });
+    }
+
+    // 3) Remote access PIN pairing & logout handling.
+    const overlay = document.getElementById("remote-auth-overlay");
+    const authForm = document.getElementById("remote-auth-form");
+    const pinInput = document.getElementById("remote-auth-pin");
+    const authErr = document.getElementById("remote-auth-error");
+    const authSubmit = document.getElementById("remote-auth-submit");
+    const logoutBtn = document.getElementById("remote-auth-logout-btn");
+
+    const showAuthOverlay = (msg) => {
+      if (overlay) overlay.hidden = false;
+      if (logoutBtn) logoutBtn.hidden = true;
+      if (authErr) authErr.textContent = msg ? String(msg) : "";
+      if (pinInput && typeof pinInput.focus === "function") {
+        try { pinInput.focus(); } catch (_) {}
+      }
+    };
+    const hideAuthOverlay = (isRemoteAuthenticated) => {
+      if (overlay) overlay.hidden = true;
+      if (authErr) authErr.textContent = "";
+      if (pinInput) pinInput.value = "";
+      if (logoutBtn) logoutBtn.hidden = !isRemoteAuthenticated;
+    };
+
+    const checkRemoteAuthStatus = async () => {
+      if (typeof window.fetch !== "function") return;
+      try {
+        const res = await window.fetch("/api/auth/status", { credentials: "same-origin" });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (!data || typeof data !== "object") return;
+        const isRemote = Boolean(data.remote || data.isRemote);
+        const authed = Boolean(data.authenticated);
+        if (isRemote && !authed) {
+          showAuthOverlay("");
+        } else {
+          hideAuthOverlay(isRemote && authed);
+        }
+      } catch (_) {
+        // Static sandbox without backend: fail silently.
+      }
+    };
+
+    if (typeof window.fetch === "function" && !window.__teamupRemoteAuthFetchPatched) {
+      const origFetch = window.fetch.bind(window);
+      window.__teamupRemoteAuthFetchPatched = true;
+      window.fetch = async (input, init) => {
+        const res = await origFetch(input, init);
+        if (res && res.status === 401) {
+          try {
+            const payload = await res.clone().json();
+            if (payload && (payload.code === "remote_auth_required" || payload.error === "remote_auth_required")) {
+              showAuthOverlay("远端会话已失效或未认证，请重新输入配对 PIN。");
+            }
+          } catch (_) {}
+        }
+        return res;
+      };
+    }
+
+    if (authForm) {
+      authForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const pin = pinInput ? String(pinInput.value || "").trim() : "";
+        if (!pin) {
+          if (authErr) authErr.textContent = "请输入配对 PIN。";
+          return;
+        }
+        if (authSubmit) authSubmit.disabled = true;
+        if (authErr) authErr.textContent = "";
+        try {
+          const res = await window.fetch("/api/auth/pair", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pin }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            if (authErr) authErr.textContent = String(data.message || data.error || "配对 PIN 校验失败");
+            return;
+          }
+          hideAuthOverlay(true);
+          void loadProjects();
+          void loadOpsStatus();
+        } catch (_) {
+          if (authErr) authErr.textContent = "网络异常，请稍后重试。";
+        } finally {
+          if (authSubmit) authSubmit.disabled = false;
+        }
+      });
+    }
+
+    if (logoutBtn) {
+      logoutBtn.addEventListener("click", async () => {
+        try {
+          await window.fetch("/api/auth/logout", {
+            method: "POST",
+            credentials: "same-origin",
+          });
+        } catch (_) {}
+        showAuthOverlay("已注销当前远端会话，如需继续请重新配对。");
+      });
+    }
+
+    void checkRemoteAuthStatus();
+  }
+
+  initMobilePwaAndRemoteAuth();
   updateSessions();
   applyFilter();
   void loadProjects().finally(() => {
