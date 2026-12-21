@@ -12,10 +12,11 @@
   ];
   const optInRoles = {
     zcode: ["Z-Code", "Z"],
+    codebuddy: ["CodeBuddy", "CB"],
   };
   const PULL_WORKER_ROLES = new Set(["kimiwork", "geminiweb"]);
   const isPullWorkerRole = (r) => PULL_WORKER_ROLES.has(String(r || "").trim().toLowerCase());
-  const modeRoles = ["codex", "dsh", "opencode", "kimicode", "antigravity", "zcode"];
+  const modeRoles = ["codex", "dsh", "opencode", "kimicode", "antigravity", "zcode", "codebuddy"];
   let hostsCatalog = null;
   let hostsCatalogById = new Map();
   let hostsCatalogRevision = 0;
@@ -1025,9 +1026,11 @@
       wrap.append(img);
       return wrap;
     }
-    const meta = hostsCatalogById.get(String(roleId || "").trim().toLowerCase());
-    if (meta && roleId !== "lead" && roleId !== "coordinator") {
-      const badgeText = String(meta.badge || roleId.slice(0, 2)).slice(0, 2).toUpperCase();
+    const normalizedRole = String(roleId || "").trim().toLowerCase();
+    const meta = hostsCatalogById.get(normalizedRole);
+    const optInMeta = Object.hasOwn(optInRoles, normalizedRole) ? optInRoles[normalizedRole] : null;
+    if ((meta || optInMeta) && normalizedRole !== "lead" && normalizedRole !== "coordinator") {
+      const badgeText = String(meta?.badge || optInMeta?.[1] || normalizedRole.slice(0, 2)).slice(0, 2).toUpperCase();
       return node("span", badgeText, `agent-avatar ${sizeClass} is-custom-badge`);
     }
     const wrap = node("span", "", `agent-avatar ${sizeClass} is-agent-lead`);

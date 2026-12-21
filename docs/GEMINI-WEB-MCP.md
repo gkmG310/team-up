@@ -58,11 +58,38 @@ python -B -m teamupd.mcp_remote serve --public-url https://my-pc.tail12345.ts.ne
 | 沙箱工作区 | `teamup_edit_file` | 仅限 `code` 卡片且位于 `card.paths` 内（`replace` / `write`） |
 | 沙箱工作区 | `teamup_run_verify` | 仅运行卡片预设 `verifyCommands`（不接受任意命令） |
 
-## 推荐 Gemini `Skill` 与「已安排」接力提示词
+## 导入 `teamup-worker` Gemini Skill
 
-可将以下文本保存到 Gemini 顶部 **`Skill`**（名称 `teamup-geminiweb`），并在左侧 **`已安排`** 中配置定时触发：
+仓库已沉淀标准化技能模板：[plugins/geminiweb-skill/SKILL.md](../plugins/geminiweb-skill/SKILL.md)（`name: teamup-worker`）。
 
-> Team Up `geminiweb` 定时接力：先调用 `teamup_wait_for_card(timeout_sec=0, auto_claim=True)`。无单立即结束本次任务，不解释不轮询。有单则读取 `card.artifactType`、`card.paths`、`card.confirmedDecisions` 与 `card.verifyCommands`，把 `card.dispatchId` 传给 `dispatch_id`：`code` 卡片使用 `teamup_list_files` / `teamup_read_file` / `teamup_edit_file`（仅修改 `card.paths` 内文件），完成后调用 `teamup_run_verify` 验证，再调用 `teamup_submit_card(dispatch_id, summary, passed=True)`；若返回 `retryInPlace: true`，按 `outOfScopePaths` 或 `verifyFailure` 原地修复并重提（最多 3 次）。`consult`/`research` 只读卡片仅调用 `teamup_list_files` / `teamup_read_file` 查阅后提交结论。交付后继续调用一次 `teamup_wait_for_card(timeout_sec=0, auto_claim=True)`，直到无单退出。
+1. 打开 Gemini「**自定义 → Skill**」，新建技能并将 [plugins/geminiweb-skill/SKILL.md](../plugins/geminiweb-skill/SKILL.md) 原文粘贴或导入。
+2. 模板已内置 0 秒领单、无单秒退、按 `card.artifactType` / `card.paths` / `card.confirmedDecisions` 严格执行、长步骤心跳续租、验证失败原地热自修（最多 3 次）以及循环清队协议。
+
+## 10 路 24/7 全自动定时接单
+
+1. **工具免确认授权**：在 Gemini 关联应用设置（`https://gemini.google.com/customize/connectors`）中，将 `Teamup Remote Mcp` 下的全部 **9 个 MCP 工具**全部切换为 **「始终允许」**，避免定时后台执行时弹窗阻塞。
+2. **开启活动记录**：确认 Gemini 账号已开启「活动记录」，使「已安排」定时任务可在后台持续运行。
+3. **配置 10 路错峰定时任务**：在 Gemini「已安排」中创建 10 条「每小时重复一次」的定时任务（命名为 `Teamup-Worker-01` 至 `Teamup-Worker-10`），按 6 分钟间隔均匀错开触发，等价于约每 6 分钟自动巡检一次且无单秒退：
+
+| 任务名 | 每小时触发分钟（近似） | 说明 |
+| --- | --- | --- |
+| `Teamup-Worker-01` ~ `Teamup-Worker-05` | `:00` / `:06` / `:12` / `:18` / `:24` | 上半小时每 6 分钟巡检 |
+| `Teamup-Worker-06` ~ `Teamup-Worker-10` | `:30` / `:36` / `:42` / `:48` / `:54` | 下半小时每 6 分钟巡检 |
+
+10 条任务共用同一条拉单指令（直接引用 `teamup-worker` 技能或下述精简指令）：
+
+> 调用 `teamup_wait_for_card(timeout_sec=0, auto_claim=True)`；若 `claimed` 为 `false` 直接回复“无单退出”并结束。领到卡片后按 `card.summary`、`card.paths`、`card.confirmedDecisions` 与 `card.artifactType` 处理（长步骤穿插 `teamup_heartbeat`），完成后运行 `teamup_run_verify(dispatch_id)`，通过则调用 `teamup_submit_card(dispatch_id, summary, passed=True)`，失败原地修复重试（最多 3 次）；提交成功后继续调用 `teamup_wait_for_card(timeout_sec=0, auto_claim=True)` 直到无单退出。
+
+## 10×10 并发与编辑上限
+
+- **10×10 独立并发模型**：`geminiweb` 远程拉取端支持 **10 个项目 × 每项目 10 张卡 = 100 并发**，与本地 CLI 工作节点的 `max_concurrency=12` 相互解耦；同时 Docker 隔离验测通道保留并发护栏上限 **4**，防止本机容器资源过载。
+- **大文件编辑上限**：`teamup_edit_file` 的 `replace` 模式支持最大 **2 MiB** 的目标文件，并保留单次编辑净增长上限 **512 KiB**，兼顾大文件精准局部修改与安全护栏。
+
+## 额度查看入口
+
+- **Gemini 官方用量与额度页**：`https://gemini.google.com/usage`
+- **自定义 MCP 连接器管理页**：`https://gemini.google.com/customize/connectors`
+- **Team Up 本地工作台**：在工作台「配额与状态」面板中可直接查看 **Gemini Web** 卡片连接与运行状态。
 
 ## 派单给 Gemini Web
 

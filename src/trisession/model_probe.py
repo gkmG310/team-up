@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -95,6 +96,7 @@ ROLE_CLI_FLAGS: dict[str, str | None] = {
     "dsh": "--patch",
     "opencode": "-m",
     "antigravity": "--model",
+    "codebuddy": "--model",
     "kimiwork": None,
     "zcode": None,
 }
@@ -1605,6 +1607,148 @@ def _probe_zcode(profile: Path, pin: object = None, *, local_direct: bool = Fals
     }
 
 
+_CODEBUDDY_HELP_MODELS_RE = re.compile(r"Currently supported\s*:\s*\(([^)]+)\)", re.IGNORECASE)
+_CODEBUDDY_SAFE_TEXT_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,120}$")
+
+
+def _clean_codebuddy_meta_str(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    val = raw.strip()
+    if not val or not _CODEBUDDY_SAFE_TEXT_RE.fullmatch(val) or _redact_text(val) != val:
+        return ""
+    return val
+
+
+def _parse_codebuddy_help_models(help_text: str | None) -> list[str]:
+    if not isinstance(help_text, str) or not help_text:
+        return []
+    out: list[str] = []
+    for match in _CODEBUDDY_HELP_MODELS_RE.finditer(help_text):
+        for token in match.group(1).split(","):
+            cleaned = token.strip().strip("\"'`")
+            mid = _valid_model_id(cleaned)
+            if mid and mid not in out:
+                out.append(mid)
+    return out
+
+
+def _probe_codebuddy(
+    home: Path | None,
+    *,
+    help_text: str | None = None,
+    exe_path: str = "",
+    run_subprocess: bool = False,
+) -> dict[str, Any]:
+    """Read-only probe of CodeBuddy settings, whitelisted models.json metadata, and --help model list."""
+    default_model: str | None = None
+    candidates: list[str] = []
+    sources: list[str] = []
+    meta_by_id: dict[str, dict[str, Any]] = {}
+    had_error = False
+
+    if home is not None:
+        home_path = Path(home)
+        settings_data, settings_err = _safe_read_json(home_path / ".codebuddy" / "settings.json")
+        had_error = had_error or settings_err
+        if settings_data is not None:
+            dm = _valid_model_id(settings_data.get("model"))
+            if dm:
+                default_model = dm
+                candidates.append(dm)
+                sources.append("codebuddy_settings")
+
+        models_data, models_err = _safe_read_json(home_path / ".codebuddy" / "models.json")
+        had_error = had_error or models_err
+        if models_data is not None:
+            raw_models = models_data.get("models")
+            if isinstance(raw_models, list):
+                added_any = False
+                for item in raw_models[:256]:
+                    if not isinstance(item, Mapping):
+                        continue
+                    mid = _valid_model_id(item.get("id"))
+                    if not mid:
+                        continue
+                    candidates.append(mid)
+                    added_any = True
+                    if mid not in meta_by_id:
+                        info: dict[str, Any] = {}
+                        clean_name = _clean_codebuddy_meta_str(item.get("name"))
+                        if clean_name:
+                            info["name"] = clean_name
+                        clean_vendor = _clean_codebuddy_meta_str(item.get("vendor"))
+                        if clean_vendor:
+                            info["vendor"] = clean_vendor
+                        reasoning = item.get("reasoning")
+                        if isinstance(reasoning, Mapping):
+                            efforts = _supported_efforts(reasoning.get("supportedEfforts"))
+                            if efforts:
+                                info["efforts"] = efforts
+                        meta_by_id[mid] = info
+                if added_any:
+                    sources.append("codebuddy_models")
+
+    effective_help = help_text
+    if effective_help is None and run_subprocess and exe_path:
+        exe_file = Path(str(exe_path).strip())
+        if exe_file.is_file():
+            try:
+                proc = subprocess.run(
+                    [str(exe_file), "--help"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5.0,
+                    **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}),
+                )
+                effective_help = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            except (OSError, subprocess.SubprocessError):
+                effective_help = ""
+
+    help_models = _parse_codebuddy_help_models(effective_help)
+    if help_models:
+        sources.append("codebuddy_help")
+        candidates.extend(help_models)
+
+    ordered = ([default_model] if default_model else []) + candidates
+    avail = _dedup_models(ordered)
+    for entry in avail:
+        info = meta_by_id.get(entry["id"])
+        if not info:
+            entry["efforts"] = []
+            continue
+        if "name" in info:
+            entry["name"] = info["name"]
+            if entry["displayName"] == UNKNOWN_DISPLAY_NAME:
+                entry["displayName"] = info["name"]
+        if "vendor" in info:
+            entry["vendor"] = info["vendor"]
+        efforts = list(info.get("efforts") or [])
+        entry["efforts"] = efforts
+        if efforts:
+            entry["supportedEfforts"] = list(efforts)
+
+    if not default_model and avail:
+        default_model = avail[0]["id"]
+    default_entry = _model_entry(avail, default_model) if default_model else {}
+    default_display = (
+        default_entry.get("displayName")
+        if default_entry
+        else (display_name_for_model(default_model) if default_model else None)
+    )
+    return {
+        "defaultModel": default_model,
+        "defaultDisplayName": default_display,
+        "availableModels": avail,
+        "supportsCliOverride": True,
+        "cliFlag": ROLE_CLI_FLAGS["codebuddy"],
+        "source": "+".join(sources) if sources else "unavailable",
+        "stale": (had_error and not sources) or not sources,
+    }
+
+
 def probe_host_models(
     home_dir: Path | str | None = None,
     cc_switch_dir: Path | str | None = None,
@@ -1644,6 +1788,7 @@ def probe_host_models(
         "dsh": _probe_dsh_headless(home) or _probe_db_backed_role(
             "dsh", db_provs.get("dsh", []), db_err, supports_cli_override=True),
         "antigravity": _probe_antigravity(home, pins.get("antigravity")),
+        "codebuddy": _probe_codebuddy(home),
         "kimiwork": _probe_db_backed_role(
             "kimiwork", db_provs.get("kimiwork", []), db_err, supports_cli_override=False
         ),

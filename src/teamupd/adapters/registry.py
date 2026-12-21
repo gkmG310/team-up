@@ -13,6 +13,7 @@ from .. import BUILTIN_PULL_ROLES
 from .antigravity import AntigravityAdapter
 from .base import CliAdapter, HostCliInfo, is_valid_role_id, sanitize_user_extra
 from .claude_code import ClaudeCodeAdapter
+from .codebuddy import CodeBuddyAdapter
 from .codex import CodexAdapter
 from .custom import DeclarativeCliAdapter
 from .dsh import DshAdapter
@@ -31,6 +32,7 @@ BUILTIN_ADAPTER_CLASSES: tuple[type[CliAdapter], ...] = (
     ZCodeAdapter,
     DshAdapter,
     ClaudeCodeAdapter,
+    CodeBuddyAdapter,
     GeminiCliAdapter,
 )
 

@@ -500,3 +500,26 @@ def evaluate_artifact_acceptance(
             "readbackSummary": redact_secrets_only(str(ev.get("readbackSummary") or ev.get("summary") or ""))[:1000],
         },
     }
+
+
+def evaluate_artifact_evidence(
+    *,
+    checks: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    isolated_verified: bool = False,
+    live_smoke_passed: bool = False,
+    adversarial_approved: bool = False,
+    human_approved: bool = False,
+    required_level: str = "L0",
+) -> dict[str, Any]:
+    """Evaluate L0-L4 evidence ladder and gate status for a delivery or artifact."""
+    from .evidence_gates import check_evidence_gate, evaluate_evidence_ladder
+
+    result = evaluate_evidence_ladder(
+        checks=checks,
+        isolated_verified=isolated_verified,
+        live_smoke_passed=live_smoke_passed,
+        adversarial_approved=adversarial_approved,
+        human_approved=human_approved,
+    )
+    gate = check_evidence_gate(result["level"], required_level)
+    return {**result, "gate": gate}
