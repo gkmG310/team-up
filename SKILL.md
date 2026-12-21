@@ -1,6 +1,6 @@
 # Team Up 派单与协作规范（SKILL）
 
-- **对齐版本**：`v0.8.2`
+- **对齐版本**：`v0.8.3`
 - **单一真相源**：仓库根目录 `SKILL.md`（随版本发布；`teamup --skill` 直接输出本文原文）
 - **适用角色**：外部主控 Agent（通过 `teamup` CLI 调度 Team Up 多端并发执行）
 - **配套门禁**：`src/teamupd/cli_versions.py`（`CLI_MIN_VERSIONS` 最低兼容版本基线 / `CLI_UPGRADE_HINTS` 升级提示）

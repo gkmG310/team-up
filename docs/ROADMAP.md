@@ -2,8 +2,8 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项、**合回 `main` 分支（确保 `main` 始终指向最新已发布稳定版）**、在 `main` 上打 tag 并推送；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.8.2`（分支 `release/v0.8.2`，最后同步日期：2026-12-21）
-> **推进总路线（已拍板）**：**阶段 A（`v0.3.3`–`v0.3.4`）、阶段 B（`v0.4.0` B1 + `v0.5.0` B2–B4）、工作台升级 `U1`（`v0.6.0` + `v0.6.1`）、热修（`v0.6.2`–`v0.6.6`）、E1 优雅换版（`v0.7.0`）、E2/E3/E5 工程底座（`v0.7.1`）、E4/E6/E7/E8 协作效率/沙箱验收/可观测诊断（`v0.7.2`）、桌面端 MCP 看门狗/Kimi Work 原生插件及动态模型目录（`v0.7.3` + `f6a15d0` + `76ee52e`）、控制面信号保真（`v0.8.0`）与只读 Turbo 自动结单（`v0.8.1`）已发版；Gemini Web 远程 MCP 网关（`v0.8.2`）正在收口发版**
+> **现网基线**：`v0.8.3`（分支 `release/v0.8.3`，最后同步日期：2026-12-22）
+> **推进总路线（已拍板）**：**`v0.3.0`–`v0.8.2` 已发布；`v0.8.3`（CodeBuddy CLI 适配 / Gemini Skill / PR SHA 去重审校闭环 / L1–L4 证据门禁）整合收口中；后续已拍板唯一顺序（R4）：`v0.8.4` 私有 HTTPS + 移动端 PWA + 飞书长连接机器人 → `v0.8.5` 桌面客户端全流程动线前端重构 → `v0.8.6` A 主线重度用户提速/并发/成本控制 + B/C 并行私测 → `v0.8.7` 官方轻云受限写入复审窗口 → `v0.9.0` 风险触发异构核验 + 最小已验收记忆（保留编号、顺延时间）。**
 
 ---
 
@@ -85,15 +85,27 @@
   - **后端 `consult`/`research` Turbo 自动验收**：写事务内逐卡绑定 `(attempt, dispatch_id)`、`approval_mode=='turbo'`、`pendingDecisions` 为空及 `delivery_json`/`stats_json` 均非 `salvaged`；拒绝空输出占位文案；`research` 严格离线校验 worker 来源 URL（防截断/内部标记污染、非法 IPv4、`/..` / 编码穿越与盘根，剥离前先解码校验 `file://` 的 `.` 与 `:`，保留成对括号与 `%20` 空格）。
   - **前端审批弹窗关闭状态持久化**：`high-il-pending` 主动关闭按 `${ref}:${phase}:${attemptSig}` 存入 `localStorage`（上限 64 LRU），读改写防双窗互盖并监听 `storage` 同步；手动打开与重跑 `attempt` 变更仍正常弹窗。
 - [x] **`v0.8.2`**（`release/v0.8.2`，Gemini Web 远程 MCP 网关 · `geminiweb`）
-  - **新增 `geminiweb` 一等远程 MCP 执行端**：`ALL_ROLES` / `_DEFAULT_PULL_ROLES` / `/api/ops/status` `hosts.geminiweb` / `_build_binding_sessions` / 工作台 UI 全链路接入（含 Gemini 四角星图标、`docs/GEMINI-WEB-MCP.md` 与 `SKILL.md` 对齐）。
-  - **零依赖 Streamable HTTP + OAuth 2.0 PKCE 远程网关（`src/teamupd/mcp_remote.py`）**：面向 Tailscale Funnel（`127.0.0.1:8767`），支持 RFC 9728 / RFC 8414 发现、Google 域受限 DCR、PBKDF2-HMAC-SHA256 哈希凭据/PIN + 失败锁定、单次授权码与轮换刷新令牌、`init` / `revoke` / `serve` 运维命令。
+  - **新增 `geminiweb` 一等远程 MCP 执行端**：`ALL_ROLES` / `_DEFAULT_PULL_ROLES` / `/api/ops/status` `hosts.geminiweb` / `_build_binding_sessions` / 工作台 UI 全链路接入（含 Gemini 四角星图标、官方额度页 `https://gemini.google.com/usage`、`docs/GEMINI-WEB-MCP.md` 与 `SKILL.md` 对齐）。
+  - **零依赖 Streamable HTTP + OAuth 2.0 PKCE 远程网关（`src/teamupd/mcp_remote.py`）**：面向 Tailscale Funnel（`127.0.0.1:8767`），支持 RFC 9728 / RFC 8414 发现、Google 域受限 DCR、PBKDF2-HMAC-SHA256 哈希凭据/PIN + 失败锁定、单次授权码与轮换刷新令牌、`init` / `revoke` / `serve` 运维命令，及 10×10 多项目并发调度、Docker 隔离验证有界槽位（4 槽）、2 MiB `replace` 编辑上限与租期预留/绝对截止点保护。
   - **沙箱化工作区工具闭环（9 个工具）**：新增 `/api/mcp/worker/fs/list|read|edit|verify`（锁死 `worktreePath` + `paths`、拦截 `.git`/`.env`/密钥/符号链接、`verify` 仅跑卡片预设命令）及 `wait_for_card(timeout_sec=0)` 无单秒退模式。
+- [x] **`v0.8.3`**（`release/v0.8.3`，CodeBuddy 适配 / Gemini Skill / PR SHA 去重审校 / L1–L4 证据门禁）
+  - **新增 `codebuddy` 可选 CLI 适配器（`src/teamupd/adapters/codebuddy.py`）**：接入 `AdapterRegistry`、`cli_versions.py` 与 `model_probe.py` 动态读取本地配置（保持核心内置角色不变），补齐子进程隔离、符号链接/重解析点拦截、option 注入防护与 `session_id` / `error_*` 解析。
+  - **Gemini Web 可复用技能模板与文档对齐（`plugins/geminiweb-skill/SKILL.md` + `docs/GEMINI-WEB-MCP.md`）**：明确 9 工具签名、并发上限与非 `code` 卡的 MCP 403 限制，随动态常量校验单测闭环。
+  - **GitHub PR 按 SHA 去重审校闭环（`src/teamupd/pr_review_loop.py`）**：SQLite 账本支持 40 位 SHA 精确去重与短 SHA 前缀歧义拦截、`BEGIN IMMEDIATE` 原子认领与终态防覆盖、`gh` 元数据脱敏校验。
+  - **L1–L4 分级证据门禁（`src/teamupd/evidence_gates.py` + `src/teamupd/artifacts.py`）**：严格连续阶梯 fail-closed，禁止 `live_smoke_passed` 越级或自报 `level` 抬阶，退出码要求严格整数 `0` 且拒绝旧 `readback_confirmed` 记录混用。
 
 ---
 
-## 二、下一阶段工程演进路线（`v0.8.x` 分版规划）
+## 二、下一阶段工程演进路线（R4 联合路线图，已拍板）
 
-- 当前 `v0.8.2` 正在收口发版；下一阶段规划待按实际使用反馈立项。
+1. **`v0.8.4`（Tailscale Serve 私有 HTTPS + 移动端 PWA + 飞书长连接机器人）**：方案 3 + 飞书 B，纯私有 `tailscale serve` HTTPS + 非回环配对 PIN / `HttpOnly` Cookie / Origin 白名单 + 移动端底部 4 Tab PWA（`/api/*` 严禁缓存）+ 飞书自建应用出站 WebSocket 长连接推卡与双向指令。
+2. **`v0.8.5`（桌面客户端全流程动线前端重构，独占版本）**：沿用 U1 三区布局/双 7px 分隔条/双主题/4 阶段条/内联审批区，按「初次开箱 → 配置多 Agent 端 → 讨论 → 派发任务 → 审查 → 合并 → 发布」重新梳理动线与发布前核验清单入口；`v0.8.6B` 原生壳直接复用同一套 Web 前端产物。
+3. **`v0.8.6`（重度用户提速/并发/成本控制主线 + 两个并行私测，不阻塞主线）**：
+   - **A 主线**：修复 `runtime.py` 假零值与 512 KiB 新文件少计、单卡净值 SSE、批量只读 `read_files_batch`、条件写（`expectedHash`/`operationId`）、并发入场背压与全链路分段计时、缓存命中率与每次验收单位成本面板、扩展原 `AdapterCapabilities`。
+   - **B 并行私测**：Rust/Tauri 薄壳 + 签名 Python sidecar（Python 独占业务内核）+ Doctor，Windows 干净机首单独立验收，`macOS` 分平台独立验收。
+   - **C 并行私测（默认关闭）**：官方轻云中继只读试点（单人单机单项目、WSS、边缘不承诺 E2EE，保留 `v0.8.2` 自管通道）。
+4. **`v0.8.7`（官方轻云受限写入准出复审窗口，非自动开通）**：通过受理前/执行中/写后记账前/回执丢失四点断线重放、撤权/设备接管、隔离与预算实测后另请用户批准。
+5. **`v0.9.0`（保留编号，顺延交付时间）**：风险触发异构核验（A，复用 `review_committee.py`，限 1 轮返工）+ 最小已验收记忆（C）；标准 A2A 独立端互通（B，Windows→Mac 独立实现委托闭环为称谓门槛）与声明式配方复用（D）分门槛，交易延后。
 
 ---
 
