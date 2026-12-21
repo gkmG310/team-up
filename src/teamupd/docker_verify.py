@@ -616,6 +616,316 @@ def _snapshot_expected_mismatch(snapshot_dir: Path, expected_snapshot_files: dic
     return None
 
 
+def _is_snapshot_excluded_path(rel: str, is_sensitive_fn: Callable[[str], bool]) -> bool:
+    """Return True iff `seal_worktree_snapshot` skips `rel` (matching its exact pruning rules)."""
+    parts = [p for p in str(rel or "").replace("\\", "/").split("/") if p and p != "."]
+    if not parts:
+        return False
+    prefix = ""
+    last_idx = len(parts) - 1
+    for idx, part in enumerate(parts):
+        prefix = f"{prefix}/{part}" if prefix else part
+        part_cf = part.rstrip(". ").casefold()
+        if part_cf == ".git":
+            return True
+        if is_sensitive_fn(prefix):
+            return True
+        if idx < last_idx and part_cf in _SNAP_SKIP_DIRS:
+            return True
+    return False
+
+
+_UNTRUSTED_GIT_ENV_EXACT = frozenset((
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_COMMON_DIR",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_ATTR_SOURCE",
+    "GIT_ATTR_NOSYSTEM",
+))
+
+
+def _sanitized_git_env() -> dict[str, str]:
+    """Return a clean environment for host Git checks with inherited GIT_* routing/config stripped."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in _UNTRUSTED_GIT_ENV_EXACT and not k.startswith("GIT_CONFIG")
+    }
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["LC_ALL"] = "C.UTF-8"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
+def _base_allows_crlf(
+    git_bin: str,
+    worktree_dir: Path,
+    expected_git_base: str,
+    rel: str,
+    base_bytes: bytes,
+    autocrlf_true: bool,
+    git_env: dict[str, str],
+) -> bool:
+    """Return True iff immutable baseline Git attributes/config justify LF->CRLF checkout expansion."""
+    if b"\x00" in base_bytes or b"\r" in base_bytes:
+        return False
+    attr_proc = subprocess.run(
+        [
+            git_bin,
+            "-C",
+            str(worktree_dir),
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "core.fsmonitor=false",
+            "check-attr",
+            f"--source={expected_git_base}",
+            "text",
+            "eol",
+            "--",
+            rel,
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10.0,
+        env=git_env,
+        **windows_no_window_kwargs(),
+    )
+    if attr_proc.returncode != 0:
+        return False
+    attrs: dict[str, str] = {}
+    for line in (attr_proc.stdout or "").splitlines():
+        parts = line.rsplit(": ", 2)
+        if len(parts) == 3:
+            attrs[parts[1].strip().lower()] = parts[2].strip().lower()
+    text_val = attrs.get("text", "unspecified")
+    eol_val = attrs.get("eol", "unspecified")
+    if text_val == "unset":
+        return False
+    if eol_val == "crlf":
+        return True
+    if eol_val == "lf":
+        return False
+    return autocrlf_true and text_val in ("set", "auto", "unspecified")
+
+
+def _snapshot_baseline_mismatch(
+    worktree_dir: Path,
+    snapshot_dir: Path,
+    meta_root: Path,
+    expected_git_base: str,
+    expected_snapshot_files: dict[str, str] | None,
+    is_sensitive_fn: Callable[[str], bool],
+) -> str | None:
+    """Verify untouched baseline files and absence of extra files in the sealed snapshot.
+
+    Compares snapshot bytes directly against immutable Git baseline blobs via `cat-file --batch`
+    (never invoking `snapshot_dir/.gitattributes`, `core.fsmonitor`, or clean filters).
+    """
+    del meta_root
+    if not expected_git_base:
+        return None
+    if not (Path(worktree_dir) / ".git").exists():
+        return "expected git baseline metadata missing (.git absent)"
+    from .runtime import _git_exe
+
+    git_env = _sanitized_git_env()
+    try:
+        git_bin = _git_exe()
+        ls_proc = subprocess.run(
+            [
+                git_bin,
+                "-C",
+                str(worktree_dir),
+                "-c",
+                f"core.hooksPath={os.devnull}",
+                "-c",
+                "core.fsmonitor=false",
+                "ls-tree",
+                "-r",
+                "-z",
+                "--full-tree",
+                str(expected_git_base),
+            ],
+            capture_output=True,
+            timeout=30.0,
+            env=git_env,
+            **windows_no_window_kwargs(),
+        )
+        if ls_proc.returncode != 0:
+            return "unable to list git baseline tree for snapshot verification"
+        ac_proc = subprocess.run(
+            [
+                git_bin,
+                "-C",
+                str(worktree_dir),
+                "-c",
+                f"core.hooksPath={os.devnull}",
+                "-c",
+                "core.fsmonitor=false",
+                "config",
+                "--get",
+                "core.autocrlf",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+            env=git_env,
+            **windows_no_window_kwargs(),
+        )
+        autocrlf_true = ac_proc.returncode == 0 and (ac_proc.stdout or "").strip().lower() == "true"
+    except Exception as exc:
+        return f"git baseline inspection failed: {type(exc).__name__}"
+
+    base_regular: dict[str, str] = {}
+    for raw_entry in (ls_proc.stdout or b"").split(b"\x00"):
+        if not raw_entry:
+            continue
+        tab_idx = raw_entry.find(b"\t")
+        if tab_idx <= 0:
+            return "malformed git ls-tree entry during snapshot baseline check"
+        hdr_fields = raw_entry[:tab_idx].decode("ascii", errors="replace").split(" ")
+        if len(hdr_fields) < 3:
+            return "malformed git ls-tree header during snapshot baseline check"
+        mode, obj_type, oid = hdr_fields[0], hdr_fields[1], hdr_fields[2]
+        rel = raw_entry[tab_idx + 1 :].decode("utf-8", errors="surrogateescape")
+        if os.name == "nt":
+            rel = rel.replace("\\", "/")
+        if obj_type == "blob" and mode in ("100644", "100755"):
+            base_regular[rel] = oid
+
+    cand_present: set[str] = set()
+    cand_deleted: set[str] = set()
+    for raw_rel, raw_exp in (expected_snapshot_files or {}).items():
+        rel = _container_relpath(str(raw_rel))
+        if not rel:
+            return f"invalid expected snapshot path: {raw_rel!r}"
+        if str(raw_exp).strip().lower() == "<deleted>":
+            cand_deleted.add(rel)
+        else:
+            cand_present.add(rel)
+    cand_all = cand_present | cand_deleted
+
+    snap_files: set[str] = set()
+    try:
+        stack: list[tuple[Path, str]] = [(Path(snapshot_dir), "")]
+        while stack:
+            cur_dir, rel_prefix = stack.pop()
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name or name in (".", ".."):
+                        continue
+                    rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                    st = entry.stat(follow_symlinks=False)
+                    if _is_link_or_reparse(st):
+                        return f"snapshot entry is link or reparse point: {rel}"
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append((Path(entry.path), rel))
+                    elif stat.S_ISREG(st.st_mode):
+                        snap_files.add(rel)
+                    else:
+                        return f"snapshot entry has unexpected type: {rel}"
+    except Exception as exc:
+        return f"unable to scan snapshot directory: {type(exc).__name__}"
+
+    expected_untouched = sorted(
+        p for p in base_regular
+        if p not in cand_all and not _is_snapshot_excluded_path(p, is_sensitive_fn)
+    )
+    allowed_snap_files = set(expected_untouched) | {
+        p for p in cand_present if not _is_snapshot_excluded_path(p, is_sensitive_fn)
+    }
+    extra = sorted(snap_files - allowed_snap_files)
+    if extra:
+        return f"unexpected extra file in snapshot: {extra[0]}"
+    missing = sorted(set(expected_untouched) - snap_files)
+    if missing:
+        return f"expected baseline file missing from snapshot: {missing[0]}"
+
+    if not expected_untouched:
+        return None
+
+    try:
+        proc = subprocess.Popen(
+            [
+                git_bin,
+                "-C",
+                str(worktree_dir),
+                "-c",
+                f"core.hooksPath={os.devnull}",
+                "-c",
+                "core.fsmonitor=false",
+                "cat-file",
+                "--batch",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+            **windows_no_window_kwargs(),
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            snap_root = Path(snapshot_dir)
+            for rel in expected_untouched:
+                oid = base_regular[rel]
+                proc.stdin.write((oid + "\n").encode("ascii"))
+                proc.stdin.flush()
+                hdr = proc.stdout.readline()
+                if not hdr:
+                    return f"git cat-file stream ended early for baseline file: {rel}"
+                hdr_parts = hdr.decode("ascii", errors="replace").strip().split(" ")
+                if len(hdr_parts) < 3 or hdr_parts[1] != "blob":
+                    return f"git baseline object missing or non-blob: {rel}"
+                blob_size = int(hdr_parts[2])
+                chunks: list[bytes] = []
+                remaining = blob_size
+                while remaining > 0:
+                    data = proc.stdout.read(min(65536, remaining))
+                    if not data:
+                        return f"truncated git baseline blob stream: {rel}"
+                    chunks.append(data)
+                    remaining -= len(data)
+                proc.stdout.read(1)  # trailing LF after blob payload
+                base_bytes = b"".join(chunks)
+                snap_bytes = (snap_root / rel).read_bytes()
+                if snap_bytes == base_bytes:
+                    continue
+                if (
+                    snap_bytes.replace(b"\r\n", b"\n") == base_bytes
+                    and _base_allows_crlf(
+                        git_bin, worktree_dir, str(expected_git_base), rel, base_bytes, autocrlf_true, git_env
+                    )
+                ):
+                    continue
+                return f"baseline file modified in snapshot: {rel}"
+        finally:
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+            try:
+                proc.wait(timeout=10.0)
+            except Exception:
+                proc.kill()
+                proc.wait(timeout=5.0)
+    except Exception as exc:
+        return f"git baseline content verification failed: {type(exc).__name__}"
+    return None
+
+
 def run_isolated_docker_verification(
     worktree_dir: Path,
     commands: list[Any],
@@ -629,6 +939,7 @@ def run_isolated_docker_verification(
     is_sensitive_fn: Callable[[str], bool] | None = None,
     semaphore: threading.BoundedSemaphore | None = None,
     expected_snapshot_files: dict[str, str] | None = None,
+    expected_git_base: str | None = None,
 ) -> Any:
     """Execute preset `verifyCommands` against a sealed worktree snapshot inside a hardened container."""
     from .runtime import VerifyResult, parse_verify_command
@@ -794,6 +1105,34 @@ def run_isolated_docker_verification(
                         "exitCode": None,
                         "outputPreview": redact_secrets_only(
                             f"sealed snapshot content verification failed: {snapshot_mismatch}"
+                        )[:1200],
+                    },
+                )
+        if expected_git_base:
+            eff_sensitive_fn = is_sensitive_fn
+            if eff_sensitive_fn is None:
+                from .mcp_bridge import _is_sensitive_workspace_path
+
+                eff_sensitive_fn = _is_sensitive_workspace_path
+            baseline_mismatch = _snapshot_baseline_mismatch(
+                worktree_dir,
+                snap_root,
+                meta_root,
+                expected_git_base,
+                expected_snapshot_files,
+                eff_sensitive_fn,
+            )
+            if baseline_mismatch is not None:
+                return VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=len(commands),
+                    reason_code="mcp_verify_content_drift",
+                    failure={
+                        "checkName": "isolated-snapshot-verify",
+                        "exitCode": None,
+                        "outputPreview": redact_secrets_only(
+                            f"sealed snapshot baseline verification failed: {baseline_mismatch}"
                         )[:1200],
                     },
                 )

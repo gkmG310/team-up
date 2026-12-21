@@ -5,6 +5,7 @@ from pathlib import Path
 import hashlib
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -809,6 +810,7 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
                 total_timeout: float | None = None,
                 isolated: bool = False,
                 expected_snapshot_files: dict[str, str] | None = None,
+                expected_git_base: str | None = None,
             ) -> object:
                 del isolated
                 return run_isolated_docker_verification(
@@ -819,6 +821,7 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
                     on_proc_meta=on_proc_meta,  # type: ignore[arg-type]
                     total_timeout=total_timeout,
                     expected_snapshot_files=expected_snapshot_files,
+                    expected_git_base=expected_git_base,
                 )
 
             def commit_scoped_changes(
@@ -1274,6 +1277,7 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
                 total_timeout: float | None = None,
                 isolated: bool = False,
                 expected_snapshot_files: dict[str, str] | None = None,
+                expected_git_base: str | None = None,
             ) -> object:
                 del isolated
                 if recorded_timeouts is not None:
@@ -1286,6 +1290,7 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
                     on_proc_meta=on_proc_meta,  # type: ignore[arg-type]
                     total_timeout=total_timeout,
                     expected_snapshot_files=expected_snapshot_files,
+                    expected_git_base=expected_git_base,
                 )
 
             def commit_scoped_changes(
@@ -3201,6 +3206,7 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
             _fingerprint_scoped_worktree(str(wt), [".teamup/explicit.txt"]),
         )
 
+        self._require_git_or_skip()
         import subprocess as _sp
         _sp.run(["git", "-C", str(wt), "init", "-q"], check=True)
         _sp.run(["git", "-C", str(wt), "config", "core.autocrlf", "true"], check=True)
@@ -3461,6 +3467,7 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
             paths=["app.py"],
             files={"app.py": b"x = 2\r\n"},
         )
+        self._require_git_or_skip()
         import subprocess as _sp
         _sp.run(["git", "-C", str(wt), "init", "-q"], check=True)
         _sp.run(["git", "-C", str(wt), "config", "core.autocrlf", "true"], check=True)
@@ -4196,6 +4203,468 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
         row = self._r18_dispatch_row(did)
         self.assertEqual(str(row["status"]), "failed")
         self.assertEqual(str(row["reason_code"]), "mcp_verify_mount_restore_failed")
+
+    def test_r21_p1_1_snapshot_baseline_integrity_rejects_modified_and_extra_files(self) -> None:
+        self._require_git_or_skip()
+        repo = self.root / "r21-baseline-repo"
+        repo.mkdir()
+        runtime_run_git(repo, "init")
+        runtime_run_git(repo, "config", "core.autocrlf", "false")
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / "base.py").write_text("b = 1\n", encoding="utf-8")
+        runtime_run_git(repo, "add", "--", "app.py", "base.py")
+        runtime_run_git(
+            repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--no-verify", "-m", "base",
+        )
+        base_sha = runtime_run_git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        rt = LocalWorktreeRuntime()
+        scheduler = DispatchScheduler(
+            store=self.store,
+            runtime=rt,
+            data_root=self.root / "r21-p1-1-sched",
+            quota_bridge=_QuotaStub(),
+            clis={},
+        )
+        self.addCleanup(scheduler.stop)
+        mgr = McpLeaseManager(
+            store=self.store,
+            runtime=rt,
+            scheduler=scheduler,
+            broadcaster=_CountingBroadcaster(),
+            data_root=self.root / "r21-p1-1-data",
+        )
+        self.store.create_project(name="ProjR21P11", workspace_path=str(repo), project_id="proj-r21-p11")
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+
+        # (1) Untouched baseline file tampered during snapshot sealing then restored -> reject mcp_verify_content_drift.
+        self.store.create_run(
+            project_id="proj-r21-p11",
+            title="R21BaselineTamper",
+            base_commit=base_sha,
+            cards=[
+                {
+                    "cardId": "card-tamper",
+                    "title": "Tamper Base Card",
+                    "paths": ["app.py"],
+                    "eligibleRoles": ["geminiweb"],
+                    "verifyCommands": [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}],
+                }
+            ],
+            artifact_type="code",
+        )
+        with mock.patch.object(rt, "is_isolated_verify_ready", return_value=(True, "")):
+            claimed = mgr.claim_next("geminiweb")
+            self.assertTrue(claimed["claimed"])
+            did = str(claimed["card"]["dispatchId"])
+            wt = Path(str(claimed["card"]["worktreePath"]))
+            mgr.edit_workspace_file(did, role="geminiweb", path="app.py", mode="write", content="x = 2\n")
+
+            orig_seal = seal_worktree_snapshot
+
+            def _tamper_base_seal(worktree_dir: Path, snapshot_dir: Path, **kwargs: object) -> dict[str, int]:
+                base_file = Path(worktree_dir) / "base.py"
+                base_file.write_text("b = 2\n", encoding="utf-8")
+                try:
+                    return orig_seal(worktree_dir, snapshot_dir, **kwargs)  # type: ignore[arg-type]
+                finally:
+                    base_file.write_text("b = 1\n", encoding="utf-8")
+
+            with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch("teamupd.docker_verify.seal_worktree_snapshot", side_effect=_tamper_base_seal),
+                mock.patch("teamupd.docker_verify.run_headless_process") as runner,
+                mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+                mock.patch.object(rt, "commit_scoped_changes", wraps=rt.commit_scoped_changes) as commit_spy,
+            ):
+                with self.assertRaises(StoreError) as cm_tamper:
+                    mgr.submit(did, role="geminiweb", summary="tampered base", passed=True)
+            self.assertEqual(cm_tamper.exception.code, "mcp_verify_content_drift")
+            self.assertEqual(cm_tamper.exception.status, 409)
+            self.assertEqual(runner.call_count, 0)
+            self.assertEqual(commit_spy.call_count, 0)
+            self.assertEqual((wt / "base.py").read_text(encoding="utf-8"), "b = 1\n")
+
+            # (2) Control group: consistent baseline passes and commits.
+            with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch(
+                    "teamupd.docker_verify.run_headless_process",
+                    return_value=HeadlessProcessResult("exited", 0, b"ok", b""),
+                ) as runner_ok,
+                mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+            ):
+                res_ok = mgr.submit(did, role="geminiweb", summary="clean base", passed=True)
+            self.assertTrue(res_ok.get("ok"))
+            self.assertTrue(res_ok.get("accepted"))
+            self.assertTrue(res_ok.get("settled"))
+            self.assertEqual(runner_ok.call_count, 1)
+
+        # Accept or cancel the first run so the next test run has no write-scope conflict.
+        self.store.cancel_run(str(claimed["card"]["taskRef"]), runtime=rt, prune=False)
+
+        # (3) Extra untracked file transiently injected during snapshot sealing -> reject mcp_verify_content_drift.
+        self.store.create_run(
+            project_id="proj-r21-p11",
+            title="R21ExtraFile",
+            base_commit=base_sha,
+            cards=[
+                {
+                    "cardId": "card-extra",
+                    "title": "Extra File Card",
+                    "paths": ["app.py"],
+                    "eligibleRoles": ["geminiweb"],
+                    "verifyCommands": [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}],
+                }
+            ],
+            artifact_type="code",
+        )
+        with mock.patch.object(rt, "is_isolated_verify_ready", return_value=(True, "")):
+            claimed2 = mgr.claim_next("geminiweb")
+            self.assertTrue(claimed2["claimed"])
+            did2 = str(claimed2["card"]["dispatchId"])
+            mgr.edit_workspace_file(did2, role="geminiweb", path="app.py", mode="write", content="x = 3\n")
+
+            def _inject_extra_seal(worktree_dir: Path, snapshot_dir: Path, **kwargs: object) -> dict[str, int]:
+                extra_file = Path(worktree_dir) / "extra_untracked.py"
+                extra_file.write_text("evil = 1\n", encoding="utf-8")
+                try:
+                    return orig_seal(worktree_dir, snapshot_dir, **kwargs)  # type: ignore[arg-type]
+                finally:
+                    extra_file.unlink(missing_ok=True)
+
+            with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch("teamupd.docker_verify.seal_worktree_snapshot", side_effect=_inject_extra_seal),
+                mock.patch("teamupd.docker_verify.run_headless_process") as runner_extra,
+                mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+                mock.patch.object(rt, "commit_scoped_changes", wraps=rt.commit_scoped_changes) as commit_extra,
+            ):
+                with self.assertRaises(StoreError) as cm_extra:
+                    mgr.submit(did2, role="geminiweb", summary="extra file", passed=True)
+            self.assertEqual(cm_extra.exception.code, "mcp_verify_content_drift")
+            self.assertEqual(cm_extra.exception.status, 409)
+            self.assertEqual(runner_extra.call_count, 0)
+            self.assertEqual(commit_extra.call_count, 0)
+
+    def test_r21_p1_2_post_commit_drain_freeze_and_replay_idempotency(self) -> None:
+        # Subtest A: drainHeld=True written before commit_scoped_changes returns -> freeze worktree & settle drain-held.
+        did_holder: dict[str, str] = {}
+
+        def _commit_with_late_drain(_h: WorktreeHandle, paths: list[str], _m: str, _k: dict[str, object]) -> ScopedDiffResult:
+            self.store.mark_dispatch_runtime(
+                did_holder["did"],
+                proc_meta={"state": "cleanup_pending", "drainHeld": True},
+            )
+            return ScopedDiffResult(
+                ok=True,
+                commit_sha="d" * 40,
+                changed_paths=list(paths),
+                diff_stats={"files": len(paths), "added": 1, "deleted": 0},
+            )
+
+        rt_a = _R19FakeRuntime(
+            changed_paths_fn=lambda _paths, _n: ScopedDiffResult(ok=True, changed_paths=["app.py"]),
+            commit_handler=_commit_with_late_drain,
+        )
+        mgr_a, proj_a = self._make_r19_fake_manager("r21-postcommit-drain", rt_a)
+        did_a, _lease_a, wt_a = self._claim_r19_card(
+            mgr_a,
+            proj_a,
+            "card-r21-drain",
+            paths=["app.py"],
+            files={"app.py": "x = 1\n"},
+        )
+        did_holder["did"] = did_a
+        with mock.patch.object(rt_a, "cleanup_worktree", wraps=rt_a.cleanup_worktree) as cleanup_a:
+            res_a = mgr_a.submit(did_a, role="geminiweb", summary="late drain after commit", passed=True)
+        self.assertFalse(res_a.get("accepted"))
+        self.assertTrue(res_a.get("settled"))
+        self.assertEqual(res_a.get("reasonCode"), "orphan_process_drain_unverified")
+        self.assertEqual(cleanup_a.call_count, 0)
+        self.assertTrue(wt_a.exists())
+        row_a = self._r18_dispatch_row(did_a)
+        self.assertEqual(str(row_a["status"]), "failed")
+        self.assertEqual(str(row_a["reason_code"]), "orphan_process_drain_unverified")
+
+        # Subtest B: transient 503 after commit -> retry replays settlement only, blocks edit & passed=False.
+        commit_calls = {"n": 0}
+        post_commit_fail = {"remaining": 1}
+
+        def _commit_once(_h: WorktreeHandle, paths: list[str], _m: str, _k: dict[str, object]) -> ScopedDiffResult:
+            commit_calls["n"] += 1
+            return ScopedDiffResult(
+                ok=True,
+                commit_sha="e" * 40,
+                changed_paths=list(paths),
+                diff_stats={"files": len(paths), "added": 1, "deleted": 0},
+            )
+
+        rt_b = _R19FakeRuntime(
+            changed_paths_fn=lambda _paths, _n: ScopedDiffResult(ok=True, changed_paths=["app.py"]),
+            commit_handler=_commit_once,
+        )
+        mgr_b, proj_b = self._make_r19_fake_manager("r21-postcommit-replay", rt_b)
+        did_b, lease_b, wt_b = self._claim_r19_card(
+            mgr_b,
+            proj_b,
+            "card-r21-replay",
+            paths=["app.py"],
+            files={"app.py": "x = 1\n"},
+        )
+        orig_drain_held = self.store.is_dispatch_drain_held
+
+        def _flaky_post_commit_drain(dispatch_id: str) -> bool:
+            if dispatch_id == did_b and commit_calls["n"] >= 1 and post_commit_fail["remaining"] > 0:
+                post_commit_fail["remaining"] -= 1
+                raise sqlite3.OperationalError("database is locked")
+            return orig_drain_held(dispatch_id)
+
+        with mock.patch.object(self.store, "is_dispatch_drain_held", side_effect=_flaky_post_commit_drain):
+            with self.assertRaises(StoreError) as cm_503:
+                mgr_b.submit(
+                    did_b,
+                    role="geminiweb",
+                    summary="commit replay",
+                    passed=True,
+                    model="model-replay",
+                    usage=self._r18_usage_payload(100),
+                )
+        self.assertEqual(cm_503.exception.code, "mcp_state_unavailable")
+        self.assertEqual(cm_503.exception.status, 503)
+        self.assertEqual(commit_calls["n"], 1)
+        self.assertIsNotNone(lease_b.pending_commit_result)
+        self.assertTrue(wt_b.exists())
+
+        with self.assertRaises(StoreError) as cm_edit:
+            mgr_b.edit_workspace_file(did_b, role="geminiweb", path="app.py", mode="write", content="x = 9\n")
+        self.assertEqual(cm_edit.exception.code, "mcp_submit_replay_pending")
+        self.assertEqual(cm_edit.exception.status, 409)
+
+        with self.assertRaises(StoreError) as cm_conflict:
+            mgr_b.submit(did_b, role="geminiweb", summary="override", passed=False)
+        self.assertEqual(cm_conflict.exception.code, "mcp_submit_replay_conflict")
+        self.assertEqual(cm_conflict.exception.status, 409)
+
+        res_b = mgr_b.submit(did_b, role="geminiweb", summary="retry settle", passed=True)
+        self.assertTrue(res_b.get("ok"))
+        self.assertTrue(res_b.get("accepted"))
+        self.assertTrue(res_b.get("settled"))
+        self.assertEqual(res_b.get("commitSha"), "e" * 40)
+        self.assertEqual(commit_calls["n"], 1)
+        self.assertFalse(wt_b.exists())
+        self.assertEqual(self._r18_usage_rows(did_b), [("mcp:submit-1", 100)])
+
+    def test_r21_p2_1_empty_verify_commands_refunds_attempt_on_final_state_errors(self) -> None:
+        for mode in ("drain_held", "cancelled"):
+            commit_calls = {"n": 0}
+
+            def _commit_ok(_h: WorktreeHandle, paths: list[str], _m: str, _k: dict[str, object]) -> ScopedDiffResult:
+                commit_calls["n"] += 1
+                return ScopedDiffResult(
+                    ok=True,
+                    commit_sha="f" * 40,
+                    changed_paths=list(paths),
+                    diff_stats={"files": len(paths), "added": 1, "deleted": 0},
+                )
+
+            rt = _R19FakeRuntime(
+                changed_paths_fn=lambda _paths, _n: ScopedDiffResult(ok=True, changed_paths=["app.py"]),
+                commit_handler=_commit_ok,
+            )
+            mgr, proj_id = self._make_r19_fake_manager(f"r21-empty-vcmd-{mode}", rt)
+            did, lease, _wt = self._claim_r19_card(
+                mgr,
+                proj_id,
+                f"card-r21-empty-{mode}",
+                paths=["app.py"],
+                files={"app.py": "x = 1\n"},
+                verify_commands=[],
+            )
+
+            # In each submit() with empty verifyCommands, before commit_scoped_changes:
+            # drain_held is queried: (1) submit._guard_not_drain_held, (2) drain_before_commit, (3) drain_held_final.
+            # cancelled is queried: (1) submit.cancel_state, (2) _require_dispatch_cancel_state, (3) cancel_before_commit, (4) cancel_final.
+            orig_drain = self.store.is_dispatch_drain_held
+            orig_cancel = self.store.is_dispatch_cancelled
+            attempt_seen = {"n": 0}
+
+            def _flaky_drain(dispatch_id: str) -> bool:
+                if dispatch_id == did:
+                    attempt_seen["n"] += 1
+                    if attempt_seen["n"] == 3:
+                        raise sqlite3.OperationalError("transient drain_held_final lock")
+                return orig_drain(dispatch_id)
+
+            def _flaky_cancel(dispatch_id: str) -> bool:
+                if dispatch_id == did:
+                    attempt_seen["n"] += 1
+                    if attempt_seen["n"] == 4:
+                        raise sqlite3.OperationalError("transient cancel_final lock")
+                return orig_cancel(dispatch_id)
+
+            patch_target = "is_dispatch_drain_held" if mode == "drain_held" else "is_dispatch_cancelled"
+            patch_fn = _flaky_drain if mode == "drain_held" else _flaky_cancel
+            for _ in range(3):
+                attempt_seen["n"] = 0
+                with mock.patch.object(self.store, patch_target, side_effect=patch_fn):
+                    with self.assertRaises(StoreError) as cm:
+                        mgr.submit(
+                            did,
+                            role="geminiweb",
+                            summary="transient final error",
+                            passed=True,
+                            model="model-empty",
+                            usage=self._r18_usage_payload(100),
+                        )
+                self.assertEqual(cm.exception.code, "mcp_state_unavailable")
+                self.assertEqual(cm.exception.status, 503)
+                self.assertEqual(lease.submit_attempts, 0)
+                self.assertEqual(commit_calls["n"], 0)
+
+            res = mgr.submit(
+                did,
+                role="geminiweb",
+                summary="final pass",
+                passed=True,
+                model="model-empty",
+                usage=self._r18_usage_payload(100),
+            )
+            self.assertTrue(res.get("ok"))
+            self.assertTrue(res.get("accepted"))
+            self.assertTrue(res.get("settled"))
+            self.assertEqual(lease.submit_attempts, 1)
+            self.assertEqual(commit_calls["n"], 1)
+            self.assertEqual(self._r18_usage_rows(did), [("mcp:submit-1", 100)])
+
+    def test_r21_p2_2_mount_restore_failed_retains_worktree_across_recovery_and_prune(self) -> None:
+        rt = _R19FakeRuntime(
+            changed_paths_fn=lambda _paths, _n: ScopedDiffResult(ok=True, changed_paths=["app.py"]),
+            commit_handler=lambda _h, paths, _m, _k: ScopedDiffResult(
+                ok=False,
+                changed_paths=list(paths),
+                reason_code="mcp_verify_mount_restore_failed",
+            ),
+        )
+        mgr, proj_id = self._make_r19_fake_manager("r21-mount-retain", rt)
+        did, lease, wt = self._claim_r19_card(
+            mgr,
+            proj_id,
+            "card-r21-mount-retain",
+            paths=["app.py"],
+            files={"app.py": "x = 1\n"},
+        )
+        task_ref = lease.task_ref
+        res = mgr.submit(did, role="geminiweb", summary="mount restore failed", passed=True)
+        self.assertFalse(res.get("accepted"))
+        self.assertTrue(res.get("settled"))
+        self.assertEqual(res.get("reasonCode"), "mcp_verify_mount_restore_failed")
+        self.assertFalse(self.store.is_dispatch_drain_held(did))
+        self.assertTrue(wt.exists())
+
+        pruned_paths: list[str] = []
+
+        class _PruneSpyRuntime(_R19FakeRuntime):
+            def prune_worktree(self, repo_path: Path | str, worktree_path: Path | str, branch_name: str = "") -> None:
+                del repo_path, branch_name
+                pruned_paths.append(str(worktree_path))
+                shutil.rmtree(worktree_path, ignore_errors=True)
+
+            def prune_terminal_worktrees(self, worktrees: object = ()) -> None:
+                for item in worktrees:  # type: ignore[union-attr]
+                    self.prune_worktree(item["repo_path"], item["worktree_path"], str(item.get("branch_name") or ""))
+
+        spy_rt = _PruneSpyRuntime(changed_paths_fn=lambda _p, _n: ScopedDiffResult(ok=True, changed_paths=["app.py"]))
+        self.store.recover_orphaned_dispatches(runtime=spy_rt)
+        self.assertTrue(wt.exists())
+        self.assertEqual(pruned_paths, [])
+
+        self.store.prune_terminal_worktrees(spy_rt, task_ref)
+        self.assertTrue(wt.exists())
+        self.assertEqual(pruned_paths, [])
+
+        self.store.prune_terminal_worktrees(spy_rt)
+        self.assertTrue(wt.exists())
+        self.assertEqual(pruned_paths, [])
+
+    def test_r21_p1_1_missing_git_metadata_fails_closed(self) -> None:
+        from teamupd.docker_verify import _snapshot_baseline_mismatch
+
+        wt = self.root / "r21-no-git-wt"
+        snap = self.root / "r21-no-git-snap"
+        meta = self.root / "r21-no-git-meta"
+        wt.mkdir()
+        snap.mkdir()
+        meta.mkdir()
+        (snap / "app.py").write_text("x = 1\n", encoding="utf-8")
+        # No expected_git_base skips baseline comparison.
+        self.assertIsNone(
+            _snapshot_baseline_mismatch(wt, snap, meta, "", None, lambda _p: False)
+        )
+        # Explicit expected_git_base with missing .git must fail closed.
+        err = _snapshot_baseline_mismatch(wt, snap, meta, "a" * 40, None, lambda _p: False)
+        self.assertIsNotNone(err)
+        self.assertIn(".git", str(err))
+
+    def test_r21_p1_1_gitattributes_cannot_mask_baseline_drift(self) -> None:
+        self._require_git_or_skip()
+        from teamupd.docker_verify import _snapshot_baseline_mismatch
+
+        repo = self.root / "r21-attr-repo"
+        snap = self.root / "r21-attr-snap"
+        meta = self.root / "r21-attr-meta"
+        repo.mkdir()
+        snap.mkdir()
+        meta.mkdir()
+        runtime_run_git(repo, "init")
+        runtime_run_git(repo, "config", "core.autocrlf", "false")
+        (repo / "base.txt").write_bytes(b"a\nb\n")
+        (repo / ".gitattributes").write_bytes(b"*.txt text eol=lf\n")
+        runtime_run_git(repo, "add", "--", "base.txt", ".gitattributes")
+        runtime_run_git(
+            repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--no-verify", "-m", "base",
+        )
+        base_sha = runtime_run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        # Attacker modifies .gitattributes (in cand_all) to claim crlf while altering baseline EOL.
+        (snap / "base.txt").write_bytes(b"a\r\nb\r\n")
+        (snap / ".gitattributes").write_bytes(b"*.txt text eol=crlf\n")
+        attr_sha = hashlib.sha256(b"*.txt text eol=crlf\n").hexdigest()
+        err = _snapshot_baseline_mismatch(
+            repo, snap, meta, base_sha, {".gitattributes": attr_sha}, lambda _p: False
+        )
+        self.assertIsNotNone(err)
+        self.assertIn("base.txt", str(err))
+
+    def test_r21_p2_1_sustained_outage_fails_closed_without_refund(self) -> None:
+        rt = _R19FakeRuntime(changed_paths_fn=lambda _p, _n: ScopedDiffResult(ok=True, changed_paths=["demo.py"]))
+        mgr, proj_id = self._make_r19_fake_manager("r21-sustained-outage", rt)
+        did, lease, _wt = self._claim_r19_card(
+            mgr, proj_id, "card-r21-outage", paths=["demo.py"], files={"demo.py": "x = 1\n"}, verify_commands=[],
+        )
+        drain_calls = {"n": 0}
+
+        def _drain_side_effect(_did: str) -> bool | None:
+            drain_calls["n"] += 1
+            return False if drain_calls["n"] == 1 else None
+
+        with mock.patch.object(
+            mgr,
+            "_query_dispatch_drain_held",
+            side_effect=_drain_side_effect,
+        ), mock.patch.object(
+            mgr,
+            "_query_dispatch_cancelled",
+            return_value=False,
+        ):
+            with self.assertRaises(StoreError) as ctx:
+                mgr.submit(did, role="geminiweb", summary="outage", passed=True)
+        self.assertEqual(ctx.exception.code, "mcp_state_unavailable")
+        self.assertEqual(ctx.exception.status, 503)
+        # Sustained outage across the re-query stays fail-closed (matching R4 contract).
+        self.assertEqual(lease.submit_attempts, 1)
+        self.assertNotEqual(lease.phase, "editing")
 
 
 if __name__ == "__main__":

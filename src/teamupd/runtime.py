@@ -267,6 +267,7 @@ class RuntimeAdapter(Protocol):
         total_timeout: float | None = None,
         isolated: bool = False,
         expected_snapshot_files: dict[str, str] | None = None,
+        expected_git_base: str | None = None,
     ) -> VerifyResult: ...
     def has_worktree_changes(self, handle: WorktreeHandle) -> bool: ...
     def worktree_diff_stat(self, worktree_dir: Path | str, linked_mounts: list[str] | None = None) -> str: ...
@@ -908,6 +909,7 @@ class LocalWorktreeRuntime:
         total_timeout: float | None = None,
         isolated: bool = False,
         expected_snapshot_files: dict[str, str] | None = None,
+        expected_git_base: str | None = None,
     ) -> VerifyResult:
         if isolated:
             from .docker_verify import run_isolated_docker_verification
@@ -923,6 +925,7 @@ class LocalWorktreeRuntime:
                 total_timeout=total_timeout,
                 is_sensitive_fn=_is_sensitive_workspace_path,
                 expected_snapshot_files=expected_snapshot_files,
+                expected_git_base=expected_git_base,
             )
         if cancel_check and cancel_check():
             return VerifyResult(ok=False, passed_count=0, total_count=len(commands), reason_code="task_cancelled")
