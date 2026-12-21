@@ -62,6 +62,7 @@ _WS_MAX_READ_BYTES = 2 * 1024 * 1024
 _WS_MAX_READ_LINES = 800
 _WS_MAX_OUTPUT_BYTES = 48 * 1024
 _WS_MAX_EDIT_BYTES = 512 * 1024
+_WS_MAX_EDIT_FILE_BYTES = 2 * 1024 * 1024
 _WS_SKIP_DIRS = frozenset((".git", "node_modules", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache"))
 _WS_SENSITIVE_DIRS = frozenset((".git", ".aws", ".ssh", ".githooks", ".husky"))
 _WS_SENSITIVE_NAMES = frozenset((
@@ -4083,8 +4084,8 @@ class McpLeaseManager:
                 st = full_path.lstat()
                 if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400) or not stat.S_ISREG(st.st_mode):
                     raise StoreError("invalid_workspace_file", f"仅允许编辑普通文件: {rel}", status=400)
-                if st.st_size > _WS_MAX_EDIT_BYTES:
-                    raise StoreError("file_too_large", f"目标文件超过编辑上限 (512 KiB): {rel}", status=413)
+                if st.st_size > _WS_MAX_EDIT_FILE_BYTES:
+                    raise StoreError("file_too_large", f"目标文件超过编辑上限 (2 MiB): {rel}", status=413)
                 existing_mode = stat.S_IMODE(st.st_mode)
                 try:
                     orig = full_path.read_bytes().decode("utf-8")
@@ -4102,12 +4103,12 @@ class McpLeaseManager:
                         details={"matchCount": count, "expectedCount": exp},
                     )
                 replace_n = exp if exp > 0 else count
-                projected_bytes = (
-                    len(orig.encode("utf-8"))
-                    + (len(payload_bytes) - len(_encode_utf8_strict(target, "target"))) * replace_n
-                )
-                if projected_bytes > _WS_MAX_EDIT_BYTES:
-                    raise StoreError("edit_payload_too_large", "修改后文件超过上限 (512 KiB)", status=413)
+                delta_bytes = (len(payload_bytes) - len(_encode_utf8_strict(target, "target"))) * replace_n
+                if delta_bytes > _WS_MAX_EDIT_BYTES:
+                    raise StoreError("edit_payload_too_large", "单次编辑净增长超过上限 (512 KiB)", status=413)
+                projected_bytes = len(orig.encode("utf-8")) + delta_bytes
+                if projected_bytes > _WS_MAX_EDIT_FILE_BYTES:
+                    raise StoreError("edit_payload_too_large", "修改后文件超过上限 (2 MiB)", status=413)
                 new_text = orig.replace(target, replacement, replace_n)
             else:
                 assert isinstance(content, str)
@@ -4131,8 +4132,10 @@ class McpLeaseManager:
                         cur_dir.mkdir(exist_ok=True)
                 full_path = root_dir.joinpath(*rel.split("/"))
             new_bytes = _encode_utf8_strict(new_text, "content")
-            if len(new_bytes) > _WS_MAX_EDIT_BYTES:
-                raise StoreError("edit_payload_too_large", "修改后文件超过上限 (512 KiB)", status=413)
+            max_final_bytes = _WS_MAX_EDIT_FILE_BYTES if clean_mode == "replace" else _WS_MAX_EDIT_BYTES
+            if len(new_bytes) > max_final_bytes:
+                limit_label = "2 MiB" if clean_mode == "replace" else "512 KiB"
+                raise StoreError("edit_payload_too_large", f"修改后文件超过上限 ({limit_label})", status=413)
             fd, tmp_name = tempfile.mkstemp(prefix=".teamup-edit-", dir=str(full_path.parent))
             try:
                 with os.fdopen(fd, "wb") as handle:

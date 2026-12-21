@@ -36,7 +36,7 @@ from teamupd.mcp_remote import RemoteMcpServer
 from teamupd.runtime import WorktreeHandle
 from teamupd.scheduler import DispatchScheduler
 from teamupd.server import EventBroadcaster, TeamUpApp, TeamUpHTTPServer
-from teamupd.store import DEFAULT_PER_ROLE_CONCURRENCY, TeamUpStore
+from teamupd.store import DEFAULT_PER_ROLE_CONCURRENCY, StoreError, TeamUpStore
 from teamupd.workers import WorkerRunOutcome
 
 
@@ -603,6 +603,87 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
 
         self.assertGreaterEqual(TeamUpHTTPServer.request_queue_size, 128)
         self.assertGreaterEqual(RemoteMcpServer.request_queue_size, 128)
+
+    def test_edit_workspace_file_replace_allows_up_to_2mib_file_with_512kib_delta_cap(self) -> None:
+        scheduler = DispatchScheduler(
+            store=self.store,
+            runtime=self.runtime,
+            data_root=self.root / "edit-sched",
+            quota_bridge=_QuotaStub(),
+            clis={},
+        )
+        self.addCleanup(scheduler.stop)
+        mgr = McpLeaseManager(
+            store=self.store,
+            runtime=self.runtime,
+            scheduler=scheduler,
+            broadcaster=_CountingBroadcaster(),
+            data_root=self.root / "edit-data",
+        )
+        proj_ws = self.root / "proj_edit"
+        proj_ws.mkdir(parents=True, exist_ok=True)
+        self.store.create_project(name="ProjEdit", workspace_path=str(proj_ws), project_id="proj-edit")
+        self.store.create_run(
+            project_id="proj-edit",
+            title="EditLimitRun",
+            base_commit="a" * 40,
+            cards=[
+                {
+                    "cardId": "card-edit",
+                    "title": "Edit Large File",
+                    "paths": ["large.js", "huge.js", "bomb.txt"],
+                    "eligibleRoles": ["geminiweb"],
+                }
+            ],
+            artifact_type="code",
+        )
+        claimed = mgr.claim_next("geminiweb")
+        self.assertTrue(claimed["claimed"])
+        did = str(claimed["card"]["dispatchId"])
+        wt = Path(str(claimed["card"]["worktreePath"]))
+
+        # ~700 KiB file (> 512 KiB, < 2 MiB): small replace MUST succeed.
+        large_file = wt / "large.js"
+        large_file.write_text(("a" * 700_000) + "\nconst MARKER = 1;\n", encoding="utf-8")
+        res_ok = mgr.edit_workspace_file(
+            did,
+            role="geminiweb",
+            path="large.js",
+            mode="replace",
+            target="const MARKER = 1;",
+            replacement="const MARKER = 2;",
+        )
+        self.assertTrue(res_ok["ok"])
+        self.assertIn("const MARKER = 2;", large_file.read_text(encoding="utf-8"))
+
+        # Single replace with net growth > 512 KiB MUST still fail with edit_payload_too_large.
+        bomb_file = wt / "bomb.txt"
+        bomb_file.write_text("EEEE", encoding="utf-8")
+        with self.assertRaises(StoreError) as cm_bomb:
+            mgr.edit_workspace_file(
+                did,
+                role="geminiweb",
+                path="bomb.txt",
+                mode="replace",
+                target="E",
+                replacement="X" * 200_000,
+                expected_count=0,
+            )
+        self.assertEqual(cm_bomb.exception.code, "edit_payload_too_large")
+
+        # File > 2 MiB MUST fail with file_too_large.
+        huge_file = wt / "huge.js"
+        huge_file.write_bytes(b"h" * (2 * 1024 * 1024 + 1))
+        with self.assertRaises(StoreError) as cm_huge:
+            mgr.edit_workspace_file(
+                did,
+                role="geminiweb",
+                path="huge.js",
+                mode="replace",
+                target="h",
+                replacement="H",
+            )
+        self.assertEqual(cm_huge.exception.code, "file_too_large")
 
 
 if __name__ == "__main__":
