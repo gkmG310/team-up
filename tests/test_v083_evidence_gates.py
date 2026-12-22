@@ -1261,6 +1261,7 @@ class TestEvidenceGates(unittest.TestCase):
             env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTHONPATH": "", "PYTEST_ADDOPTS": ""}
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
+                (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
                 xfail_only_file = tmp_path / "test_xfail_only.py"
                 xfail_only_file.write_text(
                     "import pytest\n\n"
@@ -1270,8 +1271,8 @@ class TestEvidenceGates(unittest.TestCase):
                     encoding="utf-8",
                 )
                 for flags in (["-q"], ["-qq", "-s"], ["-q", "-rx"]):
-                    argv = [sys.executable, "-m", "pytest", *flags, str(xfail_only_file)]
-                    proc = subprocess.run(argv, env=env, capture_output=True, text=True, check=False)
+                    argv = [sys.executable, "-m", "pytest", *flags, "test_xfail_only.py"]
+                    proc = subprocess.run(argv, cwd=tmp, env=env, timeout=30, capture_output=True, text=True, check=False)
                     self.assertEqual(proc.returncode, 0, msg=f"flags={flags} stderr={proc.stderr}")
                     rec = {
                         "name": "pytest",
@@ -1294,8 +1295,8 @@ class TestEvidenceGates(unittest.TestCase):
                     "    assert False\n",
                     encoding="utf-8",
                 )
-                argv_mixed = [sys.executable, "-m", "pytest", "-q", str(mixed_file)]
-                proc_m = subprocess.run(argv_mixed, env=env, capture_output=True, text=True, check=False)
+                argv_mixed = [sys.executable, "-m", "pytest", "-q", "test_xfail_mixed.py"]
+                proc_m = subprocess.run(argv_mixed, cwd=tmp, env=env, timeout=30, capture_output=True, text=True, check=False)
                 self.assertEqual(proc_m.returncode, 0, msg=f"stderr={proc_m.stderr}")
                 rec_m = {
                     "name": "pytest",
