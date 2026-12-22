@@ -4652,22 +4652,24 @@ class McpLeaseManager:
         summary_clean: str,
         *,
         last_remote_policy_error: str = "",
+        default_code: str = "headless_cli_failed",
     ) -> str:
-        # Preserve an explicit structured failure code so summary prose mentioning
-        # historical policy codes cannot misclassify the actual failure reason.
-        if reason_text and _STRUCTURED_REASON_CODE_RE.fullmatch(reason_text):
-            return reason_text
+        # Preserve an explicit reason code or non-policy failure message so historical
+        # summary prose or a stale policy error cannot wrongly exclude the role.
         if reason_text:
+            if _STRUCTURED_REASON_CODE_RE.fullmatch(reason_text):
+                return reason_text
             m = _REMOTE_POLICY_CODE_TOKEN_RE.search(reason_text)
             if m:
                 return m.group(1)
+            return _redact_bounded(reason_text, 120) or default_code
         if summary_clean:
             m = _REMOTE_POLICY_CODE_TOKEN_RE.search(summary_clean)
             if m:
                 return m.group(1)
         if last_remote_policy_error in _REMOTE_POLICY_EXCLUDE_CODES:
             return last_remote_policy_error
-        return _redact_bounded(reason_text, 120) or "headless_cli_failed"
+        return default_code
 
     def submit(
         self,
@@ -4870,8 +4872,16 @@ class McpLeaseManager:
                 return self._settle_cancelled(lease)
             if cancel_state is None:
                 raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
-            rc = _redact_bounded(reason, 120) or "mcp_worker_released"
+            with self._lock:
+                last_policy_err = str(lease.last_remote_policy_error or "")
+            reason_text = _redact_bounded(reason, 240)
             summary = _redact_bounded(reason, _SUMMARY_MAX_CHARS) or "桌面端 MCP 主动释放卡片"
+            rc = self._normalize_submit_failure_reason_code(
+                reason_text,
+                summary if reason_text else "",
+                last_remote_policy_error=last_policy_err,
+                default_code="mcp_worker_released",
+            )
             settled_fail = self._settle_failure(
                 lease,
                 reason_code=rc,
@@ -5189,7 +5199,6 @@ class McpLeaseManager:
                 for d in reversed(dirs_to_push):
                     stack.append(d)
             files.sort()
-            self._clear_remote_policy_error(lease)
             return {
                 "ok": True,
                 "rootMode": "worktree" if lease.worktree_path else "workspace_readonly",

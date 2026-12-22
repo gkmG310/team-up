@@ -60,18 +60,19 @@ _UNQUOTED_JSON_VAL_RE = re.compile(r"[^\s,}\]]+")
 _YAML_KV_RE = re.compile(
     rf'^([ \t]*(?:-\s+)?)(["\']?(?:\\.|[^"\':\r\n])*?["\']?)(\s*:\s*)(.*)$'
 )
+_NON_SECRET_KEY_IDENT_RE_PART = r"(?:dedup|is_quoted|quoted|cache|sort|group|primary|foreign|row|entry|item)_key"
 _ASSIGN_KV_RE = re.compile(
-    rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|(?-i:[A-Z][A-Z0-9_]*_KEY)))'
+    rf'(?<![?&])(\b(?!{_NON_SECRET_KEY_IDENT_RE_PART}\b)(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
     rf'(\s*(?::?=|:)\s*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;"\\\'`]+)',
     re.IGNORECASE,
 )
 _UNCLOSED_KV_RE = re.compile(
-    rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|(?-i:[A-Z][A-Z0-9_]*_KEY)))'
+    rf'(?<![?&])(\b(?!{_NON_SECRET_KEY_IDENT_RE_PART}\b)(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
     rf'(\s*(?::?=|:)\s*)(?:{_STRING_PREFIX_RE_PART}?["\'][^\r\n]*)',
     re.IGNORECASE,
 )
 _ASSIGN_START_RE = re.compile(
-    rf'^([ \t]*(?:(?:export|const|let|var|readonly)[ \t]+)*(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|(?-i:[A-Z][A-Z0-9_]*_KEY)))'
+    rf'^([ \t]*(?:(?:export|const|let|var|readonly)[ \t]+)*(?!{_NON_SECRET_KEY_IDENT_RE_PART}\b)(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
     r'(\s*(?::?=|:)\s*)(.*)$',
     re.IGNORECASE,
 )
@@ -229,14 +230,22 @@ def _scan_balanced_container(text: str, start: int) -> tuple[int | None, int, bo
 
 
 def _is_kv_key_context(text: str, quote_start: int) -> bool:
-    """Return True when the quoted token at quote_start can start a JSON/dict/YAML key."""
+    """Return False only when the quoted token follows a comparison/value operator (not a KV key)."""
     prefix = text[:quote_start].rstrip(" \t")
     # Strip a single Python string prefix (e.g. b"...", r"...") only on a non-identifier boundary.
     m_pref = re.search(rf'(?:^|[^A-Za-z0-9_]){_STRING_PREFIX_RE_PART}$', prefix)
     if m_pref:
         lead = m_pref.group(0)
         prefix = prefix[: len(prefix) - (len(lead) if len(lead) == 1 or lead[0].isalpha() else len(lead) - 1)].rstrip(" \t")
-    return not prefix or prefix[-1] in ("{", ",", "-")
+    if not prefix:
+        return True
+    if prefix.endswith(("===", "!==", "==", "!=", "<=", ">=")):
+        return False
+    if prefix.endswith("=") and not prefix.endswith("=>"):
+        return False
+    if re.search(r'(?:^|[^A-Za-z0-9_])(?:in|is|not)$', prefix):
+        return False
+    return True
 
 
 def _redact_json_kv_line_ex(text: str) -> tuple[str, bool, int]:

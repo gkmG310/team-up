@@ -964,38 +964,44 @@ def _opencode_catalog_reasoning(home: Path, provider_ids: set[str]) -> dict[str,
                 "SELECT key, value FROM kv WHERE key LIKE 'models-dev:v%:catalog' AND length(CAST(value AS BLOB)) <= ?",
                 (_OPENCODE_CATALOG_MAX_BLOB,),
             ).fetchall()
-        best_ver = -1
-        best_val: str | bytes | None = None
+        candidates_rows: list[tuple[int, str | bytes]] = []
         for row_key, row_val in rows:
             if not isinstance(row_key, str) or not isinstance(row_val, (str, bytes)):
                 continue
             match = _OPENCODE_CATALOG_KEY_RE.fullmatch(row_key)
-            if not match:
+            if not match or len(match.group(1)) > 9:
                 continue
-            ver = int(match.group(1))
-            if ver > best_ver:
-                best_ver = ver
-                best_val = row_val
-        if best_val is None:
-            return {}
-        raw_payload = json.loads(best_val)
-        if not isinstance(raw_payload, Mapping):
-            return {}
+            candidates_rows.append((int(match.group(1)), row_val))
+        candidates_rows.sort(key=lambda item: item[0], reverse=True)
         catalog: Any = None
-        if "base" in raw_payload:
-            raw_b64 = raw_payload.get("base")
-            if not isinstance(raw_b64, str):
-                return {}
-            gz_bytes = base64.b64decode(raw_b64, validate=True)
-            max_bytes = _OPENCODE_CATALOG_MAX_UNCOMPRESSED
-            with gzip.GzipFile(fileobj=io.BytesIO(gz_bytes)) as gz:
-                decompressed = gz.read(max_bytes + 1)
-            if len(decompressed) > max_bytes:
-                return {}
-            catalog = json.loads(decompressed.decode("utf-8"))
-        elif "body" in raw_payload:
-            body = raw_payload.get("body")
-            catalog = json.loads(body) if isinstance(body, str) else body
+        for _ver, row_val in candidates_rows:
+            try:
+                raw_payload = json.loads(row_val)
+                if not isinstance(raw_payload, Mapping):
+                    continue
+                if "base" in raw_payload:
+                    raw_b64 = raw_payload.get("base")
+                    if not isinstance(raw_b64, str):
+                        continue
+                    gz_bytes = base64.b64decode(raw_b64, validate=True)
+                    max_bytes = _OPENCODE_CATALOG_MAX_UNCOMPRESSED
+                    with gzip.GzipFile(fileobj=io.BytesIO(gz_bytes)) as gz:
+                        decompressed = gz.read(max_bytes + 1)
+                    if len(decompressed) > max_bytes:
+                        continue
+                    parsed = json.loads(decompressed.decode("utf-8"))
+                elif "body" in raw_payload:
+                    body = raw_payload.get("body")
+                    parsed = json.loads(body) if isinstance(body, str) else body
+                else:
+                    continue
+                if isinstance(parsed, (Mapping, list)):
+                    catalog = parsed
+                    break
+            except (OSError, EOFError, ValueError, binascii.Error, zlib.error, RecursionError, TypeError):
+                continue
+        if catalog is None:
+            return {}
     except (OSError, EOFError, ValueError, binascii.Error, zlib.error, sqlite3.Error, RecursionError, TypeError):
         return {}
 
@@ -1798,14 +1804,22 @@ _CODEBUDDY_META_MAX = 120
 _CODEBUDDY_HELP_OUTPUT_LIMIT = 64 * 1024
 _CODEBUDDY_HELP_CACHE_LOCK = threading.Lock()
 _CODEBUDDY_HELP_CACHE: tuple[tuple[str, ...], float, dict[str, Any]] | None = None
+_CODEBUDDY_HELP_CACHE_GEN = 0
 _CODEBUDDY_HELP_CACHE_TTL = 300.0
+_CODEBUDDY_HELP_STALE_TTL = 15.0
 
 
 def _clean_codebuddy_meta_str(raw: object) -> str:
     if not isinstance(raw, str):
         return ""
+    if _AGY_ANSI_RE.search(raw):
+        return ""
+    if any(ch in ("\u200b", "\u200c", "\u200d", "\u200e", "\u200f", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069") for ch in raw):
+        return ""
     cleaned = _AGY_CONTROL_RE.sub("", raw).strip()
-    if not cleaned or _redact_text(raw) != raw or _redact_text(cleaned) != cleaned:
+    if not cleaned or not cleaned.isprintable():
+        return ""
+    if _redact_text(raw) != raw or _redact_text(cleaned) != cleaned:
         return ""
     if len(cleaned) > _CODEBUDDY_META_MAX:
         cleaned = cleaned[:_CODEBUDDY_META_MAX].strip()
@@ -1998,8 +2012,8 @@ def _probe_codebuddy(
 
 
 def _probe_codebuddy_host_fallback(home: Path) -> dict[str, Any] | None:
-    """Thread-safe cached `codebuddy --help` fallback for real host probes (300s TTL)."""
-    global _CODEBUDDY_HELP_CACHE
+    """Thread-safe cached `codebuddy --help` fallback for real host probes (300s healthy / 15s stale TTL)."""
+    global _CODEBUDDY_HELP_CACHE, _CODEBUDDY_HELP_CACHE_GEN
     if _is_truthy_env_flag("TEAMUP_SANDBOX") or _is_truthy_env_flag("TEAMUP_SKIP_CLI_VERSION_PROBE"):
         return None
     found = shutil.which("codebuddy") or shutil.which("codebuddy.exe")
@@ -2018,9 +2032,13 @@ def _probe_codebuddy_host_fallback(home: Path) -> dict[str, Any] | None:
         cached = _CODEBUDDY_HELP_CACHE
         if cached is not None and cached[0] == identity and cached[1] > now:
             return deepcopy(cached[2])
+        _CODEBUDDY_HELP_CACHE_GEN += 1
+        my_gen = _CODEBUDDY_HELP_CACHE_GEN
     result = _probe_codebuddy(home, exe_path=str(safe_exe), run_subprocess=True)
+    ttl = _CODEBUDDY_HELP_STALE_TTL if result.get("stale") else _CODEBUDDY_HELP_CACHE_TTL
     with _CODEBUDDY_HELP_CACHE_LOCK:
-        _CODEBUDDY_HELP_CACHE = (identity, time.monotonic() + _CODEBUDDY_HELP_CACHE_TTL, deepcopy(result))
+        if my_gen == _CODEBUDDY_HELP_CACHE_GEN:
+            _CODEBUDDY_HELP_CACHE = (identity, time.monotonic() + ttl, deepcopy(result))
     return result
 
 

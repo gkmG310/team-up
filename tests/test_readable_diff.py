@@ -513,6 +513,27 @@ class ReadableDiffTest(unittest.TestCase):
         self.assertIn("[SECRET_REDACTED]", _)
         self.assertFalse(dict_ambig)
 
+        # Adversarial regression: .patch added lines, YAML explicit key, JS semicolon,
+        # and non-uppercase / prefixed *_KEY secrets MUST still redact or flag ambiguous.
+        leak_cases = (
+            (".patch", '+"password": "my_super_secret_value"\n', "my_super_secret_value", False),
+            (".patch", '+    "\\u0070assword": "my_super_secret_value"\n', "my_super_secret_value", False),
+            (".patch", '+"api_key": "part1\n+part2"\n', "part1", True),
+            (".yaml", '? "\\u0074oken": "my_super_secret_value"\n', "my_super_secret_value", False),
+            (".js", 'const a = 1; "password": "part1\npart2"\n', "part1", True),
+            (".env", "encryption_key=my_super_secret_value\n", "my_super_secret_value", False),
+            (".env", "2FA_KEY=JBSWY3DPEHPK3PXP\n", "JBSWY3DPEHPK3PXP", False),
+            (".py", 'signing_key = "my_super_secret_value"\n', "my_super_secret_value", False),
+            (".py", 'Stripe_Key = "my_super_secret_value"\n', "my_super_secret_value", False),
+            (".py", '_SIGNING_KEY = "my_super_secret_value"\n', "my_super_secret_value", False),
+            (".js", 'const webhook_key = "wh_custom_secret_123";\n', "wh_custom_secret_123", False),
+        )
+        for sfx, sample, needle, want_amb in leak_cases:
+            red, amb = readable_diff._redact_document_checked(sample, suffix=sfx)
+            self.assertNotIn(needle, red, f"leaked in {sfx}: {sample!r}")
+            if want_amb:
+                self.assertTrue(amb, f"expected ambiguous in {sfx}: {sample!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -330,6 +330,89 @@ class DynamicModelsTests(unittest.TestCase):
             mock_cb_help.assert_not_called()
             mock_cb_fallback.assert_not_called()
 
+    def test_clean_codebuddy_meta_str_rejects_ansi_and_bidi(self) -> None:
+        self.assertEqual(model_probe._clean_codebuddy_meta_str("\x1b[31mEvil\x1b[0m"), "")
+        self.assertEqual(model_probe._clean_codebuddy_meta_str("Evil\u202eName"), "")
+        self.assertEqual(model_probe._clean_codebuddy_meta_str("GLM 5.3 Flash"), "GLM 5.3 Flash")
+
+    def test_opencode_corrupt_higher_vn_falls_back_to_valid_lower_vn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            v9_payload = [
+                {
+                    "info": {"id": "opencode-go"},
+                    "models": [
+                        {
+                            "id": "glm-5.4",
+                            "name": "GLM 5.4",
+                            "type": "chat",
+                            "status": "active",
+                            "capabilities": {"tools": True},
+                        }
+                    ],
+                }
+            ]
+            _write_opencode_db(home, [
+                ("models-dev:v9:catalog", _encode_v9_catalog(v9_payload)),
+                ("models-dev:v10:catalog", "{corrupt"),
+            ])
+            cat = _opencode_catalog_reasoning(home, {"opencode-go"})
+            self.assertIn("opencode-go", cat)
+            self.assertIn("glm-5.4", cat["opencode-go"])
+
+    def test_codebuddy_host_fallback_uses_short_stale_ttl_and_generation_guard(self) -> None:
+        stale_res = {
+            "defaultModel": None,
+            "defaultDisplayName": None,
+            "availableModels": [],
+            "supportsCliOverride": True,
+            "cliFlag": "--model",
+            "source": "unavailable",
+            "stale": True,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            fake_exe = home / "codebuddy.exe"
+            fake_exe.write_bytes(b"fake")
+            orig_cache = model_probe._CODEBUDDY_HELP_CACHE
+            orig_gen = model_probe._CODEBUDDY_HELP_CACHE_GEN
+            try:
+                model_probe._CODEBUDDY_HELP_CACHE = None
+                model_probe._CODEBUDDY_HELP_CACHE_GEN = 0
+
+                def _stale_probe(_home: Path, **_kw: object) -> dict[str, object]:
+                    return dict(stale_res)
+
+                with (
+                    mock.patch("trisession.model_probe.shutil.which", return_value=str(fake_exe)),
+                    mock.patch("trisession.model_probe._probe_codebuddy", side_effect=_stale_probe),
+                    mock.patch("trisession.model_probe.time.monotonic", return_value=100.0),
+                ):
+                    model_probe._probe_codebuddy_host_fallback(home)
+                self.assertIsNotNone(model_probe._CODEBUDDY_HELP_CACHE)
+                assert model_probe._CODEBUDDY_HELP_CACHE is not None
+                self.assertAlmostEqual(model_probe._CODEBUDDY_HELP_CACHE[1], 115.0, places=3)
+
+                # Simulate generation advancing while probe is in flight: stale result must not overwrite cache.
+                model_probe._CODEBUDDY_HELP_CACHE = None
+                fresh_entry = (("newer",), 999.0, {"availableModels": [{"id": "new-model"}], "stale": False})
+
+                def _raced_probe(_home: Path, **_kw: object) -> dict[str, object]:
+                    model_probe._CODEBUDDY_HELP_CACHE_GEN += 1
+                    model_probe._CODEBUDDY_HELP_CACHE = fresh_entry
+                    return dict(stale_res)
+
+                with (
+                    mock.patch("trisession.model_probe.shutil.which", return_value=str(fake_exe)),
+                    mock.patch("trisession.model_probe._probe_codebuddy", side_effect=_raced_probe),
+                    mock.patch("trisession.model_probe.time.monotonic", return_value=200.0),
+                ):
+                    model_probe._probe_codebuddy_host_fallback(home)
+                self.assertEqual(model_probe._CODEBUDDY_HELP_CACHE, fresh_entry)
+            finally:
+                model_probe._CODEBUDDY_HELP_CACHE = orig_cache
+                model_probe._CODEBUDDY_HELP_CACHE_GEN = orig_gen
+
 
 if __name__ == "__main__":
     unittest.main()

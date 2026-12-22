@@ -309,7 +309,7 @@ class RemotePolicyRoutingTests(unittest.TestCase):
             did,
             role="geminiweb",
             passed=False,
-            reason="无法读取源码",
+            reason="",
             summary="无法读取目标文件源码",
         )
         self.assertEqual(res["reasonCode"], "ambiguous_redaction_denied")
@@ -374,6 +374,43 @@ class RemotePolicyRoutingTests(unittest.TestCase):
         self.assertEqual(t1["status"], "queued")
         self.assertEqual(t1["reason_code"], "编译失败")
         self.assertEqual(json.loads(str(t1["excluded_roles_json"])), [])
+
+    def test_release_normalizes_policy_reason_excludes_role(self) -> None:
+        run1 = self._create_run(eligible_roles=["geminiweb", "codex"], max_attempts=2)
+        run1_id = str(run1["runId"])
+        did1 = str(self.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)["card"]["dispatchId"])
+        rel1 = self.mgr.release(did1, role="geminiweb", reason="read failed: ambiguous_redaction_denied")
+        self.assertEqual(rel1["reasonCode"], "ambiguous_redaction_denied")
+        t1 = self._read_task_row(run1_id, "card-1")
+        self.assertEqual(t1["status"], "queued")
+        self.assertEqual(json.loads(str(t1["excluded_roles_json"])), ["geminiweb"])
+
+    def test_list_files_does_not_clear_policy_denial_before_empty_release(self) -> None:
+        run2 = self._create_run(eligible_roles=["geminiweb"], max_attempts=2)
+        run2_id = str(run2["runId"])
+        did2 = str(self.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)["card"]["dispatchId"])
+        with self.assertRaises(StoreError) as ctx:
+            self.mgr.read_workspace_file(did2, role="geminiweb", path=".env")
+        self.assertEqual(ctx.exception.code, "sensitive_path_denied")
+        self.assertTrue(self.mgr.list_workspace_files(did2, role="geminiweb")["ok"])
+        rel2 = self.mgr.release(did2, role="geminiweb", reason="")
+        self.assertEqual(rel2["reasonCode"], "sensitive_path_denied")
+        t2 = self._read_task_row(run2_id, "card-1")
+        self.assertEqual(t2["status"], "blocked_failed")
+        self.assertEqual(json.loads(str(t2["excluded_roles_json"])), ["geminiweb"])
+
+    def test_unrelated_free_text_reason_does_not_falsely_exclude_role(self) -> None:
+        rc1 = McpLeaseManager._normalize_submit_failure_reason_code(
+            "Tests failed: 2 assertions",
+            "Earlier hit ambiguous_redaction_denied, then pytest failed",
+        )
+        self.assertEqual(rc1, "Tests failed: 2 assertions")
+        rc2 = McpLeaseManager._normalize_submit_failure_reason_code(
+            "Verification failed",
+            "",
+            last_remote_policy_error="sensitive_path_denied",
+        )
+        self.assertEqual(rc2, "Verification failed")
 
 
 if __name__ == "__main__":
