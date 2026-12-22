@@ -1812,6 +1812,183 @@ class TeamUpStore(StoreTelemetryMixin):
 
     # ── Dispatch lifecycle (Single-Transaction State Machine) ──────────────────
 
+    def _card_inherits_isolated_verify_conn(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        task: sqlite3.Row,
+        *,
+        task_by_id: dict[str, sqlite3.Row],
+    ) -> bool:
+        if not REMOTE_ISOLATED_VERIFY_ROLES:
+            return False
+        iso_roles = tuple(sorted(REMOTE_ISOLATED_VERIFY_ROLES))
+        placeholders = ",".join("?" for _ in iso_roles)
+        deps = _json_loads(task["depends_on_json"], [])
+        upstream_cids: set[str] = set()
+        stack_deps = list(deps)
+        while stack_deps:
+            d_cid = str(stack_deps.pop())
+            if d_cid in upstream_cids:
+                continue
+            upstream_cids.add(d_cid)
+            t_row = task_by_id.get(d_cid)
+            if t_row is not None:
+                stack_deps.extend(_json_loads(t_row["depends_on_json"], []))
+        if upstream_cids:
+            up_list = tuple(sorted(upstream_cids))
+            up_ph = ",".join("?" for _ in up_list)
+            hit_up = conn.execute(
+                f"SELECT 1 FROM dispatches WHERE run_id = ? AND card_id IN ({up_ph}) "
+                f"AND role IN ({placeholders}) AND (status = 'passed' OR COALESCE(commit_sha, '') != '') LIMIT 1",
+                (run_id, *up_list, *iso_roles),
+            ).fetchone()
+            if hit_up is not None:
+                return True
+        hit_self = conn.execute(
+            f"SELECT 1 FROM dispatches WHERE run_id = ? AND card_id = ? "
+            f"AND role IN ({placeholders}) AND (COALESCE(commit_sha, '') != '' OR COALESCE(worktree_path, '') != '') LIMIT 1",
+            (run_id, task["card_id"], *iso_roles),
+        ).fetchone()
+        return hit_self is not None
+
+    def list_claimable_ready_candidates(
+        self,
+        *,
+        available_roles: set[str],
+        per_project_concurrency: int | None = None,
+        max_active_projects: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read-only queue-ordered list of claimable ready candidates for pre-claim admission probing."""
+        if not available_roles:
+            return []
+        proj_cap = max(1, int(per_project_concurrency)) if per_project_concurrency is not None else None
+        active_proj_cap = max(1, int(max_active_projects)) if max_active_projects is not None else None
+        with self._read() as conn:
+            role_proj_counts: dict[str, dict[str, int]] = {}
+            if proj_cap is not None or active_proj_cap is not None:
+                active_rows = conn.execute(
+                    "SELECT d.dispatch_id, d.role, d.status, d.reason_code, d.proc_meta_json, d.pid, d.pgid, "
+                    "r.project_id "
+                    "FROM dispatches d "
+                    "JOIN runs r ON r.run_id = d.run_id "
+                    "WHERE d.status IN ('running','verifying') "
+                    f"   OR (d.status IN ('cancelled','failed') AND {self._drain_held_sql_predicate('d.')})"
+                ).fetchall()
+                counted_ids: set[str] = set()
+                for r in active_rows:
+                    did = str(r["dispatch_id"])
+                    if did in counted_ids:
+                        continue
+                    if r["status"] in ("cancelled", "failed") and not self._is_dispatch_drain_held(r):
+                        continue
+                    counted_ids.add(did)
+                    role = str(r["role"])
+                    proj_id = str(r["project_id"] or "")
+                    if proj_id:
+                        by_proj = role_proj_counts.setdefault(role, {})
+                        by_proj[proj_id] = by_proj.get(proj_id, 0) + 1
+
+            def _role_allowed_for_project(role_name: str, project_id: str) -> bool:
+                by_proj = role_proj_counts.get(role_name) or {}
+                cur_in_proj = int(by_proj.get(project_id, 0) or 0)
+                if proj_cap is not None and cur_in_proj >= proj_cap:
+                    return False
+                if active_proj_cap is not None and cur_in_proj <= 0:
+                    active_proj_num = sum(1 for cnt in by_proj.values() if int(cnt or 0) > 0)
+                    if active_proj_num >= active_proj_cap:
+                        return False
+                return True
+
+            running_runs = list(conn.execute(
+                "SELECT * FROM runs WHERE status = 'running' AND deleted = 0 ORDER BY created_at ASC, rowid ASC"
+            ).fetchall())
+            if (proj_cap is not None or active_proj_cap is not None) and len(available_roles) == 1:
+                sole_role = next(iter(available_roles))
+                sole_by_proj = role_proj_counts.get(sole_role) or {}
+                running_runs.sort(
+                    key=lambda r: (
+                        int(sole_by_proj.get(str(r["project_id"]), 0) or 0),
+                        str(r["created_at"]),
+                    )
+                )
+
+            out: list[dict[str, Any]] = []
+            for run in running_runs:
+                run_artifact_type = normalize_artifact_type(
+                    run["artifact_type"] if "artifact_type" in run.keys() else "code"
+                )
+                run_project_id = str(run["project_id"] or "")
+                if (proj_cap is not None or active_proj_cap is not None) and not any(
+                    _role_allowed_for_project(r, run_project_id) for r in available_roles
+                ):
+                    continue
+                run_id = run["run_id"]
+                all_tasks = conn.execute(
+                    "SELECT * FROM tasks WHERE run_id = ? ORDER BY ordinal ASC", (run_id,)
+                ).fetchall()
+                status_by_id = {t["card_id"]: t["status"] for t in all_tasks}
+                task_by_id = {t["card_id"]: t for t in all_tasks}
+                run_held_rows = conn.execute(
+                    "SELECT card_id, status, pid, pgid, reason_code, proc_meta_json FROM dispatches "
+                    f"WHERE run_id = ? AND {self._drain_held_sql_predicate()}",
+                    (run_id,),
+                ).fetchall()
+                held_card_ids = {str(hr["card_id"]) for hr in run_held_rows if self._is_dispatch_drain_held(hr)}
+
+                for task in all_tasks:
+                    if task["status"] != "queued":
+                        continue
+                    pending_decs_for_card, _ = self._decisions_state_conn(
+                        conn, run, card_id=str(task["card_id"]),
+                    )
+                    if pending_decs_for_card:
+                        continue
+                    if held_card_ids:
+                        task_cid = str(task["card_id"])
+                        dep_cids = {str(dr["card_id"]) for dr in self._collect_transitive_dependents(all_tasks, {task_cid})}
+                        if task_cid in held_card_ids or (dep_cids & held_card_ids):
+                            continue
+                    deps = _json_loads(task["depends_on_json"], [])
+                    if any(status_by_id.get(d) != "passed" for d in deps):
+                        continue
+                    eligible = _json_loads(task["eligible_roles_json"], list(_active_roles()))
+                    excluded = set(_json_loads(task["excluded_roles_json"], []))
+                    candidates = [
+                        r for r in eligible
+                        if r in available_roles
+                        and r not in excluded
+                        and _role_allowed_for_project(r, run_project_id)
+                    ]
+                    if not candidates:
+                        continue
+                    inherited_isolated = (
+                        run_artifact_type == "code"
+                        and self._card_inherits_isolated_verify_conn(conn, run_id, task, task_by_id=task_by_id)
+                    )
+                    if run_artifact_type == "code":
+                        isolated_roles = [
+                            r for r in candidates
+                            if (r in REMOTE_ISOLATED_VERIFY_ROLES) or inherited_isolated
+                        ]
+                        non_isolated_roles = [
+                            r for r in candidates
+                            if not ((r in REMOTE_ISOLATED_VERIFY_ROLES) or inherited_isolated)
+                        ]
+                    else:
+                        isolated_roles = []
+                        non_isolated_roles = list(candidates)
+                    out.append({
+                        "runId": str(run_id),
+                        "cardId": str(task["card_id"]),
+                        "artifactType": run_artifact_type,
+                        "verifyCommands": _json_loads(task["verify_commands_json"], []),
+                        "isolatedRoles": isolated_roles,
+                        "nonIsolatedRoles": non_isolated_roles,
+                        "inheritedIsolated": bool(inherited_isolated),
+                    })
+            return out
+
     def claim_next_dispatch(
         self,
         *,
@@ -1827,6 +2004,7 @@ class TeamUpStore(StoreTelemetryMixin):
         max_active_projects: int | None = None,
         exclude_global_cap_roles: set[str] | frozenset[str] | None = None,
         card_filter: Callable[[sqlite3.Row, sqlite3.Row], bool] | None = None,
+        isolated_verify_filter: Callable[[sqlite3.Row, sqlite3.Row], bool] | None = None,
     ) -> dict[str, Any] | None:
         """Atomically pick one ready DAG task and the least-active eligible role."""
         now = utcnow()
@@ -1908,6 +2086,7 @@ class TeamUpStore(StoreTelemetryMixin):
                     per_project_concurrency=per_project_concurrency,
                     max_active_projects=max_active_projects,
                     card_filter=card_filter,
+                    isolated_verify_filter=isolated_verify_filter,
                 )
 
     def _claim_next_dispatch_locked(
@@ -1926,6 +2105,7 @@ class TeamUpStore(StoreTelemetryMixin):
         per_project_concurrency: int | None = None,
         max_active_projects: int | None = None,
         card_filter: Callable[[sqlite3.Row, sqlite3.Row], bool] | None = None,
+        isolated_verify_filter: Callable[[sqlite3.Row, sqlite3.Row], bool] | None = None,
     ) -> dict[str, Any] | None:
             excluded_artifacts = {
                 normalize_artifact_type(a) for a in (exclude_artifact_types or ()) if str(a or "").strip()
@@ -2029,6 +2209,23 @@ class TeamUpStore(StoreTelemetryMixin):
                         continue
                     if card_filter is not None and not card_filter(run, task):
                         continue
+                    run_atype = run_artifact_type
+                    inherited_isolated = (
+                        run_atype == "code"
+                        and self._card_inherits_isolated_verify_conn(conn, run_id, task, task_by_id=task_by_id)
+                    )
+                    if (
+                        isolated_verify_filter is not None
+                        and run_atype == "code"
+                        and any((r in REMOTE_ISOLATED_VERIFY_ROLES) or inherited_isolated for r in candidates)
+                    ):
+                        if not isolated_verify_filter(run, task):
+                            candidates = [
+                                r for r in candidates
+                                if not ((r in REMOTE_ISOLATED_VERIFY_ROLES) or inherited_isolated)
+                            ]
+                            if not candidates:
+                                continue
 
                     # Role rotation: strongly prefer roles that haven't failed on this card yet.
                     # If fresh eligible roles exist in available_roles (just currently busy), wait instead of
@@ -2093,38 +2290,10 @@ class TeamUpStore(StoreTelemetryMixin):
                     self._settle_unreachable_queued_mentions_conn(
                         conn, pending, run_id, run["task_ref"], now=now, reason_override="role_not_selected_for_card",
                     )
-                    isolated_verify_required = chosen_role in REMOTE_ISOLATED_VERIFY_ROLES
-                    if not isolated_verify_required and REMOTE_ISOLATED_VERIFY_ROLES:
-                        iso_roles = tuple(sorted(REMOTE_ISOLATED_VERIFY_ROLES))
-                        placeholders = ",".join("?" for _ in iso_roles)
-                        upstream_cids: set[str] = set()
-                        stack_deps = list(deps)
-                        while stack_deps:
-                            d_cid = str(stack_deps.pop())
-                            if d_cid in upstream_cids:
-                                continue
-                            upstream_cids.add(d_cid)
-                            t_row = task_by_id.get(d_cid)
-                            if t_row is not None:
-                                stack_deps.extend(_json_loads(t_row["depends_on_json"], []))
-                        if upstream_cids:
-                            up_list = tuple(sorted(upstream_cids))
-                            up_ph = ",".join("?" for _ in up_list)
-                            hit_up = conn.execute(
-                                f"SELECT 1 FROM dispatches WHERE run_id = ? AND card_id IN ({up_ph}) "
-                                f"AND role IN ({placeholders}) AND (status = 'passed' OR COALESCE(commit_sha, '') != '') LIMIT 1",
-                                (run_id, *up_list, *iso_roles),
-                            ).fetchone()
-                            if hit_up is not None:
-                                isolated_verify_required = True
-                        if not isolated_verify_required:
-                            hit_self = conn.execute(
-                                f"SELECT 1 FROM dispatches WHERE run_id = ? AND card_id = ? "
-                                f"AND role IN ({placeholders}) AND (COALESCE(commit_sha, '') != '' OR COALESCE(worktree_path, '') != '') LIMIT 1",
-                                (run_id, task["card_id"], *iso_roles),
-                            ).fetchone()
-                            if hit_self is not None:
-                                isolated_verify_required = True
+                    isolated_verify_required = (
+                        (chosen_role in REMOTE_ISOLATED_VERIFY_ROLES)
+                        or inherited_isolated
+                    )
                     return {
                         "dispatchId": dispatch_id,
                         "runId": run_id,

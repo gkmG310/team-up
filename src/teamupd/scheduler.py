@@ -34,10 +34,16 @@ from .advisor import (
     verify_advisor_cli_contract,
     warm_advisor_contracts,
 )
+from .artifacts import normalize_artifact_type
 from .cli_versions import evaluate_cli_version
 from .context_budget import summarize_handoff_context
 from .diagnostics import DiagnosticsTracker
-from .docker_verify import REMOTE_ISOLATED_VERIFY_ROLES, capture_checkout_pin
+from .docker_verify import (
+    REMOTE_ISOLATED_VERIFY_ROLES,
+    call_isolated_verify_checker,
+    capture_checkout_pin,
+    required_docker_verify_images,
+)
 from .mcp_bridge import _fingerprint_scoped_worktree, pull_worker_roles
 from .quota_bridge import QuotaAndModelBridge
 from .review_committee import run_review_committee, select_review_roles, should_auto_review_turbo
@@ -1662,6 +1668,13 @@ class DispatchScheduler:
         for dispatch_id, summary in pending:
             self._settle_worker_start_failure(dispatch_id, summary)
 
+    def _check_isolated_verify_ready(
+        self,
+        commands: list[Any] | tuple[Any, ...] | None = None,
+    ) -> tuple[bool, str]:
+        checker = getattr(self.runtime, "is_isolated_verify_ready", None)
+        return call_isolated_verify_checker(checker, commands)
+
     def _dispatch_available(self) -> None:
         if self.sandbox_mode:
             return
@@ -1698,6 +1711,7 @@ class DispatchScheduler:
         except Exception:
             self._dispatch_reliability = {}
         priorities = {role: self._role_priority(role) for role in ready}
+        probe_cache: dict[tuple[str, ...], tuple[bool, str]] = {}
         while not self._stop.is_set():
             with self._lock:
                 if self._draining or self._admission_paused:
@@ -1719,6 +1733,50 @@ class DispatchScheduler:
                 if not ready:
                     return
                 priorities = {role: self._role_priority(role) for role in ready}
+            # Pre-probe ONLY claimable ready candidates in queue order outside store._tx() with early stop.
+            list_ready_fn = getattr(self.store, "list_claimable_ready_candidates", None)
+            ready_cands = list_ready_fn(available_roles=ready) if callable(list_ready_fn) else []
+            for cand in ready_cands:
+                if cand.get("nonIsolatedRoles"):
+                    break
+                if not cand.get("isolatedRoles"):
+                    continue
+                if normalize_artifact_type(cand.get("artifactType") or "code") != "code":
+                    break
+                cmds = cand.get("verifyCommands") if isinstance(cand.get("verifyCommands"), list) else []
+                try:
+                    img_key = tuple(required_docker_verify_images(cmds))
+                except ValueError:
+                    continue
+                cached_probe = probe_cache.get(img_key)
+                if cached_probe is None:
+                    cached_probe = self._check_isolated_verify_ready(cmds)
+                    probe_cache[img_key] = cached_probe
+                if cached_probe[0]:
+                    break
+
+            def _isolated_verify_filter(run_row: Any, task_row: Any) -> bool:
+                run_atype = normalize_artifact_type(
+                    run_row["artifact_type"] if "artifact_type" in run_row.keys() else "code"
+                )
+                if run_atype != "code":
+                    return True
+                raw_cmds = task_row["verify_commands_json"]
+                try:
+                    cmds = json.loads(raw_cmds) if isinstance(raw_cmds, str) and raw_cmds else []
+                except ValueError:
+                    cmds = []
+                if not isinstance(cmds, list):
+                    cmds = []
+                try:
+                    img_key = tuple(required_docker_verify_images(cmds))
+                except ValueError:
+                    return False
+                cached = probe_cache.get(img_key)
+                if cached is None:
+                    return False
+                return bool(cached[0])
+
             fenced_stale = {"stale": False}
             claim_reserved = {"yes": False}
 
@@ -1750,6 +1808,7 @@ class DispatchScheduler:
                     max_concurrency=self.max_concurrency,
                     extra_active_dispatches=extra_active_dispatches,
                     exclude_global_cap_roles=REMOTE_ISOLATED_VERIFY_ROLES,
+                    isolated_verify_filter=_isolated_verify_filter,
                 )
             except Exception:
                 if claim_reserved["yes"]:
@@ -2278,6 +2337,16 @@ class DispatchScheduler:
                     )
                 return
 
+            need_isolated_job = bool(job.get("isolatedVerifyRequired"))
+            if need_isolated_job:
+                iso_ok, iso_reason = self._check_isolated_verify_ready(job.get("verifyCommands"))
+                if not iso_ok:
+                    self.store.requeue_undelivered_dispatch(
+                        dispatch_id,
+                        summary=f"下游卡片继承远端提交，Docker 隔离验证运行时不可用，已撤回队列: {iso_reason}",
+                    )
+                    return
+
             try:
                 base_commit = job["baseCommit"] or self.runtime.resolve_head_commit(repo_path)
                 shared_dirs = job["project"].get("readonlyMounts") or []
@@ -2386,20 +2455,8 @@ class DispatchScheduler:
                 mention_pairs_code = list(zip(included_mention_ids, mention_texts))
                 mentions_confirmed = {"done": False}
 
-                need_isolated_job = bool(job.get("isolatedVerifyRequired"))
-                if need_isolated_job:
-                    job_cmds = job.get("verifyCommands")
-                    iso_checker = getattr(self.runtime, "is_isolated_verify_ready", None)
-                    if callable(iso_checker):
-                        try:
-                            iso_ok, iso_reason = iso_checker(job_cmds)
-                        except TypeError:
-                            iso_ok, iso_reason = iso_checker()
-                    else:
-                        from .docker_verify import probe_docker_verify_for_commands
-
-                        probe = probe_docker_verify_for_commands(job_cmds)
-                        iso_ok, iso_reason = bool(probe.get("ok")), str(probe.get("reason") or "")
+                if need_isolated_job and turn > 0:
+                    iso_ok, iso_reason = self._check_isolated_verify_ready(job.get("verifyCommands"))
                     if not iso_ok:
                         self._finish_dispatch(
                             dispatch_id,

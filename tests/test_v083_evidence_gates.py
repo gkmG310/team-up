@@ -723,6 +723,212 @@ class TestEvidenceGates(unittest.TestCase):
         self.assertEqual(ev_qq["level"], "L2")
         self.assertTrue(ev_qq["gate"]["passed"])
 
+    def test_r5_empty_output_skipped_and_filename_spoof_unit(self) -> None:
+        base_compile = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
+
+        # All-skipped outputs (default, -q, -qq, -qq -s, ANSI colored), filename spoofs, and empty output fields MUST fail L2.
+        for bad_l2 in (
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest"], "exitCode": 0, "stdout": "=== 1 skipped in 0.01s ===\n"},
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-q"], "exitCode": 0, "stdout": "s [100%]\n1 skipped in 0.01s\n"},
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-qq"], "exitCode": 0, "stdout": "s [100%]\n"},
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-qq", "-s"], "exitCode": 0, "stdout": "s\n"},
+            {
+                "name": "unit_tests",
+                "argv": ["python", "-m", "pytest", "--color=yes"],
+                "exitCode": 0,
+                "stdout": "\x1b[33m1 skipped in 0.01s\x1b[0m\n",
+            },
+            {
+                "name": "unit_tests",
+                "argv": ["python", "-m", "pytest", "-q"],
+                "exitCode": 0,
+                "stdout": "1 passed-test_test.py::test_yes\n\n1/2 tests collected (1 deselected) in 0.01s\n",
+            },
+            {
+                "name": "unit_tests",
+                "argv": ["python", "-m", "pytest", "-q"],
+                "exitCode": 0,
+                "stdout": "1 passed-test_test.py::test_yes\ncollected 2 items / 1 deselected / 1 selected\n",
+            },
+            {
+                "name": "unit_tests",
+                "argv": ["python", "-m", "pytest", "-q"],
+                "exitCode": 0,
+                "stdout": "1 passed-test_test.py::test_yes\n",
+            },
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-q"], "exitCode": 0, "stdout": ""},
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-q"], "exitCode": 0, "stdout": "", "stderr": ""},
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-q"], "exitCode": 0, "output": "   \n\t"},
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-q"], "exitCode": 0, "outputPreview": ""},
+            {
+                "name": "unit_tests",
+                "argv": ["python", "-m", "pytest", "-q"],
+                "exitCode": 0,
+                "stdout": "\x1b[32m\x1b[0m",
+            },
+        ):
+            ev = evaluate_artifact_evidence(checks=[base_compile, bad_l2], required_level="L2")
+            self.assertEqual(ev["level"], "L1", msg=f"should degrade to L1: {bad_l2!r}")
+            self.assertFalse(ev["tiers"]["L2"], msg=f"should reject L2: {bad_l2!r}")
+            self.assertFalse(ev["gate"]["passed"], msg=f"should fail gate: {bad_l2!r}")
+            self.assertEqual(ev["failedChecks"][0].get("reason"), "zero_tests_executed")
+
+        # Omitted output fields, explicit testsRun=2 overriding empty stdout/stderr, and real passing formats MUST pass L2.
+        for good_l2 in (
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-q"], "exitCode": 0},
+            {
+                "name": "unit_tests",
+                "argv": ["python", "-m", "pytest", "-q"],
+                "exitCode": 0,
+                "stdout": "",
+                "stderr": "",
+                "testsRun": 2,
+            },
+            {
+                "name": "unit_tests",
+                "argv": ["python", "-m", "pytest", "--color=yes"],
+                "exitCode": 0,
+                "stdout": "\x1b[32m.\x1b[0m\x1b[32m [100%]\x1b[0m\n\x1b[32m1 passed in 0.01s\x1b[0m\n",
+            },
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-qq", "-s"], "exitCode": 0, "stdout": ".\n"},
+            {
+                "name": "unit_tests",
+                "argv": ["python", "-m", "pytest", "-qq", "-o", "console_output_style=count"],
+                "exitCode": 0,
+                "stdout": ". [1/1]\n",
+            },
+            {
+                "name": "unit_tests",
+                "argv": ["python", "-m", "pytest", "-q"],
+                "exitCode": 0,
+                "stdout": "s. [100%]\n1 passed, 1 skipped in 0.01s\n",
+            },
+        ):
+            ev = evaluate_artifact_evidence(checks=[base_compile, good_l2], required_level="L2")
+            self.assertEqual(ev["level"], "L2", msg=f"should pass L2: {good_l2!r}")
+            self.assertTrue(ev["tiers"]["L2"], msg=f"L2 tier should pass: {good_l2!r}")
+            self.assertTrue(ev["gate"]["passed"], msg=f"gate should pass: {good_l2!r}")
+
+    def test_r5_subprocess_pytest_all_skipped_spoof_and_passing_modes(self) -> None:
+        import os
+
+        if importlib.util.find_spec("pytest") is None:
+            self.skipTest("pytest is not installed in this environment")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir)
+            marker = p / "executed.marker"
+            env = {
+                **os.environ,
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                "PYTHONPATH": "",
+                "PYTEST_ADDOPTS": "",
+            }
+
+            def _run(module: str, args: list[str]) -> dict[str, object]:
+                argv = [sys.executable, "-B", "-m", module, *args]
+                r = subprocess.run(argv, cwd=tmpdir, env=env, capture_output=True, text=True, check=False)
+                return {
+                    "name": module,
+                    "argv": argv,
+                    "exitCode": r.returncode,
+                    "stdout": r.stdout,
+                    "stderr": r.stderr,
+                }
+
+            # 1. All-skipped tests ('', '-q', '-qq'): marker MUST NOT exist and level MUST stay L1.
+            skip_file = p / "test_all_skipped.py"
+            skip_file.write_text(
+                "from pathlib import Path\n"
+                "import pytest\n\n"
+                "@pytest.mark.skip(reason='always skipped')\n"
+                "def test_skipped():\n"
+                f"    Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n"
+                "    assert True\n",
+                encoding="utf-8",
+            )
+            compile_skip = _run("py_compile", [skip_file.name])
+            self.assertEqual(compile_skip["exitCode"], 0)
+            for flag in ("", "-q", "-qq"):
+                if marker.exists():
+                    marker.unlink()
+                args = [skip_file.name] if not flag else [flag, skip_file.name]
+                rec = _run("pytest", args)
+                self.assertFalse(marker.exists(), msg=f"skipped test must not execute ({flag!r})")
+                out = evaluate_artifact_evidence(checks=[compile_skip, rec], required_level="L2")
+                self.assertEqual(out["level"], "L1", msg=f"all-skipped flag={flag!r} out={out}")
+                self.assertFalse(out["gate"]["passed"], msg=f"all-skipped flag={flag!r} out={out}")
+
+            # 2. Filename spoof '1 passed-test_test.py' with and without --collect-only.
+            spoof_file = p / "1 passed-test_test.py"
+            spoof_file.write_text(
+                "from pathlib import Path\n\n"
+                "def test_yes():\n"
+                f"    Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n"
+                "    assert True\n\n"
+                "def test_no():\n"
+                "    assert False\n",
+                encoding="utf-8",
+            )
+            compile_spoof = _run("py_compile", [spoof_file.name])
+            self.assertEqual(compile_spoof["exitCode"], 0)
+
+            # Direct --collect-only in argv -> L0, marker absent.
+            if marker.exists():
+                marker.unlink()
+            rec_co = _run("pytest", ["--collect-only", "-q", spoof_file.name])
+            self.assertFalse(marker.exists())
+            out_co = evaluate_artifact_evidence(checks=[compile_spoof, rec_co], required_level="L2")
+            self.assertEqual(out_co["level"], "L0", msg=f"direct collect-only out={out_co}")
+            self.assertFalse(out_co["gate"]["passed"])
+
+            # Hidden --collect-only via pytest.ini (with -k yes fractional collected) -> L1, marker absent.
+            ini_file = p / "pytest.ini"
+            ini_file.write_text("[pytest]\naddopts=--collect-only\n", encoding="utf-8")
+            for extra_args in (["-q", spoof_file.name], ["-q", "-k", "yes", spoof_file.name]):
+                if marker.exists():
+                    marker.unlink()
+                rec_ini = _run("pytest", extra_args)
+                self.assertFalse(marker.exists(), msg=f"collect-only ini must not run: {extra_args}")
+                out_ini = evaluate_artifact_evidence(checks=[compile_spoof, rec_ini], required_level="L2")
+                self.assertEqual(out_ini["level"], "L1", msg=f"spoof ini args={extra_args} out={out_ini}")
+                self.assertFalse(out_ini["gate"]["passed"])
+            ini_file.unlink()
+
+            # Without --collect-only, running test_yes actually executes -> marker present AND L2 passes.
+            if marker.exists():
+                marker.unlink()
+            rec_real_spoof = _run("pytest", ["-q", "-k", "yes", spoof_file.name])
+            self.assertTrue(marker.exists())
+            out_real_spoof = evaluate_artifact_evidence(checks=[compile_spoof, rec_real_spoof], required_level="L2")
+            self.assertEqual(out_real_spoof["level"], "L2", msg=f"real spoof run out={out_real_spoof}")
+            self.assertTrue(out_real_spoof["gate"]["passed"])
+
+            # 3. Real passing modes: '--color=yes', '-qq -s', '-qq -o console_output_style=count'.
+            pass_file = p / "test_passing_modes.py"
+            pass_file.write_text(
+                "from pathlib import Path\n\n"
+                "def test_ok():\n"
+                f"    Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n"
+                "    assert True\n",
+                encoding="utf-8",
+            )
+            compile_pass = _run("py_compile", [pass_file.name])
+            self.assertEqual(compile_pass["exitCode"], 0)
+            for mode_args in (
+                ["--color=yes", pass_file.name],
+                ["-qq", "-s", pass_file.name],
+                ["-qq", "-o", "console_output_style=count", pass_file.name],
+            ):
+                if marker.exists():
+                    marker.unlink()
+                rec_mode = _run("pytest", mode_args)
+                self.assertEqual(rec_mode["exitCode"], 0, msg=f"mode_args={mode_args} rec={rec_mode}")
+                self.assertTrue(marker.exists(), msg=f"test must actually execute for {mode_args}")
+                out_mode = evaluate_artifact_evidence(checks=[compile_pass, rec_mode], required_level="L2")
+                self.assertEqual(out_mode["level"], "L2", msg=f"mode_args={mode_args} out={out_mode}")
+                self.assertTrue(out_mode["gate"]["passed"], msg=f"mode_args={mode_args} out={out_mode}")
+
 
 if __name__ == "__main__":
     unittest.main()

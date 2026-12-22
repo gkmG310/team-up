@@ -34,6 +34,7 @@ from .artifacts import normalize_artifact_type
 from .context_budget import extract_first_line_conclusion
 from .docker_verify import (
     REMOTE_ISOLATED_VERIFY_ROLES,
+    call_isolated_verify_checker,
     probe_docker_verify_for_commands,
     probe_docker_verify_runtime,
     required_docker_verify_images,
@@ -1102,6 +1103,7 @@ class McpLeaseManager:
                     pending_dec_cache[key] = result
                     return result
 
+                inherits_fn = getattr(self.store, "_card_inherits_isolated_verify_conn", None)
                 cards: list[dict[str, Any]] = []
                 for row in rows:
                     eligible = _json_list(row["eligible_roles_json"], [])
@@ -1111,8 +1113,9 @@ class McpLeaseManager:
                     run_id = str(row["run_id"] or "")
                     card_id = str(row["card_id"] or "")
                     deps = [str(d) for d in _json_list(row["depends_on_json"], [])]
+                    run_tasks_list = _run_tasks(run_id)
                     status_by_id = {
-                        str(tr["card_id"]): str(tr["status"]) for tr in _run_tasks(run_id)
+                        str(tr["card_id"]): str(tr["status"]) for tr in run_tasks_list
                     }
                     if any(status_by_id.get(dep) != "passed" for dep in deps):
                         continue
@@ -1122,6 +1125,17 @@ class McpLeaseManager:
                         continue
                     art_raw = row["artifact_type"] if "artifact_type" in row.keys() else "code"
                     artifact_type = normalize_artifact_type(art_raw)
+                    inherited_iso = False
+                    if artifact_type == "code" and callable(inherits_fn):
+                        try:
+                            task_by_id = {str(tr["card_id"]): tr for tr in run_tasks_list}
+                            inherited_iso = bool(inherits_fn(conn, run_id, row, task_by_id=task_by_id))
+                        except Exception:
+                            inherited_iso = False
+                    isolated_verify_required = (
+                        artifact_type == "code"
+                        and ((role in REMOTE_ISOLATED_VERIFY_ROLES) or inherited_iso)
+                    )
                     cards.append({
                         "taskRef": str(row["task_ref"] or ""),
                         "runId": run_id,
@@ -1143,6 +1157,7 @@ class McpLeaseManager:
                         "maxAttempts": int(row["max_attempts"] or 2),
                         "attempt": int(row["attempt"] or 0),
                         "status": "queued",
+                        "isolatedVerifyRequired": isolated_verify_required,
                     })
                 return cards
         except Exception:
@@ -1259,6 +1274,7 @@ class McpLeaseManager:
             status_by_id = {
                 str(c.get("cardId") or ""): str(c.get("status") or "") for c in all_cards
             }
+            card_by_id = {str(c.get("cardId") or ""): c for c in all_cards}
             held_ids = {
                 str(x) for x in (
                     detail.get("drainHeldCardIds")
@@ -1267,6 +1283,53 @@ class McpLeaseManager:
                     or []
                 )
             }
+            detail_artifact_type = normalize_artifact_type(detail.get("artifactType") or "code")
+
+            def _fallback_inherits_isolated(card_obj: dict[str, Any], card_deps: list[str]) -> bool:
+                if detail_artifact_type != "code" or not REMOTE_ISOLATED_VERIFY_ROLES:
+                    return False
+                if card_obj.get("isolatedVerifyRequired") is True:
+                    return True
+                upstream_cids: set[str] = set()
+                stack_d = list(card_deps)
+                while stack_d:
+                    d_cid = str(stack_d.pop())
+                    if d_cid in upstream_cids:
+                        continue
+                    upstream_cids.add(d_cid)
+                    uc = card_by_id.get(d_cid)
+                    if isinstance(uc, dict):
+                        stack_d.extend(str(x) for x in (uc.get("dependsOn") or []))
+                for u_cid in upstream_cids:
+                    uc = card_by_id.get(u_cid)
+                    if not isinstance(uc, dict):
+                        continue
+                    for r_entry in (uc.get("runs") or []):
+                        if not isinstance(r_entry, dict):
+                            continue
+                        r_role = str(r_entry.get("role") or "").strip().lower()
+                        if r_role in REMOTE_ISOLATED_VERIFY_ROLES and (
+                            str(r_entry.get("status") or "") == "passed"
+                            or bool(str(r_entry.get("commitSha") or "").strip())
+                        ):
+                            return True
+                    u_assigned = str(uc.get("assignedRole") or "").strip().lower()
+                    if u_assigned in REMOTE_ISOLATED_VERIFY_ROLES and (
+                        str(uc.get("status") or "") == "passed"
+                        or bool(str(uc.get("commitSha") or "").strip())
+                    ):
+                        return True
+                for r_entry in (card_obj.get("runs") or []):
+                    if not isinstance(r_entry, dict):
+                        continue
+                    r_role = str(r_entry.get("role") or "").strip().lower()
+                    if r_role in REMOTE_ISOLATED_VERIFY_ROLES and (
+                        bool(str(r_entry.get("commitSha") or "").strip())
+                        or bool(str(r_entry.get("worktreePath") or "").strip())
+                    ):
+                        return True
+                return False
+
             for card in all_cards:
                 if card.get("status") != "queued":
                     continue
@@ -1287,6 +1350,13 @@ class McpLeaseManager:
                     continue
                 if self._detail_has_pending_blocking(detail, card_id):
                     continue
+                isolated_verify_required = (
+                    detail_artifact_type == "code"
+                    and (
+                        (role in REMOTE_ISOLATED_VERIFY_ROLES)
+                        or _fallback_inherits_isolated(card, deps)
+                    )
+                )
                 cards.append({
                     "taskRef": ref,
                     "runId": str(detail.get("runId") or ""),
@@ -1294,7 +1364,7 @@ class McpLeaseManager:
                     "runTitle": str(detail.get("title") or ""),
                     "runScope": str(detail.get("scope") or ""),
                     "baseCommit": str(detail.get("baseCommit") or ""),
-                    "artifactType": normalize_artifact_type(detail.get("artifactType") or "code"),
+                    "artifactType": detail_artifact_type,
                     "approvalMode": str(detail.get("approvalMode") or ""),
                     "cardId": card_id,
                     "title": str(card.get("title") or ""),
@@ -1308,6 +1378,7 @@ class McpLeaseManager:
                     "maxAttempts": int(card.get("maxAttempts") or 2),
                     "attempt": int(card.get("attempt") or 0),
                     "status": "queued",
+                    "isolatedVerifyRequired": isolated_verify_required,
                 })
         return cards
 
@@ -1752,57 +1823,59 @@ class McpLeaseManager:
                 dict(inherited_cache) if inherited_cache is not None else {}
             )
 
+            # Pre-probe ONLY claimable ready candidates in queue order BEFORE entering
+            # store._tx() so blocking subprocesses never hold TeamUpStore._lock
+            # or SQLite BEGIN IMMEDIATE. Stop early on first candidate with
+            # nonIsolatedRoles or probed-ok isolated image tuple.
+            list_ready_fn = getattr(self.store, "list_claimable_ready_candidates", None)
+            if callable(list_ready_fn):
+                ready_cands = list_ready_fn(
+                    available_roles={clean},
+                    per_project_concurrency=(
+                        int(limits["perProject"]) if clean in REMOTE_ISOLATED_VERIFY_ROLES else None
+                    ),
+                    max_active_projects=(
+                        int(limits["maxProjects"]) if clean in REMOTE_ISOLATED_VERIFY_ROLES else None
+                    ),
+                )
+            else:
+                ready_cands = []
+            for cand in ready_cands:
+                if cand.get("nonIsolatedRoles"):
+                    break
+                if not cand.get("isolatedRoles"):
+                    continue
+                if normalize_artifact_type(cand.get("artifactType") or "code") != "code":
+                    break
+                cmds = _json_list(cand.get("verifyCommands"), [])
+                try:
+                    img_key = tuple(required_docker_verify_images(cmds))
+                except ValueError:
+                    continue
+                cached_probe = probe_cache.get(img_key)
+                if cached_probe is None:
+                    cached_probe = self._check_isolated_verify_ready(cmds)
+                    probe_cache[img_key] = cached_probe
+                if cached_probe[0]:
+                    break
+
+            def _isolated_verify_filter(run_row: Any, task_row: Any) -> bool:
+                run_atype = normalize_artifact_type(
+                    run_row["artifact_type"] if "artifact_type" in run_row.keys() else "code"
+                )
+                if run_atype != "code":
+                    return True
+                cmds = _json_list(task_row["verify_commands_json"], [])
+                try:
+                    img_key = tuple(required_docker_verify_images(cmds))
+                except ValueError:
+                    return False
+                cached = probe_cache.get(img_key)
+                if cached is None:
+                    return False
+                return bool(cached[0])
+
             if clean in REMOTE_ISOLATED_VERIFY_ROLES:
-                # Pre-probe distinct required Docker image tuples BEFORE entering
-                # store._tx() so blocking subprocesses never hold TeamUpStore._lock
-                # or SQLite BEGIN IMMEDIATE.
-                key_to_cmds: dict[tuple[str, ...], list[Any]] = {}
-                with self.store._read() as conn:
-                    queued_rows = conn.execute(
-                        "SELECT r.artifact_type, t.verify_commands_json, "
-                        "t.eligible_roles_json, t.excluded_roles_json "
-                        "FROM tasks t JOIN runs r ON r.run_id = t.run_id "
-                        "WHERE r.status = 'running' AND r.deleted = 0 AND t.status = 'queued'"
-                    ).fetchall()
-                for row in queued_rows:
-                    run_atype = normalize_artifact_type(
-                        row["artifact_type"] if "artifact_type" in row.keys() else "code"
-                    )
-                    if run_atype != "code":
-                        continue
-                    eligible = _json_list(row["eligible_roles_json"], list(SUPPORTED_ROLES))
-                    if clean not in eligible:
-                        continue
-                    excluded = _json_list(row["excluded_roles_json"], [])
-                    if clean in excluded:
-                        continue
-                    cmds = _json_list(row["verify_commands_json"], [])
-                    try:
-                        img_key = tuple(required_docker_verify_images(cmds))
-                    except ValueError:
-                        continue
-                    if img_key not in key_to_cmds:
-                        key_to_cmds[img_key] = cmds
-                for img_key, cmds in key_to_cmds.items():
-                    if img_key not in probe_cache:
-                        probe_cache[img_key] = self._check_isolated_verify_ready(cmds)
-
-                def _isolated_card_filter(run_row: Any, task_row: Any) -> bool:
-                    run_atype = normalize_artifact_type(
-                        run_row["artifact_type"] if "artifact_type" in run_row.keys() else "code"
-                    )
-                    if run_atype != "code":
-                        return True
-                    cmds = _json_list(task_row["verify_commands_json"], [])
-                    try:
-                        img_key = tuple(required_docker_verify_images(cmds))
-                    except ValueError:
-                        return False
-                    cached = probe_cache.get(img_key)
-                    if cached is None:
-                        return False
-                    return bool(cached[0])
-
                 claim_kwargs: dict[str, Any] = {
                     "available_roles": {clean},
                     "role_priority": lambda _r: (0.0, 0),
@@ -1812,7 +1885,7 @@ class McpLeaseManager:
                     "max_concurrency": None,
                     "per_project_concurrency": int(limits["perProject"]),
                     "max_active_projects": int(limits["maxProjects"]),
-                    "card_filter": _isolated_card_filter,
+                    "isolated_verify_filter": _isolated_verify_filter,
                 }
             else:
                 claim_kwargs = {
@@ -1823,6 +1896,7 @@ class McpLeaseManager:
                     "per_role_concurrency": int(limits["maxTotal"]),
                     "max_concurrency": int(getattr(self.scheduler, "max_concurrency", 12) or 12),
                     "exclude_global_cap_roles": REMOTE_ISOLATED_VERIFY_ROLES,
+                    "isolated_verify_filter": _isolated_verify_filter,
                 }
             job = self.store.claim_next_dispatch(**claim_kwargs)
             if not job:
@@ -1833,11 +1907,10 @@ class McpLeaseManager:
             ):
                 job_cmds = _json_list(job.get("verifyCommands"), [])
                 cached_job_probe: tuple[bool, str] | None = None
-                if clean in REMOTE_ISOLATED_VERIFY_ROLES:
-                    try:
-                        cached_job_probe = probe_cache.get(tuple(required_docker_verify_images(job_cmds)))
-                    except ValueError as exc:
-                        cached_job_probe = (False, str(exc))
+                try:
+                    cached_job_probe = probe_cache.get(tuple(required_docker_verify_images(job_cmds)))
+                except ValueError as exc:
+                    cached_job_probe = (False, str(exc))
                 iso_ready, iso_reason = (
                     cached_job_probe
                     if cached_job_probe is not None
@@ -2217,13 +2290,12 @@ class McpLeaseManager:
                     cards = self._filter_claimable_cards(clean, self._queued_cards(clean), limits)
                     if cards:
                         wait_probe_cache: dict[tuple[str, ...], tuple[bool, str]] = {}
-                        if (
-                            auto_claim
-                            and clean in REMOTE_ISOLATED_VERIFY_ROLES
-                            and all(normalize_artifact_type(c.get("artifactType") or "code") == "code" for c in cards)
-                        ):
+                        if auto_claim:
                             any_card_ready = False
                             for cand_card in cards:
+                                if not cand_card.get("isolatedVerifyRequired"):
+                                    any_card_ready = True
+                                    break
                                 cand_cmds = _json_list(cand_card.get("verifyCommands"), [])
                                 try:
                                     img_key = tuple(required_docker_verify_images(cand_cmds))
@@ -3297,17 +3369,7 @@ class McpLeaseManager:
 
     def _check_isolated_verify_ready(self, commands: list[Any] | tuple[Any, ...] | None = None) -> tuple[bool, str]:
         checker = getattr(self.runtime, "is_isolated_verify_ready", None)
-        if callable(checker):
-            try:
-                try:
-                    ok, reason = checker(commands)
-                except TypeError:
-                    ok, reason = checker()
-                return bool(ok), str(reason or "")
-            except Exception as exc:
-                return False, f"isolated_probe_error: {type(exc).__name__}"
-        probe = probe_docker_verify_for_commands(commands)
-        return bool(probe.get("ok")), str(probe.get("reason") or "")
+        return call_isolated_verify_checker(checker, commands)
 
     def _require_isolated_verify_ready(self, commands: list[Any] | tuple[Any, ...] | None = None) -> None:
         ok, reason = self._check_isolated_verify_ready(commands)

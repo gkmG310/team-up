@@ -77,38 +77,59 @@ _ZERO_TESTS_COUNT_KEYS: tuple[str, ...] = (
     "executed_count",
     "ran",
 )
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
+)
 _ZERO_TESTS_OUTPUT_RE = re.compile(
     r"(?i)\bno tests ran\b|\bran 0 tests\b|\bcollected 0 items\b|\bno tests to run\b"
 )
 _COLLECTION_OR_DESELECTED_RE = re.compile(
-    r"(?i)\b\d+\s+tests?\s+collected\b|\bcollected\s+\d+\s+items?\b|\b\d+\s+deselected\b"
+    r"(?i)\b\d+(?:/\d+)?\s+tests?\s+collected\b|\bcollected\s+\d+\s+items?\b|\b\d+\s+deselected\b"
 )
 _FINAL_COLLECT_ONLY_LINE_RE = re.compile(
-    r"(?i)^=*\s*(?:\d+\s+tests?\s+collected(?:\s+in\s+[\d.]+s)?|collected\s+\d+\s+items?)\b.*$"
+    r"(?i)^=*\s*(?:\d+(?:/\d+)?\s+tests?\s+collected(?:\s*\([^)]*\))?(?:\s+in\s+[\d.]+s)?|collected\s+\d+\s+items?(?:\s*/\s*\d+\s+(?:deselected|selected))*)\s*=*$"
 )
-_POSITIVE_SUMMARY_LINE_RE = re.compile(
-    r"(?i)^(?:"
-    r"=*\s*(?:\d+\s+[a-z]+,\s*)*[1-9]\d*\s+(?:passed|failed|error|errors|xpassed|xfailed|passing)\b(?![^\]]*\])"
-    r"|ran\s+[1-9]\d*\s+tests?\b"
-    r"|test result:\s*ok\.\s*[1-9]\d*\s+passed\b"
-    r")"
+_FINAL_SKIPPED_ONLY_LINE_RE = re.compile(
+    r"(?i)^=*\s*(?:\d+\s+(?:skipped|deselected|warnings?)(?:\s*,\s*)?)+(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
 )
-_PYTEST_PROGRESS_LINE_RE = re.compile(r"^[.sFxXE]+\s*\[\s*\d+%\]$")
+_POSITIVE_PYTEST_SUMMARY_LINE_RE = re.compile(
+    r"(?i)^=*\s*(?:\d+\s+[a-z][a-z ]*,\s*)*[1-9]\d*\s+(?:passed|failed|errors?|xpassed|xfailed)(?:\s*,\s*\d+\s+[a-z][a-z ]*)*(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
+)
+_POSITIVE_OTHER_SUMMARY_LINE_RE = re.compile(
+    r"(?i)^(?:ran\s+[1-9]\d*\s+tests?(?:\s+in\s+[\d.]+s)?|test result:\s*(?:ok|failed)\.\s*[1-9]\d*\s+passed\b.*|[1-9]\d*\s+passing(?:\s*\([^)]+\))?|tests?\s+(?:\d+\s+[a-z]+,\s*)*[1-9]\d*\s+passed\b.*)$"
+)
+_PYTEST_PROGRESS_LINE_RE = re.compile(
+    r"^(?P<syms>[.sFxXE]+)(?:\s+\[\s*(?:\d+%|\d+/\d+)\])?$"
+)
+
+
+def _is_positive_summary_line(line: str) -> bool:
+    return bool(
+        _POSITIVE_PYTEST_SUMMARY_LINE_RE.match(line)
+        or _POSITIVE_OTHER_SUMMARY_LINE_RE.match(line)
+    )
 
 
 def _has_zero_tests_output(text: str, *, is_pytest: bool = False) -> bool:
-    if _ZERO_TESTS_OUTPUT_RE.search(text):
+    clean_text = _ANSI_ESCAPE_RE.sub("", text)
+    if _ZERO_TESTS_OUTPUT_RE.search(clean_text):
         return True
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in clean_text.splitlines() if ln.strip()]
     if not lines:
-        return False
-    if _FINAL_COLLECT_ONLY_LINE_RE.match(lines[-1]):
+        return bool(text.strip())
+    if _FINAL_COLLECT_ONLY_LINE_RE.match(lines[-1]) or _FINAL_SKIPPED_ONLY_LINE_RE.match(lines[-1]):
         return True
-    has_positive_summary = any(_POSITIVE_SUMMARY_LINE_RE.match(ln) for ln in lines)
-    if _COLLECTION_OR_DESELECTED_RE.search(text) and not has_positive_summary:
+    has_positive_summary = any(_is_positive_summary_line(ln) for ln in lines)
+    if _COLLECTION_OR_DESELECTED_RE.search(clean_text) and not has_positive_summary:
         return True
     if is_pytest and not has_positive_summary:
-        if not any(_PYTEST_PROGRESS_LINE_RE.match(ln) for ln in lines):
+        has_executed_progress = False
+        for ln in lines:
+            m = _PYTEST_PROGRESS_LINE_RE.match(ln)
+            if m and any(ch in ".FxXE" for ch in m.group("syms")):
+                has_executed_progress = True
+                break
+        if not has_executed_progress:
             return True
     return False
 _INFO_ONLY_SUBCOMMANDS: frozenset[str] = frozenset({"help", "version", "rule", "linter", "info"})
@@ -492,21 +513,31 @@ def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
         reason = "unknown_check_level"
     elif level == "L2":
         zero_executed = False
+        has_explicit_positive_count = False
         for count_key in _ZERO_TESTS_COUNT_KEYS:
             if count_key in raw and raw[count_key] is not None:
                 count_val = raw[count_key]
-                if not (type(count_val) is int and count_val > 0):
+                if type(count_val) is int and count_val > 0:
+                    has_explicit_positive_count = True
+                else:
                     zero_executed = True
                     break
         if not zero_executed:
-            combined_out = "\n".join(
-                out_val
-                for out_key in ("stdout", "stderr", "output", "outputPreview")
-                if isinstance((out_val := raw.get(out_key)), str) and out_val
-            )
-            if combined_out and _has_zero_tests_output(
-                combined_out, is_pytest=_is_pytest_argv(raw_argv)
-            ):
+            output_vals: list[str] = []
+            has_output_field = False
+            for out_key in ("stdout", "stderr", "output", "outputPreview"):
+                out_val = raw.get(out_key)
+                if isinstance(out_val, str):
+                    has_output_field = True
+                    if out_val:
+                        output_vals.append(out_val)
+            combined_out = "\n".join(output_vals)
+            if combined_out.strip():
+                if _has_zero_tests_output(
+                    combined_out, is_pytest=_is_pytest_argv(raw_argv)
+                ):
+                    zero_executed = True
+            elif has_output_field and not has_explicit_positive_count:
                 zero_executed = True
         if zero_executed:
             passed = False
