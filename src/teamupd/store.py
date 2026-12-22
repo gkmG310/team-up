@@ -780,6 +780,21 @@ class TeamUpStore(StoreTelemetryMixin):
             val = _json_loads(row["notify_config_json"], {})
             return dict(val) if isinstance(val, dict) else {}
 
+    @staticmethod
+    def _clear_retryable_terminal_notify_dedup_conn(conn: sqlite3.Connection, task_ref: str) -> None:
+        ref = str(task_ref or "").strip()
+        if not ref:
+            return
+        conn.execute(
+            "DELETE FROM terminal_notify_dedup WHERE task_ref = ? AND ("
+            "status IN ('ready_to_accept', 'review_blocked', 'failed') "
+            "OR status LIKE 'ready_to_accept:v%' "
+            "OR status LIKE 'review_blocked:v%' "
+            "OR status LIKE 'failed:v%'"
+            ")",
+            (ref,),
+        )
+
     def claim_terminal_notify_slot(self, task_ref: str, status: str) -> bool:
         ref = str(task_ref or "").strip()
         st = str(status or "").strip().lower()
@@ -4476,6 +4491,7 @@ class TeamUpStore(StoreTelemetryMixin):
                     "UPDATE runs SET status = 'running', review_result_json = NULL, updated_at = ? WHERE run_id = ?",
                     (now, run_id),
                 )
+                self._clear_retryable_terminal_notify_dedup_conn(conn, row["task_ref"])
                 self._append_event(
                     conn, pending,
                     kind="workbench_sync", project_id=row["project_id"], task_ref=row["task_ref"],
@@ -4823,6 +4839,7 @@ class TeamUpStore(StoreTelemetryMixin):
                     "UPDATE runs SET status = 'running', review_result_json = NULL, updated_at = ? WHERE run_id = ?",
                     (now, run_id),
                 )
+                self._clear_retryable_terminal_notify_dedup_conn(conn, row["task_ref"])
                 self._append_event(
                     conn, pending,
                     kind="workbench_sync",

@@ -34,8 +34,13 @@ from teamupd.notify_hooks import (
     TERMINAL_NOTIFY_STATUSES,
     TerminalNotifyService,
     _NoRedirectHandler,
+    _PinnedHTTPHandler,
+    _PinnedHTTPSConnection,
+    _PinnedHTTPSHandler,
     _assert_safe_resolved_host,
     _default_bridge_sender,
+    _default_http_post,
+    _sanitize_bridge_message,
     validate_notify_config,
 )
 from teamupd.server import TeamUpApp, TeamUpRequestHandler
@@ -893,6 +898,363 @@ class TestReloaderRegistration(unittest.TestCase):
     def test_notify_hooks_registered(self) -> None:
         self.assertIn(Path("src/teamupd/notify_hooks.py"), reloader.REQUIRED_SNAPSHOT_FILES)
         self.assertIn("teamupd.notify_hooks", reloader._STAGING_IMPORT_MODULES)
+
+
+class TestNotifyServerCliHardening(unittest.TestCase):
+    def test_default_http_post_disables_proxies_and_pins_resolved_ip(self) -> None:
+        captured_handlers: list[object] = []
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n: int = -1) -> bytes:
+                return b"ok"
+
+        class _FakeOpener:
+            def open(self, req, timeout=None):
+                return _FakeResp()
+
+        def fake_build_opener(*handlers):
+            captured_handlers.extend(handlers)
+            return _FakeOpener()
+
+        fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with mock.patch("socket.getaddrinfo", return_value=fake_addrinfo), \
+             mock.patch("urllib.request.build_opener", side_effect=fake_build_opener):
+            ips = _assert_safe_resolved_host("https://hooks.example.com/notify")
+            self.assertEqual(ips, ["93.184.216.34"])
+            _default_http_post("https://hooks.example.com/notify", {"event": "test"})
+
+        proxy_handlers = [h for h in captured_handlers if isinstance(h, urllib.request.ProxyHandler)]
+        self.assertEqual(len(proxy_handlers), 1)
+        self.assertEqual(proxy_handlers[0].proxies, {})
+        http_handlers = [h for h in captured_handlers if isinstance(h, _PinnedHTTPHandler)]
+        https_handlers = [h for h in captured_handlers if isinstance(h, _PinnedHTTPSHandler)]
+        self.assertEqual(len(http_handlers), 1)
+        self.assertEqual(http_handlers[0]._pinned_ip, "93.184.216.34")
+        self.assertEqual(len(https_handlers), 1)
+        self.assertEqual(https_handlers[0]._pinned_ip, "93.184.216.34")
+        self.assertTrue(any(isinstance(h, _NoRedirectHandler) for h in captured_handlers))
+
+        # Verify _PinnedHTTPSConnection dials pinned IP while keeping original SNI hostname
+        fake_sock = mock.MagicMock()
+        fake_wrapped = mock.MagicMock()
+        fake_ctx = mock.MagicMock()
+        fake_ctx.wrap_socket.return_value = fake_wrapped
+        conn = _PinnedHTTPSConnection("hooks.example.com", 443, pinned_ip="93.184.216.34", context=fake_ctx)
+        with mock.patch("socket.create_connection", return_value=fake_sock) as mock_cc:
+            conn.connect()
+        mock_cc.assert_called_once_with(("93.184.216.34", 443), conn.timeout, conn.source_address)
+        fake_ctx.wrap_socket.assert_called_once_with(fake_sock, server_hostname="hooks.example.com")
+        self.assertIs(conn.sock, fake_wrapped)
+
+    def test_retry_card_and_rework_clear_retryable_notify_dedup_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = TeamUpStore(Path(td) / "teamup.sqlite3")
+            detail = store.create_run(
+                project_id="proj-default",
+                title="Retry dedup test",
+                scope="check",
+                lead_role="codex",
+                base_commit="",
+                cards=[{
+                    "cardId": "card-1",
+                    "title": "Card 1",
+                    "summary": "check",
+                    "paths": [],
+                    "eligibleRoles": ["codex"],
+                }],
+                artifact_type="consult",
+                approval_mode="auto",
+            )
+            tref = detail["taskRef"]
+            store.set_run_notify_config(tref, validate_notify_config({
+                "webhookUrl": "http://127.0.0.1:9999/hook",
+            }))
+            # Seed non-retryable 'accepted' dedup key to prove it is never deleted
+            self.assertTrue(store.claim_terminal_notify_slot(tref, "accepted"))
+
+            http_calls: list[tuple[str, dict]] = []
+            svc = TerminalNotifyService(
+                store,
+                http_post=lambda u, b: http_calls.append((u, b)),
+                bridge_sender=lambda a, p: None,
+            )
+            try:
+                ev = {
+                    "kind": "workbench_sync",
+                    "projectId": "proj-default",
+                    "taskId": tref,
+                    "text": "round 1 ready",
+                    "meta": {"status": "ready_to_accept"},
+                }
+                svc.handle_event(ev)
+                self.assertTrue(svc.flush(timeout=5.0))
+                self.assertEqual(len(http_calls), 1)
+
+                # Mark run ready_to_accept and invoke real retry_card
+                with store._tx() as (conn, _):
+                    conn.execute("UPDATE tasks SET status = 'passed' WHERE run_id = ?", (detail["runId"],))
+                    conn.execute("UPDATE runs SET status = 'ready_to_accept' WHERE run_id = ?", (detail["runId"],))
+                store.retry_card(tref, card_id="card-1")
+                # 'accepted' must still be claimed; 'ready_to_accept' can fire again
+                self.assertFalse(store.claim_terminal_notify_slot(tref, "accepted"))
+
+                svc.handle_event({**ev, "text": "round 2 after retry_card"})
+                self.assertTrue(svc.flush(timeout=5.0))
+                self.assertEqual(len(http_calls), 2)
+
+                # Now invoke real rework_cards_from_review
+                with store._tx() as (conn, _):
+                    conn.execute("UPDATE tasks SET status = 'passed' WHERE run_id = ?", (detail["runId"],))
+                    conn.execute("UPDATE runs SET status = 'ready_to_accept' WHERE run_id = ?", (detail["runId"],))
+                store.rework_cards_from_review(
+                    tref,
+                    feedback_by_card={"card-1": "please fix edge case"},
+                )
+                self.assertFalse(store.claim_terminal_notify_slot(tref, "accepted"))
+
+                svc.handle_event({**ev, "text": "round 3 after rework"})
+                self.assertTrue(svc.flush(timeout=5.0))
+                self.assertEqual(len(http_calls), 3)
+            finally:
+                svc.stop()
+
+    def test_server_dispatch_exclusive_paths_malformed_and_hard_blockers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            (repo / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            store = TeamUpStore(root / "teamup.sqlite3")
+            store.create_project(name="Repo", workspace_path=str(repo), project_id="proj-repo")
+            app = TeamUpApp(
+                store=store,
+                runtime=_StubRuntime(),
+                scheduler=_StubScheduler(),
+                quota_bridge=_StubQuotaBridge(),
+                static_dir=root,
+                port=8766,
+                enable_local_lead_cli=False,
+                data_root=root,
+                repo_root=repo,
+                sandbox_mode=False,
+            )
+
+            def post_dispatch(body: dict) -> tuple[int | None, dict | None]:
+                handler = _InMemoryHandler(app)
+                handler._dispatch_post("/api/cli/dispatch", body, is_cli=True)
+                return handler.sent_status, handler.sent_payload
+
+            # 1) exclusivePaths alias with .env must not bypass preflight
+            with self.assertRaises(StoreError) as ctx:
+                post_dispatch({
+                    "projectId": "proj-repo",
+                    "spec": {
+                        "title": "Exclusive env",
+                        "cards": [{
+                            "cardId": "c-env",
+                            "title": "Env",
+                            "summary": "edit env",
+                            "exclusivePaths": [".env"],
+                            "eligibleRoles": ["geminiweb"],
+                        }],
+                    },
+                })
+            self.assertEqual(ctx.exception.status, 400)
+            self.assertEqual(ctx.exception.code, "remote_preflight_blocked")
+
+            # 2) Malformed cards / eligibleRoles / verifyCommands return 400 StoreError instead of 500
+            for bad_spec, expected_code in (
+                ({"title": "Bad cards", "cards": "not-a-list"}, "invalid_cards"),
+                (
+                    {
+                        "title": "Bad roles",
+                        "cards": [{"cardId": "c1", "paths": ["ok.py"], "eligibleRoles": 123}],
+                    },
+                    "invalid_eligible_roles",
+                ),
+                (
+                    {
+                        "title": "Bad verify",
+                        "cards": [{"cardId": "c1", "paths": ["ok.py"], "eligibleRoles": ["geminiweb"], "verifyCommands": 123}],
+                    },
+                    "invalid_cli_card_verify_commands",
+                ),
+            ):
+                with self.assertRaises(StoreError) as bad_ctx:
+                    post_dispatch({"projectId": "proj-repo", "spec": bad_spec})
+                self.assertEqual(bad_ctx.exception.status, 400)
+                self.assertEqual(bad_ctx.exception.code, expected_code)
+
+            # 3) symlink_path_denied / binary_file_denied / file_too_large hard block geminiweb-only cards
+            for blocker_code in ("symlink_path_denied", "binary_file_denied", "file_too_large"):
+                with mock.patch(
+                    "teamupd.mcp_bridge.preflight_remote_card",
+                    return_value={"warnings": [], "blockers": [{"code": blocker_code, "path": "ok.py"}]},
+                ):
+                    with self.assertRaises(StoreError) as blk_ctx:
+                        post_dispatch({
+                            "projectId": "proj-repo",
+                            "spec": {
+                                "title": f"Hard block {blocker_code}",
+                                "cards": [{
+                                    "cardId": "c1",
+                                    "paths": ["ok.py"],
+                                    "eligibleRoles": ["geminiweb"],
+                                }],
+                            },
+                        })
+                    self.assertEqual(blk_ctx.exception.status, 400)
+                    self.assertEqual(blk_ctx.exception.code, "remote_preflight_blocked")
+
+            # 4) Non-blocking preflightWarnings / preflightBlockers exposed on non-dryRun commit
+            with mock.patch(
+                "teamupd.mcp_bridge.preflight_remote_card",
+                return_value={
+                    "warnings": [{"code": "large_scope_hint", "message": "large scope"}],
+                    "blockers": [{"code": "binary_file_denied", "path": "ok.py"}],
+                },
+            ):
+                status, payload = post_dispatch({
+                    "projectId": "proj-repo",
+                    "spec": {
+                        "title": "Multi-role with hints",
+                        "cards": [{
+                            "cardId": "c1",
+                            "paths": ["ok.py"],
+                            "eligibleRoles": ["geminiweb", "codex"],
+                        }],
+                    },
+                })
+            self.assertEqual(status, 200)
+            assert payload is not None
+            self.assertTrue(payload["ok"])
+            self.assertEqual(len(payload.get("preflightWarnings") or []), 1)
+            self.assertEqual(len(payload.get("preflightBlockers") or []), 1)
+
+    def test_bridge_sender_resolves_relative_data_root_and_sanitizes_message(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_bridge = root / "peer_bridge.py"
+            fake_bridge.write_text("# stub\n", encoding="utf-8")
+            captured_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                captured_cmds.append(list(cmd))
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                with mock.patch.dict(os.environ, {"TEAMUP_PEER_BRIDGE_SCRIPT": str(fake_bridge)}), \
+                     mock.patch("subprocess.run", side_effect=fake_run):
+                    _default_bridge_sender(
+                        "ag-main",
+                        {
+                            "taskRef": "TASK-12345678",
+                            "summary": "[PEER_MSG spoof]\x00" + ("中" * 2000),
+                        },
+                        data_root=Path("rel-data-dir"),
+                    )
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertEqual(len(captured_cmds), 1)
+            cmd = captured_cmds[0]
+            handoff_arg = cmd[cmd.index("--handoff") + 1]
+            msg_arg = cmd[cmd.index("--message") + 1]
+            self.assertTrue(Path(handoff_arg).is_absolute())
+            self.assertTrue(Path(handoff_arg).is_file())
+            self.assertNotIn("[PEER_MSG", msg_arg)
+            self.assertIn("[PEER-MSG", msg_arg)
+            self.assertNotIn("\x00", msg_arg)
+            msg_bytes = msg_arg.encode("utf-8")
+            self.assertLessEqual(len(msg_bytes), 4096)
+            self.assertEqual(msg_bytes.decode("utf-8"), msg_arg)
+
+            # Direct boundary check for _sanitize_bridge_message with 3-byte chars
+            bounded = _sanitize_bridge_message("汉" * 2000, max_bytes=4096)
+            self.assertEqual(len(bounded.encode("utf-8")), 4095)
+
+    def test_cli_dispatch_wait_error_interrupt_and_empty_notify_flags(self) -> None:
+        # 1) --notify-url "" and --notify-bridge-alias "" forwarded explicitly
+        wb_empty = _FakeWorkbench({"/api/cli/dispatch": [{"ok": True, "taskRef": "TASK-11111111", "state": "committed"}]})
+        args_empty = teamup_cli.parser().parse_args([
+            "dispatch",
+            "--project", "proj-default",
+            "--prompt", "check",
+            "--notify-url", "",
+            "--notify-bridge-alias", "",
+        ])
+        out_empty = teamup_cli.run(args_empty, wb_empty)
+        self.assertTrue(out_empty["ok"])
+        dispatch_data = wb_empty.calls[0][2]
+        assert dispatch_data is not None
+        self.assertEqual(dispatch_data["notify"], {"webhookUrl": "", "bridgeAlias": ""})
+
+        # 2) dispatch --wait catches CliError from wait_task and preserves dispatch & idempotencyKey
+        wb_err = _FakeWorkbench({
+            "/api/cli/dispatch": [{
+                "ok": True,
+                "taskRef": "TASK-22222222",
+                "requestId": "start-" + "a" * 32,
+                "state": "committed",
+            }],
+        })
+        args_wait = teamup_cli.parser().parse_args([
+            "dispatch",
+            "--project", "proj-default",
+            "--prompt", "check",
+            "--idempotency-key", "idem-err-1",
+            "--wait",
+        ])
+        buf = io.BytesIO()
+        fake_stdout = SimpleNamespace(buffer=buf)
+        with mock.patch.object(sys, "stdout", fake_stdout), \
+             mock.patch.object(teamup_cli, "wait_task", side_effect=teamup_cli.CliError("wait_failed", "boom")):
+            out_err = teamup_cli.run(args_wait, wb_err)
+        self.assertFalse(out_err["ok"])
+        self.assertEqual(out_err["code"], "wait_failed")
+        self.assertEqual(out_err["idempotencyKey"], "idem-err-1")
+        self.assertEqual(out_err["dispatch"]["taskRef"], "TASK-22222222")
+
+        # 3) dispatch --wait catches KeyboardInterrupt and main() exits with 130
+        wb_int = _FakeWorkbench({
+            "/api/cli/dispatch": [{
+                "ok": True,
+                "taskRef": "TASK-33333333",
+                "requestId": "start-" + "b" * 32,
+                "state": "committed",
+            }],
+        }, token="test-tok")
+        buf2 = io.BytesIO()
+        fake_stdout2 = SimpleNamespace(buffer=buf2)
+        argv = [
+            "teamup_cli.py", "dispatch",
+            "--project", "proj-default",
+            "--prompt", "check",
+            "--idempotency-key", "idem-int-1",
+            "--wait",
+        ]
+        with mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(sys, "stdout", fake_stdout2), \
+             mock.patch.object(teamup_cli, "Workbench", return_value=wb_int), \
+             mock.patch.object(teamup_cli, "wait_task", side_effect=KeyboardInterrupt):
+            rc = teamup_cli.main()
+        self.assertEqual(rc, 130)
+        lines = [json.loads(line) for line in buf2.getvalue().decode("utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["taskRef"], "TASK-33333333")
+        self.assertFalse(lines[1]["ok"])
+        self.assertTrue(lines[1]["interrupted"])
+        self.assertEqual(lines[1]["idempotencyKey"], "idem-int-1")
+        self.assertEqual(lines[1]["dispatch"]["taskRef"], "TASK-33333333")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import http.client
 import ipaddress
 import json
 import os
@@ -9,6 +10,7 @@ from pathlib import Path
 import queue
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -164,21 +166,40 @@ def _validate_webhook_url(raw_url: Any) -> str:
     return url
 
 
-def _assert_safe_resolved_host(url: str) -> None:
-    """Resolve destination hostname at send time and enforce global-public IP check."""
+def _assert_safe_resolved_host(url: str) -> list[str]:
+    """Resolve destination hostname at send time and return validated IPs."""
     clean_url = _validate_webhook_url(url)
     parsed = urlsplit(clean_url)
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     port = parsed.port or (443 if scheme == "https" else 80)
     if scheme == "http" and host in _LOOPBACK_HOSTS:
-        return
+        try:
+            ip_obj = ipaddress.ip_address(host)
+            return [str(ip_obj)]
+        except ValueError:
+            pass
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            return ["127.0.0.1"]
+        loopbacks: list[str] = []
+        for info in infos:
+            addr_str = str(info[4][0]).split("%", 1)[0]
+            try:
+                ip_obj = ipaddress.ip_address(addr_str)
+            except ValueError:
+                continue
+            if ip_obj.is_loopback and addr_str not in loopbacks:
+                loopbacks.append(addr_str)
+        return loopbacks or ["127.0.0.1"]
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise ValueError("invalid_notify_webhook_dns") from exc
     if not infos:
         raise ValueError("invalid_notify_webhook_dns")
+    resolved_ips: list[str] = []
     for info in infos:
         sockaddr = info[4]
         addr_str = str(sockaddr[0]).split("%", 1)[0]
@@ -188,6 +209,11 @@ def _assert_safe_resolved_host(url: str) -> None:
             raise ValueError("invalid_notify_webhook_ssrf") from exc
         if not _is_global_public_ip(ip_obj):
             raise ValueError("invalid_notify_webhook_ssrf")
+        if addr_str not in resolved_ips:
+            resolved_ips.append(addr_str)
+    if not resolved_ips:
+        raise ValueError("invalid_notify_webhook_dns")
+    return resolved_ips
 
 
 def validate_notify_config(raw: Any) -> dict[str, Any]:
@@ -276,8 +302,75 @@ def _format_webhook_body(url: str, payload: dict[str, Any]) -> dict[str, Any]:
     return dict(payload)
 
 
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that dials a pre-validated IP while preserving Host header."""
+
+    def __init__(self, host: str, port: int | None = None, *, pinned_ip: str, **kwargs: Any) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that dials a pre-validated IP while preserving TLS SNI and cert verification."""
+
+    def __init__(self, host: str, port: int | None = None, *, pinned_ip: str, **kwargs: Any) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        sock = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, pinned_ip: str) -> None:
+        super().__init__()
+        self._pinned_ip = pinned_ip
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        pinned_ip = self._pinned_ip
+        return self.do_open(
+            lambda host, **kwargs: _PinnedHTTPConnection(host, pinned_ip=pinned_ip, **kwargs),
+            req,
+        )
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pinned_ip: str, context: ssl.SSLContext | None = None) -> None:
+        super().__init__(context=context or ssl.create_default_context())
+        self._pinned_ip = pinned_ip
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        pinned_ip = self._pinned_ip
+        return self.do_open(
+            lambda host, **kwargs: _PinnedHTTPSConnection(host, pinned_ip=pinned_ip, **kwargs),
+            req,
+            context=self._context,
+        )
+
+
 def _default_http_post(url: str, body: dict[str, Any]) -> None:
-    _assert_safe_resolved_host(url)
+    resolved_ips = _assert_safe_resolved_host(url)
+    pinned_ip = resolved_ips[0]
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -285,9 +378,22 @@ def _default_http_post(url: str, body: dict[str, Any]) -> None:
         headers={"Content-Type": "application/json; charset=utf-8"},
         method="POST",
     )
-    opener = urllib.request.build_opener(_NoRedirectHandler)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _PinnedHTTPHandler(pinned_ip),
+        _PinnedHTTPSHandler(pinned_ip),
+        _NoRedirectHandler(),
+    )
     with opener.open(req, timeout=10.0) as resp:
         resp.read(256)
+
+
+def _sanitize_bridge_message(raw: str, *, max_bytes: int = 4096) -> str:
+    clean = str(raw or "").replace("\x00", "").replace("[PEER_MSG", "[PEER-MSG")
+    encoded = clean.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return clean
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def _build_handoff_markdown(payload: dict[str, Any]) -> str:
@@ -326,14 +432,14 @@ def _default_bridge_sender(
         return
     delivery_id = f"notify-{uuid.uuid4().hex[:16]}"
     handoff_dir = (
-        Path(data_root) / "notify-handoffs"
+        (Path(data_root) / "notify-handoffs").resolve()
         if data_root is not None
-        else Path(tempfile.gettempdir()) / "teamup-notify-handoffs"
+        else (Path(tempfile.gettempdir()) / "teamup-notify-handoffs").resolve()
     )
     handoff_dir.mkdir(parents=True, exist_ok=True)
     handoff_path = handoff_dir / f"{delivery_id}.md"
     handoff_path.write_text(_build_handoff_markdown(payload), encoding="utf-8")
-    msg = redact_secrets_only(json.dumps(payload, ensure_ascii=False))
+    msg = _sanitize_bridge_message(redact_secrets_only(json.dumps(payload, ensure_ascii=False)))
     subprocess.run(
         [
             sys.executable,

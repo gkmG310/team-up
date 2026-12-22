@@ -2779,6 +2779,14 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 raise StoreError("invalid_notify_config", f"通知配置无效: {exc}", status=400) from exc
 
+            norm = self.app.store._validate_dag_and_paths(
+                cards,
+                is_bakeoff=is_cli_bakeoff,
+                bakeoff_lead_role=lead,
+                allow_empty_paths=(not requires_git_workspace(cli_artifact_type) and not is_cli_bakeoff),
+                allow_overlapping_paths=(cli_artifact_type in ("consult", "research") and not is_cli_bakeoff),
+            )
+
             preflight_warnings: list[Any] = []
             preflight_blockers: list[Any] = []
             hard_preflight_blockers: list[Any] = []
@@ -2787,9 +2795,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if callable(preflight_fn) and proj.get("workspace_path"):
                 ws_repo_path = Path(proj["workspace_path"])
                 if ws_repo_path.is_dir():
-                    for c_item in cards:
-                        if not isinstance(c_item, dict):
-                            continue
+                    for c_item in norm:
                         c_roles = [
                             str(r).strip().lower()
                             for r in (c_item.get("eligibleRoles") or [])
@@ -2797,12 +2803,8 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         ]
                         if "geminiweb" not in c_roles:
                             continue
-                        raw_paths = (
-                            list(c_item.get("paths") or [])
-                            if isinstance(c_item.get("paths"), (list, tuple))
-                            else []
-                        )
-                        raw_verify_cmds = c_item.get("verifyCommands") or []
+                        raw_paths = list(c_item.get("paths") or [])
+                        raw_verify_cmds = list(c_item.get("verifyCommands") or [])
                         pf_res = preflight_fn(
                             ws_repo_path,
                             role="geminiweb",
@@ -2821,18 +2823,17 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                             if set(c_roles) == {"geminiweb"}:
                                 for b_item in c_blocks:
                                     b_code = b_item.get("code") if isinstance(b_item, dict) else str(b_item or "")
-                                    if b_code in ("ambiguous_redaction_denied", "sensitive_path_denied"):
+                                    if b_code in (
+                                        "ambiguous_redaction_denied",
+                                        "sensitive_path_denied",
+                                        "symlink_path_denied",
+                                        "binary_file_denied",
+                                        "file_too_large",
+                                    ):
                                         hard_preflight_blockers.append(b_item)
 
-            dispatch_warnings = _detect_readonly_code_mismatch_warnings(cli_artifact_type, title, scope, cards)
+            dispatch_warnings = _detect_readonly_code_mismatch_warnings(cli_artifact_type, title, scope, norm)
             if body.get("dryRun"):
-                norm = self.app.store._validate_dag_and_paths(
-                    cards,
-                    is_bakeoff=is_cli_bakeoff,
-                    bakeoff_lead_role=lead,
-                    allow_empty_paths=(not requires_git_workspace(cli_artifact_type) and not is_cli_bakeoff),
-                    allow_overlapping_paths=(cli_artifact_type in ("consult", "research") and not is_cli_bakeoff),
-                )
                 self.app.store._normalize_spec_decisions(
                     effective_spec.get("decisions"),
                     valid_card_ids={str(c["cardId"]) for c in norm},
@@ -2859,7 +2860,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if hard_preflight_blockers:
                 raise StoreError(
                     "remote_preflight_blocked",
-                    "远程工作卡预检未通过，包含敏感路径或脱敏拦截项",
+                    "远程工作卡预检未通过，包含敏感路径、脱敏或文件限制拦截项",
                     status=400,
                     details={"preflightBlockers": hard_preflight_blockers},
                 )
@@ -2892,6 +2893,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             }
             if dispatch_warnings:
                 committed_payload["warnings"] = dispatch_warnings
+            if preflight_warnings:
+                committed_payload["preflightWarnings"] = preflight_warnings
+            if preflight_blockers:
+                committed_payload["preflightBlockers"] = preflight_blockers
             self._send_json(committed_payload, status=202 if detail["status"] == "pending_approval" else 200, close=is_cli)
             return
 

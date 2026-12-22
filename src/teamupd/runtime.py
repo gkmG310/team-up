@@ -358,7 +358,7 @@ def format_scope_mismatch_summary(
     for det in out_of_scope_details or ():
         if not isinstance(det, Mapping):
             continue
-        dp = str(det.get("path") or "")
+        dp = _strip_dot_slash(str(det.get("path") or "").replace("\\", "/"))
         if dp and dp not in details_by_path:
             details_by_path[dp] = det
         if det.get("changeKind") == "line_ending_only" or det.get("stage") == "verify":
@@ -367,7 +367,7 @@ def format_scope_mismatch_summary(
     limit = max(1, int(max_items))
     formatted: list[str] = []
     for p in paths[:limit]:
-        det = details_by_path.get(p)
+        det = details_by_path.get(_strip_dot_slash(str(p).replace("\\", "/")))
         if det is not None:
             kind_zh = _OOS_CHANGE_KIND_LABELS.get(str(det.get("changeKind") or ""), str(det.get("changeKind") or "改动"))
             stage_zh = _OOS_STAGE_LABELS.get(str(det.get("stage") or ""), "Worker阶段")

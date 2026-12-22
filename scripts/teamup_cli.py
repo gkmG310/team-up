@@ -1391,9 +1391,9 @@ def run(args, wb):
         if args.approval_mode:
             data["approvalMode"] = args.approval_mode
         notify_obj = {}
-        if getattr(args, "notify_url", None):
+        if getattr(args, "notify_url", None) is not None:
             notify_obj["webhookUrl"] = args.notify_url
-        if getattr(args, "notify_bridge_alias", None):
+        if getattr(args, "notify_bridge_alias", None) is not None:
             notify_obj["bridgeAlias"] = args.notify_bridge_alias
         if notify_obj:
             data["notify"] = notify_obj
@@ -1421,7 +1421,26 @@ def run(args, wb):
                 until=getattr(args, "wait_until", "collect_ready"),
                 timeout=getattr(args, "wait_timeout", 1800),
             )
-            wait_out = wait_task(wait_ns, wb)
+            try:
+                wait_out = wait_task(wait_ns, wb)
+            except CliError as exc:
+                return {
+                    "ok": False,
+                    "code": exc.code,
+                    "error": exc.error,
+                    "dispatch": dispatch_out,
+                    "idempotencyKey": key,
+                    **exc.details,
+                }
+            except KeyboardInterrupt:
+                return {
+                    "ok": False,
+                    "code": "wait_interrupted",
+                    "error": "等待已由用户中断",
+                    "interrupted": True,
+                    "dispatch": dispatch_out,
+                    "idempotencyKey": key,
+                }
             return {**wait_out, "dispatch": dispatch_out, "idempotencyKey": key}
         return dispatch_out
     if args.command == "task":
@@ -1672,13 +1691,19 @@ def main():
         result = {"ok": True, "help": str(exc)}
     except CliError as exc:
         result = {"ok": False, "code": exc.code, "error": exc.error, **exc.details}
+    except KeyboardInterrupt:
+        result = {"ok": False, "code": "interrupted", "error": "已中断", "interrupted": True}
     except (KeyError, TypeError, ValueError, RecursionError):
         result = {"ok": False, "code": "workbench_data_invalid", "error": "Invalid workbench data."}
     payload = json.dumps(result, ensure_ascii=False, allow_nan=False)
     if wb is not None:
         payload = payload.replace(wb.token, "[redacted]")
     sys.stdout.buffer.write(payload.encode("utf-8") + b"\n")
-    return 0 if result.get("ok") is True else 1
+    if result.get("ok") is True:
+        return 0
+    if result.get("interrupted") is True:
+        return 130
+    return 1
 
 
 if __name__ == "__main__":

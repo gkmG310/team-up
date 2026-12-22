@@ -409,8 +409,102 @@ class PreflightRemoteCardTests(unittest.TestCase):
                 "blockers": [],
                 "warnings": [],
                 "requiredImages": [],
+                "needsGit": False,
             },
         )
+
+    def test_verify_commands_defensive_type_guard(self) -> None:
+        seen: list[object] = []
+
+        def _capture_checker(cmds: object) -> dict[str, object]:
+            seen.append(cmds)
+            return {"ok": True, "reason": ""}
+
+        # Passing a single string command must NOT iterate character-by-character.
+        res_str = mcp_bridge.preflight_remote_card(
+            self.repo,
+            role="geminiweb",
+            paths=["src/clean.py"],
+            verify_commands="python -m py_compile src/clean.py",  # type: ignore[arg-type]
+            verify_checker=_capture_checker,
+        )
+        self.assertTrue(res_str["ok"])
+        self.assertEqual(seen, [["python -m py_compile src/clean.py"]])
+        self.assertEqual(res_str["requiredImages"], [docker_verify.DEFAULT_DOCKER_VERIFY_IMAGE])
+
+        # Passing bytes behaves like a single string command.
+        seen.clear()
+        res_bytes = mcp_bridge.preflight_remote_card(
+            self.repo,
+            role="geminiweb",
+            paths=["src/clean.py"],
+            verify_commands=b"node -v",  # type: ignore[arg-type]
+            verify_checker=_capture_checker,
+        )
+        self.assertTrue(res_bytes["ok"])
+        self.assertEqual(seen, [["node -v"]])
+        self.assertEqual(res_bytes["requiredImages"], [docker_verify.DEFAULT_DOCKER_NODE_VERIFY_IMAGE])
+
+        # Passing a non-sequence (e.g. int) does not raise TypeError and degrades to empty commands.
+        seen.clear()
+        res_int = mcp_bridge.preflight_remote_card(
+            self.repo,
+            role="geminiweb",
+            paths=["src/clean.py"],
+            verify_commands=12345,  # type: ignore[arg-type]
+            verify_checker=_capture_checker,
+        )
+        self.assertTrue(res_int["ok"])
+        self.assertEqual(seen, [])
+        self.assertEqual(res_int["requiredImages"], [])
+        self.assertFalse(res_int["needsGit"])
+
+    def test_node_command_with_requires_git_emits_explicit_warning(self) -> None:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in (
+                "TEAMUP_DOCKER_VERIFY_IMAGE",
+                "TEAMUP_DOCKER_NODE_VERIFY_IMAGE",
+                "TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE",
+            )
+        }
+        node_git_cmds = [
+            {"name": "node_git", "argv": ["npm", "test"], "requiresGit": True},
+        ]
+        self.assertTrue(docker_verify.commands_have_node_git_requirement(node_git_cmds))
+        self.assertFalse(
+            docker_verify.commands_have_node_git_requirement([
+                {"name": "py_git", "argv": ["python", "-m", "unittest"], "requiresGit": True},
+                {"name": "node_plain", "argv": ["node", "-v"]},
+            ])
+        )
+        with patch.dict(os.environ, clean_env, clear=True):
+            # Even without verify_checker, Node + requiresGit=True emits explicit node_git_verify_unsupported warning.
+            res_no_chk = mcp_bridge.preflight_remote_card(
+                self.repo,
+                role="geminiweb",
+                paths=["src/clean.py"],
+                verify_commands=node_git_cmds,
+                verify_checker=None,
+            )
+            self.assertTrue(res_no_chk["ok"])
+            self.assertTrue(res_no_chk["needsGit"])
+            self.assertEqual(res_no_chk["requiredImages"], [docker_verify.DEFAULT_DOCKER_NODE_VERIFY_IMAGE])
+            warn_codes = [w["code"] for w in res_no_chk["warnings"]]
+            self.assertIn("node_git_verify_unsupported", warn_codes)
+            self.assertNotIn("requires_git_verify_image", warn_codes)
+
+            # Even when verify_checker reports node:22-slim present, warning is still surfaced.
+            res_with_chk = mcp_bridge.preflight_remote_card(
+                self.repo,
+                role="geminiweb",
+                paths=["src/clean.py"],
+                verify_commands=node_git_cmds,
+                verify_checker=lambda _cmds: {"ok": True, "reason": ""},
+            )
+            self.assertTrue(res_with_chk["ok"])
+            self.assertEqual([w["code"] for w in res_with_chk["warnings"]], ["node_git_verify_unsupported"])
 
 
 if __name__ == "__main__":

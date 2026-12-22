@@ -379,6 +379,26 @@ class TestStructuredScopeMismatchDiagnostics(unittest.TestCase):
         s_trunc = format_scope_mismatch_summary(["f1.py", "f2.py", "f3.py"], max_items=2)
         self.assertIn("f1.py, f2.py (+1)", s_trunc)
 
+    def test_format_scope_mismatch_summary_windows_backslash_paths(self) -> None:
+        # Windows backslash path in out_of_scope_paths matches slash-normalized detail path.
+        s_bs_path = format_scope_mismatch_summary(
+            [r"docs\a.md", r".\src\b.py"],
+            [
+                {"path": "docs/a.md", "changeKind": "line_ending_only", "stage": "verify"},
+                {"path": r"src\b.py", "changeKind": "untracked", "stage": "worker"},
+            ],
+        )
+        self.assertIn(r"docs\a.md[仅行尾CRLF/LF·验收阶段]", s_bs_path)
+        self.assertIn(r".\src\b.py[新增未追踪·Worker阶段]", s_bs_path)
+        self.assertIn("检测到仅行尾变化或验收命令期间产生的越界改动", s_bs_path)
+
+        # Forward-slash path in out_of_scope_paths matches Windows backslash detail path.
+        s_bs_detail = format_scope_mismatch_summary(
+            ["docs/a.md"],
+            [{"path": r"docs\a.md", "changeKind": "line_ending_only", "stage": "verify"}],
+        )
+        self.assertIn("docs/a.md[仅行尾CRLF/LF·验收阶段]", s_bs_detail)
+
     def test_commit_scoped_changes_tags_worker_vs_verify_stage_without_git(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             wt = Path(td)

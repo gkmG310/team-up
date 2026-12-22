@@ -206,13 +206,52 @@ def commands_need_git_binary(
     return False
 
 
+def commands_have_node_git_requirement(
+    commands: list[Any] | tuple[Any, ...] | None,
+    *,
+    timeout_default: int = 180,
+) -> bool:
+    """Return True if any Node verify command (`node`/`npm`/`npx`/...) explicitly sets `requiresGit=True`.
+
+    The default Node isolated verify image (`node:22-slim`) does not bundle `git`, so callers
+    can surface an explicit preflight warning instead of silently falling back to `node:22-slim`.
+    """
+    if not commands:
+        return False
+    from .runtime import parse_verify_command
+
+    for idx, raw in enumerate(commands):
+        if not (isinstance(raw, dict) and (raw.get("requiresGit") is True or raw.get("requires_git") is True)):
+            continue
+        try:
+            _, argv, _, _ = parse_verify_command(raw, idx=idx, timeout_default=timeout_default)
+        except ValueError:
+            continue
+        if not argv:
+            continue
+        exe_base = os.path.basename(argv[0].strip().replace("\\", "/")).lower()
+        container_exe = _CONTAINER_EXE_MAP.get(exe_base)
+        if container_exe in _NODE_CONTAINER_EXES:
+            return True
+    return False
+
+
 def select_docker_verify_image(
     container_exe: str,
     *,
     explicit_image: str | None = None,
     needs_git: bool = False,
 ) -> str:
-    """Select the validated Docker sandbox image for `container_exe`."""
+    """Select the validated Docker sandbox image for `container_exe`.
+
+    Contract:
+    - Node executables (`_NODE_CONTAINER_EXES`) always route to the Node image
+      (`DEFAULT_DOCKER_NODE_VERIFY_IMAGE`, `node:22-slim`, which does not bundle `git` by default),
+      even when `needs_git=True`. Preflight inspects `commands_have_node_git_requirement()` to
+      emit an explicit `node_git_verify_unsupported` warning.
+    - Python / `git` executables with `needs_git=True` (or `container_exe == "git"`) route to
+      `DEFAULT_DOCKER_PYTHON_GIT_VERIFY_IMAGE` (`teamup-python-git:3.12-slim`).
+    """
     if explicit_image is not None:
         raw = str(explicit_image).strip()
         if not _IMAGE_RE.fullmatch(raw) or ".." in raw:

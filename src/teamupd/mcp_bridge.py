@@ -35,6 +35,7 @@ from .context_budget import extract_first_line_conclusion
 from .docker_verify import (
     REMOTE_ISOLATED_VERIFY_ROLES,
     call_isolated_verify_checker,
+    commands_have_node_git_requirement,
     commands_need_git_binary,
     probe_docker_verify_for_commands,
     probe_docker_verify_runtime,
@@ -5857,6 +5858,7 @@ def preflight_remote_card(
             "blockers": [],
             "warnings": [],
             "requiredImages": [],
+            "needsGit": False,
         }
 
     root = Path(repo_path)
@@ -6005,8 +6007,20 @@ def preflight_remote_card(
                     "message": f"文件触发模糊脱敏拦截，geminiweb 无法读取: {rel_clean}",
                 })
 
-    cmds_list = list(verify_commands) if verify_commands else []
+    if verify_commands is None:
+        cmds_list: list[Any] = []
+    elif isinstance(verify_commands, str):
+        cmds_list = [verify_commands] if verify_commands.strip() else []
+    elif isinstance(verify_commands, (bytes, bytearray)):
+        decoded_cmd = verify_commands.decode("utf-8", errors="replace")
+        cmds_list = [decoded_cmd] if decoded_cmd.strip() else []
+    elif isinstance(verify_commands, Sequence):
+        cmds_list = list(verify_commands)
+    else:
+        cmds_list = []
+
     needs_git = commands_need_git_binary(cmds_list)
+    node_needs_git = commands_have_node_git_requirement(cmds_list)
     images: list[str] = []
     image_config_error = ""
     if cmds_list:
@@ -6014,6 +6028,13 @@ def preflight_remote_card(
             images = required_docker_verify_images(cmds_list)
         except ValueError as exc:
             image_config_error = str(exc)
+
+    if node_needs_git:
+        warnings.append({
+            "code": "node_git_verify_unsupported",
+            "images": images,
+            "message": "Node 验收命令标记了 requiresGit=True，但默认 Node 隔离镜像 (node:22-slim) 不含 git；如需在 Node 验收中使用 git，请配置含 git 的 TEAMUP_DOCKER_NODE_VERIFY_IMAGE 或拆分 git 验收命令",
+        })
 
     if image_config_error:
         blockers.append({
@@ -6032,7 +6053,7 @@ def preflight_remote_card(
                 "images": images,
                 "message": chk_reason or "隔离验证镜像不可用",
             })
-    elif needs_git:
+    elif needs_git and not node_needs_git:
         warnings.append({
             "code": "requires_git_verify_image",
             "images": images,
