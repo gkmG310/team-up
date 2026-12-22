@@ -366,15 +366,21 @@ def _test_outcome(raw: Mapping[str, Any]) -> tuple[str, str]:
     if raw.status != "exited":
         return "unverified", "test_process_" + raw.status
     counts = raw.counts
-    if counts is None or type(raw.exit_code) is not int:
-        return "unverified", "missing_framework_result"
-    if counts.failed or counts.errors or counts.unexpected:
-        return "failed", "test_run_failed"
-    if raw.exit_code != 0:
-        return "unverified", "test_process_incomplete"
-    if not counts.passed:
-        return "unverified", "no_passing_tests"
-    return "passed", ""
+    if counts is not None:
+        if counts.failed or counts.errors or counts.unexpected:
+            return "failed", "test_run_failed"
+        if raw.exit_code == 5 and raw.argv[3] in ("pytest", "unittest") and not counts.passed:
+            return "unverified", "no_passing_tests"
+        if raw.exit_code != 0:
+            return "failed", "test_command_failed"
+        if not counts.passed:
+            return "unverified", "no_passing_tests"
+        return "passed", ""
+    if raw.receipt_state == "interrupted" and raw.exit_code in (0, 2):
+        return "unverified", "test_process_interrupted"
+    if type(raw.exit_code) is int and raw.exit_code != 0:
+        return "failed", "test_command_failed"
+    return "unverified", "missing_framework_result"
 
 
 def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
@@ -416,8 +422,11 @@ def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
         exp_raw = raw["level"]
         if isinstance(exp_raw, str) and exp_raw.strip().upper() in _VALID_CHECK_LEVELS:
             exp_lvl = exp_raw.strip().upper()
-            # Never trust self-reported level to elevate auto-classified level.
-            if _LEVEL_RANK[exp_lvl] < _LEVEL_RANK[auto_level]:
+            # Never trust self-reported level to elevate auto-classified level,
+            # and never allow non-L1 checks to relabel themselves as L1.
+            if _LEVEL_RANK[exp_lvl] < _LEVEL_RANK[auto_level] and not (
+                exp_lvl == "L1" and auto_level != "L1"
+            ):
                 level = exp_lvl
         else:
             invalid_level_reason = f"invalid_explicit_level:{exp_raw!r}"
@@ -484,6 +493,7 @@ def evaluate_evidence_ladder(
             "details": {
                 "tiers": dict(tiers),
                 "failedChecks": [],
+                "testResults": [],
             },
         }
 

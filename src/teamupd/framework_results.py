@@ -27,28 +27,61 @@ class _Counts(NamedTuple):
 
 class _UnittestResult(unittest.TextTestResult):
     successes = 0
+    _current_test = None
+    _passed = False
+    _disqualified = False
 
     def startTest(self, test):
+        self._current_test = test
         self._passed = False
+        self._disqualified = False
         super().startTest(test)
 
     def addSuccess(self, test):
         super().addSuccess(test)
-        self._passed = True
+        if not self._disqualified:
+            self._passed = True
 
     def addSubTest(self, test, subtest, err):
         super().addSubTest(test, subtest, err)
         if err is None:
-            self._passed = True
+            if not self._disqualified:
+                self._passed = True
+        elif not issubclass(err[0], unittest.SkipTest):
+            self._disqualified = True
+            self._passed = False
+
+    def addSkip(self, test, reason):
+        if test is self._current_test:
+            self._disqualified = True
+            self._passed = False
+        super().addSkip(test, reason)
+
+    def addFailure(self, test, err):
+        self._disqualified = True
+        self._passed = False
+        super().addFailure(test, err)
+
+    def addError(self, test, err):
+        self._disqualified = True
+        self._passed = False
+        super().addError(test, err)
 
     def addExpectedFailure(self, test, err):
+        self._disqualified = True
         self._passed = False
         super().addExpectedFailure(test, err)
 
+    def addUnexpectedSuccess(self, test):
+        self._disqualified = True
+        self._passed = False
+        super().addUnexpectedSuccess(test)
+
     def stopTest(self, test):
         # One method may report N successful subtests and then addSuccess.
-        if self._passed:
+        if self._passed and not self._disqualified:
             self.successes += 1
+        self._current_test = None
         super().stopTest(test)
 
 
@@ -56,15 +89,17 @@ class _Runner(unittest.TextTestRunner):
     resultclass = _UnittestResult
 
 
-def _unittest(args: list[str]) -> tuple[int, _Counts]:
+def _unittest(args: list[str]) -> tuple[int, _Counts | None, str]:
     program = unittest.main(module=None, argv=["unittest", *args], testRunner=_Runner, exit=False)
     r = program.result
     if r.shouldStop and r.wasSuccessful():
-        raise SystemExit(2)
-    return int(not r.wasSuccessful()), _Counts(
+        return 2, None, "interrupted"
+    code = int(not r.wasSuccessful())
+    counts = _Counts(
         r.successes, len(r.failures), len(r.errors),
         len(r.skipped) + len(r.expectedFailures), len(r.unexpectedSuccesses),
     )
+    return code, counts, "completed"
 
 
 class _PytestEvents:
@@ -78,6 +113,9 @@ class _PytestEvents:
 
     def pytest_keyboard_interrupt(self, excinfo):
         self.interrupted = True
+
+    def pytest_internalerror(self, excrepr, excinfo=None):
+        self.errors += 1
 
     def pytest_collectreport(self, report):
         if report.failed:
@@ -99,7 +137,8 @@ class _PytestEvents:
             self.skipped += 1
         elif report.when == "call" and report.passed:
             if hasattr(report, "wasxfail"):
-                self.unexpected += 1
+                if not sub:
+                    self.unexpected += 1
             elif sub:
                 self.subtests[report.nodeid] = True
             elif self.subtests.get(report.nodeid, True):
@@ -113,24 +152,40 @@ class _PytestEvents:
             self.errors += 1
 
 
-def _pytest(args: list[str]) -> tuple[int, _Counts]:
+def _pytest(args: list[str]) -> tuple[int, _Counts | None, str]:
     import pytest
 
     events = _PytestEvents()
     code = int(pytest.main(args, plugins=[events]))
-    if not events.finished or events.interrupted:
-        raise SystemExit(code)
-    return code, _Counts(events.passed, events.failed, events.errors, events.skipped, events.unexpected)
+    has_failures = bool(events.failed or events.errors or events.unexpected)
+    if not events.finished or (events.interrupted and not has_failures):
+        return code, None, "interrupted"
+    counts = _Counts(events.passed, events.failed, events.errors, events.skipped, events.unexpected)
+    return code, counts, "completed"
 
 
 def _main() -> int:
     # Remove the private channel from the framework's CLI before loading tests.
     _, destination, nonce, framework, *args = sys.argv
     sys.argv[:] = [framework, *args]
-    sys.path[0] = os.getcwd()
-    code, counts = {"unittest": _unittest, "pytest": _pytest}[framework](args)
-    with open(destination, "xb") as out:
-        out.write(json.dumps([nonce, framework, code, counts]).encode("ascii"))
+    script_dir = Path(__file__).resolve().parent
+    cwd = os.getcwd()
+    if (
+        not sys.flags.safe_path
+        and sys.path
+        and sys.path[0]
+        and Path(sys.path[0]).resolve() == script_dir
+    ):
+        sys.path[0] = cwd
+    elif cwd not in sys.path:
+        sys.path.insert(0, cwd)
+    code, counts, receipt_state = {"unittest": _unittest, "pytest": _pytest}[framework](args)
+    if receipt_state == "completed" and counts is not None:
+        with open(destination, "xb") as out:
+            out.write(json.dumps([nonce, framework, code, counts]).encode("ascii"))
+    elif receipt_state == "interrupted":
+        with open(destination, "xb") as out:
+            out.write(json.dumps([nonce, framework, code, "interrupted"]).encode("ascii"))
     return code
 
 
@@ -143,6 +198,7 @@ class _FrameworkCheck(Mapping[str, Any]):
     counts: _Counts | None
     stdout: str = field(repr=False)
     stderr: str = field(repr=False)
+    receipt_state: str = "missing"
 
     def __iter__(self) -> Iterator[str]:
         return iter(("argv", "name", "exitCode", "stdout", "stderr"))
@@ -160,26 +216,34 @@ class _FrameworkCheck(Mapping[str, Any]):
         raise KeyError(key)
 
 
-def _read_counts(path: Path, nonce: str, framework: str, exit_code: int) -> _Counts | None:
+def _read_receipt(path: Path, nonce: str, framework: str, exit_code: int) -> tuple[str, _Counts | None]:
     import stat
 
     try:
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_size > 1024
                 or getattr(info, "st_file_attributes", 0) & 0x400):
-            return None
+            return "missing", None
         with path.open("rb") as f:
             payload = json.loads(f.read(1025).decode("ascii"))
         if not isinstance(payload, list) or len(payload) != 4:
-            return None
-        token, name, code, counts = payload
-        if (token != nonce or name != framework or type(code) is not int or code != exit_code
-                or not isinstance(counts, list) or len(counts) != len(_Counts._fields)
-                or not all(type(n) is int and n >= 0 for n in counts)):
-            return None
-        return _Counts(*counts)
+            return "missing", None
+        token, name, code, body = payload
+        if token != nonce or name != framework or type(code) is not int or code != exit_code:
+            return "missing", None
+        if body == "interrupted":
+            return "interrupted", None
+        if (not isinstance(body, list) or len(body) != len(_Counts._fields)
+                or not all(type(n) is int and n >= 0 for n in body)):
+            return "missing", None
+        return "completed", _Counts(*body)
     except (OSError, ValueError, RecursionError):
-        return None
+        return "missing", None
+
+
+def _read_counts(path: Path, nonce: str, framework: str, exit_code: int) -> _Counts | None:
+    _, counts = _read_receipt(path, nonce, framework, exit_code)
+    return counts
 
 
 def run_python_test_check(
@@ -193,7 +257,9 @@ def run_python_test_check(
     """
     from trisession.headless_job import run_headless_process
 
-    if framework not in ("pytest", "unittest") or not isinstance(args, (tuple, list)):
+    if framework not in ("pytest", "unittest") or not (
+        isinstance(args, Sequence) and not isinstance(args, (str, bytes, bytearray))
+    ):
         raise ValueError("unsupported_test_command")
     argv = (sys.executable, "-B", "-m", framework, *args)
     if not all(isinstance(a, str) and a.strip() and "\x00" not in a for a in argv):
@@ -207,11 +273,15 @@ def run_python_test_check(
             [sys.executable, "-B", str(Path(__file__).resolve()), str(path), nonce, *argv[3:]],
             Path(cwd).resolve(strict=True), timeout=timeout, env=child_env,
         )
+        receipt_state = "missing"
         counts = None
         if proc.status == "exited" and type(proc.exit_code) is int:
-            counts = _read_counts(path, nonce, framework, proc.exit_code)
-        return _FrameworkCheck(argv, proc.status, proc.exit_code, counts,
-                               proc.stdout.decode("utf8", "replace"), proc.stderr.decode("utf8", "replace"))
+            receipt_state, counts = _read_receipt(path, nonce, framework, proc.exit_code)
+        return _FrameworkCheck(
+            argv, proc.status, proc.exit_code, counts,
+            proc.stdout.decode("utf8", "replace"), proc.stderr.decode("utf8", "replace"),
+            receipt_state=receipt_state,
+        )
 
 
 if __name__ == "__main__":

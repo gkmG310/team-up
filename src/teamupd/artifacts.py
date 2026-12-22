@@ -565,6 +565,7 @@ def evaluate_artifact_evidence(
                 "details": {
                     "tiers": dict(tiers),
                     "failedChecks": list(legacy_failed),
+                    "testResults": [],
                 },
                 "gate": gate,
             }

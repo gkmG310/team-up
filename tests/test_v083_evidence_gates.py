@@ -2033,6 +2033,254 @@ def test_skip(i): pass
         large = "import pytest\ndef test_a(): pass\n" + skip.replace("range(80)", "range(8000)")
         self.outcome(self.run_case("pytest", large, ["-qq"]), "passed")
 
+    def test_p1_1_unittest_subtest_disqualification_and_partial_skip(self):
+        # Passing subTest followed by parent skipTest in body or tearDown -> unverified (L1).
+        for src in (
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_body_skip(self):\n"
+            "        with self.subTest(i=0):\n"
+            "            self.assertTrue(True)\n"
+            "        self.skipTest('parent skipped in body')\n",
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def tearDown(self):\n"
+            "        self.skipTest('parent skipped in tearDown')\n"
+            "    def test_teardown_skip(self):\n"
+            "        with self.subTest(i=0):\n"
+            "            self.assertTrue(True)\n",
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    @unittest.expectedFailure\n"
+            "    def test_xfail_teardown_skip(self):\n"
+            "        with self.subTest(i=0):\n"
+            "            self.assertTrue(True)\n"
+            "        self.fail('expected')\n",
+        ):
+            rec = self.run_case("unittest", src)
+            self.assertIsNotNone(rec.counts)
+            self.assertEqual(rec.counts.passed, 0, msg=f"rec={rec}")
+            self.outcome(rec, "unverified")
+
+        # subTest(0) fail + subTest(1) pass -> failed with counts.passed == 0.
+        rec_fail_then_pass = self.run_case(
+            "unittest",
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_mixed_fail(self):\n"
+            "        with self.subTest(i=0):\n"
+            "            self.fail('boom')\n"
+            "        with self.subTest(i=1):\n"
+            "            self.assertTrue(True)\n",
+        )
+        self.assertIsNotNone(rec_fail_then_pass.counts)
+        self.assertEqual(rec_fail_then_pass.counts.passed, 0, msg=f"rec={rec_fail_then_pass}")
+        self.outcome(rec_fail_then_pass, "failed")
+
+        # subTest(0) pass + subTest(1) skip -> passed (L2).
+        rec_pass_and_skip = self.run_case(
+            "unittest",
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_pass_and_skip_sub(self):\n"
+            "        with self.subTest(i=0):\n"
+            "            self.assertTrue(True)\n"
+            "        with self.subTest(i=1):\n"
+            "            self.skipTest('sub skipped')\n",
+        )
+        self.assertIsNotNone(rec_pass_and_skip.counts)
+        self.assertEqual(rec_pass_and_skip.counts.passed, 1, msg=f"rec={rec_pass_and_skip}")
+        self.outcome(rec_pass_and_skip, "passed")
+
+    def test_p1_2_tristate_failed_vs_unverified_errors_and_interrupts(self):
+        import os
+
+        # unittest shouldStop while wasSuccessful() -> unverified.
+        rec_ut_stop = self.run_case(
+            "unittest",
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def run(self, result=None):\n"
+            "        if result is not None:\n"
+            "            result.stop()\n"
+            "        return super().run(result)\n"
+            "    def test_a(self):\n"
+            "        pass\n",
+        )
+        self.outcome(rec_ut_stop, "unverified")
+
+        # unittest os._exit(1) -> failed, os._exit(0) -> unverified.
+        self.outcome(
+            self.run_case("unittest", "import os, unittest\nclass T(unittest.TestCase):\n    def test_a(self): os._exit(1)\n"),
+            "failed",
+        )
+        self.outcome(
+            self.run_case("unittest", "import os, unittest\nclass T(unittest.TestCase):\n    def test_a(self): os._exit(0)\n"),
+            "unverified",
+        )
+
+        # unittest invalid CLI flag -> failed.
+        self.outcome(
+            self.run_case("unittest", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n", ["--bad-flag"]),
+            "failed",
+        )
+
+        if importlib.util.find_spec("pytest") is None:
+            self.skipTest("pytest is not installed in this environment")
+
+        # pytest collection ImportError / SyntaxError, os._exit(1), pytest.exit(returncode=1), invalid flag -> failed.
+        for src, flags in (
+            ("import nonexistent_pkg_xyz_999\ndef test_a(): pass\n", []),
+            ("def test_a(:\n    pass\n", []),
+            ("import os\ndef test_a(): os._exit(1)\n", []),
+            ("import pytest\ndef test_a(): pytest.exit('stop', returncode=1)\n", []),
+            ("def test_a(): pass\n", ["--bad-flag"]),
+        ):
+            self.outcome(self.run_case("pytest", src, flags), "failed")
+
+        # pytest.exit(returncode=0) and os._exit(0) -> unverified.
+        for src in (
+            "import pytest\ndef test_a(): pass\ndef test_b(): pytest.exit('stop', returncode=0)\n",
+            "import os\ndef test_a(): os._exit(0)\n",
+        ):
+            self.outcome(self.run_case("pytest", src), "unverified")
+
+        # conftest.py SyntaxError and conftest.py pytest_sessionfinish forcing session.exitstatus = 1 -> failed.
+        env = {
+            **os.environ,
+            "COLUMNS": "80",
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "PYTEST_ADDOPTS": "",
+            "PYTHONPATH": "",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "conftest.py").write_text("def broken(:\n    pass\n", encoding="utf8")
+            (root / "test_sample.py").write_text("def test_a(): pass\n", encoding="utf8")
+            rec_cf_syn = run_python_test_check("pytest", ["test_sample.py"], cwd=root, env=env, timeout=30)
+            self.outcome(rec_cf_syn, "failed")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "conftest.py").write_text(
+                "def pytest_sessionfinish(session, exitstatus):\n"
+                "    session.exitstatus = 1\n",
+                encoding="utf8",
+            )
+            (root / "test_sample.py").write_text("def test_a(): pass\n", encoding="utf8")
+            rec_cf_exit = run_python_test_check("pytest", ["test_sample.py"], cwd=root, env=env, timeout=30)
+            self.outcome(rec_cf_exit, "failed")
+
+    @unittest.skipUnless(importlib.util.find_spec("pytest"), "pytest not installed")
+    def test_p1_3_pytest9_subtests_inside_xfail(self):
+        import pytest
+
+        if int(pytest.__version__.split(".")[0]) < 9:
+            self.skipTest("requires pytest's native subtests")
+        src = (
+            "import pytest\n\n"
+            "def test_real_pass():\n"
+            "    assert True\n\n"
+            "@pytest.mark.xfail\n"
+            "def test_xfail_with_subtest(subtests):\n"
+            "    with subtests.test(i=0):\n"
+            "        assert True\n"
+            "    assert False\n"
+        )
+        rec = self.run_case("pytest", src)
+        self.assertIsNotNone(rec.counts)
+        self.assertEqual(rec.counts.unexpected, 0, msg=f"rec={rec}")
+        self.assertEqual(rec.counts.passed, 1, msg=f"rec={rec}")
+        self.outcome(rec, "passed")
+
+    def test_p1_4_pythonsafepath_preserves_pythonpath(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lib_dir = root / "ext_lib"
+            lib_dir.mkdir()
+            (lib_dir / "helper_mod_p14.py").write_text("VALUE = 42\n", encoding="utf8")
+            (root / "test_ut_p14.py").write_text(
+                "import unittest\n"
+                "import helper_mod_p14\n\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_val(self):\n"
+                "        self.assertEqual(helper_mod_p14.VALUE, 42)\n",
+                encoding="utf8",
+            )
+            (root / "test_pt_p14.py").write_text(
+                "import helper_mod_p14\n\n"
+                "def test_val():\n"
+                "    assert helper_mod_p14.VALUE == 42\n",
+                encoding="utf8",
+            )
+            env = {
+                **os.environ,
+                "PYTHONSAFEPATH": "1",
+                "PYTHONPATH": str(lib_dir),
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                "PYTEST_ADDOPTS": "",
+            }
+            rec_ut = run_python_test_check("unittest", ["test_ut_p14"], cwd=root, env=env, timeout=30)
+            self.outcome(rec_ut, "passed")
+            if importlib.util.find_spec("pytest") is not None:
+                rec_pt = run_python_test_check("pytest", ["test_pt_p14.py"], cwd=root, env=env, timeout=30)
+                self.outcome(rec_pt, "passed")
+
+    def test_p2_1_early_return_details_include_test_results(self):
+        res_bad = evaluate_evidence_ladder(checks="not-a-sequence")  # type: ignore[arg-type]
+        self.assertEqual(res_bad["level"], "L0")
+        self.assertEqual(res_bad["details"]["testResults"], [])
+
+        res_legacy = evaluate_artifact_evidence(
+            checks=[{"kind": "readback_confirmed", "ok": True}],
+            required_level="L1",
+        )
+        self.assertEqual(res_legacy["level"], "L0")
+        self.assertEqual(res_legacy["details"]["testResults"], [])
+
+    def test_p2_2_no_non_l1_relabel_to_l1(self):
+        real_l2 = self.run_case(
+            "unittest",
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+        )
+        # docker (L3) trying to relabel as L1 + real L2 must stay L0 (cannot light L1).
+        res_docker = evaluate_artifact_evidence(
+            checks=[
+                {"name": "docker_run", "argv": ["docker", "run", "alpine"], "level": "L1", "exitCode": 0},
+                real_l2,
+            ],
+            required_level="L2",
+        )
+        self.assertEqual(res_docker["level"], "L0", msg=f"res={res_docker}")
+        self.assertFalse(res_docker["tiers"]["L1"])
+        self.assertFalse(res_docker["gate"]["passed"])
+
+        # pytest (L2) trying to relabel as L1 produces only L2 unverified blocker (no L1 blocker).
+        res_pytest = evaluate_artifact_evidence(
+            checks=[
+                self.baseline,
+                {"name": "pytest", "argv": ["pytest", "-q"], "level": "L1", "exitCode": 0},
+            ],
+            required_level="L2",
+        )
+        self.assertEqual(res_pytest["level"], "L1", msg=f"res={res_pytest}")
+        self.assertFalse(any("L1 静态/编译检查未通过" in b for b in res_pytest["blockers"]), msg=f"res={res_pytest}")
+        self.assertTrue(any("L2 没法确认" in b for b in res_pytest["blockers"]), msg=f"res={res_pytest}")
+
+    def test_p2_3_run_python_test_check_accepts_custom_sequence(self):
+        from collections import UserList
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "test_seq.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+                encoding="utf8",
+            )
+            rec = run_python_test_check("unittest", UserList(["test_seq"]), cwd=root, timeout=30)
+            self.outcome(rec, "passed")
+
 
 if __name__ == "__main__":
     unittest.main()
