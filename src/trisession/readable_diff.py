@@ -324,7 +324,7 @@ def _scan_balanced_container(text: str, start: int) -> tuple[int | None, int, bo
     return None, len(stack), False
 
 
-def _is_kv_key_context(text: str, quote_start: int) -> bool:
+def _is_kv_key_context(text: str, quote_start: int, *, suffix: str = "") -> bool:
     """O(1) backward check: return False only after a comparison/value operator (not a KV key)."""
     j = quote_start - 1
     while j >= 0 and text[j] in (" ", "\t"):
@@ -362,10 +362,16 @@ def _is_kv_key_context(text: str, quote_start: int) -> bool:
             if kstart >= 0 and text[kstart : p + 1] == kw:
                 if kstart == 0 or not (text[kstart - 1].isalnum() or text[kstart - 1] == "_"):
                     return False
+    if suffix in _CODE_SUFFIXES and suffix != ".json" and ch == "e":
+        # In non-JSON code files, `case 'token_delta':` is a switch label, not a JSON KV key.
+        kstart = p - 3
+        if kstart >= 0 and text[kstart : p + 1] == "case":
+            if kstart == 0 or not (text[kstart - 1].isalnum() or text[kstart - 1] == "_"):
+                return False
     return True
 
 
-def _redact_json_kv_line_ex(text: str) -> tuple[str, bool, int]:
+def _redact_json_kv_line_ex(text: str, *, suffix: str = "") -> tuple[str, bool, int]:
     ambiguous = False
     unclosed_depth = 0
     parts: list[str] = []
@@ -390,7 +396,7 @@ def _redact_json_kv_line_ex(text: str) -> tuple[str, bool, int]:
 
         raw_key = text[i : key_end + 1]
         sep_m = _COLON_SEP_RE.match(text, key_end + 1)
-        if sep_m is None or not _is_kv_key_context(text, i):
+        if sep_m is None or not _is_kv_key_context(text, i, suffix=suffix):
             inner = raw_key[1:-1]
             if ":" in inner and ('"' in inner or "'" in inner):
                 # Inspect JSON/dict text embedded inside an outer string literal (e.g. CFG = '{...}').
@@ -476,7 +482,7 @@ def _redact_line_checked_ex(text: str, *, suffix: str = "") -> tuple[str, bool, 
         out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", out)
     out = _URL_QUERY_SECRET_RE.sub(rf"\1{_REDACTED}", out)
     if '"' in out or "'" in out:
-        out, json_ambig, unclosed_depth = _redact_json_kv_line_ex(out)
+        out, json_ambig, unclosed_depth = _redact_json_kv_line_ex(out, suffix=suffix)
     else:
         json_ambig, unclosed_depth = False, 0
     out = _AUTH_HEADER_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
@@ -763,6 +769,11 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                 continue
 
         yaml_m = _YAML_KV_RE.match(line)
+        if yaml_m:
+            prefix, raw_key, sep, rhs = yaml_m.groups()
+            raw_key_strip = raw_key.strip()
+            if suffix in _CODE_SUFFIXES and suffix != ".json" and re.match(r"^case[ \t]+", raw_key_strip):
+                yaml_m = None
         if yaml_m:
             prefix, raw_key, sep, rhs = yaml_m.groups()
             raw_key_strip = raw_key.strip()

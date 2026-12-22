@@ -615,6 +615,31 @@ class ReadableDiffTest(unittest.TestCase):
             self.assertNotIn("review_canary_123", n_out, f"leaked in nested .py: {nested_bad!r}")
             self.assertTrue(n_amb, f"expected ambiguous in nested .py: {nested_bad!r}")
 
+        # TS/JS switch-case labels MUST NOT trigger ambiguous_redaction_denied or YAML block mode.
+        ts_case1 = "case 'token_delta': {\n  x = 1;\n}\n"
+        c1_out, c1_amb = readable_diff._redact_document_checked(ts_case1, suffix=".ts")
+        self.assertFalse(c1_amb)
+        self.assertEqual(c1_out, ts_case1)
+
+        ts_case2 = "case 'invalid_credentials':\n  return null;\n"
+        c2_out, c2_amb = readable_diff._redact_document_checked(ts_case2, suffix=".ts")
+        self.assertFalse(c2_amb)
+        self.assertEqual(c2_out, ts_case2)
+
+        ts_case_secret = "case 'token_delta': { const api_key = \"REAL_SECRET_123\"; }\n"
+        cs_out, cs_amb = readable_diff._redact_document_checked(ts_case_secret, suffix=".ts")
+        self.assertFalse(cs_amb)
+        self.assertNotIn("REAL_SECRET_123", cs_out)
+        self.assertIn("[SECRET_REDACTED]", cs_out)
+
+        # JSON / YAML MUST still redact sensitive values.
+        j_out, _ = readable_diff._redact_document_checked('{"case": "ok", "token_delta": "REAL_SECRET_123"}', suffix=".json")
+        self.assertNotIn("REAL_SECRET_123", j_out)
+        self.assertIn("[SECRET_REDACTED]", j_out)
+        y_out, _ = readable_diff._redact_document_checked("case_token: REAL_SECRET_123\n", suffix=".yaml")
+        self.assertNotIn("REAL_SECRET_123", y_out)
+        self.assertIn("[SECRET_REDACTED]", y_out)
+
 
 if __name__ == "__main__":
     unittest.main()
