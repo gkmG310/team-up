@@ -316,6 +316,43 @@ class DockerMultiRuntimeTests(unittest.TestCase):
             )
             probe_mock.assert_called_once()
 
+    def test_r5c_call_isolated_verify_checker_mock_side_effect_signature(self) -> None:
+        class _DummyRuntime:
+            def is_isolated_verify_ready(self, commands=None) -> tuple[bool, str]:
+                return False, "unpatched"
+
+        rt = _DummyRuntime()
+        zero_calls: list[int] = []
+
+        def zero_arg_fn() -> tuple[bool, str]:
+            zero_calls.append(1)
+            return True, ""
+
+        with mock.patch.object(rt, "is_isolated_verify_ready", side_effect=zero_arg_fn) as m_zero:
+            res_zero = docker_verify.call_isolated_verify_checker(
+                rt.is_isolated_verify_ready,
+                [{"argv": ["python", "-V"]}],
+            )
+        self.assertEqual(res_zero, (True, ""))
+        self.assertEqual(len(zero_calls), 1)
+        m_zero.assert_called_once_with()
+
+        seen_cmds: list[object] = []
+
+        def cmds_fn(commands=None) -> tuple[bool, str]:
+            seen_cmds.append(commands)
+            return True, "ok"
+
+        sample_cmds = [{"argv": ["node", "--check", "a.js"]}]
+        with mock.patch.object(rt, "is_isolated_verify_ready", side_effect=cmds_fn) as m_cmds:
+            res_cmds = docker_verify.call_isolated_verify_checker(
+                rt.is_isolated_verify_ready,
+                sample_cmds,
+            )
+        self.assertEqual(res_cmds, (True, "ok"))
+        self.assertEqual(seen_cmds, [sample_cmds])
+        m_cmds.assert_called_once_with(sample_cmds)
+
     def test_p2_2_dag_blocked_js_card_not_probed_when_py_card_ready(self) -> None:
         from teamupd.runtime import LocalWorktreeRuntime
         from test_v083_remote_policy_routing import RemotePolicyRoutingTests

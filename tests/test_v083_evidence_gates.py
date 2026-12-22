@@ -1154,6 +1154,52 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertEqual(out_jest["level"], "L2", msg=f"jest_out={jest_out!r} out={out_jest}")
             self.assertTrue(out_jest["gate"]["passed"])
 
+    def test_r5c_non_last_line_collected_items_header_and_collect_only(self) -> None:
+        l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
+        # Default pytest output with leading 'collected 2 items / 1 deselected / 1 selected'
+        # + trailing passing summary (plain and with --color=yes ANSI) must pass L2.
+        passing_outputs = [
+            (
+                "============================= test session starts =============================\n"
+                "collected 2 items / 1 deselected / 1 selected\n\n"
+                "test_sample.py .                                                         [100%]\n\n"
+                "=== 1 passed, 1 deselected in 0.02s ===\n"
+            ),
+            (
+                "\x1b[1m============================= test session starts =============================\x1b[0m\n"
+                "\x1b[1mcollected 2 items / 1 deselected / 1 selected\x1b[0m\n\n"
+                "test_sample.py \x1b[32m.\x1b[0m                                                         \x1b[32m[100%]\x1b[0m\n\n"
+                "\x1b[32m\x1b[1m=== 1 passed, 1 deselected in 0.02s ===\x1b[0m\n"
+            ),
+        ]
+        for stdout in passing_outputs:
+            rec = {"name": "pytest", "argv": ["pytest", "-k", "yes", "--color=yes"], "exitCode": 0, "stdout": stdout}
+            out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+            self.assertEqual(out["level"], "L2", msg=f"stdout={stdout!r} out={out}")
+            self.assertTrue(out["gate"]["passed"], msg=f"stdout={stdout!r} out={out}")
+
+        # '1 test collected, 1 warning in 0.01s' anywhere in a stream still fails L2.
+        rec_mid_collect_only = {
+            "name": "pytest",
+            "argv": ["pytest", "-q"],
+            "exitCode": 0,
+            "stdout": "1 test collected, 1 warning in 0.01s\ntrailing info\n",
+        }
+        out_mid = evaluate_artifact_evidence(checks=[l1, rec_mid_collect_only], required_level="L2")
+        self.assertEqual(out_mid["level"], "L1", msg=f"out={out_mid}")
+        self.assertFalse(out_mid["gate"]["passed"])
+
+        # Trailing 'collected 2 items' still fails L2.
+        rec_trailing_collected = {
+            "name": "pytest",
+            "argv": ["pytest"],
+            "exitCode": 0,
+            "stdout": "test_a.py::test_one\ncollected 2 items\n",
+        }
+        out_trailing = evaluate_artifact_evidence(checks=[l1, rec_trailing_collected], required_level="L2")
+        self.assertEqual(out_trailing["level"], "L1", msg=f"out={out_trailing}")
+        self.assertFalse(out_trailing["gate"]["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

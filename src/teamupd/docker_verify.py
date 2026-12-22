@@ -262,8 +262,14 @@ def call_isolated_verify_checker(
 ) -> tuple[bool, str]:
     """Invoke a runtime isolated-verify readiness checker without masking internal TypeError."""
     if callable(checker):
+        se = getattr(checker, "side_effect", None)
+        sig_target = (
+            se
+            if callable(se) and not isinstance(se, type) and not isinstance(se, BaseException)
+            else checker
+        )
         try:
-            sig = inspect.signature(checker)
+            sig = inspect.signature(sig_target)
         except (TypeError, ValueError):
             return False, "isolated_probe_error: uninspectable_checker"
         params = sig.parameters

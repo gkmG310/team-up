@@ -87,6 +87,9 @@ _ZERO_TESTS_OUTPUT_RE = re.compile(
 _COLLECTION_OR_DESELECTED_RE = re.compile(
     r"(?i)\b\d+(?:/\d+)?\s+tests?\s+collected\b|\bcollected\s+\d+\s+items?\b|\b\d+\s+deselected\b"
 )
+_COLLECT_ONLY_TESTS_LINE_RE = re.compile(
+    r"(?i)^=*\s*\d+(?:/\d+)?\s+tests?\s+collected(?:\s*\([^)]*\))?(?:,\s*\d+\s+warnings?)*(?:\s+in\s+[\d.]+s)?\s*=*$"
+)
 _FINAL_COLLECT_ONLY_LINE_RE = re.compile(
     r"(?i)^=*\s*(?:\d+(?:/\d+)?\s+tests?\s+collected(?:\s*\([^)]*\))?(?:,\s*\d+\s+warnings?)*(?:\s+in\s+[\d.]+s)?|collected\s+\d+\s+items?(?:\s*/\s*\d+\s+(?:deselected|selected))*(?:,\s*\d+\s+warnings?)*(?:\s+in\s+[\d.]+s)?)\s*=*$"
 )
@@ -165,7 +168,7 @@ def _has_zero_tests_output(
             continue
         stream_lines_list.append(s_lines)
         if _FINAL_COLLECT_ONLY_LINE_RE.match(s_lines[-1]) or any(
-            _FINAL_COLLECT_ONLY_LINE_RE.match(ln) for ln in s_lines
+            _COLLECT_ONLY_TESTS_LINE_RE.match(ln) for ln in s_lines
         ):
             return True
 

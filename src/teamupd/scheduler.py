@@ -3490,6 +3490,23 @@ class DispatchScheduler:
                 self._review_locks[task_ref] = lk
             return lk
 
+    def _is_run_terminal_or_inactive(self, task_ref: str) -> bool:
+        try:
+            with self.store._read() as conn:
+                row = conn.execute(
+                    "SELECT status, archived, deleted FROM runs WHERE task_ref = ?",
+                    (task_ref,),
+                ).fetchone()
+            if row is None:
+                return True
+            return (
+                bool(row["archived"])
+                or bool(row["deleted"])
+                or row["status"] in ("accepted", "cancelled")
+            )
+        except Exception:
+            return False
+
     def run_review_for_task(
         self,
         ref: str,
@@ -3547,6 +3564,9 @@ class DispatchScheduler:
                     raise StoreError("project_not_found", f"项目不存在: {detail['projectId']}", status=404)
                 repo_path = Path(proj["workspace_path"])
                 clis = self.clis()
+                def _review_cancel_check() -> bool:
+                    return self._stop.is_set() or self._is_run_terminal_or_inactive(task_ref)
+
                 try:
                     review_res = self._review_runner(
                         detail,
@@ -3555,7 +3575,7 @@ class DispatchScheduler:
                         mode=mode,
                         triggered_by=triggered_by,
                         timeout_seconds=timeout_seconds,
-                        cancel_check=self._stop.is_set,
+                        cancel_check=_review_cancel_check,
                         contract_verifier=self._advisor_contract_verifier,
                     )
                 except ValueError as exc:
@@ -3566,6 +3586,12 @@ class DispatchScheduler:
                         raise StoreError("review_no_committed_changes", "当前任务尚无已提交的代码改动可供审查", status=409) from exc
                     raise StoreError("review_failed", redact_secrets_only(code)[:240], status=500) from exc
 
+                if self._is_run_terminal_or_inactive(task_ref):
+                    raise StoreError(
+                        "run_already_terminal",
+                        "已验收或已取消的任务不可写入新的审查结果",
+                        status=409,
+                    )
                 updated_detail = self.store.save_run_review_result(
                     task_ref,
                     review_res,
@@ -3947,6 +3973,11 @@ class DispatchScheduler:
                                 self.wake()
                             self._sync_keep_awake_from_state()
                             return
+                        if (
+                            exc.code in ("run_already_terminal", "task_archived", "task_not_found")
+                            or self._is_run_terminal_or_inactive(task_ref)
+                        ):
+                            return
                         if _turbo_dispatch_fenced():
                             return
                         try:
@@ -3961,7 +3992,7 @@ class DispatchScheduler:
                             pass
                         return
                     except Exception as exc:
-                        if _turbo_dispatch_fenced():
+                        if _turbo_dispatch_fenced() or self._is_run_terminal_or_inactive(task_ref):
                             return
                         try:
                             self.store.emit_event(
@@ -3987,7 +4018,7 @@ class DispatchScheduler:
                         if any_configured
                         else "未配置可用的只读评审端（Codex 或 Antigravity），已暂停 turbo 自动合入，请人工复核或配置评审端。"
                     )
-                    if _turbo_dispatch_fenced():
+                    if _turbo_dispatch_fenced() or self._is_run_terminal_or_inactive(task_ref):
                         return
                     try:
                         self.store.emit_event(
@@ -4010,7 +4041,7 @@ class DispatchScheduler:
                 expected_fingerprint=expected_fp,
             )
         except Exception as exc:
-            if _turbo_dispatch_fenced():
+            if _turbo_dispatch_fenced() or self._is_run_terminal_or_inactive(task_ref):
                 return
             try:
                 self.store.emit_event(
