@@ -12,6 +12,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -60,6 +61,13 @@ NON_RETRYABLE_REASONS = frozenset((
     "readback_required_before_retry",
     "prompt_budget_exceeded",
 ))
+REMOTE_POLICY_EXCLUDE_ROLE_REASONS = frozenset((
+    "ambiguous_redaction_denied",
+    "sensitive_path_denied",
+    "symlink_path_denied",
+    "binary_file_denied",
+))
+_WORKTREE_RETAINED_REASON_CODES = frozenset(("mcp_verify_mount_restore_failed",))
 MAX_INFRA_RETRIES = 3
 
 REASON_ZH: dict[str, str] = {
@@ -94,6 +102,10 @@ REASON_ZH: dict[str, str] = {
     "mcp_worker_released": "桌面端 MCP 主动释放卡片",
     "mcp_summary_required": "MCP 交付缺少结论摘要",
     "headless_provider_turn_failed": "模型回合异常终止（将自动切池/按策略重试）",
+    "ambiguous_redaction_denied": "远程安全脱敏策略拒绝读取目标文件（已排除该角色）",
+    "sensitive_path_denied": "远程策略拒绝访问敏感文件或目录（已排除该角色）",
+    "symlink_path_denied": "远程策略拒绝访问符号链接或重解析点路径（已排除该角色）",
+    "binary_file_denied": "远程策略拒绝读取二进制文件（已排除该角色）",
 }
 
 
@@ -230,6 +242,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     depends_on_json TEXT NOT NULL DEFAULT '[]',
     eligible_roles_json TEXT NOT NULL DEFAULT '[]',
     excluded_roles_json TEXT NOT NULL DEFAULT '[]',
+    policy_excluded_roles_json TEXT NOT NULL DEFAULT '[]',
     verify_commands_json TEXT NOT NULL DEFAULT '[]',
     verify_python_path_json TEXT NOT NULL DEFAULT '[]',
     model_overrides_json TEXT NOT NULL DEFAULT '{}',
@@ -483,6 +496,8 @@ class TeamUpStore(StoreTelemetryMixin):
                 task_cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
                 if "review_feedback" not in task_cols:
                     conn.execute("ALTER TABLE tasks ADD COLUMN review_feedback TEXT")
+                if "policy_excluded_roles_json" not in task_cols:
+                    conn.execute("ALTER TABLE tasks ADD COLUMN policy_excluded_roles_json TEXT NOT NULL DEFAULT '[]'")
                 dispatch_cols = {r[1] for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
                 if "pgid" not in dispatch_cols:
                     conn.execute("ALTER TABLE dispatches ADD COLUMN pgid INTEGER")
@@ -644,8 +659,28 @@ class TeamUpStore(StoreTelemetryMixin):
         sender_role: str = "system",
         text: str = "",
         meta: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        only_if_status: str | tuple[str, ...] | None = None,
+        require_active: bool = False,
+        expected_fingerprint: str = "",
+    ) -> dict[str, Any] | None:
         with self._tx() as (conn, pending):
+            if task_ref and (only_if_status is not None or require_active or expected_fingerprint):
+                row = conn.execute(
+                    "SELECT run_id, task_ref, status, archived, deleted FROM runs WHERE task_ref = ?",
+                    (task_ref,),
+                ).fetchone()
+                if row is None:
+                    return None
+                if require_active and (row["archived"] or row["deleted"]):
+                    return None
+                if only_if_status is not None:
+                    allowed = (only_if_status,) if isinstance(only_if_status, str) else tuple(only_if_status)
+                    if str(row["status"]) not in allowed:
+                        return None
+                if expected_fingerprint:
+                    cur_fp = str(self._project_run_detail_conn(conn, str(row["task_ref"])).get("diffFingerprint") or "")
+                    if cur_fp != expected_fingerprint:
+                        return None
             return self._append_event(
                 conn, pending,
                 kind=kind, project_id=project_id, task_ref=task_ref,
@@ -1797,6 +1832,256 @@ class TeamUpStore(StoreTelemetryMixin):
 
     # ── Dispatch lifecycle (Single-Transaction State Machine) ──────────────────
 
+    def _card_inherits_isolated_verify_conn(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        task: sqlite3.Row,
+        *,
+        task_by_id: dict[str, sqlite3.Row],
+    ) -> bool:
+        if not REMOTE_ISOLATED_VERIFY_ROLES:
+            return False
+        iso_roles = tuple(sorted(REMOTE_ISOLATED_VERIFY_ROLES))
+        placeholders = ",".join("?" for _ in iso_roles)
+        deps = _json_loads(task["depends_on_json"], [])
+        upstream_cids: set[str] = set()
+        stack_deps = list(deps)
+        while stack_deps:
+            d_cid = str(stack_deps.pop())
+            if d_cid in upstream_cids:
+                continue
+            upstream_cids.add(d_cid)
+            t_row = task_by_id.get(d_cid)
+            if t_row is not None:
+                stack_deps.extend(_json_loads(t_row["depends_on_json"], []))
+        if upstream_cids:
+            up_list = tuple(sorted(upstream_cids))
+            up_ph = ",".join("?" for _ in up_list)
+            hit_up = conn.execute(
+                f"SELECT 1 FROM dispatches WHERE run_id = ? AND card_id IN ({up_ph}) "
+                f"AND role IN ({placeholders}) AND (status = 'passed' OR COALESCE(commit_sha, '') != '') LIMIT 1",
+                (run_id, *up_list, *iso_roles),
+            ).fetchone()
+            if hit_up is not None:
+                return True
+        hit_self = conn.execute(
+            f"SELECT 1 FROM dispatches WHERE run_id = ? AND card_id = ? "
+            f"AND role IN ({placeholders}) AND (COALESCE(commit_sha, '') != '' OR COALESCE(worktree_path, '') != '') LIMIT 1",
+            (run_id, task["card_id"], *iso_roles),
+        ).fetchone()
+        return hit_self is not None
+
+    def list_claimable_ready_candidates(
+        self,
+        *,
+        available_roles: set[str],
+        per_role_concurrency: int = DEFAULT_PER_ROLE_CONCURRENCY,
+        max_concurrency: int | None = None,
+        extra_active_dispatches: dict[str, str] | None = None,
+        exclude_artifact_types: Any = None,
+        per_project_concurrency: int | None = None,
+        max_active_projects: int | None = None,
+        exclude_global_cap_roles: set[str] | frozenset[str] | None = None,
+        skip_card_keys: set[tuple[str, str]] | frozenset[tuple[str, str]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read-only queue-ordered list of claimable ready candidates for pre-claim admission probing."""
+        if not available_roles:
+            return []
+        excluded_global = {
+            str(item).strip().lower()
+            for item in (exclude_global_cap_roles or ())
+            if str(item or "").strip()
+        }
+        excluded_artifacts = {
+            normalize_artifact_type(a)
+            for a in (exclude_artifact_types or ())
+            if str(a or "").strip()
+        }
+        proj_cap = max(1, int(per_project_concurrency)) if per_project_concurrency is not None else None
+        active_proj_cap = max(1, int(max_active_projects)) if max_active_projects is not None else None
+        skip_keys = {(str(rid), str(cid)) for (rid, cid) in (skip_card_keys or ())}
+        with self._read() as conn:
+            active_rows = conn.execute(
+                "SELECT d.dispatch_id, d.role, d.status, d.reason_code, d.proc_meta_json, d.pid, d.pgid, "
+                "r.project_id "
+                "FROM dispatches d "
+                "JOIN runs r ON r.run_id = d.run_id "
+                "WHERE d.status IN ('running','verifying') "
+                f"   OR (d.status IN ('cancelled','failed') AND {self._drain_held_sql_predicate('d.')})"
+            ).fetchall()
+            counted_ids: set[str] = set()
+            global_counted_ids: set[str] = set()
+            role_active_counts: dict[str, int] = {}
+            role_proj_counts: dict[str, dict[str, int]] = {}
+            for r in active_rows:
+                did = str(r["dispatch_id"])
+                if did in counted_ids:
+                    continue
+                if r["status"] in ("cancelled", "failed") and not self._is_dispatch_drain_held(r):
+                    continue
+                counted_ids.add(did)
+                role = str(r["role"])
+                if role.strip().lower() not in excluded_global:
+                    global_counted_ids.add(did)
+                role_active_counts[role] = role_active_counts.get(role, 0) + 1
+                proj_id = str(r["project_id"] or "")
+                if proj_id:
+                    by_proj = role_proj_counts.setdefault(role, {})
+                    by_proj[proj_id] = by_proj.get(proj_id, 0) + 1
+            for did_raw, role_raw in (extra_active_dispatches or {}).items():
+                did = str(did_raw)
+                role = str(role_raw)
+                if not did or not role or did in counted_ids:
+                    continue
+                counted_ids.add(did)
+                if role.strip().lower() not in excluded_global:
+                    global_counted_ids.add(did)
+                role_active_counts[role] = role_active_counts.get(role, 0) + 1
+                if proj_cap is not None or active_proj_cap is not None:
+                    extra_proj_row = conn.execute(
+                        "SELECT r.project_id FROM dispatches d JOIN runs r ON r.run_id = d.run_id "
+                        "WHERE d.dispatch_id = ?",
+                        (did,),
+                    ).fetchone()
+                    if extra_proj_row and extra_proj_row["project_id"]:
+                        proj_id = str(extra_proj_row["project_id"])
+                        by_proj = role_proj_counts.setdefault(role, {})
+                        by_proj[proj_id] = by_proj.get(proj_id, 0) + 1
+
+            if max_concurrency is not None and len(global_counted_ids) >= max(1, int(max_concurrency)):
+                return []
+            role_limit = max(1, int(per_role_concurrency))
+            free_roles = {
+                r for r in available_roles
+                if role_active_counts.get(r, 0) < role_limit
+            }
+            if not free_roles:
+                return []
+
+            def _role_allowed_for_project(role_name: str, project_id: str) -> bool:
+                by_proj = role_proj_counts.get(role_name) or {}
+                cur_in_proj = int(by_proj.get(project_id, 0) or 0)
+                if proj_cap is not None and cur_in_proj >= proj_cap:
+                    return False
+                if active_proj_cap is not None and cur_in_proj <= 0:
+                    active_proj_num = sum(1 for cnt in by_proj.values() if int(cnt or 0) > 0)
+                    if active_proj_num >= active_proj_cap:
+                        return False
+                return True
+
+            running_runs = list(conn.execute(
+                "SELECT * FROM runs WHERE status = 'running' AND deleted = 0 ORDER BY created_at ASC, rowid ASC"
+            ).fetchall())
+            if (proj_cap is not None or active_proj_cap is not None) and len(available_roles) == 1:
+                sole_role = next(iter(available_roles))
+                sole_by_proj = role_proj_counts.get(sole_role) or {}
+                running_runs.sort(
+                    key=lambda r: (
+                        int(sole_by_proj.get(str(r["project_id"]), 0) or 0),
+                        str(r["created_at"]),
+                    )
+                )
+
+            out: list[dict[str, Any]] = []
+            for run in running_runs:
+                run_artifact_type = normalize_artifact_type(
+                    run["artifact_type"] if "artifact_type" in run.keys() else "code"
+                )
+                if excluded_artifacts and run_artifact_type in excluded_artifacts:
+                    continue
+                run_project_id = str(run["project_id"] or "")
+                if (proj_cap is not None or active_proj_cap is not None) and not any(
+                    _role_allowed_for_project(r, run_project_id) for r in free_roles
+                ):
+                    continue
+                run_id = run["run_id"]
+                all_tasks = conn.execute(
+                    "SELECT * FROM tasks WHERE run_id = ? ORDER BY ordinal ASC", (run_id,)
+                ).fetchall()
+                status_by_id = {t["card_id"]: t["status"] for t in all_tasks}
+                task_by_id = {t["card_id"]: t for t in all_tasks}
+                run_held_rows = conn.execute(
+                    "SELECT card_id, status, pid, pgid, reason_code, proc_meta_json FROM dispatches "
+                    f"WHERE run_id = ? AND {self._drain_held_sql_predicate()}",
+                    (run_id,),
+                ).fetchall()
+                held_card_ids = {str(hr["card_id"]) for hr in run_held_rows if self._is_dispatch_drain_held(hr)}
+
+                for task in all_tasks:
+                    if task["status"] != "queued":
+                        continue
+                    task_cid = str(task["card_id"])
+                    if skip_keys and (str(run_id), task_cid) in skip_keys:
+                        continue
+                    pending_decs_for_card, _ = self._decisions_state_conn(
+                        conn, run, card_id=task_cid,
+                    )
+                    if pending_decs_for_card:
+                        continue
+                    if held_card_ids:
+                        dep_cids = {str(dr["card_id"]) for dr in self._collect_transitive_dependents(all_tasks, {task_cid})}
+                        if task_cid in held_card_ids or (dep_cids & held_card_ids):
+                            continue
+                    deps = _json_loads(task["depends_on_json"], [])
+                    if any(status_by_id.get(d) != "passed" for d in deps):
+                        continue
+                    eligible = _json_loads(task["eligible_roles_json"], list(_active_roles()))
+                    excluded = set(_json_loads(task["excluded_roles_json"], []))
+                    candidates = [
+                        r for r in eligible
+                        if r in free_roles
+                        and r not in excluded
+                        and _role_allowed_for_project(r, run_project_id)
+                    ]
+                    if not candidates:
+                        continue
+                    failed_roles = {
+                        d["role"]
+                        for d in conn.execute(
+                            "SELECT role FROM dispatches WHERE run_id = ? AND card_id = ? "
+                            "AND status = 'failed' AND COALESCE(reason_code, '') != 'headless_runner_interrupted'",
+                            (run_id, task["card_id"]),
+                        ).fetchall()
+                    }
+                    fresh_candidates = [r for r in candidates if r not in failed_roles]
+                    if fresh_candidates:
+                        pool_candidates = fresh_candidates
+                    else:
+                        has_busy_fresh = any(
+                            r in available_roles and r not in excluded and r not in failed_roles
+                            for r in eligible
+                        )
+                        if has_busy_fresh:
+                            continue
+                        pool_candidates = candidates
+                    inherited_isolated = (
+                        run_artifact_type == "code"
+                        and self._card_inherits_isolated_verify_conn(conn, run_id, task, task_by_id=task_by_id)
+                    )
+                    if run_artifact_type == "code":
+                        isolated_roles = [
+                            r for r in pool_candidates
+                            if (r in REMOTE_ISOLATED_VERIFY_ROLES) or inherited_isolated
+                        ]
+                        non_isolated_roles = [
+                            r for r in pool_candidates
+                            if not ((r in REMOTE_ISOLATED_VERIFY_ROLES) or inherited_isolated)
+                        ]
+                    else:
+                        isolated_roles = []
+                        non_isolated_roles = list(pool_candidates)
+                    out.append({
+                        "runId": str(run_id),
+                        "cardId": task_cid,
+                        "artifactType": run_artifact_type,
+                        "verifyCommands": _json_loads(task["verify_commands_json"], []),
+                        "isolatedRoles": isolated_roles,
+                        "nonIsolatedRoles": non_isolated_roles,
+                        "inheritedIsolated": bool(inherited_isolated),
+                    })
+            return out
+
     def claim_next_dispatch(
         self,
         *,
@@ -1811,6 +2096,8 @@ class TeamUpStore(StoreTelemetryMixin):
         per_project_concurrency: int | None = None,
         max_active_projects: int | None = None,
         exclude_global_cap_roles: set[str] | frozenset[str] | None = None,
+        card_filter: Callable[[sqlite3.Row, sqlite3.Row], bool] | None = None,
+        isolated_verify_filter: Callable[[sqlite3.Row, sqlite3.Row], bool] | None = None,
     ) -> dict[str, Any] | None:
         """Atomically pick one ready DAG task and the least-active eligible role."""
         now = utcnow()
@@ -1891,6 +2178,8 @@ class TeamUpStore(StoreTelemetryMixin):
                     role_project_active_counts=role_project_active_counts,
                     per_project_concurrency=per_project_concurrency,
                     max_active_projects=max_active_projects,
+                    card_filter=card_filter,
+                    isolated_verify_filter=isolated_verify_filter,
                 )
 
     def _claim_next_dispatch_locked(
@@ -1908,6 +2197,8 @@ class TeamUpStore(StoreTelemetryMixin):
         role_project_active_counts: dict[str, dict[str, int]] | None = None,
         per_project_concurrency: int | None = None,
         max_active_projects: int | None = None,
+        card_filter: Callable[[sqlite3.Row, sqlite3.Row], bool] | None = None,
+        isolated_verify_filter: Callable[[sqlite3.Row, sqlite3.Row], bool] | None = None,
     ) -> dict[str, Any] | None:
             excluded_artifacts = {
                 normalize_artifact_type(a) for a in (exclude_artifact_types or ()) if str(a or "").strip()
@@ -2009,6 +2300,30 @@ class TeamUpStore(StoreTelemetryMixin):
                     ]
                     if not candidates:
                         continue
+                    if card_filter is not None and not card_filter(run, task):
+                        continue
+                    run_atype = run_artifact_type
+                    inherited_isolated = (
+                        run_atype == "code"
+                        and self._card_inherits_isolated_verify_conn(conn, run_id, task, task_by_id=task_by_id)
+                    )
+                    isolation_blocked_roles: set[str] = set()
+                    if (
+                        isolated_verify_filter is not None
+                        and run_atype == "code"
+                        and any((r in REMOTE_ISOLATED_VERIFY_ROLES) or inherited_isolated for r in candidates)
+                    ):
+                        if not isolated_verify_filter(run, task):
+                            isolation_blocked_roles = {
+                                r for r in candidates
+                                if (r in REMOTE_ISOLATED_VERIFY_ROLES) or inherited_isolated
+                            }
+                            candidates = [
+                                r for r in candidates
+                                if r not in isolation_blocked_roles
+                            ]
+                            if not candidates:
+                                continue
 
                     # Role rotation: strongly prefer roles that haven't failed on this card yet.
                     # If fresh eligible roles exist in available_roles (just currently busy), wait instead of
@@ -2026,7 +2341,10 @@ class TeamUpStore(StoreTelemetryMixin):
                         pool = fresh_candidates
                     else:
                         has_busy_fresh = any(
-                            r in available_roles and r not in excluded and r not in failed_roles
+                            r in available_roles
+                            and r not in excluded
+                            and r not in failed_roles
+                            and r not in isolation_blocked_roles
                             for r in eligible
                         )
                         if has_busy_fresh:
@@ -2073,38 +2391,10 @@ class TeamUpStore(StoreTelemetryMixin):
                     self._settle_unreachable_queued_mentions_conn(
                         conn, pending, run_id, run["task_ref"], now=now, reason_override="role_not_selected_for_card",
                     )
-                    isolated_verify_required = chosen_role in REMOTE_ISOLATED_VERIFY_ROLES
-                    if not isolated_verify_required and REMOTE_ISOLATED_VERIFY_ROLES:
-                        iso_roles = tuple(sorted(REMOTE_ISOLATED_VERIFY_ROLES))
-                        placeholders = ",".join("?" for _ in iso_roles)
-                        upstream_cids: set[str] = set()
-                        stack_deps = list(deps)
-                        while stack_deps:
-                            d_cid = str(stack_deps.pop())
-                            if d_cid in upstream_cids:
-                                continue
-                            upstream_cids.add(d_cid)
-                            t_row = task_by_id.get(d_cid)
-                            if t_row is not None:
-                                stack_deps.extend(_json_loads(t_row["depends_on_json"], []))
-                        if upstream_cids:
-                            up_list = tuple(sorted(upstream_cids))
-                            up_ph = ",".join("?" for _ in up_list)
-                            hit_up = conn.execute(
-                                f"SELECT 1 FROM dispatches WHERE run_id = ? AND card_id IN ({up_ph}) "
-                                f"AND role IN ({placeholders}) AND (status = 'passed' OR COALESCE(commit_sha, '') != '') LIMIT 1",
-                                (run_id, *up_list, *iso_roles),
-                            ).fetchone()
-                            if hit_up is not None:
-                                isolated_verify_required = True
-                        if not isolated_verify_required:
-                            hit_self = conn.execute(
-                                f"SELECT 1 FROM dispatches WHERE run_id = ? AND card_id = ? "
-                                f"AND role IN ({placeholders}) AND (COALESCE(commit_sha, '') != '' OR COALESCE(worktree_path, '') != '') LIMIT 1",
-                                (run_id, task["card_id"], *iso_roles),
-                            ).fetchone()
-                            if hit_self is not None:
-                                isolated_verify_required = True
+                    isolated_verify_required = (
+                        (chosen_role in REMOTE_ISOLATED_VERIFY_ROLES)
+                        or inherited_isolated
+                    )
                     return {
                         "dispatchId": dispatch_id,
                         "runId": run_id,
@@ -2684,52 +2974,109 @@ class TeamUpStore(StoreTelemetryMixin):
                             "UPDATE dispatches SET reason_code = ?, reason_zh = ? WHERE dispatch_id = ?",
                             (code_norm, zh_norm, dispatch_id),
                         )
-                    infra = (
-                        (code_norm == "headless_runner_interrupted" or is_infra_crash)
-                        and code_norm not in NON_RETRYABLE_REASONS
-                        and int(task["infra_retries"]) < MAX_INFRA_RETRIES
-                    )
-                    can_retry = (
-                        code_norm not in NON_RETRYABLE_REASONS
-                        and int(task["attempt"]) < int(task["max_attempts"])
-                    )
-                    if infra:
-                        # Do not burn a worker attempt on daemon restart or <30s fast host infra crash
-                        conn.execute(
-                            "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, "
-                            "attempt = MAX(0, attempt - 1), infra_retries = infra_retries + 1, "
-                            "reason_code = ?, reason_zh = ?, verify_failure_json = ?, updated_at = ? "
-                            "WHERE run_id = ? AND card_id = ?",
-                            (
-                                code_norm, zh_norm,
-                                _json_dumps(verify_failure) if verify_failure else None,
-                                now, run_id, card_id,
-                            ),
-                        )
-                    elif can_retry:
-                        conn.execute(
-                            "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, "
-                            "reason_code = ?, reason_zh = ?, verify_failure_json = ?, updated_at = ? "
-                            "WHERE run_id = ? AND card_id = ?",
-                            (
-                                code_norm, zh_norm,
-                                _json_dumps(verify_failure) if verify_failure else None,
-                                now, run_id, card_id,
-                            ),
-                        )
+                    if code_norm in REMOTE_POLICY_EXCLUDE_ROLE_REASONS:
+                        excluded = {
+                            str(r).strip().lower()
+                            for r in _json_loads(task["excluded_roles_json"], [])
+                            if str(r).strip()
+                        }
+                        policy_excluded = {
+                            str(r).strip().lower()
+                            for r in _json_loads(
+                                task["policy_excluded_roles_json"] if "policy_excluded_roles_json" in task.keys() else "[]",
+                                [],
+                            )
+                            if str(r).strip()
+                        }
+                        disp_role = str(disp["role"] or "").strip().lower()
+                        if disp_role:
+                            excluded.add(disp_role)
+                            policy_excluded.add(disp_role)
+                        excluded_sorted = sorted(excluded)
+                        policy_excluded_sorted = sorted(policy_excluded)
+                        eligible = {
+                            str(r).strip().lower()
+                            for r in _json_loads(task["eligible_roles_json"], list(_active_roles()))
+                            if str(r).strip()
+                        }
+                        valid_targets = set(_active_roles()) | set(_pull_worker_roles())
+                        remaining = (eligible & valid_targets) - excluded
+                        if remaining and int(task["attempt"]) < int(task["max_attempts"]):
+                            conn.execute(
+                                "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, "
+                                "excluded_roles_json = ?, policy_excluded_roles_json = ?, reason_code = ?, reason_zh = ?, "
+                                "verify_failure_json = ?, updated_at = ? "
+                                "WHERE run_id = ? AND card_id = ?",
+                                (
+                                    _json_dumps(excluded_sorted),
+                                    _json_dumps(policy_excluded_sorted),
+                                    code_norm, zh_norm,
+                                    _json_dumps(verify_failure) if verify_failure else None,
+                                    now, run_id, card_id,
+                                ),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE tasks SET status = 'blocked_failed', active_dispatch_id = NULL, "
+                                "excluded_roles_json = ?, policy_excluded_roles_json = ?, reason_code = ?, reason_zh = ?, "
+                                "verify_failure_json = ?, ended_at = ?, updated_at = ? "
+                                "WHERE run_id = ? AND card_id = ?",
+                                (
+                                    _json_dumps(excluded_sorted),
+                                    _json_dumps(policy_excluded_sorted),
+                                    code_norm, zh_norm,
+                                    _json_dumps(verify_failure) if verify_failure else None,
+                                    now, now, run_id, card_id,
+                                ),
+                            )
+                            self._cascade_upstream_failure(conn, run_id, now)
                     else:
-                        term_state = "blocked_failed" if code_norm in NON_RETRYABLE_REASONS else "failed_exhausted"
-                        conn.execute(
-                            "UPDATE tasks SET status = ?, active_dispatch_id = NULL, "
-                            "reason_code = ?, reason_zh = ?, verify_failure_json = ?, ended_at = ?, updated_at = ? "
-                            "WHERE run_id = ? AND card_id = ?",
-                            (
-                                term_state, code_norm, zh_norm,
-                                _json_dumps(verify_failure) if verify_failure else None,
-                                now, now, run_id, card_id,
-                            ),
+                        infra = (
+                            (code_norm == "headless_runner_interrupted" or is_infra_crash)
+                            and code_norm not in NON_RETRYABLE_REASONS
+                            and int(task["infra_retries"]) < MAX_INFRA_RETRIES
                         )
-                        self._cascade_upstream_failure(conn, run_id, now)
+                        can_retry = (
+                            code_norm not in NON_RETRYABLE_REASONS
+                            and int(task["attempt"]) < int(task["max_attempts"])
+                        )
+                        if infra:
+                            # Do not burn a worker attempt on daemon restart or <30s fast host infra crash
+                            conn.execute(
+                                "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, "
+                                "attempt = MAX(0, attempt - 1), infra_retries = infra_retries + 1, "
+                                "reason_code = ?, reason_zh = ?, verify_failure_json = ?, updated_at = ? "
+                                "WHERE run_id = ? AND card_id = ?",
+                                (
+                                    code_norm, zh_norm,
+                                    _json_dumps(verify_failure) if verify_failure else None,
+                                    now, run_id, card_id,
+                                ),
+                            )
+                        elif can_retry:
+                            conn.execute(
+                                "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, "
+                                "reason_code = ?, reason_zh = ?, verify_failure_json = ?, updated_at = ? "
+                                "WHERE run_id = ? AND card_id = ?",
+                                (
+                                    code_norm, zh_norm,
+                                    _json_dumps(verify_failure) if verify_failure else None,
+                                    now, run_id, card_id,
+                                ),
+                            )
+                        else:
+                            term_state = "blocked_failed" if code_norm in NON_RETRYABLE_REASONS else "failed_exhausted"
+                            conn.execute(
+                                "UPDATE tasks SET status = ?, active_dispatch_id = NULL, "
+                                "reason_code = ?, reason_zh = ?, verify_failure_json = ?, ended_at = ?, updated_at = ? "
+                                "WHERE run_id = ? AND card_id = ?",
+                                (
+                                    term_state, code_norm, zh_norm,
+                                    _json_dumps(verify_failure) if verify_failure else None,
+                                    now, now, run_id, card_id,
+                                ),
+                            )
+                            self._cascade_upstream_failure(conn, run_id, now)
                     self._append_event(
                         conn, pending,
                         kind="worker_blocked", project_id=run["project_id"], task_ref=run["task_ref"],
@@ -3168,6 +3515,50 @@ class TeamUpStore(StoreTelemetryMixin):
             f"OR ({p}status = 'cancelled' AND ({p}pid IS NOT NULL OR {p}pgid IS NOT NULL)))"
         )
 
+    @staticmethod
+    def _normalize_wt_key(path_str: Any) -> str:
+        raw = str(path_str or "").strip()
+        if not raw:
+            return ""
+        if os.name == "nt" and raw.startswith("\\\\?\\"):
+            raw = raw[4:]
+        return os.path.normcase(os.path.normpath(raw))
+
+    def _collect_retained_worktree_sets(self, conn: sqlite3.Connection) -> tuple[set[tuple[str, str]], set[str]]:
+        """Collect cards/worktrees that must be retained on disk (e.g. failed mount restore) without faking drainHeld."""
+        codes = tuple(sorted(_WORKTREE_RETAINED_REASON_CODES))
+        if not codes:
+            return set(), set()
+        placeholders = ",".join("?" for _ in codes)
+        retained_cards: set[tuple[str, str]] = set()
+        retained_wts: set[str] = set()
+        disp_rows = conn.execute(
+            f"SELECT run_id, card_id, worktree_path FROM dispatches WHERE reason_code IN ({placeholders})",
+            codes,
+        ).fetchall()
+        for dr in disp_rows:
+            wt_raw = str(dr["worktree_path"] or "").strip()
+            if wt_raw:
+                retained_wts.add(wt_raw)
+                norm_wt = self._normalize_wt_key(wt_raw)
+                if norm_wt:
+                    retained_wts.add(norm_wt)
+            else:
+                retained_cards.add((str(dr["run_id"]), str(dr["card_id"])))
+        task_rows = conn.execute(
+            f"SELECT run_id, card_id, worktree_path FROM tasks WHERE reason_code IN ({placeholders})",
+            codes,
+        ).fetchall()
+        for tr in task_rows:
+            retained_cards.add((str(tr["run_id"]), str(tr["card_id"])))
+            wt_raw = str(tr["worktree_path"] or "").strip()
+            if wt_raw:
+                retained_wts.add(wt_raw)
+                norm_wt = self._normalize_wt_key(wt_raw)
+                if norm_wt:
+                    retained_wts.add(norm_wt)
+        return retained_cards, retained_wts
+
     def _collect_drain_held_sets(self, conn: sqlite3.Connection) -> tuple[set[tuple[str, str]], set[str]]:
         """Single shared source of truth for unverified drain holds across startup recovery and terminal pruning."""
         held_rows = conn.execute(
@@ -3590,14 +3981,26 @@ class TeamUpStore(StoreTelemetryMixin):
                     "AND (COALESCE(t.worktree_path, '') != '' OR COALESCE(d.worktree_path, '') != '')"
                 ).fetchall()
                 held_cards, held_wts = self._collect_drain_held_sets(conn)
+                retained_cards, retained_wts = self._collect_retained_worktree_sets(conn)
+            protected_cards = held_cards | retained_cards
+            protected_wts = set(held_wts) | set(retained_wts)
+            for wt_item in list(held_wts):
+                norm_wt = self._normalize_wt_key(wt_item)
+                if norm_wt:
+                    protected_wts.add(norm_wt)
             for tr in terminal_wt_rows:
                 tref = str(tr["task_ref"] or "")
                 if not tref or tref in cleared_task_refs:
                     continue
-                if (str(tr["run_id"]), str(tr["card_id"])) in held_cards:
+                if (str(tr["run_id"]), str(tr["card_id"])) in protected_cards:
                     continue
                 for wt_cand in (tr["task_wt"], tr["disp_wt"]):
-                    if wt_cand and str(wt_cand) not in held_wts and Path(str(wt_cand)).exists():
+                    if not wt_cand:
+                        continue
+                    wt_str = str(wt_cand)
+                    if wt_str in protected_wts or self._normalize_wt_key(wt_str) in protected_wts:
+                        continue
+                    if Path(wt_str).exists():
                         cleared_task_refs.append(tref)
                         break
             for tref in cleared_task_refs:
@@ -3637,6 +4040,14 @@ class TeamUpStore(StoreTelemetryMixin):
                 params,
             ).fetchall()
             held_cards, held_worktrees = self._collect_drain_held_sets(conn)
+            retained_cards, retained_worktrees = self._collect_retained_worktree_sets(conn)
+
+        protected_cards = held_cards | retained_cards
+        protected_worktrees = set(held_worktrees) | set(retained_worktrees)
+        for wt_item in list(held_worktrees):
+            norm_wt = self._normalize_wt_key(wt_item)
+            if norm_wt:
+                protected_worktrees.add(norm_wt)
 
         candidates: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
@@ -3648,7 +4059,12 @@ class TeamUpStore(StoreTelemetryMixin):
             ):
                 if not worktree_path:
                     continue
-                if card_key in held_cards or str(worktree_path) in held_worktrees:
+                wt_str = str(worktree_path)
+                if (
+                    card_key in protected_cards
+                    or wt_str in protected_worktrees
+                    or self._normalize_wt_key(wt_str) in protected_worktrees
+                ):
                     continue
                 if existing_only and not Path(str(worktree_path)).exists():
                     continue
@@ -3921,22 +4337,49 @@ class TeamUpStore(StoreTelemetryMixin):
                     )
                     if d_pid is not None:
                         pids.append(d_pid)
-                excluded = set(_json_loads(task["excluded_roles_json"], []))
+                excluded = {
+                    str(r).strip().lower()
+                    for r in _json_loads(task["excluded_roles_json"], [])
+                    if str(r).strip()
+                }
+                policy_excluded = {
+                    str(r).strip().lower()
+                    for r in _json_loads(
+                        task["policy_excluded_roles_json"] if "policy_excluded_roles_json" in task.keys() else "[]",
+                        [],
+                    )
+                    if str(r).strip()
+                }
+                if not policy_excluded and str(task["reason_code"] or "") in REMOTE_POLICY_EXCLUDE_ROLE_REASONS:
+                    policy_excluded = set(excluded)
+                excluded |= policy_excluded
                 if exclude_role:
                     excluded.add(exclude_role.strip().lower())
                 elif task["assigned_role"]:
                     excluded.add(str(task["assigned_role"]).lower())
-                eligible = _json_loads(task["eligible_roles_json"], list(_active_roles()))
+                eligible = {
+                    str(r).strip().lower()
+                    for r in _json_loads(task["eligible_roles_json"], list(_active_roles()))
+                    if str(r).strip()
+                }
                 valid_targets = set(_active_roles()) | set(_pull_worker_roles())
-                if not ((set(eligible) & valid_targets) - excluded):
-                    excluded = set()  # reset exclusions if all valid roles exhausted
+                valid_eligible = eligible & valid_targets
+                if not (valid_eligible - policy_excluded):
+                    raise StoreError(
+                        "rework_no_eligible_roles",
+                        f"卡片 {card_id} 无剩余可认领角色（已被策略排除或无可用执行端），请先调整可用角色后再重试",
+                        status=409,
+                    )
+                if not (valid_eligible - excluded):
+                    excluded = set(policy_excluded)  # reset soft exclusions only; never clear policy exclusions
                 new_max = max(int(task["max_attempts"]), int(task["attempt"]) + 1)
                 conn.execute(
                     "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, commit_sha = NULL, "
                     "delivery_json = NULL, verify_failure_json = NULL, excluded_roles_json = ?, "
+                    "policy_excluded_roles_json = ?, "
                     "max_attempts = ?, infra_retries = 0, reason_code = 'pool_card_retry_requested', reason_zh = '人工单卡重试切池', "
                     "ended_at = NULL, updated_at = ? WHERE run_id = ? AND card_id = ?",
-                    (_json_dumps(sorted(excluded)), new_max, now, run_id, card_id),
+                    (_json_dumps(sorted(excluded)), _json_dumps(sorted(policy_excluded)), new_max, now, run_id, card_id),
                 )
                 # Reset ONLY downstream cards belonging to the verified `reopen_ids` set!
                 for dr in downstream_rows:
@@ -4158,12 +4601,97 @@ class TeamUpStore(StoreTelemetryMixin):
                                 details={"conflictingTaskRefs": [at["task_ref"]]},
                             )
 
-                # P1-2: Compute the EXACT set of tasks that will actually be reopened, and verify/consume
-                # controlled_op readback grants ONLY for cards in that exact reopen set!
+                # P2-3: Refuse re-queuing target OR reopened downstream cards that have zero remaining
+                # claimable roles (e.g. excluded by remote-policy denial) so rework never turns a
+                # policy-blocked card into an unclaimable task that later fails with headless_launch_failed.
                 reopen_tasks = self._compute_reopened_tasks_locked(
                     conn, run_id, [t for t, _ in target_rows], downstream_rows
                 )
                 reopen_ids = {str(rt["card_id"]) for rt in reopen_tasks}
+                valid_targets = set(_active_roles()) | set(_pull_worker_roles())
+                unclaimable_cards: list[dict[str, Any]] = []
+                resolved_exclusions: dict[str, set[str]] = {}
+                resolved_policy_exclusions: dict[str, set[str]] = {}
+                target_id_set = {str(t["card_id"]) for t, _ in target_rows}
+                for t in reopen_tasks:
+                    cid = str(t["card_id"])
+                    prior_excluded = {
+                        str(r).strip().lower()
+                        for r in _json_loads(t["excluded_roles_json"], [])
+                        if str(r).strip()
+                    }
+                    policy_excluded = {
+                        str(r).strip().lower()
+                        for r in _json_loads(
+                            t["policy_excluded_roles_json"] if "policy_excluded_roles_json" in t.keys() else "[]",
+                            [],
+                        )
+                        if str(r).strip()
+                    }
+                    if not policy_excluded and str(t["reason_code"] or "") in REMOTE_POLICY_EXCLUDE_ROLE_REASONS:
+                        policy_excluded = set(prior_excluded)
+                    eligible = {
+                        str(r).strip().lower()
+                        for r in _json_loads(t["eligible_roles_json"], list(_active_roles()))
+                        if str(r).strip()
+                    }
+                    valid_eligible = eligible & valid_targets
+                    if not (valid_eligible - policy_excluded):
+                        unclaimable_cards.append({
+                            "cardId": cid,
+                            "reasonCode": str(t["reason_code"] or ""),
+                            "eligibleRoles": sorted(eligible),
+                            "excludedRoles": sorted(policy_excluded),
+                        })
+                        continue
+                    if cid not in target_id_set and not (valid_eligible - prior_excluded):
+                        unclaimable_cards.append({
+                            "cardId": cid,
+                            "reasonCode": str(t["reason_code"] or ""),
+                            "eligibleRoles": sorted(eligible),
+                            "excludedRoles": sorted(prior_excluded),
+                        })
+                        continue
+                    excluded = set(prior_excluded) | set(policy_excluded)
+                    if cid in target_id_set and exclude_previous_role and t["assigned_role"]:
+                        prev = str(t["assigned_role"]).strip().lower()
+                        cand = excluded | {prev}
+                        if valid_eligible - cand:
+                            excluded = cand
+                        else:
+                            rot = set(policy_excluded) | {prev}
+                            if valid_eligible - rot:
+                                excluded = rot
+                            else:
+                                excluded = set(policy_excluded)
+                    elif cid in target_id_set and not (valid_eligible - excluded):
+                        unclaimable_cards.append({
+                            "cardId": cid,
+                            "reasonCode": str(t["reason_code"] or ""),
+                            "eligibleRoles": sorted(eligible),
+                            "excludedRoles": sorted(prior_excluded),
+                        })
+                        continue
+                    if not (valid_eligible - excluded):
+                        unclaimable_cards.append({
+                            "cardId": cid,
+                            "reasonCode": str(t["reason_code"] or ""),
+                            "eligibleRoles": sorted(eligible),
+                            "excludedRoles": sorted(excluded),
+                        })
+                    if cid in target_id_set:
+                        resolved_exclusions[cid] = excluded
+                        resolved_policy_exclusions[cid] = policy_excluded
+                if unclaimable_cards:
+                    bad_ids = ", ".join(item["cardId"] for item in unclaimable_cards)
+                    raise StoreError(
+                        "rework_no_eligible_roles",
+                        f"卡片 {bad_ids} 无剩余可认领角色（已被策略排除或无可用执行端），请先调整可用角色后再转返工",
+                        status=409,
+                        details={"unclaimableCards": unclaimable_cards},
+                    )
+
+                # P1-2: Verify/consume controlled_op readback grants ONLY for cards in that exact reopen set!
                 self._verify_and_consume_controlled_op_grants_locked(
                     conn,
                     row,
@@ -4185,21 +4713,16 @@ class TeamUpStore(StoreTelemetryMixin):
                         )
                         if d_pid is not None:
                             pids.append(d_pid)
-                    excluded = set(_json_loads(t["excluded_roles_json"], []))
-                    if exclude_previous_role and t["assigned_role"]:
-                        excluded.add(str(t["assigned_role"]).lower())
-                        eligible = _json_loads(t["eligible_roles_json"], list(_active_roles()))
-                        valid_targets = set(_active_roles()) | set(_pull_worker_roles())
-                        if not ((set(eligible) & valid_targets) - excluded):
-                            excluded = set()
+                    excluded = resolved_exclusions[cid]
+                    policy_excluded = resolved_policy_exclusions[cid]
                     new_max = max(int(t["max_attempts"]), int(t["attempt"]) + 1)
                     conn.execute(
                         "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, commit_sha = NULL, "
                         "delivery_json = NULL, verify_failure_json = NULL, review_feedback = ?, "
-                        "excluded_roles_json = ?, max_attempts = ?, infra_retries = 0, "
+                        "excluded_roles_json = ?, policy_excluded_roles_json = ?, max_attempts = ?, infra_retries = 0, "
                         "reason_code = 'review_rework_requested', reason_zh = '按评审意见转返工', "
                         "ended_at = NULL, updated_at = ? WHERE run_id = ? AND card_id = ?",
-                        (fb_text, _json_dumps(sorted(excluded)), new_max, now, run_id, cid),
+                        (fb_text, _json_dumps(sorted(excluded)), _json_dumps(sorted(policy_excluded)), new_max, now, run_id, cid),
                     )
                     reworked.append(cid)
 

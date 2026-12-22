@@ -34,11 +34,17 @@ from .advisor import (
     verify_advisor_cli_contract,
     warm_advisor_contracts,
 )
+from .artifacts import normalize_artifact_type
 from .cli_versions import evaluate_cli_version
 from .context_budget import summarize_handoff_context
 from .diagnostics import DiagnosticsTracker
-from .docker_verify import REMOTE_ISOLATED_VERIFY_ROLES
-from .mcp_bridge import pull_worker_roles
+from .docker_verify import (
+    REMOTE_ISOLATED_VERIFY_ROLES,
+    call_isolated_verify_checker,
+    capture_checkout_pin,
+    required_docker_verify_images,
+)
+from .mcp_bridge import _fingerprint_scoped_worktree, pull_worker_roles
 from .quota_bridge import QuotaAndModelBridge
 from .review_committee import run_review_committee, select_review_roles, should_auto_review_turbo
 from .runtime import RuntimeAdapter, WorktreeHandle, _run_git, _strip_dot_slash, safe_remove_tree_no_follow
@@ -780,6 +786,8 @@ class DispatchScheduler:
         self._cancel_events: dict[str, threading.Event] = {}
         self._role_fast_crashes: dict[str, list[float]] = {}
         self._role_cooldown_until: dict[str, tuple[float, str]] = {}
+        self._iso_requeue_cooldown: dict[tuple[str, str], float] = {}
+        self._iso_requeue_cooldown_sec: float = 5.0
         self._dispatch_reliability: dict[str, dict[str, Any]] = {}
         self._handoff_context: dict[tuple[str, str], dict[str, Any]] = {}
         self._review_locks_guard = threading.Lock()
@@ -1126,6 +1134,7 @@ class DispatchScheduler:
     def _clear_handoff(self, run_id: str, card_id: str) -> None:
         with self._lock:
             self._handoff_context.pop((run_id, card_id), None)
+            self._iso_requeue_cooldown.pop((str(run_id), str(card_id)), None)
 
     def _cleanup_terminal_handoffs(self) -> None:
         with self._lock:
@@ -1662,6 +1671,13 @@ class DispatchScheduler:
         for dispatch_id, summary in pending:
             self._settle_worker_start_failure(dispatch_id, summary)
 
+    def _check_isolated_verify_ready(
+        self,
+        commands: list[Any] | tuple[Any, ...] | None = None,
+    ) -> tuple[bool, str]:
+        checker = getattr(self.runtime, "is_isolated_verify_ready", None)
+        return call_isolated_verify_checker(checker, commands)
+
     def _dispatch_available(self) -> None:
         if self.sandbox_mode:
             return
@@ -1699,6 +1715,8 @@ class DispatchScheduler:
             self._dispatch_reliability = {}
         priorities = {role: self._role_priority(role) for role in ready}
         while not self._stop.is_set():
+            probe_cache: dict[tuple[str, ...], tuple[bool, str]] = {}
+            now_mono = time.monotonic()
             with self._lock:
                 if self._draining or self._admission_paused:
                     return
@@ -1711,6 +1729,16 @@ class DispatchScheduler:
                 if len(counted_ids) + self._inflight_claims >= self.max_concurrency:
                     return
                 extra_active_dispatches = dict(self._active_dispatch_roles)
+                expired_iso_keys = [
+                    k for k, until in self._iso_requeue_cooldown.items()
+                    if until <= now_mono
+                ]
+                for k in expired_iso_keys:
+                    self._iso_requeue_cooldown.pop(k, None)
+                active_iso_cooldown_keys = {
+                    k for k, until in self._iso_requeue_cooldown.items()
+                    if until > now_mono
+                }
             # Revalidate discovery generation right before claiming and fence the SQLite write tx atomically.
             cur_clis, cur_adapters, cur_gen = self.clis_and_adapters_versioned()
             if cur_gen != snap_gen:
@@ -1719,6 +1747,66 @@ class DispatchScheduler:
                 if not ready:
                     return
                 priorities = {role: self._role_priority(role) for role in ready}
+            # Pre-probe ONLY claimable ready candidates in queue order outside store._tx() with early stop.
+            list_ready_fn = getattr(self.store, "list_claimable_ready_candidates", None)
+            ready_cands = (
+                list_ready_fn(
+                    available_roles=ready,
+                    per_role_concurrency=self.per_role_concurrency,
+                    max_concurrency=self.max_concurrency,
+                    extra_active_dispatches=extra_active_dispatches,
+                    exclude_global_cap_roles=REMOTE_ISOLATED_VERIFY_ROLES,
+                    skip_card_keys=active_iso_cooldown_keys or None,
+                )
+                if callable(list_ready_fn)
+                else []
+            )
+            for cand in ready_cands:
+                if cand.get("nonIsolatedRoles"):
+                    break
+                if not cand.get("isolatedRoles"):
+                    continue
+                if normalize_artifact_type(cand.get("artifactType") or "code") != "code":
+                    break
+                cmds = cand.get("verifyCommands") if isinstance(cand.get("verifyCommands"), list) else []
+                try:
+                    img_key = tuple(required_docker_verify_images(cmds))
+                except ValueError:
+                    continue
+                cached_probe = probe_cache.get(img_key)
+                if cached_probe is None:
+                    cached_probe = self._check_isolated_verify_ready(cmds)
+                    probe_cache[img_key] = cached_probe
+                if cached_probe[0]:
+                    with self._lock:
+                        self._iso_requeue_cooldown.pop(
+                            (str(cand.get("runId") or ""), str(cand.get("cardId") or "")),
+                            None,
+                        )
+                    break
+
+            def _isolated_verify_filter(run_row: Any, task_row: Any) -> bool:
+                run_atype = normalize_artifact_type(
+                    run_row["artifact_type"] if "artifact_type" in run_row.keys() else "code"
+                )
+                if run_atype != "code":
+                    return True
+                raw_cmds = task_row["verify_commands_json"]
+                try:
+                    cmds = json.loads(raw_cmds) if isinstance(raw_cmds, str) and raw_cmds else []
+                except ValueError:
+                    cmds = []
+                if not isinstance(cmds, list):
+                    cmds = []
+                try:
+                    img_key = tuple(required_docker_verify_images(cmds))
+                except ValueError:
+                    return False
+                cached = probe_cache.get(img_key)
+                if cached is None:
+                    return False
+                return bool(cached[0])
+
             fenced_stale = {"stale": False}
             claim_reserved = {"yes": False}
 
@@ -1740,6 +1828,11 @@ class DispatchScheduler:
                         claim_reserved["yes"] = True
                     yield ok
 
+            _cooldown_card_filter = (
+                (lambda run_row, task_row: (str(run_row["run_id"]), str(task_row["card_id"])) not in active_iso_cooldown_keys)
+                if active_iso_cooldown_keys
+                else None
+            )
             try:
                 job = self.store.claim_next_dispatch(
                     available_roles=ready,
@@ -1750,6 +1843,8 @@ class DispatchScheduler:
                     max_concurrency=self.max_concurrency,
                     extra_active_dispatches=extra_active_dispatches,
                     exclude_global_cap_roles=REMOTE_ISOLATED_VERIFY_ROLES,
+                    card_filter=_cooldown_card_filter,
+                    isolated_verify_filter=_isolated_verify_filter,
                 )
             except Exception:
                 if claim_reserved["yes"]:
@@ -2278,6 +2373,22 @@ class DispatchScheduler:
                     )
                 return
 
+            need_isolated_job = bool(job.get("isolatedVerifyRequired"))
+            if need_isolated_job:
+                iso_ok, iso_reason = self._check_isolated_verify_ready(job.get("verifyCommands"))
+                if not iso_ok:
+                    with self._lock:
+                        self._iso_requeue_cooldown[(str(job["runId"]), str(job["cardId"]))] = (
+                            time.monotonic() + float(self._iso_requeue_cooldown_sec)
+                        )
+                    self.store.requeue_undelivered_dispatch(
+                        dispatch_id,
+                        summary=f"下游卡片继承远端提交，Docker 隔离验证运行时不可用，已撤回队列: {iso_reason}",
+                    )
+                    return
+                with self._lock:
+                    self._iso_requeue_cooldown.pop((str(job["runId"]), str(job["cardId"])), None)
+
             try:
                 base_commit = job["baseCommit"] or self.runtime.resolve_head_commit(repo_path)
                 shared_dirs = job["project"].get("readonlyMounts") or []
@@ -2305,6 +2416,12 @@ class DispatchScheduler:
                         except Exception:
                             pass
                     return
+                bind_isolated = bool(
+                    job.get("isolatedVerifyRequired") and job.get("verifyCommands")
+                    and getattr(self.runtime, "name", "") == "local_worktree"
+                )
+                if bind_isolated:
+                    handle.checkout_pin = capture_checkout_pin(handle.worktree_dir, handle.effective_base or base_commit)
                 repo_map_file: Path | None = None
                 repo_map_text = ""
                 if hasattr(self.runtime, "build_repo_map_text"):
@@ -2353,6 +2470,7 @@ class DispatchScheduler:
                     rework_parts.append(fmt_handoff)
             rework_feedback = "\n\n".join(rework_parts)
             last_verify = None
+            verified_commit: dict[str, Any] = {}
             salvaged = False
             salvage_origin_rc = ""
             salvage_origin_exit: int | None = None
@@ -2379,16 +2497,8 @@ class DispatchScheduler:
                 mention_pairs_code = list(zip(included_mention_ids, mention_texts))
                 mentions_confirmed = {"done": False}
 
-                need_isolated_job = bool(job.get("isolatedVerifyRequired"))
-                if need_isolated_job:
-                    iso_checker = getattr(self.runtime, "is_isolated_verify_ready", None)
-                    if callable(iso_checker):
-                        iso_ok, iso_reason = iso_checker()
-                    else:
-                        from .docker_verify import probe_docker_verify_runtime
-
-                        probe = probe_docker_verify_runtime()
-                        iso_ok, iso_reason = bool(probe.get("ok")), str(probe.get("reason") or "")
+                if need_isolated_job and turn > 0:
+                    iso_ok, iso_reason = self._check_isolated_verify_ready(job.get("verifyCommands"))
                     if not iso_ok:
                         self._finish_dispatch(
                             dispatch_id,
@@ -2534,6 +2644,29 @@ class DispatchScheduler:
                                 },
                             )
                         v_kwargs["isolated"] = True
+                        if bind_isolated:
+                            from .runtime import VerifyResult
+
+                            verified_commit.clear()
+                            scope = self.runtime.check_scoped_changes(handle, job["paths"])
+                            if not scope.ok:
+                                return VerifyResult(ok=False, reason_code=scope.reason_code)
+                            snapshots: dict[str, str] = {}
+                            blobs: dict[str, set[str]] = {}
+                            modes: dict[str, str] = {}
+                            base = handle.effective_base or handle.base_commit
+                            if not base or handle.checkout_pin is None:
+                                return VerifyResult(ok=False, reason_code="isolated_verify_unavailable")
+                            try:
+                                _fingerprint_scoped_worktree(
+                                    str(handle.worktree_dir), scope.changed_paths, linked_mounts=handle.linked_mounts,
+                                    blob_hashes_out=blobs, snapshot_hashes_out=snapshots, modes_out=modes,
+                                    from_git_candidates=True, eff_base=base,
+                                )
+                            except StoreError:
+                                return VerifyResult(ok=False, reason_code="isolated_verify_unavailable")
+                            v_kwargs.update(expected_git_base=base, expected_snapshot_files=snapshots)
+                            verified_commit.update(expected_blob_hashes=blobs, expected_modes=modes)
                     try:
                         return self.runtime.run_verification(
                             handle,
@@ -2773,7 +2906,8 @@ class DispatchScheduler:
                             salvage_origin_rc = out_rc
                             salvage_origin_exit = outcome.exit_code
                             break
-                        # Preserve task_cancelled (or daemon shutdown interruption) and non-retryable verify_hook_config_invalid!
+                        # A definitive rejection of the isolated candidate takes
+                        # precedence over the initial worker exit that led to salvage.
                         fail_code = (
                             salvage_verify.reason_code
                             if salvage_verify.reason_code in (
@@ -2781,7 +2915,9 @@ class DispatchScheduler:
                                 "verify_hook_config_invalid",
                                 "isolated_verify_unavailable",
                                 "orphan_process_drain_unverified",
-                            )
+                            ) or (bind_isolated and salvage_verify.reason_code in (
+                                "mcp_verify_content_drift", "headless_write_scope_mismatch",
+                            ))
                             else (out_rc or "headless_timed_out")
                         )
                         if fail_code == "task_cancelled":
@@ -2792,6 +2928,11 @@ class DispatchScheduler:
                             self._capture_handoff(
                                 job, handle, reason_code=fail_code, verify_failure=salvage_verify.failure,
                             )
+                        failed_stats = self._build_stats(
+                            outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info,
+                        )
+                        if bind_isolated and fail_code != out_rc:
+                            failed_stats.update(salvageReasonCode=out_rc, salvageExitCode=outcome.exit_code)
                         self._finish_dispatch(
                             dispatch_id,
                             passed=False,
@@ -2801,7 +2942,7 @@ class DispatchScheduler:
                             actual_model=outcome.actual_model,
                             summary=self._best_summary(outcome),
                             verify_failure=salvage_verify.failure,
-                            stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                            stats=failed_stats,
                         )
                         return
 
@@ -3162,7 +3303,10 @@ class DispatchScheduler:
                     stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
                 )
                 return
-            diff_res = self.runtime.commit_scoped_changes(handle, job["paths"], commit_msg)
+            if bind_isolated and (not verified_commit or not last_verify or not last_verify.ok):
+                self._finish_dispatch(dispatch_id, passed=False, reason_code="isolated_verify_unavailable")
+                return
+            diff_res = self.runtime.commit_scoped_changes(handle, job["paths"], commit_msg, **verified_commit)
             keep_worktree_mounts_detached = True
             if self._is_dispatch_fenced(dispatch_id, cancel_ev):
                 stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
@@ -3346,6 +3490,23 @@ class DispatchScheduler:
                 self._review_locks[task_ref] = lk
             return lk
 
+    def _is_run_terminal_or_inactive(self, task_ref: str) -> bool:
+        try:
+            with self.store._read() as conn:
+                row = conn.execute(
+                    "SELECT status, archived, deleted FROM runs WHERE task_ref = ?",
+                    (task_ref,),
+                ).fetchone()
+            if row is None:
+                return True
+            return (
+                bool(row["archived"])
+                or bool(row["deleted"])
+                or row["status"] in ("accepted", "cancelled")
+            )
+        except Exception:
+            return False
+
     def run_review_for_task(
         self,
         ref: str,
@@ -3403,6 +3564,9 @@ class DispatchScheduler:
                     raise StoreError("project_not_found", f"项目不存在: {detail['projectId']}", status=404)
                 repo_path = Path(proj["workspace_path"])
                 clis = self.clis()
+                def _review_cancel_check() -> bool:
+                    return self._stop.is_set() or self._is_run_terminal_or_inactive(task_ref)
+
                 try:
                     review_res = self._review_runner(
                         detail,
@@ -3410,8 +3574,8 @@ class DispatchScheduler:
                         clis,
                         mode=mode,
                         triggered_by=triggered_by,
-                        timeout_seconds=int(timeout_seconds or self._advisor_timeout_sec),
-                        cancel_check=self._stop.is_set,
+                        timeout_seconds=timeout_seconds,
+                        cancel_check=_review_cancel_check,
                         contract_verifier=self._advisor_contract_verifier,
                     )
                 except ValueError as exc:
@@ -3422,6 +3586,12 @@ class DispatchScheduler:
                         raise StoreError("review_no_committed_changes", "当前任务尚无已提交的代码改动可供审查", status=409) from exc
                     raise StoreError("review_failed", redact_secrets_only(code)[:240], status=500) from exc
 
+                if self._is_run_terminal_or_inactive(task_ref):
+                    raise StoreError(
+                        "run_already_terminal",
+                        "已验收或已取消的任务不可写入新的审查结果",
+                        status=409,
+                    )
                 updated_detail = self.store.save_run_review_result(
                     task_ref,
                     review_res,
@@ -3803,6 +3973,8 @@ class DispatchScheduler:
                                 self.wake()
                             self._sync_keep_awake_from_state()
                             return
+                        if exc.code in ("run_already_terminal", "task_archived", "task_not_found"):
+                            return
                         if _turbo_dispatch_fenced():
                             return
                         try:
@@ -3812,6 +3984,9 @@ class DispatchScheduler:
                                 task_ref=task_ref,
                                 text=f"turbo 合入前只读评审未能完成，已暂停自动合入: {redact_secrets_only(str(exc))[:240]}",
                                 meta={"autoReviewError": redact_secrets_only(str(exc))[:300], "gateMetrics": gate_metrics},
+                                only_if_status="ready_to_accept",
+                                require_active=True,
+                                expected_fingerprint=expected_fp,
                             )
                         except Exception:
                             pass
@@ -3826,6 +4001,9 @@ class DispatchScheduler:
                                 task_ref=task_ref,
                                 text=f"turbo 合入前只读评审未能完成，已暂停自动合入: {redact_secrets_only(str(exc))[:240]}",
                                 meta={"autoReviewError": redact_secrets_only(str(exc))[:300], "gateMetrics": gate_metrics},
+                                only_if_status="ready_to_accept",
+                                require_active=True,
+                                expected_fingerprint=expected_fp,
                             )
                         except Exception:
                             pass
@@ -3852,6 +4030,9 @@ class DispatchScheduler:
                             task_ref=task_ref,
                             text=err_text,
                             meta={"autoReviewError": err_code, "gateMetrics": gate_metrics},
+                            only_if_status="ready_to_accept",
+                            require_active=True,
+                            expected_fingerprint=expected_fp,
                         )
                     except Exception:
                         pass
@@ -3875,6 +4056,9 @@ class DispatchScheduler:
                     task_ref=task_ref,
                     text=f"turbo 自动合入冲突，保留在待验收状态: {redact_secrets_only(str(exc))[:240]}",
                     meta={"autoAcceptError": redact_secrets_only(str(exc))[:300]},
+                    only_if_status="ready_to_accept",
+                    require_active=True,
+                    expected_fingerprint=expected_fp,
                 )
             except Exception:
                 pass

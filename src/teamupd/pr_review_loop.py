@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import subprocess
 import threading
+import time
 from typing import Any, Callable
 
 from trisession.readable_diff import redact_secrets_only
@@ -127,7 +128,21 @@ def _validate_repo(repo: object) -> str:
     owner, name = repo.split("/", 1)
     if ".." in repo or owner in (".", "..") or name in (".", ".."):
         raise ValueError(f"invalid_repo: path traversal not allowed: {repo!r}")
-    return repo
+    return repo.strip().lower()
+
+
+def _validate_force(force: object, *, field: str = "force") -> bool:
+    if not isinstance(force, bool):
+        raise ValueError(f"invalid_{field}: must be a bool, got {force!r}")
+    return force
+
+
+def _validate_claim_gen(claim_gen: object) -> int | None:
+    if claim_gen is None:
+        return None
+    if isinstance(claim_gen, bool) or not isinstance(claim_gen, int) or claim_gen < 0:
+        raise ValueError(f"invalid_claim_gen: must be a non-negative integer or None, got {claim_gen!r}")
+    return claim_gen
 
 
 def _validate_pr_number(pr_number: object) -> int:
@@ -227,10 +242,21 @@ class PrReviewLedger:
 
     def _init_schema(self) -> None:
         with self._lock:
-            with closing(self._connect()) as conn:
-                conn.execute("PRAGMA journal_mode=WAL")
+            with closing(self._connect(isolation_level=None)) as conn:
+                for attempt in range(10):
+                    try:
+                        cur_mode = conn.execute("PRAGMA journal_mode").fetchone()
+                        if cur_mode is not None and str(cur_mode[0]).lower() == "wal":
+                            break
+                        conn.execute("PRAGMA journal_mode=WAL")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if "locked" not in str(exc).lower() or attempt == 9:
+                            raise
+                        time.sleep(0.02 * (attempt + 1))
                 conn.execute("PRAGMA synchronous=NORMAL")
-                with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
                     conn.execute(
                         """
                         CREATE TABLE IF NOT EXISTS pr_reviews (
@@ -242,6 +268,7 @@ class PrReviewLedger:
                             summary TEXT NOT NULL DEFAULT '',
                             findings_count INTEGER NOT NULL DEFAULT 0,
                             review_id TEXT NOT NULL DEFAULT '',
+                            claim_gen INTEGER NOT NULL DEFAULT 0,
                             updated_at TEXT NOT NULL,
                             PRIMARY KEY (repo, pr_number, head_sha)
                         )
@@ -259,9 +286,63 @@ class PrReviewLedger:
                             summary TEXT NOT NULL DEFAULT '',
                             findings_count INTEGER NOT NULL DEFAULT 0,
                             review_id TEXT NOT NULL DEFAULT '',
+                            claim_gen INTEGER NOT NULL DEFAULT 0,
                             created_at TEXT NOT NULL
                         )
                         """
+                    )
+                    for table in ("pr_reviews", "pr_review_events"):
+                        cols = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                        if "claim_gen" not in cols:
+                            conn.execute(f"ALTER TABLE {table} ADD COLUMN claim_gen INTEGER NOT NULL DEFAULT 0")
+                    # Normalize any legacy mixed-case repo keys on migration (keep latest row on collision).
+                    legacy_rows = conn.execute(
+                        """
+                        SELECT repo, pr_number, head_sha, updated_at
+                        FROM pr_reviews
+                        WHERE repo != LOWER(repo)
+                        ORDER BY updated_at ASC, repo ASC
+                        """
+                    ).fetchall()
+                    for lr in legacy_rows:
+                        old_repo = str(lr["repo"])
+                        new_repo = old_repo.lower()
+                        pr_num = int(lr["pr_number"])
+                        sha = str(lr["head_sha"])
+                        lr_updated = str(lr["updated_at"])
+                        existing = conn.execute(
+                            "SELECT updated_at FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?",
+                            (new_repo, pr_num, sha),
+                        ).fetchone()
+                        if existing is None:
+                            cur = conn.execute(
+                                "UPDATE pr_reviews SET repo = ? WHERE repo = ? AND pr_number = ? AND head_sha = ?",
+                                (new_repo, old_repo, pr_num, sha),
+                            )
+                            if cur.rowcount != 1:
+                                raise RuntimeError(f"legacy_migration_failed: expected 1 updated row for {old_repo}#{pr_num}@{sha}")
+                        elif lr_updated > str(existing["updated_at"]):
+                            del_cur = conn.execute(
+                                "DELETE FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?",
+                                (new_repo, pr_num, sha),
+                            )
+                            if del_cur.rowcount != 1:
+                                raise RuntimeError(f"legacy_migration_failed: expected 1 deleted row for {new_repo}#{pr_num}@{sha}")
+                            upd_cur = conn.execute(
+                                "UPDATE pr_reviews SET repo = ? WHERE repo = ? AND pr_number = ? AND head_sha = ?",
+                                (new_repo, old_repo, pr_num, sha),
+                            )
+                            if upd_cur.rowcount != 1:
+                                raise RuntimeError(f"legacy_migration_failed: expected 1 promoted row for {old_repo}#{pr_num}@{sha}")
+                        else:
+                            del_cur = conn.execute(
+                                "DELETE FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?",
+                                (old_repo, pr_num, sha),
+                            )
+                            if del_cur.rowcount != 1:
+                                raise RuntimeError(f"legacy_migration_failed: expected 1 pruned row for {old_repo}#{pr_num}@{sha}")
+                    conn.execute(
+                        "UPDATE pr_review_events SET repo = LOWER(repo) WHERE repo != LOWER(repo)"
                     )
                     conn.execute(
                         """
@@ -269,6 +350,11 @@ class PrReviewLedger:
                         ON pr_review_events (repo, pr_number, created_at DESC, id DESC)
                         """
                     )
+                    conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
 
     @staticmethod
     def _find_matching_rows(
@@ -278,18 +364,28 @@ class PrReviewLedger:
         clean_sha: str,
     ) -> list[sqlite3.Row]:
         # clean_sha is strictly validated [0-9a-f]{7,40}, so LIKE has no wildcard injection.
+        # Full-SHA queries require an exact match so a stored short SHA cannot falsely mark
+        # distinct full SHAs sharing the same prefix as reviewed.
+        if len(clean_sha) == 40:
+            return conn.execute(
+                """
+                SELECT head_sha, verdict, review_id, claim_gen, updated_at
+                FROM pr_reviews
+                WHERE repo = ? AND pr_number = ? AND head_sha = ?
+                """,
+                (clean_repo, clean_pr, clean_sha),
+            ).fetchall()
         return conn.execute(
             """
-            SELECT head_sha, verdict, updated_at
+            SELECT head_sha, verdict, review_id, claim_gen, updated_at
             FROM pr_reviews
             WHERE repo = ? AND pr_number = ?
               AND (
                 head_sha = ?
                 OR (LENGTH(head_sha) > LENGTH(?) AND head_sha LIKE (? || '%'))
-                OR (LENGTH(head_sha) < LENGTH(?) AND ? LIKE (head_sha || '%'))
               )
             """,
-            (clean_repo, clean_pr, clean_sha, clean_sha, clean_sha, clean_sha, clean_sha),
+            (clean_repo, clean_pr, clean_sha, clean_sha, clean_sha),
         ).fetchall()
 
     @staticmethod
@@ -328,6 +424,7 @@ class PrReviewLedger:
         clean_repo = _validate_repo(repo)
         clean_pr = _validate_pr_number(pr_number)
         clean_sha = _validate_head_sha(head_sha)
+        clean_force = _validate_force(force)
         stale_sec = _validate_stale_in_progress_sec(stale_in_progress_sec)
 
         with self._lock:
@@ -341,7 +438,7 @@ class PrReviewLedger:
         row = rows[0] if rows else None
         should, reason, prev_verdict = self._evaluate_review_state(
             row,
-            force=bool(force),
+            force=clean_force,
             stale_sec=stale_sec,
             now_dt=_utc_now(now),
         )
@@ -368,6 +465,7 @@ class PrReviewLedger:
         clean_repo = _validate_repo(repo)
         clean_pr = _validate_pr_number(pr_number)
         clean_sha = _validate_head_sha(head_sha)
+        clean_force = _validate_force(force)
         stale_sec = _validate_stale_in_progress_sec(stale_in_progress_sec)
         clean_role = _sanitize_short_field(reviewer_role, 64)
         clean_summary = _sanitize_summary(summary)
@@ -384,10 +482,17 @@ class PrReviewLedger:
                         raise ValueError(
                             f"ambiguous_head_sha: {clean_sha!r} matches {len(rows)} recorded SHAs for {clean_repo}#{clean_pr}"
                         )
+                    if len(clean_sha) != 40:
+                        if len(rows) == 1 and len(str(rows[0]["head_sha"])) == 40:
+                            clean_sha = str(rows[0]["head_sha"])
+                        else:
+                            raise ValueError(
+                                f"full_head_sha_required: claim_review requires a full 40-char SHA, got {clean_sha!r}"
+                            )
                     row = rows[0] if rows else None
                     should, reason, prev_verdict = self._evaluate_review_state(
                         row,
-                        force=bool(force),
+                        force=clean_force,
                         stale_sec=stale_sec,
                         now_dt=now_dt,
                     )
@@ -404,6 +509,7 @@ class PrReviewLedger:
                         }
 
                     store_sha = clean_sha
+                    row_gen = int(row["claim_gen"] or 0) if row is not None else 0
                     if row is not None:
                         existing_sha = str(row["head_sha"])
                         if len(existing_sha) > len(clean_sha):
@@ -414,20 +520,27 @@ class PrReviewLedger:
                                 (clean_repo, clean_pr, existing_sha),
                             )
 
-                    if force:
+                    next_gen_row = conn.execute(
+                        "SELECT COALESCE(MAX(claim_gen), 0) FROM pr_review_events"
+                    ).fetchone()
+                    global_max_gen = int(next_gen_row[0] or 0) if next_gen_row is not None else 0
+                    new_claim_gen = max(global_max_gen, row_gen) + 1
+
+                    if clean_force:
                         cur = conn.execute(
                             """
                             INSERT INTO pr_reviews (
                                 repo, pr_number, head_sha, verdict, reviewer_role,
-                                summary, findings_count, review_id, updated_at
+                                summary, findings_count, review_id, claim_gen, updated_at
                             )
-                            VALUES (?, ?, ?, 'in_progress', ?, ?, 0, ?, ?)
+                            VALUES (?, ?, ?, 'in_progress', ?, ?, 0, ?, ?, ?)
                             ON CONFLICT(repo, pr_number, head_sha) DO UPDATE SET
                                 verdict = 'in_progress',
                                 reviewer_role = excluded.reviewer_role,
                                 summary = excluded.summary,
                                 findings_count = 0,
                                 review_id = excluded.review_id,
+                                claim_gen = excluded.claim_gen,
                                 updated_at = excluded.updated_at
                             """,
                             (
@@ -437,6 +550,7 @@ class PrReviewLedger:
                                 clean_role,
                                 clean_summary,
                                 clean_review_id,
+                                new_claim_gen,
                                 ts_iso,
                             ),
                         )
@@ -445,15 +559,16 @@ class PrReviewLedger:
                             """
                             INSERT INTO pr_reviews (
                                 repo, pr_number, head_sha, verdict, reviewer_role,
-                                summary, findings_count, review_id, updated_at
+                                summary, findings_count, review_id, claim_gen, updated_at
                             )
-                            VALUES (?, ?, ?, 'in_progress', ?, ?, 0, ?, ?)
+                            VALUES (?, ?, ?, 'in_progress', ?, ?, 0, ?, ?, ?)
                             ON CONFLICT(repo, pr_number, head_sha) DO UPDATE SET
                                 verdict = 'in_progress',
                                 reviewer_role = excluded.reviewer_role,
                                 summary = excluded.summary,
                                 findings_count = 0,
                                 review_id = excluded.review_id,
+                                claim_gen = excluded.claim_gen,
                                 updated_at = excluded.updated_at
                             WHERE pr_reviews.verdict NOT IN ('approved', 'changes_requested', 'commented')
                             """,
@@ -464,6 +579,7 @@ class PrReviewLedger:
                                 clean_role,
                                 clean_summary,
                                 clean_review_id,
+                                new_claim_gen,
                                 ts_iso,
                             ),
                         )
@@ -483,9 +599,9 @@ class PrReviewLedger:
                         """
                         INSERT INTO pr_review_events (
                             repo, pr_number, head_sha, verdict, reviewer_role,
-                            summary, findings_count, review_id, created_at
+                            summary, findings_count, review_id, claim_gen, created_at
                         )
-                        VALUES (?, ?, ?, 'in_progress', ?, ?, 0, ?, ?)
+                        VALUES (?, ?, ?, 'in_progress', ?, ?, 0, ?, ?, ?)
                         """,
                         (
                             clean_repo,
@@ -494,12 +610,14 @@ class PrReviewLedger:
                             clean_role,
                             clean_summary,
                             clean_review_id,
+                            new_claim_gen,
                             ts_iso,
                         ),
                     )
                     conn.execute("COMMIT")
                 except Exception:
-                    conn.execute("ROLLBACK")
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
                     raise
 
         return {
@@ -513,6 +631,7 @@ class PrReviewLedger:
             "reviewerRole": clean_role,
             "summary": clean_summary,
             "reviewId": clean_review_id,
+            "claimGen": new_claim_gen,
             "updatedAt": ts_iso,
         }
 
@@ -529,12 +648,18 @@ class PrReviewLedger:
         review_id: str = "",
         updated_at: datetime | None = None,
         force: bool = False,
+        claim_gen: int | None = None,
+        override_verdict: bool = False,
     ) -> dict[str, Any]:
         clean_repo = _validate_repo(repo)
         clean_pr = _validate_pr_number(pr_number)
         clean_sha = _validate_head_sha(head_sha)
         clean_verdict = _validate_verdict(verdict)
         clean_findings = _validate_findings_count(findings_count)
+        clean_force = _validate_force(force)
+        clean_override = _validate_force(override_verdict, field="override_verdict")
+        clean_claim_gen = _validate_claim_gen(claim_gen)
+        authorized_override = clean_force or clean_override
         clean_role = _sanitize_short_field(reviewer_role, 64)
         clean_summary = _sanitize_summary(summary)
         clean_review_id = _sanitize_short_field(review_id, 128)
@@ -544,68 +669,162 @@ class PrReviewLedger:
             with closing(self._connect(isolation_level=None)) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    rows = self._find_matching_rows(conn, clean_repo, clean_pr, clean_sha)
-                    if len(rows) > 1:
-                        raise ValueError(
-                            f"ambiguous_head_sha: {clean_sha!r} matches {len(rows)} recorded SHAs for {clean_repo}#{clean_pr}"
-                        )
-                    row = rows[0] if rows else None
-                    if (
-                        row is not None
-                        and str(row["verdict"]) in _COMPLETED_VERDICTS
-                        and clean_verdict not in _COMPLETED_VERDICTS
-                        and not force
-                    ):
-                        raise ValueError(
-                            f"cannot_overwrite_completed_verdict: {row['verdict']!r} cannot be "
-                            f"overwritten by {clean_verdict!r} without force=True"
-                        )
+                    row: sqlite3.Row | None = None
+                    if clean_claim_gen is not None:
+                        row = conn.execute(
+                            """
+                            SELECT head_sha, verdict, review_id, claim_gen, updated_at
+                            FROM pr_reviews
+                            WHERE repo = ? AND pr_number = ? AND head_sha = ?
+                            """,
+                            (clean_repo, clean_pr, clean_sha),
+                        ).fetchone()
+                    if row is None:
+                        rows = self._find_matching_rows(conn, clean_repo, clean_pr, clean_sha)
+                        if len(rows) > 1:
+                            raise ValueError(
+                                f"ambiguous_head_sha: {clean_sha!r} matches {len(rows)} recorded SHAs for {clean_repo}#{clean_pr}"
+                            )
+                        row = rows[0] if rows else None
+                    if row is not None:
+                        row_verdict = str(row["verdict"])
+                        row_review_id = str(row["review_id"])
+                        row_claim_gen = int(row["claim_gen"] or 0)
+                        if not authorized_override:
+                            if row_claim_gen > 0 and clean_claim_gen is None:
+                                raise ValueError(
+                                    f"stale_claim_gen: claim_gen={row_claim_gen} required for claimed review"
+                                )
+                            if clean_claim_gen is not None and clean_claim_gen != row_claim_gen:
+                                raise ValueError(
+                                    f"stale_claim_gen: expected claim_gen={row_claim_gen}, got {clean_claim_gen}"
+                                )
+                            if row_review_id and clean_review_id != row_review_id:
+                                raise ValueError(
+                                    f"stale_review_id: active review_id is {row_review_id!r}, got {clean_review_id!r}"
+                                )
+                            if row_verdict in _COMPLETED_VERDICTS and clean_verdict != row_verdict:
+                                raise ValueError(
+                                    f"cannot_overwrite_completed_verdict: {row_verdict!r} cannot be "
+                                    f"overwritten by {clean_verdict!r} without force=True"
+                                )
+                        store_claim_gen = (row_claim_gen + 1) if authorized_override else row_claim_gen
+                    else:
+                        if not authorized_override and clean_claim_gen not in (None, 0):
+                            raise ValueError(
+                                f"stale_claim_gen: no active claim for {clean_repo}#{clean_pr}@{clean_sha}"
+                            )
+                        store_claim_gen = 0
 
                     store_sha = clean_sha
                     if row is not None:
                         existing_sha = str(row["head_sha"])
                         if len(existing_sha) > len(clean_sha):
                             store_sha = existing_sha
-                        elif existing_sha != store_sha:
+                        if existing_sha != store_sha:
                             conn.execute(
                                 "DELETE FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?",
                                 (clean_repo, clean_pr, existing_sha),
                             )
-
-                    conn.execute(
-                        """
-                        INSERT INTO pr_reviews (
-                            repo, pr_number, head_sha, verdict, reviewer_role,
-                            summary, findings_count, review_id, updated_at
+                            conn.execute(
+                                """
+                                INSERT INTO pr_reviews (
+                                    repo, pr_number, head_sha, verdict, reviewer_role,
+                                    summary, findings_count, review_id, claim_gen, updated_at
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    clean_repo,
+                                    clean_pr,
+                                    store_sha,
+                                    clean_verdict,
+                                    clean_role,
+                                    clean_summary,
+                                    clean_findings,
+                                    clean_review_id,
+                                    store_claim_gen,
+                                    ts_iso,
+                                ),
+                            )
+                        elif authorized_override:
+                            conn.execute(
+                                """
+                                UPDATE pr_reviews
+                                SET verdict = ?, reviewer_role = ?, summary = ?,
+                                    findings_count = ?, review_id = ?, claim_gen = ?, updated_at = ?
+                                WHERE repo = ? AND pr_number = ? AND head_sha = ?
+                                """,
+                                (
+                                    clean_verdict,
+                                    clean_role,
+                                    clean_summary,
+                                    clean_findings,
+                                    clean_review_id,
+                                    store_claim_gen,
+                                    ts_iso,
+                                    clean_repo,
+                                    clean_pr,
+                                    store_sha,
+                                ),
+                            )
+                        else:
+                            cur = conn.execute(
+                                """
+                                UPDATE pr_reviews
+                                SET verdict = ?, reviewer_role = ?, summary = ?,
+                                    findings_count = ?, review_id = ?, updated_at = ?
+                                WHERE repo = ? AND pr_number = ? AND head_sha = ?
+                                  AND review_id = ? AND claim_gen = ?
+                                """,
+                                (
+                                    clean_verdict,
+                                    clean_role,
+                                    clean_summary,
+                                    clean_findings,
+                                    clean_review_id,
+                                    ts_iso,
+                                    clean_repo,
+                                    clean_pr,
+                                    store_sha,
+                                    row_review_id,
+                                    row_claim_gen,
+                                ),
+                            )
+                            if cur.rowcount != 1:
+                                raise ValueError(
+                                    f"stale_claim: concurrent update prevented recording review for {clean_repo}#{clean_pr}@{store_sha}"
+                                )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO pr_reviews (
+                                repo, pr_number, head_sha, verdict, reviewer_role,
+                                summary, findings_count, review_id, claim_gen, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                clean_repo,
+                                clean_pr,
+                                store_sha,
+                                clean_verdict,
+                                clean_role,
+                                clean_summary,
+                                clean_findings,
+                                clean_review_id,
+                                store_claim_gen,
+                                ts_iso,
+                            ),
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(repo, pr_number, head_sha) DO UPDATE SET
-                            verdict = excluded.verdict,
-                            reviewer_role = excluded.reviewer_role,
-                            summary = excluded.summary,
-                            findings_count = excluded.findings_count,
-                            review_id = excluded.review_id,
-                            updated_at = excluded.updated_at
-                        """,
-                        (
-                            clean_repo,
-                            clean_pr,
-                            store_sha,
-                            clean_verdict,
-                            clean_role,
-                            clean_summary,
-                            clean_findings,
-                            clean_review_id,
-                            ts_iso,
-                        ),
-                    )
+
                     conn.execute(
                         """
                         INSERT INTO pr_review_events (
                             repo, pr_number, head_sha, verdict, reviewer_role,
-                            summary, findings_count, review_id, created_at
+                            summary, findings_count, review_id, claim_gen, created_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             clean_repo,
@@ -616,12 +835,14 @@ class PrReviewLedger:
                             clean_summary,
                             clean_findings,
                             clean_review_id,
+                            store_claim_gen,
                             ts_iso,
                         ),
                     )
                     conn.execute("COMMIT")
                 except Exception:
-                    conn.execute("ROLLBACK")
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
                     raise
 
         return {
@@ -633,6 +854,7 @@ class PrReviewLedger:
             "summary": clean_summary,
             "findingsCount": clean_findings,
             "reviewId": clean_review_id,
+            "claimGen": store_claim_gen,
             "updatedAt": ts_iso,
         }
 

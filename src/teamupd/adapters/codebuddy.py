@@ -1,8 +1,10 @@
 """Built-in CodeBuddy CLI adapter."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import re
 import stat
 from typing import Any
 
@@ -13,17 +15,55 @@ from .base import (
     classify_tool_activity,
     parse_jsonl_events,
     resolve_executable,
-    resolve_npm_cmd_node_entry,
     safe_exe_basename,
 )
 
+_CODEBUDDY_NPM_PKG_DIRS: tuple[tuple[str, ...], ...] = (
+    ("node_modules", "@tencent-ai", "codebuddy-code"),
+    ("node_modules", "@codebuddy", "cli"),
+)
+
 _CODEBUDDY_NPM_ENTRIES: tuple[str, ...] = (
+    "node_modules/@tencent-ai/codebuddy-code/bin/codebuddy",
     "node_modules/@tencent-ai/codebuddy-code/cli.js",
     "node_modules/@tencent-ai/codebuddy-code/dist/cli.js",
     "node_modules/@tencent-ai/codebuddy-code/dist/index.js",
+    "node_modules/@codebuddy/cli/bin/codebuddy",
     "node_modules/@codebuddy/cli/cli.js",
     "node_modules/@codebuddy/cli/dist/cli.js",
 )
+
+_ENTRY_JS_SUFFIXES = frozenset((".js", ".mjs", ".cjs"))
+_NODE_SHEBANG_RE = re.compile(rb"^#!\s*(?:/usr/bin/env\s+(?:-S\s+)?node|[^\r\n]*/node)(?:\s|$)")
+_NEGATIVE_RESULT_VALUES = frozenset((
+    "error",
+    "failed",
+    "failure",
+    "cancelled",
+    "canceled",
+    "aborted",
+    "timeout",
+    "timed_out",
+    "interrupted",
+    "stopped",
+    "incomplete",
+    "denied",
+    "rejected",
+))
+
+
+def _is_negative_result_field(val: str) -> bool:
+    if not val:
+        return False
+    return (
+        val in _NEGATIVE_RESULT_VALUES
+        or val.startswith("error")
+        or val.startswith("fail")
+        or val.startswith("cancel")
+        or val.startswith("abort")
+        or val.startswith("timeout")
+        or val.startswith("timed_out")
+    )
 
 
 def _is_symlink_or_reparse_point(path: Path) -> bool:
@@ -59,6 +99,144 @@ def _is_regular_file_no_follow(path: Path) -> bool:
     return stat.S_ISREG(st.st_mode)
 
 
+def _is_safe_path_no_symlinks(path: Path, *, expect_dir: bool = False) -> bool:
+    raw = str(path)
+    if not raw or raw.startswith("\\\\") or raw.startswith("//") or "\x00" in raw:
+        return False
+    if not path.is_absolute() or ".." in path.parts:
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    for ancestor in path.parents:
+        if ancestor == ancestor.parent:
+            continue
+        try:
+            st_anc = os.lstat(ancestor)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st_anc.st_mode):
+            return False
+        anc_attrs = getattr(st_anc, "st_file_attributes", 0)
+        if anc_attrs and (anc_attrs & reparse_flag):
+            return False
+        if not stat.S_ISDIR(st_anc.st_mode):
+            return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    if file_attrs and (file_attrs & reparse_flag):
+        return False
+    return stat.S_ISDIR(st.st_mode) if expect_dir else stat.S_ISREG(st.st_mode)
+
+
+def _has_node_shebang(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(256)
+    except OSError:
+        return False
+    first_line = head.split(b"\n", 1)[0].rstrip(b"\r")
+    return bool(_NODE_SHEBANG_RE.match(first_line))
+
+
+def _is_valid_codebuddy_entry_file(path: Path) -> bool:
+    if not _is_safe_path_no_symlinks(path, expect_dir=False):
+        return False
+    if path.suffix.lower() in _ENTRY_JS_SUFFIXES:
+        return True
+    if path.suffix == "" and _has_node_shebang(path):
+        return True
+    return False
+
+
+def _extract_pkg_bin_entry(pkg_dir: Path) -> Path | None:
+    if not _is_safe_path_no_symlinks(pkg_dir, expect_dir=True):
+        return None
+    pkg_json = pkg_dir / "package.json"
+    if not _is_safe_path_no_symlinks(pkg_json, expect_dir=False):
+        return None
+    try:
+        with pkg_json.open("rb") as fh:
+            raw = fh.read(512 * 1024 + 1)
+        if len(raw) > 512 * 1024:
+            return None
+        parsed = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    bin_field = parsed.get("bin")
+    candidates: list[str] = []
+    if isinstance(bin_field, dict):
+        for key in ("codebuddy", "cbc"):
+            val = bin_field.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val.strip())
+    elif isinstance(bin_field, str) and bin_field.strip():
+        candidates.append(bin_field.strip())
+    for rel in candidates:
+        if "\x00" in rel or rel.startswith(("/", "\\")):
+            continue
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or rel_path.drive or ".." in rel_path.parts:
+            continue
+        cand = pkg_dir / rel_path
+        if pkg_dir not in cand.parents:
+            continue
+        if _is_valid_codebuddy_entry_file(cand):
+            return cand
+    return None
+
+
+def resolve_codebuddy_npm_node_entry(cmd_path: str) -> tuple[str, str]:
+    """Safely resolve a Windows npm `.cmd`/`.bat` shim for CodeBuddy to `(node_exe, entry_path)`.
+
+    Preserves absolute-path, non-UNC, symlink, and NTFS reparse-point checks across
+    the shim, package directory, entry script, node executable, and all ancestor dirs.
+    """
+    text = str(cmd_path or "").strip()
+    if not text or "\x00" in text or text.startswith("\\\\") or text.startswith("//"):
+        return "", ""
+    cmd_file = Path(text)
+    if cmd_file.suffix.lower() not in (".cmd", ".bat"):
+        return "", ""
+    if not _is_safe_path_no_symlinks(cmd_file, expect_dir=False):
+        return "", ""
+    npm_dir = cmd_file.parent
+    entry_path: Path | None = None
+    for pkg_parts in _CODEBUDDY_NPM_PKG_DIRS:
+        entry_path = _extract_pkg_bin_entry(npm_dir.joinpath(*pkg_parts))
+        if entry_path is not None:
+            break
+    if entry_path is None:
+        for rel in _CODEBUDDY_NPM_ENTRIES:
+            cand = npm_dir / rel
+            if _is_valid_codebuddy_entry_file(cand):
+                entry_path = cand
+                break
+    if entry_path is None:
+        return "", ""
+
+    node_exe = ""
+    sibling_node_exe = npm_dir / "node.exe"
+    if _is_safe_path_no_symlinks(sibling_node_exe, expect_dir=False):
+        node_exe = str(sibling_node_exe)
+    elif os.name != "nt" and _is_safe_path_no_symlinks(npm_dir / "node", expect_dir=False):
+        node_exe = str(npm_dir / "node")
+    else:
+        found = resolve_executable("node.exe")
+        if not found and os.name != "nt":
+            found = resolve_executable("node")
+        if found and _is_safe_path_no_symlinks(Path(found), expect_dir=False):
+            node_exe = found
+    if not node_exe:
+        return "", ""
+    return node_exe, str(entry_path)
+
+
 def _validate_entry_js(raw: Any) -> str:
     text = str(raw or "").strip()
     if not text:
@@ -69,8 +247,9 @@ def _validate_entry_js(raw: Any) -> str:
     is_abs = p.is_absolute() or (
         len(text) >= 3 and text[0].isalpha() and text[1] == ":" and text[2] in ("/", "\\")
     )
-    if not is_abs or p.suffix.lower() != ".js":
-        raise ValueError(f"invalid entry_js: must be an absolute .js file path, got {text!r}")
+    suffix = p.suffix.lower()
+    if not is_abs or (suffix not in _ENTRY_JS_SUFFIXES and suffix != ""):
+        raise ValueError(f"invalid entry_js: must be an absolute Node entry path, got {text!r}")
     if ".." in p.parts:
         raise ValueError(f"invalid entry_js: path traversal not allowed: {text!r}")
     for ancestor in p.parents:
@@ -91,6 +270,8 @@ def _validate_entry_js(raw: Any) -> str:
             raise ValueError(f"invalid entry_js: reparse point not allowed: {text!r}")
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"invalid entry_js: must be a regular file: {text!r}")
+    if suffix == "" and (st is None or not _has_node_shebang(p)):
+        raise ValueError(f"invalid entry_js: extensionless entry must exist with Node shebang, got {text!r}")
     return text
 
 
@@ -149,10 +330,10 @@ class CodeBuddyAdapter(CliAdapter):
                 )
         if not exe:
             return "", {}, "未检测到 codebuddy CLI"
-        if os.name == "nt" and Path(exe).suffix.lower() in (".cmd", ".bat"):
-            node_exe, entry_js = resolve_npm_cmd_node_entry(exe, _CODEBUDDY_NPM_ENTRIES)
+        if Path(exe).suffix.lower() in (".cmd", ".bat"):
+            node_exe, entry_js = resolve_codebuddy_npm_node_entry(exe)
             if not node_exe or not entry_js:
-                return "", {}, "检测到 codebuddy.cmd 但未找到配套 node.exe 或 cli.js 入口"
+                return "", {}, "检测到 codebuddy.cmd 但未找到配套 node.exe 或入口脚本"
             return node_exe, {"entry_js": entry_js}, ""
         return exe, {}, ""
 
@@ -210,13 +391,20 @@ class CodeBuddyAdapter(CliAdapter):
                 sid = str(ev.get("session_id") or ev.get("sessionId"))
             if not result_seen and ev_t == "result":
                 result_seen = True
-                subtype = str(ev.get("subtype") or "").strip().lower()
-                status = str(ev.get("status") or "").strip().lower()
+                raw_subtype = ev.get("subtype")
+                raw_status = ev.get("status")
+                bad_type = (
+                    (raw_subtype is not None and not isinstance(raw_subtype, str))
+                    or (raw_status is not None and not isinstance(raw_status, str))
+                )
+                subtype = raw_subtype.strip().lower() if isinstance(raw_subtype, str) else ""
+                status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
                 if (
-                    ev.get("is_error")
-                    or subtype.startswith("error")
-                    or subtype in ("cancelled", "aborted", "timeout")
-                    or status in ("error", "failed")
+                    bad_type
+                    or ev.get("is_error")
+                    or bool(ev.get("error"))
+                    or _is_negative_result_field(subtype)
+                    or _is_negative_result_field(status)
                 ):
                     completed = False
                 else:

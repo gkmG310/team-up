@@ -3,10 +3,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 import re
+import shlex
 from typing import Any
+
+from .framework_results import _FrameworkCheck, run_python_test_check
 
 __all__ = [
     "EVIDENCE_LEVELS",
+    "run_python_test_check",
     "normalize_evidence_level",
     "classify_check_level",
     "evaluate_evidence_ladder",
@@ -35,13 +39,46 @@ _NAME_L2_RE = re.compile(
 _NAME_L1_RE = re.compile(
     r"(?i)(?:^|[^a-z0-9])(?:py[-_ ]?compile|tsc|ruff|eslint|mypy|flake8|pylint|pyright|biome|cargo[-_ ]?check|go[-_ ]?vet|lint|typecheck|compile|hygiene)(?:$|[^a-z0-9])"
 )
-
 _L3_EXES: frozenset[str] = frozenset({"docker", "podman", "playwright", "cypress"})
 _L2_EXES: frozenset[str] = frozenset({"pytest", "vitest", "jest", "mocha", "unittest"})
 _L1_EXES: frozenset[str] = frozenset(
     {"py_compile", "tsc", "ruff", "eslint", "mypy", "flake8", "pylint", "pyright", "biome"}
 )
 _PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$|^py$")
+_INFO_ONLY_FLAGS: frozenset[str] = frozenset({
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--collect-only",
+    "--collectonly",
+    "--co",
+    "--fixtures",
+    "--fixtures-per-test",
+    "--funcargs",
+    "--markers",
+    "--setup-plan",
+    "--setup-only",
+    "--cache-show",
+    "--trace-config",
+    "--list",
+    "--listtests",
+    "--list-tests",
+    "-list",
+    "--no-run",
+    "--show-settings",
+    "--showconfig",
+})
+_INFO_ONLY_FLAG_PREFIXES: tuple[str, ...] = tuple(
+    f"{flag.lower()}=" for flag in _INFO_ONLY_FLAGS if flag.startswith("--") or flag == "-list"
+)
+_INFO_ONLY_SUBCOMMANDS: frozenset[str] = frozenset({"help", "version", "rule", "linter", "info"})
+_VERSION_SHORT_V_EXES: frozenset[str] = frozenset(
+    {"node", "npm", "pnpm", "yarn", "tsc", "eslint", "deno", "bun", "docker", "podman"}
+)
+_LEGACY_ARTIFACT_CHECK_KINDS: frozenset[str] = frozenset(
+    {"readback_confirmed", "conclusion_present", "citations_present"}
+)
 
 
 def normalize_evidence_level(raw: Any) -> str:
@@ -83,16 +120,123 @@ def _classify_name_only(check_name: str) -> str:
     return ""
 
 
+def _validate_argv(argv: Any) -> list[str] | None:
+    """Return stripped argv token list iff argv is a non-empty list/tuple of non-empty strings."""
+    if not isinstance(argv, (list, tuple)) or len(argv) == 0:
+        return None
+    out: list[str] = []
+    for tok in argv:
+        if not isinstance(tok, str):
+            return None
+        clean = tok.strip()
+        if not clean:
+            return None
+        out.append(clean)
+    return out
+
+
+def _token_is_info_flag(tok: str) -> bool:
+    tok_low = tok.lower()
+    return (
+        tok in _INFO_ONLY_FLAGS
+        or tok_low in _INFO_ONLY_FLAGS
+        or any(tok_low.startswith(prefix) for prefix in _INFO_ONLY_FLAG_PREFIXES)
+    )
+
+
+def _addopts_has_info_flag(opt_val: str) -> bool:
+    cleaned = opt_val.strip().lstrip("=").strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned.lower().startswith("addopts="):
+        return False
+    raw_val = cleaned.split("=", 1)[1].strip()
+    if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("'", '"'):
+        raw_val = raw_val[1:-1].strip()
+    try:
+        sub_toks = shlex.split(raw_val, posix=True)
+    except ValueError:
+        sub_toks = raw_val.split()
+    return any(_token_is_info_flag(sub_tok.strip("'\"")) for sub_tok in sub_toks)
+
+
+def _is_non_executing_info_argv(exe: str, rest: Sequence[str]) -> bool:
+    """Return True if argv only queries version/help info rather than executing a real check."""
+    args_before_dd: list[str] = []
+    for tok in rest:
+        if tok == "--":
+            break
+        args_before_dd.append(tok)
+
+    first_pos = ""
+    i = 0
+    while i < len(args_before_dd):
+        tok = args_before_dd[i]
+        tok_low = tok.lower()
+        if _token_is_info_flag(tok):
+            return True
+        if tok_low in ("-o", "--override-ini") and i + 1 < len(args_before_dd):
+            if _addopts_has_info_flag(args_before_dd[i + 1]):
+                return True
+            i += 2
+            continue
+        if tok_low.startswith("-o") and len(tok) > 2:
+            if _addopts_has_info_flag(tok[2:]):
+                return True
+        if tok_low.startswith("--override-ini="):
+            if _addopts_has_info_flag(tok.split("=", 1)[1]):
+                return True
+        if tok == "-v" and exe in _VERSION_SHORT_V_EXES:
+            return True
+        if not first_pos and not tok.startswith("-"):
+            first_pos = tok_low
+        i += 1
+
+    if first_pos in _INFO_ONLY_SUBCOMMANDS:
+        return True
+
+    # Bare `ruff` (no subcommand or target path) does not execute a lint check.
+    if exe == "ruff" and not first_pos:
+        return True
+
+    return False
+
+
+def _is_python_script_argv(tokens: Sequence[str]) -> bool:
+    """Return True iff tokens invoke a Python interpreter with a script path (not -c/-m/info)."""
+    if not tokens:
+        return False
+    exe = _exe_stem(tokens[0])
+    if not _PYTHON_EXE_RE.match(exe):
+        return False
+    rest = tokens[1:]
+    if _is_non_executing_info_argv(exe, rest):
+        return False
+    idx = 0
+    while idx < len(rest):
+        tok = rest[idx]
+        if tok in ("-m", "-c", "-"):
+            return False
+        if tok.startswith("-"):
+            if tok in ("-W", "-X") and idx + 1 < len(rest):
+                idx += 2
+            else:
+                idx += 1
+            continue
+        return True
+    return False
+
+
 def _classify_argv_command(argv: Sequence[Any] | None) -> str:
     """Classify strictly from executable and subcommand/module tokens, never file paths or -k args."""
-    if not isinstance(argv, Sequence) or isinstance(argv, (str, bytes, bytearray)):
-        return ""
-    tokens = [tok.strip() for tok in argv if isinstance(tok, str) and tok.strip()]
-    if not tokens:
+    tokens = _validate_argv(argv)
+    if tokens is None:
         return ""
 
     exe = _exe_stem(tokens[0])
     rest = tokens[1:]
+    if _is_non_executing_info_argv(exe, rest):
+        return ""
 
     # Unwrap common runners (uv run ..., poetry run ..., npx ..., pnpm/yarn exec/dlx ...)
     if exe in ("uv", "poetry") and rest and rest[0].lower() == "run":
@@ -142,9 +286,10 @@ def _classify_argv_command(argv: Sequence[Any] | None) -> str:
         return ""
 
     if exe == "node":
-        for tok in rest:
+        for i, tok in enumerate(rest):
             if tok in ("--check", "-c"):
-                return "L1"
+                # Require at least one target file argument after --check / -c.
+                return "L1" if any(t.strip() and not t.startswith("-") for t in rest[i + 1 :]) else ""
             if not tok.startswith("-"):
                 break
         return ""
@@ -155,6 +300,11 @@ def _classify_argv_command(argv: Sequence[Any] | None) -> str:
             tok = rest[idx]
             if tok == "-m" and idx + 1 < len(rest):
                 mod = rest[idx + 1].strip().lower().split(".", 1)[0]
+                mod_rest = rest[idx + 2 :]
+                if _is_non_executing_info_argv(mod, mod_rest):
+                    return ""
+                if mod == "py_compile" and not any(t.strip() and not t.startswith("-") for t in mod_rest):
+                    return ""
                 if mod in _L3_EXES:
                     return "L3"
                 if mod in _L2_EXES:
@@ -184,15 +334,53 @@ def classify_check_level(
 ) -> str:
     """Classify a verification check into L1/L2/L3 from check name and executable/subcommand only.
 
+    When `argv` is explicitly provided, it MUST be a well-formed executed check command
+    (not a version/help probe, unknown executable, or malformed argv) to promote to L1/L2.
     Returns 'L0' (fail-closed unknown) when neither command nor check name identifies a known tier.
     """
-    cmd_level = _classify_argv_command(argv)
-    if cmd_level:
-        return cmd_level
+    if argv is not None:
+        tokens = _validate_argv(argv)
+        if tokens is None:
+            return "L0"
+        cmd_level = _classify_argv_command(tokens)
+        if cmd_level:
+            return cmd_level
+        if _is_python_script_argv(tokens) and _classify_name_only(check_name) == "L3":
+            return "L3"
+        return "L0"
     name_level = _classify_name_only(check_name)
     if name_level:
         return name_level
     return "L0"
+
+
+def _test_outcome(raw: Mapping[str, Any]) -> tuple[str, str]:
+    # Legacy commands, user JSON and output previews can never attest to a pass.
+    if type(raw) is not _FrameworkCheck:
+        if any(raw.get(k) is False for k in ("ok", "passed")) or any(
+            type(raw.get(k)) is int and raw[k] != 0 for k in ("exitCode", "exit_code")
+        ):
+            return "failed", "test_command_failed"
+        return "unverified", "missing_framework_result"
+
+    if raw.status != "exited":
+        return "unverified", "test_process_" + raw.status
+    counts = raw.counts
+    if counts is not None:
+        if counts.failed or counts.errors or counts.unexpected:
+            return "failed", "test_run_failed"
+        if raw.exit_code == 5 and raw.argv[3] in ("pytest", "unittest") and not counts.passed:
+            return "unverified", "no_passing_tests"
+        if raw.exit_code != 0:
+            return "failed", "test_command_failed"
+        if not counts.passed:
+            return "unverified", "no_passing_tests"
+        return "passed", ""
+    if raw.receipt_state == "interrupted" and raw.exit_code in (0, 2):
+        return "unverified", "test_process_interrupted"
+    if type(raw.exit_code) is int and raw.exit_code != 0:
+        return "failed", "test_command_failed"
+    return "unverified", "missing_framework_result"
 
 
 def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
@@ -206,18 +394,39 @@ def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
     raw_name = raw.get("name") if raw.get("name") is not None else raw.get("checkName")
     clean_name = str(raw_name).strip() if isinstance(raw_name, str) else ""
     display_name = clean_name or f"check-{idx}"
-    raw_argv = raw.get("argv")
-    argv = list(raw_argv) if isinstance(raw_argv, (list, tuple)) else None
+    has_argv = "argv" in raw and raw["argv"] is not None
+    raw_argv = raw.get("argv") if has_argv else None
 
-    auto_level = classify_check_level(clean_name, argv)
+    raw_kind = raw.get("kind")
+    clean_kind = str(raw_kind).strip().lower() if isinstance(raw_kind, str) else ""
+    if clean_kind in _LEGACY_ARTIFACT_CHECK_KINDS or (
+        "kind" in raw and not clean_name and not has_argv
+    ):
+        legacy_name = (
+            str(raw_kind).strip()
+            if isinstance(raw_kind, str) and str(raw_kind).strip()
+            else display_name
+        )
+        return {
+            "name": legacy_name,
+            "level": "L0",
+            "passed": False,
+            "reason": "legacy_artifact_acceptance_check_not_code_evidence",
+        }
+
+    # Only the local runner knows the invoked framework without inspecting argv.
+    auto_level = "L2" if type(raw) is _FrameworkCheck else classify_check_level(clean_name, raw_argv)
     level = auto_level
     invalid_level_reason = ""
     if "level" in raw and raw["level"] is not None:
         exp_raw = raw["level"]
         if isinstance(exp_raw, str) and exp_raw.strip().upper() in _VALID_CHECK_LEVELS:
             exp_lvl = exp_raw.strip().upper()
-            # Never trust self-reported level to elevate auto-classified level.
-            if _LEVEL_RANK[exp_lvl] < _LEVEL_RANK[auto_level]:
+            # Never trust self-reported level to elevate auto-classified level,
+            # and never allow non-L1 checks to relabel themselves as L1.
+            if _LEVEL_RANK[exp_lvl] < _LEVEL_RANK[auto_level] and not (
+                exp_lvl == "L1" and auto_level != "L1"
+            ):
                 level = exp_lvl
         else:
             invalid_level_reason = f"invalid_explicit_level:{exp_raw!r}"
@@ -236,18 +445,26 @@ def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
     passed = bool(verdicts) and all(verdicts)
 
     reason = ""
+    verdict = ""
     if invalid_level_reason:
         passed = False
         reason = invalid_level_reason
     elif level == "L0":
         passed = False
         reason = "unknown_check_level"
+    elif "L2" in (auto_level, level):
+        verdict, reason = _test_outcome(raw)
+        passed = verdict == "passed"
 
     out: dict[str, Any] = {
         "name": display_name,
         "level": level,
         "passed": passed,
     }
+    if verdict:
+        out["verdict"] = verdict
+        if type(raw) is _FrameworkCheck and raw.counts is not None:
+            out["counts"] = raw.counts._asdict()
     if reason:
         out["reason"] = reason
     return out
@@ -276,18 +493,22 @@ def evaluate_evidence_ladder(
             "details": {
                 "tiers": dict(tiers),
                 "failedChecks": [],
+                "testResults": [],
             },
         }
 
     passed_by_level: dict[str, list[str]] = {"L0": [], "L1": [], "L2": [], "L3": []}
     failed_by_level: dict[str, list[str]] = {"L0": [], "L1": [], "L2": [], "L3": []}
     failed_checks: list[dict[str, Any]] = []
+    test_results: list[dict[str, Any]] = []
     extra_blockers: list[str] = []
 
     if checks is not None:
         for idx, item in enumerate(checks, start=1):
             rec = _parse_check_record(item, idx)
             lvl = rec["level"]
+            if "verdict" in rec:
+                test_results.append(rec)
             if rec["passed"]:
                 passed_by_level[lvl].append(rec["name"])
             else:
@@ -308,8 +529,10 @@ def evaluate_evidence_ladder(
         blockers.append(f"存在未识别或非法检查记录: {', '.join(failed_by_level['L0'])}")
     if l1_failed:
         blockers.append(f"L1 静态/编译检查未通过: {', '.join(failed_by_level['L1'])}")
-    if l2_failed:
-        blockers.append(f"L2 自动化测试未通过: {', '.join(failed_by_level['L2'])}")
+    for outcome, message in (("failed", "测试失败"), ("unverified", "没法确认")):
+        names = [rec["name"] for rec in test_results if rec["verdict"] == outcome]
+        if names:
+            blockers.append(f"L2 {message} · {', '.join(names)}")
     if l3_failed:
         blockers.append(f"L3 隔离/实机验证未通过: {', '.join(failed_by_level['L3'])}")
     for msg in extra_blockers:
@@ -362,6 +585,7 @@ def evaluate_evidence_ladder(
         "details": {
             "tiers": dict(tiers),
             "failedChecks": list(failed_checks),
+            "testResults": test_results,
         },
     }
 

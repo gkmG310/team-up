@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import ast
 from difflib import unified_diff
 from itertools import islice, zip_longest
 import json
 from pathlib import Path
 import re
+import textwrap
 from time import monotonic
 
 from .attempt_worktree import GitOutputLimitError, _git
@@ -62,7 +64,7 @@ _YAML_KV_RE = re.compile(
 )
 _ASSIGN_KV_RE = re.compile(
     rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
-    rf'(\s*(?::?=|:)\s*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;"\\\'`]+)',
+    rf'(\s*(?:={{2,3}}|:?=|:)\s*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;"\\\'`]+)',
     re.IGNORECASE,
 )
 _UNCLOSED_KV_RE = re.compile(
@@ -75,6 +77,11 @@ _ASSIGN_START_RE = re.compile(
     r'(\s*(?::?=|:)\s*)(.*)$',
     re.IGNORECASE,
 )
+_PY_NON_SECRET_TUPLE_KEYS = frozenset((
+    "dedup_key", "is_quoted_key", "quoted_key", "cache_key",
+    "sort_key", "group_key", "primary_key", "foreign_key",
+    "row_key", "entry_key", "item_key",
+))
 _URL_USERINFO_RE = re.compile(
     r'([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)([^\s:/@"\'<>]+):([^\s/@"\'<>]+)@'
 )
@@ -113,11 +120,100 @@ def _is_numeric_token_metric(key: str | None, value: str) -> bool:
     return bool(key and key.casefold() in _NUMERIC_TOKEN_METRIC_KEYS and re.fullmatch(r"[0-9]+", value))
 
 
-def _redact_assignment_kv(match: re.Match[str]) -> str:
+def _redact_assignment_kv(match: re.Match[str], *, suffix: str = "") -> str:
     key, sep, value = match.groups()
     if value == _REDACTED or _is_numeric_token_metric(key, value):
         return match.group(0)
+    if suffix == ".py" and key in _PY_NON_SECRET_TUPLE_KEYS and sep.strip() in ("==", "==="):
+        return match.group(0)
     return f"{key}{sep}{_REDACTED}"
+
+
+def _is_safe_py_multiline_non_secret_paren(
+    lines: list[str],
+    start_idx: int,
+    *,
+    max_lines: int = 40,
+) -> bool:
+    """Return True iff lines[start_idx..] form a complete, safe Python assignment expression.
+
+    Rejects single-quoted/concatenated string wrappers and 1-element string/bytes/f-string/binop
+    tuples (which can hide secrets across lines), while allowing multi-element tuple keys,
+    numeric tuples, booleans, and comparisons/boolops.
+    """
+    collected: list[str] = []
+    depth = 0
+    end_limit = min(len(lines), start_idx + max_lines)
+    for j in range(start_idx, end_limit):
+        cur = lines[j]
+        collected.append(cur)
+        in_q = ""
+        k = 0
+        while k < len(cur):
+            ch = cur[k]
+            if in_q:
+                if ch == "\\":
+                    k += 2
+                    continue
+                if ch == in_q:
+                    in_q = ""
+            else:
+                if ch == "#":
+                    break
+                if ch in ('"', "'"):
+                    in_q = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            k += 1
+        if j > start_idx and depth <= 0:
+            if depth < 0:
+                return False
+            break
+    if depth != 0:
+        return False
+    try:
+        stmt = textwrap.dedent("\n".join(collected))
+        tree = ast.parse(stmt)
+    except (SyntaxError, ValueError):
+        return False
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
+        return False
+    val = tree.body[0].value
+
+    def _is_safe_leaf(node: ast.AST) -> bool:
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            return True
+        if isinstance(node, ast.Constant) and (node.value is None or isinstance(node.value, (bool, int, float))):
+            return True
+        return False
+
+    def _is_safe_expr(node: ast.AST, *, allow_plain_str: bool) -> bool:
+        if _is_safe_leaf(node):
+            return True
+        if allow_plain_str and isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return True
+        if isinstance(node, ast.Tuple):
+            if len(node.elts) >= 2:
+                return all(_is_safe_expr(e, allow_plain_str=allow_plain_str) for e in node.elts)
+            if len(node.elts) == 1:
+                return _is_safe_expr(node.elts[0], allow_plain_str=False)
+            return True
+        return False
+
+    if isinstance(val, ast.Tuple):
+        # Allow multi-element flat tuples of safe leaves/plain string literals (e.g. ("a", "b")),
+        # and 1-element tuples only when the inner value contains no string/bytes/dict/call/f-string.
+        if len(val.elts) >= 2:
+            return all(
+                _is_safe_leaf(e) or (isinstance(e, ast.Constant) and isinstance(e.value, str))
+                for e in val.elts
+            )
+        if len(val.elts) == 1:
+            return _is_safe_expr(val.elts[0], allow_plain_str=False)
+        return True
+    return _is_safe_leaf(val)
 
 
 def safe_path(path: str) -> str:
@@ -228,7 +324,54 @@ def _scan_balanced_container(text: str, start: int) -> tuple[int | None, int, bo
     return None, len(stack), False
 
 
-def _redact_json_kv_line_ex(text: str) -> tuple[str, bool, int]:
+def _is_kv_key_context(text: str, quote_start: int, *, suffix: str = "") -> bool:
+    """O(1) backward check: return False only after a comparison/value operator (not a KV key)."""
+    j = quote_start - 1
+    while j >= 0 and text[j] in (" ", "\t"):
+        j -= 1
+    if j < 0:
+        return True
+    # Fast path for the common JSON/dict/YAML delimiters.
+    if text[j] in ("{", ",", "[", "(", "-", "+", ";", "?"):
+        return True
+    # Skip at most 2 ASCII Python string-prefix characters (e.g. b"...", rf"...") on a non-ident boundary.
+    p = j
+    if text[p] in "rRuUbBfF":
+        if p == 0 or not (text[p - 1].isalnum() or text[p - 1] == "_"):
+            p -= 1
+        elif (
+            p >= 1
+            and text[p - 1] in "rRuUbBfF"
+            and (p == 1 or not (text[p - 2].isalnum() or text[p - 2] == "_"))
+            and text[p - 1 : p + 1].lower() in ("fr", "rf", "br", "rb")
+        ):
+            p -= 2
+        while p >= 0 and text[p] in (" ", "\t"):
+            p -= 1
+    if p < 0:
+        return True
+    ch = text[p]
+    if ch == "=":
+        # Reject ==, ===, !=, !==, <=, >=, and plain = (but allow JS arrow => handled above since ch is '>' not '=').
+        return False
+    if ch in ("n", "s", "t"):
+        # Check exact lowercase keywords 'in', 'is', 'not' preceded by a non-identifier boundary.
+        for kw in ("in", "is", "not"):
+            klen = len(kw)
+            kstart = p - klen + 1
+            if kstart >= 0 and text[kstart : p + 1] == kw:
+                if kstart == 0 or not (text[kstart - 1].isalnum() or text[kstart - 1] == "_"):
+                    return False
+    if suffix in _CODE_SUFFIXES and suffix != ".json" and ch == "e":
+        # In non-JSON code files, `case 'token_delta':` is a switch label, not a JSON KV key.
+        kstart = p - 3
+        if kstart >= 0 and text[kstart : p + 1] == "case":
+            if kstart == 0 or not (text[kstart - 1].isalnum() or text[kstart - 1] == "_"):
+                return False
+    return True
+
+
+def _redact_json_kv_line_ex(text: str, *, suffix: str = "") -> tuple[str, bool, int]:
     ambiguous = False
     unclosed_depth = 0
     parts: list[str] = []
@@ -253,7 +396,7 @@ def _redact_json_kv_line_ex(text: str) -> tuple[str, bool, int]:
 
         raw_key = text[i : key_end + 1]
         sep_m = _COLON_SEP_RE.match(text, key_end + 1)
-        if sep_m is None:
+        if sep_m is None or not _is_kv_key_context(text, i, suffix=suffix):
             inner = raw_key[1:-1]
             if ":" in inner and ('"' in inner or "'" in inner):
                 # Inspect JSON/dict text embedded inside an outer string literal (e.g. CFG = '{...}').
@@ -330,7 +473,7 @@ def _redact_json_kv_line(text: str) -> tuple[str, bool]:
     return out, ambiguous
 
 
-def _redact_line_checked_ex(text: str) -> tuple[str, bool, int]:
+def _redact_line_checked_ex(text: str, *, suffix: str = "") -> tuple[str, bool, int]:
     if not text:
         return text, False, 0
     out = _PEM_BEGIN_RE.sub(_REDACTED, text)
@@ -339,12 +482,12 @@ def _redact_line_checked_ex(text: str) -> tuple[str, bool, int]:
         out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", out)
     out = _URL_QUERY_SECRET_RE.sub(rf"\1{_REDACTED}", out)
     if '"' in out or "'" in out:
-        out, json_ambig, unclosed_depth = _redact_json_kv_line_ex(out)
+        out, json_ambig, unclosed_depth = _redact_json_kv_line_ex(out, suffix=suffix)
     else:
         json_ambig, unclosed_depth = False, 0
     out = _AUTH_HEADER_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
-    out = _ASSIGN_KV_RE.sub(_redact_assignment_kv, out)
+    out = _ASSIGN_KV_RE.sub(lambda m: _redact_assignment_kv(m, suffix=suffix), out)
     for pat in _TOKEN_PATTERNS:
         out = pat.sub(_REDACTED, out)
     out = _PEM_BASE64_LINE_RE.sub(_REDACTED, out)
@@ -473,7 +616,7 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
     continuation_mode: str | None = None
     bracket_depth = 0
 
-    for line in lines:
+    for line_idx, line in enumerate(lines):
         if in_pem:
             out_lines.append(_REDACTED)
             end_matches = list(_PEM_END_RE.finditer(line))
@@ -580,7 +723,7 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                 continue
             if rhs_strip.startswith("`"):
                 if _has_closed_single_quote(rhs_strip, "`"):
-                    redacted_line, line_ambig, unclosed_depth = _redact_line_checked_ex(line)
+                    redacted_line, line_ambig, unclosed_depth = _redact_line_checked_ex(line, suffix=suffix)
                     if line_ambig:
                         ambiguous = True
                     if unclosed_depth > 0:
@@ -603,6 +746,15 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                     - rhs_strip.count(")") - rhs_strip.count("]") - rhs_strip.count("}")
                 )
                 if depth > 0:
+                    if (
+                        suffix == ".py"
+                        and sep.strip() == "="
+                        and rhs_strip == "("
+                        and lhs.strip() in _PY_NON_SECRET_TUPLE_KEYS
+                        and _is_safe_py_multiline_non_secret_paren(lines, line_idx)
+                    ):
+                        out_lines.append(line)
+                        continue
                     ambiguous = True
                     continuation_mode = "bracket"
                     bracket_depth = depth
@@ -617,6 +769,11 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                 continue
 
         yaml_m = _YAML_KV_RE.match(line)
+        if yaml_m:
+            prefix, raw_key, sep, rhs = yaml_m.groups()
+            raw_key_strip = raw_key.strip()
+            if suffix in _CODE_SUFFIXES and suffix != ".json" and re.match(r"^case[ \t]+", raw_key_strip):
+                yaml_m = None
         if yaml_m:
             prefix, raw_key, sep, rhs = yaml_m.groups()
             raw_key_strip = raw_key.strip()
@@ -680,7 +837,7 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                     numeric_yaml_line_index = len(out_lines)
                     numeric_yaml_redacted = f"{prefix}{raw_key}{sep}{_REDACTED}"
 
-        redacted_line, line_ambig, unclosed_depth = _redact_line_checked_ex(line)
+        redacted_line, line_ambig, unclosed_depth = _redact_line_checked_ex(line, suffix=suffix)
         if line_ambig:
             ambiguous = True
         if unclosed_depth > 0:

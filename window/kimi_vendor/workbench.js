@@ -712,6 +712,7 @@
   }
   let taskContextMenuEl = null;
   let latestOpsCard = null;
+  let reviewTimeoutSec = 180;
   let latestAnalyticsSummary = null;
   let analyticsRequestSeq = 0;
   let cacheMeterSeq = 0;
@@ -12852,7 +12853,7 @@
     const res = await apiJson("/api/reviews/run", {
       method: "POST",
       body: { task_ref: sentTaskRef, project_id: sentProjectId, mode },
-      timeoutMs: 135000,
+      timeoutMs: Math.max(210000, (Number(reviewTimeoutSec || 180) + 30) * 1000),
     });
     if (reviewInFlightTaskRef === sentTaskRef) reviewInFlightTaskRef = "";
     if (reqSeq === reviewRequestSeq) {
@@ -13504,6 +13505,12 @@
       latestUpgradeStatus = upgRes.data;
     }
 
+    if (res.ok) {
+      const rawReviewTimeout = Number(res.data?.reviewTimeoutSec ?? res.data?.statusCard?.reviewTimeoutSec);
+      if (Number.isFinite(rawReviewTimeout) && rawReviewTimeout >= 15) {
+        reviewTimeoutSec = rawReviewTimeout;
+      }
+    }
     const card = res.data?.statusCard || res.data?.card || res.data;
     if (res.ok && card && card.hosts) {
       latestOpsCard = {

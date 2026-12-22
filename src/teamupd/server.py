@@ -1978,10 +1978,13 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/ops/status":
+            from .review_committee import configured_review_timeout_sec
+
             card = self.app.build_status_card(for_cli=is_cli)
             self._send_json({
                 "ok": True,
                 "sandboxMode": bool(self.app.sandbox_mode),
+                "reviewTimeoutSec": configured_review_timeout_sec(),
                 "statusCard": card,
                 "card": card,
                 "hosts": card["hosts"],

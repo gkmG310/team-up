@@ -16,6 +16,10 @@ Security invariants:
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
+import hashlib
+import inspect
+import math
 import os
 from pathlib import Path
 import re
@@ -35,6 +39,8 @@ from .env_sync import windows_no_window_kwargs
 
 REMOTE_ISOLATED_VERIFY_ROLES = frozenset(("geminiweb",))
 DEFAULT_DOCKER_VERIFY_IMAGE = "python:3.12-slim"
+DEFAULT_DOCKER_NODE_VERIFY_IMAGE = "node:22-slim"
+_NODE_CONTAINER_EXES = frozenset(("node", "npm", "pnpm", "yarn", "npx", "tsc", "vite", "vitest", "jest"))
 DEFAULT_DOCKER_VERIFY_CONCURRENCY = 4
 _DOCKER_VERIFY_SEMAPHORE = threading.BoundedSemaphore(DEFAULT_DOCKER_VERIFY_CONCURRENCY)
 
@@ -45,6 +51,10 @@ def _acquire_docker_verify_slot(
     cancel_check: Callable[[], bool] | None = None,
 ) -> str | None:
     """Acquire a bounded Docker verification slot while honoring cancellation and total deadline."""
+    if cancel_check is not None and cancel_check():
+        return "task_cancelled"
+    if semaphore.acquire(blocking=False):
+        return None
     while True:
         if cancel_check is not None and cancel_check():
             return "task_cancelled"
@@ -52,14 +62,24 @@ def _acquire_docker_verify_slot(
         if deadline is not None:
             rem = deadline - time.monotonic()
             if rem <= 0.0:
-                return "verify_hook_timeout"
+                return "isolated_verify_unavailable"
             wait_s = min(0.1, rem)
         if semaphore.acquire(timeout=wait_s):
-            return None
+            try:
+                if cancel_check is not None and cancel_check():
+                    semaphore.release()
+                    return "task_cancelled"
+                if deadline is not None and time.monotonic() >= deadline:
+                    semaphore.release()
+                    return "isolated_verify_unavailable"
+                return None
+            except BaseException:
+                semaphore.release()
+                raise
         if cancel_check is not None and cancel_check():
             return "task_cancelled"
         if deadline is not None and time.monotonic() >= deadline:
-            return "verify_hook_timeout"
+            return "isolated_verify_unavailable"
 
 _IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/:@-]{0,200}$")
 _CONTAINER_NAME_RE = re.compile(r"^teamup-verify-[a-f0-9]{8,32}$")
@@ -141,6 +161,145 @@ def configured_docker_verify_image() -> str:
     return raw
 
 
+def configured_docker_node_verify_image() -> str:
+    """Return the validated Docker Node sandbox image configured via env or default."""
+    raw = str(os.environ.get("TEAMUP_DOCKER_NODE_VERIFY_IMAGE") or DEFAULT_DOCKER_NODE_VERIFY_IMAGE).strip()
+    if not _IMAGE_RE.fullmatch(raw) or ".." in raw:
+        raise ValueError(f"invalid TEAMUP_DOCKER_NODE_VERIFY_IMAGE: {raw!r}")
+    return raw
+
+
+def select_docker_verify_image(container_exe: str, *, explicit_image: str | None = None) -> str:
+    """Select the validated Docker sandbox image for `container_exe`."""
+    if explicit_image is not None:
+        raw = str(explicit_image).strip()
+        if not _IMAGE_RE.fullmatch(raw) or ".." in raw:
+            raise ValueError(f"invalid docker verify image: {raw!r}")
+        return raw
+    if container_exe in _NODE_CONTAINER_EXES:
+        raw_node = os.environ.get("TEAMUP_DOCKER_NODE_VERIFY_IMAGE")
+        if raw_node is not None and raw_node != "":
+            return configured_docker_node_verify_image()
+        raw_default = os.environ.get("TEAMUP_DOCKER_VERIFY_IMAGE")
+        if raw_default is not None and raw_default != "":
+            return configured_docker_verify_image()
+        return DEFAULT_DOCKER_NODE_VERIFY_IMAGE
+    return configured_docker_verify_image()
+
+
+def required_docker_verify_images(
+    commands: list[Any] | tuple[Any, ...] | None = None,
+    *,
+    explicit_image: str | None = None,
+    timeout_default: int = 180,
+) -> list[str]:
+    """Return the ordered distinct Docker images required to run `commands`."""
+    required: list[str] = []
+    if commands:
+        from .runtime import parse_verify_command
+
+        for idx, raw in enumerate(commands):
+            try:
+                _, argv, _, _ = parse_verify_command(raw, idx=idx, timeout_default=timeout_default)
+            except ValueError:
+                continue
+            if not argv:
+                continue
+            exe_base = argv[0].strip().lower()
+            container_exe = _CONTAINER_EXE_MAP.get(exe_base)
+            if not container_exe:
+                continue
+            req_img = select_docker_verify_image(container_exe, explicit_image=explicit_image)
+            if req_img not in required:
+                required.append(req_img)
+    if not required:
+        required.append(
+            select_docker_verify_image("", explicit_image=explicit_image)
+            if explicit_image is not None
+            else configured_docker_verify_image()
+        )
+    return required
+
+
+def probe_docker_verify_for_commands(
+    commands: list[Any] | tuple[Any, ...] | None = None,
+    *,
+    explicit_image: str | None = None,
+    timeout: float = 5.0,
+    deadline: float | None = None,
+    timeout_default: int = 180,
+) -> dict[str, Any]:
+    """Probe every Docker image required by `commands`, failing closed on the first missing/invalid image."""
+    try:
+        images = required_docker_verify_images(
+            commands,
+            explicit_image=explicit_image,
+            timeout_default=timeout_default,
+        )
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "dockerExe": "",
+            "image": str(explicit_image).strip() if explicit_image is not None else "",
+            "images": [],
+            "osType": "",
+            "reason": str(exc),
+        }
+    last_probe: dict[str, Any] | None = None
+    for req_img in images:
+        probe = probe_docker_verify_runtime(image=req_img, timeout=timeout, deadline=deadline)
+        last_probe = probe
+        if not probe.get("ok"):
+            return {**probe, "images": images}
+    if last_probe is None:
+        return {"ok": False, "dockerExe": "", "image": "", "images": images, "osType": "", "reason": "no_docker_image"}
+    return {**last_probe, "images": images}
+
+
+def call_isolated_verify_checker(
+    checker: Any,
+    commands: list[Any] | tuple[Any, ...] | None = None,
+) -> tuple[bool, str]:
+    """Invoke a runtime isolated-verify readiness checker without masking internal TypeError."""
+    if callable(checker):
+        se = getattr(checker, "side_effect", None)
+        sig_target = (
+            se
+            if callable(se) and not isinstance(se, type) and not isinstance(se, BaseException)
+            else checker
+        )
+        try:
+            sig = inspect.signature(sig_target)
+        except (TypeError, ValueError):
+            return False, "isolated_probe_error: uninspectable_checker"
+        params = sig.parameters
+        accepts_pos = any(
+            p.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+            )
+            for p in params.values()
+        )
+        cmd_param = params.get("commands")
+        accepts_kw_commands = (
+            (cmd_param is not None and cmd_param.kind == inspect.Parameter.KEYWORD_ONLY)
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
+        try:
+            if accepts_pos:
+                ok, reason = checker(commands)
+            elif accepts_kw_commands:
+                ok, reason = checker(commands=commands)
+            else:
+                ok, reason = checker()
+            return bool(ok), str(reason or "")
+        except Exception as exc:
+            return False, f"isolated_probe_error: {type(exc).__name__}"
+    probe = probe_docker_verify_for_commands(commands)
+    return bool(probe.get("ok")), str(probe.get("reason") or "")
+
+
 def _minimal_host_docker_env() -> dict[str, str]:
     """Build a minimal environment for invoking `docker.exe` itself (never passed into container)."""
     out: dict[str, str] = {}
@@ -159,8 +318,40 @@ def probe_docker_verify_runtime(
     image: str | None = None,
     *,
     timeout: float = 5.0,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Probe whether a Linux Docker daemon and the sandbox verify image are ready."""
+    try:
+        t_val = float(timeout)
+    except (TypeError, ValueError):
+        t_val = float("nan")
+    if not math.isfinite(t_val):
+        return {
+            "ok": False,
+            "dockerExe": "",
+            "image": str(image).strip() if image is not None else "",
+            "osType": "",
+            "reason": "docker_info_failed: TimeoutExpired",
+            "timedOut": True,
+        }
+    local_deadline = time.monotonic() + max(0.0, t_val)
+    if deadline is not None:
+        try:
+            d_val = float(deadline)
+        except (TypeError, ValueError):
+            d_val = float("nan")
+        if math.isnan(d_val) or d_val == float("-inf"):
+            return {
+                "ok": False,
+                "dockerExe": "",
+                "image": str(image).strip() if image is not None else "",
+                "osType": "",
+                "reason": "docker_info_failed: TimeoutExpired",
+                "timedOut": True,
+            }
+        probe_deadline = local_deadline if d_val == float("inf") else min(local_deadline, d_val)
+    else:
+        probe_deadline = local_deadline
     try:
         eff_image = str(image).strip() if image is not None else configured_docker_verify_image()
         if not _IMAGE_RE.fullmatch(eff_image) or ".." in eff_image:
@@ -180,6 +371,16 @@ def probe_docker_verify_runtime(
             "reason": str(exc),
         }
 
+    if probe_deadline - time.monotonic() <= 0.0:
+        return {
+            "ok": False,
+            "dockerExe": "",
+            "image": eff_image,
+            "osType": "",
+            "reason": "docker_info_failed: TimeoutExpired",
+            "timedOut": True,
+        }
+
     docker_exe = resolve_docker_exe()
     if not docker_exe:
         return {
@@ -188,6 +389,16 @@ def probe_docker_verify_runtime(
             "image": eff_image,
             "osType": "",
             "reason": "docker_cli_not_found",
+        }
+    rem_info = probe_deadline - time.monotonic()
+    if rem_info <= 0.0:
+        return {
+            "ok": False,
+            "dockerExe": docker_exe,
+            "image": eff_image,
+            "osType": "",
+            "reason": "docker_info_failed: TimeoutExpired",
+            "timedOut": True,
         }
 
     host_env = _minimal_host_docker_env()
@@ -198,7 +409,7 @@ def probe_docker_verify_runtime(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=max(1.0, float(timeout)),
+            timeout=rem_info,
             env=host_env,
             **windows_no_window_kwargs(),
         )
@@ -209,6 +420,7 @@ def probe_docker_verify_runtime(
             "image": eff_image,
             "osType": "",
             "reason": f"docker_info_failed: {type(exc).__name__}",
+            "timedOut": isinstance(exc, subprocess.TimeoutExpired),
         }
     os_type = (info_proc.stdout or "").strip().lower()
     if info_proc.returncode != 0:
@@ -229,6 +441,16 @@ def probe_docker_verify_runtime(
             "reason": f"docker_linux_engine_required (got {os_type or 'unknown'})",
         }
 
+    rem_img = probe_deadline - time.monotonic()
+    if rem_img <= 0.0:
+        return {
+            "ok": False,
+            "dockerExe": docker_exe,
+            "image": eff_image,
+            "osType": os_type,
+            "reason": "docker_image_inspect_failed: TimeoutExpired",
+            "timedOut": True,
+        }
     try:
         img_proc = subprocess.run(
             [docker_exe, "image", "inspect", "--format", "{{.Id}}", eff_image],
@@ -236,7 +458,7 @@ def probe_docker_verify_runtime(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=max(1.0, float(timeout)),
+            timeout=rem_img,
             env=host_env,
             **windows_no_window_kwargs(),
         )
@@ -247,6 +469,7 @@ def probe_docker_verify_runtime(
             "image": eff_image,
             "osType": os_type,
             "reason": f"docker_image_inspect_failed: {type(exc).__name__}",
+            "timedOut": isinstance(exc, subprocess.TimeoutExpired),
         }
     if img_proc.returncode != 0:
         return {
@@ -266,10 +489,20 @@ def probe_docker_verify_runtime(
     }
 
 
+def capture_checkout_pin(
+    worktree_dir: Path, base: str, *, is_sensitive_fn: Callable[[str], bool] | None = None,
+) -> tuple[str, tuple[tuple[str, bytes], ...]]:
+    """Use the same visibility rules as the sandbox, before the lease is published."""
+    files: dict[str, bytes] = {}
+    seal_worktree_snapshot(worktree_dir, None, _digests=files, is_sensitive_fn=is_sensitive_fn)
+    return base, tuple(files.items())
+
+
 def seal_worktree_snapshot(
     worktree_dir: Path,
-    snapshot_dir: Path,
+    snapshot_dir: Path | None,
     *,
+    _digests: dict[str, bytes] | None = None,
     is_sensitive_fn: Callable[[str], bool] | None = None,
     max_files: int = _SNAP_MAX_FILES,
     max_bytes: int = _SNAP_MAX_BYTES,
@@ -285,9 +518,12 @@ def seal_worktree_snapshot(
 
         is_sensitive_fn = _is_sensitive_workspace_path
     src_root = Path(worktree_dir).resolve()
-    dst_root = Path(snapshot_dir).resolve()
-    dst_root.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
+    dst_root = Path(snapshot_dir).resolve() if snapshot_dir is not None else None
+    if dst_root is not None:
+        dst_root.mkdir(parents=True, exist_ok=True)
+    elif _digests is None:
+        raise ValueError("a snapshot destination or digest sink is required")
+    if dst_root is not None and os.name != "nt":
         try:
             os.chmod(dst_root, 0o755)
         except OSError:
@@ -323,6 +559,9 @@ def seal_worktree_snapshot(
                     if rel_cf in _SNAP_SKIP_DIRS:
                         skipped += 1
                         continue
+                    if dst_root is None:
+                        stack.append((Path(entry.path), rel))
+                        continue
                     target_dir = dst_root.joinpath(*rel.split("/"))
                     target_dir_res = target_dir.resolve(strict=False)
                     try:
@@ -344,46 +583,41 @@ def seal_worktree_snapshot(
                     raise ValueError(f"snapshot_file_limit_exceeded ({max_files})")
                 if bytes_copied + int(st.st_size) > max_bytes:
                     raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
-                target_path = dst_root.joinpath(*rel.split("/"))
-                target_resolved = target_path.resolve(strict=False)
-                try:
-                    target_resolved.relative_to(dst_root)
-                except ValueError as exc:
-                    raise ValueError(f"snapshot_path_escape: {rel}") from exc
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                copied_this = 0
-                if os.name != "nt":
-                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                    src_fd = os.open(entry.path, flags)
+                target_path = None
+                if dst_root is not None:
+                    target_path = dst_root.joinpath(*rel.split("/"))
                     try:
-                        fst = os.fstat(src_fd)
-                        if not stat.S_ISREG(fst.st_mode):
+                        target_path.resolve(strict=False).relative_to(dst_root)
+                    except ValueError as exc:
+                        raise ValueError(f"snapshot_path_escape: {rel}") from exc
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                copied_this = 0
+                with ExitStack() as resources:
+                    if os.name != "nt":
+                        fd = os.open(entry.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                        resources.callback(os.close, fd)
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
                             raise ValueError(f"snapshot_source_changed_non_regular: {rel}")
-                        with os.fdopen(src_fd, "rb", closefd=False) as src_f, open(target_path, "wb") as dst_f:
-                            while True:
-                                chunk = src_f.read(65536)
-                                if not chunk:
-                                    break
-                                copied_this += len(chunk)
-                                if bytes_copied + copied_this > max_bytes:
-                                    raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
-                                dst_f.write(chunk)
-                    finally:
-                        os.close(src_fd)
+                        src_f = resources.enter_context(os.fdopen(fd, "rb", closefd=False))
+                    else:
+                        src_f = resources.enter_context(open(entry.path, "rb"))
+                    dst_f = resources.enter_context(open(target_path, "wb")) if target_path else None
+                    digest = hashlib.sha256() if _digests is not None else None
+                    while chunk := src_f.read(65536):
+                        copied_this += len(chunk)
+                        if bytes_copied + copied_this > max_bytes:
+                            raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
+                        if dst_f is not None:
+                            dst_f.write(chunk)
+                        if digest is not None:
+                            digest.update(chunk)
+                    if _digests is not None and digest is not None:
+                        _digests[rel] = digest.digest()
+                if target_path and os.name != "nt":
                     try:
                         os.chmod(target_path, 0o644)
                     except OSError:
                         pass
-                else:
-                    with open(entry.path, "rb") as src_f, open(target_path, "wb") as dst_f:
-                        while True:
-                            chunk = src_f.read(65536)
-                            if not chunk:
-                                break
-                            copied_this += len(chunk)
-                            if bytes_copied + copied_this > max_bytes:
-                                raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
-                            dst_f.write(chunk)
                 files_copied += 1
                 bytes_copied += copied_this
     return {"filesCopied": files_copied, "bytesCopied": bytes_copied, "skipped": skipped, "scanned": scanned}
@@ -467,6 +701,479 @@ def cleanup_isolated_container(container_name: str, *, timeout: float = 15.0) ->
     return _force_remove_container(docker_exe, container_name, _minimal_host_docker_env(), timeout=timeout)
 
 
+def _snapshot_expected_mismatch(snapshot_dir: Path, expected_snapshot_files: dict[str, str]) -> str | None:
+    """Verify sealed snapshot entries against expected raw SHA-256 values or '<deleted>' markers."""
+    root = Path(snapshot_dir)
+    directories: dict[Path, set[str]] = {}
+    for raw_rel, raw_expected in expected_snapshot_files.items():
+        rel = _container_relpath(str(raw_rel))
+        if not rel:
+            return f"invalid expected snapshot path: {raw_rel!r}"
+        expected = str(raw_expected).strip().lower()
+        parts = rel.split("/")
+        cur = root
+        missing = False
+        target_st: os.stat_result | None = None
+        for idx, part in enumerate(parts):
+            try:
+                if cur not in directories:
+                    directories[cur] = set(os.listdir(cur))
+                exact_names = directories[cur]
+            except FileNotFoundError:
+                target_st = None
+                missing = True
+                break
+            if part not in exact_names:
+                target_st = None
+                missing = True
+                break
+            cur = cur / part
+            try:
+                st = cur.lstat()
+            except FileNotFoundError:
+                target_st = None
+                missing = True
+                break
+            if _is_link_or_reparse(st):
+                return f"snapshot entry is link or reparse point: {rel}"
+            if idx < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
+                target_st = None
+                missing = True
+                break
+            target_st = st
+        if expected == "<deleted>":
+            if target_st is not None and stat.S_ISREG(target_st.st_mode):
+                return f"deleted path exists as regular file in snapshot: {rel}"
+            if target_st is not None and not stat.S_ISDIR(target_st.st_mode):
+                return f"deleted path has unexpected type in snapshot: {rel}"
+            continue
+        if missing or target_st is None:
+            return f"expected snapshot file missing: {rel}"
+        if stat.S_ISDIR(target_st.st_mode):
+            return f"expected snapshot file is directory: {rel}"
+        if not stat.S_ISREG(target_st.st_mode):
+            return f"expected snapshot entry is not a regular file: {rel}"
+        digest = hashlib.sha256()
+        with open(cur, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        actual = digest.hexdigest()
+        if actual != expected:
+            return f"snapshot sha256 mismatch: {rel}"
+    return None
+
+
+def _is_snapshot_excluded_path(rel: str, is_sensitive_fn: Callable[[str], bool]) -> bool:
+    """Return True iff `seal_worktree_snapshot` skips `rel` (matching its exact pruning rules)."""
+    parts = [p for p in str(rel or "").replace("\\", "/").split("/") if p and p != "."]
+    if not parts:
+        return False
+    prefix = ""
+    last_idx = len(parts) - 1
+    for idx, part in enumerate(parts):
+        prefix = f"{prefix}/{part}" if prefix else part
+        part_cf = part.rstrip(". ").casefold()
+        if part_cf == ".git":
+            return True
+        if is_sensitive_fn(prefix):
+            return True
+        if idx < last_idx and part_cf in _SNAP_SKIP_DIRS:
+            return True
+    return False
+
+
+def _sanitized_git_env() -> dict[str, str]:
+    """Return a clean environment for host Git checks with inherited GIT_* routing/config stripped."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith("GIT_")
+    }
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["LC_ALL"] = "C.UTF-8"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
+def _snapshot_baseline_mismatch(
+    worktree_dir: Path,
+    snapshot_dir: Path,
+    meta_root: Path,
+    expected_git_base: str,
+    expected_snapshot_files: dict[str, str] | None,
+    is_sensitive_fn: Callable[[str], bool],
+    *,
+    checkout_pin: tuple[str, tuple[tuple[str, bytes], ...]] | None = None,
+    deadline: float | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[str, str] | None:
+    """Verify untouched baseline files and absence of extra files in the sealed snapshot.
+
+    Compare with the actual checkout frozen before dispatch. For standalone
+    callers without a dispatch, Git renders a reference in a private worktree.
+    Both paths use the pinned base for path membership and filter checks.
+    """
+    if not expected_git_base:
+        return None
+
+    next_poll = 0.0
+
+    def _check_abort(*, force: bool = True) -> tuple[str, str] | None:
+        nonlocal next_poll
+        if cancel_check is not None and (force or time.monotonic() >= next_poll):
+            if cancel_check():
+                return ("task_cancelled", "task cancelled during snapshot baseline check")
+            next_poll = time.monotonic() + 0.25
+        if deadline is not None and (deadline - time.monotonic()) <= 0.0:
+            return ("verify_hook_timeout", "verification total timeout budget exceeded during snapshot baseline check")
+        return None
+
+    def _rem_timeout(cap: float) -> float | None:
+        if deadline is None:
+            return float(cap)
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return None
+        return min(float(cap), rem)
+
+    abort = _check_abort()
+    if abort is not None:
+        return abort
+
+    try:
+        metadata = (Path(worktree_dir) / ".git").lstat()
+        if _is_link_or_reparse(metadata):
+            return ("mcp_verify_content_drift", "unexpected git metadata link")
+    except (FileNotFoundError, NotADirectoryError):
+        return ("mcp_verify_content_drift", "expected git baseline metadata missing (.git absent)")
+    except OSError as exc:
+        return ("isolated_verify_unavailable", f"unable to inspect git metadata: {type(exc).__name__}")
+
+    from .runtime import _git_exe
+
+    git_env = _sanitized_git_env()
+    try:
+        git_bin = _git_exe()
+    except Exception as exc:
+        return ("isolated_verify_unavailable", f"git executable resolution failed: {type(exc).__name__}")
+
+    def _run_git_bounded(
+        argv: list[str],
+        *,
+        label: str,
+        cap: float = 30.0,
+        input_bytes: bytes | None = None,
+        ok_codes: tuple[int, ...] = (0,),
+        reference: Path | None = None,
+        env: dict[str, str] | None = None,
+    ) -> tuple[subprocess.CompletedProcess[bytes] | None, tuple[str, str] | None]:
+        pre_abort = _check_abort()
+        if pre_abort is not None:
+            return None, pre_abort
+        rem = _rem_timeout(cap)
+        if rem is None:
+            return None, ("verify_hook_timeout", f"verification total timeout budget exceeded before git {label}")
+        cmd = [
+            git_bin,
+            "-C",
+            str(reference or worktree_dir),
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "core.fsmonitor=false",
+            *argv,
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=input_bytes,
+                capture_output=True,
+                timeout=rem,
+                env=env if env is not None else git_env,
+                **windows_no_window_kwargs(),
+            )
+        except subprocess.TimeoutExpired:
+            post_abort = _check_abort()
+            if post_abort is not None:
+                return None, post_abort
+            return None, ("isolated_verify_unavailable", f"git {label} timed out during snapshot baseline check")
+        except Exception as exc:
+            post_abort = _check_abort()
+            if post_abort is not None:
+                return None, post_abort
+            return None, ("isolated_verify_unavailable", f"git {label} failed: {type(exc).__name__}")
+        post_abort = _check_abort()
+        if post_abort is not None:
+            return None, post_abort
+        # checkout-index can exit 0 after a failed working-tree-encoding conversion.
+        if reference is not None and proc.stderr:
+            return None, ("isolated_verify_unavailable", f"git {label} reported a conversion or checkout diagnostic")
+        if proc.returncode not in ok_codes:
+            return None, ("isolated_verify_unavailable", f"git {label} exited with code {proc.returncode}")
+        return proc, None
+
+    if not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", expected_git_base):
+        return ("isolated_verify_unavailable", "a pinned commit is required for verification")
+    git_env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    git_env["GIT_NO_LAZY_FETCH"] = "1"
+    # 1) List baseline tree blobs.
+    ls_proc, ls_err = _run_git_bounded(
+        ["ls-tree", "-r", "-l", "-z", "--full-tree", str(expected_git_base)],
+        label="ls-tree",
+        cap=30.0,
+    )
+    if ls_err is not None or ls_proc is None:
+        return ls_err
+
+    raw_ls = ls_proc.stdout or b""
+    if raw_ls and not raw_ls.endswith(b"\x00"):
+        return ("isolated_verify_unavailable", "truncated git ls-tree output during snapshot baseline check")
+
+    base_regular: dict[str, int] = {}
+    for raw_entry in raw_ls[:-1].split(b"\x00") if raw_ls else []:
+        if not raw_entry:
+            continue
+        tab_idx = raw_entry.find(b"\t")
+        if tab_idx <= 0:
+            return ("isolated_verify_unavailable", "malformed git ls-tree entry during snapshot baseline check")
+        hdr_fields = raw_entry[:tab_idx].decode("ascii", errors="replace").split()
+        if len(hdr_fields) != 4:
+            return ("isolated_verify_unavailable", "malformed git ls-tree header during snapshot baseline check")
+        mode, obj_type, oid = hdr_fields[0], hdr_fields[1], hdr_fields[2]
+        rel = raw_entry[tab_idx + 1 :].decode("utf-8", errors="surrogateescape")
+        if os.name == "nt":
+            rel = rel.replace("\\", "/")
+        if obj_type == "blob" and mode in ("100644", "100755"):
+            if not re.fullmatch(r"[0-9]{1,18}", hdr_fields[3]) or rel in base_regular:
+                return ("isolated_verify_unavailable", "invalid baseline file metadata")
+            base_regular[rel] = int(hdr_fields[3])
+
+    # 2) Scan snapshot directory and verify extra / missing files.
+    cand_present: set[str] = set()
+    cand_deleted: set[str] = set()
+    for raw_rel, raw_exp in (expected_snapshot_files or {}).items():
+        rel = _container_relpath(str(raw_rel))
+        if not rel:
+            return ("mcp_verify_content_drift", f"invalid expected snapshot path: {raw_rel!r}")
+        if str(raw_exp).strip().lower() == "<deleted>":
+            cand_deleted.add(rel)
+        else:
+            cand_present.add(rel)
+    cand_all = cand_present | cand_deleted
+
+    snap_files: set[str] = set()
+    scan_count = 0
+    try:
+        stack: list[tuple[Path, str]] = [(Path(snapshot_dir), "")]
+        while stack:
+            cur_dir, rel_prefix = stack.pop()
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    scan_count += 1
+                    if scan_count % 128 == 0:
+                        abort = _check_abort()
+                        if abort is not None:
+                            return abort
+                    name = entry.name
+                    if not name or name in (".", ".."):
+                        continue
+                    rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                    st = entry.stat(follow_symlinks=False)
+                    if _is_link_or_reparse(st):
+                        return ("mcp_verify_content_drift", f"snapshot entry is link or reparse point: {rel}")
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append((Path(entry.path), rel))
+                    elif stat.S_ISREG(st.st_mode):
+                        snap_files.add(rel)
+                    else:
+                        return ("mcp_verify_content_drift", f"snapshot entry has unexpected type: {rel}")
+    except OSError as exc:
+        return ("isolated_verify_unavailable", f"unable to scan snapshot directory: {type(exc).__name__}")
+
+    expected_untouched = sorted(
+        p for p in base_regular
+        if p not in cand_all and not _is_snapshot_excluded_path(p, is_sensitive_fn)
+    )
+    allowed_snap_files = set(expected_untouched) | {
+        p for p in cand_present if not _is_snapshot_excluded_path(p, is_sensitive_fn)
+    }
+    extra = sorted(snap_files - allowed_snap_files)
+    if extra:
+        return ("mcp_verify_content_drift", f"unexpected extra file in snapshot: {extra[0]}")
+    missing = sorted(set(expected_untouched) - snap_files)
+    if missing:
+        return ("mcp_verify_content_drift", f"expected baseline file missing from snapshot: {missing[0]}")
+
+    pinned = None
+    if checkout_pin is not None:
+        if checkout_pin[0] != expected_git_base:
+            return ("isolated_verify_unavailable", "dispatch base does not match verification base")
+        pinned = dict(checkout_pin[1])
+        if (pinned.keys() - cand_all) != set(expected_untouched):
+            return ("mcp_verify_content_drift", "dispatch file set differs from Git baseline")
+    if not expected_untouched:
+        return None
+
+    if len(expected_untouched) > _SNAP_MAX_FILES or (
+        pinned is None and sum(base_regular[p] for p in expected_untouched) > _SNAP_MAX_BYTES
+    ):
+        return ("isolated_verify_unavailable", "baseline checkout exceeds snapshot limits")
+
+    def _check_filters(batch, paths, **opts):
+        attrs, error = _run_git_bounded(
+            ["-c", f"core.attributesFile={os.devnull}", f"--attr-source={expected_git_base}",
+             "check-attr", f"--source={expected_git_base}", "-z", "--stdin", "filter"],
+            label="check-attr", input_bytes=paths, **opts,
+        )
+        if error:
+            return error
+        assert attrs is not None
+        triplets = attrs.stdout.split(b"\0")
+        if len(triplets) != len(batch) * 3 + 1 or triplets[-1]:
+            return ("isolated_verify_unavailable", "incomplete checkout attributes")
+        for idx, rel in enumerate(batch):
+            name, attr, value = triplets[idx * 3:idx * 3 + 3]
+            if name != rel.encode("utf-8", errors="surrogateescape") or attr != b"filter":
+                return ("isolated_verify_unavailable", "invalid checkout attributes")
+            if value not in (b"unspecified", b"unset"):
+                return ("isolated_verify_unavailable", f"unsupported external checkout filter: {rel}")
+        return None
+
+    if pinned is not None:
+        # Never materialise a second checkout for a live lease. Git supplies
+        # membership and filter metadata, the dispatch supplies the exact bytes.
+        for start in range(0, len(expected_untouched), 500):
+            batch = expected_untouched[start:start + 500]
+            paths = b"".join(p.encode("utf-8", errors="surrogateescape") + b"\0" for p in batch)
+            error = _check_filters(batch, paths)
+            if error:
+                return error
+            try:
+                # Applying upstream .gitattributes changes incrementally can leave
+                # different bytes than a fresh checkout of exactly the same tree.
+                for rel in batch:
+                    digest = hashlib.sha256()
+                    with (snapshot_dir / rel).open("rb") as snap:
+                        while True:
+                            abort = _check_abort(force=False)
+                            if abort:
+                                return abort
+                            chunk = snap.read(65536)
+                            if not chunk:
+                                break
+                            digest.update(chunk)
+                    if digest.digest() != pinned[rel]:
+                        return ("mcp_verify_content_drift", f"dispatch file modified in snapshot: {rel}")
+            except OSError as exc:
+                return ("isolated_verify_unavailable", f"unable to read snapshot: {type(exc).__name__}")
+        return _check_abort()
+
+    # Resolve the object store once. Never use the live index, config includes or
+    # mutable .gitattributes in the checkout that supplies the bytes to compare.
+    cfg, error = _run_git_bounded(
+        ["config", "--null", "--get-regexp", r"^core\.(autocrlf|eol)$"],
+        label="config", cap=10.0, ok_codes=(0, 1),
+    )
+    if error:
+        return error
+    eol_config: list[str] = []
+    assert cfg is not None
+    cfg_data = cfg.stdout or b""
+    if cfg_data and not cfg_data.endswith(b"\0"):
+        return ("isolated_verify_unavailable", "truncated git config")
+    for record in cfg_data.split(b"\0"):
+        if not record:
+            continue
+        key, sep, value = record.partition(b"\n")
+        if key.lower() not in (b"core.autocrlf", b"core.eol") or not value.isascii():
+            return ("isolated_verify_unavailable", "invalid git checkout setting")
+        setting = (value if sep else b"true").decode("ascii")
+        eol_config.extend(["-c", f"{key.decode('ascii')}={setting}"])
+    objects, error = _run_git_bounded(
+        ["rev-parse", "--path-format=absolute", "--git-path", "objects"], label="object store",
+    )
+    if error:
+        return error
+    assert objects is not None
+    odb = os.fsdecode(objects.stdout.rstrip(b"\r\n"))
+    if not os.path.isabs(odb) or os.pathsep in odb or "\n" in odb or "\0" in odb:
+        return ("isolated_verify_unavailable", "invalid git object store")
+    isolated_env = {k: v for k, v in git_env.items() if not k.upper().startswith("GIT_")}
+    isolated_env.update(
+        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1",
+        GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0",
+    )
+    try:
+        with tempfile.TemporaryDirectory(dir=meta_root, prefix="base-") as temp:
+            reference = Path(temp)
+            fmt = "sha256" if len(expected_git_base) == 64 else "sha1"
+            _, error = _run_git_bounded(
+                ["init", "-q", "--template=", "--initial-branch=reference", f"--object-format={fmt}"],
+                reference=reference, env=isolated_env, label="init",
+            )
+            if error:
+                return error
+            isolated_env.update(
+                GIT_ALTERNATE_OBJECT_DIRECTORIES=odb,
+                GIT_DIR=str(reference / ".git"),
+                GIT_INDEX_FILE=str(reference / ".git" / "index"),
+                GIT_WORK_TREE=str(reference),
+            )
+
+            def _reference_git(args: list[str], data: bytes | None = None):
+                return _run_git_bounded(
+                    ["-c", f"core.attributesFile={os.devnull}", "-c", "core.symlinks=false",
+                     *eol_config, f"--attr-source={expected_git_base}", *args],
+                    label=args[0], reference=reference, env=isolated_env, input_bytes=data,
+                )
+
+            _, error = _reference_git(["read-tree", expected_git_base])
+            if error:
+                return error
+            # Only regular, visible, unchanged paths. No checkout of links, gitlinks
+            # or private files. Compare streams instead of buffering an entire batch.
+            total = 0
+            start = 0
+            while start < len(expected_untouched):
+                batch: list[str] = []
+                raw_bytes = 0
+                for rel in expected_untouched[start:start + 500]:
+                    # Bound transient expansion (e.g. ident) in standalone exports.
+                    if batch and raw_bytes + base_regular[rel] > 4 * 1024 * 1024:
+                        break
+                    batch.append(rel)
+                    raw_bytes += base_regular[rel]
+                start += len(batch)
+                paths = b"".join(p.encode("utf-8", errors="surrogateescape") + b"\0" for p in batch)
+                error = _check_filters(batch, paths, reference=reference, env=isolated_env)
+                if error:
+                    return error
+                _, error = _reference_git(["checkout-index", "-z", "--stdin"], paths)
+                if error:
+                    return error
+                for rel in batch:
+                    with (reference / rel).open("rb") as ref, (snapshot_dir / rel).open("rb") as snap:
+                        while True:
+                            abort = _check_abort(force=False)
+                            if abort:
+                                return abort
+                            chunk = ref.read(64 * 1024)
+                            total += len(chunk)
+                            if total > _SNAP_MAX_BYTES:
+                                return ("isolated_verify_unavailable", "checkout exceeds snapshot size limit")
+                            if chunk != snap.read(64 * 1024):
+                                return ("mcp_verify_content_drift", f"baseline file modified in snapshot: {rel}")
+                            if not chunk:
+                                break
+                    (reference / rel).unlink()
+    except (OSError, ValueError) as exc:
+        return ("isolated_verify_unavailable", f"unable to compare Git checkout: {type(exc).__name__}")
+    return _check_abort()
+
+
 def run_isolated_docker_verification(
     worktree_dir: Path,
     commands: list[Any],
@@ -479,6 +1186,9 @@ def run_isolated_docker_verification(
     image: str | None = None,
     is_sensitive_fn: Callable[[str], bool] | None = None,
     semaphore: threading.BoundedSemaphore | None = None,
+    expected_snapshot_files: dict[str, str] | None = None,
+    expected_git_base: str | None = None,
+    checkout_pin: tuple[str, tuple[tuple[str, bytes], ...]] | None = None,
 ) -> Any:
     """Execute preset `verifyCommands` against a sealed worktree snapshot inside a hardened container."""
     from .runtime import VerifyResult, parse_verify_command
@@ -499,9 +1209,9 @@ def run_isolated_docker_verification(
             {
                 "checkName": "isolated-docker-slot",
                 "exitCode": None,
-                "outputPreview": "timed out waiting for isolated docker verification slot",
+                "outputPreview": "isolated docker verification slot busy: timed out waiting for slot",
             }
-            if slot_err == "verify_hook_timeout"
+            if slot_err == "isolated_verify_unavailable"
             else None
         )
         return VerifyResult(
@@ -515,6 +1225,8 @@ def run_isolated_docker_verification(
     snap_root: Path | None = None
     meta_root: Path | None = None
     keep_snap_root = False
+    passed = 0
+    preflight = True
     try:
         if cancel_check and cancel_check():
             return VerifyResult(
@@ -523,24 +1235,26 @@ def run_isolated_docker_verification(
                 total_count=len(commands),
                 reason_code="task_cancelled",
             )
-        if deadline is not None:
-            rem_probe = deadline - time.monotonic()
-            if rem_probe <= 0.0:
-                return VerifyResult(
-                    ok=False,
-                    passed_count=0,
-                    total_count=len(commands),
-                    reason_code="verify_hook_timeout",
-                    failure={
-                        "checkName": "isolated-docker-preflight",
-                        "exitCode": None,
-                        "outputPreview": "verification total timeout budget exceeded",
-                    },
+        cmd_image_by_idx: dict[int, str] = {}
+        try:
+            for idx, raw in enumerate(commands):
+                try:
+                    _, argv, _, _ = parse_verify_command(raw, idx=idx, timeout_default=timeout_default)
+                except ValueError:
+                    continue
+                exe_base = argv[0].strip().lower()
+                container_exe = _CONTAINER_EXE_MAP.get(exe_base)
+                if not container_exe:
+                    continue
+                cmd_image_by_idx[idx] = select_docker_verify_image(container_exe, explicit_image=image)
+            required_images: list[str | None] = list(
+                required_docker_verify_images(
+                    commands,
+                    explicit_image=image,
+                    timeout_default=timeout_default,
                 )
-            probe = probe_docker_verify_runtime(image, timeout=min(5.0, rem_probe))
-        else:
-            probe = probe_docker_verify_runtime(image)
-        if not probe["ok"]:
+            )
+        except ValueError as exc:
             return VerifyResult(
                 ok=False,
                 passed_count=0,
@@ -549,12 +1263,82 @@ def run_isolated_docker_verification(
                 failure={
                     "checkName": "isolated-docker-preflight",
                     "exitCode": -1,
-                    "outputPreview": redact_secrets_only(f"isolated docker verify unavailable: {probe['reason']}")[:1200],
+                    "outputPreview": redact_secrets_only(f"isolated docker verify unavailable: {exc}")[:1200],
                 },
             )
 
-        docker_exe = str(probe["dockerExe"])
-        eff_image = str(probe["image"])
+        image_to_probe: dict[str, dict[str, Any]] = {}
+        docker_exe = ""
+        for req_img in required_images:
+            if cancel_check and cancel_check():
+                return VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=len(commands),
+                    reason_code="task_cancelled",
+                )
+            rem_probe: float | None = None
+            if deadline is not None:
+                rem_probe = deadline - time.monotonic()
+                if rem_probe <= 0.0:
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=0,
+                        total_count=len(commands),
+                        reason_code="verify_hook_timeout",
+                        prelaunch_unavailable=(passed == 0),
+                        failure={
+                            "checkName": "isolated-docker-preflight",
+                            "exitCode": None,
+                            "outputPreview": "verification total timeout budget exceeded",
+                        },
+                    )
+                probe = probe_docker_verify_runtime(req_img, timeout=min(5.0, rem_probe), deadline=deadline)
+            else:
+                probe = probe_docker_verify_runtime(req_img)
+            if cancel_check and cancel_check():
+                return VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=len(commands),
+                    reason_code="task_cancelled",
+                )
+            if not probe["ok"]:
+                if (
+                    deadline is not None
+                    and rem_probe is not None
+                    and rem_probe < 5.0
+                    and bool(probe.get("timedOut"))
+                    and (deadline - time.monotonic()) <= 0.0
+                ):
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=0,
+                        total_count=len(commands),
+                        reason_code="verify_hook_timeout",
+                        prelaunch_unavailable=(passed == 0),
+                        failure={
+                            "checkName": "isolated-docker-preflight",
+                            "exitCode": None,
+                            "outputPreview": "verification total timeout budget exceeded during docker preflight",
+                        },
+                    )
+                return VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=len(commands),
+                    reason_code="isolated_verify_unavailable",
+                    failure={
+                        "checkName": "isolated-docker-preflight",
+                        "exitCode": -1,
+                        "outputPreview": redact_secrets_only(f"isolated docker verify unavailable: {probe['reason']}")[:1200],
+                    },
+                )
+            if req_img is not None:
+                image_to_probe[req_img] = probe
+            if not docker_exe:
+                docker_exe = str(probe["dockerExe"])
+
         host_env = _minimal_host_docker_env()
 
         if cancel_check and cancel_check():
@@ -570,6 +1354,7 @@ def run_isolated_docker_verification(
                 passed_count=0,
                 total_count=len(commands),
                 reason_code="verify_hook_timeout",
+                prelaunch_unavailable=(passed == 0),
                 failure={
                     "checkName": "isolated-docker-snapshot",
                     "exitCode": None,
@@ -605,6 +1390,62 @@ def run_isolated_docker_verification(
                     "outputPreview": redact_secrets_only(f"failed to seal worktree snapshot: {exc}")[:1200],
                 },
             )
+        if isinstance(expected_snapshot_files, dict) and expected_snapshot_files:
+            snapshot_mismatch = _snapshot_expected_mismatch(snap_root, expected_snapshot_files)
+            if snapshot_mismatch is not None:
+                return VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=len(commands),
+                    reason_code="mcp_verify_content_drift",
+                    failure={
+                        "checkName": "isolated-snapshot-verify",
+                        "exitCode": None,
+                        "outputPreview": redact_secrets_only(
+                            f"sealed snapshot content verification failed: {snapshot_mismatch}"
+                        )[:1200],
+                    },
+                )
+        if expected_git_base:
+            eff_sensitive_fn = is_sensitive_fn
+            if eff_sensitive_fn is None:
+                from .mcp_bridge import _is_sensitive_workspace_path
+
+                eff_sensitive_fn = _is_sensitive_workspace_path
+            baseline_mismatch = _snapshot_baseline_mismatch(
+                worktree_dir,
+                snap_root,
+                meta_root,
+                expected_git_base,
+                expected_snapshot_files,
+                eff_sensitive_fn,
+                checkout_pin=checkout_pin,
+                deadline=deadline,
+                cancel_check=cancel_check,
+            )
+            if baseline_mismatch is not None:
+                err_rc, err_detail = baseline_mismatch
+                if err_rc == "task_cancelled":
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=0,
+                        total_count=len(commands),
+                        reason_code="task_cancelled",
+                    )
+                return VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=len(commands),
+                    reason_code=err_rc,
+                    prelaunch_unavailable=err_rc == "verify_hook_timeout",
+                    failure={
+                        "checkName": "isolated-snapshot-verify",
+                        "exitCode": None if err_rc in ("mcp_verify_content_drift", "verify_hook_timeout") else -1,
+                        "outputPreview": redact_secrets_only(
+                            f"sealed snapshot baseline verification failed: {err_detail}"
+                        )[:1200],
+                    },
+                )
 
         # Build strictly container-relative PYTHONPATH (never leaks host absolute paths).
         py_entries: list[str] = ["/workspace"]
@@ -623,7 +1464,6 @@ def run_isolated_docker_verification(
                     py_entries.append(c_entry)
         container_pythonpath = ":".join(py_entries)
 
-        passed = 0
         for idx, raw in enumerate(commands):
             if cancel_check and cancel_check():
                 return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
@@ -651,7 +1491,11 @@ def run_isolated_docker_verification(
                     reason_code="verify_hook_config_invalid",
                     failure={"checkName": name, "exitCode": -1, "outputPreview": f"cwd outside worktree: {cwd_rel}"},
                 )
-            if not snap_cwd.is_dir():
+            try:
+                valid_cwd = stat.S_ISDIR(snap_cwd.stat().st_mode)
+            except (FileNotFoundError, NotADirectoryError):
+                valid_cwd = False
+            if not valid_cwd:
                 return VerifyResult(
                     ok=False, passed_count=passed, total_count=len(commands),
                     reason_code="verify_hook_config_invalid",
@@ -675,6 +1519,7 @@ def run_isolated_docker_verification(
                     return VerifyResult(
                         ok=False, passed_count=passed, total_count=len(commands),
                         reason_code="verify_hook_timeout",
+                        prelaunch_unavailable=(passed == 0),
                         failure={
                             "checkName": name,
                             "exitCode": None,
@@ -686,6 +1531,25 @@ def run_isolated_docker_verification(
             run_token = uuid.uuid4().hex
             container_name = f"teamup-verify-{run_token[:16]}"
             cidfile_path = meta_root / f"{container_name}.cid"
+            cmd_image = cmd_image_by_idx.get(idx)
+            if cmd_image is None or cmd_image not in image_to_probe:
+                cmd_image = select_docker_verify_image(container_exe, explicit_image=image)
+            cmd_probe = image_to_probe.get(cmd_image)
+            if cmd_probe is None:
+                return VerifyResult(
+                    ok=False,
+                    passed_count=passed,
+                    total_count=len(commands),
+                    reason_code="isolated_verify_unavailable",
+                    failure={
+                        "checkName": "isolated-docker-preflight",
+                        "exitCode": -1,
+                        "outputPreview": redact_secrets_only(
+                            f"isolated docker verify unavailable: image not probed ({cmd_image})"
+                        )[:1200],
+                    },
+                )
+            eff_cmd_image = str(cmd_probe["image"]) if cmd_probe.get("image") else cmd_image
             docker_argv = [
                 docker_exe, "run",
                 "--rm",
@@ -717,7 +1581,7 @@ def run_isolated_docker_verification(
                 "-e", "FORCE_COLOR=0",
                 "-e", "PYTEST_ADDOPTS=-p no:xonsh -p no:cacheprovider",
                 "-e", f"PYTHONPATH={container_pythonpath}",
-                eff_image,
+                eff_cmd_image,
                 container_exe,
                 *argv[1:],
             ]
@@ -746,6 +1610,10 @@ def run_isolated_docker_verification(
                             "orphan_process_drain_unverified",
                         ):
                             break
+                        if cancel_check and cancel_check():
+                            break
+                        if deadline is not None and time.monotonic() >= deadline:
+                            break
                         time.sleep(0.05)
                 if not v_launch_saved:
                     err_code = str(getattr(last_v_err, "code", "") or "")
@@ -768,17 +1636,113 @@ def run_isolated_docker_verification(
                             total_count=len(commands),
                             reason_code="task_cancelled",
                         )
+                    if cancel_check and cancel_check():
+                        return VerifyResult(
+                            ok=False,
+                            passed_count=passed,
+                            total_count=len(commands),
+                            reason_code="task_cancelled",
+                        )
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return VerifyResult(
+                            ok=False,
+                            passed_count=passed,
+                            total_count=len(commands),
+                            reason_code="verify_hook_timeout",
+                            prelaunch_unavailable=(passed == 0),
+                            failure={
+                                "checkName": name,
+                                "exitCode": None,
+                                "outputPreview": "verification total timeout budget exceeded before container launch",
+                            },
+                        )
                     return VerifyResult(
                         ok=False,
                         passed_count=passed,
                         total_count=len(commands),
                         reason_code="headless_launch_failed",
+                        prelaunch_unavailable=(passed == 0),
                         failure={
                             "checkName": name,
                             "exitCode": -1,
                             "outputPreview": f"failed to persist pre-launch verify state: {last_v_err}",
                         },
                     )
+
+            pre_start_abort: str | None = None
+            if cancel_check and cancel_check():
+                pre_start_abort = "task_cancelled"
+            elif deadline is not None:
+                rem_after_launch = deadline - time.monotonic()
+                if rem_after_launch <= 0.0:
+                    pre_start_abort = "verify_hook_timeout"
+                else:
+                    effective_timeout = min(float(timeout_s), rem_after_launch)
+            if pre_start_abort is not None:
+                if on_proc_meta is not None:
+                    drained_persisted = False
+                    for _pm_attempt in range(3):
+                        try:
+                            on_proc_meta({
+                                "state": "drained",
+                                "runToken": run_token,
+                                "workspace": str(snap_root),
+                                "phase": "verify",
+                                "checkName": name,
+                                "isolated": True,
+                                "containerName": container_name,
+                            })
+                            drained_persisted = True
+                            break
+                        except Exception:
+                            if _pm_attempt < 2:
+                                time.sleep(0.05)
+                    if not drained_persisted:
+                        pending_abort_meta = {
+                            "state": "cleanup_pending",
+                            "drainHeld": True,
+                            "runToken": run_token,
+                            "workspace": str(snap_root),
+                            "phase": "verify",
+                            "checkName": name,
+                            "isolated": True,
+                            "containerName": container_name,
+                        }
+                        try:
+                            on_proc_meta(dict(pending_abort_meta))
+                        except Exception:
+                            pass
+                        return VerifyResult(
+                            ok=False,
+                            passed_count=passed,
+                            total_count=len(commands),
+                            reason_code="orphan_process_drain_unverified",
+                            failure={
+                                "checkName": name,
+                                "exitCode": None,
+                                "outputPreview": f"failed to persist drained state after aborting unstarted container {container_name}",
+                            },
+                            pending_proc_meta=pending_abort_meta,
+                        )
+                if pre_start_abort == "task_cancelled":
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=passed,
+                        total_count=len(commands),
+                        reason_code="task_cancelled",
+                    )
+                return VerifyResult(
+                    ok=False,
+                    passed_count=passed,
+                    total_count=len(commands),
+                    reason_code="verify_hook_timeout",
+                    prelaunch_unavailable=(passed == 0),
+                    failure={
+                        "checkName": name,
+                        "exitCode": None,
+                        "outputPreview": "verification total timeout budget exceeded before container launch",
+                    },
+                )
 
             last_reported_proc: dict[str, Any] = {}
 
@@ -819,6 +1783,74 @@ def run_isolated_docker_verification(
                 except Exception:
                     pass
 
+            if deadline is not None:
+                rem_before_run = deadline - time.monotonic()
+                if rem_before_run <= 0.0:
+                    if on_proc_meta is not None:
+                        drained_persisted_final = False
+                        for _pm_attempt in range(3):
+                            try:
+                                on_proc_meta({
+                                    "state": "drained",
+                                    "runToken": run_token,
+                                    "workspace": str(snap_root),
+                                    "phase": "verify",
+                                    "checkName": name,
+                                    "isolated": True,
+                                    "containerName": container_name,
+                                })
+                                drained_persisted_final = True
+                                break
+                            except Exception as exc:
+                                if getattr(exc, "code", "") in (
+                                    "dispatch_already_cancelled",
+                                    "orphan_process_drain_unverified",
+                                ):
+                                    break
+                                if _pm_attempt < 2:
+                                    time.sleep(0.05)
+                        if not drained_persisted_final:
+                            keep_snap_root = True
+                            pending_final_meta = {
+                                "state": "cleanup_pending",
+                                "drainHeld": True,
+                                "runToken": run_token,
+                                "workspace": str(snap_root),
+                                "phase": "verify",
+                                "checkName": name,
+                                "isolated": True,
+                                "containerName": container_name,
+                            }
+                            try:
+                                on_proc_meta(dict(pending_final_meta))
+                            except Exception:
+                                pass
+                            return VerifyResult(
+                                ok=False,
+                                passed_count=passed,
+                                total_count=len(commands),
+                                reason_code="orphan_process_drain_unverified",
+                                failure={
+                                    "checkName": name,
+                                    "exitCode": None,
+                                    "outputPreview": f"failed to persist drained state after aborting unstarted container {container_name}",
+                                },
+                                pending_proc_meta=pending_final_meta,
+                            )
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=passed,
+                        total_count=len(commands),
+                        reason_code="verify_hook_timeout",
+                        prelaunch_unavailable=(passed == 0),
+                        failure={
+                            "checkName": name,
+                            "exitCode": None,
+                            "outputPreview": "verification total timeout budget exceeded before runner start",
+                        },
+                    )
+                effective_timeout = min(effective_timeout, rem_before_run)
+
             res: Any = None
             drain_exc: JobDrainUnverified | None = None
             run_exc: BaseException | None = None
@@ -827,6 +1859,8 @@ def run_isolated_docker_verification(
             cleanup_ok = True
             pending_meta_out: dict[str, Any] | None = None
             try:
+                # This is the first point at which a command may actually run.
+                preflight = False
                 container_started = True
                 res = run_headless_process(
                     docker_argv,
@@ -979,8 +2013,24 @@ def run_isolated_docker_verification(
 
             combined = ((res.stdout or b"") + b"\n" + (res.stderr or b"")).decode("utf-8", errors="replace").strip()
             preview = redact_secrets_only(combined[-16384:])[-1200:] if combined else ""
-            if res.status == "cancelled" or (cancel_check and cancel_check()):
+            if res.status == "cancelled":
                 return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
+            if cancel_check and cancel_check():
+                if getattr(cancel_check, "_state_unknown", False):
+                    is_final_ok = (
+                        res.status == "exited"
+                        and res.exit_code == 0
+                        and (passed + 1 >= len(commands))
+                    )
+                    is_terminal_fail = (
+                        res.status in ("timeout", "timed_out")
+                        or (res.status == "exited" and res.exit_code != 0)
+                        or res.status not in ("exited", "cancelled")
+                    )
+                    if not (is_final_ok or is_terminal_fail):
+                        return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
+                else:
+                    return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
             if res.status in ("timeout", "timed_out"):
                 return VerifyResult(
                     ok=False,
@@ -1016,6 +2066,17 @@ def run_isolated_docker_verification(
             passed += 1
 
         return VerifyResult(ok=True, passed_count=passed, total_count=len(commands))
+    except (JobDrainUnverified, JobLaunchUnstarted):
+        raise
+    except Exception as exc:
+        if not preflight:
+            raise
+        return VerifyResult(
+            ok=False, passed_count=0, total_count=len(commands),
+            reason_code="isolated_verify_unavailable",
+            failure={"checkName": "isolated-snapshot-verify", "exitCode": -1,
+                     "outputPreview": f"preflight failed: {type(exc).__name__}"},
+        )
     finally:
         try:
             if meta_root is not None:

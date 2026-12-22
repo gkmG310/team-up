@@ -470,6 +470,176 @@ class ReadableDiffTest(unittest.TestCase):
             readable_diff._redact_document_checked(adv_pat, suffix=".patch")
             self.assertLess(time.monotonic() - t1, 2.0)
 
+    def test_v083_python_control_flow_and_lowercase_key_not_ambiguous(self) -> None:
+        py_sample = "\n".join([
+            'if path == "/api/ops/credential-dialog":',
+            '    pass',
+            'elif reason == "missing_credentials":',
+            '    pass',
+            'if grant_type == "refresh_token":',
+            '    pass',
+            'if bare != b"core.bare\\ntrue\\0":',
+            '    pass',
+            'dedup_key = (',
+            '    "a",',
+            '    "b",',
+            ')',
+            'is_quoted_key = (',
+            '    True',
+            ')',
+        ]) + "\n"
+        out, ambig = readable_diff._redact_document_checked(py_sample, suffix=".py")
+        self.assertFalse(ambig)
+        self.assertNotIn("[SECRET_REDACTED]", out)
+
+        # Uppercase *_KEY secrets and multiline assignments MUST still redact / fail-closed.
+        upper_out, upper_ambig = readable_diff._redact_document_checked(
+            'STRIPE_KEY = "sk_live_1234567890abcdef"\n', suffix=".py"
+        )
+        self.assertFalse(upper_ambig)
+        self.assertNotIn("sk_live_1234567890abcdef", upper_out)
+        self.assertIn("[SECRET_REDACTED]", upper_out)
+
+        _, ml_ambig = readable_diff._redact_document_checked('API_KEY="part1\npart2"\n', suffix=".env")
+        self.assertTrue(ml_ambig)
+
+        # Real JSON / dict secrets MUST still redact or flag ambiguous.
+        json_out, _ = readable_diff._redact_document_checked('{"credential": "my-secret-val"}', suffix=".py")
+        self.assertNotIn("my-secret-val", json_out)
+        self.assertIn("[SECRET_REDACTED]", json_out)
+
+        _, dict_ambig = readable_diff._redact_document_checked('{\n    "api_key":\n        "my-secret-val"\n}', suffix=".py")
+        self.assertNotIn("my-secret-val", _)
+        self.assertIn("[SECRET_REDACTED]", _)
+        self.assertFalse(dict_ambig)
+
+        # Adversarial regression: .patch added lines, YAML explicit key, JS semicolon,
+        # and non-uppercase / prefixed *_KEY secrets MUST still redact or flag ambiguous.
+        leak_cases = (
+            (".patch", '+"password": "my_super_secret_value"\n', "my_super_secret_value", False),
+            (".patch", '+    "\\u0070assword": "my_super_secret_value"\n', "my_super_secret_value", False),
+            (".patch", '+"api_key": "part1\n+part2"\n', "part1", True),
+            (".yaml", '? "\\u0074oken": "my_super_secret_value"\n', "my_super_secret_value", False),
+            (".js", 'const a = 1; "password": "part1\npart2"\n', "part1", True),
+            (".env", "encryption_key=my_super_secret_value\n", "my_super_secret_value", False),
+            (".env", "2FA_KEY=JBSWY3DPEHPK3PXP\n", "JBSWY3DPEHPK3PXP", False),
+            (".py", 'signing_key = "my_super_secret_value"\n', "my_super_secret_value", False),
+            (".py", 'Stripe_Key = "my_super_secret_value"\n', "my_super_secret_value", False),
+            (".py", '_SIGNING_KEY = "my_super_secret_value"\n', "my_super_secret_value", False),
+            (".js", 'const webhook_key = "wh_custom_secret_123";\n', "wh_custom_secret_123", False),
+        )
+        for sfx, sample, needle, want_amb in leak_cases:
+            red, amb = readable_diff._redact_document_checked(sample, suffix=sfx)
+            self.assertNotIn(needle, red, f"leaked in {sfx}: {sample!r}")
+            if want_amb:
+                self.assertTrue(amb, f"expected ambiguous in {sfx}: {sample!r}")
+
+        # P1-1 config assignments MUST stay redacted (only Python lowercase *_key = ( tuple exempt).
+        for sfx, sample in (
+            (".ini", "GROUP_KEY=review_canary_123"),
+            (".sh", "export PRIMARY_KEY=review_canary_123"),
+            (".toml", 'CACHE_KEY = "review_canary_123"'),
+            (".py", 'GROUP_KEY = "review_canary_123"'),
+            (".py", 'dedup_key = "review_canary_123"'),
+        ):
+            red, _ = readable_diff._redact_document_checked(sample, suffix=sfx)
+            self.assertNotIn("review_canary_123", red, f"leaked in {sfx}: {sample!r}")
+            self.assertIn("[SECRET_REDACTED]", red, f"missing redaction in {sfx}: {sample!r}")
+
+        # P2-1 single-line JSON scanning must stay linear (O(N)).
+        import time
+
+        big_json = "{" + ",".join(f'"k{i}":0' for i in range(2000)) + "}"
+        t_json = time.monotonic()
+        _, big_amb = readable_diff._redact_document_checked(big_json, suffix=".json")
+        self.assertLess(time.monotonic() - t_json, 0.5)
+        self.assertFalse(big_amb)
+
+        # P1-3 comparison expression for non-secret tuple keys stays readable,
+        # while password comparisons and spaced `= =secret` assignments stay redacted.
+        cmp_out, cmp_amb = readable_diff._redact_document_checked("if dedup_key == (a, b):\n    pass", suffix=".py")
+        self.assertEqual(cmp_out, "if dedup_key == (a, b):\n    pass")
+        self.assertFalse(cmp_amb)
+
+        cmp_tight, _ = readable_diff._redact_document_checked("if dedup_key==(a, b):\n    pass", suffix=".py")
+        self.assertEqual(cmp_tight, "if dedup_key==(a, b):\n    pass")
+
+        pw_cmp, _ = readable_diff._redact_document_checked("if password == 'supersecret':\n    pass", suffix=".py")
+        self.assertNotIn("supersecret", pw_cmp)
+        self.assertIn("[SECRET_REDACTED]", pw_cmp)
+
+        spaced_eq, _ = readable_diff._redact_document_checked("dedup_key = =supersecret", suffix=".py")
+        self.assertNotIn("supersecret", spaced_eq)
+        self.assertIn("[SECRET_REDACTED]", spaced_eq)
+
+        # Codex R2 P1-1: multiline paren wrapping a string / concatenated string / 1-elem string tuple
+        # MUST redact & flag ambiguous; .ini `group_key==secret` MUST NOT hit Python `==` exemption.
+        for bad_py in (
+            'group_key = (\n    "review_canary_123"\n)\n',
+            'group_key = (\n    "review_canary_123"\n    "part2"\n)\n',
+            'group_key = (\n    "review_canary_123",\n)\n',
+        ):
+            b_out, b_amb = readable_diff._redact_document_checked(bad_py, suffix=".py")
+            self.assertNotIn("review_canary_123", b_out, f"leaked in .py: {bad_py!r}")
+            self.assertTrue(b_amb, f"expected ambiguous in .py: {bad_py!r}")
+
+        ini_eq_out, _ = readable_diff._redact_document_checked("group_key==review_canary_123", suffix=".ini")
+        self.assertNotIn("review_canary_123", ini_eq_out)
+        self.assertIn("[SECRET_REDACTED]", ini_eq_out)
+
+        # Positive controls: numeric 1-elem tuple, multi-elem tuple, and Python bool/compare stay readable.
+        for good_py in (
+            "dedup_key = (\n    1,\n)\n",
+            'dedup_key = (\n    "a",\n    "b",\n)\n',
+            "is_quoted_key = (\n    True\n)\n",
+        ):
+            g_out, g_amb = readable_diff._redact_document_checked(good_py, suffix=".py")
+            self.assertFalse(g_amb, f"unexpected ambiguous: {good_py!r}")
+            self.assertNotIn("[SECRET_REDACTED]", g_out, f"unexpected redaction: {good_py!r}")
+
+        # R3 adversarial: nested containers, calls, f-strings, binops, unary not, compare, if-expr
+        # inside Python multiline paren assignments MUST fail-closed (redacted + ambiguous).
+        for nested_bad in (
+            'group_key = (\n    ("review_canary_123",),\n)\n',
+            'group_key = (\n    ["review_canary_123"],\n)\n',
+            'group_key = (\n    {"review_canary_123"},\n)\n',
+            'group_key = (\n    {"k": "review_canary_123"},\n)\n',
+            'group_key = (\n    str("review_canary_123"),\n)\n',
+            'group_key = (\n    "review_canary_123" if True else "x",\n)\n',
+            'group_key = (\n    not "review_canary_123"\n)\n',
+            'group_key = (\n    a == "review_canary_123"\n)\n',
+            'group_key = (\n    f"review_canary_123",\n    "b",\n)\n',
+            'group_key = (\n    "review_canary_123" + "x",\n    "b",\n)\n',
+        ):
+            n_out, n_amb = readable_diff._redact_document_checked(nested_bad, suffix=".py")
+            self.assertNotIn("review_canary_123", n_out, f"leaked in nested .py: {nested_bad!r}")
+            self.assertTrue(n_amb, f"expected ambiguous in nested .py: {nested_bad!r}")
+
+        # TS/JS switch-case labels MUST NOT trigger ambiguous_redaction_denied or YAML block mode.
+        ts_case1 = "case 'token_delta': {\n  x = 1;\n}\n"
+        c1_out, c1_amb = readable_diff._redact_document_checked(ts_case1, suffix=".ts")
+        self.assertFalse(c1_amb)
+        self.assertEqual(c1_out, ts_case1)
+
+        ts_case2 = "case 'invalid_credentials':\n  return null;\n"
+        c2_out, c2_amb = readable_diff._redact_document_checked(ts_case2, suffix=".ts")
+        self.assertFalse(c2_amb)
+        self.assertEqual(c2_out, ts_case2)
+
+        ts_case_secret = "case 'token_delta': { const api_key = \"REAL_SECRET_123\"; }\n"
+        cs_out, cs_amb = readable_diff._redact_document_checked(ts_case_secret, suffix=".ts")
+        self.assertFalse(cs_amb)
+        self.assertNotIn("REAL_SECRET_123", cs_out)
+        self.assertIn("[SECRET_REDACTED]", cs_out)
+
+        # JSON / YAML MUST still redact sensitive values.
+        j_out, _ = readable_diff._redact_document_checked('{"case": "ok", "token_delta": "REAL_SECRET_123"}', suffix=".json")
+        self.assertNotIn("REAL_SECRET_123", j_out)
+        self.assertIn("[SECRET_REDACTED]", j_out)
+        y_out, _ = readable_diff._redact_document_checked("case_token: REAL_SECRET_123\n", suffix=".yaml")
+        self.assertNotIn("REAL_SECRET_123", y_out)
+        self.assertIn("[SECRET_REDACTED]", y_out)
+
 
 if __name__ == "__main__":
     unittest.main()
