@@ -1,11 +1,11 @@
 # Team Up 派单与协作规范（SKILL）
 
-- **对齐版本**：`v0.8.3`
+- **对齐版本**：`v0.8.4`
 - **单一真相源**：仓库根目录 `SKILL.md`（随版本发布；`teamup --skill` 直接输出本文原文）
 - **适用角色**：外部主控 Agent（通过 `teamup` CLI 调度 Team Up 多端并发执行）
 - **配套门禁**：`src/teamupd/cli_versions.py`（`CLI_MIN_VERSIONS` 最低兼容版本基线 / `CLI_UPGRADE_HINTS` 升级提示）
 
-> 本文只描述当前版本 `v0.8.2` 的稳定派单与协作契约。项目、任务、额度、diff 与审批状态一律以 CLI 返回的 JSON 为准，禁止凭记忆猜测。
+> 本文只描述当前版本 `v0.8.4` 的稳定派单与协作契约。项目、任务、额度、diff 与审批状态一律以 CLI 返回的 JSON 为准，禁止凭记忆猜测。
 
 ## 1. 一行拉取规范（`teamup --skill`）
 
@@ -69,6 +69,7 @@ teamup wait --task TASK-XXXXXXXX --until collect_ready --timeout 1800
 
 - 派单成功后拿到 `taskRef`（`TASK-XXXXXXXX`），用 `teamup wait --until collect_ready` 阻塞等待，直到任务可进入验收或已验收；命令命中即输出一行 JSON 并退出，适合放在后台命令中等待，禁止高频轮询 `teamup task status` 消耗上下文。
 - `--until collect_ready` 同时覆盖验收就绪与已验收状态；如需等待审批结果用 `--until approved`，等待整单终态用 `--until terminal`。
+- 也支持 `teamup dispatch --wait` 一步派单并同步等待终态，以及通过 `TEAMUP_NOTIFY_*` 环境变量启用守护进程终态主动通知回调（防漏单）。
 - 超时或失败时返回 `ok: false` 与对应 `code`（如 `wait_timeout`、`pool_failed`），按返回的失败卡片与 `reason` 处理，不要盲目重派整批。
 - 收到 `collect_ready` 后查看脱敏 diff（`teamup diff --task TASK-XXXXXXXX --card <CARD_ID> --text`，可用 `--role <ROLE>` 替代 `--card <CARD_ID>`），确认无误再执行 `teamup task accept --task TASK-XXXXXXXX`（`turbo` 已自动合入的批次无需重复验收）。
 

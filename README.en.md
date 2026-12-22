@@ -4,7 +4,7 @@
 
 **Turn all your local AI CLIs and desktop collaborators into one parallel, verifiable, and observable engineering team**
 
-[![Version](https://img.shields.io/badge/version-v0.8.3-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.8.4-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
 [![License](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
@@ -211,7 +211,7 @@ Override built-in paths, toggle hosts, or plug in any custom headless CLI via `~
 | [docs/DESIGN.md](docs/DESIGN.md) | Single-process engine, SQLite state machine, DAG concurrency, review committee, and process-tree supervision |
 | [docs/SECURITY.md](docs/SECURITY.md) | Local security boundary, redaction model, and threat analysis |
 | [docs/GEMINI-WEB-MCP.md](docs/GEMINI-WEB-MCP.md) | Gemini Web remote MCP gateway setup guide (Tailscale Funnel + OAuth 2.0 PKCE) |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Release history and single-source-of-truth roadmap (baseline `v0.8.3`) |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Release history and single-source-of-truth roadmap (baseline `v0.8.4`) |
 
 ---
 
