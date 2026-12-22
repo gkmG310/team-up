@@ -577,12 +577,13 @@ async function runScenario() {
   }
 
   // Now a current-epoch 401 MUST re-open overlay, hide logout button, and tear down SSE/timers
+  const stopTimersBeforePostPair401 = calls.stopEventTimers;
   nextOps401 = true;
   await window.fetch("/api/post-pair-401");
   if (overlay.hidden !== false || logoutBtn.hidden !== true) {
     throw new Error("Current-epoch 401 failed to re-open overlay");
   }
-  if (calls.eventSourceClosed !== 1 || calls.stopEventTimers !== 1) {
+  if (calls.eventSourceClosed !== 1 || calls.stopEventTimers !== stopTimersBeforePostPair401 + 1) {
     throw new Error("Post-pair 401 did not tear down eventSource/stopEventTimers: " + JSON.stringify(calls));
   }
   if (!calls.clearTimeout.includes(1) || !calls.clearInterval.includes(99)) {
