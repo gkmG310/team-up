@@ -4712,7 +4712,8 @@ class McpLeaseManager:
                 if cancel_state is None:
                     raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
                 summary_clean = _redact_bounded(summary, _SUMMARY_MAX_CHARS)
-                reason_text = _redact_bounded(reason, 240)
+                reason_full = _redact_bounded(reason, 2000)
+                reason_text = _redact_bounded(reason_full, 240)
                 with self._lock:
                     pending_verify_result = lease.pending_verify_result
                     pending_commit_result = lease.pending_commit_result
@@ -4777,7 +4778,7 @@ class McpLeaseManager:
                             reported_usage=attempt_usage,
                         )
                         rc = self._normalize_submit_failure_reason_code(
-                            reason_text,
+                            reason_full,
                             summary_clean,
                             last_remote_policy_error=last_policy_err,
                         )
@@ -4785,7 +4786,7 @@ class McpLeaseManager:
                         settled_fail = self._settle_failure(
                             lease,
                             reason_code=rc,
-                            summary=summary_clean or reason_text or conclusion,
+                            summary=summary_clean or _redact_bounded(reason_full, _SUMMARY_MAX_CHARS) or conclusion,
                             capture_handoff=True,
                             usage_snapshot=fail_usage_snap,
                         )
@@ -4874,11 +4875,11 @@ class McpLeaseManager:
                 raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
             with self._lock:
                 last_policy_err = str(lease.last_remote_policy_error or "")
-            reason_text = _redact_bounded(reason, 240)
-            summary = _redact_bounded(reason, _SUMMARY_MAX_CHARS) or "桌面端 MCP 主动释放卡片"
+            reason_full = _redact_bounded(reason, 2000)
+            summary = _redact_bounded(reason_full, _SUMMARY_MAX_CHARS) or "桌面端 MCP 主动释放卡片"
             rc = self._normalize_submit_failure_reason_code(
-                reason_text,
-                summary if reason_text else "",
+                reason_full,
+                summary if reason_full else "",
                 last_remote_policy_error=last_policy_err,
                 default_code="mcp_worker_released",
             )

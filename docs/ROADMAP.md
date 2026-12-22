@@ -88,11 +88,11 @@
   - **新增 `geminiweb` 一等远程 MCP 执行端**：`ALL_ROLES` / `_DEFAULT_PULL_ROLES` / `/api/ops/status` `hosts.geminiweb` / `_build_binding_sessions` / 工作台 UI 全链路接入（含 Gemini 四角星图标、官方额度页 `https://gemini.google.com/usage`、`docs/GEMINI-WEB-MCP.md` 与 `SKILL.md` 对齐）。
   - **零依赖 Streamable HTTP + OAuth 2.0 PKCE 远程网关（`src/teamupd/mcp_remote.py`）**：面向 Tailscale Funnel（`127.0.0.1:8767`），支持 RFC 9728 / RFC 8414 发现、Google 域受限 DCR、PBKDF2-HMAC-SHA256 哈希凭据/PIN + 失败锁定、单次授权码与轮换刷新令牌、`init` / `revoke` / `serve` 运维命令，及 10×10 多项目并发调度、Docker 隔离验证有界槽位（4 槽）、2 MiB `replace` 编辑上限与租期预留/绝对截止点保护。
   - **沙箱化工作区工具闭环（9 个工具）**：新增 `/api/mcp/worker/fs/list|read|edit|verify`（锁死 `worktreePath` + `paths`、拦截 `.git`/`.env`/密钥/符号链接、`verify` 仅跑卡片预设命令）及 `wait_for_card(timeout_sec=0)` 无单秒退模式。
-- [x] **`v0.8.3`**（`release/v0.8.3`，CodeBuddy 适配 / Gemini Skill / PR SHA 去重审校 / L1–L4 证据门禁）
+- [x] **`v0.8.3`**（`release/v0.8.3`，CodeBuddy 适配 / Gemini Skill / PR SHA 去重账本库 / L1–L4 证据门禁库）
   - **新增 `codebuddy` 可选 CLI 适配器（`src/teamupd/adapters/codebuddy.py`）**：接入 `AdapterRegistry`、`cli_versions.py` 与 `model_probe.py` 动态读取本地配置（保持核心内置角色不变），补齐子进程隔离、符号链接/重解析点拦截、option 注入防护与 `session_id` / `error_*` 解析。
   - **Gemini Web 可复用技能模板与文档对齐（`plugins/geminiweb-skill/SKILL.md` + `docs/GEMINI-WEB-MCP.md`）**：明确 9 工具签名、并发上限与非 `code` 卡的 MCP 403 限制，随动态常量校验单测闭环。
-  - **GitHub PR 按 SHA 去重审校闭环（`src/teamupd/pr_review_loop.py`）**：SQLite 账本支持 40 位 SHA 精确去重与短 SHA 前缀歧义拦截、`BEGIN IMMEDIATE` 原子认领与终态防覆盖、`gh` 元数据脱敏校验。
-  - **L1–L4 分级证据门禁（`src/teamupd/evidence_gates.py` + `src/teamupd/artifacts.py`）**：严格连续阶梯 fail-closed，禁止 `live_smoke_passed` 越级或自报 `level` 抬阶，退出码要求严格整数 `0` 且拒绝旧 `readback_confirmed` 记录混用。
+  - **GitHub PR 按 SHA 去重审校可复用模块（`src/teamupd/pr_review_loop.py`：`PrReviewLedger` / `fetch_pr_metadata`）**：在 `v0.8.3` 中以已单测覆盖的可复用库/模块能力交付（SQLite 账本支持 40 位 SHA 精确去重与短 SHA 前缀歧义拦截、`BEGIN IMMEDIATE` 原子认领与终态防覆盖、`gh` 元数据脱敏校验），尚未接入现网自动 PR 审校触发主路径。
+  - **L1–L4 分级证据门禁可复用模块（`src/teamupd/evidence_gates.py` + `src/teamupd/artifacts.py`：`evaluate_artifact_evidence`）**：在 `v0.8.3` 中以已单测覆盖的可复用库/模块能力交付（严格连续阶梯 fail-closed，校验实际执行命令语义、禁止 `live_smoke_passed` 越级或自报 `level` 抬阶，退出码要求严格整数 `0` 且拒绝旧 `readback_confirmed` 记录混用），尚未接入现网自动强制放行门禁主路径。
 
 ---
 

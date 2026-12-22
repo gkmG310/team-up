@@ -4284,6 +4284,47 @@ class TeamUpStore(StoreTelemetryMixin):
                                 details={"conflictingTaskRefs": [at["task_ref"]]},
                             )
 
+                # P2-3: Refuse re-queuing target cards that have zero remaining claimable roles
+                # (e.g. excluded by remote-policy denial) so rework never turns a policy-blocked
+                # card into an unclaimable task that later fails with headless_launch_failed.
+                valid_targets = set(_active_roles()) | set(_pull_worker_roles())
+                unclaimable_cards: list[dict[str, Any]] = []
+                resolved_exclusions: dict[str, set[str]] = {}
+                for t, _fb_text in target_rows:
+                    cid = str(t["card_id"])
+                    prior_excluded = {
+                        str(r).strip().lower()
+                        for r in _json_loads(t["excluded_roles_json"], [])
+                        if str(r).strip()
+                    }
+                    eligible = {
+                        str(r).strip().lower()
+                        for r in _json_loads(t["eligible_roles_json"], list(_active_roles()))
+                        if str(r).strip()
+                    }
+                    valid_eligible = eligible & valid_targets
+                    excluded = set(prior_excluded)
+                    if exclude_previous_role and t["assigned_role"]:
+                        excluded.add(str(t["assigned_role"]).strip().lower())
+                        if not (valid_eligible - excluded):
+                            excluded = set(prior_excluded)
+                    if not (valid_eligible - excluded):
+                        unclaimable_cards.append({
+                            "cardId": cid,
+                            "reasonCode": str(t["reason_code"] or ""),
+                            "eligibleRoles": sorted(eligible),
+                            "excludedRoles": sorted(excluded),
+                        })
+                    resolved_exclusions[cid] = excluded
+                if unclaimable_cards:
+                    bad_ids = ", ".join(item["cardId"] for item in unclaimable_cards)
+                    raise StoreError(
+                        "rework_no_eligible_roles",
+                        f"卡片 {bad_ids} 无剩余可认领角色（已被策略排除或无可用执行端），请先调整可用角色后再转返工",
+                        status=409,
+                        details={"unclaimableCards": unclaimable_cards},
+                    )
+
                 # P1-2: Compute the EXACT set of tasks that will actually be reopened, and verify/consume
                 # controlled_op readback grants ONLY for cards in that exact reopen set!
                 reopen_tasks = self._compute_reopened_tasks_locked(
@@ -4311,13 +4352,7 @@ class TeamUpStore(StoreTelemetryMixin):
                         )
                         if d_pid is not None:
                             pids.append(d_pid)
-                    excluded = set(_json_loads(t["excluded_roles_json"], []))
-                    if exclude_previous_role and t["assigned_role"]:
-                        excluded.add(str(t["assigned_role"]).lower())
-                        eligible = _json_loads(t["eligible_roles_json"], list(_active_roles()))
-                        valid_targets = set(_active_roles()) | set(_pull_worker_roles())
-                        if not ((set(eligible) & valid_targets) - excluded):
-                            excluded = set()
+                    excluded = resolved_exclusions[cid]
                     new_max = max(int(t["max_attempts"]), int(t["attempt"]) + 1)
                     conn.execute(
                         "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, commit_sha = NULL, "

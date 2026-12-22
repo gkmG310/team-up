@@ -412,6 +412,120 @@ class RemotePolicyRoutingTests(unittest.TestCase):
         )
         self.assertEqual(rc2, "Verification failed")
 
+    def test_long_reason_269_chars_ending_with_policy_code_excludes_geminiweb(self) -> None:
+        suffix = " sensitive_path_denied"
+        long_reason = ("x" * (269 - len(suffix))) + suffix
+        self.assertEqual(len(long_reason), 269)
+
+        # Case 1: submit(passed=False) with 269-char reason ending in sensitive_path_denied.
+        run1 = self._create_run(eligible_roles=["geminiweb", "codex"], max_attempts=2)
+        run1_id = str(run1["runId"])
+        claimed1 = self.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
+        self.assertTrue(claimed1.get("claimed"))
+        did1 = str(claimed1["card"]["dispatchId"])
+        res1 = self.mgr.submit(
+            did1,
+            role="geminiweb",
+            passed=False,
+            reason=long_reason,
+            summary="failed due to policy",
+        )
+        self.assertEqual(res1["reasonCode"], "sensitive_path_denied")
+        t1 = self._read_task_row(run1_id, "card-1")
+        self.assertEqual(t1["status"], "queued")
+        self.assertEqual(t1["reason_code"], "sensitive_path_denied")
+        self.assertEqual(json.loads(str(t1["excluded_roles_json"])), ["geminiweb"])
+        self.assertIsNone(self.store.claim_next_dispatch(available_roles={"geminiweb"}))
+
+        # Case 2: release() with 269-char reason ending in sensitive_path_denied.
+        run2 = self._create_run(
+            eligible_roles=["geminiweb"],
+            max_attempts=2,
+            cards=[
+                {
+                    "cardId": "card-1",
+                    "title": "Release target",
+                    "summary": "Update src/ok.py",
+                    "paths": ["src/ok.py"],
+                    "eligibleRoles": ["geminiweb"],
+                    "maxAttempts": 2,
+                }
+            ],
+        )
+        run2_id = str(run2["runId"])
+        claimed2 = self.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
+        self.assertTrue(claimed2.get("claimed"))
+        did2 = str(claimed2["card"]["dispatchId"])
+        rel2 = self.mgr.release(did2, role="geminiweb", reason=long_reason)
+        self.assertEqual(rel2["reasonCode"], "sensitive_path_denied")
+        t2 = self._read_task_row(run2_id, "card-1")
+        self.assertEqual(t2["status"], "blocked_failed")
+        self.assertEqual(t2["reason_code"], "sensitive_path_denied")
+        self.assertEqual(json.loads(str(t2["excluded_roles_json"])), ["geminiweb"])
+        self.assertIsNone(self.store.claim_next_dispatch(available_roles={"geminiweb"}))
+
+    def test_rework_rejects_unclaimable_policy_excluded_card_and_preserves_reason(self) -> None:
+        run = self._create_run(
+            eligible_roles=["geminiweb"],
+            max_attempts=2,
+            cards=[
+                {
+                    "cardId": "card-1",
+                    "title": "Remote-only card",
+                    "summary": "Blocked by policy",
+                    "paths": ["src/target.py"],
+                    "eligibleRoles": ["geminiweb"],
+                    "maxAttempts": 2,
+                },
+                {
+                    "cardId": "card-2",
+                    "title": "Local codex card",
+                    "summary": "Succeeds locally",
+                    "paths": ["src/ok.py"],
+                    "eligibleRoles": ["codex"],
+                    "maxAttempts": 2,
+                },
+            ],
+        )
+        run_id = str(run["runId"])
+        task_ref = str(run["taskRef"])
+
+        # card-1 fails with sensitive_path_denied -> blocked_failed with geminiweb excluded.
+        j1 = self.store.claim_next_dispatch(available_roles={"geminiweb"})
+        self.assertIsNotNone(j1)
+        assert j1 is not None
+        self.store.finish_dispatch(
+            j1["dispatchId"],
+            passed=False,
+            reason_code="sensitive_path_denied",
+            summary="拒绝访问敏感文件",
+        )
+
+        # card-2 passes -> run transitions to ready_to_accept (allow_partial=1).
+        j2 = self.store.claim_next_dispatch(available_roles={"codex"})
+        self.assertIsNotNone(j2)
+        assert j2 is not None
+        self.store.finish_dispatch(
+            j2["dispatchId"],
+            passed=True,
+            commit_sha="b" * 40,
+            summary="card-2 passed",
+        )
+
+        for excl_prev in (False, True):
+            with self.assertRaises(StoreError) as ctx:
+                self.store.rework_cards_from_review(
+                    task_ref,
+                    feedback_by_card={"card-1": "Please fix card-1"},
+                    exclude_previous_role=excl_prev,
+                )
+            self.assertEqual(ctx.exception.code, "rework_no_eligible_roles")
+            t1 = self._read_task_row(run_id, "card-1")
+            self.assertEqual(t1["status"], "blocked_failed")
+            self.assertEqual(t1["reason_code"], "sensitive_path_denied")
+            self.assertEqual(json.loads(str(t1["excluded_roles_json"])), ["geminiweb"])
+            self.assertNotEqual(t1["reason_code"], "headless_launch_failed")
+
 
 if __name__ == "__main__":
     unittest.main()
