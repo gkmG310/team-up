@@ -523,6 +523,38 @@ class DynamicModelsTests(unittest.TestCase):
             ids = [m["id"] for m in res["availableModels"]]
             self.assertEqual(ids, ["opencode-go/m0", "opencode-go/m1", "opencode-go/m2", "opencode-go/m3"])
 
+    def test_opencode_provider_filter_preserves_internal_slashes_in_model_ids(self) -> None:
+        v9_payload = [
+            {
+                "info": {"id": "p"},
+                "models": [
+                    {"id": "org/m", "name": "Org M", "type": "chat", "capabilities": {"tools": True}},
+                    {"id": "other", "name": "Other", "type": "chat", "capabilities": {"tools": True}},
+                ],
+            }
+        ]
+        cases = (
+            ({"whitelist": ["org/m"]}, ["p/org/m"], ["p/other"]),
+            ({"whitelist": ["p/org/m"]}, ["p/org/m"], ["p/other"]),
+            ({"blacklist": ["org/m"]}, ["p/other"], ["p/org/m"]),
+            ({"blacklist": ["p/org/m"]}, ["p/other"], ["p/org/m"]),
+        )
+        for filter_cfg, expected_in, expected_out in cases:
+            with self.subTest(filter_cfg=filter_cfg):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    home = Path(tmpdir)
+                    _write_opencode_config(home, {
+                        "model": "p/base",
+                        "provider": {"p": dict(filter_cfg)},
+                    })
+                    _write_opencode_db(home, [("models-dev:v9:catalog", _encode_v9_catalog(v9_payload))])
+                    res = _probe_opencode(home, [], False)
+                    ids = [m["id"] for m in res["availableModels"]]
+                    for mid in expected_in:
+                        self.assertIn(mid, ids)
+                    for mid in expected_out:
+                        self.assertNotIn(mid, ids)
+
 
 if __name__ == "__main__":
     unittest.main()

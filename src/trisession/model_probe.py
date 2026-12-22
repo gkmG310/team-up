@@ -1000,7 +1000,7 @@ def _normalize_provider_model_filter(raw: object, prefix: str) -> set[str] | Non
             continue
         if mid.startswith(pref):
             out.add(mid[len(pref):])
-        elif "/" not in mid:
+        else:
             out.add(mid)
     return out
 

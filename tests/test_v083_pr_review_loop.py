@@ -1,6 +1,7 @@
 """Offline unit tests for GitHub PR SHA-deduplicated review loop."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -691,6 +692,133 @@ class TestPrReviewLoop(unittest.TestCase):
             self.assertFalse(check["shouldReview"])
             self.assertEqual(check["reason"], "already_reviewed_sha")
             self.assertEqual(check["previousVerdict"], "approved")
+
+    def test_concurrent_legacy_migration_keeps_newest_row(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "race_legacy.db"
+            sha = "4" * 40
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute(
+                    "CREATE TABLE pr_reviews ("
+                    "repo TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, "
+                    "verdict TEXT NOT NULL, reviewer_role TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', "
+                    "findings_count INTEGER NOT NULL DEFAULT 0, review_id TEXT NOT NULL DEFAULT '', "
+                    "updated_at TEXT NOT NULL, PRIMARY KEY (repo, pr_number, head_sha))"
+                )
+                conn.execute(
+                    "INSERT INTO pr_reviews VALUES ('o/r', 1, ?, 'error', '', 'old', 0, '', '2026-01-01T00:00:00+00:00')",
+                    (sha,),
+                )
+                conn.execute(
+                    "INSERT INTO pr_reviews VALUES ('O/R', 1, ?, 'approved', '', 'new', 0, '', '2026-01-02T00:00:00+00:00')",
+                    (sha,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                ledgers = list(pool.map(lambda _: PrReviewLedger(db_path), range(2)))
+
+            check_conn = sqlite3.connect(db_path)
+            try:
+                rows = check_conn.execute(
+                    "SELECT repo, pr_number, head_sha, verdict FROM pr_reviews"
+                ).fetchall()
+            finally:
+                check_conn.close()
+
+            self.assertEqual(rows, [("o/r", 1, sha, "approved")])
+            check = ledgers[0].should_review("o/r", 1, sha)
+            self.assertFalse(check["shouldReview"])
+            self.assertEqual(check["previousVerdict"], "approved")
+
+            # Reopen is idempotent
+            reopened = PrReviewLedger(db_path)
+            self.assertEqual(reopened.should_review("O/R", 1, sha)["previousVerdict"], "approved")
+
+            # Multi-row mixed-case legacy merge ('o/R', 'O/r', 'o/r') keeps the single newest row
+            db_multi = Path(tmpdir) / "multi_legacy.db"
+            conn2 = sqlite3.connect(db_multi)
+            try:
+                conn2.execute(
+                    "CREATE TABLE pr_reviews ("
+                    "repo TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, "
+                    "verdict TEXT NOT NULL, reviewer_role TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', "
+                    "findings_count INTEGER NOT NULL DEFAULT 0, review_id TEXT NOT NULL DEFAULT '', "
+                    "updated_at TEXT NOT NULL, PRIMARY KEY (repo, pr_number, head_sha))"
+                )
+                conn2.execute(
+                    "INSERT INTO pr_reviews VALUES ('o/R', 1, ?, 'commented', '', 'mid', 0, '', '2026-01-02T00:00:00+00:00')",
+                    (sha,),
+                )
+                conn2.execute(
+                    "INSERT INTO pr_reviews VALUES ('O/r', 1, ?, 'approved', '', 'newest', 0, '', '2026-01-03T00:00:00+00:00')",
+                    (sha,),
+                )
+                conn2.execute(
+                    "INSERT INTO pr_reviews VALUES ('o/r', 1, ?, 'error', '', 'oldest', 0, '', '2026-01-01T00:00:00+00:00')",
+                    (sha,),
+                )
+                conn2.commit()
+            finally:
+                conn2.close()
+
+            multi_ledger = PrReviewLedger(db_multi)
+            self.assertEqual(multi_ledger.should_review("o/r", 1, sha)["previousVerdict"], "approved")
+            conn2_check = sqlite3.connect(db_multi)
+            try:
+                multi_rows = conn2_check.execute("SELECT repo, verdict FROM pr_reviews").fetchall()
+            finally:
+                conn2_check.close()
+            self.assertEqual(multi_rows, [("o/r", "approved")])
+
+    def test_short_sha_claim_rejected_and_legacy_short_sha_settles_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "short_settle.db"
+            ledger = PrReviewLedger(db_path)
+            short_sha = "abcdef1"
+            full_sha = "abcdef1" + ("9" * 33)
+
+            # New short-SHA claim must fail with full_head_sha_required
+            with self.assertRaisesRegex(ValueError, "full_head_sha_required"):
+                ledger.claim_review("acme/repo", 301, short_sha)
+
+            # Insert a pre-existing legacy short-SHA claimed row directly
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute(
+                    "INSERT INTO pr_reviews "
+                    "(repo, pr_number, head_sha, verdict, reviewer_role, summary, findings_count, review_id, claim_gen, updated_at) "
+                    "VALUES ('acme/repo', 301, ?, 'in_progress', 'legacy', '', 0, 'legacy-rev', 1, '2026-12-22T00:00:00+00:00')",
+                    (short_sha,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Claim a 40-char SHA sharing the same prefix
+            full_claim = ledger.claim_review("acme/repo", 301, full_sha, reviewer_role="modern", review_id="mod-rev")
+            self.assertTrue(full_claim["claimed"])
+            self.assertEqual(full_claim["headSha"], full_sha)
+
+            # should_review on the ambiguous short prefix must still raise ambiguous_head_sha
+            with self.assertRaisesRegex(ValueError, "ambiguous_head_sha"):
+                ledger.should_review("acme/repo", 301, short_sha)
+
+            # Legacy short-SHA claim settles cleanly using exact (head_sha, claim_gen)
+            settled = ledger.record_review(
+                "acme/repo",
+                301,
+                short_sha,
+                verdict="approved",
+                reviewer_role="legacy",
+                review_id="legacy-rev",
+                claim_gen=1,
+            )
+            self.assertEqual(settled["headSha"], short_sha)
+            self.assertEqual(settled["verdict"], "approved")
 
 
 if __name__ == "__main__":

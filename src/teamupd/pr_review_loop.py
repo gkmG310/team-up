@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import subprocess
 import threading
+import time
 from typing import Any, Callable
 
 from trisession.readable_diff import redact_secrets_only
@@ -241,10 +242,21 @@ class PrReviewLedger:
 
     def _init_schema(self) -> None:
         with self._lock:
-            with closing(self._connect()) as conn:
-                conn.execute("PRAGMA journal_mode=WAL")
+            with closing(self._connect(isolation_level=None)) as conn:
+                for attempt in range(10):
+                    try:
+                        cur_mode = conn.execute("PRAGMA journal_mode").fetchone()
+                        if cur_mode is not None and str(cur_mode[0]).lower() == "wal":
+                            break
+                        conn.execute("PRAGMA journal_mode=WAL")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if "locked" not in str(exc).lower() or attempt == 9:
+                            raise
+                        time.sleep(0.02 * (attempt + 1))
                 conn.execute("PRAGMA synchronous=NORMAL")
-                with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
                     conn.execute(
                         """
                         CREATE TABLE IF NOT EXISTS pr_reviews (
@@ -285,34 +297,50 @@ class PrReviewLedger:
                             conn.execute(f"ALTER TABLE {table} ADD COLUMN claim_gen INTEGER NOT NULL DEFAULT 0")
                     # Normalize any legacy mixed-case repo keys on migration (keep latest row on collision).
                     legacy_rows = conn.execute(
-                        "SELECT repo, pr_number, head_sha, updated_at FROM pr_reviews WHERE repo != LOWER(repo)"
+                        """
+                        SELECT repo, pr_number, head_sha, updated_at
+                        FROM pr_reviews
+                        WHERE repo != LOWER(repo)
+                        ORDER BY updated_at ASC, repo ASC
+                        """
                     ).fetchall()
                     for lr in legacy_rows:
                         old_repo = str(lr["repo"])
                         new_repo = old_repo.lower()
+                        pr_num = int(lr["pr_number"])
+                        sha = str(lr["head_sha"])
+                        lr_updated = str(lr["updated_at"])
                         existing = conn.execute(
                             "SELECT updated_at FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?",
-                            (new_repo, int(lr["pr_number"]), str(lr["head_sha"])),
+                            (new_repo, pr_num, sha),
                         ).fetchone()
                         if existing is None:
-                            conn.execute(
+                            cur = conn.execute(
                                 "UPDATE pr_reviews SET repo = ? WHERE repo = ? AND pr_number = ? AND head_sha = ?",
-                                (new_repo, old_repo, int(lr["pr_number"]), str(lr["head_sha"])),
+                                (new_repo, old_repo, pr_num, sha),
                             )
-                        elif str(lr["updated_at"]) > str(existing["updated_at"]):
-                            conn.execute(
+                            if cur.rowcount != 1:
+                                raise RuntimeError(f"legacy_migration_failed: expected 1 updated row for {old_repo}#{pr_num}@{sha}")
+                        elif lr_updated > str(existing["updated_at"]):
+                            del_cur = conn.execute(
                                 "DELETE FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?",
-                                (new_repo, int(lr["pr_number"]), str(lr["head_sha"])),
+                                (new_repo, pr_num, sha),
                             )
-                            conn.execute(
+                            if del_cur.rowcount != 1:
+                                raise RuntimeError(f"legacy_migration_failed: expected 1 deleted row for {new_repo}#{pr_num}@{sha}")
+                            upd_cur = conn.execute(
                                 "UPDATE pr_reviews SET repo = ? WHERE repo = ? AND pr_number = ? AND head_sha = ?",
-                                (new_repo, old_repo, int(lr["pr_number"]), str(lr["head_sha"])),
+                                (new_repo, old_repo, pr_num, sha),
                             )
+                            if upd_cur.rowcount != 1:
+                                raise RuntimeError(f"legacy_migration_failed: expected 1 promoted row for {old_repo}#{pr_num}@{sha}")
                         else:
-                            conn.execute(
+                            del_cur = conn.execute(
                                 "DELETE FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?",
-                                (old_repo, int(lr["pr_number"]), str(lr["head_sha"])),
+                                (old_repo, pr_num, sha),
                             )
+                            if del_cur.rowcount != 1:
+                                raise RuntimeError(f"legacy_migration_failed: expected 1 pruned row for {old_repo}#{pr_num}@{sha}")
                     conn.execute(
                         "UPDATE pr_review_events SET repo = LOWER(repo) WHERE repo != LOWER(repo)"
                     )
@@ -322,6 +350,10 @@ class PrReviewLedger:
                         ON pr_review_events (repo, pr_number, created_at DESC, id DESC)
                         """
                     )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
 
     @staticmethod
     def _find_matching_rows(
@@ -449,6 +481,13 @@ class PrReviewLedger:
                         raise ValueError(
                             f"ambiguous_head_sha: {clean_sha!r} matches {len(rows)} recorded SHAs for {clean_repo}#{clean_pr}"
                         )
+                    if len(clean_sha) != 40:
+                        if len(rows) == 1 and len(str(rows[0]["head_sha"])) == 40:
+                            clean_sha = str(rows[0]["head_sha"])
+                        else:
+                            raise ValueError(
+                                f"full_head_sha_required: claim_review requires a full 40-char SHA, got {clean_sha!r}"
+                            )
                     row = rows[0] if rows else None
                     should, reason, prev_verdict = self._evaluate_review_state(
                         row,
@@ -628,12 +667,23 @@ class PrReviewLedger:
             with closing(self._connect(isolation_level=None)) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    rows = self._find_matching_rows(conn, clean_repo, clean_pr, clean_sha)
-                    if len(rows) > 1:
-                        raise ValueError(
-                            f"ambiguous_head_sha: {clean_sha!r} matches {len(rows)} recorded SHAs for {clean_repo}#{clean_pr}"
-                        )
-                    row = rows[0] if rows else None
+                    row: sqlite3.Row | None = None
+                    if clean_claim_gen is not None:
+                        row = conn.execute(
+                            """
+                            SELECT head_sha, verdict, review_id, claim_gen, updated_at
+                            FROM pr_reviews
+                            WHERE repo = ? AND pr_number = ? AND head_sha = ?
+                            """,
+                            (clean_repo, clean_pr, clean_sha),
+                        ).fetchone()
+                    if row is None:
+                        rows = self._find_matching_rows(conn, clean_repo, clean_pr, clean_sha)
+                        if len(rows) > 1:
+                            raise ValueError(
+                                f"ambiguous_head_sha: {clean_sha!r} matches {len(rows)} recorded SHAs for {clean_repo}#{clean_pr}"
+                            )
+                        row = rows[0] if rows else None
                     if row is not None:
                         row_verdict = str(row["verdict"])
                         row_review_id = str(row["review_id"])
