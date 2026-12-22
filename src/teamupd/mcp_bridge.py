@@ -71,6 +71,18 @@ _WS_SENSITIVE_NAMES = frozenset((
 _WS_SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm", ".db", ".db-wal", ".db-shm")
 _WS_SENSITIVE_PREFIXES = (".env.", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "teamup.db")
 _WIN_RESERVED_DEVICE_RE = re.compile(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$", re.IGNORECASE)
+_REMOTE_POLICY_EXCLUDE_CODES = frozenset((
+    "ambiguous_redaction_denied",
+    "sensitive_path_denied",
+    "symlink_path_denied",
+    "binary_file_denied",
+))
+_STRUCTURED_REASON_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
+_REMOTE_POLICY_CODE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])("
+    + "|".join(re.escape(c) for c in sorted(_REMOTE_POLICY_EXCLUDE_CODES))
+    + r")(?![A-Za-z0-9_])"
+)
 
 
 def _is_sensitive_workspace_path(rel: str) -> bool:
@@ -381,6 +393,7 @@ class McpLease:
     actual_model: str = ""
     reported_usage: dict[str, Any] | None = None
     usage_recorded: bool = False
+    last_remote_policy_error: str = ""
     submitting: bool = False
     submit_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
@@ -3457,6 +3470,39 @@ class McpLeaseManager:
             "changedFiles": [],
         }
 
+    def _record_remote_policy_error(self, lease: McpLease, code: str) -> None:
+        if code in _REMOTE_POLICY_EXCLUDE_CODES:
+            with self._lock:
+                lease.last_remote_policy_error = code
+
+    def _clear_remote_policy_error(self, lease: McpLease) -> None:
+        with self._lock:
+            if lease.last_remote_policy_error:
+                lease.last_remote_policy_error = ""
+
+    @staticmethod
+    def _normalize_submit_failure_reason_code(
+        reason_text: str,
+        summary_clean: str,
+        *,
+        last_remote_policy_error: str = "",
+    ) -> str:
+        # Preserve an explicit structured failure code so summary prose mentioning
+        # historical policy codes cannot misclassify the actual failure reason.
+        if reason_text and _STRUCTURED_REASON_CODE_RE.fullmatch(reason_text):
+            return reason_text
+        if reason_text:
+            m = _REMOTE_POLICY_CODE_TOKEN_RE.search(reason_text)
+            if m:
+                return m.group(1)
+        if summary_clean:
+            m = _REMOTE_POLICY_CODE_TOKEN_RE.search(summary_clean)
+            if m:
+                return m.group(1)
+        if last_remote_policy_error in _REMOTE_POLICY_EXCLUDE_CODES:
+            return last_remote_policy_error
+        return _redact_bounded(reason_text, 120) or "headless_cli_failed"
+
     def submit(
         self,
         dispatch_id: str,
@@ -3499,6 +3545,7 @@ class McpLeaseManager:
                     # Atomically replace per-attempt telemetry; never splice stale values across submits.
                     lease.actual_model = attempt_model
                     lease.reported_usage = dict(attempt_usage) if attempt_usage is not None else None
+                    last_policy_err = str(lease.last_remote_policy_error or "")
                 summary_clean = _redact_bounded(summary, _SUMMARY_MAX_CHARS)
                 reason_text = _redact_bounded(reason, 240)
                 if not bool(passed):
@@ -3509,7 +3556,11 @@ class McpLeaseManager:
                         model=attempt_model,
                         reported_usage=attempt_usage,
                     )
-                    rc = _redact_bounded(reason_text, 120) or "headless_cli_failed"
+                    rc = self._normalize_submit_failure_reason_code(
+                        reason_text,
+                        summary_clean,
+                        last_remote_policy_error=last_policy_err,
+                    )
                     conclusion = extract_first_line_conclusion(summary_clean or reason_text, max_chars=220) or "执行失败"
                     settled_fail = self._settle_failure(
                         lease,
@@ -3527,6 +3578,7 @@ class McpLeaseManager:
                     )
                 with self._lock:
                     lease.submit_attempts += 1
+                    lease.last_remote_policy_error = ""
                     attempt_no = int(lease.submit_attempts)
                     max_attempts = int(lease.max_submit_attempts)
                 attempt_usage_snap = self._build_usage_snapshot(
@@ -3861,71 +3913,76 @@ class McpLeaseManager:
         max_entries: int = 200,
     ) -> dict[str, Any]:
         lease, root_dir, _allowed = self._require_active_lease_for_workspace(dispatch_id, role)
-        limit = max(1, min(_WS_MAX_LIST_ENTRIES, _finite_int(max_entries, 200, code="invalid_max_entries", label="maxEntries")))
-        rel_sub, target_dir = _resolve_jailed_relpath(root_dir, subdir, allow_empty=True, require_exists=True)
-        if not target_dir.is_dir():
-            raise StoreError("not_a_directory", f"路径不是目录: {rel_sub or '.'}", status=400)
-        root_resolved = root_dir.resolve()
-        files: list[str] = []
-        truncated = False
-        scanned = 0
-        stack: list[Path] = [target_dir]
-        while stack and not truncated:
-            cur = stack.pop()
-            remaining = _WS_MAX_SCAN_ENTRIES - scanned
-            if remaining <= 0:
-                truncated = True
-                break
-            raw_entries: list[os.DirEntry[str]] = []
-            dir_truncated = False
-            try:
-                with os.scandir(cur) as it:
-                    for entry in it:
-                        if len(raw_entries) >= remaining:
-                            dir_truncated = True
-                            break
-                        raw_entries.append(entry)
-            except OSError:
-                continue
-            entries = sorted(raw_entries, key=lambda e: e.name.casefold())
-            dirs_to_push: list[Path] = []
-            for entry in entries:
-                scanned += 1
+        try:
+            limit = max(1, min(_WS_MAX_LIST_ENTRIES, _finite_int(max_entries, 200, code="invalid_max_entries", label="maxEntries")))
+            rel_sub, target_dir = _resolve_jailed_relpath(root_dir, subdir, allow_empty=True, require_exists=True)
+            if not target_dir.is_dir():
+                raise StoreError("not_a_directory", f"路径不是目录: {rel_sub or '.'}", status=400)
+            root_resolved = root_dir.resolve()
+            files: list[str] = []
+            truncated = False
+            scanned = 0
+            stack: list[Path] = [target_dir]
+            while stack and not truncated:
+                cur = stack.pop()
+                remaining = _WS_MAX_SCAN_ENTRIES - scanned
+                if remaining <= 0:
+                    truncated = True
+                    break
+                raw_entries: list[os.DirEntry[str]] = []
+                dir_truncated = False
                 try:
-                    st = entry.stat(follow_symlinks=False)
+                    with os.scandir(cur) as it:
+                        for entry in it:
+                            if len(raw_entries) >= remaining:
+                                dir_truncated = True
+                                break
+                            raw_entries.append(entry)
                 except OSError:
                     continue
-                if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400):
-                    continue
-                epath = Path(entry.path)
-                try:
-                    rel = epath.resolve(strict=False).relative_to(root_resolved).as_posix()
-                except ValueError:
-                    continue
-                if _is_sensitive_workspace_path(rel):
-                    continue
-                if stat.S_ISDIR(st.st_mode):
-                    if entry.name.casefold() in _WS_SKIP_DIRS:
+                entries = sorted(raw_entries, key=lambda e: e.name.casefold())
+                dirs_to_push: list[Path] = []
+                for entry in entries:
+                    scanned += 1
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
                         continue
-                    dirs_to_push.append(epath)
-                elif stat.S_ISREG(st.st_mode):
-                    files.append(rel)
-                    if len(files) >= limit:
-                        truncated = True
-                        break
-            if dir_truncated:
-                truncated = True
-            for d in reversed(dirs_to_push):
-                stack.append(d)
-        files.sort()
-        return {
-            "ok": True,
-            "rootMode": "worktree" if lease.worktree_path else "workspace_readonly",
-            "subdir": rel_sub,
-            "files": files,
-            "truncated": truncated,
-            "totalScanned": scanned,
-        }
+                    if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400):
+                        continue
+                    epath = Path(entry.path)
+                    try:
+                        rel = epath.resolve(strict=False).relative_to(root_resolved).as_posix()
+                    except ValueError:
+                        continue
+                    if _is_sensitive_workspace_path(rel):
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        if entry.name.casefold() in _WS_SKIP_DIRS:
+                            continue
+                        dirs_to_push.append(epath)
+                    elif stat.S_ISREG(st.st_mode):
+                        files.append(rel)
+                        if len(files) >= limit:
+                            truncated = True
+                            break
+                if dir_truncated:
+                    truncated = True
+                for d in reversed(dirs_to_push):
+                    stack.append(d)
+            files.sort()
+            self._clear_remote_policy_error(lease)
+            return {
+                "ok": True,
+                "rootMode": "worktree" if lease.worktree_path else "workspace_readonly",
+                "subdir": rel_sub,
+                "files": files,
+                "truncated": truncated,
+                "totalScanned": scanned,
+            }
+        except StoreError as exc:
+            self._record_remote_policy_error(lease, exc.code)
+            raise
 
     def read_workspace_file(
         self,
@@ -3936,81 +3993,86 @@ class McpLeaseManager:
         start_line: int = 1,
         end_line: int = 400,
     ) -> dict[str, Any]:
-        _lease, root_dir, _allowed = self._require_active_lease_for_workspace(dispatch_id, role)
-        rel, full_path = _resolve_jailed_relpath(root_dir, path, allow_empty=False, require_exists=True)
+        lease, root_dir, _allowed = self._require_active_lease_for_workspace(dispatch_id, role)
         try:
-            st = full_path.lstat()
-        except OSError as exc:
-            raise StoreError("file_not_found", f"无法读取文件: {rel}", status=404) from exc
-        if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400) or not stat.S_ISREG(st.st_mode):
-            raise StoreError("invalid_workspace_file", f"仅允许读取普通文件: {rel}", status=400)
-        if st.st_size > _WS_MAX_READ_BYTES:
-            raise StoreError("file_too_large", f"文件超过只读大小上限 (2 MiB): {rel}", status=413)
-        raw = full_path.read_bytes()
-        if b"\x00" in raw[:8192]:
-            raise StoreError("binary_file_denied", f"不支持读取二进制文件: {rel}", status=415)
-        text = raw.decode("utf-8", errors="replace")
-        if text:
-            bare_lines: list[str] = []
-            eols: list[str] = []
-            pos = 0
-            for m in re.finditer(r"\r\n|\r|\n", text):
-                bare_lines.append(text[pos : m.start()])
-                eols.append(m.group(0))
-                pos = m.end()
-            if pos < len(text):
-                bare_lines.append(text[pos:])
-                eols.append("")
-            redacted_doc, ambig = _redact_document_checked(
-                "\n".join(bare_lines),
-                suffix=Path(rel).suffix.lower(),
-            )
-            redacted_bare = redacted_doc.split("\n")
-            if ambig or len(redacted_bare) != len(bare_lines):
-                raise StoreError(
-                    "ambiguous_redaction_denied",
-                    f"文件包含无法安全判定边界的敏感上下文，已拒绝远程读取: {rel}",
-                    status=403,
+            rel, full_path = _resolve_jailed_relpath(root_dir, path, allow_empty=False, require_exists=True)
+            try:
+                st = full_path.lstat()
+            except OSError as exc:
+                raise StoreError("file_not_found", f"无法读取文件: {rel}", status=404) from exc
+            if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400) or not stat.S_ISREG(st.st_mode):
+                raise StoreError("invalid_workspace_file", f"仅允许读取普通文件: {rel}", status=400)
+            if st.st_size > _WS_MAX_READ_BYTES:
+                raise StoreError("file_too_large", f"文件超过只读大小上限 (2 MiB): {rel}", status=413)
+            raw = full_path.read_bytes()
+            if b"\x00" in raw[:8192]:
+                raise StoreError("binary_file_denied", f"不支持读取二进制文件: {rel}", status=415)
+            text = raw.decode("utf-8", errors="replace")
+            if text:
+                bare_lines: list[str] = []
+                eols: list[str] = []
+                pos = 0
+                for m in re.finditer(r"\r\n|\r|\n", text):
+                    bare_lines.append(text[pos : m.start()])
+                    eols.append(m.group(0))
+                    pos = m.end()
+                if pos < len(text):
+                    bare_lines.append(text[pos:])
+                    eols.append("")
+                redacted_doc, ambig = _redact_document_checked(
+                    "\n".join(bare_lines),
+                    suffix=Path(rel).suffix.lower(),
                 )
-            lines = [f"{rb}{eol}" for rb, eol in zip(redacted_bare, eols)]
-        else:
-            lines = []
-        total = len(lines)
-        s_line = max(1, _finite_int(start_line, 1, code="invalid_start_line", label="startLine"))
-        e_line = max(s_line, _finite_int(end_line, 400, code="invalid_end_line", label="endLine"))
-        e_line = min(e_line, s_line + _WS_MAX_READ_LINES - 1, max(1, total))
-        selected = lines[s_line - 1 : e_line] if total else []
-        out_parts: list[str] = []
-        used = 0
-        truncated = e_line < total
-        actual_end = s_line - 1
-        for idx, line in enumerate(selected, start=s_line):
-            lb = len(line.encode("utf-8"))
-            if used + lb > _WS_MAX_OUTPUT_BYTES:
-                remaining_bytes = _WS_MAX_OUTPUT_BYTES - used
-                if remaining_bytes > 0 and not out_parts:
-                    chunk = line.encode("utf-8")[:remaining_bytes].decode("utf-8", errors="ignore")
-                    out_parts.append(chunk)
-                    used += len(chunk.encode("utf-8"))
-                    actual_end = idx
+                redacted_bare = redacted_doc.split("\n")
+                if ambig or len(redacted_bare) != len(bare_lines):
+                    raise StoreError(
+                        "ambiguous_redaction_denied",
+                        f"文件包含无法安全判定边界的敏感上下文，已拒绝远程读取: {rel}",
+                        status=403,
+                    )
+                lines = [f"{rb}{eol}" for rb, eol in zip(redacted_bare, eols)]
+            else:
+                lines = []
+            total = len(lines)
+            s_line = max(1, _finite_int(start_line, 1, code="invalid_start_line", label="startLine"))
+            e_line = max(s_line, _finite_int(end_line, 400, code="invalid_end_line", label="endLine"))
+            e_line = min(e_line, s_line + _WS_MAX_READ_LINES - 1, max(1, total))
+            selected = lines[s_line - 1 : e_line] if total else []
+            out_parts: list[str] = []
+            used = 0
+            truncated = e_line < total
+            actual_end = s_line - 1
+            for idx, line in enumerate(selected, start=s_line):
+                lb = len(line.encode("utf-8"))
+                if used + lb > _WS_MAX_OUTPUT_BYTES:
+                    remaining_bytes = _WS_MAX_OUTPUT_BYTES - used
+                    if remaining_bytes > 0 and not out_parts:
+                        chunk = line.encode("utf-8")[:remaining_bytes].decode("utf-8", errors="ignore")
+                        out_parts.append(chunk)
+                        used += len(chunk.encode("utf-8"))
+                        actual_end = idx
+                    truncated = True
+                    break
+                out_parts.append(line)
+                used += lb
+                actual_end = idx
+            content = "".join(out_parts)
+            if len(content.encode("utf-8")) > _WS_MAX_OUTPUT_BYTES:
+                content = content.encode("utf-8")[:_WS_MAX_OUTPUT_BYTES].decode("utf-8", errors="ignore")
                 truncated = True
-                break
-            out_parts.append(line)
-            used += lb
-            actual_end = idx
-        content = "".join(out_parts)
-        if len(content.encode("utf-8")) > _WS_MAX_OUTPUT_BYTES:
-            content = content.encode("utf-8")[:_WS_MAX_OUTPUT_BYTES].decode("utf-8", errors="ignore")
-            truncated = True
-        return {
-            "ok": True,
-            "path": rel,
-            "startLine": s_line if total else 0,
-            "endLine": actual_end if total else 0,
-            "totalLines": total,
-            "truncated": truncated,
-            "content": content,
-        }
+            self._clear_remote_policy_error(lease)
+            return {
+                "ok": True,
+                "path": rel,
+                "startLine": s_line if total else 0,
+                "endLine": actual_end if total else 0,
+                "totalLines": total,
+                "truncated": truncated,
+                "content": content,
+            }
+        except StoreError as exc:
+            self._record_remote_policy_error(lease, exc.code)
+            raise
 
     def edit_workspace_file(
         self,
@@ -4025,148 +4087,153 @@ class McpLeaseManager:
         expected_count: int = 1,
     ) -> dict[str, Any]:
         lease, root_dir, allowed_paths = self._require_active_lease_for_workspace(dispatch_id, role)
-        if lease.artifact_type != "code" or not lease.worktree_path:
-            raise StoreError("readonly_artifact_write_denied", "仅 code 工作树租约允许修改文件", status=403)
-        if self._requires_isolated_verify(lease.role, lease.job):
-            self._require_isolated_verify_ready()
-        if not isinstance(mode, str):
-            raise StoreError("invalid_edit_mode", "mode 必须为字符串 'replace' 或 'write'", status=400)
-        clean_mode = mode.strip().lower()
-        if clean_mode not in ("replace", "write"):
-            raise StoreError("invalid_edit_mode", f"不支持的编辑模式: {clean_mode}", status=400)
-        rel, full_path = _resolve_jailed_relpath(root_dir, path, allow_empty=False, require_exists=(clean_mode == "replace"))
-        if not _path_within_allowed(rel, allowed_paths):
-            raise StoreError("out_of_scope_path", f"路径超出本卡批准写域: {rel}", status=403)
-        def _encode_utf8_strict(text: str, label: str) -> bytes:
-            try:
-                return text.encode("utf-8")
-            except UnicodeEncodeError as exc:
-                raise StoreError("invalid_utf8_text", f"{label} 包含非法 UTF-8 字符", status=400) from exc
-
-        if clean_mode == "write":
-            if not isinstance(content, str):
-                raise StoreError("missing_content", "write 模式必须显式提供字符串类型的 content", status=400)
-            payload_text = content
-            payload_bytes = _encode_utf8_strict(payload_text, "content")
-        else:
-            if not isinstance(target, str) or len(target) == 0:
-                raise StoreError("empty_target", "replace 模式必须提供非空字符串 target", status=400)
-            if not isinstance(replacement, str):
-                raise StoreError("missing_replacement", "replace 模式必须显式提供字符串类型的 replacement", status=400)
-            if len(_encode_utf8_strict(target, "target")) > _WS_MAX_EDIT_BYTES:
-                raise StoreError("edit_payload_too_large", "target 超过大小上限 (512 KiB)", status=413)
-            if type(expected_count) is not int or expected_count < 0:
-                raise StoreError("invalid_expected_count", "expectedCount 必须为 >= 0 的整数", status=400)
-            payload_text = replacement
-            payload_bytes = _encode_utf8_strict(payload_text, "replacement")
-        if len(payload_bytes) > _WS_MAX_EDIT_BYTES:
-            raise StoreError("edit_payload_too_large", "写入内容超过大小上限 (512 KiB)", status=413)
-        if not lease.submit_lock.acquire(blocking=False):
-            raise StoreError("mcp_lease_busy", "当前租约正忙（提交或验证中），请稍后重试", status=409)
         try:
-            # Re-verify lease still live and uncancelled under submit_lock.
-            with self._lock:
-                if self._leases.get(lease.dispatch_id) is not lease:
-                    raise StoreError("mcp_lease_not_found", "MCP 租约已释放或结束", status=404)
-                if time.time() >= float(lease.lease_expires_at or 0.0):
-                    raise StoreError("mcp_lease_expired", "MCP 领单租约已过期", status=409)
-            cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
-            if cancel_state is True:
-                raise StoreError("dispatch_cancelled", "任务已取消，已拒绝写入", status=409)
-            if cancel_state is None:
-                raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，已拒绝写入", status=503)
-            self._guard_not_drain_held(lease, settle_if_held=False)
-            if _has_link_or_reparse_in_tree(root_dir, rel):
-                raise StoreError("symlink_path_denied", f"禁止写入符号链接或重解析点路径: {rel}", status=403)
-            existing_mode: int | None = None
-            if clean_mode == "replace":
-                assert isinstance(target, str) and isinstance(replacement, str)
-                st = full_path.lstat()
-                if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400) or not stat.S_ISREG(st.st_mode):
-                    raise StoreError("invalid_workspace_file", f"仅允许编辑普通文件: {rel}", status=400)
-                if st.st_size > _WS_MAX_EDIT_FILE_BYTES:
-                    raise StoreError("file_too_large", f"目标文件超过编辑上限 (2 MiB): {rel}", status=413)
-                existing_mode = stat.S_IMODE(st.st_mode)
+            if lease.artifact_type != "code" or not lease.worktree_path:
+                raise StoreError("readonly_artifact_write_denied", "仅 code 工作树租约允许修改文件", status=403)
+            if self._requires_isolated_verify(lease.role, lease.job):
+                self._require_isolated_verify_ready()
+            if not isinstance(mode, str):
+                raise StoreError("invalid_edit_mode", "mode 必须为字符串 'replace' 或 'write'", status=400)
+            clean_mode = mode.strip().lower()
+            if clean_mode not in ("replace", "write"):
+                raise StoreError("invalid_edit_mode", f"不支持的编辑模式: {clean_mode}", status=400)
+            rel, full_path = _resolve_jailed_relpath(root_dir, path, allow_empty=False, require_exists=(clean_mode == "replace"))
+            if not _path_within_allowed(rel, allowed_paths):
+                raise StoreError("out_of_scope_path", f"路径超出本卡批准写域: {rel}", status=403)
+            def _encode_utf8_strict(text: str, label: str) -> bytes:
                 try:
-                    orig = full_path.read_bytes().decode("utf-8")
-                except UnicodeDecodeError as exc:
-                    raise StoreError("non_utf8_file_denied", f"目标文件不是有效 UTF-8 文本: {rel}", status=415) from exc
-                count = orig.count(target)
-                if count == 0:
-                    raise StoreError("target_not_found", f"在 {rel} 中未找到匹配的 target", status=409)
-                exp = int(expected_count)
-                if exp > 0 and count != exp:
-                    raise StoreError(
-                        "target_ambiguous",
-                        f"在 {rel} 中匹配到 {count} 处 target（期望 {exp} 处）",
-                        status=409,
-                        details={"matchCount": count, "expectedCount": exp},
-                    )
-                replace_n = exp if exp > 0 else count
-                delta_bytes = (len(payload_bytes) - len(_encode_utf8_strict(target, "target"))) * replace_n
-                if delta_bytes > _WS_MAX_EDIT_BYTES:
-                    raise StoreError("edit_payload_too_large", "单次编辑净增长超过上限 (512 KiB)", status=413)
-                projected_bytes = len(orig.encode("utf-8")) + delta_bytes
-                if projected_bytes > _WS_MAX_EDIT_FILE_BYTES:
-                    raise StoreError("edit_payload_too_large", "修改后文件超过上限 (2 MiB)", status=413)
-                new_text = orig.replace(target, replacement, replace_n)
+                    return text.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise StoreError("invalid_utf8_text", f"{label} 包含非法 UTF-8 字符", status=400) from exc
+
+            if clean_mode == "write":
+                if not isinstance(content, str):
+                    raise StoreError("missing_content", "write 模式必须显式提供字符串类型的 content", status=400)
+                payload_text = content
+                payload_bytes = _encode_utf8_strict(payload_text, "content")
             else:
-                assert isinstance(content, str)
-                new_text = content
-                if full_path.exists() or full_path.is_symlink():
-                    st_ex = full_path.lstat()
-                    if stat.S_ISLNK(st_ex.st_mode) or bool(getattr(st_ex, "st_file_attributes", 0) & 0x400):
-                        raise StoreError("symlink_path_denied", f"禁止覆盖符号链接或重解析点: {rel}", status=403)
-                    if not stat.S_ISREG(st_ex.st_mode):
-                        raise StoreError("invalid_workspace_file", f"目标路径不是普通文件: {rel}", status=400)
-                    existing_mode = stat.S_IMODE(st_ex.st_mode)
-                # Create missing parent directories step-by-step without traversing symlinks/reparse points.
-                cur_dir = root_dir
-                for part in rel.split("/")[:-1]:
-                    cur_dir = cur_dir / part
-                    if cur_dir.exists() or cur_dir.is_symlink():
-                        st_d = cur_dir.lstat()
-                        if stat.S_ISLNK(st_d.st_mode) or bool(getattr(st_d, "st_file_attributes", 0) & 0x400) or not stat.S_ISDIR(st_d.st_mode):
-                            raise StoreError("symlink_path_denied", f"父目录非法或为符号链接: {rel}", status=403)
-                    else:
-                        cur_dir.mkdir(exist_ok=True)
-                full_path = root_dir.joinpath(*rel.split("/"))
-            new_bytes = _encode_utf8_strict(new_text, "content")
-            max_final_bytes = _WS_MAX_EDIT_FILE_BYTES if clean_mode == "replace" else _WS_MAX_EDIT_BYTES
-            if len(new_bytes) > max_final_bytes:
-                limit_label = "2 MiB" if clean_mode == "replace" else "512 KiB"
-                raise StoreError("edit_payload_too_large", f"修改后文件超过上限 ({limit_label})", status=413)
-            fd, tmp_name = tempfile.mkstemp(prefix=".teamup-edit-", dir=str(full_path.parent))
+                if not isinstance(target, str) or len(target) == 0:
+                    raise StoreError("empty_target", "replace 模式必须提供非空字符串 target", status=400)
+                if not isinstance(replacement, str):
+                    raise StoreError("missing_replacement", "replace 模式必须显式提供字符串类型的 replacement", status=400)
+                if len(_encode_utf8_strict(target, "target")) > _WS_MAX_EDIT_BYTES:
+                    raise StoreError("edit_payload_too_large", "target 超过大小上限 (512 KiB)", status=413)
+                if type(expected_count) is not int or expected_count < 0:
+                    raise StoreError("invalid_expected_count", "expectedCount 必须为 >= 0 的整数", status=400)
+                payload_text = replacement
+                payload_bytes = _encode_utf8_strict(payload_text, "replacement")
+            if len(payload_bytes) > _WS_MAX_EDIT_BYTES:
+                raise StoreError("edit_payload_too_large", "写入内容超过大小上限 (512 KiB)", status=413)
+            if not lease.submit_lock.acquire(blocking=False):
+                raise StoreError("mcp_lease_busy", "当前租约正忙（提交或验证中），请稍后重试", status=409)
             try:
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(new_bytes)
-                    handle.flush()
-                if existing_mode is not None:
+                # Re-verify lease still live and uncancelled under submit_lock.
+                with self._lock:
+                    if self._leases.get(lease.dispatch_id) is not lease:
+                        raise StoreError("mcp_lease_not_found", "MCP 租约已释放或结束", status=404)
+                    if time.time() >= float(lease.lease_expires_at or 0.0):
+                        raise StoreError("mcp_lease_expired", "MCP 领单租约已过期", status=409)
+                cancel_state = self._query_dispatch_cancelled(lease.dispatch_id)
+                if cancel_state is True:
+                    raise StoreError("dispatch_cancelled", "任务已取消，已拒绝写入", status=409)
+                if cancel_state is None:
+                    raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，已拒绝写入", status=503)
+                self._guard_not_drain_held(lease, settle_if_held=False)
+                if _has_link_or_reparse_in_tree(root_dir, rel):
+                    raise StoreError("symlink_path_denied", f"禁止写入符号链接或重解析点路径: {rel}", status=403)
+                existing_mode: int | None = None
+                if clean_mode == "replace":
+                    assert isinstance(target, str) and isinstance(replacement, str)
+                    st = full_path.lstat()
+                    if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400) or not stat.S_ISREG(st.st_mode):
+                        raise StoreError("invalid_workspace_file", f"仅允许编辑普通文件: {rel}", status=400)
+                    if st.st_size > _WS_MAX_EDIT_FILE_BYTES:
+                        raise StoreError("file_too_large", f"目标文件超过编辑上限 (2 MiB): {rel}", status=413)
+                    existing_mode = stat.S_IMODE(st.st_mode)
                     try:
-                        os.chmod(tmp_name, existing_mode)
+                        orig = full_path.read_bytes().decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise StoreError("non_utf8_file_denied", f"目标文件不是有效 UTF-8 文本: {rel}", status=415) from exc
+                    count = orig.count(target)
+                    if count == 0:
+                        raise StoreError("target_not_found", f"在 {rel} 中未找到匹配的 target", status=409)
+                    exp = int(expected_count)
+                    if exp > 0 and count != exp:
+                        raise StoreError(
+                            "target_ambiguous",
+                            f"在 {rel} 中匹配到 {count} 处 target（期望 {exp} 处）",
+                            status=409,
+                            details={"matchCount": count, "expectedCount": exp},
+                        )
+                    replace_n = exp if exp > 0 else count
+                    delta_bytes = (len(payload_bytes) - len(_encode_utf8_strict(target, "target"))) * replace_n
+                    if delta_bytes > _WS_MAX_EDIT_BYTES:
+                        raise StoreError("edit_payload_too_large", "单次编辑净增长超过上限 (512 KiB)", status=413)
+                    projected_bytes = len(orig.encode("utf-8")) + delta_bytes
+                    if projected_bytes > _WS_MAX_EDIT_FILE_BYTES:
+                        raise StoreError("edit_payload_too_large", "修改后文件超过上限 (2 MiB)", status=413)
+                    new_text = orig.replace(target, replacement, replace_n)
+                else:
+                    assert isinstance(content, str)
+                    new_text = content
+                    if full_path.exists() or full_path.is_symlink():
+                        st_ex = full_path.lstat()
+                        if stat.S_ISLNK(st_ex.st_mode) or bool(getattr(st_ex, "st_file_attributes", 0) & 0x400):
+                            raise StoreError("symlink_path_denied", f"禁止覆盖符号链接或重解析点: {rel}", status=403)
+                        if not stat.S_ISREG(st_ex.st_mode):
+                            raise StoreError("invalid_workspace_file", f"目标路径不是普通文件: {rel}", status=400)
+                        existing_mode = stat.S_IMODE(st_ex.st_mode)
+                    # Create missing parent directories step-by-step without traversing symlinks/reparse points.
+                    cur_dir = root_dir
+                    for part in rel.split("/")[:-1]:
+                        cur_dir = cur_dir / part
+                        if cur_dir.exists() or cur_dir.is_symlink():
+                            st_d = cur_dir.lstat()
+                            if stat.S_ISLNK(st_d.st_mode) or bool(getattr(st_d, "st_file_attributes", 0) & 0x400) or not stat.S_ISDIR(st_d.st_mode):
+                                raise StoreError("symlink_path_denied", f"父目录非法或为符号链接: {rel}", status=403)
+                        else:
+                            cur_dir.mkdir(exist_ok=True)
+                    full_path = root_dir.joinpath(*rel.split("/"))
+                new_bytes = _encode_utf8_strict(new_text, "content")
+                max_final_bytes = _WS_MAX_EDIT_FILE_BYTES if clean_mode == "replace" else _WS_MAX_EDIT_BYTES
+                if len(new_bytes) > max_final_bytes:
+                    limit_label = "2 MiB" if clean_mode == "replace" else "512 KiB"
+                    raise StoreError("edit_payload_too_large", f"修改后文件超过上限 ({limit_label})", status=413)
+                fd, tmp_name = tempfile.mkstemp(prefix=".teamup-edit-", dir=str(full_path.parent))
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(new_bytes)
+                        handle.flush()
+                    if existing_mode is not None:
+                        try:
+                            os.chmod(tmp_name, existing_mode)
+                        except OSError:
+                            pass
+                    os.replace(tmp_name, full_path)
+                except BaseException:
+                    try:
+                        os.unlink(tmp_name)
                     except OSError:
                         pass
-                os.replace(tmp_name, full_path)
-            except BaseException:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
-            now = time.time()
-            with self._lock:
-                lease.last_fs_progress_at = now
-                lease.last_heartbeat_at = now
-                lease.phase = "editing"
-            return {
-                "ok": True,
-                "path": rel,
-                "mode": clean_mode,
-                "bytesWritten": len(new_bytes),
-                "lineCount": len(new_text.splitlines()),
-            }
-        finally:
-            lease.submit_lock.release()
+                    raise
+                now = time.time()
+                with self._lock:
+                    lease.last_fs_progress_at = now
+                    lease.last_heartbeat_at = now
+                    lease.last_remote_policy_error = ""
+                    lease.phase = "editing"
+                return {
+                    "ok": True,
+                    "path": rel,
+                    "mode": clean_mode,
+                    "bytesWritten": len(new_bytes),
+                    "lineCount": len(new_text.splitlines()),
+                }
+            finally:
+                lease.submit_lock.release()
+        except StoreError as exc:
+            self._record_remote_policy_error(lease, exc.code)
+            raise
 
     def run_workspace_verify(self, dispatch_id: str, *, role: str) -> dict[str, Any]:
         lease, _root_dir, _allowed = self._require_active_lease_for_workspace(dispatch_id, role)
@@ -4273,6 +4340,7 @@ class McpLeaseManager:
                 })
             with self._lock:
                 lease.last_heartbeat_at = time.time()
+                lease.last_remote_policy_error = ""
                 lease.phase = "editing" if not passed else "ready"
             return {
                 "ok": True,

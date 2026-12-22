@@ -1,0 +1,380 @@
+"""Pure-Python unit tests for Team Up v0.8.3 remote-policy retry routing."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO / "src") not in sys.path:
+    sys.path.insert(0, str(REPO / "src"))
+
+from teamupd.mcp_bridge import McpLeaseManager
+from teamupd.runtime import WorktreeHandle
+from teamupd.server import EventBroadcaster
+from teamupd.store import (
+    REASON_ZH,
+    REMOTE_POLICY_EXCLUDE_ROLE_REASONS,
+    StoreError,
+    TeamUpStore,
+)
+
+
+class _FakeRuntime:
+    """Zero-subprocess runtime stub for pure-Python container-safe tests."""
+
+    name = "fake_worktree"
+
+    def is_isolated_verify_ready(self) -> tuple[bool, str]:
+        return True, ""
+
+    def resolve_head_commit(self, repo_path: Path) -> str:
+        del repo_path
+        return "a" * 40
+
+    def prepare_worktree(
+        self,
+        repo_path: Path,
+        base_commit: str,
+        worktree_dir: Path,
+        branch_name: str,
+        shared_dirs: list[dict[str, str]] | None = None,
+        *,
+        upstream_commits: list[str] | None = None,
+    ) -> WorktreeHandle:
+        del shared_dirs, upstream_commits
+        wt = Path(worktree_dir)
+        wt.mkdir(parents=True, exist_ok=True)
+        for src in Path(repo_path).rglob("*"):
+            rel = src.relative_to(repo_path)
+            dst = wt / rel
+            if src.is_dir():
+                dst.mkdir(parents=True, exist_ok=True)
+            elif src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        return WorktreeHandle(
+            repo_path=Path(repo_path),
+            worktree_dir=wt,
+            branch_name=branch_name,
+            base_commit=base_commit or ("a" * 40),
+            effective_base=base_commit or ("a" * 40),
+            linked_mounts=[],
+        )
+
+    def ensure_repo_map_file(self, handle: WorktreeHandle, paths: list[str]) -> None:
+        del handle, paths
+
+    def detach_repo_map(self, handle: WorktreeHandle) -> bool:
+        del handle
+        return True
+
+    def detach_mounts(self, handle: WorktreeHandle) -> None:
+        del handle
+
+    def cleanup_worktree(self, handle: WorktreeHandle) -> None:
+        shutil.rmtree(handle.worktree_dir, ignore_errors=True)
+
+    def has_worktree_changes(self, handle: WorktreeHandle) -> bool:
+        del handle
+        return False
+
+
+class _FakeScheduler:
+    def __init__(self, store: TeamUpStore) -> None:
+        self.store = store
+        self._mcp_lease_manager = None
+        self.incarnation_id = "test-inc"
+
+    def _finish_dispatch(self, dispatch_id: str, **kwargs: object) -> dict[str, object]:
+        return self.store.finish_dispatch(dispatch_id, **kwargs)
+
+    def is_stopped(self) -> bool:
+        return False
+
+    def is_draining_or_paused(self) -> bool:
+        return False
+
+    def wake(self) -> None:
+        return None
+
+
+class RemotePolicyRoutingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.ws = self.root / "repo"
+        self.ws.mkdir(parents=True, exist_ok=True)
+        (self.ws / "src").mkdir(parents=True, exist_ok=True)
+        (self.ws / "src" / "ok.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (self.ws / "src" / "target.py").write_text("VALUE = 2\n", encoding="utf-8")
+        (self.ws / ".env").write_text("DUMMY=1\n", encoding="utf-8")
+        self.store = TeamUpStore(self.root / "teamup.sqlite3")
+        self.runtime = _FakeRuntime()
+        self.broadcaster = EventBroadcaster()
+        self.scheduler = _FakeScheduler(self.store)
+        self.project = self.store.create_project(
+            name="RemotePolicyProj",
+            workspace_path=str(self.ws),
+            project_id="proj-rpr",
+        )
+        self.mgr = McpLeaseManager(
+            store=self.store,
+            runtime=self.runtime,
+            scheduler=self.scheduler,
+            broadcaster=self.broadcaster,
+            data_root=self.root / "data",
+        )
+
+    def _create_run(
+        self,
+        *,
+        eligible_roles: list[str],
+        max_attempts: int = 2,
+        cards: list[dict[str, object]] | None = None,
+    ) -> dict[str, object]:
+        card_specs = cards or [
+            {
+                "cardId": "card-1",
+                "title": "Edit target",
+                "summary": "Update src/target.py",
+                "paths": ["src/target.py"],
+                "eligibleRoles": eligible_roles,
+                "maxAttempts": max_attempts,
+            }
+        ]
+        return self.store.create_run(
+            project_id=self.project["project_id"],
+            title="Remote policy test run",
+            scope="src/target.py",
+            cards=card_specs,
+            approval_mode="auto",
+            base_commit="a" * 40,
+        )
+
+    def _read_task_row(self, run_id: str, card_id: str) -> dict[str, object]:
+        with self.store._read() as conn:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE run_id = ? AND card_id = ?",
+                (run_id, card_id),
+            ).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def _read_latest_dispatch(self, run_id: str, card_id: str) -> dict[str, object]:
+        with self.store._read() as conn:
+            row = conn.execute(
+                "SELECT * FROM dispatches WHERE run_id = ? AND card_id = ? ORDER BY attempt DESC, rowid DESC LIMIT 1",
+                (run_id, card_id),
+            ).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def test_reason_zh_entries_defined_for_all_remote_policy_codes(self) -> None:
+        expected = {
+            "ambiguous_redaction_denied",
+            "sensitive_path_denied",
+            "symlink_path_denied",
+            "binary_file_denied",
+        }
+        self.assertEqual(set(REMOTE_POLICY_EXCLUDE_ROLE_REASONS), expected)
+        for code in expected:
+            self.assertIn(code, REASON_ZH)
+            self.assertTrue(REASON_ZH[code].strip())
+
+    def test_geminiweb_only_card_blocks_immediately_on_attempt_1_without_requeue(self) -> None:
+        run = self._create_run(
+            eligible_roles=["geminiweb"],
+            max_attempts=3,
+            cards=[
+                {
+                    "cardId": "card-1",
+                    "title": "Upstream remote card",
+                    "summary": "Read target",
+                    "paths": ["src/target.py"],
+                    "eligibleRoles": ["geminiweb"],
+                    "maxAttempts": 3,
+                },
+                {
+                    "cardId": "card-2",
+                    "title": "Downstream card",
+                    "summary": "Depends on card-1",
+                    "paths": ["src/ok.py"],
+                    "dependsOn": ["card-1"],
+                    "eligibleRoles": ["codex"],
+                    "maxAttempts": 2,
+                },
+            ],
+        )
+        run_id = str(run["runId"])
+        job = self.store.claim_next_dispatch(available_roles={"geminiweb"})
+        self.assertIsNotNone(job)
+        assert job is not None
+        self.assertEqual(job["cardId"], "card-1")
+        self.assertEqual(job["attempt"], 1)
+
+        # Even if is_infra_crash=True is passed, remote policy denial must never be treated as infra.
+        self.store.finish_dispatch(
+            job["dispatchId"],
+            passed=False,
+            reason_code="ambiguous_redaction_denied",
+            summary="远程读取被安全脱敏策略拒绝",
+            is_infra_crash=True,
+        )
+
+        t1 = self._read_task_row(run_id, "card-1")
+        t2 = self._read_task_row(run_id, "card-2")
+        self.assertEqual(t1["status"], "blocked_failed")
+        self.assertEqual(t1["attempt"], 1)
+        self.assertEqual(t1["infra_retries"], 0)
+        self.assertEqual(t1["reason_code"], "ambiguous_redaction_denied")
+        self.assertEqual(json.loads(str(t1["excluded_roles_json"])), ["geminiweb"])
+        self.assertEqual(t2["status"], "blocked_failed")
+        self.assertEqual(t2["reason_code"], "upstream_dependency_failed")
+
+        # Must not requeue back to geminiweb.
+        self.assertIsNone(self.store.claim_next_dispatch(available_roles={"geminiweb"}))
+
+    def test_multi_role_card_excludes_geminiweb_and_routes_attempt_2_to_codex(self) -> None:
+        run = self._create_run(eligible_roles=["geminiweb", "codex"], max_attempts=2)
+        run_id = str(run["runId"])
+        job1 = self.store.claim_next_dispatch(available_roles={"geminiweb"})
+        self.assertIsNotNone(job1)
+        assert job1 is not None
+        self.assertEqual(job1["role"], "geminiweb")
+        self.assertEqual(job1["attempt"], 1)
+
+        self.store.finish_dispatch(
+            job1["dispatchId"],
+            passed=False,
+            reason_code="ambiguous_redaction_denied",
+            summary="脱敏拒绝",
+        )
+
+        t1 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(t1["status"], "queued")
+        self.assertEqual(json.loads(str(t1["excluded_roles_json"])), ["geminiweb"])
+
+        # geminiweb is blocked from claiming attempt 2.
+        self.assertIsNone(self.store.claim_next_dispatch(available_roles={"geminiweb"}))
+
+        # codex can claim attempt 2.
+        job2 = self.store.claim_next_dispatch(available_roles={"codex"})
+        self.assertIsNotNone(job2)
+        assert job2 is not None
+        self.assertEqual(job2["role"], "codex")
+        self.assertEqual(job2["attempt"], 2)
+
+    def test_submit_normalizes_chinese_prose_policy_reason_and_preserves_summary(self) -> None:
+        run = self._create_run(eligible_roles=["geminiweb", "codex"], max_attempts=2)
+        run_id = str(run["runId"])
+        claimed = self.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
+        self.assertTrue(claimed.get("claimed"))
+        did = str(claimed["card"]["dispatchId"])
+
+        prose = "远程 MCP 读取目标文件 src/teamupd/feishu_bot.py 被安全脱敏策略拒绝（ambiguous_redaction_denied），请改由本地角色处理"
+        res = self.mgr.submit(
+            did,
+            role="geminiweb",
+            passed=False,
+            reason=prose,
+            summary=prose,
+        )
+        self.assertEqual(res["reasonCode"], "ambiguous_redaction_denied")
+        disp = self._read_latest_dispatch(run_id, "card-1")
+        self.assertEqual(disp["reason_code"], "ambiguous_redaction_denied")
+        self.assertIn("feishu_bot.py", str(disp["summary"]))
+        t1 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(t1["status"], "queued")
+        self.assertEqual(json.loads(str(t1["excluded_roles_json"])), ["geminiweb"])
+
+    def test_last_remote_policy_error_fallback_after_read_denial(self) -> None:
+        run = self._create_run(eligible_roles=["geminiweb"], max_attempts=2)
+        run_id = str(run["runId"])
+        claimed = self.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
+        self.assertTrue(claimed.get("claimed"))
+        did = str(claimed["card"]["dispatchId"])
+
+        with mock.patch("teamupd.mcp_bridge._redact_document_checked", return_value=("", True)):
+            with self.assertRaises(StoreError) as ctx:
+                self.mgr.read_workspace_file(did, role="geminiweb", path="src/target.py")
+            self.assertEqual(ctx.exception.code, "ambiguous_redaction_denied")
+
+        res = self.mgr.submit(
+            did,
+            role="geminiweb",
+            passed=False,
+            reason="无法读取源码",
+            summary="无法读取目标文件源码",
+        )
+        self.assertEqual(res["reasonCode"], "ambiguous_redaction_denied")
+        t1 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(t1["status"], "blocked_failed")
+        self.assertEqual(t1["reason_code"], "ambiguous_redaction_denied")
+        self.assertEqual(json.loads(str(t1["excluded_roles_json"])), ["geminiweb"])
+
+    def test_explicit_structured_reason_not_overridden_by_summary_policy_token(self) -> None:
+        run = self._create_run(eligible_roles=["geminiweb", "codex"], max_attempts=2)
+        run_id = str(run["runId"])
+        claimed = self.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
+        self.assertTrue(claimed.get("claimed"))
+        did = str(claimed["card"]["dispatchId"])
+
+        res = self.mgr.submit(
+            did,
+            role="geminiweb",
+            passed=False,
+            reason="timeout",
+            summary="此前出现 sensitive_path_denied，重试成功，本次超时",
+        )
+        self.assertEqual(res["reasonCode"], "timeout")
+        t1 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(t1["status"], "queued")
+        self.assertEqual(t1["reason_code"], "timeout")
+        self.assertEqual(json.loads(str(t1["excluded_roles_json"])), [])
+
+    def test_multiple_policy_codes_in_prose_pick_first_in_text_order(self) -> None:
+        rc = McpLeaseManager._normalize_submit_failure_reason_code(
+            "",
+            "先遇到 symlink_path_denied，随后日志提到 ambiguous_redaction_denied",
+        )
+        self.assertEqual(rc, "symlink_path_denied")
+
+    def test_stale_policy_error_cleared_after_subsequent_successful_op(self) -> None:
+        run = self._create_run(eligible_roles=["geminiweb", "codex"], max_attempts=2)
+        run_id = str(run["runId"])
+        claimed = self.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
+        self.assertTrue(claimed.get("claimed"))
+        did = str(claimed["card"]["dispatchId"])
+
+        # Step 1: non-critical access denied (.env -> sensitive_path_denied).
+        with self.assertRaises(StoreError) as ctx:
+            self.mgr.read_workspace_file(did, role="geminiweb", path=".env")
+        self.assertEqual(ctx.exception.code, "sensitive_path_denied")
+
+        # Step 2: subsequent workspace operation succeeds, clearing stale policy denial.
+        ok_read = self.mgr.read_workspace_file(did, role="geminiweb", path="src/ok.py")
+        self.assertTrue(ok_read["ok"])
+
+        # Step 3: worker later fails with unrelated free-text reason ("编译失败").
+        res = self.mgr.submit(
+            did,
+            role="geminiweb",
+            passed=False,
+            reason="编译失败",
+            summary="构建阶段编译失败",
+        )
+        self.assertEqual(res["reasonCode"], "编译失败")
+        t1 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(t1["status"], "queued")
+        self.assertEqual(t1["reason_code"], "编译失败")
+        self.assertEqual(json.loads(str(t1["excluded_roles_json"])), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

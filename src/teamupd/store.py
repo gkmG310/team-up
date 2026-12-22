@@ -60,6 +60,12 @@ NON_RETRYABLE_REASONS = frozenset((
     "readback_required_before_retry",
     "prompt_budget_exceeded",
 ))
+REMOTE_POLICY_EXCLUDE_ROLE_REASONS = frozenset((
+    "ambiguous_redaction_denied",
+    "sensitive_path_denied",
+    "symlink_path_denied",
+    "binary_file_denied",
+))
 MAX_INFRA_RETRIES = 3
 
 REASON_ZH: dict[str, str] = {
@@ -94,6 +100,10 @@ REASON_ZH: dict[str, str] = {
     "mcp_worker_released": "桌面端 MCP 主动释放卡片",
     "mcp_summary_required": "MCP 交付缺少结论摘要",
     "headless_provider_turn_failed": "模型回合异常终止（将自动切池/按策略重试）",
+    "ambiguous_redaction_denied": "远程安全脱敏策略拒绝读取目标文件（已排除该角色）",
+    "sensitive_path_denied": "远程策略拒绝访问敏感文件或目录（已排除该角色）",
+    "symlink_path_denied": "远程策略拒绝访问符号链接或重解析点路径（已排除该角色）",
+    "binary_file_denied": "远程策略拒绝读取二进制文件（已排除该角色）",
 }
 
 
@@ -2684,52 +2694,97 @@ class TeamUpStore(StoreTelemetryMixin):
                             "UPDATE dispatches SET reason_code = ?, reason_zh = ? WHERE dispatch_id = ?",
                             (code_norm, zh_norm, dispatch_id),
                         )
-                    infra = (
-                        (code_norm == "headless_runner_interrupted" or is_infra_crash)
-                        and code_norm not in NON_RETRYABLE_REASONS
-                        and int(task["infra_retries"]) < MAX_INFRA_RETRIES
-                    )
-                    can_retry = (
-                        code_norm not in NON_RETRYABLE_REASONS
-                        and int(task["attempt"]) < int(task["max_attempts"])
-                    )
-                    if infra:
-                        # Do not burn a worker attempt on daemon restart or <30s fast host infra crash
-                        conn.execute(
-                            "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, "
-                            "attempt = MAX(0, attempt - 1), infra_retries = infra_retries + 1, "
-                            "reason_code = ?, reason_zh = ?, verify_failure_json = ?, updated_at = ? "
-                            "WHERE run_id = ? AND card_id = ?",
-                            (
-                                code_norm, zh_norm,
-                                _json_dumps(verify_failure) if verify_failure else None,
-                                now, run_id, card_id,
-                            ),
-                        )
-                    elif can_retry:
-                        conn.execute(
-                            "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, "
-                            "reason_code = ?, reason_zh = ?, verify_failure_json = ?, updated_at = ? "
-                            "WHERE run_id = ? AND card_id = ?",
-                            (
-                                code_norm, zh_norm,
-                                _json_dumps(verify_failure) if verify_failure else None,
-                                now, run_id, card_id,
-                            ),
-                        )
+                    if code_norm in REMOTE_POLICY_EXCLUDE_ROLE_REASONS:
+                        excluded = {
+                            str(r).strip().lower()
+                            for r in _json_loads(task["excluded_roles_json"], [])
+                            if str(r).strip()
+                        }
+                        disp_role = str(disp["role"] or "").strip().lower()
+                        if disp_role:
+                            excluded.add(disp_role)
+                        excluded_sorted = sorted(excluded)
+                        eligible = {
+                            str(r).strip().lower()
+                            for r in _json_loads(task["eligible_roles_json"], list(_active_roles()))
+                            if str(r).strip()
+                        }
+                        valid_targets = set(_active_roles()) | set(_pull_worker_roles())
+                        remaining = (eligible & valid_targets) - excluded
+                        if remaining and int(task["attempt"]) < int(task["max_attempts"]):
+                            conn.execute(
+                                "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, "
+                                "excluded_roles_json = ?, reason_code = ?, reason_zh = ?, "
+                                "verify_failure_json = ?, updated_at = ? "
+                                "WHERE run_id = ? AND card_id = ?",
+                                (
+                                    _json_dumps(excluded_sorted),
+                                    code_norm, zh_norm,
+                                    _json_dumps(verify_failure) if verify_failure else None,
+                                    now, run_id, card_id,
+                                ),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE tasks SET status = 'blocked_failed', active_dispatch_id = NULL, "
+                                "excluded_roles_json = ?, reason_code = ?, reason_zh = ?, "
+                                "verify_failure_json = ?, ended_at = ?, updated_at = ? "
+                                "WHERE run_id = ? AND card_id = ?",
+                                (
+                                    _json_dumps(excluded_sorted),
+                                    code_norm, zh_norm,
+                                    _json_dumps(verify_failure) if verify_failure else None,
+                                    now, now, run_id, card_id,
+                                ),
+                            )
+                            self._cascade_upstream_failure(conn, run_id, now)
                     else:
-                        term_state = "blocked_failed" if code_norm in NON_RETRYABLE_REASONS else "failed_exhausted"
-                        conn.execute(
-                            "UPDATE tasks SET status = ?, active_dispatch_id = NULL, "
-                            "reason_code = ?, reason_zh = ?, verify_failure_json = ?, ended_at = ?, updated_at = ? "
-                            "WHERE run_id = ? AND card_id = ?",
-                            (
-                                term_state, code_norm, zh_norm,
-                                _json_dumps(verify_failure) if verify_failure else None,
-                                now, now, run_id, card_id,
-                            ),
+                        infra = (
+                            (code_norm == "headless_runner_interrupted" or is_infra_crash)
+                            and code_norm not in NON_RETRYABLE_REASONS
+                            and int(task["infra_retries"]) < MAX_INFRA_RETRIES
                         )
-                        self._cascade_upstream_failure(conn, run_id, now)
+                        can_retry = (
+                            code_norm not in NON_RETRYABLE_REASONS
+                            and int(task["attempt"]) < int(task["max_attempts"])
+                        )
+                        if infra:
+                            # Do not burn a worker attempt on daemon restart or <30s fast host infra crash
+                            conn.execute(
+                                "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, "
+                                "attempt = MAX(0, attempt - 1), infra_retries = infra_retries + 1, "
+                                "reason_code = ?, reason_zh = ?, verify_failure_json = ?, updated_at = ? "
+                                "WHERE run_id = ? AND card_id = ?",
+                                (
+                                    code_norm, zh_norm,
+                                    _json_dumps(verify_failure) if verify_failure else None,
+                                    now, run_id, card_id,
+                                ),
+                            )
+                        elif can_retry:
+                            conn.execute(
+                                "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, "
+                                "reason_code = ?, reason_zh = ?, verify_failure_json = ?, updated_at = ? "
+                                "WHERE run_id = ? AND card_id = ?",
+                                (
+                                    code_norm, zh_norm,
+                                    _json_dumps(verify_failure) if verify_failure else None,
+                                    now, run_id, card_id,
+                                ),
+                            )
+                        else:
+                            term_state = "blocked_failed" if code_norm in NON_RETRYABLE_REASONS else "failed_exhausted"
+                            conn.execute(
+                                "UPDATE tasks SET status = ?, active_dispatch_id = NULL, "
+                                "reason_code = ?, reason_zh = ?, verify_failure_json = ?, ended_at = ?, updated_at = ? "
+                                "WHERE run_id = ? AND card_id = ?",
+                                (
+                                    term_state, code_norm, zh_norm,
+                                    _json_dumps(verify_failure) if verify_failure else None,
+                                    now, now, run_id, card_id,
+                                ),
+                            )
+                            self._cascade_upstream_failure(conn, run_id, now)
                     self._append_event(
                         conn, pending,
                         kind="worker_blocked", project_id=run["project_id"], task_ref=run["task_ref"],
