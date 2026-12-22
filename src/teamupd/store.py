@@ -1856,38 +1856,88 @@ class TeamUpStore(StoreTelemetryMixin):
         self,
         *,
         available_roles: set[str],
+        per_role_concurrency: int = DEFAULT_PER_ROLE_CONCURRENCY,
+        max_concurrency: int | None = None,
+        extra_active_dispatches: dict[str, str] | None = None,
+        exclude_artifact_types: Any = None,
         per_project_concurrency: int | None = None,
         max_active_projects: int | None = None,
+        exclude_global_cap_roles: set[str] | frozenset[str] | None = None,
+        skip_card_keys: set[tuple[str, str]] | frozenset[tuple[str, str]] | None = None,
     ) -> list[dict[str, Any]]:
         """Read-only queue-ordered list of claimable ready candidates for pre-claim admission probing."""
         if not available_roles:
             return []
+        excluded_global = {
+            str(item).strip().lower()
+            for item in (exclude_global_cap_roles or ())
+            if str(item or "").strip()
+        }
+        excluded_artifacts = {
+            normalize_artifact_type(a)
+            for a in (exclude_artifact_types or ())
+            if str(a or "").strip()
+        }
         proj_cap = max(1, int(per_project_concurrency)) if per_project_concurrency is not None else None
         active_proj_cap = max(1, int(max_active_projects)) if max_active_projects is not None else None
+        skip_keys = {(str(rid), str(cid)) for (rid, cid) in (skip_card_keys or ())}
         with self._read() as conn:
+            active_rows = conn.execute(
+                "SELECT d.dispatch_id, d.role, d.status, d.reason_code, d.proc_meta_json, d.pid, d.pgid, "
+                "r.project_id "
+                "FROM dispatches d "
+                "JOIN runs r ON r.run_id = d.run_id "
+                "WHERE d.status IN ('running','verifying') "
+                f"   OR (d.status IN ('cancelled','failed') AND {self._drain_held_sql_predicate('d.')})"
+            ).fetchall()
+            counted_ids: set[str] = set()
+            global_counted_ids: set[str] = set()
+            role_active_counts: dict[str, int] = {}
             role_proj_counts: dict[str, dict[str, int]] = {}
-            if proj_cap is not None or active_proj_cap is not None:
-                active_rows = conn.execute(
-                    "SELECT d.dispatch_id, d.role, d.status, d.reason_code, d.proc_meta_json, d.pid, d.pgid, "
-                    "r.project_id "
-                    "FROM dispatches d "
-                    "JOIN runs r ON r.run_id = d.run_id "
-                    "WHERE d.status IN ('running','verifying') "
-                    f"   OR (d.status IN ('cancelled','failed') AND {self._drain_held_sql_predicate('d.')})"
-                ).fetchall()
-                counted_ids: set[str] = set()
-                for r in active_rows:
-                    did = str(r["dispatch_id"])
-                    if did in counted_ids:
-                        continue
-                    if r["status"] in ("cancelled", "failed") and not self._is_dispatch_drain_held(r):
-                        continue
-                    counted_ids.add(did)
-                    role = str(r["role"])
-                    proj_id = str(r["project_id"] or "")
-                    if proj_id:
+            for r in active_rows:
+                did = str(r["dispatch_id"])
+                if did in counted_ids:
+                    continue
+                if r["status"] in ("cancelled", "failed") and not self._is_dispatch_drain_held(r):
+                    continue
+                counted_ids.add(did)
+                role = str(r["role"])
+                if role.strip().lower() not in excluded_global:
+                    global_counted_ids.add(did)
+                role_active_counts[role] = role_active_counts.get(role, 0) + 1
+                proj_id = str(r["project_id"] or "")
+                if proj_id:
+                    by_proj = role_proj_counts.setdefault(role, {})
+                    by_proj[proj_id] = by_proj.get(proj_id, 0) + 1
+            for did_raw, role_raw in (extra_active_dispatches or {}).items():
+                did = str(did_raw)
+                role = str(role_raw)
+                if not did or not role or did in counted_ids:
+                    continue
+                counted_ids.add(did)
+                if role.strip().lower() not in excluded_global:
+                    global_counted_ids.add(did)
+                role_active_counts[role] = role_active_counts.get(role, 0) + 1
+                if proj_cap is not None or active_proj_cap is not None:
+                    extra_proj_row = conn.execute(
+                        "SELECT r.project_id FROM dispatches d JOIN runs r ON r.run_id = d.run_id "
+                        "WHERE d.dispatch_id = ?",
+                        (did,),
+                    ).fetchone()
+                    if extra_proj_row and extra_proj_row["project_id"]:
+                        proj_id = str(extra_proj_row["project_id"])
                         by_proj = role_proj_counts.setdefault(role, {})
                         by_proj[proj_id] = by_proj.get(proj_id, 0) + 1
+
+            if max_concurrency is not None and len(global_counted_ids) >= max(1, int(max_concurrency)):
+                return []
+            role_limit = max(1, int(per_role_concurrency))
+            free_roles = {
+                r for r in available_roles
+                if role_active_counts.get(r, 0) < role_limit
+            }
+            if not free_roles:
+                return []
 
             def _role_allowed_for_project(role_name: str, project_id: str) -> bool:
                 by_proj = role_proj_counts.get(role_name) or {}
@@ -1918,9 +1968,11 @@ class TeamUpStore(StoreTelemetryMixin):
                 run_artifact_type = normalize_artifact_type(
                     run["artifact_type"] if "artifact_type" in run.keys() else "code"
                 )
+                if excluded_artifacts and run_artifact_type in excluded_artifacts:
+                    continue
                 run_project_id = str(run["project_id"] or "")
                 if (proj_cap is not None or active_proj_cap is not None) and not any(
-                    _role_allowed_for_project(r, run_project_id) for r in available_roles
+                    _role_allowed_for_project(r, run_project_id) for r in free_roles
                 ):
                     continue
                 run_id = run["run_id"]
@@ -1939,13 +1991,15 @@ class TeamUpStore(StoreTelemetryMixin):
                 for task in all_tasks:
                     if task["status"] != "queued":
                         continue
+                    task_cid = str(task["card_id"])
+                    if skip_keys and (str(run_id), task_cid) in skip_keys:
+                        continue
                     pending_decs_for_card, _ = self._decisions_state_conn(
-                        conn, run, card_id=str(task["card_id"]),
+                        conn, run, card_id=task_cid,
                     )
                     if pending_decs_for_card:
                         continue
                     if held_card_ids:
-                        task_cid = str(task["card_id"])
                         dep_cids = {str(dr["card_id"]) for dr in self._collect_transitive_dependents(all_tasks, {task_cid})}
                         if task_cid in held_card_ids or (dep_cids & held_card_ids):
                             continue
@@ -1956,31 +2010,50 @@ class TeamUpStore(StoreTelemetryMixin):
                     excluded = set(_json_loads(task["excluded_roles_json"], []))
                     candidates = [
                         r for r in eligible
-                        if r in available_roles
+                        if r in free_roles
                         and r not in excluded
                         and _role_allowed_for_project(r, run_project_id)
                     ]
                     if not candidates:
                         continue
+                    failed_roles = {
+                        d["role"]
+                        for d in conn.execute(
+                            "SELECT role FROM dispatches WHERE run_id = ? AND card_id = ? "
+                            "AND status = 'failed' AND COALESCE(reason_code, '') != 'headless_runner_interrupted'",
+                            (run_id, task["card_id"]),
+                        ).fetchall()
+                    }
+                    fresh_candidates = [r for r in candidates if r not in failed_roles]
+                    if fresh_candidates:
+                        pool_candidates = fresh_candidates
+                    else:
+                        has_busy_fresh = any(
+                            r in available_roles and r not in excluded and r not in failed_roles
+                            for r in eligible
+                        )
+                        if has_busy_fresh:
+                            continue
+                        pool_candidates = candidates
                     inherited_isolated = (
                         run_artifact_type == "code"
                         and self._card_inherits_isolated_verify_conn(conn, run_id, task, task_by_id=task_by_id)
                     )
                     if run_artifact_type == "code":
                         isolated_roles = [
-                            r for r in candidates
+                            r for r in pool_candidates
                             if (r in REMOTE_ISOLATED_VERIFY_ROLES) or inherited_isolated
                         ]
                         non_isolated_roles = [
-                            r for r in candidates
+                            r for r in pool_candidates
                             if not ((r in REMOTE_ISOLATED_VERIFY_ROLES) or inherited_isolated)
                         ]
                     else:
                         isolated_roles = []
-                        non_isolated_roles = list(candidates)
+                        non_isolated_roles = list(pool_candidates)
                     out.append({
                         "runId": str(run_id),
-                        "cardId": str(task["card_id"]),
+                        "cardId": task_cid,
                         "artifactType": run_artifact_type,
                         "verifyCommands": _json_loads(task["verify_commands_json"], []),
                         "isolatedRoles": isolated_roles,
@@ -2214,15 +2287,20 @@ class TeamUpStore(StoreTelemetryMixin):
                         run_atype == "code"
                         and self._card_inherits_isolated_verify_conn(conn, run_id, task, task_by_id=task_by_id)
                     )
+                    isolation_blocked_roles: set[str] = set()
                     if (
                         isolated_verify_filter is not None
                         and run_atype == "code"
                         and any((r in REMOTE_ISOLATED_VERIFY_ROLES) or inherited_isolated for r in candidates)
                     ):
                         if not isolated_verify_filter(run, task):
+                            isolation_blocked_roles = {
+                                r for r in candidates
+                                if (r in REMOTE_ISOLATED_VERIFY_ROLES) or inherited_isolated
+                            }
                             candidates = [
                                 r for r in candidates
-                                if not ((r in REMOTE_ISOLATED_VERIFY_ROLES) or inherited_isolated)
+                                if r not in isolation_blocked_roles
                             ]
                             if not candidates:
                                 continue
@@ -2243,7 +2321,10 @@ class TeamUpStore(StoreTelemetryMixin):
                         pool = fresh_candidates
                     else:
                         has_busy_fresh = any(
-                            r in available_roles and r not in excluded and r not in failed_roles
+                            r in available_roles
+                            and r not in excluded
+                            and r not in failed_roles
+                            and r not in isolation_blocked_roles
                             for r in eligible
                         )
                         if has_busy_fresh:

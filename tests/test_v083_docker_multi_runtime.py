@@ -538,7 +538,9 @@ class DockerMultiRuntimeTests(unittest.TestCase):
             self.assertEqual(c2_after_drift["status"], "queued")
             self.assertEqual(int(c2_after_drift["attempt"]), 0)
 
-            # 3) Recovery: Docker becomes ready -> _dispatch_available claims and runs card-2.
+            # 3) Recovery: once requeue cooldown elapses and Docker is ready -> _dispatch_available claims and runs card-2.
+            with sched._lock:
+                sched._iso_requeue_cooldown.clear()
             docker_ready["ok"] = True
             sched._dispatch_available()
             with sched._lock:
@@ -547,6 +549,391 @@ class DockerMultiRuntimeTests(unittest.TestCase):
                 th.join(timeout=5.0)
             self.assertEqual(len(prepare_calls), 1)
             self.assertEqual(worker_calls, ["codex"])
+        finally:
+            t.doCleanups()
+
+    def test_r5b_call_isolated_verify_checker_kwonly_partial_kwargs_and_uninspectable(self) -> None:
+        import functools
+
+        sample_cmds = [{"argv": ["node", "--check", "a.js"]}]
+
+        # Keyword-only `commands` parameter receives commands as keyword argument.
+        kw_seen: list[object] = []
+
+        def kwonly_checker(*, commands=None) -> tuple[bool, str]:
+            kw_seen.append(commands)
+            return True, ""
+
+        self.assertEqual(docker_verify.call_isolated_verify_checker(kwonly_checker, sample_cmds), (True, ""))
+        self.assertEqual(kw_seen, [sample_cmds])
+
+        # Internal TypeError inside kwonly checker must fail closed without retrying 0-arg.
+        kw_err_calls: list[object] = []
+
+        def broken_kwonly(*, commands=None) -> tuple[bool, str]:
+            kw_err_calls.append(commands)
+            raise TypeError("kwonly internal bug")
+
+        self.assertEqual(
+            docker_verify.call_isolated_verify_checker(broken_kwonly, sample_cmds),
+            (False, "isolated_probe_error: TypeError"),
+        )
+        self.assertEqual(len(kw_err_calls), 1)
+
+        # functools.partial binding first positional arg, leaving keyword-only `commands`.
+        partial_seen: list[tuple[str, object]] = []
+
+        def _base_kw(tag: str, *, commands=None) -> tuple[bool, str]:
+            partial_seen.append((tag, commands))
+            return True, ""
+
+        p_kw = functools.partial(_base_kw, "p1")
+        self.assertEqual(docker_verify.call_isolated_verify_checker(p_kw, sample_cmds), (True, ""))
+        self.assertEqual(partial_seen, [("p1", sample_cmds)])
+
+        # **kwargs checker receives commands=commands.
+        kwargs_seen: list[dict[str, object]] = []
+
+        def kwargs_checker(**kwargs: object) -> tuple[bool, str]:
+            kwargs_seen.append(dict(kwargs))
+            return True, ""
+
+        self.assertEqual(docker_verify.call_isolated_verify_checker(kwargs_checker, sample_cmds), (True, ""))
+        self.assertEqual(kwargs_seen, [{"commands": sample_cmds}])
+
+        # Uninspectable checker fails closed without dropping commands or calling checker().
+        called = {"n": 0}
+
+        def uninspectable() -> tuple[bool, str]:
+            called["n"] += 1
+            return True, ""
+
+        with mock.patch.object(docker_verify.inspect, "signature", side_effect=ValueError("no signature")):
+            ok_u, reason_u = docker_verify.call_isolated_verify_checker(uninspectable, sample_cmds)
+        self.assertFalse(ok_u)
+        self.assertEqual(reason_u, "isolated_probe_error: uninspectable_checker")
+        self.assertEqual(called["n"], 0)
+
+    def test_r5b_busy_role_starvation_in_list_claimable_and_scheduler(self) -> None:
+        from teamupd.scheduler import DispatchScheduler
+        from teamupd.workers import HostCliInfo, WorkerRunOutcome
+        from test_v083_remote_policy_routing import RemotePolicyRoutingTests
+
+        t = RemotePolicyRoutingTests()
+        t.setUp()
+        try:
+            # Make codex busy with an active dispatch on a separate run.
+            t._create_run(
+                eligible_roles=["codex"],
+                cards=[{
+                    "cardId": "card-busy",
+                    "title": "busy codex",
+                    "summary": "busy",
+                    "paths": ["src/busy.py"],
+                    "eligibleRoles": ["codex"],
+                }],
+            )
+            busy_job = t.store.claim_next_dispatch(available_roles={"codex"})
+            self.assertIsNotNone(busy_job)
+
+            # Queue a codex-only non-isolated card FIRST, followed by an inherited-isolated claude card.
+            r_codex_q = t._create_run(
+                eligible_roles=["codex"],
+                cards=[{
+                    "cardId": "card-codex-q",
+                    "title": "queued codex",
+                    "summary": "queued",
+                    "paths": ["src/codex_q.py"],
+                    "eligibleRoles": ["codex"],
+                }],
+            )
+            r_claude_iso = t._create_run(
+                eligible_roles=["geminiweb", "claude"],
+                cards=[
+                    {
+                        "cardId": "card-up",
+                        "title": "remote up",
+                        "summary": "up",
+                        "paths": ["src/ok.py"],
+                        "eligibleRoles": ["geminiweb"],
+                    },
+                    {
+                        "cardId": "card-claude-iso",
+                        "title": "inherited claude",
+                        "summary": "down",
+                        "paths": ["src/target.py"],
+                        "dependsOn": ["card-up"],
+                        "verifyCommands": [{"name": "js", "argv": ["node", "--check", "src/target.js"]}],
+                        "eligibleRoles": ["claude"],
+                    },
+                ],
+            )
+            up_job = t.store.claim_next_dispatch(available_roles={"geminiweb"})
+            self.assertIsNotNone(up_job)
+            t.store.finish_dispatch(up_job["dispatchId"], passed=True, commit_sha="d" * 40, summary="ok")
+
+            # list_claimable_ready_candidates with per_role_concurrency=1 must skip busy codex card
+            # and expose claude's inherited-isolated card so scheduler probes its image.
+            cands = t.store.list_claimable_ready_candidates(
+                available_roles={"codex", "claude"},
+                per_role_concurrency=1,
+            )
+            self.assertEqual([c["cardId"] for c in cands], ["card-claude-iso"])
+            self.assertEqual(cands[0]["isolatedRoles"], ["claude"])
+            self.assertEqual(cands[0]["nonIsolatedRoles"], [])
+
+            # max_concurrency=1 (with 1 active codex dispatch) returns [] immediately.
+            self.assertEqual(
+                t.store.list_claimable_ready_candidates(
+                    available_roles={"codex", "claude"},
+                    per_role_concurrency=1,
+                    max_concurrency=1,
+                ),
+                [],
+            )
+            # skip_card_keys skips the specified card.
+            self.assertEqual(
+                t.store.list_claimable_ready_candidates(
+                    available_roles={"codex", "claude"},
+                    per_role_concurrency=1,
+                    skip_card_keys={(r_claude_iso["runId"], "card-claude-iso")},
+                ),
+                [],
+            )
+
+            # Scheduler _dispatch_available must probe and claim card-claude-iso without starving claude.
+            probed: list[object] = []
+            worker_roles: list[str] = []
+
+            def _iso_ok(commands=None):
+                probed.append(commands)
+                return True, ""
+
+            def _fake_worker(cli, **kwargs):
+                worker_roles.append(cli.role)
+                return WorkerRunOutcome(completed=False, reason_code="headless_cli_failed", summary="stub")
+
+            t.runtime.is_isolated_verify_ready = _iso_ok
+            clis = {
+                "codex": HostCliInfo(role="codex", configured=True, exe="codex", status="ready", version="1.0.0"),
+                "claude": HostCliInfo(role="claude", configured=True, exe="claude", status="ready", version="1.0.0"),
+            }
+            sched = DispatchScheduler(
+                store=t.store,
+                runtime=t.runtime,
+                data_root=t.root / "sched_busy",
+                clis=clis,
+                worker_runner=_fake_worker,
+                per_role_concurrency=1,
+                max_concurrency=4,
+            )
+            sched._dispatch_available()
+            with sched._lock:
+                threads = list(sched._active_threads.values())
+            for th in threads:
+                th.join(timeout=5.0)
+            self.assertGreaterEqual(len(probed), 1)
+            self.assertEqual(worker_roles, ["claude"])
+            # Busy codex's queued card remains untouched.
+            self.assertEqual(t._read_task_row(r_codex_q["runId"], "card-codex-q")["status"], "queued")
+        finally:
+            t.doCleanups()
+
+    def test_r5b_failed_roles_multi_role_fallback_when_isolated_role_blocked(self) -> None:
+        from test_v083_remote_policy_routing import RemotePolicyRoutingTests
+
+        t = RemotePolicyRoutingTests()
+        t.setUp()
+        try:
+            run = t._create_run(
+                eligible_roles=["geminiweb", "kimiwork"],
+                cards=[{
+                    "cardId": "card-1",
+                    "title": "multi-role card",
+                    "summary": "work",
+                    "paths": ["src/ok.py"],
+                    "eligibleRoles": ["geminiweb", "kimiwork"],
+                    "maxAttempts": 3,
+                }],
+            )
+            # First attempt: kimiwork claims and fails -> failed_roles={'kimiwork'}, card re-queued.
+            first = t.store.claim_next_dispatch(available_roles={"kimiwork"})
+            self.assertIsNotNone(first)
+            t.store.finish_dispatch(
+                first["dispatchId"],
+                passed=False,
+                reason_code="verify_hook_failed",
+                summary="failed once",
+            )
+            self.assertEqual(t._read_task_row(run["runId"], "card-1")["status"], "queued")
+
+            # Both roles available, but Docker is unavailable (isolated_verify_filter returns False):
+            # geminiweb is isolation-blocked and MUST NOT suppress fallback to previously failed kimiwork!
+            second = t.store.claim_next_dispatch(
+                available_roles={"geminiweb", "kimiwork"},
+                isolated_verify_filter=lambda _run_row, _task_row: False,
+            )
+            self.assertIsNotNone(second)
+            self.assertEqual(second["role"], "kimiwork")
+            self.assertEqual(int(second["attempt"]), 2)
+        finally:
+            t.doCleanups()
+
+    def test_r5b_flapping_docker_requeue_cooldown_and_recovery(self) -> None:
+        import threading
+        import time
+        from teamupd.scheduler import DispatchScheduler
+        from teamupd.workers import HostCliInfo, WorkerRunOutcome
+        from test_v083_remote_policy_routing import RemotePolicyRoutingTests
+
+        t = RemotePolicyRoutingTests()
+        t.setUp()
+        try:
+            r_inh = t._create_run(
+                eligible_roles=["geminiweb", "codex"],
+                cards=[
+                    {
+                        "cardId": "card-1",
+                        "title": "remote up",
+                        "summary": "up",
+                        "paths": ["src/ok.py"],
+                        "eligibleRoles": ["geminiweb"],
+                    },
+                    {
+                        "cardId": "card-2",
+                        "title": "downstream codex",
+                        "summary": "down",
+                        "paths": ["src/target.py"],
+                        "dependsOn": ["card-1"],
+                        "verifyCommands": [{"name": "js", "argv": ["node", "--check", "src/target.js"]}],
+                        "eligibleRoles": ["codex"],
+                    },
+                ],
+            )
+            up_job = t.store.claim_next_dispatch(available_roles={"geminiweb"})
+            self.assertIsNotNone(up_job)
+            t.store.finish_dispatch(up_job["dispatchId"], passed=True, commit_sha="e" * 40, summary="ok")
+
+            docker_ready = {"ok": False}
+            worker_calls: list[str] = []
+            probe_calls: list[int] = []
+
+            def _iso_check(commands=None):
+                probe_calls.append(1)
+                return (True, "") if docker_ready["ok"] else (False, "docker_image_missing: node:22-slim")
+
+            def _fake_worker(cli, **kwargs):
+                worker_calls.append(cli.role)
+                return WorkerRunOutcome(completed=False, reason_code="headless_cli_failed", summary="stub")
+
+            t.runtime.is_isolated_verify_ready = _iso_check
+            codex_cli = HostCliInfo(role="codex", configured=True, exe="codex", status="ready", version="1.0.0")
+            sched = DispatchScheduler(
+                store=t.store,
+                runtime=t.runtime,
+                data_root=t.root / "sched_cooldown",
+                clis={"codex": codex_cli},
+                worker_runner=_fake_worker,
+            )
+
+            # Simulate drift in _execute_job -> requeues and sets 5.0s cooldown for (run_id, card-2).
+            drifted_job = t.store.claim_next_dispatch(available_roles={"codex"})
+            self.assertIsNotNone(drifted_job)
+            sched._execute_job(drifted_job, threading.Event(), codex_cli, None)
+            card_key = (r_inh["runId"], "card-2")
+            self.assertIn(card_key, sched._iso_requeue_cooldown)
+            self.assertGreater(sched._iso_requeue_cooldown[card_key], time.monotonic())
+
+            # Immediately flapping back to ok=True during active cooldown must NOT re-claim or tight-loop.
+            docker_ready["ok"] = True
+            probes_before = len(probe_calls)
+            sched._dispatch_available()
+            self.assertEqual(len(probe_calls), probes_before)
+            self.assertEqual(worker_calls, [])
+            self.assertEqual(t._read_task_row(r_inh["runId"], "card-2")["status"], "queued")
+
+            # Once cooldown expires, _dispatch_available probes, clears cooldown, and runs card-2.
+            with sched._lock:
+                sched._iso_requeue_cooldown[card_key] = time.monotonic() - 1.0
+            sched._dispatch_available()
+            with sched._lock:
+                threads = list(sched._active_threads.values())
+            for th in threads:
+                th.join(timeout=5.0)
+            self.assertNotIn(card_key, sched._iso_requeue_cooldown)
+            self.assertEqual(worker_calls, ["codex"])
+        finally:
+            t.doCleanups()
+
+    def test_r5b_wait_for_card_ttl_cache_and_queued_cards_fail_closed(self) -> None:
+        from teamupd import mcp_bridge
+        from test_v083_remote_policy_routing import RemotePolicyRoutingTests
+
+        t = RemotePolicyRoutingTests()
+        t.setUp()
+        try:
+            # Part 1: _queued_cards fails closed (isolatedVerifyRequired=True) if inheritance check raises.
+            t._create_run(
+                eligible_roles=["kimiwork"],
+                cards=[{
+                    "cardId": "card-k",
+                    "title": "kimi card",
+                    "summary": "work",
+                    "paths": ["src/ok.py"],
+                    "eligibleRoles": ["kimiwork"],
+                }],
+            )
+            with mock.patch.object(
+                t.store,
+                "_card_inherits_isolated_verify_conn",
+                side_effect=RuntimeError("db read error"),
+            ):
+                queued = t.mgr._queued_cards("kimiwork")
+            self.assertEqual(len(queued), 1)
+            self.assertTrue(queued[0]["isolatedVerifyRequired"])
+
+            # Part 2: wait_for_card hoists wait_probe_cache with a 2.0s monotonic TTL so rapid live ticks
+            # do not trigger repeated blocking Docker probes, while expiry triggers a fresh probe.
+            t._create_run(
+                eligible_roles=["geminiweb"],
+                cards=[{
+                    "cardId": "card-node",
+                    "title": "node card",
+                    "summary": "js",
+                    "paths": ["src/target.py"],
+                    "verifyCommands": [{"name": "js", "argv": ["node", "--check", "src/target.js"]}],
+                    "eligibleRoles": ["geminiweb"],
+                }],
+            )
+            probe_calls: list[float] = []
+            clock = {"now": 100.0}
+
+            def _fake_monotonic() -> float:
+                return clock["now"]
+
+            def _fake_iso_ready(commands=None) -> tuple[bool, str]:
+                probe_calls.append(clock["now"])
+                return False, "docker_image_missing: node:22-slim"
+
+            tick_advances = iter([0.3, 0.3, 0.3, 1.3, 4.0])
+
+            def _fake_wait_after(seq: int, tick: int, timeout: float) -> tuple[int, int]:
+                step = next(tick_advances, 10.0)
+                clock["now"] += step
+                return seq, tick + 1
+
+            t.runtime.is_isolated_verify_ready = _fake_iso_ready
+            with (
+                mock.patch.object(mcp_bridge.time, "monotonic", side_effect=_fake_monotonic),
+                mock.patch.object(t.mgr, "_wait_after", side_effect=_fake_wait_after),
+            ):
+                res = t.mgr.wait_for_card(role="geminiweb", timeout_sec=5, auto_claim=True)
+            self.assertTrue(res.get("timeout"))
+            self.assertFalse(res.get("claimed"))
+            # 1st probe at t=100.0 (cached through t=100.3, 100.6, 100.9), 2nd probe at t=102.2 (>2.0s TTL).
+            self.assertEqual(len(probe_calls), 2, msg=f"probe timestamps: {probe_calls}")
+            self.assertAlmostEqual(probe_calls[0], 100.0)
+            self.assertAlmostEqual(probe_calls[1], 102.2)
         finally:
             t.doCleanups()
 

@@ -1131,7 +1131,7 @@ class McpLeaseManager:
                             task_by_id = {str(tr["card_id"]): tr for tr in run_tasks_list}
                             inherited_iso = bool(inherits_fn(conn, run_id, row, task_by_id=task_by_id))
                         except Exception:
-                            inherited_iso = False
+                            inherited_iso = True
                     isolated_verify_required = (
                         artifact_type == "code"
                         and ((role in REMOTE_ISOLATED_VERIFY_ROLES) or inherited_iso)
@@ -1831,11 +1831,20 @@ class McpLeaseManager:
             if callable(list_ready_fn):
                 ready_cands = list_ready_fn(
                     available_roles={clean},
+                    per_role_concurrency=int(limits["maxTotal"]),
+                    max_concurrency=(
+                        None
+                        if clean in REMOTE_ISOLATED_VERIFY_ROLES
+                        else int(getattr(self.scheduler, "max_concurrency", 12) or 12)
+                    ),
                     per_project_concurrency=(
                         int(limits["perProject"]) if clean in REMOTE_ISOLATED_VERIFY_ROLES else None
                     ),
                     max_active_projects=(
                         int(limits["maxProjects"]) if clean in REMOTE_ISOLATED_VERIFY_ROLES else None
+                    ),
+                    exclude_global_cap_roles=(
+                        None if clean in REMOTE_ISOLATED_VERIFY_ROLES else REMOTE_ISOLATED_VERIFY_ROLES
                     ),
                 )
             else:
@@ -2236,6 +2245,9 @@ class McpLeaseManager:
             seq = int(getattr(self.broadcaster, "_seq", 0) or 0)
             tick = int(getattr(self.broadcaster, "_live_tick", 0) or 0)
             first_pass = True
+            wait_probe_cache: dict[tuple[str, ...], tuple[bool, str]] = {}
+            wait_probe_cache_ts: float = 0.0
+            wait_probe_ttl_sec = 2.0
             while True:
                 self._touch_role(clean)
                 if self._is_scheduler_stopped():
@@ -2289,8 +2301,10 @@ class McpLeaseManager:
                 if (active_lease_count + pending_claim_count) < max_total:
                     cards = self._filter_claimable_cards(clean, self._queued_cards(clean), limits)
                     if cards:
-                        wait_probe_cache: dict[tuple[str, ...], tuple[bool, str]] = {}
                         if auto_claim:
+                            now_probe = time.monotonic()
+                            if wait_probe_cache and (now_probe - wait_probe_cache_ts) >= wait_probe_ttl_sec:
+                                wait_probe_cache.clear()
                             any_card_ready = False
                             for cand_card in cards:
                                 if not cand_card.get("isolatedVerifyRequired"):
@@ -2303,6 +2317,8 @@ class McpLeaseManager:
                                     continue
                                 cached_probe = wait_probe_cache.get(img_key)
                                 if cached_probe is None:
+                                    if not wait_probe_cache:
+                                        wait_probe_cache_ts = time.monotonic()
                                     cached_probe = self._check_isolated_verify_ready(cand_cmds)
                                     wait_probe_cache[img_key] = cached_probe
                                 if cached_probe[0]:

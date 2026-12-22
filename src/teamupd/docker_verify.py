@@ -262,21 +262,31 @@ def call_isolated_verify_checker(
 ) -> tuple[bool, str]:
     """Invoke a runtime isolated-verify readiness checker without masking internal TypeError."""
     if callable(checker):
-        accepts_cmds = False
         try:
             sig = inspect.signature(checker)
-            accepts_cmds = any(
-                p.kind in (
-                    inspect.Parameter.POSITIONAL_ONLY,
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    inspect.Parameter.VAR_POSITIONAL,
-                )
-                for p in sig.parameters.values()
-            )
         except (TypeError, ValueError):
-            accepts_cmds = False
+            return False, "isolated_probe_error: uninspectable_checker"
+        params = sig.parameters
+        accepts_pos = any(
+            p.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+            )
+            for p in params.values()
+        )
+        cmd_param = params.get("commands")
+        accepts_kw_commands = (
+            (cmd_param is not None and cmd_param.kind == inspect.Parameter.KEYWORD_ONLY)
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
         try:
-            ok, reason = checker(commands) if accepts_cmds else checker()
+            if accepts_pos:
+                ok, reason = checker(commands)
+            elif accepts_kw_commands:
+                ok, reason = checker(commands=commands)
+            else:
+                ok, reason = checker()
             return bool(ok), str(reason or "")
         except Exception as exc:
             return False, f"isolated_probe_error: {type(exc).__name__}"

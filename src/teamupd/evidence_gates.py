@@ -36,6 +36,7 @@ _NAME_L2_RE = re.compile(
 _NAME_L1_RE = re.compile(
     r"(?i)(?:^|[^a-z0-9])(?:py[-_ ]?compile|tsc|ruff|eslint|mypy|flake8|pylint|pyright|biome|cargo[-_ ]?check|go[-_ ]?vet|lint|typecheck|compile|hygiene)(?:$|[^a-z0-9])"
 )
+_NAME_PYTEST_RE = re.compile(r"(?i)(?:^|[^a-z0-9])pytest(?:$|[^a-z0-9])")
 
 _L3_EXES: frozenset[str] = frozenset({"docker", "podman", "playwright", "cypress"})
 _L2_EXES: frozenset[str] = frozenset({"pytest", "vitest", "jest", "mocha", "unittest"})
@@ -87,19 +88,37 @@ _COLLECTION_OR_DESELECTED_RE = re.compile(
     r"(?i)\b\d+(?:/\d+)?\s+tests?\s+collected\b|\bcollected\s+\d+\s+items?\b|\b\d+\s+deselected\b"
 )
 _FINAL_COLLECT_ONLY_LINE_RE = re.compile(
-    r"(?i)^=*\s*(?:\d+(?:/\d+)?\s+tests?\s+collected(?:\s*\([^)]*\))?(?:\s+in\s+[\d.]+s)?|collected\s+\d+\s+items?(?:\s*/\s*\d+\s+(?:deselected|selected))*)\s*=*$"
+    r"(?i)^=*\s*(?:\d+(?:/\d+)?\s+tests?\s+collected(?:\s*\([^)]*\))?(?:,\s*\d+\s+warnings?)*(?:\s+in\s+[\d.]+s)?|collected\s+\d+\s+items?(?:\s*/\s*\d+\s+(?:deselected|selected))*(?:,\s*\d+\s+warnings?)*(?:\s+in\s+[\d.]+s)?)\s*=*$"
 )
+_PYTEST_QQ_COLLECT_COUNT_LINE_RE = re.compile(r"^[^\s:]+\.py:\s*\d+$")
 _FINAL_SKIPPED_ONLY_LINE_RE = re.compile(
     r"(?i)^=*\s*(?:\d+\s+(?:skipped|deselected|warnings?)(?:\s*,\s*)?)+(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
 )
+_ZERO_PASSED_PYTEST_SUMMARY_RE = re.compile(
+    r"(?i)^=*\s*(?:\d+\s+(?:skipped|deselected|warnings?)\s*,\s*)*0\s+passed(?:\s*,\s*\d+\s+(?:skipped|deselected|warnings?))*(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
+)
+_UNITTEST_RAN_RE = re.compile(r"(?i)^ran\s+(\d+)\s+tests?\b")
+_UNITTEST_OK_SKIPPED_RE = re.compile(r"(?i)^ok\s*\(\s*skipped\s*=\s*(\d+)\s*\)$")
+_CARGO_ZERO_PASSED_RE = re.compile(
+    r"(?i)^test result:\s*ok\.\s*0\s+passed;\s*0\s+failed;\s*\d+\s+ignored\b"
+)
+_VITEST_SKIPPED_ONLY_RE = re.compile(r"(?i)^tests\s+\d+\s+skipped\s*\(\d+\)$")
+_JEST_SKIPPED_ONLY_RE = re.compile(
+    r"(?i)^tests:\s+(?:\d+\s+(?:skipped|todo|pending),\s*)+\d+\s+total$"
+)
+_MOCHA_ZERO_PASSING_RE = re.compile(r"(?i)^0\s+passing(?:\s*\([^)]+\))?$")
+_FAILED_PYTEST_SUMMARY_LINE_RE = re.compile(
+    r"(?i)^=*\s*(?:\d+\s+[a-z][a-z ]*,\s*)*[1-9]\d*\s+(?:failed|errors?)(?:\s*,\s*\d+\s+[a-z][a-z ]*)*(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
+)
+_FAILED_CARGO_SUMMARY_LINE_RE = re.compile(r"(?i)^test result:\s*failed\.")
 _POSITIVE_PYTEST_SUMMARY_LINE_RE = re.compile(
     r"(?i)^=*\s*(?:\d+\s+[a-z][a-z ]*,\s*)*[1-9]\d*\s+(?:passed|failed|errors?|xpassed|xfailed)(?:\s*,\s*\d+\s+[a-z][a-z ]*)*(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
 )
 _POSITIVE_OTHER_SUMMARY_LINE_RE = re.compile(
-    r"(?i)^(?:ran\s+[1-9]\d*\s+tests?(?:\s+in\s+[\d.]+s)?|test result:\s*(?:ok|failed)\.\s*[1-9]\d*\s+passed\b.*|[1-9]\d*\s+passing(?:\s*\([^)]+\))?|tests?\s+(?:\d+\s+[a-z]+,\s*)*[1-9]\d*\s+passed\b.*)$"
+    r"(?i)^(?:ran\s+[1-9]\d*\s+tests?(?:\s+in\s+[\d.]+s)?|test result:\s*ok\.\s*[1-9]\d*\s+passed\b.*|[1-9]\d*\s+passing(?:\s*\([^)]+\))?|tests?:?\s+(?:\d+\s+[a-z]+,\s*)*[1-9]\d*\s+passed\b.*)$"
 )
 _PYTEST_PROGRESS_LINE_RE = re.compile(
-    r"^(?P<syms>[.sFxXE]+)(?:\s+\[\s*(?:\d+%|\d+/\d+)\])?$"
+    r"^(?P<syms>[.suFxXE]+)(?:\s+\[\s*(?:\d+%|\d+/\d+)\s*\])?(?:\s+[\d.]+(?:ns|us|\u00b5s|ms|s|m))?$"
 )
 
 
@@ -110,23 +129,91 @@ def _is_positive_summary_line(line: str) -> bool:
     )
 
 
-def _has_zero_tests_output(text: str, *, is_pytest: bool = False) -> bool:
+def _has_failed_tests_output(text: str) -> bool:
+    clean_text = _ANSI_ESCAPE_RE.sub("", text)
+    for raw_ln in clean_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if _FAILED_PYTEST_SUMMARY_LINE_RE.match(ln) or _FAILED_CARGO_SUMMARY_LINE_RE.match(ln):
+            return True
+    return False
+
+
+def _has_zero_tests_output(
+    text: str,
+    *,
+    is_pytest: bool = False,
+    streams: Sequence[str] | None = None,
+) -> bool:
     clean_text = _ANSI_ESCAPE_RE.sub("", text)
     if _ZERO_TESTS_OUTPUT_RE.search(clean_text):
         return True
     lines = [ln.strip() for ln in clean_text.splitlines() if ln.strip()]
     if not lines:
-        return bool(text.strip())
-    if _FINAL_COLLECT_ONLY_LINE_RE.match(lines[-1]) or _FINAL_SKIPPED_ONLY_LINE_RE.match(lines[-1]):
+        return bool(clean_text.strip())
+
+    # Check each non-empty stream independently for collect-only summary lines
+    # (on its last line AND anywhere as a standalone line).
+    stream_lines_list: list[list[str]] = []
+    for raw_stream in (streams if streams is not None else (text,)):
+        if not raw_stream:
+            continue
+        clean_s = _ANSI_ESCAPE_RE.sub("", raw_stream)
+        s_lines = [ln.strip() for ln in clean_s.splitlines() if ln.strip()]
+        if not s_lines:
+            continue
+        stream_lines_list.append(s_lines)
+        if _FINAL_COLLECT_ONLY_LINE_RE.match(s_lines[-1]) or any(
+            _FINAL_COLLECT_ONLY_LINE_RE.match(ln) for ln in s_lines
+        ):
+            return True
+
+    # Unittest all-skipped: `Ran N tests ...` followed by `OK (skipped=N)` (or skipped >= N).
+    ut_ran: int | None = None
+    ut_skipped: int | None = None
+    for ln in lines:
+        m_ran = _UNITTEST_RAN_RE.match(ln)
+        if m_ran:
+            ut_ran = int(m_ran.group(1))
+        m_skip = _UNITTEST_OK_SKIPPED_RE.match(ln)
+        if m_skip:
+            ut_skipped = int(m_skip.group(1))
+    if ut_ran is not None and ut_skipped is not None and ut_skipped >= ut_ran:
         return True
-    has_positive_summary = any(_is_positive_summary_line(ln) for ln in lines)
+
+    has_positive_pytest_summary = any(_POSITIVE_PYTEST_SUMMARY_LINE_RE.match(ln) for ln in lines)
+    has_positive_summary = has_positive_pytest_summary or any(
+        _POSITIVE_OTHER_SUMMARY_LINE_RE.match(ln) for ln in lines
+    )
+
+    if is_pytest and not has_positive_pytest_summary:
+        if _PYTEST_QQ_COLLECT_COUNT_LINE_RE.match(lines[-1]) or any(
+            _PYTEST_QQ_COLLECT_COUNT_LINE_RE.match(s_lines[-1]) for s_lines in stream_lines_list
+        ):
+            return True
+
+    if not has_positive_summary:
+        if _FINAL_SKIPPED_ONLY_LINE_RE.match(lines[-1]):
+            return True
+        for ln in lines:
+            if (
+                _ZERO_PASSED_PYTEST_SUMMARY_RE.match(ln)
+                or _CARGO_ZERO_PASSED_RE.match(ln)
+                or _VITEST_SKIPPED_ONLY_RE.match(ln)
+                or _JEST_SKIPPED_ONLY_RE.match(ln)
+                or _MOCHA_ZERO_PASSING_RE.match(ln)
+            ):
+                return True
+
     if _COLLECTION_OR_DESELECTED_RE.search(clean_text) and not has_positive_summary:
         return True
+
     if is_pytest and not has_positive_summary:
         has_executed_progress = False
         for ln in lines:
             m = _PYTEST_PROGRESS_LINE_RE.match(ln)
-            if m and any(ch in ".FxXE" for ch in m.group("syms")):
+            if m and any(ch in ".uFxXE" for ch in m.group("syms")):
                 has_executed_progress = True
                 break
         if not has_executed_progress:
@@ -236,6 +323,16 @@ def _is_pytest_argv(argv: Sequence[Any] | None) -> bool:
         while sub and sub[0].startswith("-"):
             sub = sub[1:]
         return _is_pytest_argv(sub)
+    if exe in ("npm", "pnpm", "yarn") and rest:
+        subcmd = rest[0].lower()
+        if subcmd in ("exec", "dlx"):
+            sub = rest[1:]
+            while sub and sub[0].startswith("-"):
+                sub = sub[1:]
+            return _is_pytest_argv(sub)
+        if subcmd == "run" and len(rest) >= 2:
+            return bool(_NAME_PYTEST_RE.search(rest[1].strip()))
+        return False
     if exe == "pytest":
         return True
     if _PYTHON_EXE_RE.match(exe):
@@ -251,6 +348,12 @@ def _is_pytest_argv(argv: Sequence[Any] | None) -> bool:
                 continue
             break
     return False
+
+
+def _is_pytest_check(check_name: str, argv: Sequence[Any] | None) -> bool:
+    if argv is not None:
+        return _is_pytest_argv(argv)
+    return bool(isinstance(check_name, str) and _NAME_PYTEST_RE.search(check_name.strip()))
 
 
 def _is_non_executing_info_argv(exe: str, rest: Sequence[str]) -> bool:
@@ -513,6 +616,7 @@ def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
         reason = "unknown_check_level"
     elif level == "L2":
         zero_executed = False
+        failed_in_output = False
         has_explicit_positive_count = False
         for count_key in _ZERO_TESTS_COUNT_KEYS:
             if count_key in raw and raw[count_key] is not None:
@@ -532,14 +636,22 @@ def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
                     if out_val:
                         output_vals.append(out_val)
             combined_out = "\n".join(output_vals)
-            if combined_out.strip():
-                if _has_zero_tests_output(
-                    combined_out, is_pytest=_is_pytest_argv(raw_argv)
+            combined_clean = _ANSI_ESCAPE_RE.sub("", combined_out)
+            if combined_clean.strip():
+                if _has_failed_tests_output(combined_out):
+                    failed_in_output = True
+                elif _has_zero_tests_output(
+                    combined_out,
+                    is_pytest=_is_pytest_check(clean_name, raw_argv),
+                    streams=output_vals,
                 ):
                     zero_executed = True
             elif has_output_field and not has_explicit_positive_count:
                 zero_executed = True
-        if zero_executed:
+        if failed_in_output:
+            passed = False
+            reason = "failed_tests_in_output"
+        elif zero_executed:
             passed = False
             reason = "zero_tests_executed"
 

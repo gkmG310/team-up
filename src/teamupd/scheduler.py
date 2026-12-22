@@ -786,6 +786,8 @@ class DispatchScheduler:
         self._cancel_events: dict[str, threading.Event] = {}
         self._role_fast_crashes: dict[str, list[float]] = {}
         self._role_cooldown_until: dict[str, tuple[float, str]] = {}
+        self._iso_requeue_cooldown: dict[tuple[str, str], float] = {}
+        self._iso_requeue_cooldown_sec: float = 5.0
         self._dispatch_reliability: dict[str, dict[str, Any]] = {}
         self._handoff_context: dict[tuple[str, str], dict[str, Any]] = {}
         self._review_locks_guard = threading.Lock()
@@ -1132,6 +1134,7 @@ class DispatchScheduler:
     def _clear_handoff(self, run_id: str, card_id: str) -> None:
         with self._lock:
             self._handoff_context.pop((run_id, card_id), None)
+            self._iso_requeue_cooldown.pop((str(run_id), str(card_id)), None)
 
     def _cleanup_terminal_handoffs(self) -> None:
         with self._lock:
@@ -1711,8 +1714,9 @@ class DispatchScheduler:
         except Exception:
             self._dispatch_reliability = {}
         priorities = {role: self._role_priority(role) for role in ready}
-        probe_cache: dict[tuple[str, ...], tuple[bool, str]] = {}
         while not self._stop.is_set():
+            probe_cache: dict[tuple[str, ...], tuple[bool, str]] = {}
+            now_mono = time.monotonic()
             with self._lock:
                 if self._draining or self._admission_paused:
                     return
@@ -1725,6 +1729,16 @@ class DispatchScheduler:
                 if len(counted_ids) + self._inflight_claims >= self.max_concurrency:
                     return
                 extra_active_dispatches = dict(self._active_dispatch_roles)
+                expired_iso_keys = [
+                    k for k, until in self._iso_requeue_cooldown.items()
+                    if until <= now_mono
+                ]
+                for k in expired_iso_keys:
+                    self._iso_requeue_cooldown.pop(k, None)
+                active_iso_cooldown_keys = {
+                    k for k, until in self._iso_requeue_cooldown.items()
+                    if until > now_mono
+                }
             # Revalidate discovery generation right before claiming and fence the SQLite write tx atomically.
             cur_clis, cur_adapters, cur_gen = self.clis_and_adapters_versioned()
             if cur_gen != snap_gen:
@@ -1735,7 +1749,18 @@ class DispatchScheduler:
                 priorities = {role: self._role_priority(role) for role in ready}
             # Pre-probe ONLY claimable ready candidates in queue order outside store._tx() with early stop.
             list_ready_fn = getattr(self.store, "list_claimable_ready_candidates", None)
-            ready_cands = list_ready_fn(available_roles=ready) if callable(list_ready_fn) else []
+            ready_cands = (
+                list_ready_fn(
+                    available_roles=ready,
+                    per_role_concurrency=self.per_role_concurrency,
+                    max_concurrency=self.max_concurrency,
+                    extra_active_dispatches=extra_active_dispatches,
+                    exclude_global_cap_roles=REMOTE_ISOLATED_VERIFY_ROLES,
+                    skip_card_keys=active_iso_cooldown_keys or None,
+                )
+                if callable(list_ready_fn)
+                else []
+            )
             for cand in ready_cands:
                 if cand.get("nonIsolatedRoles"):
                     break
@@ -1753,6 +1778,11 @@ class DispatchScheduler:
                     cached_probe = self._check_isolated_verify_ready(cmds)
                     probe_cache[img_key] = cached_probe
                 if cached_probe[0]:
+                    with self._lock:
+                        self._iso_requeue_cooldown.pop(
+                            (str(cand.get("runId") or ""), str(cand.get("cardId") or "")),
+                            None,
+                        )
                     break
 
             def _isolated_verify_filter(run_row: Any, task_row: Any) -> bool:
@@ -1798,6 +1828,11 @@ class DispatchScheduler:
                         claim_reserved["yes"] = True
                     yield ok
 
+            _cooldown_card_filter = (
+                (lambda run_row, task_row: (str(run_row["run_id"]), str(task_row["card_id"])) not in active_iso_cooldown_keys)
+                if active_iso_cooldown_keys
+                else None
+            )
             try:
                 job = self.store.claim_next_dispatch(
                     available_roles=ready,
@@ -1808,6 +1843,7 @@ class DispatchScheduler:
                     max_concurrency=self.max_concurrency,
                     extra_active_dispatches=extra_active_dispatches,
                     exclude_global_cap_roles=REMOTE_ISOLATED_VERIFY_ROLES,
+                    card_filter=_cooldown_card_filter,
                     isolated_verify_filter=_isolated_verify_filter,
                 )
             except Exception:
@@ -2341,11 +2377,17 @@ class DispatchScheduler:
             if need_isolated_job:
                 iso_ok, iso_reason = self._check_isolated_verify_ready(job.get("verifyCommands"))
                 if not iso_ok:
+                    with self._lock:
+                        self._iso_requeue_cooldown[(str(job["runId"]), str(job["cardId"]))] = (
+                            time.monotonic() + float(self._iso_requeue_cooldown_sec)
+                        )
                     self.store.requeue_undelivered_dispatch(
                         dispatch_id,
                         summary=f"下游卡片继承远端提交，Docker 隔离验证运行时不可用，已撤回队列: {iso_reason}",
                     )
                     return
+                with self._lock:
+                    self._iso_requeue_cooldown.pop((str(job["runId"]), str(job["cardId"])), None)
 
             try:
                 base_commit = job["baseCommit"] or self.runtime.resolve_head_commit(repo_path)

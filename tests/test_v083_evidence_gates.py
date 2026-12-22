@@ -929,6 +929,231 @@ class TestEvidenceGates(unittest.TestCase):
                 self.assertEqual(out_mode["level"], "L2", msg=f"mode_args={mode_args} out={out_mode}")
                 self.assertTrue(out_mode["gate"]["passed"], msg=f"mode_args={mode_args} out={out_mode}")
 
+    def test_r5b_is_pytest_consistency_name_and_js_runners(self) -> None:
+        l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
+        # name='pytest' with argv=None and JS wrappers must all enforce pytest output rules.
+        cases = [
+            {"name": "pytest", "exitCode": 0, "stdout": "test_a.py::test_one\n"},
+            {"name": "run", "argv": ["pnpm", "exec", "pytest"], "exitCode": 0, "stdout": "test_a.py::test_one\n"},
+            {"name": "run", "argv": ["yarn", "dlx", "pytest"], "exitCode": 0, "stdout": "test_a.py::test_one\n"},
+            {"name": "run", "argv": ["npm", "run", "pytest"], "exitCode": 0, "stdout": "test_a.py::test_one\n"},
+            {"name": "run", "argv": ["pnpm", "run", "pytest"], "exitCode": 0, "stdout": "test_a.py::test_one\n"},
+            {"name": "run", "argv": ["yarn", "run", "pytest"], "exitCode": 0, "stdout": "test_a.py::test_one\n"},
+        ]
+        for rec in cases:
+            out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+            self.assertEqual(out["level"], "L1", msg=f"rec={rec} out={out}")
+            self.assertFalse(out["gate"]["passed"], msg=f"rec={rec} out={out}")
+
+        # Real pytest output passes for name='pytest' (argv=None) and JS wrappers.
+        passing_cases = [
+            {"name": "pytest", "exitCode": 0, "stdout": "1 passed in 0.01s\n"},
+            {"name": "run", "argv": ["pnpm", "exec", "pytest"], "exitCode": 0, "stdout": ". [100%]\n"},
+            {"name": "run", "argv": ["yarn", "dlx", "pytest"], "exitCode": 0, "stdout": "2 passed in 0.02s\n"},
+            {"name": "run", "argv": ["npm", "run", "pytest"], "exitCode": 0, "stdout": "1 passed in 0.01s\n"},
+        ]
+        for rec in passing_cases:
+            out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+            self.assertEqual(out["level"], "L2", msg=f"rec={rec} out={out}")
+            self.assertTrue(out["gate"]["passed"], msg=f"rec={rec} out={out}")
+
+    def test_r5b_collect_only_bypasses_and_qq_print_dot(self) -> None:
+        l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
+        bypasses = [
+            # Collect-only on stdout with trailing stderr warning
+            {
+                "name": "pytest",
+                "argv": ["pytest", "-q"],
+                "exitCode": 0,
+                "stdout": "2 tests collected in 0.01s\n",
+                "stderr": "DeprecationWarning: legacy hook\n",
+            },
+            # Collect-only standalone line mid-stream
+            {
+                "name": "pytest",
+                "argv": ["pytest", "-q"],
+                "exitCode": 0,
+                "stdout": "collected 2 items\n2 tests collected in 0.01s\ntrailing info\n",
+            },
+            # Collect-only with warnings before 'in Xs'
+            {
+                "name": "pytest",
+                "argv": ["pytest", "-q"],
+                "exitCode": 0,
+                "stdout": "2 tests collected, 1 warning in 0.02s\n",
+            },
+            {
+                "name": "pytest",
+                "argv": ["pytest", "-q"],
+                "exitCode": 0,
+                "stdout": "1 test collected, 2 warnings in 0.01s\n",
+            },
+            # pytest -qq --collect-only with print('.') in module
+            {
+                "name": "pytest",
+                "argv": ["pytest", "-qq"],
+                "exitCode": 0,
+                "stdout": ".\ntest_spoof.py: 2\n",
+            },
+        ]
+        for rec in bypasses:
+            out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+            self.assertEqual(out["level"], "L1", msg=f"rec={rec} out={out}")
+            self.assertFalse(out["gate"]["passed"], msg=f"rec={rec} out={out}")
+
+    def test_r5b_zero_executed_non_pytest_and_zero_passed_summaries(self) -> None:
+        l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
+        rejected = [
+            {"name": "pytest", "argv": ["pytest"], "exitCode": 0, "stdout": "0 passed, 2 skipped in 0.01s\n"},
+            {"name": "pytest", "argv": ["pytest"], "exitCode": 0, "stdout": "0 passed, 1 skipped, 1 warning in 0.02s\n"},
+            {
+                "name": "unittest",
+                "argv": ["python", "-m", "unittest"],
+                "exitCode": 0,
+                "stderr": "sss\n----------------------------------------------------------------------\nRan 3 tests in 0.001s\n\nOK (skipped=3)\n",
+            },
+            {
+                "name": "cargo_test",
+                "argv": ["cargo", "test"],
+                "exitCode": 0,
+                "stdout": "test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out\n",
+            },
+            {
+                "name": "vitest",
+                "argv": ["vitest", "run"],
+                "exitCode": 0,
+                "stdout": " Test Files  1 skipped (1)\n      Tests  2 skipped (2)\n",
+            },
+            {
+                "name": "jest",
+                "argv": ["jest"],
+                "exitCode": 0,
+                "stdout": "Test Suites: 1 skipped, 1 total\nTests:       2 skipped, 2 total\n",
+            },
+            {
+                "name": "mocha",
+                "argv": ["mocha"],
+                "exitCode": 0,
+                "stdout": "\n  0 passing (2ms)\n",
+            },
+        ]
+        for rec in rejected:
+            out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+            self.assertEqual(out["level"], "L1", msg=f"rec={rec} out={out}")
+            self.assertFalse(out["gate"]["passed"], msg=f"rec={rec} out={out}")
+
+        # Unittest partial skip (skipped < ran) and Cargo with passed > 0 still pass L2.
+        accepted = [
+            {
+                "name": "unittest",
+                "argv": ["python", "-m", "unittest"],
+                "exitCode": 0,
+                "stderr": "..s\n----------------------------------------------------------------------\nRan 3 tests in 0.001s\n\nOK (skipped=1)\n",
+            },
+            {
+                "name": "cargo_test",
+                "argv": ["cargo", "test"],
+                "exitCode": 0,
+                "stdout": "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n",
+            },
+        ]
+        for rec in accepted:
+            out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+            self.assertEqual(out["level"], "L2", msg=f"rec={rec} out={out}")
+            self.assertTrue(out["gate"]["passed"], msg=f"rec={rec} out={out}")
+
+    def test_r5b_pytest_qq_subtests_and_times_style(self) -> None:
+        l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
+        for stdout in (
+            "u [100%]\n",
+            ".u [100%]\n",
+            ". 0.01s\n",
+            ".. 12.3ms\n",
+            ". 500\u00b5s\n",
+            ". 500us\n",
+            ". 100ns\n",
+            ".u [2/2] 0.02s\n",
+        ):
+            rec = {"name": "pytest", "argv": ["pytest", "-qq"], "exitCode": 0, "stdout": stdout}
+            out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+            self.assertEqual(out["level"], "L2", msg=f"stdout={stdout!r} out={out}")
+            self.assertTrue(out["gate"]["passed"], msg=f"stdout={stdout!r} out={out}")
+
+        # Skipped-only progress with times style must still be rejected.
+        rec_skip = {"name": "pytest", "argv": ["pytest", "-qq"], "exitCode": 0, "stdout": "ss 0.01s\n"}
+        out_skip = evaluate_artifact_evidence(checks=[l1, rec_skip], required_level="L2")
+        self.assertEqual(out_skip["level"], "L1", msg=f"out={out_skip}")
+        self.assertFalse(out_skip["gate"]["passed"])
+
+    def test_r5b_failed_or_error_summary_with_exit_code_zero(self) -> None:
+        l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
+        failed_cases = [
+            {"name": "pytest", "argv": ["pytest"], "exitCode": 0, "passed": True, "stdout": "1 failed, 2 passed in 0.05s\n"},
+            {"name": "pytest", "argv": ["pytest"], "exitCode": 0, "passed": True, "stdout": "1 error in 0.02s\n"},
+            {"name": "pytest", "argv": ["pytest"], "exitCode": 0, "passed": True, "stdout": "2 errors in 0.03s\n"},
+            {
+                "name": "cargo_test",
+                "argv": ["cargo", "test"],
+                "exitCode": 0,
+                "passed": True,
+                "stdout": "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            },
+        ]
+        for rec in failed_cases:
+            out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+            self.assertEqual(out["level"], "L1", msg=f"rec={rec} out={out}")
+            self.assertFalse(out["gate"]["passed"], msg=f"rec={rec} out={out}")
+            self.assertTrue(
+                any(c.get("reason") == "failed_tests_in_output" for c in out["failedChecks"]),
+                msg=f"rec={rec} out={out}",
+            )
+
+    def test_r5b_trailing_stderr_warning_ansi_only_and_jest_colon(self) -> None:
+        l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
+        # Item 6: real '1 passed in 0.01s' + stderr '1 warning' stays L2.
+        rec_warn = {
+            "name": "pytest",
+            "argv": ["pytest"],
+            "exitCode": 0,
+            "stdout": "1 passed in 0.01s\n",
+            "stderr": "1 warning\n",
+        }
+        out_warn = evaluate_artifact_evidence(checks=[l1, rec_warn], required_level="L2")
+        self.assertEqual(out_warn["level"], "L2", msg=f"out={out_warn}")
+        self.assertTrue(out_warn["gate"]["passed"])
+
+        # Item 7: ANSI-only output with testsRun > 0 passes L2; without testsRun fails L2.
+        rec_ansi_ok = {
+            "name": "pytest",
+            "argv": ["pytest"],
+            "exitCode": 0,
+            "stdout": "\x1b[32m\x1b[0m",
+            "testsRun": 2,
+        }
+        out_ansi_ok = evaluate_artifact_evidence(checks=[l1, rec_ansi_ok], required_level="L2")
+        self.assertEqual(out_ansi_ok["level"], "L2", msg=f"out={out_ansi_ok}")
+        self.assertTrue(out_ansi_ok["gate"]["passed"])
+
+        rec_ansi_bad = {
+            "name": "pytest",
+            "argv": ["pytest"],
+            "exitCode": 0,
+            "stdout": "\x1b[32m\x1b[0m",
+        }
+        out_ansi_bad = evaluate_artifact_evidence(checks=[l1, rec_ansi_bad], required_level="L2")
+        self.assertEqual(out_ansi_bad["level"], "L1", msg=f"out={out_ansi_bad}")
+        self.assertFalse(out_ansi_bad["gate"]["passed"])
+
+        # Item 8: Jest summary with colon passes L2.
+        for jest_out in (
+            "Test Suites: 1 passed, 1 total\nTests:       3 passed, 3 total\n",
+            "Test Suites: 1 passed, 1 total\nTests:       1 skipped, 2 passed, 3 total\n",
+        ):
+            rec_jest = {"name": "jest", "argv": ["jest"], "exitCode": 0, "stdout": jest_out}
+            out_jest = evaluate_artifact_evidence(checks=[l1, rec_jest], required_level="L2")
+            self.assertEqual(out_jest["level"], "L2", msg=f"jest_out={jest_out!r} out={out_jest}")
+            self.assertTrue(out_jest["gate"]["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()
