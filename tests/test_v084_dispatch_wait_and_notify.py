@@ -429,7 +429,7 @@ class TestDefaultBridgeSenderContract(unittest.TestCase):
             self.assertIn("--handoff", argv)
             handoff_path = Path(argv[argv.index("--handoff") + 1])
             self.assertTrue(handoff_path.is_file())
-            self.assertEqual(handoff_path.parent, tmp_path / "notify-handoffs")
+            self.assertEqual(handoff_path.parent, (tmp_path / "notify-handoffs").resolve())
             self.assertEqual(handoff_path.name, f"{delivery_id}.md")
             handoff_text = handoff_path.read_text(encoding="utf-8")
             self.assertNotIn("sk-1234567890abcdefghijklmnop", handoff_text)
