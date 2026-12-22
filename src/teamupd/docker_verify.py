@@ -176,9 +176,11 @@ def select_docker_verify_image(container_exe: str, *, explicit_image: str | None
             raise ValueError(f"invalid docker verify image: {raw!r}")
         return raw
     if container_exe in _NODE_CONTAINER_EXES:
-        if str(os.environ.get("TEAMUP_DOCKER_NODE_VERIFY_IMAGE") or "").strip():
+        raw_node = os.environ.get("TEAMUP_DOCKER_NODE_VERIFY_IMAGE")
+        if raw_node is not None and raw_node != "":
             return configured_docker_node_verify_image()
-        if str(os.environ.get("TEAMUP_DOCKER_VERIFY_IMAGE") or "").strip():
+        raw_default = os.environ.get("TEAMUP_DOCKER_VERIFY_IMAGE")
+        if raw_default is not None and raw_default != "":
             return configured_docker_verify_image()
         return DEFAULT_DOCKER_NODE_VERIFY_IMAGE
     return configured_docker_verify_image()
@@ -1120,6 +1122,7 @@ def run_isolated_docker_verification(
                 reason_code="task_cancelled",
             )
         required_images: list[str | None] = []
+        cmd_image_by_idx: dict[int, str] = {}
         try:
             for idx, raw in enumerate(commands):
                 try:
@@ -1131,6 +1134,7 @@ def run_isolated_docker_verification(
                 if not container_exe:
                     continue
                 req_img = select_docker_verify_image(container_exe, explicit_image=image)
+                cmd_image_by_idx[idx] = req_img
                 if req_img not in required_images:
                     required_images.append(req_img)
             if not required_images:
@@ -1416,9 +1420,25 @@ def run_isolated_docker_verification(
             run_token = uuid.uuid4().hex
             container_name = f"teamup-verify-{run_token[:16]}"
             cidfile_path = meta_root / f"{container_name}.cid"
-            cmd_image = select_docker_verify_image(container_exe, explicit_image=image)
+            cmd_image = cmd_image_by_idx.get(idx)
+            if cmd_image is None or cmd_image not in image_to_probe:
+                cmd_image = select_docker_verify_image(container_exe, explicit_image=image)
             cmd_probe = image_to_probe.get(cmd_image)
-            eff_cmd_image = str(cmd_probe["image"]) if cmd_probe and cmd_probe.get("image") else cmd_image
+            if cmd_probe is None:
+                return VerifyResult(
+                    ok=False,
+                    passed_count=passed,
+                    total_count=len(commands),
+                    reason_code="isolated_verify_unavailable",
+                    failure={
+                        "checkName": "isolated-docker-preflight",
+                        "exitCode": -1,
+                        "outputPreview": redact_secrets_only(
+                            f"isolated docker verify unavailable: image not probed ({cmd_image})"
+                        )[:1200],
+                    },
+                )
+            eff_cmd_image = str(cmd_probe["image"]) if cmd_probe.get("image") else cmd_image
             docker_argv = [
                 docker_exe, "run",
                 "--rm",

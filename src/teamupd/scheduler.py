@@ -3451,7 +3451,7 @@ class DispatchScheduler:
                         clis,
                         mode=mode,
                         triggered_by=triggered_by,
-                        timeout_seconds=int(timeout_seconds or self._advisor_timeout_sec),
+                        timeout_seconds=timeout_seconds,
                         cancel_check=self._stop.is_set,
                         contract_verifier=self._advisor_contract_verifier,
                     )

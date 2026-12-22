@@ -814,8 +814,8 @@ class RemotePolicyRoutingTests(unittest.TestCase):
         self.assertEqual(json.loads(str(t3["policy_excluded_roles_json"])), ["geminiweb"])
         self.assertIsNone(self.store.claim_next_dispatch(available_roles={"geminiweb"}))
 
-    def test_retry_card_and_legacy_rework_preserve_policy_excluded_roles(self) -> None:
-        # Case 1: retry_card() must never wipe policy_excluded_roles_json when resetting exhausted exclusions.
+    def test_retry_card_preserves_policy_excluded_roles(self) -> None:
+        # retry_card() must never wipe policy_excluded_roles_json when resetting exhausted exclusions.
         run1 = self._create_run(eligible_roles=["geminiweb", "codex"], max_attempts=2)
         run1_id = str(run1["runId"])
         ref1 = str(run1["taskRef"])
@@ -831,7 +831,8 @@ class RemotePolicyRoutingTests(unittest.TestCase):
         self.assertEqual(json.loads(str(r1["policy_excluded_roles_json"])), ["geminiweb"])
         self.assertIsNone(self.store.claim_next_dispatch(available_roles={"geminiweb"}))
 
-        # Case 2: legacy rework must persist inferred policy_excluded_roles_json across round 2.
+    def test_legacy_rework_persists_policy_excluded_roles(self) -> None:
+        # legacy rework must persist inferred policy_excluded_roles_json across round 2.
         run2 = self._create_run(eligible_roles=["geminiweb", "codex", "kimicode"], max_attempts=3)
         run2_id = str(run2["runId"])
         ref2 = str(run2["taskRef"])

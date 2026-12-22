@@ -78,9 +78,17 @@ _ZERO_TESTS_COUNT_KEYS: tuple[str, ...] = (
 _ZERO_TESTS_OUTPUT_RE = re.compile(
     r"(?i)\bno tests ran\b|\bran 0 tests\b|\bcollected 0 items\b|\bno tests to run\b"
 )
-_DESELECTED_ONLY_RE = re.compile(
-    r"(?i)(?:^|[\n\r,;=]\s*)\d+\s+deselected\b(?![^\n\r]*\b(?:passed|failed|error|errors|xpassed|xfailed)\b)"
-)
+_DESELECTED_ONLY_RE = re.compile(r"(?i)\b\d+\s+deselected\b")
+_EXECUTED_SUMMARY_RE = re.compile(r"(?i)\b(?:passed|failed|error|errors|xpassed|xfailed)\b")
+
+
+def _has_zero_tests_output(text: str) -> bool:
+    if _ZERO_TESTS_OUTPUT_RE.search(text):
+        return True
+    for line in text.splitlines():
+        if _DESELECTED_ONLY_RE.search(line) and not _EXECUTED_SUMMARY_RE.search(line):
+            return True
+    return False
 _INFO_ONLY_SUBCOMMANDS: frozenset[str] = frozenset({"help", "version", "rule", "linter", "info"})
 _VERSION_SHORT_V_EXES: frozenset[str] = frozenset(
     {"node", "npm", "pnpm", "yarn", "tsc", "eslint", "deno", "bun", "docker", "podman"}
@@ -430,9 +438,7 @@ def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
         if not zero_executed:
             for out_key in ("stdout", "stderr", "output", "outputPreview"):
                 out_val = raw.get(out_key)
-                if isinstance(out_val, str) and out_val and (
-                    _ZERO_TESTS_OUTPUT_RE.search(out_val) or _DESELECTED_ONLY_RE.search(out_val)
-                ):
+                if isinstance(out_val, str) and out_val and _has_zero_tests_output(out_val):
                     zero_executed = True
                     break
         if zero_executed:

@@ -561,15 +561,18 @@ class TestEvidenceGates(unittest.TestCase):
             self.skipTest("pytest is not installed in this environment")
 
         with tempfile.TemporaryDirectory() as tmpdir:
+            import os
+
             sample = Path(tmpdir) / "test_sample.py"
             sample.write_text("def test_false():\n    assert False\n", encoding="utf-8")
+            env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
 
             py_compile_argv = [sys.executable, "-m", "py_compile", str(sample)]
-            r_compile = subprocess.run(py_compile_argv, capture_output=True, text=True, check=False)
+            r_compile = subprocess.run(py_compile_argv, cwd=tmpdir, env=env, capture_output=True, text=True, check=False)
             self.assertEqual(r_compile.returncode, 0)
 
             setup_plan_argv = [sys.executable, "-m", "pytest", "--setup-plan", "-q", str(sample)]
-            r_plan = subprocess.run(setup_plan_argv, capture_output=True, text=True, check=False)
+            r_plan = subprocess.run(setup_plan_argv, cwd=tmpdir, env=env, capture_output=True, text=True, check=False)
             self.assertEqual(r_plan.returncode, 0)
 
             ev_plan = evaluate_artifact_evidence(
@@ -589,7 +592,7 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertFalse(ev_plan["gate"]["passed"])
 
             pytest_argv = [sys.executable, "-m", "pytest", "-q", str(sample)]
-            r_pytest = subprocess.run(pytest_argv, capture_output=True, text=True, check=False)
+            r_pytest = subprocess.run(pytest_argv, cwd=tmpdir, env=env, capture_output=True, text=True, check=False)
             self.assertEqual(r_pytest.returncode, 1)
 
             ev_real = evaluate_artifact_evidence(
