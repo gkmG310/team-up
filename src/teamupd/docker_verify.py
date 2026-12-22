@@ -38,6 +38,8 @@ from .env_sync import windows_no_window_kwargs
 
 REMOTE_ISOLATED_VERIFY_ROLES = frozenset(("geminiweb",))
 DEFAULT_DOCKER_VERIFY_IMAGE = "python:3.12-slim"
+DEFAULT_DOCKER_NODE_VERIFY_IMAGE = "node:22-slim"
+_NODE_CONTAINER_EXES = frozenset(("node", "npm", "pnpm", "yarn", "npx", "tsc", "vite", "vitest", "jest"))
 DEFAULT_DOCKER_VERIFY_CONCURRENCY = 4
 _DOCKER_VERIFY_SEMAPHORE = threading.BoundedSemaphore(DEFAULT_DOCKER_VERIFY_CONCURRENCY)
 
@@ -156,6 +158,30 @@ def configured_docker_verify_image() -> str:
     if not _IMAGE_RE.fullmatch(raw) or ".." in raw:
         raise ValueError(f"invalid TEAMUP_DOCKER_VERIFY_IMAGE: {raw!r}")
     return raw
+
+
+def configured_docker_node_verify_image() -> str:
+    """Return the validated Docker Node sandbox image configured via env or default."""
+    raw = str(os.environ.get("TEAMUP_DOCKER_NODE_VERIFY_IMAGE") or DEFAULT_DOCKER_NODE_VERIFY_IMAGE).strip()
+    if not _IMAGE_RE.fullmatch(raw) or ".." in raw:
+        raise ValueError(f"invalid TEAMUP_DOCKER_NODE_VERIFY_IMAGE: {raw!r}")
+    return raw
+
+
+def select_docker_verify_image(container_exe: str, *, explicit_image: str | None = None) -> str:
+    """Select the validated Docker sandbox image for `container_exe`."""
+    if explicit_image is not None:
+        raw = str(explicit_image).strip()
+        if not _IMAGE_RE.fullmatch(raw) or ".." in raw:
+            raise ValueError(f"invalid docker verify image: {raw!r}")
+        return raw
+    if container_exe in _NODE_CONTAINER_EXES:
+        if str(os.environ.get("TEAMUP_DOCKER_NODE_VERIFY_IMAGE") or "").strip():
+            return configured_docker_node_verify_image()
+        if str(os.environ.get("TEAMUP_DOCKER_VERIFY_IMAGE") or "").strip():
+            return configured_docker_verify_image()
+        return DEFAULT_DOCKER_NODE_VERIFY_IMAGE
+    return configured_docker_verify_image()
 
 
 def _minimal_host_docker_env() -> dict[str, str]:
@@ -1093,52 +1119,27 @@ def run_isolated_docker_verification(
                 total_count=len(commands),
                 reason_code="task_cancelled",
             )
-        rem_probe: float | None = None
-        if deadline is not None:
-            rem_probe = deadline - time.monotonic()
-            if rem_probe <= 0.0:
-                return VerifyResult(
-                    ok=False,
-                    passed_count=0,
-                    total_count=len(commands),
-                    reason_code="verify_hook_timeout",
-                    prelaunch_unavailable=(passed == 0),
-                    failure={
-                        "checkName": "isolated-docker-preflight",
-                        "exitCode": None,
-                        "outputPreview": "verification total timeout budget exceeded",
-                    },
+        required_images: list[str | None] = []
+        try:
+            for idx, raw in enumerate(commands):
+                try:
+                    _, argv, _, _ = parse_verify_command(raw, idx=idx, timeout_default=timeout_default)
+                except ValueError:
+                    continue
+                exe_base = argv[0].strip().lower()
+                container_exe = _CONTAINER_EXE_MAP.get(exe_base)
+                if not container_exe:
+                    continue
+                req_img = select_docker_verify_image(container_exe, explicit_image=image)
+                if req_img not in required_images:
+                    required_images.append(req_img)
+            if not required_images:
+                required_images.append(
+                    select_docker_verify_image("", explicit_image=image)
+                    if image is not None
+                    else configured_docker_verify_image()
                 )
-            probe = probe_docker_verify_runtime(image, timeout=min(5.0, rem_probe), deadline=deadline)
-        else:
-            probe = probe_docker_verify_runtime(image)
-        if cancel_check and cancel_check():
-            return VerifyResult(
-                ok=False,
-                passed_count=0,
-                total_count=len(commands),
-                reason_code="task_cancelled",
-            )
-        if not probe["ok"]:
-            if (
-                deadline is not None
-                and rem_probe is not None
-                and rem_probe < 5.0
-                and bool(probe.get("timedOut"))
-                and (deadline - time.monotonic()) <= 0.0
-            ):
-                return VerifyResult(
-                    ok=False,
-                    passed_count=0,
-                    total_count=len(commands),
-                    reason_code="verify_hook_timeout",
-                    prelaunch_unavailable=(passed == 0),
-                    failure={
-                        "checkName": "isolated-docker-preflight",
-                        "exitCode": None,
-                        "outputPreview": "verification total timeout budget exceeded during docker preflight",
-                    },
-                )
+        except ValueError as exc:
             return VerifyResult(
                 ok=False,
                 passed_count=0,
@@ -1147,12 +1148,82 @@ def run_isolated_docker_verification(
                 failure={
                     "checkName": "isolated-docker-preflight",
                     "exitCode": -1,
-                    "outputPreview": redact_secrets_only(f"isolated docker verify unavailable: {probe['reason']}")[:1200],
+                    "outputPreview": redact_secrets_only(f"isolated docker verify unavailable: {exc}")[:1200],
                 },
             )
 
-        docker_exe = str(probe["dockerExe"])
-        eff_image = str(probe["image"])
+        image_to_probe: dict[str, dict[str, Any]] = {}
+        docker_exe = ""
+        for req_img in required_images:
+            if cancel_check and cancel_check():
+                return VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=len(commands),
+                    reason_code="task_cancelled",
+                )
+            rem_probe: float | None = None
+            if deadline is not None:
+                rem_probe = deadline - time.monotonic()
+                if rem_probe <= 0.0:
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=0,
+                        total_count=len(commands),
+                        reason_code="verify_hook_timeout",
+                        prelaunch_unavailable=(passed == 0),
+                        failure={
+                            "checkName": "isolated-docker-preflight",
+                            "exitCode": None,
+                            "outputPreview": "verification total timeout budget exceeded",
+                        },
+                    )
+                probe = probe_docker_verify_runtime(req_img, timeout=min(5.0, rem_probe), deadline=deadline)
+            else:
+                probe = probe_docker_verify_runtime(req_img)
+            if cancel_check and cancel_check():
+                return VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=len(commands),
+                    reason_code="task_cancelled",
+                )
+            if not probe["ok"]:
+                if (
+                    deadline is not None
+                    and rem_probe is not None
+                    and rem_probe < 5.0
+                    and bool(probe.get("timedOut"))
+                    and (deadline - time.monotonic()) <= 0.0
+                ):
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=0,
+                        total_count=len(commands),
+                        reason_code="verify_hook_timeout",
+                        prelaunch_unavailable=(passed == 0),
+                        failure={
+                            "checkName": "isolated-docker-preflight",
+                            "exitCode": None,
+                            "outputPreview": "verification total timeout budget exceeded during docker preflight",
+                        },
+                    )
+                return VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=len(commands),
+                    reason_code="isolated_verify_unavailable",
+                    failure={
+                        "checkName": "isolated-docker-preflight",
+                        "exitCode": -1,
+                        "outputPreview": redact_secrets_only(f"isolated docker verify unavailable: {probe['reason']}")[:1200],
+                    },
+                )
+            if req_img is not None:
+                image_to_probe[req_img] = probe
+            if not docker_exe:
+                docker_exe = str(probe["dockerExe"])
+
         host_env = _minimal_host_docker_env()
 
         if cancel_check and cancel_check():
@@ -1345,6 +1416,9 @@ def run_isolated_docker_verification(
             run_token = uuid.uuid4().hex
             container_name = f"teamup-verify-{run_token[:16]}"
             cidfile_path = meta_root / f"{container_name}.cid"
+            cmd_image = select_docker_verify_image(container_exe, explicit_image=image)
+            cmd_probe = image_to_probe.get(cmd_image)
+            eff_cmd_image = str(cmd_probe["image"]) if cmd_probe and cmd_probe.get("image") else cmd_image
             docker_argv = [
                 docker_exe, "run",
                 "--rm",
@@ -1376,7 +1450,7 @@ def run_isolated_docker_verification(
                 "-e", "FORCE_COLOR=0",
                 "-e", "PYTEST_ADDOPTS=-p no:xonsh -p no:cacheprovider",
                 "-e", f"PYTHONPATH={container_pythonpath}",
-                eff_image,
+                eff_cmd_image,
                 container_exe,
                 *argv[1:],
             ]
