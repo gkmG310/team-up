@@ -6,11 +6,15 @@ strictly read-only without exposing credentials or mutating host defaults.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
+import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -24,6 +28,7 @@ import threading
 import time
 import tomllib
 from typing import Any
+import zlib
 
 from . import cc_switch_engine
 from .ops_engine import ALL_HOSTS, EXTENDED_HOSTS, _redact_text
@@ -394,6 +399,22 @@ def _clean_agy_label(raw: object) -> str:
         return ""
     text = text.strip()
     if not text or _redact_text(raw) != raw or _redact_text(text) != text:
+        return ""
+    if len(text) > _AGY_LABEL_MAX:
+        text = text[:_AGY_LABEL_MAX].strip()
+    return text
+
+
+def _clean_catalog_display_name(raw: object) -> str:
+    """Sanitize a catalog display name: printable strings only, no ANSI/control chars or secrets, max 80 chars."""
+    if not isinstance(raw, str):
+        return ""
+    if _AGY_ANSI_RE.search(raw) or _AGY_CONTROL_RE.search(raw):
+        return ""
+    text = raw.strip()
+    if not text or not text.isprintable():
+        return ""
+    if _redact_text(raw) != raw or _redact_text(text) != text:
         return ""
     if len(text) > _AGY_LABEL_MAX:
         text = text[:_AGY_LABEL_MAX].strip()
@@ -872,6 +893,10 @@ def _probe_codex(
     default_effort = None
     for entry in avail:
         item = metadata.get(entry["id"], {})
+        if entry["displayName"] == UNKNOWN_DISPLAY_NAME and isinstance(item, Mapping):
+            clean_name = _clean_catalog_display_name(item.get("display_name"))
+            if clean_name:
+                entry["displayName"] = clean_name
         efforts = _supported_efforts(item.get("supported_reasoning_levels"), _CODEX_EFFORTS)
         if efforts:
             entry["supportedEfforts"] = efforts
@@ -882,10 +907,16 @@ def _probe_codex(
                 entry["defaultEffort"] = value
                 if entry["id"] == default_model:
                     default_effort = value
+    default_entry = _model_entry(avail, default_model) if default_model else {}
+    default_display = (
+        default_entry.get("displayName")
+        if default_entry
+        else (display_name_for_model(default_model) if default_model else None)
+    )
     return {
         "defaultModel": default_model,
         "defaultEffort": default_effort,
-        "defaultDisplayName": display_name_for_model(default_model) if default_model else None,
+        "defaultDisplayName": default_display,
         "availableModels": avail,
         "supportsCliOverride": True,
         "cliFlag": ROLE_CLI_FLAGS["codex"],
@@ -894,7 +925,33 @@ def _probe_codex(
     }
 
 
-def _opencode_catalog_reasoning(home: Path, provider_ids: set[str]) -> dict[str, Mapping[str, Any]]:
+_OPENCODE_CATALOG_KEY_RE = re.compile(r"models-dev:v([0-9]+):catalog")
+_OPENCODE_CATALOG_MAX_BLOB = 24 * 1024 * 1024
+_OPENCODE_CATALOG_MAX_UNCOMPRESSED = 48 * 1024 * 1024
+_OPENCODE_CATALOG_MAX_MODELS = 256
+
+
+def _normalize_opencode_catalog_models(raw_models: object) -> dict[str, Mapping[str, Any]]:
+    out: dict[str, Mapping[str, Any]] = {}
+    if isinstance(raw_models, Mapping):
+        for key, detail in raw_models.items():
+            if not isinstance(detail, Mapping):
+                continue
+            cand = detail.get("id") if isinstance(detail.get("id"), str) else key
+            bare_id = _valid_model_id(cand)
+            if bare_id and bare_id not in out:
+                out[bare_id] = detail
+    elif isinstance(raw_models, list):
+        for detail in raw_models:
+            if not isinstance(detail, Mapping):
+                continue
+            bare_id = _valid_model_id(detail.get("id"))
+            if bare_id and bare_id not in out:
+                out[bare_id] = detail
+    return out
+
+
+def _opencode_catalog_reasoning(home: Path, provider_ids: set[str]) -> dict[str, dict[str, Mapping[str, Any]]]:
     path = home / ".local" / "share" / "opencode" / "opencode.db"
     if not provider_ids:
         return {}
@@ -903,26 +960,105 @@ def _opencode_catalog_reasoning(home: Path, provider_ids: set[str]) -> dict[str,
             cc_switch_engine._assert_no_reparse_ancestors(path.with_name(path.name + suffix))
         with cc_switch_engine._provider_database(path, readonly=True) as conn:
             conn.execute("PRAGMA query_only=ON")
-            row = conn.execute(
-                "SELECT value FROM kv WHERE key=? AND length(CAST(value AS BLOB)) <= ?",
-                ("models-dev:v4:catalog", 24 * 1024 * 1024),
-            ).fetchone()
-        if row is None or not isinstance(row[0], (str, bytes)):
+            rows = conn.execute(
+                "SELECT key, value FROM kv WHERE key LIKE 'models-dev:v%:catalog' AND length(CAST(value AS BLOB)) <= ?",
+                (_OPENCODE_CATALOG_MAX_BLOB,),
+            ).fetchall()
+        best_ver = -1
+        best_val: str | bytes | None = None
+        for row_key, row_val in rows:
+            if not isinstance(row_key, str) or not isinstance(row_val, (str, bytes)):
+                continue
+            match = _OPENCODE_CATALOG_KEY_RE.fullmatch(row_key)
+            if not match:
+                continue
+            ver = int(match.group(1))
+            if ver > best_ver:
+                best_ver = ver
+                best_val = row_val
+        if best_val is None:
             return {}
-        catalog = json.loads(row[0])
-        body = catalog.get("body") if isinstance(catalog, Mapping) else None
-        catalog = json.loads(body) if isinstance(body, str) else body
-    except (OSError, sqlite3.Error, ValueError, RecursionError):
+        raw_payload = json.loads(best_val)
+        if not isinstance(raw_payload, Mapping):
+            return {}
+        catalog: Any = None
+        if "base" in raw_payload:
+            raw_b64 = raw_payload.get("base")
+            if not isinstance(raw_b64, str):
+                return {}
+            gz_bytes = base64.b64decode(raw_b64, validate=True)
+            max_bytes = _OPENCODE_CATALOG_MAX_UNCOMPRESSED
+            with gzip.GzipFile(fileobj=io.BytesIO(gz_bytes)) as gz:
+                decompressed = gz.read(max_bytes + 1)
+            if len(decompressed) > max_bytes:
+                return {}
+            catalog = json.loads(decompressed.decode("utf-8"))
+        elif "body" in raw_payload:
+            body = raw_payload.get("body")
+            catalog = json.loads(body) if isinstance(body, str) else body
+    except (OSError, EOFError, ValueError, binascii.Error, zlib.error, sqlite3.Error, RecursionError, TypeError):
         return {}
-    if not isinstance(catalog, Mapping):
-        return {}
-    result = {}
-    for provider_id in provider_ids:
-        provider = catalog.get(provider_id)
-        models = provider.get("models") if isinstance(provider, Mapping) else None
-        if isinstance(models, Mapping):
-            result[provider_id] = models
+
+    result: dict[str, dict[str, Mapping[str, Any]]] = {}
+    if isinstance(catalog, Mapping):
+        for provider_id in provider_ids:
+            provider = catalog.get(provider_id)
+            if not isinstance(provider, Mapping):
+                continue
+            models = _normalize_opencode_catalog_models(provider.get("models"))
+            if models:
+                result[provider_id] = models
+    elif isinstance(catalog, list):
+        for item in catalog:
+            if not isinstance(item, Mapping):
+                continue
+            info = item.get("info")
+            pid = info.get("id") if isinstance(info, Mapping) else item.get("id")
+            if not isinstance(pid, str) or pid not in provider_ids or pid in result:
+                continue
+            models = _normalize_opencode_catalog_models(item.get("models"))
+            if models:
+                result[pid] = models
     return result
+
+
+def _extract_opencode_variants(detail: Mapping[str, Any]) -> tuple[list[str], str | None]:
+    variants = detail.get("variants")
+    efforts: list[str] = []
+    default: str | None = None
+    if isinstance(variants, Mapping):
+        active = {
+            name: value for name, value in variants.items()
+            if isinstance(value, Mapping) and value.get("disabled") is not True
+        }
+        efforts = _supported_efforts(active)
+        for name, value in active.items():
+            if value.get("default") is True and name in efforts:
+                default = name
+                break
+    elif isinstance(variants, list):
+        active_items = [
+            item for item in variants
+            if isinstance(item, Mapping) and item.get("disabled") is not True
+        ]
+        efforts = _supported_efforts([item.get("id") for item in active_items])
+        for item in active_items:
+            if item.get("default") is True and item.get("id") in efforts:
+                default = item["id"]
+                break
+    if default is None and efforts:
+        raw_dv = detail.get("defaultVariant") or detail.get("default_variant")
+        if isinstance(raw_dv, str) and raw_dv in efforts:
+            default = raw_dv
+        else:
+            caps = detail.get("capabilities")
+            reasoning = caps.get("reasoning") if isinstance(caps, Mapping) else None
+            raw_def = reasoning.get("default") if isinstance(reasoning, Mapping) else None
+            if isinstance(raw_def, Mapping) and raw_def.get("type") == "effort" and raw_def.get("value") in efforts:
+                default = raw_def["value"]
+            elif isinstance(raw_def, str) and raw_def in efforts:
+                default = raw_def
+    return efforts, default
 
 
 def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) -> dict[str, Any]:
@@ -935,6 +1071,7 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
     sources: list[str] = []
     quota_service = ""
     metadata: dict[str, Mapping[str, Any]] = {}
+    active_prefix: str | None = None
 
     if data is not None:
         sources.append("host_config")
@@ -951,6 +1088,7 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
                 or (enabled is not None and (not isinstance(enabled, list) or prefix not in enabled))):
             candidates, default_model = [], None
         else:
+            active_prefix = prefix
             providers = data.get("provider", data.get("providers"))
             active_settings = None
             if isinstance(providers, Mapping):
@@ -993,6 +1131,38 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
                 else:
                     candidates.append(raw_mid)
 
+    catalog: dict[str, dict[str, Mapping[str, Any]]] = {}
+    catalog_used = False
+    if active_prefix:
+        catalog = _opencode_catalog_reasoning(home, {active_prefix})
+        provider_models = catalog.get(active_prefix, {})
+        discovered: list[tuple[float, str]] = []
+        for bare_id, detail in provider_models.items():
+            if not isinstance(detail, Mapping):
+                continue
+            status = str(detail.get("status") or "").strip().lower()
+            if status in ("deprecated", "retired", "disabled") or detail.get("enabled") is False:
+                continue
+            raw_type = detail.get("type")
+            if raw_type is not None and str(raw_type).strip() and str(raw_type).strip().lower() != "chat":
+                continue
+            caps = detail.get("capabilities")
+            if isinstance(caps, Mapping) and caps.get("tools") is False:
+                continue
+            time_obj = detail.get("time")
+            raw_rel = time_obj.get("released") if isinstance(time_obj, Mapping) else None
+            released = float(raw_rel) if isinstance(raw_rel, (int, float)) and not isinstance(raw_rel, bool) else 0.0
+            discovered.append((-released, bare_id))
+        discovered.sort()
+        existing = set(candidates)
+        for _, bare_id in discovered[:_OPENCODE_CATALOG_MAX_MODELS]:
+            full_id = f"{active_prefix}/{bare_id}"
+            if _valid_model_id(full_id):
+                candidates.append(full_id)
+                if full_id not in existing:
+                    existing.add(full_id)
+                    catalog_used = True
+
     if default_model:
         candidates = [default_model] + candidates
     avail = _dedup_models(candidates)
@@ -1004,47 +1174,58 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
         if ("variants" not in detail and detail.get("reasoning") is not False
                 and not (isinstance(reasoning, Mapping) and reasoning.get("supported") is False)):
             fallback_ids.add(entry["id"])
-    providers = {model.split("/", 1)[0] for model in fallback_ids if "/" in model}
-    catalog = _opencode_catalog_reasoning(home, providers)
-    catalog_used = False
+    extra_providers = {model.split("/", 1)[0] for model in fallback_ids if "/" in model} - set(catalog.keys())
+    if extra_providers:
+        catalog.update(_opencode_catalog_reasoning(home, extra_providers))
     for entry in avail:
         model = entry["id"]
         detail = metadata.get(model, {})
-        efforts = []
-        default = None
+        provider_id, slash, bare_id = model.partition("/")
+        model_info = catalog.get(provider_id, {}).get(bare_id) if slash else None
+        if entry["displayName"] == UNKNOWN_DISPLAY_NAME:
+            meta_name = _clean_catalog_display_name(detail.get("name")) if isinstance(detail, Mapping) else ""
+            if meta_name:
+                entry["displayName"] = meta_name
+            elif isinstance(model_info, Mapping):
+                cat_name = _clean_catalog_display_name(model_info.get("name"))
+                if cat_name:
+                    entry["displayName"] = cat_name
+                    catalog_used = True
+        efforts: list[str] = []
+        default_effort: str | None = None
         if "variants" in detail:
-            variants = detail["variants"]
-            if isinstance(variants, Mapping):
-                efforts = _supported_efforts({
-                    name: value for name, value in variants.items()
-                    if isinstance(value, Mapping) and value.get("disabled") is not True
-                })
-            elif isinstance(variants, list):
-                efforts = _supported_efforts([
-                    item.get("id") for item in variants
-                    if isinstance(item, Mapping) and item.get("disabled") is not True
-                ])
-        elif model in fallback_ids:
-            provider_id, slash, bare_id = model.partition("/")
-            model_info = catalog.get(provider_id, {}).get(bare_id) if slash else None
-            caps = model_info.get("capabilities") if isinstance(model_info, Mapping) else None
-            reasoning = caps.get("reasoning") if isinstance(caps, Mapping) else None
-            if isinstance(reasoning, Mapping) and reasoning.get("supported") is not False:
-                raw_efforts = reasoning.get("effort")
-                if isinstance(raw_efforts, list):
-                    efforts = _supported_efforts([level for level in raw_efforts if isinstance(level, str)])
-                default = reasoning.get("default")
-                catalog_used |= bool(efforts)
+            efforts, default_effort = _extract_opencode_variants(detail)
+        elif model in fallback_ids and isinstance(model_info, Mapping):
+            if "variants" in model_info:
+                efforts, default_effort = _extract_opencode_variants(model_info)
+            if not efforts:
+                caps = model_info.get("capabilities")
+                reasoning = caps.get("reasoning") if isinstance(caps, Mapping) else None
+                if isinstance(reasoning, Mapping) and reasoning.get("supported") is not False:
+                    raw_efforts = reasoning.get("effort")
+                    if isinstance(raw_efforts, list):
+                        efforts = _supported_efforts([level for level in raw_efforts if isinstance(level, str)])
+                    raw_def = reasoning.get("default")
+                    if isinstance(raw_def, Mapping) and raw_def.get("type") == "effort" and raw_def.get("value") in efforts:
+                        default_effort = raw_def["value"]
+                    elif isinstance(raw_def, str) and raw_def in efforts:
+                        default_effort = raw_def
+            catalog_used |= bool(efforts)
         if efforts:
             entry["supportedEfforts"] = efforts
-            if (isinstance(default, Mapping) and default.get("type") == "effort"
-                    and default.get("value") in efforts):
-                entry["defaultEffort"] = default["value"]
+            if default_effort in efforts:
+                entry["defaultEffort"] = default_effort
     if catalog_used:
         sources.append("opencode_catalog")
+    default_entry = _model_entry(avail, default_model) if default_model else {}
+    default_display = (
+        default_entry.get("displayName")
+        if default_entry
+        else (display_name_for_model(default_model) if default_model else None)
+    )
     return {
         "defaultModel": default_model,
-        "defaultDisplayName": display_name_for_model(default_model) if default_model else None,
+        "defaultDisplayName": default_display,
         "availableModels": avail,
         "supportsCliOverride": True,
         "cliFlag": ROLE_CLI_FLAGS["opencode"],
@@ -1615,6 +1796,9 @@ def _probe_zcode(profile: Path, pin: object = None, *, local_direct: bool = Fals
 _CODEBUDDY_HELP_MODELS_RE = re.compile(r"Currently supported\s*:\s*\(([^)]+)\)", re.IGNORECASE)
 _CODEBUDDY_META_MAX = 120
 _CODEBUDDY_HELP_OUTPUT_LIMIT = 64 * 1024
+_CODEBUDDY_HELP_CACHE_LOCK = threading.Lock()
+_CODEBUDDY_HELP_CACHE: tuple[tuple[str, ...], float, dict[str, Any]] | None = None
+_CODEBUDDY_HELP_CACHE_TTL = 300.0
 
 
 def _clean_codebuddy_meta_str(raw: object) -> str:
@@ -1813,6 +1997,33 @@ def _probe_codebuddy(
     }
 
 
+def _probe_codebuddy_host_fallback(home: Path) -> dict[str, Any] | None:
+    """Thread-safe cached `codebuddy --help` fallback for real host probes (300s TTL)."""
+    global _CODEBUDDY_HELP_CACHE
+    if _is_truthy_env_flag("TEAMUP_SANDBOX") or _is_truthy_env_flag("TEAMUP_SKIP_CLI_VERSION_PROBE"):
+        return None
+    found = shutil.which("codebuddy") or shutil.which("codebuddy.exe")
+    if not found:
+        return None
+    safe_exe = _is_safe_codebuddy_probe_exe(found)
+    if safe_exe is None:
+        return None
+    try:
+        st = safe_exe.stat()
+    except OSError:
+        return None
+    identity = (str(home), str(safe_exe.resolve()), str(st.st_mtime_ns), str(st.st_size))
+    now = time.monotonic()
+    with _CODEBUDDY_HELP_CACHE_LOCK:
+        cached = _CODEBUDDY_HELP_CACHE
+        if cached is not None and cached[0] == identity and cached[1] > now:
+            return deepcopy(cached[2])
+    result = _probe_codebuddy(home, exe_path=str(safe_exe), run_subprocess=True)
+    with _CODEBUDDY_HELP_CACHE_LOCK:
+        _CODEBUDDY_HELP_CACHE = (identity, time.monotonic() + _CODEBUDDY_HELP_CACHE_TTL, deepcopy(result))
+    return result
+
+
 def probe_host_models(
     home_dir: Path | str | None = None,
     cc_switch_dir: Path | str | None = None,
@@ -1845,6 +2056,11 @@ def probe_host_models(
         db_provs[role] = active if len(active) == 1 else []
 
     pins = _registered_desktop_pins(Path(public_dir) if public_dir is not None else None)
+    codebuddy_probe = _probe_codebuddy(home)
+    if home_dir is None and not codebuddy_probe.get("availableModels"):
+        fallback_cb = _probe_codebuddy_host_fallback(home)
+        if fallback_cb is not None and fallback_cb.get("availableModels"):
+            codebuddy_probe = fallback_cb
     roles: dict[str, dict[str, Any]] = {
         "codex": _probe_codex(home, db_provs.get("codex", []), db_err, cockpit_dir=eff_cockpit),
         "opencode": _probe_opencode(home, db_provs.get("opencode", []), db_err),
@@ -1852,7 +2068,7 @@ def probe_host_models(
         "dsh": _probe_dsh_headless(home) or _probe_db_backed_role(
             "dsh", db_provs.get("dsh", []), db_err, supports_cli_override=True),
         "antigravity": _probe_antigravity(home, pins.get("antigravity")),
-        "codebuddy": _probe_codebuddy(home),
+        "codebuddy": codebuddy_probe,
         "kimiwork": _probe_db_backed_role(
             "kimiwork", db_provs.get("kimiwork", []), db_err, supports_cli_override=False
         ),
