@@ -677,7 +677,16 @@ class LifecycleAuthAndHttpTests(unittest.TestCase):
             mcp = card["hosts"]["kimiwork"]["mcp"]
             self.assertEqual(
                 set(mcp),
-                {"mcpConnected", "activeWatchers", "activeLeases", "lastSeenAt"},
+                {
+                    "mcpConnected",
+                    "activeWatchers",
+                    "activeLeases",
+                    "lastSeenAt",
+                    "maxConcurrency",
+                    "perProjectConcurrency",
+                    "maxActiveProjects",
+                    "activeProjects",
+                },
             )
             self.assertFalse(mcp["mcpConnected"])
             self.assertEqual(mcp["activeWatchers"], 0)

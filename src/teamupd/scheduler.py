@@ -37,8 +37,8 @@ from .advisor import (
 from .cli_versions import evaluate_cli_version
 from .context_budget import summarize_handoff_context
 from .diagnostics import DiagnosticsTracker
-from .docker_verify import REMOTE_ISOLATED_VERIFY_ROLES
-from .mcp_bridge import pull_worker_roles
+from .docker_verify import REMOTE_ISOLATED_VERIFY_ROLES, capture_checkout_pin
+from .mcp_bridge import _fingerprint_scoped_worktree, pull_worker_roles
 from .quota_bridge import QuotaAndModelBridge
 from .review_committee import run_review_committee, select_review_roles, should_auto_review_turbo
 from .runtime import RuntimeAdapter, WorktreeHandle, _run_git, _strip_dot_slash, safe_remove_tree_no_follow
@@ -2305,6 +2305,12 @@ class DispatchScheduler:
                         except Exception:
                             pass
                     return
+                bind_isolated = bool(
+                    job.get("isolatedVerifyRequired") and job.get("verifyCommands")
+                    and getattr(self.runtime, "name", "") == "local_worktree"
+                )
+                if bind_isolated:
+                    handle.checkout_pin = capture_checkout_pin(handle.worktree_dir, handle.effective_base or base_commit)
                 repo_map_file: Path | None = None
                 repo_map_text = ""
                 if hasattr(self.runtime, "build_repo_map_text"):
@@ -2353,6 +2359,7 @@ class DispatchScheduler:
                     rework_parts.append(fmt_handoff)
             rework_feedback = "\n\n".join(rework_parts)
             last_verify = None
+            verified_commit: dict[str, Any] = {}
             salvaged = False
             salvage_origin_rc = ""
             salvage_origin_exit: int | None = None
@@ -2534,6 +2541,29 @@ class DispatchScheduler:
                                 },
                             )
                         v_kwargs["isolated"] = True
+                        if bind_isolated:
+                            from .runtime import VerifyResult
+
+                            verified_commit.clear()
+                            scope = self.runtime.check_scoped_changes(handle, job["paths"])
+                            if not scope.ok:
+                                return VerifyResult(ok=False, reason_code=scope.reason_code)
+                            snapshots: dict[str, str] = {}
+                            blobs: dict[str, set[str]] = {}
+                            modes: dict[str, str] = {}
+                            base = handle.effective_base or handle.base_commit
+                            if not base or handle.checkout_pin is None:
+                                return VerifyResult(ok=False, reason_code="isolated_verify_unavailable")
+                            try:
+                                _fingerprint_scoped_worktree(
+                                    str(handle.worktree_dir), scope.changed_paths, linked_mounts=handle.linked_mounts,
+                                    blob_hashes_out=blobs, snapshot_hashes_out=snapshots, modes_out=modes,
+                                    from_git_candidates=True, eff_base=base,
+                                )
+                            except StoreError:
+                                return VerifyResult(ok=False, reason_code="isolated_verify_unavailable")
+                            v_kwargs.update(expected_git_base=base, expected_snapshot_files=snapshots)
+                            verified_commit.update(expected_blob_hashes=blobs, expected_modes=modes)
                     try:
                         return self.runtime.run_verification(
                             handle,
@@ -2773,7 +2803,8 @@ class DispatchScheduler:
                             salvage_origin_rc = out_rc
                             salvage_origin_exit = outcome.exit_code
                             break
-                        # Preserve task_cancelled (or daemon shutdown interruption) and non-retryable verify_hook_config_invalid!
+                        # A definitive rejection of the isolated candidate takes
+                        # precedence over the initial worker exit that led to salvage.
                         fail_code = (
                             salvage_verify.reason_code
                             if salvage_verify.reason_code in (
@@ -2781,7 +2812,9 @@ class DispatchScheduler:
                                 "verify_hook_config_invalid",
                                 "isolated_verify_unavailable",
                                 "orphan_process_drain_unverified",
-                            )
+                            ) or (bind_isolated and salvage_verify.reason_code in (
+                                "mcp_verify_content_drift", "headless_write_scope_mismatch",
+                            ))
                             else (out_rc or "headless_timed_out")
                         )
                         if fail_code == "task_cancelled":
@@ -2792,6 +2825,11 @@ class DispatchScheduler:
                             self._capture_handoff(
                                 job, handle, reason_code=fail_code, verify_failure=salvage_verify.failure,
                             )
+                        failed_stats = self._build_stats(
+                            outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info,
+                        )
+                        if bind_isolated and fail_code != out_rc:
+                            failed_stats.update(salvageReasonCode=out_rc, salvageExitCode=outcome.exit_code)
                         self._finish_dispatch(
                             dispatch_id,
                             passed=False,
@@ -2801,7 +2839,7 @@ class DispatchScheduler:
                             actual_model=outcome.actual_model,
                             summary=self._best_summary(outcome),
                             verify_failure=salvage_verify.failure,
-                            stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                            stats=failed_stats,
                         )
                         return
 
@@ -3162,7 +3200,10 @@ class DispatchScheduler:
                     stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
                 )
                 return
-            diff_res = self.runtime.commit_scoped_changes(handle, job["paths"], commit_msg)
+            if bind_isolated and (not verified_commit or not last_verify or not last_verify.ok):
+                self._finish_dispatch(dispatch_id, passed=False, reason_code="isolated_verify_unavailable")
+                return
+            diff_res = self.runtime.commit_scoped_changes(handle, job["paths"], commit_msg, **verified_commit)
             keep_worktree_mounts_detached = True
             if self._is_dispatch_fenced(dispatch_id, cancel_ev):
                 stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"

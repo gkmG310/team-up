@@ -12,6 +12,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -66,6 +67,7 @@ REMOTE_POLICY_EXCLUDE_ROLE_REASONS = frozenset((
     "symlink_path_denied",
     "binary_file_denied",
 ))
+_WORKTREE_RETAINED_REASON_CODES = frozenset(("mcp_verify_mount_restore_failed",))
 MAX_INFRA_RETRIES = 3
 
 REASON_ZH: dict[str, str] = {
@@ -3223,6 +3225,50 @@ class TeamUpStore(StoreTelemetryMixin):
             f"OR ({p}status = 'cancelled' AND ({p}pid IS NOT NULL OR {p}pgid IS NOT NULL)))"
         )
 
+    @staticmethod
+    def _normalize_wt_key(path_str: Any) -> str:
+        raw = str(path_str or "").strip()
+        if not raw:
+            return ""
+        if os.name == "nt" and raw.startswith("\\\\?\\"):
+            raw = raw[4:]
+        return os.path.normcase(os.path.normpath(raw))
+
+    def _collect_retained_worktree_sets(self, conn: sqlite3.Connection) -> tuple[set[tuple[str, str]], set[str]]:
+        """Collect cards/worktrees that must be retained on disk (e.g. failed mount restore) without faking drainHeld."""
+        codes = tuple(sorted(_WORKTREE_RETAINED_REASON_CODES))
+        if not codes:
+            return set(), set()
+        placeholders = ",".join("?" for _ in codes)
+        retained_cards: set[tuple[str, str]] = set()
+        retained_wts: set[str] = set()
+        disp_rows = conn.execute(
+            f"SELECT run_id, card_id, worktree_path FROM dispatches WHERE reason_code IN ({placeholders})",
+            codes,
+        ).fetchall()
+        for dr in disp_rows:
+            wt_raw = str(dr["worktree_path"] or "").strip()
+            if wt_raw:
+                retained_wts.add(wt_raw)
+                norm_wt = self._normalize_wt_key(wt_raw)
+                if norm_wt:
+                    retained_wts.add(norm_wt)
+            else:
+                retained_cards.add((str(dr["run_id"]), str(dr["card_id"])))
+        task_rows = conn.execute(
+            f"SELECT run_id, card_id, worktree_path FROM tasks WHERE reason_code IN ({placeholders})",
+            codes,
+        ).fetchall()
+        for tr in task_rows:
+            retained_cards.add((str(tr["run_id"]), str(tr["card_id"])))
+            wt_raw = str(tr["worktree_path"] or "").strip()
+            if wt_raw:
+                retained_wts.add(wt_raw)
+                norm_wt = self._normalize_wt_key(wt_raw)
+                if norm_wt:
+                    retained_wts.add(norm_wt)
+        return retained_cards, retained_wts
+
     def _collect_drain_held_sets(self, conn: sqlite3.Connection) -> tuple[set[tuple[str, str]], set[str]]:
         """Single shared source of truth for unverified drain holds across startup recovery and terminal pruning."""
         held_rows = conn.execute(
@@ -3645,14 +3691,26 @@ class TeamUpStore(StoreTelemetryMixin):
                     "AND (COALESCE(t.worktree_path, '') != '' OR COALESCE(d.worktree_path, '') != '')"
                 ).fetchall()
                 held_cards, held_wts = self._collect_drain_held_sets(conn)
+                retained_cards, retained_wts = self._collect_retained_worktree_sets(conn)
+            protected_cards = held_cards | retained_cards
+            protected_wts = set(held_wts) | set(retained_wts)
+            for wt_item in list(held_wts):
+                norm_wt = self._normalize_wt_key(wt_item)
+                if norm_wt:
+                    protected_wts.add(norm_wt)
             for tr in terminal_wt_rows:
                 tref = str(tr["task_ref"] or "")
                 if not tref or tref in cleared_task_refs:
                     continue
-                if (str(tr["run_id"]), str(tr["card_id"])) in held_cards:
+                if (str(tr["run_id"]), str(tr["card_id"])) in protected_cards:
                     continue
                 for wt_cand in (tr["task_wt"], tr["disp_wt"]):
-                    if wt_cand and str(wt_cand) not in held_wts and Path(str(wt_cand)).exists():
+                    if not wt_cand:
+                        continue
+                    wt_str = str(wt_cand)
+                    if wt_str in protected_wts or self._normalize_wt_key(wt_str) in protected_wts:
+                        continue
+                    if Path(wt_str).exists():
                         cleared_task_refs.append(tref)
                         break
             for tref in cleared_task_refs:
@@ -3692,6 +3750,14 @@ class TeamUpStore(StoreTelemetryMixin):
                 params,
             ).fetchall()
             held_cards, held_worktrees = self._collect_drain_held_sets(conn)
+            retained_cards, retained_worktrees = self._collect_retained_worktree_sets(conn)
+
+        protected_cards = held_cards | retained_cards
+        protected_worktrees = set(held_worktrees) | set(retained_worktrees)
+        for wt_item in list(held_worktrees):
+            norm_wt = self._normalize_wt_key(wt_item)
+            if norm_wt:
+                protected_worktrees.add(norm_wt)
 
         candidates: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
@@ -3703,7 +3769,12 @@ class TeamUpStore(StoreTelemetryMixin):
             ):
                 if not worktree_path:
                     continue
-                if card_key in held_cards or str(worktree_path) in held_worktrees:
+                wt_str = str(worktree_path)
+                if (
+                    card_key in protected_cards
+                    or wt_str in protected_worktrees
+                    or self._normalize_wt_key(wt_str) in protected_worktrees
+                ):
                     continue
                 if existing_only and not Path(str(worktree_path)).exists():
                     continue
