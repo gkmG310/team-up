@@ -927,6 +927,42 @@ class RemotePolicyRoutingTests(unittest.TestCase):
         assert j_codex is not None
         self.assertEqual(j_codex["role"], "codex")
 
+    def test_rework_without_rotation_preserves_manual_exclusion_alongside_policy_exclusion(self) -> None:
+        from teamupd.store import StoreError
+
+        run = self._create_run(eligible_roles=["codex", "geminiweb"], max_attempts=3)
+        run_id = str(run["runId"])
+        ref = str(run["taskRef"])
+        d = self.store.claim_next_dispatch(available_roles={"codex"})
+        assert d is not None
+        self.store.finish_dispatch(d["dispatchId"], passed=True, summary="ok", commit_sha="1" * 40)
+        conn = self.store._connect()
+        try:
+            conn.execute(
+                "UPDATE tasks SET excluded_roles_json = ?, policy_excluded_roles_json = ? "
+                "WHERE run_id = ? AND card_id = 'card-1'",
+                (json.dumps(["codex", "geminiweb"]), json.dumps(["geminiweb"]), run_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        rev = self.store.save_run_review_result(
+            ref,
+            {"summary": "Need fix", "findings": [{"severity": "blocker", "cardId": "card-1", "summary": "fix"}]},
+        )
+        with self.assertRaises(StoreError) as ctx:
+            self.store.rework_cards_from_review(
+                ref,
+                requested_card_ids=["card-1"],
+                expected_review_id=rev["reviewResult"]["reviewId"],
+                expected_review_fingerprint=rev["diffFingerprint"],
+                require_review_identity=True,
+                exclude_previous_role=False,
+            )
+        self.assertEqual(ctx.exception.code, "rework_no_eligible_roles")
+        row = self._read_task_row(run_id, "card-1")
+        self.assertEqual(set(json.loads(str(row["excluded_roles_json"]))), {"codex", "geminiweb"})
+
 
 if __name__ == "__main__":
     unittest.main()

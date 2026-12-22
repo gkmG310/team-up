@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 import re
+import shlex
 from typing import Any
 
 __all__ = [
@@ -82,18 +83,33 @@ _ZERO_TESTS_OUTPUT_RE = re.compile(
 _COLLECTION_OR_DESELECTED_RE = re.compile(
     r"(?i)\b\d+\s+tests?\s+collected\b|\bcollected\s+\d+\s+items?\b|\b\d+\s+deselected\b"
 )
-_POSITIVE_EXECUTED_SUMMARY_RE = re.compile(
-    r"(?i)\b[1-9]\d*\s+(?:passed|failed|error|errors|xpassed|xfailed|passing)\b"
-    r"|\bran\s+[1-9]\d*\s+tests?\b"
-    r"|\btest result:\s*ok\.\s*[1-9]\d*\s+passed\b"
+_FINAL_COLLECT_ONLY_LINE_RE = re.compile(
+    r"(?i)^=*\s*(?:\d+\s+tests?\s+collected(?:\s+in\s+[\d.]+s)?|collected\s+\d+\s+items?)\b.*$"
 )
+_POSITIVE_SUMMARY_LINE_RE = re.compile(
+    r"(?i)^(?:"
+    r"=*\s*(?:\d+\s+[a-z]+,\s*)*[1-9]\d*\s+(?:passed|failed|error|errors|xpassed|xfailed|passing)\b(?![^\]]*\])"
+    r"|ran\s+[1-9]\d*\s+tests?\b"
+    r"|test result:\s*ok\.\s*[1-9]\d*\s+passed\b"
+    r")"
+)
+_PYTEST_PROGRESS_LINE_RE = re.compile(r"^[.sFxXE]+\s*\[\s*\d+%\]$")
 
 
-def _has_zero_tests_output(text: str) -> bool:
+def _has_zero_tests_output(text: str, *, is_pytest: bool = False) -> bool:
     if _ZERO_TESTS_OUTPUT_RE.search(text):
         return True
-    if _COLLECTION_OR_DESELECTED_RE.search(text) and not _POSITIVE_EXECUTED_SUMMARY_RE.search(text):
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    if _FINAL_COLLECT_ONLY_LINE_RE.match(lines[-1]):
         return True
+    has_positive_summary = any(_POSITIVE_SUMMARY_LINE_RE.match(ln) for ln in lines)
+    if _COLLECTION_OR_DESELECTED_RE.search(text) and not has_positive_summary:
+        return True
+    if is_pytest and not has_positive_summary:
+        if not any(_PYTEST_PROGRESS_LINE_RE.match(ln) for ln in lines):
+            return True
     return False
 _INFO_ONLY_SUBCOMMANDS: frozenset[str] = frozenset({"help", "version", "rule", "linter", "info"})
 _VERSION_SHORT_V_EXES: frozenset[str] = frozenset(
@@ -158,6 +174,64 @@ def _validate_argv(argv: Any) -> list[str] | None:
     return out
 
 
+def _token_is_info_flag(tok: str) -> bool:
+    tok_low = tok.lower()
+    return (
+        tok in _INFO_ONLY_FLAGS
+        or tok_low in _INFO_ONLY_FLAGS
+        or any(tok_low.startswith(prefix) for prefix in _INFO_ONLY_FLAG_PREFIXES)
+    )
+
+
+def _addopts_has_info_flag(opt_val: str) -> bool:
+    cleaned = opt_val.strip().lstrip("=").strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned.lower().startswith("addopts="):
+        return False
+    raw_val = cleaned.split("=", 1)[1].strip()
+    if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("'", '"'):
+        raw_val = raw_val[1:-1].strip()
+    try:
+        sub_toks = shlex.split(raw_val, posix=True)
+    except ValueError:
+        sub_toks = raw_val.split()
+    return any(_token_is_info_flag(sub_tok.strip("'\"")) for sub_tok in sub_toks)
+
+
+def _is_pytest_argv(argv: Sequence[Any] | None) -> bool:
+    tokens = _validate_argv(argv)
+    if tokens is None:
+        return False
+    exe = _exe_stem(tokens[0])
+    rest = tokens[1:]
+    if exe in ("uv", "poetry") and rest and rest[0].lower() == "run":
+        sub = rest[1:]
+        while sub and sub[0].startswith("-"):
+            sub = sub[1:]
+        return _is_pytest_argv(sub)
+    if exe in ("npx", "uvx"):
+        sub = list(rest)
+        while sub and sub[0].startswith("-"):
+            sub = sub[1:]
+        return _is_pytest_argv(sub)
+    if exe == "pytest":
+        return True
+    if _PYTHON_EXE_RE.match(exe):
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "-m" and idx + 1 < len(rest):
+                return rest[idx + 1].strip().lower().split(".", 1)[0] == "pytest"
+            if tok in ("-c", "-"):
+                return False
+            if tok.startswith("-"):
+                idx += 2 if (tok in ("-W", "-X") and idx + 1 < len(rest)) else 1
+                continue
+            break
+    return False
+
+
 def _is_non_executing_info_argv(exe: str, rest: Sequence[str]) -> bool:
     """Return True if argv only queries version/help info rather than executing a real check."""
     args_before_dd: list[str] = []
@@ -171,47 +245,19 @@ def _is_non_executing_info_argv(exe: str, rest: Sequence[str]) -> bool:
     while i < len(args_before_dd):
         tok = args_before_dd[i]
         tok_low = tok.lower()
-        if (
-            tok in _INFO_ONLY_FLAGS
-            or tok_low in _INFO_ONLY_FLAGS
-            or any(tok_low.startswith(prefix) for prefix in _INFO_ONLY_FLAG_PREFIXES)
-        ):
+        if _token_is_info_flag(tok):
             return True
         if tok_low in ("-o", "--override-ini") and i + 1 < len(args_before_dd):
-            opt_val = args_before_dd[i + 1].strip()
-            if opt_val.lower().startswith("addopts="):
-                for sub_tok in opt_val.split("=", 1)[1].split():
-                    sub_low = sub_tok.lower()
-                    if (
-                        sub_tok in _INFO_ONLY_FLAGS
-                        or sub_low in _INFO_ONLY_FLAGS
-                        or any(sub_low.startswith(prefix) for prefix in _INFO_ONLY_FLAG_PREFIXES)
-                    ):
-                        return True
+            if _addopts_has_info_flag(args_before_dd[i + 1]):
+                return True
             i += 2
             continue
         if tok_low.startswith("-o") and len(tok) > 2:
-            opt_val = tok[2:].strip()
-            if opt_val.lower().startswith("addopts="):
-                for sub_tok in opt_val.split("=", 1)[1].split():
-                    sub_low = sub_tok.lower()
-                    if (
-                        sub_tok in _INFO_ONLY_FLAGS
-                        or sub_low in _INFO_ONLY_FLAGS
-                        or any(sub_low.startswith(prefix) for prefix in _INFO_ONLY_FLAG_PREFIXES)
-                    ):
-                        return True
+            if _addopts_has_info_flag(tok[2:]):
+                return True
         if tok_low.startswith("--override-ini="):
-            opt_val = tok.split("=", 1)[1].strip()
-            if opt_val.lower().startswith("addopts="):
-                for sub_tok in opt_val.split("=", 1)[1].split():
-                    sub_low = sub_tok.lower()
-                    if (
-                        sub_tok in _INFO_ONLY_FLAGS
-                        or sub_low in _INFO_ONLY_FLAGS
-                        or any(sub_low.startswith(prefix) for prefix in _INFO_ONLY_FLAG_PREFIXES)
-                    ):
-                        return True
+            if _addopts_has_info_flag(tok.split("=", 1)[1]):
+                return True
         if tok == "-v" and exe in _VERSION_SHORT_V_EXES:
             return True
         if not first_pos and not tok.startswith("-"):
@@ -458,7 +504,9 @@ def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
                 for out_key in ("stdout", "stderr", "output", "outputPreview")
                 if isinstance((out_val := raw.get(out_key)), str) and out_val
             )
-            if combined_out and _has_zero_tests_output(combined_out):
+            if combined_out and _has_zero_tests_output(
+                combined_out, is_pytest=_is_pytest_argv(raw_argv)
+            ):
                 zero_executed = True
         if zero_executed:
             passed = False

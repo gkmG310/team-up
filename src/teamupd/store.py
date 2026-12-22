@@ -4395,16 +4395,13 @@ class TeamUpStore(StoreTelemetryMixin):
                             else:
                                 excluded = set(policy_excluded)
                     elif cid in target_id_set and not (valid_eligible - excluded):
-                        if policy_excluded and (valid_eligible - policy_excluded):
-                            excluded = set(policy_excluded)
-                        else:
-                            unclaimable_cards.append({
-                                "cardId": cid,
-                                "reasonCode": str(t["reason_code"] or ""),
-                                "eligibleRoles": sorted(eligible),
-                                "excludedRoles": sorted(prior_excluded),
-                            })
-                            continue
+                        unclaimable_cards.append({
+                            "cardId": cid,
+                            "reasonCode": str(t["reason_code"] or ""),
+                            "eligibleRoles": sorted(eligible),
+                            "excludedRoles": sorted(prior_excluded),
+                        })
+                        continue
                     if not (valid_eligible - excluded):
                         unclaimable_cards.append({
                             "cardId": cid,

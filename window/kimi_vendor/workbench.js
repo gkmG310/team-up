@@ -13504,9 +13504,11 @@
       latestUpgradeStatus = upgRes.data;
     }
 
-    const rawReviewTimeout = Number(res.data?.reviewTimeoutSec ?? res.data?.statusCard?.reviewTimeoutSec);
-    if (Number.isFinite(rawReviewTimeout) && rawReviewTimeout >= 15) {
-      reviewTimeoutSec = rawReviewTimeout;
+    if (res.ok) {
+      const rawReviewTimeout = Number(res.data?.reviewTimeoutSec ?? res.data?.statusCard?.reviewTimeoutSec);
+      if (Number.isFinite(rawReviewTimeout) && rawReviewTimeout >= 15) {
+        reviewTimeoutSec = rawReviewTimeout;
+      }
     }
     const card = res.data?.statusCard || res.data?.card || res.data;
     if (res.ok && card && card.hosts) {

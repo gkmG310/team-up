@@ -1689,7 +1689,13 @@ class McpLeaseManager:
                     self._inflight_settlements = max(0, int(self._inflight_settlements or 0) - 1)
                 self._notify_scheduler_state()
 
-    def claim_next(self, role: str, *, lease_sec: int = 1800) -> dict[str, Any]:
+    def claim_next(
+        self,
+        role: str,
+        *,
+        lease_sec: int = 1800,
+        _probe_cache: dict[tuple[str, ...], tuple[bool, str]] | None = None,
+    ) -> dict[str, Any]:
         clean = self._require_pull_role(role)
         lease_seconds = _clamp_lease_sec(lease_sec)
         if self.sandbox_mode:
@@ -1736,37 +1742,60 @@ class McpLeaseManager:
             yield ok
 
         try:
-            iso_ready = True
-            iso_reason = ""
             limits = self.role_concurrency_limits(clean)
-            probe_cache: dict[tuple[str, ...], tuple[bool, str]] = {}
-
-            def _isolated_card_filter(run_row: Any, task_row: Any) -> bool:
-                nonlocal iso_ready, iso_reason
-                run_atype = normalize_artifact_type(
-                    run_row["artifact_type"] if "artifact_type" in run_row.keys() else "code"
-                )
-                if run_atype != "code":
-                    return True
-                cmds = _json_list(task_row["verify_commands_json"], [])
-                try:
-                    img_key = tuple(required_docker_verify_images(cmds))
-                except ValueError as exc:
-                    iso_ready = False
-                    iso_reason = str(exc)
-                    return False
-                cached = probe_cache.get(img_key)
-                if cached is None:
-                    cached = self._check_isolated_verify_ready(cmds)
-                    probe_cache[img_key] = cached
-                ok, reason = cached
-                if not ok:
-                    iso_ready = False
-                    iso_reason = reason
-                    return False
-                return True
+            probe_cache: dict[tuple[str, ...], tuple[bool, str]] = dict(_probe_cache or {})
 
             if clean in REMOTE_ISOLATED_VERIFY_ROLES:
+                # Pre-probe distinct required Docker image tuples BEFORE entering
+                # store._tx() so blocking subprocesses never hold TeamUpStore._lock
+                # or SQLite BEGIN IMMEDIATE.
+                key_to_cmds: dict[tuple[str, ...], list[Any]] = {}
+                with self.store._read() as conn:
+                    queued_rows = conn.execute(
+                        "SELECT r.artifact_type, t.verify_commands_json, "
+                        "t.eligible_roles_json, t.excluded_roles_json "
+                        "FROM tasks t JOIN runs r ON r.run_id = t.run_id "
+                        "WHERE r.status = 'running' AND r.deleted = 0 AND t.status = 'queued'"
+                    ).fetchall()
+                for row in queued_rows:
+                    run_atype = normalize_artifact_type(
+                        row["artifact_type"] if "artifact_type" in row.keys() else "code"
+                    )
+                    if run_atype != "code":
+                        continue
+                    eligible = _json_list(row["eligible_roles_json"], list(SUPPORTED_ROLES))
+                    if clean not in eligible:
+                        continue
+                    excluded = _json_list(row["excluded_roles_json"], [])
+                    if clean in excluded:
+                        continue
+                    cmds = _json_list(row["verify_commands_json"], [])
+                    try:
+                        img_key = tuple(required_docker_verify_images(cmds))
+                    except ValueError:
+                        continue
+                    if img_key not in key_to_cmds:
+                        key_to_cmds[img_key] = cmds
+                for img_key, cmds in key_to_cmds.items():
+                    if img_key not in probe_cache:
+                        probe_cache[img_key] = self._check_isolated_verify_ready(cmds)
+
+                def _isolated_card_filter(run_row: Any, task_row: Any) -> bool:
+                    run_atype = normalize_artifact_type(
+                        run_row["artifact_type"] if "artifact_type" in run_row.keys() else "code"
+                    )
+                    if run_atype != "code":
+                        return True
+                    cmds = _json_list(task_row["verify_commands_json"], [])
+                    try:
+                        img_key = tuple(required_docker_verify_images(cmds))
+                    except ValueError:
+                        return False
+                    cached = probe_cache.get(img_key)
+                    if cached is None:
+                        return False
+                    return bool(cached[0])
+
                 claim_kwargs: dict[str, Any] = {
                     "available_roles": {clean},
                     "role_priority": lambda _r: (0.0, 0),
@@ -1796,10 +1825,17 @@ class McpLeaseManager:
                 and self._requires_isolated_verify(clean, job)
             ):
                 job_cmds = _json_list(job.get("verifyCommands"), [])
-                if clean not in REMOTE_ISOLATED_VERIFY_ROLES:
-                    iso_ready, iso_reason = self._check_isolated_verify_ready(job_cmds)
-                else:
-                    iso_ready, iso_reason = self._check_isolated_verify_ready(job_cmds)
+                cached_job_probe: tuple[bool, str] | None = None
+                if clean in REMOTE_ISOLATED_VERIFY_ROLES:
+                    try:
+                        cached_job_probe = probe_cache.get(tuple(required_docker_verify_images(job_cmds)))
+                    except ValueError as exc:
+                        cached_job_probe = (False, str(exc))
+                iso_ready, iso_reason = (
+                    cached_job_probe
+                    if cached_job_probe is not None
+                    else self._check_isolated_verify_ready(job_cmds)
+                )
                 if not iso_ready:
                     did_refuse = str(job.get("dispatchId") or "")
                     self._requeue_undelivered_claim(
@@ -2173,12 +2209,12 @@ class McpLeaseManager:
                 if (active_lease_count + pending_claim_count) < max_total:
                     cards = self._filter_claimable_cards(clean, self._queued_cards(clean), limits)
                     if cards:
+                        wait_probe_cache: dict[tuple[str, ...], tuple[bool, str]] = {}
                         if (
                             auto_claim
                             and clean in REMOTE_ISOLATED_VERIFY_ROLES
                             and all(normalize_artifact_type(c.get("artifactType") or "code") == "code" for c in cards)
                         ):
-                            wait_probe_cache: dict[tuple[str, ...], bool] = {}
                             any_card_ready = False
                             for cand_card in cards:
                                 cand_cmds = _json_list(cand_card.get("verifyCommands"), [])
@@ -2186,11 +2222,11 @@ class McpLeaseManager:
                                     img_key = tuple(required_docker_verify_images(cand_cmds))
                                 except ValueError:
                                     continue
-                                ok_cached = wait_probe_cache.get(img_key)
-                                if ok_cached is None:
-                                    ok_cached, _iso_reason = self._check_isolated_verify_ready(cand_cmds)
-                                    wait_probe_cache[img_key] = ok_cached
-                                if ok_cached:
+                                cached_probe = wait_probe_cache.get(img_key)
+                                if cached_probe is None:
+                                    cached_probe = self._check_isolated_verify_ready(cand_cmds)
+                                    wait_probe_cache[img_key] = cached_probe
+                                if cached_probe[0]:
                                     any_card_ready = True
                                     break
                             if not any_card_ready:
@@ -2209,7 +2245,7 @@ class McpLeaseManager:
                                 "role": clean,
                             }
                         try:
-                            res = self.claim_next(clean)
+                            res = self.claim_next(clean, _probe_cache=wait_probe_cache)
                         except StoreError as exc:
                             if exc.code == "draining_or_paused":
                                 return {

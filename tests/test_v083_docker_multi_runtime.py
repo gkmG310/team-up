@@ -191,8 +191,24 @@ class DockerMultiRuntimeTests(unittest.TestCase):
             )
             t1.runtime.is_isolated_verify_ready = LocalWorktreeRuntime().is_isolated_verify_ready
             calls: list[str] = []
+            in_tx = {"active": False}
+            orig_tx = t1.store._tx
+
+            from contextlib import contextmanager
+
+            @contextmanager
+            def _tracked_tx():
+                in_tx["active"] = True
+                try:
+                    with orig_tx() as val:
+                        yield val
+                finally:
+                    in_tx["active"] = False
+
+            t1.store._tx = _tracked_tx
 
             def _probe_node_only(image=None, **kw):
+                self.assertFalse(in_tx["active"], msg="Docker probe must not run inside store._tx()")
                 img = image or docker_verify.DEFAULT_DOCKER_VERIFY_IMAGE
                 calls.append(img)
                 return {"ok": img == "node:22-slim", "reason": "" if img == "node:22-slim" else "missing", "image": img}
@@ -200,7 +216,7 @@ class DockerMultiRuntimeTests(unittest.TestCase):
             with mock.patch.object(docker_verify, "probe_docker_verify_runtime", side_effect=_probe_node_only):
                 res = t1.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
             self.assertTrue(res.get("claimed"))
-            self.assertEqual(set(calls), {"node:22-slim"})
+            self.assertEqual(calls, ["node:22-slim"])
         finally:
             t1.doCleanups()
 

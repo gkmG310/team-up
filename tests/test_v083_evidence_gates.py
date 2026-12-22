@@ -687,6 +687,42 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertEqual(out_ini["level"], "L1", msg=f"ini out={out_ini}")
             self.assertFalse(out_ini["gate"]["passed"])
 
+            # pytest.ini addopts=--collect-only + `pytest -qq` (prints only `file.py: N`) must NOT promote to L2.
+            rec_ini_qq = _run("pytest", ["-qq"])
+            out_ini_qq = evaluate_artifact_evidence(checks=[compile_rec, rec_ini_qq], required_level="L2")
+            self.assertEqual(out_ini_qq["level"], "L1", msg=f"ini -qq out={out_ini_qq}")
+            self.assertFalse(out_ini_qq["gate"]["passed"])
+
+    def test_r4_adversarial_addopts_quoting_and_collect_spoof(self) -> None:
+        base_compile = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
+        for bad_l2 in (
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-o=addopts=--collect-only"], "exitCode": 0},
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-o", "addopts='--collect-only'"], "exitCode": 0},
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-o", 'addopts="--co"'], "exitCode": 0},
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "--override-ini=addopts='--collect-only'"], "exitCode": 0},
+            {"name": "unit_tests", "argv": ["python", "-B", "-m", "pytest", "-qq"], "exitCode": 0, "stdout": "test_a.py: 2\n\n"},
+            {
+                "name": "unit_tests",
+                "argv": ["python", "-m", "pytest", "-q"],
+                "exitCode": 0,
+                "stdout": "test_a.py::test_x[1 passed]\n\n1 test collected in 0.01s\n",
+            },
+        ):
+            ev = evaluate_artifact_evidence(checks=[base_compile, bad_l2], required_level="L2")
+            self.assertFalse(ev["tiers"]["L2"], msg=f"should reject L2: {bad_l2!r}")
+            self.assertFalse(ev["gate"]["passed"], msg=f"should fail gate: {bad_l2!r}")
+
+        # Real pytest -qq progress line must still pass L2.
+        ev_qq = evaluate_artifact_evidence(
+            checks=[
+                base_compile,
+                {"name": "unit_tests", "argv": ["python", "-B", "-m", "pytest", "-qq"], "exitCode": 0, "stdout": "..   [100%]\n"},
+            ],
+            required_level="L2",
+        )
+        self.assertEqual(ev_qq["level"], "L2")
+        self.assertTrue(ev_qq["gate"]["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()
