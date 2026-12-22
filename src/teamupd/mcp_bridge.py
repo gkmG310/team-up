@@ -4150,11 +4150,13 @@ class McpLeaseManager:
                                 return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
                             raise
                     vf_raw = getattr(verify_res, "failure", None)
-                    msg = (
-                        "Docker 隔离验证槽位正忙，请稍后重试"
-                        if isinstance(vf_raw, dict) and vf_raw.get("checkName") == "isolated-docker-slot"
-                        else "Docker 隔离验证运行时不可用，请稍后重试"
-                    )
+                    vf_check = vf_raw.get("checkName") if isinstance(vf_raw, dict) else ""
+                    if vf_check == "isolated-docker-slot":
+                        msg = "Docker 隔离验证槽位正忙，请稍后重试"
+                    elif vf_check == "isolated-snapshot-verify":
+                        msg = "隔离快照基线校验基础设施暂不可用，请稍后重试"
+                    else:
+                        msg = "Docker 隔离验证运行时不可用，请稍后重试"
                     raise StoreError("isolated_verify_unavailable", msg, status=503)
                 if getattr(verify_res, "ok", False):
                     verified_count = int(getattr(verify_res, "passed_count", 0) or 0)
@@ -5454,11 +5456,13 @@ class McpLeaseManager:
                 if time.time() >= float(lease.lease_expires_at or 0.0):
                     self._settle_expired_if_eligible(lease, reason="MCP 领单租约已过期，无法继续重试验证")
                 vf_raw = getattr(vres, "failure", None)
-                msg = (
-                    "Docker 隔离验证槽位正忙，请稍后重试"
-                    if isinstance(vf_raw, dict) and vf_raw.get("checkName") == "isolated-docker-slot"
-                    else "Docker 隔离验证运行时不可用，请稍后重试"
-                )
+                vf_check = vf_raw.get("checkName") if isinstance(vf_raw, dict) else ""
+                if vf_check == "isolated-docker-slot":
+                    msg = "Docker 隔离验证槽位正忙，请稍后重试"
+                elif vf_check == "isolated-snapshot-verify":
+                    msg = "隔离快照基线校验基础设施暂不可用，请稍后重试"
+                else:
+                    msg = "Docker 隔离验证运行时不可用，请稍后重试"
                 raise StoreError("isolated_verify_unavailable", msg, status=503)
             passed = bool(getattr(vres, "ok", False))
             passed_count = int(getattr(vres, "passed_count", 0) or 0)

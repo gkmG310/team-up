@@ -4666,6 +4666,445 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
         self.assertEqual(lease.submit_attempts, 1)
         self.assertNotEqual(lease.phase, "editing")
 
+    def test_r22_p1_1_exact_eol_bytes_rejects_mixed_drift_and_allows_native_mixed(self) -> None:
+        self._require_git_or_skip()
+        from teamupd.docker_verify import _snapshot_baseline_mismatch
+
+        # (a) Tampered mixed-EOL snapshot b"2\n3\r\n" against CRLF-expanded baseline b"2\n3\n" -> 409 mcp_verify_content_drift.
+        repo = self.root / "r22-mixed-drift-repo"
+        repo.mkdir()
+        runtime_run_git(repo, "init")
+        runtime_run_git(repo, "config", "core.autocrlf", "true")
+        (repo / "app.py").write_bytes(b"x = 1\n")
+        (repo / "base.txt").write_bytes(b"2\n3\n")
+        runtime_run_git(repo, "add", "--", "app.py", "base.txt")
+        runtime_run_git(
+            repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--no-verify", "-m", "base",
+        )
+        base_sha = runtime_run_git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        rt = LocalWorktreeRuntime()
+        scheduler = DispatchScheduler(
+            store=self.store,
+            runtime=rt,
+            data_root=self.root / "r22-p1-1-sched",
+            quota_bridge=_QuotaStub(),
+            clis={},
+        )
+        self.addCleanup(scheduler.stop)
+        mgr = McpLeaseManager(
+            store=self.store,
+            runtime=rt,
+            scheduler=scheduler,
+            broadcaster=_CountingBroadcaster(),
+            data_root=self.root / "r22-p1-1-data",
+        )
+        self.store.create_project(name="ProjR22P11", workspace_path=str(repo), project_id="proj-r22-p11")
+        self.store.create_run(
+            project_id="proj-r22-p11",
+            title="R22MixedDrift",
+            base_commit=base_sha,
+            cards=[
+                {
+                    "cardId": "card-mixed-drift",
+                    "title": "Mixed EOL Drift Card",
+                    "paths": ["app.py"],
+                    "eligibleRoles": ["geminiweb"],
+                    "verifyCommands": [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}],
+                }
+            ],
+            artifact_type="code",
+        )
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+        orig_seal = seal_worktree_snapshot
+
+        with mock.patch.object(rt, "is_isolated_verify_ready", return_value=(True, "")):
+            claimed = mgr.claim_next("geminiweb")
+            self.assertTrue(claimed["claimed"])
+            did = str(claimed["card"]["dispatchId"])
+            mgr.edit_workspace_file(did, role="geminiweb", path="app.py", mode="write", content="x = 2\n")
+
+            def _tamper_mixed_eol_seal(worktree_dir: Path, snapshot_dir: Path, **kwargs: object) -> dict[str, int]:
+                res = orig_seal(worktree_dir, snapshot_dir, **kwargs)  # type: ignore[arg-type]
+                (Path(snapshot_dir) / "base.txt").write_bytes(b"2\n3\r\n")
+                return res
+
+            with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch("teamupd.docker_verify.seal_worktree_snapshot", side_effect=_tamper_mixed_eol_seal),
+                mock.patch("teamupd.docker_verify.run_headless_process") as runner,
+                mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+                mock.patch.object(rt, "commit_scoped_changes", wraps=rt.commit_scoped_changes) as commit_spy,
+            ):
+                with self.assertRaises(StoreError) as cm_drift:
+                    mgr.submit(did, role="geminiweb", summary="mixed eol drift", passed=True)
+            self.assertEqual(cm_drift.exception.code, "mcp_verify_content_drift")
+            self.assertEqual(cm_drift.exception.status, 409)
+            self.assertEqual(runner.call_count, 0)
+            self.assertEqual(commit_spy.call_count, 0)
+
+        # (b) Baseline blob originally containing mixed EOL b"2\n3\r\n" without text/eol=crlf passes under autocrlf=true.
+        repo_native = self.root / "r22-native-mixed-repo"
+        snap_native = self.root / "r22-native-mixed-snap"
+        meta_native = self.root / "r22-native-mixed-meta"
+        repo_native.mkdir()
+        snap_native.mkdir()
+        meta_native.mkdir()
+        runtime_run_git(repo_native, "init")
+        runtime_run_git(repo_native, "config", "core.autocrlf", "false")
+        (repo_native / "mixed.txt").write_bytes(b"2\n3\r\n")
+        runtime_run_git(repo_native, "add", "--", "mixed.txt")
+        runtime_run_git(
+            repo_native, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--no-verify", "-m", "native mixed eol",
+        )
+        native_sha = runtime_run_git(repo_native, "rev-parse", "HEAD").stdout.strip()
+        runtime_run_git(repo_native, "config", "core.autocrlf", "true")
+        (snap_native / "mixed.txt").write_bytes(b"2\n3\r\n")
+        self.assertIsNone(
+            _snapshot_baseline_mismatch(repo_native, snap_native, meta_native, native_sha, None, lambda _p: False)
+        )
+
+    def test_r22_p1_2_ls_tree_timeout_returns_503_and_retries_without_attempt_or_usage_burn(self) -> None:
+        self._require_git_or_skip()
+        repo = self.root / "r22-lstree-timeout-repo"
+        repo.mkdir()
+        runtime_run_git(repo, "init")
+        runtime_run_git(repo, "config", "core.autocrlf", "false")
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / "base.py").write_text("b = 1\n", encoding="utf-8")
+        runtime_run_git(repo, "add", "--", "app.py", "base.py")
+        runtime_run_git(
+            repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--no-verify", "-m", "base",
+        )
+        base_sha = runtime_run_git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        rt = LocalWorktreeRuntime()
+        scheduler = DispatchScheduler(
+            store=self.store,
+            runtime=rt,
+            data_root=self.root / "r22-p1-2-sched",
+            quota_bridge=_QuotaStub(),
+            clis={},
+        )
+        self.addCleanup(scheduler.stop)
+        mgr = McpLeaseManager(
+            store=self.store,
+            runtime=rt,
+            scheduler=scheduler,
+            broadcaster=_CountingBroadcaster(),
+            data_root=self.root / "r22-p1-2-data",
+        )
+        self.store.create_project(name="ProjR22P12", workspace_path=str(repo), project_id="proj-r22-p12")
+        self.store.create_run(
+            project_id="proj-r22-p12",
+            title="R22LsTreeTimeout",
+            base_commit=base_sha,
+            cards=[
+                {
+                    "cardId": "card-lstree-to",
+                    "title": "LsTree Timeout Card",
+                    "paths": ["app.py"],
+                    "eligibleRoles": ["geminiweb"],
+                    "verifyCommands": [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}],
+                }
+            ],
+            artifact_type="code",
+        )
+        fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+        real_run = subprocess.run
+
+        def _timeout_ls_tree(cmd: object, *args: object, **kwargs: object) -> object:
+            if isinstance(cmd, (list, tuple)) and "ls-tree" in cmd:
+                raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=30.0)
+            return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch.object(rt, "is_isolated_verify_ready", return_value=(True, "")):
+            claimed = mgr.claim_next("geminiweb")
+            self.assertTrue(claimed["claimed"])
+            did = str(claimed["card"]["dispatchId"])
+            lease = mgr._leases[did]
+            mgr.edit_workspace_file(did, role="geminiweb", path="app.py", mode="write", content="x = 2\n")
+
+            for _ in range(3):
+                with (
+                    mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                    mock.patch("teamupd.docker_verify.subprocess.run", side_effect=_timeout_ls_tree),
+                    mock.patch("teamupd.docker_verify.run_headless_process") as runner,
+                ):
+                    with self.assertRaises(StoreError) as cm_503:
+                        mgr.submit(
+                            did,
+                            role="geminiweb",
+                            summary="ls-tree timeout retry",
+                            passed=True,
+                            model="model-r22",
+                            usage=self._r18_usage_payload(120),
+                        )
+                self.assertEqual(cm_503.exception.code, "isolated_verify_unavailable")
+                self.assertEqual(cm_503.exception.status, 503)
+                self.assertIn("隔离快照基线校验基础设施暂不可用", str(cm_503.exception))
+                self.assertEqual(runner.call_count, 0)
+                self.assertEqual(lease.submit_attempts, 0)
+                self.assertEqual(self._r18_usage_rows(did), [])
+
+            with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch(
+                    "teamupd.docker_verify.run_headless_process",
+                    return_value=HeadlessProcessResult("exited", 0, b"ok", b""),
+                ),
+                mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+            ):
+                res_ok = mgr.submit(
+                    did,
+                    role="geminiweb",
+                    summary="recovered submit",
+                    passed=True,
+                    model="model-r22",
+                    usage=self._r18_usage_payload(120),
+                )
+            self.assertTrue(res_ok.get("ok"))
+            self.assertTrue(res_ok.get("accepted"))
+            self.assertTrue(res_ok.get("settled"))
+            self.assertEqual(lease.submit_attempts, 1)
+            self.assertEqual(self._r18_usage_rows(did), [("mcp:submit-1", 120)])
+
+    def test_r22_p1_3_windows_text_eol_and_working_tree_encoding(self) -> None:
+        self._require_git_or_skip()
+        from teamupd.docker_verify import _snapshot_baseline_mismatch
+
+        # (1) Windows *.txt text + core.autocrlf=false with core.eol unset and core.eol=crlf both pass.
+        repo = self.root / "r22-win-eol-repo"
+        snap = self.root / "r22-win-eol-snap"
+        meta = self.root / "r22-win-eol-meta"
+        repo.mkdir()
+        snap.mkdir()
+        meta.mkdir()
+        runtime_run_git(repo, "init")
+        runtime_run_git(repo, "config", "core.autocrlf", "false")
+        (repo / ".gitattributes").write_bytes(b"*.txt text\n")
+        (repo / "base.txt").write_bytes(b"line1\nline2\n")
+        runtime_run_git(repo, "add", "--", ".gitattributes", "base.txt")
+        runtime_run_git(
+            repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--no-verify", "-m", "win text attr",
+        )
+        base_sha = runtime_run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        (snap / ".gitattributes").write_bytes(b"*.txt text\n")
+        (snap / "base.txt").write_bytes(b"line1\r\nline2\r\n")
+
+        # core.eol unset on Windows (os.name == "nt") -> native_eol == "crlf" -> passes.
+        with mock.patch("teamupd.docker_verify.os.name", "nt"):
+            self.assertIsNone(
+                _snapshot_baseline_mismatch(repo, snap, meta, base_sha, None, lambda _p: False)
+            )
+
+        # core.eol=crlf -> passes regardless of platform default.
+        runtime_run_git(repo, "config", "core.eol", "crlf")
+        self.assertIsNone(
+            _snapshot_baseline_mismatch(repo, snap, meta, base_sha, None, lambda _p: False)
+        )
+
+        # (2) working-tree-encoding=UTF-16LE passes when snapshot matches exact UTF-16LE bytes.
+        repo_u16 = self.root / "r22-u16-repo"
+        snap_u16 = self.root / "r22-u16-snap"
+        meta_u16 = self.root / "r22-u16-meta"
+        repo_u16.mkdir()
+        snap_u16.mkdir()
+        meta_u16.mkdir()
+        runtime_run_git(repo_u16, "init")
+        runtime_run_git(repo_u16, "config", "core.autocrlf", "false")
+        (repo_u16 / "doc.u16").write_bytes(b"hello\nworld\n")
+        runtime_run_git(repo_u16, "add", "--", "doc.u16")
+        (repo_u16 / ".gitattributes").write_bytes(b"*.u16 text working-tree-encoding=UTF-16LE eol=lf\n")
+        runtime_run_git(repo_u16, "add", "--", ".gitattributes")
+        runtime_run_git(
+            repo_u16, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--no-verify", "-m", "utf16le attr",
+        )
+        u16_sha = runtime_run_git(repo_u16, "rev-parse", "HEAD").stdout.strip()
+        (snap_u16 / ".gitattributes").write_bytes(b"*.u16 text working-tree-encoding=UTF-16LE eol=lf\n")
+        (snap_u16 / "doc.u16").write_bytes("hello\nworld\n".encode("utf-16-le"))
+        self.assertIsNone(
+            _snapshot_baseline_mismatch(repo_u16, snap_u16, meta_u16, u16_sha, None, lambda _p: False)
+        )
+
+        # (3) Unsupported working-tree-encoding returns isolated_verify_unavailable (not content drift).
+        repo_bad = self.root / "r22-badenc-repo"
+        snap_bad = self.root / "r22-badenc-snap"
+        meta_bad = self.root / "r22-badenc-meta"
+        repo_bad.mkdir()
+        snap_bad.mkdir()
+        meta_bad.mkdir()
+        runtime_run_git(repo_bad, "init")
+        runtime_run_git(repo_bad, "config", "core.autocrlf", "false")
+        (repo_bad / "bad.dat").write_bytes(b"abc\n")
+        runtime_run_git(repo_bad, "add", "--", "bad.dat")
+        (repo_bad / ".gitattributes").write_bytes(b"*.dat working-tree-encoding=NO-SUCH-ENCODING-R22\n")
+        runtime_run_git(repo_bad, "add", "--", ".gitattributes")
+        runtime_run_git(
+            repo_bad, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--no-verify", "-m", "bad encoding attr",
+        )
+        bad_sha = runtime_run_git(repo_bad, "rev-parse", "HEAD").stdout.strip()
+        (snap_bad / ".gitattributes").write_bytes(b"*.dat working-tree-encoding=NO-SUCH-ENCODING-R22\n")
+        (snap_bad / "bad.dat").write_bytes(b"abc\n")
+        bad_err = _snapshot_baseline_mismatch(repo_bad, snap_bad, meta_bad, bad_sha, None, lambda _p: False)
+        self.assertIsNotNone(bad_err)
+        assert bad_err is not None
+        self.assertEqual(bad_err[0], "isolated_verify_unavailable")
+
+    def test_r22_p2_1_batched_check_attr_deadline_and_cancel(self) -> None:
+        self._require_git_or_skip()
+        from teamupd.docker_verify import _snapshot_baseline_mismatch
+
+        repo = self.root / "r22-batch-repo"
+        snap = self.root / "r22-batch-snap"
+        meta = self.root / "r22-batch-meta"
+        repo.mkdir()
+        snap.mkdir()
+        meta.mkdir()
+        runtime_run_git(repo, "init")
+        runtime_run_git(repo, "config", "core.autocrlf", "false")
+        for idx in range(48):
+            fname = f"f{idx:02d}.txt"
+            (repo / fname).write_bytes(f"line-{idx}\nend\n".encode("utf-8"))
+            (snap / fname).write_bytes(f"line-{idx}\r\nend\r\n".encode("utf-8"))
+        runtime_run_git(repo, "add", "--", ".")
+        runtime_run_git(
+            repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--no-verify", "-m", "48 crlf files",
+        )
+        base_sha = runtime_run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        runtime_run_git(repo, "config", "core.autocrlf", "true")
+
+        real_run = subprocess.run
+
+        # (1) 48 CRLF files under 1s budget: passes with <= 1 batched check-attr call and <= 1 cat-file call.
+        cmds_ok: list[list[str]] = []
+
+        def _spy_run(cmd: object, *args: object, **kwargs: object) -> object:
+            if isinstance(cmd, (list, tuple)):
+                cmds_ok.append([str(c) for c in cmd])
+            return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch("teamupd.docker_verify.subprocess.run", side_effect=_spy_run):
+            res_ok = _snapshot_baseline_mismatch(
+                repo, snap, meta, base_sha, None, lambda _p: False,
+                deadline=time.monotonic() + 1.0,
+            )
+        self.assertIsNone(res_ok)
+        check_attr_calls = [c for c in cmds_ok if "check-attr" in c]
+        cat_file_calls = [c for c in cmds_ok if "cat-file" in c]
+        self.assertLessEqual(len(check_attr_calls), 1)
+        self.assertEqual(len(check_attr_calls), 1)
+        self.assertEqual(len(cat_file_calls), 1)
+
+        # (2) Deadline exhausted after ls-tree -> returns verify_hook_timeout and starts 0 new git queries.
+        cmds_to: list[list[str]] = []
+        clock_val = [100.0]
+
+        def _fake_mono() -> float:
+            return clock_val[0]
+
+        def _spy_timeout(cmd: object, *args: object, **kwargs: object) -> object:
+            if isinstance(cmd, (list, tuple)):
+                cmds_to.append([str(c) for c in cmd])
+                if "ls-tree" in cmd:
+                    clock_val[0] = 102.0  # exhaust 1s deadline right during ls-tree
+            return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            mock.patch("teamupd.docker_verify.time.monotonic", side_effect=_fake_mono),
+            mock.patch("teamupd.docker_verify.subprocess.run", side_effect=_spy_timeout),
+        ):
+            res_to = _snapshot_baseline_mismatch(
+                repo, snap, meta, base_sha, None, lambda _p: False,
+                deadline=101.0,
+            )
+        self.assertIsNotNone(res_to)
+        assert res_to is not None
+        self.assertEqual(res_to[0], "verify_hook_timeout")
+        self.assertEqual(len(cmds_to), 1)
+        self.assertIn("ls-tree", cmds_to[0])
+
+        # (3) Cancellation triggered during config -> returns task_cancelled and starts 0 check-attr/cat-file queries.
+        cmds_cancel: list[list[str]] = []
+        cancelled = {"flag": False}
+
+        def _spy_cancel(cmd: object, *args: object, **kwargs: object) -> object:
+            if isinstance(cmd, (list, tuple)):
+                cmds_cancel.append([str(c) for c in cmd])
+                if "config" in cmd:
+                    cancelled["flag"] = True
+            return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch("teamupd.docker_verify.subprocess.run", side_effect=_spy_cancel):
+            res_cancel = _snapshot_baseline_mismatch(
+                repo, snap, meta, base_sha, None, lambda _p: False,
+                deadline=time.monotonic() + 5.0,
+                cancel_check=lambda: cancelled["flag"],
+            )
+        self.assertIsNotNone(res_cancel)
+        assert res_cancel is not None
+        self.assertEqual(res_cancel[0], "task_cancelled")
+        self.assertEqual(len([c for c in cmds_cancel if "check-attr" in c]), 0)
+        self.assertEqual(len([c for c in cmds_cancel if "cat-file" in c]), 0)
+
+    def test_r22_empty_blob_and_non_text_codecs(self) -> None:
+        from teamupd.docker_verify import _encode_working_tree_bytes
+
+        # Empty baseline blobs skip BOM/encoding emission (matching Git checkout).
+        for enc in ("UTF-8-BOM", "UTF-16", "UTF-16LE-BOM", "UTF-32"):
+            out, err = _encode_working_tree_bytes(b"", enc)
+            self.assertEqual(out, b"", enc)
+            self.assertIsNone(err, enc)
+
+        # Non-text and non-portable codecs must fail closed with an error string (never TypeError or str return).
+        for bad_enc in ("base64_codec", "hex_codec", "rot_13", "UTF-16", "UTF-32", "punycode", "idna", "unicode_escape"):
+            out, err = _encode_working_tree_bytes(b"hello", bad_enc)
+            self.assertIsNone(out, bad_enc)
+            self.assertIsNotNone(err, bad_enc)
+
+        # Hyphenated explicit BOM encodings are accepted unambiguously.
+        out_bom, err_bom = _encode_working_tree_bytes(b"ab", "UTF-16-LE-BOM")
+        self.assertIsNone(err_bom)
+        self.assertEqual(out_bom, b"\xff\xfe" + "ab".encode("utf-16-le"))
+
+        # text=auto eol=crlf must NOT expand binary or already-mixed blobs.
+        from teamupd.docker_verify import _snapshot_baseline_mismatch
+
+        repo_auto = self.root / "r22-text-auto-repo"
+        snap_auto = self.root / "r22-text-auto-snap"
+        meta_auto = self.root / "r22-text-auto-meta"
+        repo_auto.mkdir()
+        snap_auto.mkdir()
+        meta_auto.mkdir()
+        runtime_run_git(repo_auto, "init")
+        runtime_run_git(repo_auto, "config", "core.autocrlf", "false")
+        # Commit raw mixed-EOL and binary blobs before enabling * text=auto eol=crlf.
+        (repo_auto / "bin.dat").write_bytes(b"a\x00b\nc\n")
+        (repo_auto / "mix_raw.txt").write_bytes(b"a\r\nb\nc\n")
+        runtime_run_git(repo_auto, "add", "--", "bin.dat", "mix_raw.txt")
+        (repo_auto / ".gitattributes").write_bytes(b"* text=auto eol=crlf\n")
+        (repo_auto / "norm.txt").write_bytes(b"a\r\nb\nc\n")
+        runtime_run_git(repo_auto, "add", "--", ".gitattributes", "norm.txt")
+        runtime_run_git(
+            repo_auto, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--no-verify", "-m", "text auto eol crlf",
+        )
+        auto_sha = runtime_run_git(repo_auto, "rev-parse", "HEAD").stdout.strip()
+        (snap_auto / ".gitattributes").write_bytes(b"* text=auto eol=crlf\r\n")
+        (snap_auto / "bin.dat").write_bytes(b"a\x00b\nc\n")
+        (snap_auto / "mix_raw.txt").write_bytes(b"a\r\nb\nc\n")
+        (snap_auto / "norm.txt").write_bytes(b"a\r\nb\r\nc\r\n")
+        self.assertIsNone(
+            _snapshot_baseline_mismatch(repo_auto, snap_auto, meta_auto, auto_sha, None, lambda _p: False)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
