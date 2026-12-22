@@ -107,6 +107,10 @@ _UNITTEST_PROGRESS_LINE_RE = re.compile(r"^[.suFxXE]+$")
 _UNITTEST_VERBOSE_PASS_LINE_RE = re.compile(
     r"(?i)^[^\s()]+\s+\([^)]+\)\s+\.\.\.\s+(?:ok|expected failure|unexpected success)\s*$"
 )
+_UNITTEST_VERBOSE_HEADER_RE = re.compile(r"^[^\s()]+\s+\([^)]+\)$")
+_UNITTEST_VERBOSE_DOC_PASS_RE = re.compile(
+    r"(?i)^.+\s+\.\.\.\s+(?:ok|expected failure|unexpected success)\s*$"
+)
 _CARGO_ZERO_PASSED_RE = re.compile(
     r"(?i)^test result:\s*ok\.\s*0\s+passed;\s*0\s+failed;\s*\d+\s+ignored\b"
 )
@@ -128,6 +132,32 @@ _POSITIVE_OTHER_SUMMARY_LINE_RE = re.compile(
 _PYTEST_PROGRESS_LINE_RE = re.compile(
     r"^(?P<syms>[.suFxXE]+)(?:\s+\[\s*(?:\d+%|\d+/\d+)\s*\])?(?:\s+[\d.]+(?:ns|us|\u00b5s|ms|s|m))?$"
 )
+_PYTEST_SECTION_HEADER_RE = re.compile(
+    r"(?i)^=+\s*(?:short test summary info|warnings summary|failures|errors|passes)\s*=+$"
+)
+
+
+def _stream_has_pytest_executed_progress(s_lines: Sequence[str]) -> bool:
+    if not s_lines:
+        return False
+    hdr_idx: int | None = None
+    for idx, ln in enumerate(s_lines):
+        if _PYTEST_SECTION_HEADER_RE.match(ln):
+            hdr_idx = idx
+            break
+    if hdr_idx is not None:
+        candidate = s_lines[hdr_idx - 1] if hdr_idx > 0 else ""
+    elif (
+        _FINAL_SKIPPED_ONLY_LINE_RE.match(s_lines[-1])
+        or _ZERO_PASSED_PYTEST_SUMMARY_RE.match(s_lines[-1])
+    ):
+        candidate = s_lines[-2] if len(s_lines) >= 2 else ""
+    else:
+        candidate = s_lines[-1]
+    return bool(
+        (m := _PYTEST_PROGRESS_LINE_RE.match(candidate))
+        and any(ch in ".uFXE" for ch in m.group("syms"))
+    )
 
 
 def _is_positive_summary_line(line: str) -> bool:
@@ -153,6 +183,7 @@ def _has_zero_tests_output(
     *,
     is_pytest: bool = False,
     streams: Sequence[str] | None = None,
+    pytest_streams: Sequence[str] | None = None,
 ) -> bool:
     clean_text = _ANSI_ESCAPE_RE.sub("", text)
     if _ZERO_TESTS_OUTPUT_RE.search(clean_text):
@@ -200,7 +231,15 @@ def _has_zero_tests_output(
         if body_lines and _UNITTEST_PROGRESS_LINE_RE.match(body_lines[-1]):
             has_ut_pass_indicator = any(ch in ".u" for ch in body_lines[-1])
         else:
-            has_ut_pass_indicator = any(_UNITTEST_VERBOSE_PASS_LINE_RE.match(ln) for ln in body_lines)
+            has_ut_pass_indicator = any(
+                _UNITTEST_VERBOSE_PASS_LINE_RE.match(ln)
+                or (
+                    idx > 0
+                    and _UNITTEST_VERBOSE_HEADER_RE.match(body_lines[idx - 1])
+                    and _UNITTEST_VERBOSE_DOC_PASS_RE.match(ln)
+                )
+                for idx, ln in enumerate(body_lines)
+            )
         if not has_ut_pass_indicator:
             return True
 
@@ -215,11 +254,25 @@ def _has_zero_tests_output(
         ):
             return True
 
+    pytest_stream_lines_list: list[list[str]] = []
+    raw_pytest_streams = (
+        pytest_streams
+        if pytest_streams is not None
+        else (streams if streams is not None else (text,))
+    )
+    for raw_stream in raw_pytest_streams:
+        if not raw_stream:
+            continue
+        clean_s = _ANSI_ESCAPE_RE.sub("", raw_stream)
+        s_lines = [ln.strip() for ln in clean_s.splitlines() if ln.strip()]
+        if s_lines:
+            pytest_stream_lines_list.append(s_lines)
+
     has_executed_progress = False
     if is_pytest and not has_positive_summary:
         has_executed_progress = any(
-            bool((m := _PYTEST_PROGRESS_LINE_RE.match(ln)) and any(ch in ".uFXE" for ch in m.group("syms")))
-            for ln in lines
+            _stream_has_pytest_executed_progress(s_lines)
+            for s_lines in pytest_stream_lines_list
         )
 
     if "[notrun]" in clean_text.lower() and not has_positive_summary and not has_executed_progress:
@@ -663,12 +716,19 @@ def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
             combined_out = "\n".join(output_vals)
             combined_clean = _ANSI_ESCAPE_RE.sub("", combined_out)
             if combined_clean.strip():
+                raw_stdout = raw.get("stdout")
+                pytest_streams = (
+                    [raw_stdout]
+                    if isinstance(raw_stdout, str) and raw_stdout.strip()
+                    else output_vals
+                )
                 if _has_failed_tests_output(combined_out):
                     failed_in_output = True
                 elif _has_zero_tests_output(
                     combined_out,
                     is_pytest=_is_pytest_check(clean_name, raw_argv),
                     streams=output_vals,
+                    pytest_streams=pytest_streams,
                 ):
                     zero_executed = True
             elif has_output_field and not has_explicit_positive_count:
