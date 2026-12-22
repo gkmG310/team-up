@@ -42,7 +42,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def dispatch_help():
-    roles = ["codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode"]
+    roles = ["codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode", "codebuddy"]
     overrides = {"type": "object", "propertyNames": {"enum": roles}, "additionalProperties": {"type": "string"}}
     schema = {
         "type": "object", "required": ["title", "goal", "scope"], "additionalProperties": False,
@@ -55,7 +55,7 @@ def dispatch_help():
             "title": {"type": "string", "minLength": 1, "maxLength": 160},
             "goal": {"type": "string", "minLength": 1, "maxLength": 8000},
             "scope": {"type": "string", "minLength": 1, "maxLength": 8000},
-            "participants": {"type": "array", "minItems": 1, "maxItems": 7, "items": {
+            "participants": {"type": "array", "minItems": 1, "maxItems": len(roles), "items": {
                 "type": "object", "additionalProperties": False, "required": ["role", "paths", "summary"],
                 "properties": {"role": {"enum": roles},
                                "paths": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 131}},
@@ -174,7 +174,7 @@ def parser():
     retry_card_p.add_argument("--task", required=True)
     retry_card_p.add_argument("--card", required=True, help="要止损切池的卡片 ID")
     retry_card_p.add_argument("--exclude-role", dest="exclude_role",
-                              choices=("codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode"),
+                              choices=("codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode", "codebuddy"),
                               help="可选将该端加入此卡排除列表")
     retry_card_p.add_argument("--reason", default="", help="可选止损原因，最多 240 字")
     retry_card_p.add_argument("--timeout", type=int, default=15, help="同步等待旧执行端停写收口的秒数（0-30，默认 15）")
@@ -626,7 +626,7 @@ class Workbench:
                     "invalid_cli_card_depends_on_cycle": "cards[].dependsOn 存在循环依赖，请检查 DAG 有向无环图。",
                     "invalid_cli_card_verify_commands": "cards[].verifyCommands 仅允许 python/node/git 白名单命令，禁止 shell 元字符与 python -c；node 仅支持 `node --check <相对文件>` 或 `node <相对脚本> [参数]`（vite build 请用 `<temp>` 作 --outDir）。",
                 }
-                roles = {"codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode"}
+                roles = {"codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode", "codebuddy"}
                 choices = roles | {"auto", "strict", "default", "turbo"}
                 allowed_fields = {
                     "modelOverrides", "effortOverrides", "executionModes",

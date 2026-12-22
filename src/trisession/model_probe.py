@@ -16,6 +16,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -951,6 +952,59 @@ def _normalize_opencode_catalog_models(raw_models: object) -> dict[str, Mapping[
     return out
 
 
+def _extract_opencode_catalog_for_providers(
+    catalog: object,
+    provider_ids: set[str],
+) -> dict[str, dict[str, Mapping[str, Any]]]:
+    result: dict[str, dict[str, Mapping[str, Any]]] = {}
+    if isinstance(catalog, Mapping):
+        for provider_id in provider_ids:
+            provider = catalog.get(provider_id)
+            if not isinstance(provider, Mapping):
+                continue
+            models = _normalize_opencode_catalog_models(provider.get("models"))
+            if models:
+                result[provider_id] = models
+    elif isinstance(catalog, list):
+        for item in catalog:
+            if not isinstance(item, Mapping):
+                continue
+            info = item.get("info")
+            pid = info.get("id") if isinstance(info, Mapping) else item.get("id")
+            if not isinstance(pid, str) or pid not in provider_ids or pid in result:
+                continue
+            models = _normalize_opencode_catalog_models(item.get("models"))
+            if models:
+                result[pid] = models
+    return result
+
+
+def _safe_released_timestamp(raw_rel: object) -> float:
+    if isinstance(raw_rel, bool) or not isinstance(raw_rel, (int, float)):
+        return 0.0
+    try:
+        val = float(raw_rel)
+    except (OverflowError, ValueError, TypeError):
+        return 0.0
+    return val if math.isfinite(val) else 0.0
+
+
+def _normalize_provider_model_filter(raw: object, prefix: str) -> set[str] | None:
+    if not isinstance(raw, list):
+        return None
+    out: set[str] = set()
+    pref = prefix + "/"
+    for item in raw:
+        mid = _valid_model_id(item)
+        if not mid:
+            continue
+        if mid.startswith(pref):
+            out.add(mid[len(pref):])
+        elif "/" not in mid:
+            out.add(mid)
+    return out
+
+
 def _opencode_catalog_reasoning(home: Path, provider_ids: set[str]) -> dict[str, dict[str, Mapping[str, Any]]]:
     path = home / ".local" / "share" / "opencode" / "opencode.db"
     if not provider_ids:
@@ -973,7 +1027,6 @@ def _opencode_catalog_reasoning(home: Path, provider_ids: set[str]) -> dict[str,
                 continue
             candidates_rows.append((int(match.group(1)), row_val))
         candidates_rows.sort(key=lambda item: item[0], reverse=True)
-        catalog: Any = None
         for _ver, row_val in candidates_rows:
             try:
                 raw_payload = json.loads(row_val)
@@ -996,36 +1049,14 @@ def _opencode_catalog_reasoning(home: Path, provider_ids: set[str]) -> dict[str,
                 else:
                     continue
                 if isinstance(parsed, (Mapping, list)):
-                    catalog = parsed
-                    break
+                    extracted = _extract_opencode_catalog_for_providers(parsed, provider_ids)
+                    if extracted:
+                        return extracted
             except (OSError, EOFError, ValueError, binascii.Error, zlib.error, RecursionError, TypeError):
                 continue
-        if catalog is None:
-            return {}
+        return {}
     except (OSError, EOFError, ValueError, binascii.Error, zlib.error, sqlite3.Error, RecursionError, TypeError):
         return {}
-
-    result: dict[str, dict[str, Mapping[str, Any]]] = {}
-    if isinstance(catalog, Mapping):
-        for provider_id in provider_ids:
-            provider = catalog.get(provider_id)
-            if not isinstance(provider, Mapping):
-                continue
-            models = _normalize_opencode_catalog_models(provider.get("models"))
-            if models:
-                result[provider_id] = models
-    elif isinstance(catalog, list):
-        for item in catalog:
-            if not isinstance(item, Mapping):
-                continue
-            info = item.get("info")
-            pid = info.get("id") if isinstance(info, Mapping) else item.get("id")
-            if not isinstance(pid, str) or pid not in provider_ids or pid in result:
-                continue
-            models = _normalize_opencode_catalog_models(item.get("models"))
-            if models:
-                result[pid] = models
-    return result
 
 
 def _extract_opencode_variants(detail: Mapping[str, Any]) -> tuple[list[str], str | None]:
@@ -1078,6 +1109,8 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
     quota_service = ""
     metadata: dict[str, Mapping[str, Any]] = {}
     active_prefix: str | None = None
+    provider_whitelist: set[str] | None = None
+    provider_blacklist: set[str] | None = None
 
     if data is not None:
         sources.append("host_config")
@@ -1102,6 +1135,8 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
                 if active_settings is None and prefix == "opencode-go":
                     active_settings = providers.get("opencode")
             if isinstance(active_settings, Mapping):
+                provider_whitelist = _normalize_provider_model_filter(active_settings.get("whitelist"), prefix)
+                provider_blacklist = _normalize_provider_model_filter(active_settings.get("blacklist"), prefix)
                 opts = active_settings.get("options")
                 base = opts.get("baseURL") if isinstance(opts, Mapping) else None
                 if isinstance(base, str) and _OPENCODE_GO_URL.fullmatch(base):
@@ -1146,6 +1181,10 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
         for bare_id, detail in provider_models.items():
             if not isinstance(detail, Mapping):
                 continue
+            if provider_whitelist is not None and bare_id not in provider_whitelist:
+                continue
+            if provider_blacklist is not None and bare_id in provider_blacklist:
+                continue
             status = str(detail.get("status") or "").strip().lower()
             if status in ("deprecated", "retired", "disabled") or detail.get("enabled") is False:
                 continue
@@ -1157,7 +1196,7 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
                 continue
             time_obj = detail.get("time")
             raw_rel = time_obj.get("released") if isinstance(time_obj, Mapping) else None
-            released = float(raw_rel) if isinstance(raw_rel, (int, float)) and not isinstance(raw_rel, bool) else 0.0
+            released = _safe_released_timestamp(raw_rel)
             discovered.append((-released, bare_id))
         discovered.sort()
         existing = set(candidates)
@@ -1830,7 +1869,7 @@ def _is_truthy_env_flag(name: str) -> bool:
     return str(os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _is_safe_codebuddy_probe_exe(raw_exe: object) -> Path | None:
+def _is_safe_codebuddy_probe_exe(raw_exe: object) -> tuple[Path, Path | None] | None:
     text = str(raw_exe or "").strip()
     if not text or "\x00" in text or text.startswith("\\\\") or text.startswith("//"):
         return None
@@ -1838,7 +1877,12 @@ def _is_safe_codebuddy_probe_exe(raw_exe: object) -> Path | None:
     if not exe_file.is_absolute():
         return None
     if exe_file.suffix.lower() in (".cmd", ".bat"):
-        return None
+        from teamupd.adapters.codebuddy import resolve_codebuddy_npm_node_entry
+
+        node_exe, entry_path = resolve_codebuddy_npm_node_entry(text)
+        if not node_exe or not entry_path:
+            return None
+        return Path(node_exe), Path(entry_path)
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
     for candidate in (exe_file, *exe_file.parents):
         if candidate == candidate.parent:
@@ -1854,10 +1898,10 @@ def _is_safe_codebuddy_probe_exe(raw_exe: object) -> Path | None:
             return None
         if candidate == exe_file and not stat.S_ISREG(st.st_mode):
             return None
-    return exe_file
+    return exe_file, None
 
 
-def _query_codebuddy_help(exe_file: Path) -> str:
+def _query_codebuddy_help(exe_file: Path, entry_path: Path | None = None) -> str:
     from .headless_job import run_headless_process
 
     names = {
@@ -1868,10 +1912,11 @@ def _query_codebuddy_help(exe_file: Path) -> str:
     }
     env = {key: val for key, val in os.environ.items() if key.upper() in names}
     env.update(NO_COLOR="1", TERM="dumb")
+    argv = [str(exe_file), str(entry_path), "--help"] if entry_path is not None else [str(exe_file), "--help"]
     workspace = Path(tempfile.mkdtemp(prefix="teamup-codebuddy-help-"))
     try:
         result = run_headless_process(
-            [str(exe_file), "--help"],
+            argv,
             workspace,
             timeout=5,
             output_limit=_CODEBUDDY_HELP_OUTPUT_LIMIT,
@@ -1965,9 +2010,10 @@ def _probe_codebuddy(
         and not _is_truthy_env_flag("TEAMUP_SANDBOX")
         and not _is_truthy_env_flag("TEAMUP_SKIP_CLI_VERSION_PROBE")
     ):
-        safe_exe = _is_safe_codebuddy_probe_exe(exe_path)
-        if safe_exe is not None:
-            effective_help = _query_codebuddy_help(safe_exe)
+        resolved_probe = _is_safe_codebuddy_probe_exe(exe_path)
+        if resolved_probe is not None:
+            safe_exe, safe_entry = resolved_probe
+            effective_help = _query_codebuddy_help(safe_exe, safe_entry)
 
     help_models = _parse_codebuddy_help_models(effective_help)
     if help_models:
@@ -2016,17 +2062,34 @@ def _probe_codebuddy_host_fallback(home: Path) -> dict[str, Any] | None:
     global _CODEBUDDY_HELP_CACHE, _CODEBUDDY_HELP_CACHE_GEN
     if _is_truthy_env_flag("TEAMUP_SANDBOX") or _is_truthy_env_flag("TEAMUP_SKIP_CLI_VERSION_PROBE"):
         return None
-    found = shutil.which("codebuddy") or shutil.which("codebuddy.exe")
+    found = shutil.which("codebuddy") or shutil.which("codebuddy.exe") or shutil.which("codebuddy.cmd")
+    if not found and os.name == "nt":
+        npm_cmd = home / "AppData" / "Roaming" / "npm" / "codebuddy.cmd"
+        if npm_cmd.is_file():
+            found = str(npm_cmd)
     if not found:
         return None
-    safe_exe = _is_safe_codebuddy_probe_exe(found)
-    if safe_exe is None:
+    resolved = _is_safe_codebuddy_probe_exe(found)
+    if resolved is None:
         return None
+    safe_exe, safe_entry = resolved
     try:
         st = safe_exe.stat()
+        if safe_entry is not None:
+            st_entry = safe_entry.stat()
+            identity = (
+                str(home),
+                str(safe_exe.resolve()),
+                str(st.st_mtime_ns),
+                str(st.st_size),
+                str(safe_entry.resolve()),
+                str(st_entry.st_mtime_ns),
+                str(st_entry.st_size),
+            )
+        else:
+            identity = (str(home), str(safe_exe.resolve()), str(st.st_mtime_ns), str(st.st_size))
     except OSError:
         return None
-    identity = (str(home), str(safe_exe.resolve()), str(st.st_mtime_ns), str(st.st_size))
     now = time.monotonic()
     with _CODEBUDDY_HELP_CACHE_LOCK:
         cached = _CODEBUDDY_HELP_CACHE
@@ -2034,7 +2097,8 @@ def _probe_codebuddy_host_fallback(home: Path) -> dict[str, Any] | None:
             return deepcopy(cached[2])
         _CODEBUDDY_HELP_CACHE_GEN += 1
         my_gen = _CODEBUDDY_HELP_CACHE_GEN
-    result = _probe_codebuddy(home, exe_path=str(safe_exe), run_subprocess=True)
+    probe_target = str(found) if safe_entry is not None else str(safe_exe)
+    result = _probe_codebuddy(home, exe_path=probe_target, run_subprocess=True)
     ttl = _CODEBUDDY_HELP_STALE_TTL if result.get("stale") else _CODEBUDDY_HELP_CACHE_TTL
     with _CODEBUDDY_HELP_CACHE_LOCK:
         if my_gen == _CODEBUDDY_HELP_CACHE_GEN:

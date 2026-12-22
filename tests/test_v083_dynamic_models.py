@@ -413,6 +413,116 @@ class DynamicModelsTests(unittest.TestCase):
                 model_probe._CODEBUDDY_HELP_CACHE = orig_cache
                 model_probe._CODEBUDDY_HELP_CACHE_GEN = orig_gen
 
+    def test_opencode_malformed_v10_body_falls_back_to_v4_and_huge_released_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            _write_opencode_config(home, {"model": "opencode-go/m-base"})
+            v4_body = json.dumps({
+                "opencode-go": {
+                    "models": {
+                        "m-huge": {
+                            "id": "m-huge",
+                            "name": "Huge Timestamp",
+                            "type": "chat",
+                            "capabilities": {"tools": True},
+                            "time": {"released": 10**400},
+                        },
+                        "m-normal": {
+                            "id": "m-normal",
+                            "name": "Normal Timestamp",
+                            "type": "chat",
+                            "capabilities": {"tools": True},
+                            "time": {"released": 1770000000},
+                        },
+                        "m-bool": {
+                            "id": "m-bool",
+                            "name": "Bool Timestamp",
+                            "type": "chat",
+                            "capabilities": {"tools": True},
+                            "time": {"released": True},
+                        },
+                    }
+                }
+            })
+            _write_opencode_db(home, [
+                ("models-dev:v4:catalog", json.dumps({"body": v4_body})),
+                ("models-dev:v10:catalog", json.dumps({"body": [1234]})),
+            ])
+            cat = _opencode_catalog_reasoning(home, {"opencode-go"})
+            self.assertIn("opencode-go", cat)
+            self.assertIn("m-huge", cat["opencode-go"])
+            self.assertIn("m-normal", cat["opencode-go"])
+
+            res = _probe_opencode(home, [], False)
+            ids = [m["id"] for m in res["availableModels"]]
+            self.assertEqual(ids, [
+                "opencode-go/m-base",
+                "opencode-go/m-normal",
+                "opencode-go/m-bool",
+                "opencode-go/m-huge",
+            ])
+            self.assertIn("opencode_catalog", res["source"])
+
+    def test_opencode_provider_whitelist_and_blacklist_filter_dynamic_catalog(self) -> None:
+        v9_payload = [
+            {
+                "info": {"id": "opencode-go"},
+                "models": [
+                    {"id": "m1", "name": "Model 1", "type": "chat", "capabilities": {"tools": True}},
+                    {"id": "m2", "name": "Model 2", "type": "chat", "capabilities": {"tools": True}},
+                    {"id": "m3", "name": "Model 3", "type": "chat", "capabilities": {"tools": True}},
+                ],
+            }
+        ]
+        # Whitelist ["m1"] + blacklist ["m2"] keeps m1 and excludes m2, m3
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            _write_opencode_config(home, {
+                "model": "opencode-go/m0",
+                "provider": {
+                    "opencode-go": {
+                        "whitelist": ["m1"],
+                        "blacklist": ["m2"],
+                    }
+                },
+            })
+            _write_opencode_db(home, [("models-dev:v9:catalog", _encode_v9_catalog(v9_payload))])
+            res = _probe_opencode(home, [], False)
+            ids = [m["id"] for m in res["availableModels"]]
+            self.assertEqual(ids, ["opencode-go/m0", "opencode-go/m1"])
+            self.assertNotIn("opencode-go/m2", ids)
+            self.assertNotIn("opencode-go/m3", ids)
+
+        # Qualified IDs in whitelist/blacklist also match
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            _write_opencode_config(home, {
+                "model": "opencode-go/m0",
+                "provider": {
+                    "opencode-go": {
+                        "whitelist": ["opencode-go/m1", "opencode-go/m2"],
+                        "blacklist": ["opencode-go/m2"],
+                    }
+                },
+            })
+            _write_opencode_db(home, [("models-dev:v9:catalog", _encode_v9_catalog(v9_payload))])
+            res = _probe_opencode(home, [], False)
+            ids = [m["id"] for m in res["availableModels"]]
+            self.assertEqual(ids, ["opencode-go/m0", "opencode-go/m1"])
+            self.assertNotIn("opencode-go/m2", ids)
+
+        # Neutral control: no whitelist/blacklist includes all dynamic catalog models
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            _write_opencode_config(home, {
+                "model": "opencode-go/m0",
+                "provider": {"opencode-go": {}},
+            })
+            _write_opencode_db(home, [("models-dev:v9:catalog", _encode_v9_catalog(v9_payload))])
+            res = _probe_opencode(home, [], False)
+            ids = [m["id"] for m in res["availableModels"]]
+            self.assertEqual(ids, ["opencode-go/m0", "opencode-go/m1", "opencode-go/m2", "opencode-go/m3"])
+
 
 if __name__ == "__main__":
     unittest.main()

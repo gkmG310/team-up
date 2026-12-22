@@ -5,10 +5,17 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from teamupd.adapters.base import HostCliInfo
 from teamupd.adapters.codebuddy import CodeBuddyAdapter
@@ -19,9 +26,6 @@ from teamupd.adapters.registry import (
 )
 from teamupd.cli_versions import CLI_MIN_VERSIONS, evaluate_cli_version
 from trisession.model_probe import _clean_codebuddy_meta_str, _probe_codebuddy, probe_host_models
-
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestCodeBuddyAdapter(unittest.TestCase):
@@ -432,6 +436,122 @@ class TestCodeBuddyAdapter(unittest.TestCase):
         self.assertIn("codebuddy", content)
         self.assertIn("CodeBuddy", content)
         self.assertIn('codebuddy: ["CodeBuddy", "CB"]', content)
+
+    def test_windows_npm_cmd_resolves_package_bin_via_node_for_adapter_and_model_probe(self) -> None:
+        from teamupd.adapters.codebuddy import resolve_codebuddy_npm_node_entry
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            npm_dir = Path(tmpdir)
+            cmd_path = npm_dir / "codebuddy.CMD"
+            cmd_path.write_text("@ECHO off\r\n", encoding="utf-8")
+            node_exe = npm_dir / "node.exe"
+            node_exe.write_bytes(b"MZ")
+            pkg_dir = npm_dir / "node_modules" / "@tencent-ai" / "codebuddy-code"
+            (pkg_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (pkg_dir / "package.json").write_text(
+                json.dumps({"name": "@tencent-ai/codebuddy-code", "bin": {"codebuddy": "./bin/codebuddy"}}),
+                encoding="utf-8",
+            )
+            entry_bin = pkg_dir / "bin" / "codebuddy"
+            entry_bin.write_text("#!/usr/bin/env node\nconsole.log('ok');\n", encoding="utf-8")
+
+            resolved_node, resolved_entry = resolve_codebuddy_npm_node_entry(str(cmd_path))
+            self.assertEqual(Path(resolved_node), node_exe)
+            self.assertEqual(Path(resolved_entry), entry_bin)
+
+            adapter = CodeBuddyAdapter(exe_override=str(cmd_path))
+            with mock.patch("teamupd.adapters.base.detect_cli_version", return_value="2.191.3"):
+                info = adapter.discover()
+            self.assertEqual(info.status, "ready")
+            self.assertTrue(info.configured)
+            self.assertEqual(Path(info.exe), node_exe)
+            self.assertEqual(Path(info.extra["entry_js"]), entry_bin)
+            self.assertEqual(adapter.build_version_argv(info), [str(node_exe), str(entry_bin), "--version"])
+            argv = adapter.build_argv(info, workspace=npm_dir, prompt="hello")
+            self.assertEqual(argv[:2], [str(node_exe), str(entry_bin)])
+
+            # Model probe must launch [node.exe, bin/codebuddy, --help] rather than raw .CMD
+            captured_calls: list[list[str]] = []
+
+            def fake_run_ok(run_argv: list[str], cwd: Path, **kwargs: object) -> SimpleNamespace:
+                captured_calls.append(list(run_argv))
+                return SimpleNamespace(
+                    status="exited",
+                    exit_code=0,
+                    stdout=b"Currently supported: (deepseek-v3.2, gpt-5.3)\n",
+                    stderr=b"",
+                )
+
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("TEAMUP_SANDBOX", "TEAMUP_SKIP_CLI_VERSION_PROBE")}
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch("trisession.headless_job.run_headless_process", side_effect=fake_run_ok),
+            ):
+                res = _probe_codebuddy(None, exe_path=str(cmd_path), run_subprocess=True)
+            self.assertEqual([m["id"] for m in res["availableModels"]], ["deepseek-v3.2", "gpt-5.3"])
+            self.assertEqual(captured_calls, [[str(node_exe), str(entry_bin), "--help"]])
+
+            # Reject reparse point on entry_bin
+            fake_reparse = SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o755,
+                st_file_attributes=getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400),
+            )
+            orig_lstat = os.lstat
+
+            def patched_lstat(path: Path | str, *args: object, **kwargs: object) -> object:
+                if Path(path) == entry_bin:
+                    return fake_reparse
+                return orig_lstat(path, *args, **kwargs)
+
+            with mock.patch("teamupd.adapters.codebuddy.os.lstat", side_effect=patched_lstat):
+                self.assertEqual(resolve_codebuddy_npm_node_entry(str(cmd_path)), ("", ""))
+
+    def test_parse_output_rejects_negative_status_and_accepts_explicit_success(self) -> None:
+        adapter = CodeBuddyAdapter()
+        for bad_status in ("timeout", "timed_out", "cancelled", "canceled", "aborted", "error", "failed"):
+            raw = json.dumps({
+                "type": "result",
+                "status": bad_status,
+                "session_id": f"st-{bad_status}",
+                "result": "partial output",
+            }).encode("utf-8")
+            completed, sid, _model, summary = adapter.parse_output(raw)
+            self.assertFalse(completed, f"status {bad_status!r} must not return completed=True")
+            self.assertEqual(sid, f"st-{bad_status}")
+            self.assertEqual(summary, "")
+
+        ok_raw = json.dumps({
+            "type": "result",
+            "status": "success",
+            "subtype": "success",
+            "session_id": "st-ok",
+            "result": "all green",
+        }).encode("utf-8")
+        completed_ok, sid_ok, _model_ok, summary_ok = adapter.parse_output(ok_raw)
+        self.assertTrue(completed_ok)
+        self.assertEqual(sid_ok, "st-ok")
+        self.assertEqual(summary_ok, "all green")
+
+    def test_teamup_cli_accepts_codebuddy_role(self) -> None:
+        import sys
+
+        repo_str = str(REPO_ROOT)
+        if repo_str not in sys.path:
+            sys.path.insert(0, repo_str)
+        from scripts import teamup_cli
+
+        args = teamup_cli.parser().parse_args([
+            "task",
+            "retry-card",
+            "--task",
+            "TASK-12345678",
+            "--card",
+            "card-1",
+            "--exclude-role",
+            "codebuddy",
+        ])
+        self.assertEqual(args.exclude_role, "codebuddy")
+        self.assertIn('"codebuddy"', teamup_cli.dispatch_help())
 
 
 if __name__ == "__main__":
