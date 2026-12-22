@@ -427,6 +427,39 @@ class TestEvidenceGates(unittest.TestCase):
         self.assertFalse(r_fail["tiers"]["L2"])
         self.assertFalse(r_fail["gate"]["passed"])
 
+    def test_reject_dry_run_info_subcommands_and_bare_targets(self) -> None:
+        non_exec = (
+            ["pytest", "--collect-only"],
+            ["pytest", "--co"],
+            ["pytest", "--fixtures"],
+            ["pytest", "--markers"],
+            ["python", "-m", "pytest", "--collect-only"],
+            ["cargo", "test", "--no-run"],
+            ["docker", "-v"],
+            ["podman", "-v"],
+            ["docker", "info"],
+            ["ruff", "rule", "E501"],
+            ["ruff", "linter"],
+            ["ruff", "--show-settings"],
+            ["ruff"],
+            ["tsc", "--showConfig"],
+            ["node", "-c"],
+            ["python", "-m", "py_compile"],
+        )
+        for argv in non_exec:
+            self.assertEqual(classify_check_level("check", argv), "L0", msg=f"should be L0: {argv}")
+            res = evaluate_artifact_evidence(
+                checks=[{"name": "check", "argv": argv, "exitCode": 0}],
+                required_level="L1",
+            )
+            self.assertEqual(res["level"], "L0", msg=f"should stay L0: {argv}")
+            self.assertFalse(res["gate"]["passed"])
+
+        # Real invocations with targets still classify properly.
+        self.assertEqual(classify_check_level("check", ["node", "-c", "app.js"]), "L1")
+        self.assertEqual(classify_check_level("check", ["python", "-m", "py_compile", "app.py"]), "L1")
+        self.assertEqual(classify_check_level("check", ["docker", "run", "--rm", "alpine", "echo", "ok"]), "L3")
+
 
 if __name__ == "__main__":
     unittest.main()

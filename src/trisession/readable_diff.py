@@ -122,6 +122,8 @@ def _redact_assignment_kv(match: re.Match[str]) -> str:
     key, sep, value = match.groups()
     if value == _REDACTED or _is_numeric_token_metric(key, value):
         return match.group(0)
+    if key in _PY_NON_SECRET_TUPLE_KEYS and sep.endswith("=") and value.startswith("="):
+        return match.group(0)
     return f"{key}{sep}{_REDACTED}"
 
 

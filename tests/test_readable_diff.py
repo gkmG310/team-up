@@ -555,6 +555,23 @@ class ReadableDiffTest(unittest.TestCase):
         self.assertLess(time.monotonic() - t_json, 0.5)
         self.assertFalse(big_amb)
 
+        # P1-3 comparison expression for non-secret tuple keys stays readable,
+        # while password comparisons and spaced `= =secret` assignments stay redacted.
+        cmp_out, cmp_amb = readable_diff._redact_document_checked("if dedup_key == (a, b):\n    pass", suffix=".py")
+        self.assertEqual(cmp_out, "if dedup_key == (a, b):\n    pass")
+        self.assertFalse(cmp_amb)
+
+        cmp_tight, _ = readable_diff._redact_document_checked("if dedup_key==(a, b):\n    pass", suffix=".py")
+        self.assertEqual(cmp_tight, "if dedup_key==(a, b):\n    pass")
+
+        pw_cmp, _ = readable_diff._redact_document_checked("if password == 'supersecret':\n    pass", suffix=".py")
+        self.assertNotIn("supersecret", pw_cmp)
+        self.assertIn("[SECRET_REDACTED]", pw_cmp)
+
+        spaced_eq, _ = readable_diff._redact_document_checked("dedup_key = =supersecret", suffix=".py")
+        self.assertNotIn("supersecret", spaced_eq)
+        self.assertIn("[SECRET_REDACTED]", spaced_eq)
+
 
 if __name__ == "__main__":
     unittest.main()

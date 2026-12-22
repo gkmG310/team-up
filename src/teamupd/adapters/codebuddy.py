@@ -45,6 +45,10 @@ _NEGATIVE_RESULT_VALUES = frozenset((
     "timeout",
     "timed_out",
     "interrupted",
+    "stopped",
+    "incomplete",
+    "denied",
+    "rejected",
 ))
 
 
@@ -387,10 +391,18 @@ class CodeBuddyAdapter(CliAdapter):
                 sid = str(ev.get("session_id") or ev.get("sessionId"))
             if not result_seen and ev_t == "result":
                 result_seen = True
-                subtype = str(ev.get("subtype") or "").strip().lower()
-                status = str(ev.get("status") or "").strip().lower()
+                raw_subtype = ev.get("subtype")
+                raw_status = ev.get("status")
+                bad_type = (
+                    (raw_subtype is not None and not isinstance(raw_subtype, str))
+                    or (raw_status is not None and not isinstance(raw_status, str))
+                )
+                subtype = raw_subtype.strip().lower() if isinstance(raw_subtype, str) else ""
+                status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
                 if (
-                    ev.get("is_error")
+                    bad_type
+                    or ev.get("is_error")
+                    or bool(ev.get("error"))
                     or _is_negative_result_field(subtype)
                     or _is_negative_result_field(status)
                 ):

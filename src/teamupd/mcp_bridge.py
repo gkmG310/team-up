@@ -4711,6 +4711,8 @@ class McpLeaseManager:
                     return self._settle_cancelled(lease)
                 if cancel_state is None:
                     raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
+                summary_raw = str(summary or "").strip()
+                reason_raw = str(reason or "").strip()
                 summary_clean = _redact_bounded(summary, _SUMMARY_MAX_CHARS)
                 reason_full = _redact_bounded(reason, 2000)
                 reason_text = _redact_bounded(reason_full, 240)
@@ -4778,8 +4780,8 @@ class McpLeaseManager:
                             reported_usage=attempt_usage,
                         )
                         rc = self._normalize_submit_failure_reason_code(
-                            reason_full,
-                            summary_clean,
+                            reason_raw[:2000] if reason_raw else reason_full,
+                            summary_raw[:_SUMMARY_MAX_CHARS] if summary_raw else summary_clean,
                             last_remote_policy_error=last_policy_err,
                         )
                         conclusion = extract_first_line_conclusion(summary_clean or reason_text, max_chars=220) or "执行失败"
@@ -4875,11 +4877,12 @@ class McpLeaseManager:
                 raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，请稍后重试", status=503)
             with self._lock:
                 last_policy_err = str(lease.last_remote_policy_error or "")
+            reason_raw = str(reason or "").strip()
             reason_full = _redact_bounded(reason, 2000)
             summary = _redact_bounded(reason_full, _SUMMARY_MAX_CHARS) or "桌面端 MCP 主动释放卡片"
             rc = self._normalize_submit_failure_reason_code(
-                reason_full,
-                summary if reason_full else "",
+                reason_raw[:2000] if reason_raw else reason_full,
+                summary if reason_raw else "",
                 last_remote_policy_error=last_policy_err,
                 default_code="mcp_worker_released",
             )

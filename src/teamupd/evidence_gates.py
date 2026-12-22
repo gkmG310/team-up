@@ -42,10 +42,22 @@ _L1_EXES: frozenset[str] = frozenset(
     {"py_compile", "tsc", "ruff", "eslint", "mypy", "flake8", "pylint", "pyright", "biome"}
 )
 _PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$|^py$")
-_INFO_ONLY_FLAGS: frozenset[str] = frozenset({"--version", "-V", "--help", "-h"})
-_INFO_ONLY_SUBCOMMANDS: frozenset[str] = frozenset({"help", "version"})
+_INFO_ONLY_FLAGS: frozenset[str] = frozenset({
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--collect-only",
+    "--co",
+    "--fixtures",
+    "--markers",
+    "--no-run",
+    "--show-settings",
+    "--showconfig",
+})
+_INFO_ONLY_SUBCOMMANDS: frozenset[str] = frozenset({"help", "version", "rule", "linter", "info"})
 _VERSION_SHORT_V_EXES: frozenset[str] = frozenset(
-    {"node", "npm", "pnpm", "yarn", "tsc", "eslint", "deno", "bun"}
+    {"node", "npm", "pnpm", "yarn", "tsc", "eslint", "deno", "bun", "docker", "podman"}
 )
 _LEGACY_ARTIFACT_CHECK_KINDS: frozenset[str] = frozenset(
     {"readback_confirmed", "conclusion_present", "citations_present"}
@@ -116,18 +128,19 @@ def _is_non_executing_info_argv(exe: str, rest: Sequence[str]) -> bool:
 
     first_pos = ""
     for tok in args_before_dd:
-        if tok in _INFO_ONLY_FLAGS:
+        tok_low = tok.lower()
+        if tok in _INFO_ONLY_FLAGS or tok_low in _INFO_ONLY_FLAGS:
             return True
         if tok == "-v" and exe in _VERSION_SHORT_V_EXES:
             return True
         if not first_pos and not tok.startswith("-"):
-            first_pos = tok.lower()
+            first_pos = tok_low
 
     if first_pos in _INFO_ONLY_SUBCOMMANDS:
         return True
 
-    # Bare `ruff -v` (with no subcommand or target path) does not execute a lint check.
-    if exe == "ruff" and not first_pos and "-v" in args_before_dd:
+    # Bare `ruff` (no subcommand or target path) does not execute a lint check.
+    if exe == "ruff" and not first_pos:
         return True
 
     return False
@@ -217,9 +230,10 @@ def _classify_argv_command(argv: Sequence[Any] | None) -> str:
         return ""
 
     if exe == "node":
-        for tok in rest:
+        for i, tok in enumerate(rest):
             if tok in ("--check", "-c"):
-                return "L1"
+                # Require at least one target file argument after --check / -c.
+                return "L1" if any(t.strip() and not t.startswith("-") for t in rest[i + 1 :]) else ""
             if not tok.startswith("-"):
                 break
         return ""
@@ -232,6 +246,8 @@ def _classify_argv_command(argv: Sequence[Any] | None) -> str:
                 mod = rest[idx + 1].strip().lower().split(".", 1)[0]
                 mod_rest = rest[idx + 2 :]
                 if _is_non_executing_info_argv(mod, mod_rest):
+                    return ""
+                if mod == "py_compile" and not any(t.strip() and not t.startswith("-") for t in mod_rest):
                     return ""
                 if mod in _L3_EXES:
                     return "L3"

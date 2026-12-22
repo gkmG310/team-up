@@ -283,6 +283,39 @@ class PrReviewLedger:
                         cols = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
                         if "claim_gen" not in cols:
                             conn.execute(f"ALTER TABLE {table} ADD COLUMN claim_gen INTEGER NOT NULL DEFAULT 0")
+                    # Normalize any legacy mixed-case repo keys on migration (keep latest row on collision).
+                    legacy_rows = conn.execute(
+                        "SELECT repo, pr_number, head_sha, updated_at FROM pr_reviews WHERE repo != LOWER(repo)"
+                    ).fetchall()
+                    for lr in legacy_rows:
+                        old_repo = str(lr["repo"])
+                        new_repo = old_repo.lower()
+                        existing = conn.execute(
+                            "SELECT updated_at FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?",
+                            (new_repo, int(lr["pr_number"]), str(lr["head_sha"])),
+                        ).fetchone()
+                        if existing is None:
+                            conn.execute(
+                                "UPDATE pr_reviews SET repo = ? WHERE repo = ? AND pr_number = ? AND head_sha = ?",
+                                (new_repo, old_repo, int(lr["pr_number"]), str(lr["head_sha"])),
+                            )
+                        elif str(lr["updated_at"]) > str(existing["updated_at"]):
+                            conn.execute(
+                                "DELETE FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?",
+                                (new_repo, int(lr["pr_number"]), str(lr["head_sha"])),
+                            )
+                            conn.execute(
+                                "UPDATE pr_reviews SET repo = ? WHERE repo = ? AND pr_number = ? AND head_sha = ?",
+                                (new_repo, old_repo, int(lr["pr_number"]), str(lr["head_sha"])),
+                            )
+                        else:
+                            conn.execute(
+                                "DELETE FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?",
+                                (old_repo, int(lr["pr_number"]), str(lr["head_sha"])),
+                            )
+                    conn.execute(
+                        "UPDATE pr_review_events SET repo = LOWER(repo) WHERE repo != LOWER(repo)"
+                    )
                     conn.execute(
                         """
                         CREATE INDEX IF NOT EXISTS idx_pr_review_events_lookup
@@ -606,6 +639,10 @@ class PrReviewLedger:
                         row_review_id = str(row["review_id"])
                         row_claim_gen = int(row["claim_gen"] or 0)
                         if not authorized_override:
+                            if row_claim_gen > 0 and clean_claim_gen is None:
+                                raise ValueError(
+                                    f"stale_claim_gen: claim_gen={row_claim_gen} required for claimed review"
+                                )
                             if clean_claim_gen is not None and clean_claim_gen != row_claim_gen:
                                 raise ValueError(
                                     f"stale_claim_gen: expected claim_gen={row_claim_gen}, got {clean_claim_gen}"
@@ -619,7 +656,7 @@ class PrReviewLedger:
                                     f"cannot_overwrite_completed_verdict: {row_verdict!r} cannot be "
                                     f"overwritten by {clean_verdict!r} without force=True"
                                 )
-                        store_claim_gen = row_claim_gen
+                        store_claim_gen = (row_claim_gen + 1) if authorized_override else row_claim_gen
                     else:
                         if not authorized_override and clean_claim_gen not in (None, 0):
                             raise ValueError(
@@ -663,7 +700,7 @@ class PrReviewLedger:
                                 """
                                 UPDATE pr_reviews
                                 SET verdict = ?, reviewer_role = ?, summary = ?,
-                                    findings_count = ?, review_id = ?, updated_at = ?
+                                    findings_count = ?, review_id = ?, claim_gen = ?, updated_at = ?
                                 WHERE repo = ? AND pr_number = ? AND head_sha = ?
                                 """,
                                 (
@@ -672,6 +709,7 @@ class PrReviewLedger:
                                     clean_summary,
                                     clean_findings,
                                     clean_review_id,
+                                    store_claim_gen,
                                     ts_iso,
                                     clean_repo,
                                     clean_pr,

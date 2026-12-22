@@ -4284,13 +4284,18 @@ class TeamUpStore(StoreTelemetryMixin):
                                 details={"conflictingTaskRefs": [at["task_ref"]]},
                             )
 
-                # P2-3: Refuse re-queuing target cards that have zero remaining claimable roles
-                # (e.g. excluded by remote-policy denial) so rework never turns a policy-blocked
-                # card into an unclaimable task that later fails with headless_launch_failed.
+                # P2-3: Refuse re-queuing target OR reopened downstream cards that have zero remaining
+                # claimable roles (e.g. excluded by remote-policy denial) so rework never turns a
+                # policy-blocked card into an unclaimable task that later fails with headless_launch_failed.
+                reopen_tasks = self._compute_reopened_tasks_locked(
+                    conn, run_id, [t for t, _ in target_rows], downstream_rows
+                )
+                reopen_ids = {str(rt["card_id"]) for rt in reopen_tasks}
                 valid_targets = set(_active_roles()) | set(_pull_worker_roles())
                 unclaimable_cards: list[dict[str, Any]] = []
                 resolved_exclusions: dict[str, set[str]] = {}
-                for t, _fb_text in target_rows:
+                target_id_set = {str(t["card_id"]) for t, _ in target_rows}
+                for t in reopen_tasks:
                     cid = str(t["card_id"])
                     prior_excluded = {
                         str(r).strip().lower()
@@ -4304,7 +4309,7 @@ class TeamUpStore(StoreTelemetryMixin):
                     }
                     valid_eligible = eligible & valid_targets
                     excluded = set(prior_excluded)
-                    if exclude_previous_role and t["assigned_role"]:
+                    if cid in target_id_set and exclude_previous_role and t["assigned_role"]:
                         excluded.add(str(t["assigned_role"]).strip().lower())
                         if not (valid_eligible - excluded):
                             excluded = set(prior_excluded)
@@ -4315,7 +4320,8 @@ class TeamUpStore(StoreTelemetryMixin):
                             "eligibleRoles": sorted(eligible),
                             "excludedRoles": sorted(excluded),
                         })
-                    resolved_exclusions[cid] = excluded
+                    if cid in target_id_set:
+                        resolved_exclusions[cid] = excluded
                 if unclaimable_cards:
                     bad_ids = ", ".join(item["cardId"] for item in unclaimable_cards)
                     raise StoreError(
@@ -4325,12 +4331,7 @@ class TeamUpStore(StoreTelemetryMixin):
                         details={"unclaimableCards": unclaimable_cards},
                     )
 
-                # P1-2: Compute the EXACT set of tasks that will actually be reopened, and verify/consume
-                # controlled_op readback grants ONLY for cards in that exact reopen set!
-                reopen_tasks = self._compute_reopened_tasks_locked(
-                    conn, run_id, [t for t, _ in target_rows], downstream_rows
-                )
-                reopen_ids = {str(rt["card_id"]) for rt in reopen_tasks}
+                # P1-2: Verify/consume controlled_op readback grants ONLY for cards in that exact reopen set!
                 self._verify_and_consume_controlled_op_grants_locked(
                     conn,
                     row,

@@ -508,7 +508,19 @@ class TestCodeBuddyAdapter(unittest.TestCase):
 
     def test_parse_output_rejects_negative_status_and_accepts_explicit_success(self) -> None:
         adapter = CodeBuddyAdapter()
-        for bad_status in ("timeout", "timed_out", "cancelled", "canceled", "aborted", "error", "failed"):
+        for bad_status in (
+            "timeout",
+            "timed_out",
+            "cancelled",
+            "canceled",
+            "aborted",
+            "error",
+            "failed",
+            "stopped",
+            "incomplete",
+            "denied",
+            "rejected",
+        ):
             raw = json.dumps({
                 "type": "result",
                 "status": bad_status,
@@ -519,6 +531,17 @@ class TestCodeBuddyAdapter(unittest.TestCase):
             self.assertFalse(completed, f"status {bad_status!r} must not return completed=True")
             self.assertEqual(sid, f"st-{bad_status}")
             self.assertEqual(summary, "")
+
+        for bad_payload in (
+            {"type": "result", "status": "success", "error": "boom"},
+            {"type": "result", "status": {"code": "cancelled"}},
+            {"type": "result", "subtype": 123},
+        ):
+            completed_bad, _sid_bad, _model_bad, summary_bad = adapter.parse_output(
+                json.dumps(bad_payload).encode("utf-8")
+            )
+            self.assertFalse(completed_bad, f"payload {bad_payload!r} must not return completed=True")
+            self.assertEqual(summary_bad, "")
 
         ok_raw = json.dumps({
             "type": "result",

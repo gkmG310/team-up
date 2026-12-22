@@ -642,6 +642,56 @@ class TestPrReviewLoop(unittest.TestCase):
                 self.assertTrue(claim["claimed"])
                 self.assertEqual(claim["headSha"], full_sha)
 
+    def test_claim_gen_required_on_claimed_rows_and_override_bumps_gen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger = PrReviewLedger(Path(tmpdir) / "pr_reviews.db")
+            t0 = datetime(2026, 12, 22, 0, 0, tzinfo=timezone.utc)
+            t31 = t0 + timedelta(minutes=31)
+            sha = "2" * 40
+            c1 = ledger.claim_review("Org/Repo", 201, sha, now=t0)
+            c2 = ledger.claim_review("org/repo", 201, sha, now=t31)
+            self.assertEqual(c1["claimGen"], 1)
+            self.assertEqual(c2["claimGen"], 2)
+
+            # Omitting claim_gen on a claimed row (even with empty review_id) must fail.
+            with self.assertRaisesRegex(ValueError, "stale_claim_gen"):
+                ledger.record_review("org/repo", 201, sha, verdict="approved")
+
+            # Valid claim_gen succeeds.
+            ledger.record_review("org/repo", 201, sha, verdict="changes_requested", claim_gen=2)
+
+            # override_verdict bumps claim_gen so prior claim_gen=2 can no longer clobber.
+            ledger.record_review("org/repo", 201, sha, verdict="approved", override_verdict=True, summary="override")
+            with self.assertRaisesRegex(ValueError, "stale_claim_gen"):
+                ledger.record_review("org/repo", 201, sha, verdict="approved", claim_gen=2, summary="clobber")
+
+    def test_legacy_mixed_case_repo_migration_normalizes_to_lowercase(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "legacy.db"
+            sha = "3" * 40
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute(
+                    "CREATE TABLE pr_reviews ("
+                    "repo TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, "
+                    "verdict TEXT NOT NULL, reviewer_role TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', "
+                    "findings_count INTEGER NOT NULL DEFAULT 0, review_id TEXT NOT NULL DEFAULT '', "
+                    "updated_at TEXT NOT NULL, PRIMARY KEY (repo, pr_number, head_sha))"
+                )
+                conn.execute(
+                    "INSERT INTO pr_reviews VALUES ('LegacyOrg/LegacyRepo', 7, ?, 'approved', '', 'old', 0, '', '2026-01-01T00:00:00+00:00')",
+                    (sha,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            ledger = PrReviewLedger(db_path)
+            check = ledger.should_review("LegacyOrg/LegacyRepo", 7, sha)
+            self.assertFalse(check["shouldReview"])
+            self.assertEqual(check["reason"], "already_reviewed_sha")
+            self.assertEqual(check["previousVerdict"], "approved")
+
 
 if __name__ == "__main__":
     unittest.main()

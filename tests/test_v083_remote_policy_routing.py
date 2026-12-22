@@ -526,6 +526,70 @@ class RemotePolicyRoutingTests(unittest.TestCase):
             self.assertEqual(json.loads(str(t1["excluded_roles_json"])), ["geminiweb"])
             self.assertNotEqual(t1["reason_code"], "headless_launch_failed")
 
+    def test_raw_reason_policy_code_preserved_despite_redaction_expansion(self) -> None:
+        run = self._create_run(eligible_roles=["geminiweb", "codex"], max_attempts=2)
+        run_id = str(run["runId"])
+        claimed = self.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
+        self.assertTrue(claimed.get("claimed"))
+        did = str(claimed["card"]["dispatchId"])
+
+        # Raw len is 701 (<2000), but redacting `token=a ` expands past 2000 chars.
+        reason = ("token=a " * 85) + "sensitive_path_denied"
+        self.assertLess(len(reason), 2000)
+        res = self.mgr.submit(did, role="geminiweb", passed=False, reason=reason, summary="failed")
+        self.assertEqual(res["reasonCode"], "sensitive_path_denied")
+        t1 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(json.loads(str(t1["excluded_roles_json"])), ["geminiweb"])
+
+    def test_rework_rejects_unclaimable_reopened_downstream_card(self) -> None:
+        run = self._create_run(
+            eligible_roles=["codex"],
+            max_attempts=2,
+            cards=[
+                {
+                    "cardId": "card-1",
+                    "title": "Upstream codex card",
+                    "summary": "Edit src/ok.py",
+                    "paths": ["src/ok.py"],
+                    "eligibleRoles": ["codex"],
+                    "maxAttempts": 2,
+                },
+                {
+                    "cardId": "card-2",
+                    "title": "Downstream geminiweb-only card",
+                    "summary": "Edit src/target.py",
+                    "paths": ["src/target.py"],
+                    "dependsOn": ["card-1"],
+                    "eligibleRoles": ["geminiweb"],
+                    "maxAttempts": 2,
+                },
+            ],
+        )
+        run_id = str(run["runId"])
+        task_ref = str(run["taskRef"])
+
+        j1 = self.store.claim_next_dispatch(available_roles={"codex"})
+        assert j1 is not None
+        self.store.finish_dispatch(j1["dispatchId"], passed=True, commit_sha="c" * 40, summary="c1 ok")
+
+        j2 = self.store.claim_next_dispatch(available_roles={"geminiweb"})
+        assert j2 is not None
+        self.store.finish_dispatch(j2["dispatchId"], passed=False, reason_code="sensitive_path_denied", summary="denied")
+
+        with self.assertRaises(StoreError) as ctx:
+            self.store.rework_cards_from_review(
+                task_ref,
+                feedback_by_card={"card-1": "Fix upstream"},
+                exclude_previous_role=False,
+            )
+        self.assertEqual(ctx.exception.code, "rework_no_eligible_roles")
+        self.assertIn("card-2", str(ctx.exception))
+        t1 = self._read_task_row(run_id, "card-1")
+        t2 = self._read_task_row(run_id, "card-2")
+        self.assertEqual(t1["status"], "passed")
+        self.assertEqual(t2["status"], "blocked_failed")
+        self.assertEqual(json.loads(str(t2["excluded_roles_json"])), ["geminiweb"])
+
 
 if __name__ == "__main__":
     unittest.main()
