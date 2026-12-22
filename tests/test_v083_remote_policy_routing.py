@@ -574,7 +574,18 @@ class RemotePolicyRoutingTests(unittest.TestCase):
 
         j2 = self.store.claim_next_dispatch(available_roles={"geminiweb"})
         assert j2 is not None
-        self.store.finish_dispatch(j2["dispatchId"], passed=False, reason_code="sensitive_path_denied", summary="denied")
+        # Simulate a passed downstream card whose sole eligible role was later excluded by policy;
+        # reworking upstream card-1 would reopen card-2 into an unclaimable queued state.
+        self.store.finish_dispatch(j2["dispatchId"], passed=True, commit_sha="d" * 40, summary="c2 ok")
+        conn = self.store._connect()
+        try:
+            conn.execute(
+                "UPDATE tasks SET excluded_roles_json = ? WHERE run_id = ? AND card_id = 'card-2'",
+                (json.dumps(["geminiweb"]), run_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
         with self.assertRaises(StoreError) as ctx:
             self.store.rework_cards_from_review(
@@ -587,7 +598,7 @@ class RemotePolicyRoutingTests(unittest.TestCase):
         t1 = self._read_task_row(run_id, "card-1")
         t2 = self._read_task_row(run_id, "card-2")
         self.assertEqual(t1["status"], "passed")
-        self.assertEqual(t2["status"], "blocked_failed")
+        self.assertEqual(t2["status"], "passed")
         self.assertEqual(json.loads(str(t2["excluded_roles_json"])), ["geminiweb"])
 
 

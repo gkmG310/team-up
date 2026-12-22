@@ -62,7 +62,7 @@ _YAML_KV_RE = re.compile(
 )
 _ASSIGN_KV_RE = re.compile(
     rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
-    rf'(\s*(?::?=|:)\s*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;"\\\'`]+)',
+    rf'(\s*(?:={{2,3}}|:?=|:)\s*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;"\\\'`]+)',
     re.IGNORECASE,
 )
 _UNCLOSED_KV_RE = re.compile(
@@ -122,7 +122,7 @@ def _redact_assignment_kv(match: re.Match[str]) -> str:
     key, sep, value = match.groups()
     if value == _REDACTED or _is_numeric_token_metric(key, value):
         return match.group(0)
-    if key in _PY_NON_SECRET_TUPLE_KEYS and sep.endswith("=") and value.startswith("="):
+    if key in _PY_NON_SECRET_TUPLE_KEYS and sep.strip() in ("==", "==="):
         return match.group(0)
     return f"{key}{sep}{_REDACTED}"
 
