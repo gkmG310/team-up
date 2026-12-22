@@ -50,11 +50,33 @@ _INFO_ONLY_FLAGS: frozenset[str] = frozenset({
     "--collect-only",
     "--co",
     "--fixtures",
+    "--fixtures-per-test",
     "--markers",
+    "--setup-plan",
+    "--setup-only",
+    "--cache-show",
+    "--trace-config",
+    "--list",
+    "--listtests",
+    "--list-tests",
+    "-list",
     "--no-run",
     "--show-settings",
     "--showconfig",
 })
+_INFO_ONLY_FLAG_PREFIXES: tuple[str, ...] = tuple(
+    f"{flag.lower()}=" for flag in _INFO_ONLY_FLAGS if flag.startswith("--") or flag == "-list"
+)
+_ZERO_TESTS_COUNT_KEYS: tuple[str, ...] = (
+    "testsRun",
+    "tests_run",
+    "executedCount",
+    "executed_count",
+    "ran",
+)
+_ZERO_TESTS_OUTPUT_RE = re.compile(
+    r"(?i)\bno tests ran\b|\bran 0 tests\b|\bcollected 0 items\b"
+)
 _INFO_ONLY_SUBCOMMANDS: frozenset[str] = frozenset({"help", "version", "rule", "linter", "info"})
 _VERSION_SHORT_V_EXES: frozenset[str] = frozenset(
     {"node", "npm", "pnpm", "yarn", "tsc", "eslint", "deno", "bun", "docker", "podman"}
@@ -129,7 +151,11 @@ def _is_non_executing_info_argv(exe: str, rest: Sequence[str]) -> bool:
     first_pos = ""
     for tok in args_before_dd:
         tok_low = tok.lower()
-        if tok in _INFO_ONLY_FLAGS or tok_low in _INFO_ONLY_FLAGS:
+        if (
+            tok in _INFO_ONLY_FLAGS
+            or tok_low in _INFO_ONLY_FLAGS
+            or any(tok_low.startswith(prefix) for prefix in _INFO_ONLY_FLAG_PREFIXES)
+        ):
             return True
         if tok == "-v" and exe in _VERSION_SHORT_V_EXES:
             return True
@@ -362,6 +388,23 @@ def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
     elif level == "L0":
         passed = False
         reason = "unknown_check_level"
+    elif level == "L2":
+        zero_executed = False
+        for count_key in _ZERO_TESTS_COUNT_KEYS:
+            if count_key in raw and raw[count_key] is not None:
+                count_val = raw[count_key]
+                if not (type(count_val) is int and count_val > 0):
+                    zero_executed = True
+                    break
+        if not zero_executed:
+            for out_key in ("stdout", "output"):
+                out_val = raw.get(out_key)
+                if isinstance(out_val, str) and out_val and _ZERO_TESTS_OUTPUT_RE.search(out_val):
+                    zero_executed = True
+                    break
+        if zero_executed:
+            passed = False
+            reason = "zero_tests_executed"
 
     out: dict[str, Any] = {
         "name": display_name,

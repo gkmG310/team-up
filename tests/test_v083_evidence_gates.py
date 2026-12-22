@@ -1,8 +1,11 @@
 """Offline unit tests for L1-L4 evidence gates and artifacts integration."""
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -459,6 +462,151 @@ class TestEvidenceGates(unittest.TestCase):
         self.assertEqual(classify_check_level("check", ["node", "-c", "app.js"]), "L1")
         self.assertEqual(classify_check_level("check", ["python", "-m", "py_compile", "app.py"]), "L1")
         self.assertEqual(classify_check_level("check", ["docker", "run", "--rm", "alpine", "echo", "ok"]), "L3")
+
+    def test_reject_plan_and_enumeration_flags_and_equals_prefixes(self) -> None:
+        non_exec_l2 = (
+            ["pytest", "--setup-plan", "-q"],
+            ["python", "-m", "pytest", "--setup-plan", "-q"],
+            ["pytest", "--setup-only"],
+            ["pytest", "--fixtures-per-test"],
+            ["pytest", "--cache-show"],
+            ["pytest", "--trace-config"],
+            ["pytest", "--list"],
+            ["jest", "--listTests"],
+            ["vitest", "--list-tests"],
+            ["cargo", "test", "--list"],
+            ["go", "test", "-list", ".*"],
+            ["go", "test", "-list=.*"],
+            ["pytest", "--setup-plan=foo"],
+            ["pytest", "--cache-show=bar"],
+            ["pytest", "--collect-only=1"],
+        )
+        for argv in non_exec_l2:
+            self.assertEqual(classify_check_level("unit_tests", argv), "L0", msg=f"should be L0: {argv}")
+            res = evaluate_artifact_evidence(
+                checks=[
+                    {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0},
+                    {"name": "unit_tests", "argv": argv, "exitCode": 0},
+                ],
+                required_level="L2",
+            )
+            self.assertEqual(res["level"], "L0", msg=f"should stay L0: {argv}")
+            self.assertFalse(res["tiers"]["L2"])
+            self.assertFalse(res["gate"]["passed"])
+
+        for ok_argv in (["pytest", "-q"], ["pytest", "-v"], ["python", "-m", "pytest", "-q"]):
+            self.assertEqual(classify_check_level("unit_tests", ok_argv), "L2")
+            res_ok = evaluate_artifact_evidence(
+                checks=[
+                    {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0},
+                    {"name": "unit_tests", "argv": ok_argv, "exitCode": 0},
+                ],
+                required_level="L2",
+            )
+            self.assertEqual(res_ok["level"], "L2", msg=f"should pass L2: {ok_argv}")
+            self.assertTrue(res_ok["gate"]["passed"])
+
+    def test_reject_zero_executed_l2_counts_and_output_markers(self) -> None:
+        l1_check = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
+        bad_extras: tuple[dict[str, object], ...] = (
+            {"testsRun": 0},
+            {"tests_run": 0},
+            {"executedCount": -1},
+            {"executed_count": 0},
+            {"ran": False},
+            {"testsRun": True},
+            {"testsRun": 1.0},
+            {"ran": "1"},
+            {"stdout": "no tests ran in 0.01s"},
+            {"stdout": "collected 0 items\n"},
+            {"stdout": "Ran 0 tests in 0.000s\n\nOK"},
+            {"output": "No Tests Ran"},
+            {"output": "Collected 0 items"},
+            {"output": "Ran 0 tests in 0.001s"},
+        )
+        for extra in bad_extras:
+            l2_check: dict[str, object] = {
+                "name": "unit_tests",
+                "argv": ["pytest", "-q"],
+                "exitCode": 0,
+            }
+            l2_check.update(extra)
+            res = evaluate_artifact_evidence(
+                checks=[l1_check, l2_check],
+                required_level="L2",
+            )
+            self.assertEqual(res["level"], "L1", msg=f"should degrade to L1 for {extra!r}")
+            self.assertTrue(res["tiers"]["L1"])
+            self.assertFalse(res["tiers"]["L2"])
+            self.assertFalse(res["gate"]["passed"])
+            self.assertEqual(len(res["failedChecks"]), 1)
+            self.assertEqual(res["failedChecks"][0].get("reason"), "zero_tests_executed")
+
+        for good_extra in ({"testsRun": 3}, {"ran": 1}, {"testsRun": None}, {"stdout": "2 passed in 0.05s"}):
+            l2_ok: dict[str, object] = {
+                "name": "unit_tests",
+                "argv": ["pytest", "-q"],
+                "exitCode": 0,
+            }
+            l2_ok.update(good_extra)
+            res_ok = evaluate_artifact_evidence(
+                checks=[l1_check, l2_ok],
+                required_level="L2",
+            )
+            self.assertEqual(res_ok["level"], "L2", msg=f"should pass L2 for {good_extra!r}")
+            self.assertTrue(res_ok["gate"]["passed"])
+
+    def test_subprocess_pytest_setup_plan_and_failing_test_rejected_for_l2(self) -> None:
+        if importlib.util.find_spec("pytest") is None:
+            self.skipTest("pytest is not installed in this environment")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sample = Path(tmpdir) / "test_sample.py"
+            sample.write_text("def test_false():\n    assert False\n", encoding="utf-8")
+
+            py_compile_argv = [sys.executable, "-m", "py_compile", str(sample)]
+            r_compile = subprocess.run(py_compile_argv, capture_output=True, text=True, check=False)
+            self.assertEqual(r_compile.returncode, 0)
+
+            setup_plan_argv = [sys.executable, "-m", "pytest", "--setup-plan", "-q", str(sample)]
+            r_plan = subprocess.run(setup_plan_argv, capture_output=True, text=True, check=False)
+            self.assertEqual(r_plan.returncode, 0)
+
+            ev_plan = evaluate_artifact_evidence(
+                checks=[
+                    {"name": "py_compile", "argv": py_compile_argv, "exitCode": r_compile.returncode},
+                    {
+                        "name": "unit_tests",
+                        "argv": setup_plan_argv,
+                        "exitCode": r_plan.returncode,
+                        "stdout": r_plan.stdout,
+                    },
+                ],
+                required_level="L2",
+            )
+            self.assertEqual(ev_plan["level"], "L0")
+            self.assertFalse(ev_plan["tiers"]["L2"])
+            self.assertFalse(ev_plan["gate"]["passed"])
+
+            pytest_argv = [sys.executable, "-m", "pytest", "-q", str(sample)]
+            r_pytest = subprocess.run(pytest_argv, capture_output=True, text=True, check=False)
+            self.assertEqual(r_pytest.returncode, 1)
+
+            ev_real = evaluate_artifact_evidence(
+                checks=[
+                    {"name": "py_compile", "argv": py_compile_argv, "exitCode": r_compile.returncode},
+                    {
+                        "name": "unit_tests",
+                        "argv": pytest_argv,
+                        "exitCode": r_pytest.returncode,
+                        "stdout": r_pytest.stdout,
+                    },
+                ],
+                required_level="L2",
+            )
+            self.assertEqual(ev_real["level"], "L1")
+            self.assertFalse(ev_real["tiers"]["L2"])
+            self.assertFalse(ev_real["gate"]["passed"])
 
 
 if __name__ == "__main__":
