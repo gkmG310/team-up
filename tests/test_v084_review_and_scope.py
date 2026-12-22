@@ -1,0 +1,420 @@
+"""Pure-Python unit tests for v0.8.4 review timeout downgrade/cooldown & scope_mismatch diagnostics."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO / "src") not in sys.path:
+    sys.path.insert(0, str(REPO / "src"))
+
+from teamupd.review_committee import (
+    aggregate_committee_verdict,
+    get_reviewer_cooldown_snapshot,
+    is_reviewer_in_cooldown,
+    record_reviewer_outcome,
+    reset_reviewer_cooldowns,
+    select_review_roles,
+)
+from teamupd.runtime import (
+    LocalWorktreeRuntime,
+    WorktreeHandle,
+    classify_out_of_scope_path,
+    format_scope_mismatch_summary,
+    is_line_ending_only_diff,
+)
+from teamupd.workers import HostCliInfo
+
+
+def _make_cli(role: str, *, ready: bool = True) -> HostCliInfo:
+    return HostCliInfo(
+        role=role,
+        configured=ready,
+        exe=f"/fake/{role}",
+        version="1.0.0",
+        status="ready" if ready else "missing",
+        reason="",
+    )
+
+
+class TestReviewTimeoutDowngradeAndCooldown(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_reviewer_cooldowns()
+
+    def tearDown(self) -> None:
+        reset_reviewer_cooldowns()
+
+    def test_single_reviewer_timeout_downgrades_to_pass(self) -> None:
+        results = [
+            {
+                "role": "codex",
+                "lens": "correctness",
+                "lensLabel": "正确性",
+                "status": "completed",
+                "verdict": "pass",
+                "reasonCode": "ok",
+                "summary": "未发现问题",
+                "findings": [],
+                "elapsedSec": 12.5,
+            },
+            {
+                "role": "antigravity",
+                "lens": "security_regression",
+                "lensLabel": "安全边界",
+                "status": "timed_out",
+                "verdict": "blocker",
+                "reasonCode": "review_timed_out",
+                "summary": "antigravity 评审超时（180s）",
+                "findings": [],
+                "elapsedSec": 180.0,
+            },
+        ]
+        out = aggregate_committee_verdict(
+            results,
+            task_ref="TASK-TEST1",
+            mode="committee",
+            diff_fingerprint="abc123",
+            triggered_by="auto",
+            expected_reviewers=2,
+        )
+        self.assertFalse(out["blocksRelease"], out)
+        self.assertTrue(out["timeoutDegraded"], out)
+        self.assertTrue(out["degradedSingleReviewer"], out)
+        self.assertEqual(out["verdict"], "pass")
+        self.assertIn("antigravity", out["summary"])
+        self.assertIn("降级单审放行", out["summary"])
+
+    def test_single_reviewer_timeout_with_concern_downgrades_to_concern_non_blocking(self) -> None:
+        results = [
+            {
+                "role": "codex",
+                "lens": "correctness",
+                "lensLabel": "正确性",
+                "status": "completed",
+                "verdict": "concern",
+                "reasonCode": "ok",
+                "summary": "有一处边界建议",
+                "findings": [
+                    {
+                        "role": "codex",
+                        "lens": "correctness",
+                        "lensLabel": "正确性",
+                        "severity": "concern",
+                        "file": "src/a.py",
+                        "line": 10,
+                        "cardId": "c1",
+                        "summary": "建议补充空值检查",
+                        "suggestion": "加判空",
+                    }
+                ],
+                "elapsedSec": 9.0,
+            },
+            {
+                "role": "antigravity",
+                "lens": "security_regression",
+                "lensLabel": "安全边界",
+                "status": "timed_out",
+                "verdict": "blocker",
+                "reasonCode": "review_timed_out",
+                "summary": "antigravity 评审超时",
+                "findings": [],
+                "elapsedSec": 180.0,
+            },
+        ]
+        out = aggregate_committee_verdict(
+            results,
+            task_ref="TASK-TEST2",
+            mode="committee",
+            diff_fingerprint="abc123",
+            triggered_by="auto",
+            expected_reviewers=2,
+        )
+        self.assertFalse(out["blocksRelease"], out)
+        self.assertTrue(out["timeoutDegraded"], out)
+        self.assertTrue(out["degradedSingleReviewer"], out)
+        self.assertEqual(out["verdict"], "concern")
+        self.assertIn("antigravity", out["summary"])
+
+    def test_non_timeout_failure_still_blocks_release(self) -> None:
+        for bad_status in ("error", "invalid_output", "contract_failed"):
+            results = [
+                {
+                    "role": "codex",
+                    "lens": "correctness",
+                    "lensLabel": "正确性",
+                    "status": "completed",
+                    "verdict": "pass",
+                    "reasonCode": "ok",
+                    "summary": "ok",
+                    "findings": [],
+                },
+                {
+                    "role": "antigravity",
+                    "lens": "security_regression",
+                    "lensLabel": "安全边界",
+                    "status": bad_status,
+                    "verdict": "blocker",
+                    "reasonCode": "review_err",
+                    "summary": "failed",
+                    "findings": [],
+                },
+            ]
+            out = aggregate_committee_verdict(
+                results,
+                task_ref="TASK-TEST3",
+                mode="committee",
+                diff_fingerprint="abc123",
+                triggered_by="auto",
+                expected_reviewers=2,
+            )
+            self.assertTrue(out["blocksRelease"], msg=f"status={bad_status} out={out}")
+            self.assertFalse(out["timeoutDegraded"], msg=f"status={bad_status} out={out}")
+
+    def test_all_timed_out_still_blocks_release(self) -> None:
+        results = [
+            {
+                "role": "codex",
+                "status": "timed_out",
+                "verdict": "blocker",
+                "summary": "timeout",
+                "findings": [],
+            },
+            {
+                "role": "antigravity",
+                "status": "timed_out",
+                "verdict": "blocker",
+                "summary": "timeout",
+                "findings": [],
+            },
+        ]
+        out = aggregate_committee_verdict(
+            results,
+            task_ref="TASK-TEST4",
+            mode="committee",
+            diff_fingerprint="abc123",
+            triggered_by="auto",
+            expected_reviewers=2,
+        )
+        self.assertTrue(out["blocksRelease"], out)
+        self.assertEqual(out["verdict"], "blocker")
+        self.assertFalse(out["timeoutDegraded"], out)
+
+    def test_blocker_plus_timeout_still_blocks_release(self) -> None:
+        results = [
+            {
+                "role": "codex",
+                "status": "completed",
+                "verdict": "blocker",
+                "summary": "发现严重漏洞",
+                "findings": [
+                    {
+                        "role": "codex",
+                        "severity": "blocker",
+                        "file": "src/a.py",
+                        "line": 5,
+                        "summary": "路径穿越漏洞",
+                        "suggestion": "校验路径",
+                    }
+                ],
+            },
+            {
+                "role": "antigravity",
+                "status": "timed_out",
+                "verdict": "blocker",
+                "summary": "timeout",
+                "findings": [],
+            },
+        ]
+        out = aggregate_committee_verdict(
+            results,
+            task_ref="TASK-TEST5",
+            mode="committee",
+            diff_fingerprint="abc123",
+            triggered_by="auto",
+            expected_reviewers=2,
+        )
+        self.assertTrue(out["blocksRelease"], out)
+        self.assertEqual(out["verdict"], "blocker")
+        self.assertFalse(out["timeoutDegraded"], out)
+
+    def test_cooldown_threshold_expiry_reset_and_role_selection_fallback(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"TEAMUP_REVIEW_COOLDOWN_SEC": "60", "TEAMUP_REVIEW_COOLDOWN_THRESHOLD": "2"},
+        ):
+            # 1st timeout does not trip cooldown (threshold=2).
+            record_reviewer_outcome("antigravity", "timed_out", now=1000.0)
+            self.assertFalse(is_reviewer_in_cooldown("antigravity", now=1005.0))
+            snap1 = get_reviewer_cooldown_snapshot(now=1005.0)
+            self.assertEqual(snap1["antigravity"]["consecutiveTimeouts"], 1)
+            self.assertFalse(snap1["antigravity"]["inCooldown"])
+
+            # 2nd consecutive timeout trips cooldown for 60s.
+            record_reviewer_outcome("antigravity", "timed_out", now=1010.0)
+            self.assertTrue(is_reviewer_in_cooldown("antigravity", now=1050.0))
+            snap2 = get_reviewer_cooldown_snapshot(now=1050.0)
+            self.assertEqual(snap2["antigravity"]["consecutiveTimeouts"], 2)
+            self.assertTrue(snap2["antigravity"]["inCooldown"])
+            self.assertAlmostEqual(snap2["antigravity"]["remainingSec"], 20.0, places=1)
+
+            # After expiry (>= 1070.0), cooldown clears automatically.
+            self.assertFalse(is_reviewer_in_cooldown("antigravity", now=1070.0))
+
+            # Completed resets counter and clears cooldown.
+            record_reviewer_outcome("antigravity", "timed_out", now=2000.0)
+            self.assertTrue(is_reviewer_in_cooldown("antigravity", now=2010.0))
+            record_reviewer_outcome("antigravity", "completed", now=2015.0)
+            self.assertFalse(is_reviewer_in_cooldown("antigravity", now=2015.0))
+            snap3 = get_reviewer_cooldown_snapshot(now=2015.0)
+            self.assertEqual(snap3["antigravity"]["consecutiveTimeouts"], 0)
+
+        # select_review_roles filters out cooled-down role when another verified role is healthy,
+        # and falls back to keeping all verified roles when ALL are in cooldown.
+        clis = {"codex": _make_cli("codex"), "antigravity": _make_cli("antigravity")}
+        always_ok = lambda _cli: (True, "ok")
+
+        with patch.dict(
+            os.environ,
+            {"TEAMUP_REVIEW_COOLDOWN_SEC": "300", "TEAMUP_REVIEW_COOLDOWN_THRESHOLD": "1"},
+        ):
+            record_reviewer_outcome("antigravity", "timed_out")
+            selected = select_review_roles(clis, mode="committee", contract_verifier=always_ok)
+            self.assertEqual(selected, ["codex"])
+
+            # Now put codex in cooldown too -> must NOT return empty list!
+            record_reviewer_outcome("codex", "timed_out")
+            selected_all_cd = select_review_roles(clis, mode="committee", contract_verifier=always_ok)
+            self.assertEqual(set(selected_all_cd), {"codex", "antigravity"})
+
+
+class TestStructuredScopeMismatchDiagnostics(unittest.TestCase):
+    def test_is_line_ending_only_diff(self) -> None:
+        self.assertTrue(is_line_ending_only_diff(b"a\nb\nc\n", b"a\r\nb\r\nc\r\n"))
+        self.assertTrue(is_line_ending_only_diff(b"a\r\nb\r\n", b"a\nb\n"))
+        self.assertTrue(is_line_ending_only_diff(b"a\rb\r", b"a\nb\n"))
+        self.assertFalse(is_line_ending_only_diff(b"a\nb\n", b"a\nb\n"))
+        self.assertFalse(is_line_ending_only_diff(b"a\nb\n", b"a\r\nc\r\n"))
+
+    def test_classify_out_of_scope_path_all_kinds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wt = Path(td)
+            (wt / "src").mkdir()
+            lf_file = wt / "src" / "crlf.py"
+            lf_file.write_bytes(b"x = 1\r\ny = 2\r\n")
+            mod_file = wt / "src" / "mod.py"
+            mod_file.write_bytes(b"x = 999\n")
+            untracked_file = wt / "src" / "new.py"
+            untracked_file.write_bytes(b"hello = 1\n")
+
+            def _fake_git_bytes(_cwd, *args, **_kwargs):
+                spec = args[-1] if args else ""
+                if spec.endswith(":src/crlf.py"):
+                    return subprocess.CompletedProcess(args, 0, stdout=b"x = 1\ny = 2\n", stderr=b"")
+                if spec.endswith(":src/mod.py"):
+                    return subprocess.CompletedProcess(args, 0, stdout=b"x = 1\n", stderr=b"")
+                if spec.endswith(":src/deleted.py"):
+                    return subprocess.CompletedProcess(args, 0, stdout=b"old = 1\n", stderr=b"")
+                return subprocess.CompletedProcess(args, 128, stdout=b"", stderr=b"fatal: path not in base")
+
+            with patch("teamupd.runtime._run_git_bytes", side_effect=_fake_git_bytes):
+                d_sym = classify_out_of_scope_path(wt, "deadbeef", "src/link.py", is_symlink=True, stage="worker")
+                self.assertEqual(d_sym, {"path": "src/link.py", "changeKind": "symlink", "stage": "worker"})
+
+                d_crlf = classify_out_of_scope_path(wt, "deadbeef", "src/crlf.py", stage="verify")
+                self.assertEqual(d_crlf, {"path": "src/crlf.py", "changeKind": "line_ending_only", "stage": "verify"})
+
+                d_mod = classify_out_of_scope_path(wt, "deadbeef", "src/mod.py", stage="worker")
+                self.assertEqual(d_mod, {"path": "src/mod.py", "changeKind": "content_changed", "stage": "worker"})
+
+                d_new = classify_out_of_scope_path(wt, "deadbeef", "src/new.py", stage="verify")
+                self.assertEqual(d_new, {"path": "src/new.py", "changeKind": "untracked", "stage": "verify"})
+
+                d_del = classify_out_of_scope_path(wt, "deadbeef", "src/deleted.py", stage="worker")
+                self.assertEqual(d_del, {"path": "src/deleted.py", "changeKind": "deleted", "stage": "worker"})
+
+    def test_format_scope_mismatch_summary_tags_and_hints(self) -> None:
+        # Pure worker content change: no line-ending/verify hint.
+        s_worker = format_scope_mismatch_summary(
+            ["src/other.py"],
+            [{"path": "src/other.py", "changeKind": "content_changed", "stage": "worker"}],
+        )
+        self.assertIn("src/other.py[正文改动·Worker阶段]", s_worker)
+        self.assertNotIn("请检查测试脚本是否写盘改写源文件", s_worker)
+
+        # Verify stage + line-ending only: includes tags and actionable hint.
+        s_verify = format_scope_mismatch_summary(
+            ["src/a.py", "src/b.py"],
+            [
+                {"path": "src/a.py", "changeKind": "line_ending_only", "stage": "verify"},
+                {"path": "src/b.py", "changeKind": "untracked", "stage": "worker"},
+            ],
+        )
+        self.assertIn("src/a.py[仅行尾CRLF/LF·验收阶段]", s_verify)
+        self.assertIn("src/b.py[新增未追踪·Worker阶段]", s_verify)
+        self.assertIn("检测到仅行尾变化或验收命令期间产生的越界改动", s_verify)
+
+        # Truncation respects max_items.
+        s_trunc = format_scope_mismatch_summary(["f1.py", "f2.py", "f3.py"], max_items=2)
+        self.assertIn("f1.py, f2.py (+1)", s_trunc)
+
+    def test_commit_scoped_changes_tags_worker_vs_verify_stage_without_git(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wt = Path(td)
+            (wt / "src").mkdir()
+            (wt / "src" / "allowed.py").write_bytes(b"ok = True\n")
+            (wt / "src" / "worker_oos.py").write_bytes(b"bad = 1\n")
+            (wt / "src" / "verify_oos.py").write_bytes(b"a = 1\r\n")
+
+            rt = LocalWorktreeRuntime()
+            handle = WorktreeHandle(
+                repo_path=wt,
+                worktree_dir=wt,
+                branch_name="b1",
+                base_commit="1111111111111111111111111111111111111111",
+                effective_base="1111111111111111111111111111111111111111",
+            )
+
+            def _fake_git(_cwd, *args, **_kwargs):
+                if args[:2] == ("rev-parse", "HEAD"):
+                    return subprocess.CompletedProcess(args, 0, stdout=handle.effective_base + "\n", stderr="")
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            def _fake_git_bytes(_cwd, *args, **_kwargs):
+                spec = args[-1] if args else ""
+                if spec.endswith(":src/verify_oos.py"):
+                    return subprocess.CompletedProcess(args, 0, stdout=b"a = 1\n", stderr=b"")
+                if spec.endswith(":src/worker_oos.py"):
+                    return subprocess.CompletedProcess(args, 0, stdout=b"bad = 0\n", stderr=b"")
+                return subprocess.CompletedProcess(args, 128, stdout=b"", stderr=b"")
+
+            with (
+                patch("teamupd.runtime._run_git", side_effect=_fake_git),
+                patch("teamupd.runtime._run_git_bytes", side_effect=_fake_git_bytes),
+                patch.object(
+                    rt,
+                    "_collect_worktree_changes",
+                    return_value=["src/allowed.py", "src/verify_oos.py", "src/worker_oos.py"],
+                ),
+            ):
+                res = rt.commit_scoped_changes(
+                    handle,
+                    ["src/allowed.py"],
+                    "msg",
+                    pre_verify_changed={"src/allowed.py", "src/worker_oos.py"},
+                )
+
+            self.assertFalse(res.ok)
+            self.assertEqual(res.reason_code, "headless_write_scope_mismatch")
+            self.assertEqual(res.out_of_scope_paths, ["src/verify_oos.py", "src/worker_oos.py"])
+            by_path = {d["path"]: d for d in res.out_of_scope_details}
+            self.assertEqual(by_path["src/verify_oos.py"], {"path": "src/verify_oos.py", "changeKind": "line_ending_only", "stage": "verify"})
+            self.assertEqual(by_path["src/worker_oos.py"], {"path": "src/worker_oos.py", "changeKind": "content_changed", "stage": "worker"})
+
+
+if __name__ == "__main__":
+    unittest.main()

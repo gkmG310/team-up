@@ -417,6 +417,13 @@ CREATE INDEX IF NOT EXISTS idx_blueprints_project ON blueprints(project_id, upda
 CREATE INDEX IF NOT EXISTS idx_dispatches_reliability ON dispatches(kind, status, ended_at);
 CREATE INDEX IF NOT EXISTS idx_usage_records_created ON usage_records(created_at);
 CREATE INDEX IF NOT EXISTS idx_usage_records_task ON usage_records(task_ref, created_at);
+
+CREATE TABLE IF NOT EXISTS terminal_notify_dedup (
+    task_ref TEXT NOT NULL,
+    status TEXT NOT NULL,
+    sent_at TEXT NOT NULL,
+    PRIMARY KEY (task_ref, status)
+);
 """
 
 
@@ -478,6 +485,8 @@ class TeamUpStore(StoreTelemetryMixin):
                     conn.execute("ALTER TABLE runs ADD COLUMN acceptance_evidence_json TEXT NOT NULL DEFAULT '{}'")
                 if "issue_version" not in run_cols:
                     conn.execute("ALTER TABLE runs ADD COLUMN issue_version INTEGER NOT NULL DEFAULT 1")
+                if "notify_config_json" not in run_cols:
+                    conn.execute("ALTER TABLE runs ADD COLUMN notify_config_json TEXT NOT NULL DEFAULT '{}'")
                 msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
                 if "recipient_role" not in msg_cols:
                     conn.execute("ALTER TABLE messages ADD COLUMN recipient_role TEXT NOT NULL DEFAULT ''")
@@ -745,6 +754,43 @@ class TeamUpStore(StoreTelemetryMixin):
                 "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
                 (key, _json_dumps(value), utcnow()),
             )
+
+    def set_run_notify_config(self, task_ref: str, config: dict[str, Any]) -> None:
+        ref = str(task_ref or "").strip()
+        if not ref:
+            return
+        payload = _json_dumps(dict(config or {}))
+        with self._tx() as (conn, _):
+            conn.execute(
+                "UPDATE runs SET notify_config_json = ?, updated_at = ? WHERE task_ref = ?",
+                (payload, utcnow(), ref),
+            )
+
+    def get_run_notify_config(self, task_ref: str) -> dict[str, Any]:
+        ref = str(task_ref or "").strip()
+        if not ref:
+            return {}
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT notify_config_json FROM runs WHERE task_ref = ?",
+                (ref,),
+            ).fetchone()
+            if not row:
+                return {}
+            val = _json_loads(row["notify_config_json"], {})
+            return dict(val) if isinstance(val, dict) else {}
+
+    def claim_terminal_notify_slot(self, task_ref: str, status: str) -> bool:
+        ref = str(task_ref or "").strip()
+        st = str(status or "").strip().lower()
+        if not ref or not st:
+            return False
+        with self._tx() as (conn, _):
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO terminal_notify_dedup(task_ref, status, sent_at) VALUES (?, ?, ?)",
+                (ref, st, utcnow()),
+            )
+            return bool(cur.rowcount == 1)
 
     # ── Discussion State Persistence (leadDiscuss / lock enforcement) ─────────
 

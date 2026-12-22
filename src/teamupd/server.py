@@ -44,6 +44,7 @@ from .mcp_bridge import (
     pull_worker_roles,
     sanitize_mcp_model,
 )
+from .notify_hooks import validate_notify_config
 from .quota_bridge import QuotaAndModelBridge
 from .remote_access import COOKIE_NAME as REMOTE_COOKIE_NAME, RemoteAccessManager, is_remote_request
 from .reloader import read_release_state, validate_snapshot_dir
@@ -359,6 +360,7 @@ class TeamUpApp:
         diagnostics: DiagnosticsTracker | None = None,
         sandbox_mode: bool | None = None,
         feishu_bot: FeishuBotService | None = None,
+        terminal_notifier: Any = None,
     ) -> None:
         self.store = store
         self.diagnostics = diagnostics if diagnostics is not None else DiagnosticsTracker()
@@ -385,6 +387,7 @@ class TeamUpApp:
         self.broadcaster = EventBroadcaster()
         self.sound_notifier = sound_notifier
         self.feishu_bot = feishu_bot
+        self.terminal_notifier = terminal_notifier
         self.keep_awake = keep_awake if keep_awake is not None else getattr(scheduler, "_keep_awake", None)
         self.store._on_event = self._on_store_event
         self.store._on_live_progress = self.broadcaster.notify_live_progress
@@ -953,6 +956,12 @@ class TeamUpApp:
         if feishu is not None:
             try:
                 feishu.handle_teamup_event(ev)
+            except Exception:
+                pass
+        term_notifier = self.terminal_notifier
+        if term_notifier is not None:
+            try:
+                term_notifier.handle_event(ev)
             except Exception:
                 pass
 
@@ -2763,6 +2772,44 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             elif eff_kind:
                 effective_spec["taskKind"] = eff_kind
 
+            raw_notify = body.get("notify") if ("notify" in body and body.get("notify") is not None) else spec.get("notify")
+            try:
+                notify_cfg = validate_notify_config(raw_notify)
+            except ValueError as exc:
+                raise StoreError("invalid_notify_config", f"通知配置无效: {exc}", status=400) from exc
+
+            preflight_warnings: list[Any] = []
+            preflight_blockers: list[Any] = []
+            hard_preflight_blockers: list[Any] = []
+            from . import mcp_bridge as _mcp_bridge_mod
+            preflight_fn = getattr(_mcp_bridge_mod, "preflight_remote_card", None)
+            if callable(preflight_fn) and proj.get("workspace_path"):
+                ws_repo_path = Path(proj["workspace_path"])
+                for c_item in cards:
+                    if not isinstance(c_item, dict):
+                        continue
+                    c_roles = [
+                        str(r).strip().lower()
+                        for r in (c_item.get("eligibleRoles") or [])
+                        if str(r).strip()
+                    ]
+                    if "geminiweb" not in c_roles:
+                        continue
+                    pf_res = preflight_fn(c_item, repo_path=ws_repo_path, verify_checker=None)
+                    if not isinstance(pf_res, dict):
+                        continue
+                    c_warns = pf_res.get("warnings") or []
+                    c_blocks = pf_res.get("blockers") or []
+                    if isinstance(c_warns, list):
+                        preflight_warnings.extend(c_warns)
+                    if isinstance(c_blocks, list):
+                        preflight_blockers.extend(c_blocks)
+                        if c_roles == ["geminiweb"]:
+                            for b_item in c_blocks:
+                                b_code = b_item.get("code") if isinstance(b_item, dict) else str(b_item or "")
+                                if b_code in ("ambiguous_redaction_denied", "sensitive_path_denied"):
+                                    hard_preflight_blockers.append(b_item)
+
             dispatch_warnings = _detect_readonly_code_mismatch_warnings(cli_artifact_type, title, scope, cards)
             if body.get("dryRun"):
                 norm = self.app.store._validate_dag_and_paths(
@@ -2788,8 +2835,20 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 }
                 if dispatch_warnings:
                     dry_payload["warnings"] = dispatch_warnings
+                if preflight_warnings:
+                    dry_payload["preflightWarnings"] = preflight_warnings
+                if preflight_blockers:
+                    dry_payload["preflightBlockers"] = preflight_blockers
                 self._send_json(dry_payload, close=is_cli)
                 return
+
+            if hard_preflight_blockers:
+                raise StoreError(
+                    "remote_preflight_blocked",
+                    "远程工作卡预检未通过，包含敏感路径或脱敏拦截项",
+                    status=400,
+                    details={"preflightBlockers": hard_preflight_blockers},
+                )
 
             detail = self.app.store.create_run(
                 project_id=pid,
@@ -2809,6 +2868,8 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 discussion_ids=cli_disc_ids,
                 expected_discussion_seq=cli_disc_seq,
             )
+            if notify_cfg:
+                self.app.store.set_run_notify_config(detail["taskRef"], notify_cfg)
             self.app.scheduler.wake()
             committed_payload: dict[str, Any] = {
                 "ok": True,

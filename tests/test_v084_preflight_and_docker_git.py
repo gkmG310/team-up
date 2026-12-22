@@ -1,0 +1,336 @@
+"""Unit tests for v0.8.4 items #2 and #3: Python+git Docker verify image & geminiweb preflight."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from teamupd import docker_verify, mcp_bridge
+
+
+class DockerPythonGitVerifyImageTests(unittest.TestCase):
+    """Verify Python+git Docker image selection, command detection, and probing (no real docker/git)."""
+
+    def test_commands_need_git_binary_detection(self) -> None:
+        self.assertFalse(docker_verify.commands_need_git_binary(None))
+        self.assertFalse(docker_verify.commands_need_git_binary([]))
+        self.assertFalse(
+            docker_verify.commands_need_git_binary([
+                {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"]},
+                {"name": "vitest", "argv": ["npx", "vitest", "run"]},
+            ])
+        )
+        self.assertTrue(
+            docker_verify.commands_need_git_binary([
+                {"name": "py_git", "argv": ["python", "-m", "unittest"], "requiresGit": True},
+            ])
+        )
+        self.assertTrue(
+            docker_verify.commands_need_git_binary([
+                {"name": "py_git_snake", "argv": ["pytest", "tests"], "requires_git": True},
+            ])
+        )
+        self.assertTrue(
+            docker_verify.commands_need_git_binary([
+                {"name": "git_diff", "argv": ["git", "status", "--short"]},
+            ])
+        )
+        self.assertTrue(
+            docker_verify.commands_need_git_binary([
+                {"name": "git_win", "argv": ["GIT.EXE", "rev-parse", "HEAD"]},
+            ])
+        )
+        # Invalid command entries should be skipped gracefully.
+        self.assertFalse(
+            docker_verify.commands_need_git_binary([
+                {"name": "bad", "argv": []},
+            ])
+        )
+
+    def test_select_docker_verify_image_defaults_and_overrides(self) -> None:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in (
+                "TEAMUP_DOCKER_VERIFY_IMAGE",
+                "TEAMUP_DOCKER_NODE_VERIFY_IMAGE",
+                "TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE",
+            )
+        }
+        with patch.dict(os.environ, clean_env, clear=True):
+            self.assertEqual(
+                docker_verify.select_docker_verify_image("python"),
+                docker_verify.DEFAULT_DOCKER_VERIFY_IMAGE,
+            )
+            self.assertEqual(
+                docker_verify.select_docker_verify_image("node"),
+                docker_verify.DEFAULT_DOCKER_NODE_VERIFY_IMAGE,
+            )
+            self.assertEqual(
+                docker_verify.select_docker_verify_image("git"),
+                docker_verify.DEFAULT_DOCKER_PYTHON_GIT_VERIFY_IMAGE,
+            )
+            self.assertEqual(
+                docker_verify.select_docker_verify_image("python", needs_git=True),
+                docker_verify.DEFAULT_DOCKER_PYTHON_GIT_VERIFY_IMAGE,
+            )
+            self.assertEqual(
+                docker_verify.select_docker_verify_image("python", explicit_image="custom:1.0", needs_git=True),
+                "custom:1.0",
+            )
+
+        # TEAMUP_DOCKER_VERIFY_IMAGE acts as fallback when TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE is unset.
+        with patch.dict(
+            os.environ,
+            {**clean_env, "TEAMUP_DOCKER_VERIFY_IMAGE": "my-python-all:3.12"},
+            clear=True,
+        ):
+            self.assertEqual(
+                docker_verify.select_docker_verify_image("python", needs_git=True),
+                "my-python-all:3.12",
+            )
+            self.assertEqual(
+                docker_verify.select_docker_verify_image("git"),
+                "my-python-all:3.12",
+            )
+
+        # Explicit TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE takes precedence over TEAMUP_DOCKER_VERIFY_IMAGE.
+        with patch.dict(
+            os.environ,
+            {
+                **clean_env,
+                "TEAMUP_DOCKER_VERIFY_IMAGE": "my-python:3.12",
+                "TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE": "my-python-git:3.12",
+            },
+            clear=True,
+        ):
+            self.assertEqual(
+                docker_verify.select_docker_verify_image("python"),
+                "my-python:3.12",
+            )
+            self.assertEqual(
+                docker_verify.select_docker_verify_image("python", needs_git=True),
+                "my-python-git:3.12",
+            )
+            self.assertEqual(
+                docker_verify.select_docker_verify_image("git"),
+                "my-python-git:3.12",
+            )
+
+    def test_invalid_python_git_image_rejected(self) -> None:
+        with patch.dict(os.environ, {"TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE": "bad..image:latest"}):
+            with self.assertRaises(ValueError):
+                docker_verify.configured_docker_python_git_verify_image()
+            with self.assertRaises(ValueError):
+                docker_verify.select_docker_verify_image("python", needs_git=True)
+        with patch.dict(os.environ, {"TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE": "UPPERCASE/IMG"}):
+            with self.assertRaises(ValueError):
+                docker_verify.configured_docker_python_git_verify_image()
+        with self.assertRaises(ValueError):
+            docker_verify.select_docker_verify_image("python", explicit_image="../evil", needs_git=True)
+
+    def test_required_docker_verify_images_routes_git_and_requires_git(self) -> None:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in (
+                "TEAMUP_DOCKER_VERIFY_IMAGE",
+                "TEAMUP_DOCKER_NODE_VERIFY_IMAGE",
+                "TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE",
+            )
+        }
+        with patch.dict(os.environ, clean_env, clear=True):
+            cmds = [
+                {"name": "py", "argv": ["python", "-m", "py_compile", "a.py"]},
+                {"name": "py_git", "argv": ["python", "-m", "unittest"], "requiresGit": True},
+                {"name": "node_test", "argv": ["node", "-v"]},
+            ]
+            imgs = docker_verify.required_docker_verify_images(cmds)
+            self.assertEqual(
+                imgs,
+                [
+                    docker_verify.DEFAULT_DOCKER_VERIFY_IMAGE,
+                    docker_verify.DEFAULT_DOCKER_PYTHON_GIT_VERIFY_IMAGE,
+                    docker_verify.DEFAULT_DOCKER_NODE_VERIFY_IMAGE,
+                ],
+            )
+            git_only = docker_verify.required_docker_verify_images([
+                {"name": "git_check", "argv": ["git", "status"]},
+                {"name": "py_git_snake", "argv": ["pytest"], "requires_git": True},
+            ])
+            self.assertEqual(git_only, [docker_verify.DEFAULT_DOCKER_PYTHON_GIT_VERIFY_IMAGE])
+
+    def test_probe_python_git_verify_image_with_mock_probe(self) -> None:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k != "TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE"
+        }
+        seen_calls: list[dict[str, object]] = []
+
+        def ok_probe(*, image: str | None = None, timeout: float = 5.0, deadline: float | None = None) -> dict[str, object]:
+            seen_calls.append({"image": image, "timeout": timeout, "deadline": deadline})
+            return {"ok": True, "image": image, "reason": ""}
+
+        def missing_probe(*, image: str | None = None, timeout: float = 5.0, deadline: float | None = None) -> dict[str, object]:
+            return {"ok": False, "image": image, "reason": "docker_image_not_found"}
+
+        with patch.dict(os.environ, clean_env, clear=True):
+            res_ok = docker_verify.probe_python_git_verify_image(timeout=3.0, probe_fn=ok_probe)
+            self.assertTrue(res_ok["ok"])
+            self.assertTrue(res_ok["hasGitImage"])
+            self.assertEqual(res_ok["image"], docker_verify.DEFAULT_DOCKER_PYTHON_GIT_VERIFY_IMAGE)
+            self.assertEqual(res_ok["reason"], "")
+            self.assertEqual(seen_calls[0]["timeout"], 3.0)
+
+            res_miss = docker_verify.probe_python_git_verify_image(probe_fn=missing_probe)
+            self.assertFalse(res_miss["ok"])
+            self.assertFalse(res_miss["hasGitImage"])
+            self.assertEqual(res_miss["reason"], "docker_image_not_found")
+
+        with patch.dict(os.environ, {"TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE": "bad..img"}):
+            res_invalid = docker_verify.probe_python_git_verify_image(probe_fn=ok_probe)
+            self.assertFalse(res_invalid["ok"])
+            self.assertFalse(res_invalid["hasGitImage"])
+            self.assertIn("invalid TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE", res_invalid["reason"])
+
+
+class PreflightRemoteCardTests(unittest.TestCase):
+    """Verify pre-dispatch preflight checks for geminiweb cards (no real docker/git)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self._tmp.name)
+        (self.repo / "src").mkdir(parents=True, exist_ok=True)
+        (self.repo / "src" / "clean.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+        (self.repo / ".env").write_text("SAMPLE=1\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_clean_file_and_missing_new_file_pass(self) -> None:
+        cmds = [{"name": "py_compile", "argv": ["python", "-m", "py_compile", "src/clean.py"]}]
+        res = mcp_bridge.preflight_remote_card(
+            self.repo,
+            role="geminiweb",
+            paths=["src/clean.py", "tests/new_unit_test.py", "src/*.py", "src/"],
+            verify_commands=cmds,
+            verify_checker=lambda _cmds: {"ok": True, "reason": ""},
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["role"], "geminiweb")
+        self.assertEqual(res["blockers"], [])
+        self.assertEqual(res["warnings"], [])
+        self.assertFalse(res["needsGit"])
+        self.assertEqual(res["requiredImages"], [docker_verify.DEFAULT_DOCKER_VERIFY_IMAGE])
+
+    def test_sensitive_env_path_blocked(self) -> None:
+        res = mcp_bridge.preflight_remote_card(
+            self.repo,
+            role="geminiweb",
+            paths=[".env"],
+        )
+        self.assertFalse(res["ok"])
+        codes = [b["code"] for b in res["blockers"]]
+        self.assertIn("sensitive_path_denied", codes)
+
+    def test_file_too_large_blocked(self) -> None:
+        big_file = self.repo / "src" / "large.txt"
+        big_file.write_text("x" * 128, encoding="utf-8")
+        with patch.object(mcp_bridge, "_WS_MAX_READ_BYTES", 64):
+            res = mcp_bridge.preflight_remote_card(
+                self.repo,
+                role="geminiweb",
+                paths=["src/large.txt"],
+            )
+        self.assertFalse(res["ok"])
+        codes = [b["code"] for b in res["blockers"]]
+        self.assertIn("file_too_large", codes)
+
+    def test_ambiguous_redaction_blocked(self) -> None:
+        with patch.object(mcp_bridge, "_redact_document_checked", return_value=("redacted", True)):
+            res = mcp_bridge.preflight_remote_card(
+                self.repo,
+                role="geminiweb",
+                paths=["src/clean.py"],
+            )
+        self.assertFalse(res["ok"])
+        codes = [b["code"] for b in res["blockers"]]
+        self.assertIn("ambiguous_redaction_denied", codes)
+
+    def test_missing_git_and_node_images_blocked_via_mocked_verify_checker(self) -> None:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in (
+                "TEAMUP_DOCKER_VERIFY_IMAGE",
+                "TEAMUP_DOCKER_NODE_VERIFY_IMAGE",
+                "TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE",
+            )
+        }
+        with patch.dict(os.environ, clean_env, clear=True):
+            git_cmds = [{"name": "git_test", "argv": ["python", "-m", "unittest"], "requiresGit": True}]
+            res_git = mcp_bridge.preflight_remote_card(
+                self.repo,
+                role="geminiweb",
+                paths=["src/clean.py"],
+                verify_commands=git_cmds,
+                verify_checker=lambda _cmds: {"ok": False, "reason": "git image missing"},
+            )
+            self.assertFalse(res_git["ok"])
+            self.assertTrue(res_git["needsGit"])
+            self.assertEqual(res_git["requiredImages"], [docker_verify.DEFAULT_DOCKER_PYTHON_GIT_VERIFY_IMAGE])
+            self.assertEqual(res_git["blockers"][0]["code"], "git_verify_image_unavailable")
+            self.assertEqual(res_git["blockers"][0]["message"], "git image missing")
+
+            # Tuple-returning verify_checker also works for non-git images (e.g. Node).
+            node_cmds = [{"name": "node_test", "argv": ["node", "-e", "console.log(1)"]}]
+            res_node = mcp_bridge.preflight_remote_card(
+                self.repo,
+                role="geminiweb",
+                paths=["src/clean.py"],
+                verify_commands=node_cmds,
+                verify_checker=lambda _cmds: (False, "node image missing"),
+            )
+            self.assertFalse(res_node["ok"])
+            self.assertFalse(res_node["needsGit"])
+            self.assertEqual(res_node["requiredImages"], [docker_verify.DEFAULT_DOCKER_NODE_VERIFY_IMAGE])
+            self.assertEqual(res_node["blockers"][0]["code"], "isolated_verify_unavailable")
+            self.assertEqual(res_node["blockers"][0]["message"], "node image missing")
+
+            # Without verify_checker, needsGit emits a warning instead of failing.
+            res_warn = mcp_bridge.preflight_remote_card(
+                self.repo,
+                role="geminiweb",
+                paths=["src/clean.py"],
+                verify_commands=git_cmds,
+                verify_checker=None,
+            )
+            self.assertTrue(res_warn["ok"])
+            self.assertTrue(res_warn["needsGit"])
+            self.assertEqual(res_warn["warnings"][0]["code"], "requires_git_verify_image")
+
+    def test_non_remote_role_bypassed(self) -> None:
+        res = mcp_bridge.preflight_remote_card(
+            self.repo,
+            role="codex",
+            paths=[".env"],
+            verify_commands=[{"name": "git_check", "argv": ["git", "status"]}],
+            verify_checker=lambda _cmds: {"ok": False, "reason": "should not run"},
+        )
+        self.assertEqual(
+            res,
+            {
+                "ok": True,
+                "role": "codex",
+                "blockers": [],
+                "warnings": [],
+                "requiredImages": [],
+            },
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

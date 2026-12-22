@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import threading
 import time
 from typing import Any, Callable
 
@@ -74,6 +75,108 @@ def _configured_review_timeout_sec() -> int:
 
 
 configured_review_timeout_sec = _configured_review_timeout_sec
+
+_DEFAULT_REVIEW_COOLDOWN_SEC = 300
+_MIN_REVIEW_COOLDOWN_SEC = 30
+_MAX_REVIEW_COOLDOWN_SEC = 3600
+_DEFAULT_REVIEW_COOLDOWN_THRESHOLD = 2
+_MIN_REVIEW_COOLDOWN_THRESHOLD = 1
+_MAX_REVIEW_COOLDOWN_THRESHOLD = 5
+
+_REVIEWER_COOLDOWN_LOCK = threading.Lock()
+_REVIEWER_COOLDOWN_UNTIL: dict[str, float] = {}
+_REVIEWER_CONSECUTIVE_TIMEOUTS: dict[str, int] = {}
+
+
+def _configured_review_cooldown_sec() -> int:
+    """Return validated cooldown duration from TEAMUP_REVIEW_COOLDOWN_SEC clamped to [30, 3600]."""
+    raw = os.environ.get("TEAMUP_REVIEW_COOLDOWN_SEC")
+    if raw is None or isinstance(raw, bool):
+        return _DEFAULT_REVIEW_COOLDOWN_SEC
+    text = str(raw).strip()
+    if not text or text.lower() in ("true", "false"):
+        return _DEFAULT_REVIEW_COOLDOWN_SEC
+    try:
+        val = int(text, 10)
+    except ValueError:
+        return _DEFAULT_REVIEW_COOLDOWN_SEC
+    return max(_MIN_REVIEW_COOLDOWN_SEC, min(_MAX_REVIEW_COOLDOWN_SEC, val))
+
+
+def _configured_review_cooldown_threshold() -> int:
+    """Return validated timeout threshold from TEAMUP_REVIEW_COOLDOWN_THRESHOLD clamped to [1, 5]."""
+    raw = os.environ.get("TEAMUP_REVIEW_COOLDOWN_THRESHOLD")
+    if raw is None or isinstance(raw, bool):
+        return _DEFAULT_REVIEW_COOLDOWN_THRESHOLD
+    text = str(raw).strip()
+    if not text or text.lower() in ("true", "false"):
+        return _DEFAULT_REVIEW_COOLDOWN_THRESHOLD
+    try:
+        val = int(text, 10)
+    except ValueError:
+        return _DEFAULT_REVIEW_COOLDOWN_THRESHOLD
+    return max(_MIN_REVIEW_COOLDOWN_THRESHOLD, min(_MAX_REVIEW_COOLDOWN_THRESHOLD, val))
+
+
+def record_reviewer_outcome(role: str, status: str, *, now: float | None = None) -> None:
+    """Update per-role consecutive timeout counter and cooldown circuit-breaker."""
+    norm_role = str(role or "").strip().lower()
+    if not norm_role:
+        return
+    ts = time.monotonic() if now is None else float(now)
+    norm_status = str(status or "").strip().lower()
+    with _REVIEWER_COOLDOWN_LOCK:
+        if norm_status == "timed_out":
+            cnt = _REVIEWER_CONSECUTIVE_TIMEOUTS.get(norm_role, 0) + 1
+            _REVIEWER_CONSECUTIVE_TIMEOUTS[norm_role] = cnt
+            if cnt >= _configured_review_cooldown_threshold():
+                _REVIEWER_COOLDOWN_UNTIL[norm_role] = ts + float(_configured_review_cooldown_sec())
+        elif norm_status == "completed":
+            _REVIEWER_CONSECUTIVE_TIMEOUTS[norm_role] = 0
+            _REVIEWER_COOLDOWN_UNTIL.pop(norm_role, None)
+
+
+def is_reviewer_in_cooldown(role: str, *, now: float | None = None) -> bool:
+    """Return True iff *role* is currently within its timeout cooldown window."""
+    norm_role = str(role or "").strip().lower()
+    if not norm_role:
+        return False
+    ts = time.monotonic() if now is None else float(now)
+    with _REVIEWER_COOLDOWN_LOCK:
+        until = _REVIEWER_COOLDOWN_UNTIL.get(norm_role)
+        if until is None:
+            return False
+        if ts >= until:
+            _REVIEWER_COOLDOWN_UNTIL.pop(norm_role, None)
+            return False
+        return True
+
+
+def get_reviewer_cooldown_snapshot(*, now: float | None = None) -> dict[str, dict[str, Any]]:
+    """Return current per-role timeout count and cooldown status snapshot."""
+    ts = time.monotonic() if now is None else float(now)
+    with _REVIEWER_COOLDOWN_LOCK:
+        for r, until in list(_REVIEWER_COOLDOWN_UNTIL.items()):
+            if ts >= until:
+                _REVIEWER_COOLDOWN_UNTIL.pop(r, None)
+        roles = sorted(set(_REVIEWER_CONSECUTIVE_TIMEOUTS) | set(_REVIEWER_COOLDOWN_UNTIL))
+        out: dict[str, dict[str, Any]] = {}
+        for r in roles:
+            until = _REVIEWER_COOLDOWN_UNTIL.get(r)
+            in_cd = until is not None and ts < until
+            out[r] = {
+                "consecutiveTimeouts": _REVIEWER_CONSECUTIVE_TIMEOUTS.get(r, 0),
+                "inCooldown": in_cd,
+                "remainingSec": round(max(0.0, until - ts), 1) if (in_cd and until is not None) else 0.0,
+            }
+        return out
+
+
+def reset_reviewer_cooldowns() -> None:
+    """Clear all in-memory reviewer timeout counters and cooldown windows."""
+    with _REVIEWER_COOLDOWN_LOCK:
+        _REVIEWER_COOLDOWN_UNTIL.clear()
+        _REVIEWER_CONSECUTIVE_TIMEOUTS.clear()
 
 COMMITTEE_LENSES: tuple[tuple[str, str, str], ...] = (
     (
@@ -761,6 +864,9 @@ def select_review_roles(
         ok, _ = verifier(cli)
         if ok:
             verified.append(role)
+    active_verified = [r for r in verified if not is_reviewer_in_cooldown(r)]
+    if active_verified:
+        verified = active_verified
     if mode == "advisor":
         return verified[:1]
     return verified[:2]
@@ -1079,12 +1185,24 @@ def aggregate_committee_verdict(
 
     incomplete = bool(failed) or len(completed) == 0
     degraded_single = mode == "committee" and expected_reviewers < 2 and len(completed) == 1
+    timeout_degraded = False
+    all_failed_timed_out = bool(failed) and all(r.get("status") == "timed_out" for r in failed)
 
     if effective_blocker_cnt > 0 or len(completed) == 0:
         verdict = "blocker"
         blocks_release = True
+    elif all_failed_timed_out:
+        # Single-reviewer timeout downgrade: at least one reviewer completed with zero blockers
+        # and every failed reviewer was strictly timed_out (never non-timeout errors).
+        blocks_release = False
+        degraded_single = True
+        timeout_degraded = True
+        if concern_cnt > 0 or any(r.get("verdict") == "concern" for r in completed):
+            verdict = "concern"
+        else:
+            verdict = "pass"
     elif failed:
-        # Fail closed on partial committee failure: never claim a clean pass when a reviewer crashed/timed out
+        # Fail closed on non-timeout partial committee failure (crash/invalid_output/contract error).
         verdict = "concern"
         blocks_release = True
     elif concern_cnt > 0 or any(r.get("verdict") == "concern" for r in completed):
@@ -1100,6 +1218,13 @@ def aggregate_committee_verdict(
         summary = f"多端只读对抗审查有 {len(reviewer_blockers)} 位评审员给出阻断结论（另 {concern_cnt} 项关注），已阻止自动放行。"
     elif len(completed) == 0:
         summary = "只读对抗审查未能完成任何有效评审，按 fail-closed 原则暂停自动放行。"
+    elif timeout_degraded:
+        timed_out_names = "、".join(str(r.get("role") or "") for r in failed)
+        completed_names = " + ".join(str(r.get("role") or "") for r in completed)
+        if concern_cnt > 0 or verdict == "concern":
+            summary = f"未发现阻断问题，提出 {concern_cnt} 项值得关注的优化建议（{timed_out_names} 评审超时已降级单审放行）。"
+        else:
+            summary = f"单端只读评审（{completed_names}）通过，未发现阻断问题（{timed_out_names} 评审超时已降级单审放行）。"
     elif failed:
         failed_names = "、".join(str(r.get("role") or "") for r in failed)
         summary = f"评审委员会未完整完成（{failed_names} 异常/超时），请复核后重试或人工放行。"
@@ -1148,6 +1273,7 @@ def aggregate_committee_verdict(
         "diffFingerprint": diff_fingerprint,
         "incomplete": incomplete,
         "degradedSingleReviewer": degraded_single,
+        "timeoutDegraded": timeout_degraded,
         "blockerCount": effective_blocker_cnt,
         "concernCount": concern_cnt,
         "summary": redacted_summary,
@@ -1235,6 +1361,8 @@ def run_review_committee(
                 results_by_idx[idx] = fut.result()
 
     ordered_results = [results_by_idx[i] for i in range(len(assignments))]
+    for rr in ordered_results:
+        record_reviewer_outcome(str(rr.get("role") or ""), str(rr.get("status") or ""))
     return aggregate_committee_verdict(
         ordered_results,
         task_ref=task_ref,

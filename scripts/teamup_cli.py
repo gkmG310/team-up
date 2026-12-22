@@ -42,7 +42,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def dispatch_help():
-    roles = ["codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode", "codebuddy"]
+    roles = ["codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode", "codebuddy", "geminiweb"]
     overrides = {"type": "object", "propertyNames": {"enum": roles}, "additionalProperties": {"type": "string"}}
     schema = {
         "type": "object", "required": ["title", "goal", "scope"], "additionalProperties": False,
@@ -142,6 +142,11 @@ def parser():
     dispatch.add_argument("--approval-mode", choices=["auto", "strict", "default", "turbo"])
     dispatch.add_argument("--idempotency-key")
     dispatch.add_argument("--dry-run", action="store_true")
+    dispatch.add_argument("--wait", action="store_true", help="提交后立即 flush 输出 taskRef 并在同进程等待到达目标状态")
+    dispatch.add_argument("--wait-until", choices=["approved", "collect_ready", "accepted", "terminal"], default="collect_ready")
+    dispatch.add_argument("--wait-timeout", type=int, default=1800, help="配合 --wait 使用的等待秒数，1 至 3600")
+    dispatch.add_argument("--notify-url", help="可选终态 Webhook/飞书通知 URL（HTTPS 或本机回环 HTTP）")
+    dispatch.add_argument("--notify-bridge-alias", help="可选本机 peer_bridge 通知别名")
     source = dispatch.add_mutually_exclusive_group(required=True)
     source.add_argument("--spec-file")
     source.add_argument("--prompt")
@@ -174,7 +179,7 @@ def parser():
     retry_card_p.add_argument("--task", required=True)
     retry_card_p.add_argument("--card", required=True, help="要止损切池的卡片 ID")
     retry_card_p.add_argument("--exclude-role", dest="exclude_role",
-                              choices=("codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode", "codebuddy"),
+                              choices=("codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode", "codebuddy", "geminiweb"),
                               help="可选将该端加入此卡排除列表")
     retry_card_p.add_argument("--reason", default="", help="可选止损原因，最多 240 字")
     retry_card_p.add_argument("--timeout", type=int, default=15, help="同步等待旧执行端停写收口的秒数（0-30，默认 15）")
@@ -1351,6 +1356,12 @@ def run(args, wb):
                 raise
         return result
     if args.command == "dispatch":
+        if getattr(args, "wait", False) and args.dry_run:
+            raise CliError("invalid_arguments", "--wait 不可与 --dry-run 同时使用")
+        if getattr(args, "wait", False):
+            wait_timeout = getattr(args, "wait_timeout", 1800)
+            if type(wait_timeout) is not int or not 1 <= wait_timeout <= 3600:
+                raise CliError("invalid_wait_timeout", "wait-timeout 须为 1 至 3600 秒")
         key = args.idempotency_key
         if key is not None and not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", key):
             raise CliError("invalid_idempotency_key")
@@ -1361,6 +1372,13 @@ def run(args, wb):
             data["leadRole"] = args.lead
         if args.approval_mode:
             data["approvalMode"] = args.approval_mode
+        notify_obj = {}
+        if getattr(args, "notify_url", None):
+            notify_obj["webhookUrl"] = args.notify_url
+        if getattr(args, "notify_bridge_alias", None):
+            notify_obj["bridgeAlias"] = args.notify_bridge_alias
+        if notify_obj:
+            data["notify"] = notify_obj
         if args.spec_file:
             data["spec"] = json_object(read_file(args.spec_file, 128 * 1024, size_error="spec_file_too_large_max_128_kib"))
         else:
@@ -1369,10 +1387,22 @@ def run(args, wb):
             if len(data["prompt"].strip()) > 8000:
                 raise CliError("prompt_too_long_max_8000")
         try:
-            return {**wb.call("/api/cli/dispatch", data=data), "idempotencyKey": key}
+            dispatch_out = {**wb.call("/api/cli/dispatch", data=data), "idempotencyKey": key}
         except CliError as exc:
             return {"ok": False, "code": exc.code, "error": exc.error, "requestId": data["requestId"],
                     "idempotencyKey": key, **exc.details}
+        if getattr(args, "wait", False) and dispatch_out.get("ok") is True:
+            print(json.dumps(dispatch_out, ensure_ascii=False), flush=True)
+            target = dispatch_out.get("taskRef") or dispatch_out.get("requestId")
+            wait_ns = argparse.Namespace(
+                task=target,
+                request_id=None,
+                until=getattr(args, "wait_until", "collect_ready"),
+                timeout=getattr(args, "wait_timeout", 1800),
+            )
+            wait_out = wait_task(wait_ns, wb)
+            return {**wait_out, "dispatch": dispatch_out, "idempotencyKey": key}
+        return dispatch_out
     if args.command == "task":
         if args.action == "list":
             query = {"list": "1", "archived": "1" if args.archived else "0"}

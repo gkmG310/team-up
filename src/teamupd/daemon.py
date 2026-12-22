@@ -37,6 +37,7 @@ from . import DEFAULT_DATA_ROOT, DEFAULT_PORT, DEPLOYMENT_ID, VERSION
 from .diagnostics import DiagnosticsTracker
 from .env_sync import sync_login_path
 from .feishu_bot import FeishuBotConfig, FeishuBotService
+from .notify_hooks import TerminalNotifyService
 try:
     from .env_sync import sanitize_process_env_inplace
 except Exception:
@@ -493,6 +494,8 @@ def run_daemon(
                 print(f"[teamupd] feishu bot init skipped: {exc}", file=sys.stderr)
                 feishu_bot = None
 
+        terminal_notifier = None if sandbox_mode else TerminalNotifyService(store=store)
+
         app = TeamUpApp(
             store=store,
             runtime=runtime,
@@ -514,6 +517,7 @@ def run_daemon(
             diagnostics=diagnostics,
             sandbox_mode=sandbox_mode,
             feishu_bot=feishu_bot,
+            terminal_notifier=terminal_notifier,
         )
         httpd = TeamUpHTTPServer(("127.0.0.1", int(port)), app)
 
@@ -565,6 +569,11 @@ def run_daemon(
             if getattr(app, "feishu_bot", None) is not None:
                 try:
                     app.feishu_bot.stop()
+                except Exception:
+                    pass
+            if getattr(app, "terminal_notifier", None) is not None:
+                try:
+                    app.terminal_notifier.stop()
                 except Exception:
                     pass
         if scheduler is not None:

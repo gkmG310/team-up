@@ -11,6 +11,7 @@ Hardened against every adversarial audit finding:
 from __future__ import annotations
 
 import base64
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import os
@@ -228,9 +229,119 @@ class ScopedDiffResult:
     ok: bool
     changed_paths: list[str] = field(default_factory=list)
     out_of_scope_paths: list[str] = field(default_factory=list)
+    out_of_scope_details: list[dict[str, Any]] = field(default_factory=list)
     commit_sha: str = ""
     reason_code: str = ""
     diff_stats: dict[str, int] = field(default_factory=dict)
+
+
+_MAX_OOS_INSPECT_BYTES = 4 * 1024 * 1024
+
+_OOS_CHANGE_KIND_LABELS: dict[str, str] = {
+    "line_ending_only": "仅行尾CRLF/LF",
+    "content_changed": "正文改动",
+    "untracked": "新增未追踪",
+    "deleted": "已删除",
+    "symlink": "符号链接",
+}
+
+_OOS_STAGE_LABELS: dict[str, str] = {
+    "worker": "Worker阶段",
+    "verify": "验收阶段",
+}
+
+
+def is_line_ending_only_diff(base_bytes: bytes, cur_bytes: bytes) -> bool:
+    """Return True iff base_bytes and cur_bytes differ only in CRLF/CR/LF line endings."""
+    if base_bytes == cur_bytes:
+        return False
+    return (
+        base_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        == cur_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    )
+
+
+def classify_out_of_scope_path(
+    worktree_dir: Path,
+    eff_base: str,
+    rel: str,
+    *,
+    is_symlink: bool = False,
+    stage: str = "worker",
+) -> dict[str, Any]:
+    """Classify one out-of-scope changed path into structured diagnostics."""
+    norm_stage = "verify" if stage == "verify" else "worker"
+    if is_symlink:
+        return {"path": rel, "changeKind": "symlink", "stage": norm_stage}
+
+    wt = Path(worktree_dir)
+    fp = wt / rel
+    exists_on_disk = os.path.lexists(fp)
+    if exists_on_disk and _is_link_or_reparse_path(fp):
+        return {"path": rel, "changeKind": "symlink", "stage": norm_stage}
+
+    in_base = False
+    base_bytes = b""
+    if eff_base:
+        try:
+            proc = _run_git_bytes(wt, "show", f"{eff_base}:{rel}", check=False, timeout=5.0)
+            if proc.returncode == 0:
+                in_base = True
+                base_bytes = proc.stdout or b""
+        except Exception:
+            in_base = False
+
+    if not exists_on_disk:
+        return {"path": rel, "changeKind": "deleted" if in_base else "untracked", "stage": norm_stage}
+    if not in_base:
+        return {"path": rel, "changeKind": "untracked", "stage": norm_stage}
+
+    try:
+        st = fp.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_OOS_INSPECT_BYTES or len(base_bytes) > _MAX_OOS_INSPECT_BYTES:
+            return {"path": rel, "changeKind": "content_changed", "stage": norm_stage}
+        cur_bytes = fp.read_bytes()
+    except OSError:
+        return {"path": rel, "changeKind": "content_changed", "stage": norm_stage}
+
+    change_kind = "line_ending_only" if is_line_ending_only_diff(base_bytes, cur_bytes) else "content_changed"
+    return {"path": rel, "changeKind": change_kind, "stage": norm_stage}
+
+
+def format_scope_mismatch_summary(
+    out_of_scope_paths: Sequence[str],
+    out_of_scope_details: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    max_items: int = 10,
+) -> str:
+    """Format concise Chinese scope_mismatch diagnostics with change-kind and stage tags."""
+    paths = [str(p) for p in out_of_scope_paths if str(p)]
+    details_by_path: dict[str, Mapping[str, Any]] = {}
+    has_line_ending_or_verify = False
+    for det in out_of_scope_details or ():
+        if not isinstance(det, Mapping):
+            continue
+        dp = str(det.get("path") or "")
+        if dp and dp not in details_by_path:
+            details_by_path[dp] = det
+        if det.get("changeKind") == "line_ending_only" or det.get("stage") == "verify":
+            has_line_ending_or_verify = True
+
+    limit = max(1, int(max_items))
+    formatted: list[str] = []
+    for p in paths[:limit]:
+        det = details_by_path.get(p)
+        if det is not None:
+            kind_zh = _OOS_CHANGE_KIND_LABELS.get(str(det.get("changeKind") or ""), str(det.get("changeKind") or "改动"))
+            stage_zh = _OOS_STAGE_LABELS.get(str(det.get("stage") or ""), "Worker阶段")
+            formatted.append(f"{p}[{kind_zh}·{stage_zh}]")
+        else:
+            formatted.append(p)
+    extra = f" (+{len(paths) - limit})" if len(paths) > limit else ""
+    base = f"越界文件: {', '.join(formatted)}{extra}"
+    if has_line_ending_or_verify:
+        base += "（检测到仅行尾变化或验收命令期间产生的越界改动，请检查测试脚本是否写盘改写源文件）"
+    return base
 
 
 @dataclass
@@ -283,6 +394,7 @@ class RuntimeAdapter(Protocol):
         *,
         expected_blob_hashes: dict[str, set[str]] | None = None,
         expected_modes: dict[str, str] | None = None,
+        pre_verify_changed: set[str] | frozenset[str] | None = None,
     ) -> ScopedDiffResult: ...
     def check_scoped_changes(
         self,
@@ -1318,17 +1430,26 @@ class LocalWorktreeRuntime:
         if not changed:
             return ScopedDiffResult(ok=False, reason_code="headless_no_project_changes")
         out_of_scope: list[str] = []
+        out_of_scope_details: list[dict[str, Any]] = []
         for rel in changed:
-            if rel in committed_symlinks or _has_link_or_reparse_in_tree(handle.worktree_dir, rel):
+            is_sym = rel in committed_symlinks or _has_link_or_reparse_in_tree(handle.worktree_dir, rel)
+            if is_sym:
                 out_of_scope.append(rel)
+                out_of_scope_details.append(
+                    classify_out_of_scope_path(handle.worktree_dir, eff_base, rel, is_symlink=True, stage="worker")
+                )
                 continue
             if not _path_within_allowed(rel, exclusive_paths):
                 out_of_scope.append(rel)
+                out_of_scope_details.append(
+                    classify_out_of_scope_path(handle.worktree_dir, eff_base, rel, is_symlink=False, stage="worker")
+                )
         if out_of_scope:
             return ScopedDiffResult(
                 ok=False,
                 changed_paths=changed,
                 out_of_scope_paths=out_of_scope,
+                out_of_scope_details=out_of_scope_details,
                 reason_code="headless_write_scope_mismatch",
             )
         return ScopedDiffResult(ok=True, changed_paths=changed)
@@ -1359,6 +1480,7 @@ class LocalWorktreeRuntime:
         *,
         expected_blob_hashes: dict[str, set[str]] | None = None,
         expected_modes: dict[str, str] | None = None,
+        pre_verify_changed: set[str] | frozenset[str] | None = None,
     ) -> ScopedDiffResult:
         # 0. Snapshot existing linked mounts before detaching so failures can restore them.
         saved_mounts: list[tuple[str, Path]] = []
@@ -1420,6 +1542,7 @@ class LocalWorktreeRuntime:
                     ok=False,
                     changed_paths=list(res.changed_paths),
                     out_of_scope_paths=list(res.out_of_scope_paths),
+                    out_of_scope_details=list(res.out_of_scope_details),
                     reason_code="mcp_verify_mount_restore_failed",
                 )
             return res
@@ -1443,13 +1566,21 @@ class LocalWorktreeRuntime:
             )
 
         out_of_scope: list[str] = []
+        out_of_scope_details: list[dict[str, Any]] = []
         for rel in changed:
+            stage = "verify" if (pre_verify_changed is not None and rel not in pre_verify_changed) else "worker"
             # Reject symlinks / NTFS reparse points on any ancestor component or the leaf itself
             if _has_link_or_reparse_in_tree(handle.worktree_dir, rel):
                 out_of_scope.append(rel)
+                out_of_scope_details.append(
+                    classify_out_of_scope_path(handle.worktree_dir, eff_base, rel, is_symlink=True, stage=stage)
+                )
                 continue
             if not _path_within_allowed(rel, exclusive_paths):
                 out_of_scope.append(rel)
+                out_of_scope_details.append(
+                    classify_out_of_scope_path(handle.worktree_dir, eff_base, rel, is_symlink=False, stage=stage)
+                )
 
         if out_of_scope:
             return _reset_and_restore_mounts(
@@ -1457,6 +1588,7 @@ class LocalWorktreeRuntime:
                     ok=False,
                     changed_paths=changed,
                     out_of_scope_paths=out_of_scope,
+                    out_of_scope_details=out_of_scope_details,
                     reason_code="headless_write_scope_mismatch",
                 )
             )

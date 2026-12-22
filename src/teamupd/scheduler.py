@@ -47,7 +47,14 @@ from .docker_verify import (
 from .mcp_bridge import _fingerprint_scoped_worktree, pull_worker_roles
 from .quota_bridge import QuotaAndModelBridge
 from .review_committee import run_review_committee, select_review_roles, should_auto_review_turbo
-from .runtime import RuntimeAdapter, WorktreeHandle, _run_git, _strip_dot_slash, safe_remove_tree_no_follow
+from .runtime import (
+    RuntimeAdapter,
+    WorktreeHandle,
+    _run_git,
+    _strip_dot_slash,
+    format_scope_mismatch_summary,
+    safe_remove_tree_no_follow,
+)
 from .store import DEFAULT_PER_ROLE_CONCURRENCY, StoreError, TeamUpStore
 from .telemetry import record_telemetry_event
 from .worker_stream import _TRUNCATION_MARKER
@@ -2471,6 +2478,7 @@ class DispatchScheduler:
             rework_feedback = "\n\n".join(rework_parts)
             last_verify = None
             verified_commit: dict[str, Any] = {}
+            pre_verify_changed: set[str] | None = None
             salvaged = False
             salvage_origin_rc = ""
             salvage_origin_exit: int | None = None
@@ -2667,6 +2675,13 @@ class DispatchScheduler:
                                 return VerifyResult(ok=False, reason_code="isolated_verify_unavailable")
                             v_kwargs.update(expected_git_base=base, expected_snapshot_files=snapshots)
                             verified_commit.update(expected_blob_hashes=blobs, expected_modes=modes)
+                    nonlocal pre_verify_changed
+                    try:
+                        collect_fn = getattr(self.runtime, "_collect_worktree_changes", None)
+                        if callable(collect_fn):
+                            pre_verify_changed = set(collect_fn(handle))
+                    except Exception:
+                        pre_verify_changed = None
                     try:
                         return self.runtime.run_verification(
                             handle,
@@ -3306,7 +3321,17 @@ class DispatchScheduler:
             if bind_isolated and (not verified_commit or not last_verify or not last_verify.ok):
                 self._finish_dispatch(dispatch_id, passed=False, reason_code="isolated_verify_unavailable")
                 return
-            diff_res = self.runtime.commit_scoped_changes(handle, job["paths"], commit_msg, **verified_commit)
+            commit_kwargs: dict[str, Any] = dict(verified_commit)
+            if pre_verify_changed is not None:
+                try:
+                    c_sig = inspect.signature(self.runtime.commit_scoped_changes)
+                    if "pre_verify_changed" in c_sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in c_sig.parameters.values()
+                    ):
+                        commit_kwargs["pre_verify_changed"] = pre_verify_changed
+                except (TypeError, ValueError):
+                    pass
+            diff_res = self.runtime.commit_scoped_changes(handle, job["paths"], commit_msg, **commit_kwargs)
             keep_worktree_mounts_detached = True
             if self._is_dispatch_fenced(dispatch_id, cancel_ev):
                 stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
@@ -3321,10 +3346,24 @@ class DispatchScheduler:
                 return
             if not diff_res.ok:
                 summary_msg = (
-                    f"越界文件: {', '.join(diff_res.out_of_scope_paths[:10])}"
+                    format_scope_mismatch_summary(
+                        diff_res.out_of_scope_paths,
+                        getattr(diff_res, "out_of_scope_details", None),
+                    )
                     if diff_res.out_of_scope_paths
                     else self._best_summary(last_outcome)
                 )
+                if diff_res.reason_code == "headless_write_scope_mismatch" and diff_res.out_of_scope_paths:
+                    self._capture_handoff(
+                        job,
+                        handle,
+                        reason_code=diff_res.reason_code,
+                        verify_failure={
+                            "checkName": "write_scope",
+                            "exitCode": 1,
+                            "outputPreview": summary_msg,
+                        },
+                    )
                 self._finish_dispatch(
                     dispatch_id,
                     passed=False,

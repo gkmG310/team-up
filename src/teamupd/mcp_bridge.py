@@ -23,7 +23,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from trisession.headless_job import JobDrainUnverified, JobLaunchUnstarted
 from trisession.readable_diff import _redact_document_checked, redact_secrets_only
@@ -35,6 +35,7 @@ from .context_budget import extract_first_line_conclusion
 from .docker_verify import (
     REMOTE_ISOLATED_VERIFY_ROLES,
     call_isolated_verify_checker,
+    commands_need_git_binary,
     probe_docker_verify_for_commands,
     probe_docker_verify_runtime,
     required_docker_verify_images,
@@ -5837,3 +5838,161 @@ class McpLeaseManager:
             raise
         finally:
             lease.submit_lock.release()
+
+
+def preflight_remote_card(
+    repo_path: Path | str,
+    *,
+    role: str,
+    paths: Sequence[str],
+    verify_commands: Sequence[Any] | None = None,
+    verify_checker: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Run pre-dispatch static & isolated-verify readiness checks for remote pull roles."""
+    norm_role = str(role or "").strip().lower()
+    if norm_role not in REMOTE_ISOLATED_VERIFY_ROLES:
+        return {
+            "ok": True,
+            "role": str(role or ""),
+            "blockers": [],
+            "warnings": [],
+            "requiredImages": [],
+        }
+
+    root = Path(repo_path)
+    blockers: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    for raw_p in paths or ():
+        raw_str = str(raw_p or "").strip().replace("\\", "/")
+        if not raw_str or raw_str.endswith("/") or "*" in raw_str or "?" in raw_str:
+            continue
+        rel_hint = _strip_dot_slash(raw_str).rstrip("/") or raw_str
+        try:
+            rel_clean, full_path = _resolve_jailed_relpath(
+                root,
+                raw_str,
+                allow_empty=False,
+                require_exists=False,
+            )
+        except StoreError as exc:
+            if exc.code == "sensitive_path_denied":
+                blockers.append({
+                    "code": "sensitive_path_denied",
+                    "path": rel_hint,
+                    "message": f"敏感路径禁止远程端读取: {rel_hint}",
+                })
+            else:
+                blockers.append({
+                    "code": exc.code,
+                    "path": rel_hint,
+                    "message": str(exc),
+                })
+            continue
+
+        if not full_path.exists():
+            continue
+        try:
+            st = full_path.lstat()
+        except OSError as exc:
+            blockers.append({
+                "code": "invalid_workspace_path",
+                "path": rel_clean,
+                "message": f"无法读取文件元数据: {rel_clean} ({exc})",
+            })
+            continue
+        if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400):
+            blockers.append({
+                "code": "symlink_path_denied",
+                "path": rel_clean,
+                "message": f"禁止访问符号链接或重解析点路径: {rel_clean}",
+            })
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_size > _WS_MAX_READ_BYTES:
+            blockers.append({
+                "code": "file_too_large",
+                "path": rel_clean,
+                "message": f"文件超过只读大小上限 ({_WS_MAX_READ_BYTES} bytes): {rel_clean}",
+            })
+            continue
+        try:
+            raw_bytes = full_path.read_bytes()
+        except OSError as exc:
+            blockers.append({
+                "code": "invalid_workspace_path",
+                "path": rel_clean,
+                "message": f"无法读取文件内容: {rel_clean} ({exc})",
+            })
+            continue
+        if b"\x00" in raw_bytes[:8192]:
+            blockers.append({
+                "code": "binary_file_denied",
+                "path": rel_clean,
+                "message": f"不支持远程读取二进制文件: {rel_clean}",
+            })
+            continue
+        text = raw_bytes.decode("utf-8", errors="replace")
+        if text:
+            bare_lines: list[str] = []
+            pos = 0
+            for m in re.finditer(r"\r\n|\r|\n", text):
+                bare_lines.append(text[pos : m.start()])
+                pos = m.end()
+            if pos < len(text):
+                bare_lines.append(text[pos:])
+            redacted_doc, ambig = _redact_document_checked(
+                "\n".join(bare_lines),
+                suffix=Path(rel_clean).suffix.lower(),
+            )
+            redacted_bare = redacted_doc.split("\n")
+            if ambig or len(redacted_bare) != len(bare_lines):
+                blockers.append({
+                    "code": "ambiguous_redaction_denied",
+                    "path": rel_clean,
+                    "message": f"文件触发模糊脱敏拦截，geminiweb 无法读取: {rel_clean}",
+                })
+
+    cmds_list = list(verify_commands) if verify_commands else []
+    needs_git = commands_need_git_binary(cmds_list)
+    images: list[str] = []
+    image_config_error = ""
+    if cmds_list:
+        try:
+            images = required_docker_verify_images(cmds_list)
+        except ValueError as exc:
+            image_config_error = str(exc)
+
+    if image_config_error:
+        blockers.append({
+            "code": "git_verify_image_unavailable" if needs_git else "isolated_verify_unavailable",
+            "images": images,
+            "message": image_config_error,
+        })
+    elif verify_checker is not None:
+        chk_ok, chk_reason = call_isolated_verify_checker(
+            verify_checker,
+            cmds_list if cmds_list else None,
+        )
+        if not chk_ok:
+            blockers.append({
+                "code": "git_verify_image_unavailable" if needs_git else "isolated_verify_unavailable",
+                "images": images,
+                "message": chk_reason or "隔离验证镜像不可用",
+            })
+    elif needs_git:
+        warnings.append({
+            "code": "requires_git_verify_image",
+            "images": images,
+            "message": "验收命令依赖 git，需确保已准备含 git 的 Python 隔离镜像",
+        })
+
+    return {
+        "ok": not blockers,
+        "role": norm_role,
+        "blockers": blockers,
+        "warnings": warnings,
+        "requiredImages": images,
+        "needsGit": needs_git,
+    }
