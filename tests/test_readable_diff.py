@@ -534,6 +534,27 @@ class ReadableDiffTest(unittest.TestCase):
             if want_amb:
                 self.assertTrue(amb, f"expected ambiguous in {sfx}: {sample!r}")
 
+        # P1-1 config assignments MUST stay redacted (only Python lowercase *_key = ( tuple exempt).
+        for sfx, sample in (
+            (".ini", "GROUP_KEY=review_canary_123"),
+            (".sh", "export PRIMARY_KEY=review_canary_123"),
+            (".toml", 'CACHE_KEY = "review_canary_123"'),
+            (".py", 'GROUP_KEY = "review_canary_123"'),
+            (".py", 'dedup_key = "review_canary_123"'),
+        ):
+            red, _ = readable_diff._redact_document_checked(sample, suffix=sfx)
+            self.assertNotIn("review_canary_123", red, f"leaked in {sfx}: {sample!r}")
+            self.assertIn("[SECRET_REDACTED]", red, f"missing redaction in {sfx}: {sample!r}")
+
+        # P2-1 single-line JSON scanning must stay linear (O(N)).
+        import time
+
+        big_json = "{" + ",".join(f'"k{i}":0' for i in range(2000)) + "}"
+        t_json = time.monotonic()
+        _, big_amb = readable_diff._redact_document_checked(big_json, suffix=".json")
+        self.assertLess(time.monotonic() - t_json, 0.5)
+        self.assertFalse(big_amb)
+
 
 if __name__ == "__main__":
     unittest.main()

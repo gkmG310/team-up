@@ -60,22 +60,26 @@ _UNQUOTED_JSON_VAL_RE = re.compile(r"[^\s,}\]]+")
 _YAML_KV_RE = re.compile(
     rf'^([ \t]*(?:-\s+)?)(["\']?(?:\\.|[^"\':\r\n])*?["\']?)(\s*:\s*)(.*)$'
 )
-_NON_SECRET_KEY_IDENT_RE_PART = r"(?:dedup|is_quoted|quoted|cache|sort|group|primary|foreign|row|entry|item)_key"
 _ASSIGN_KV_RE = re.compile(
-    rf'(?<![?&])(\b(?!{_NON_SECRET_KEY_IDENT_RE_PART}\b)(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
+    rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
     rf'(\s*(?::?=|:)\s*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;"\\\'`]+)',
     re.IGNORECASE,
 )
 _UNCLOSED_KV_RE = re.compile(
-    rf'(?<![?&])(\b(?!{_NON_SECRET_KEY_IDENT_RE_PART}\b)(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
+    rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
     rf'(\s*(?::?=|:)\s*)(?:{_STRING_PREFIX_RE_PART}?["\'][^\r\n]*)',
     re.IGNORECASE,
 )
 _ASSIGN_START_RE = re.compile(
-    rf'^([ \t]*(?:(?:export|const|let|var|readonly)[ \t]+)*(?!{_NON_SECRET_KEY_IDENT_RE_PART}\b)(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
+    rf'^([ \t]*(?:(?:export|const|let|var|readonly)[ \t]+)*(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
     r'(\s*(?::?=|:)\s*)(.*)$',
     re.IGNORECASE,
 )
+_PY_NON_SECRET_TUPLE_KEYS = frozenset((
+    "dedup_key", "is_quoted_key", "quoted_key", "cache_key",
+    "sort_key", "group_key", "primary_key", "foreign_key",
+    "row_key", "entry_key", "item_key",
+))
 _URL_USERINFO_RE = re.compile(
     r'([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)([^\s:/@"\'<>]+):([^\s/@"\'<>]+)@'
 )
@@ -230,21 +234,43 @@ def _scan_balanced_container(text: str, start: int) -> tuple[int | None, int, bo
 
 
 def _is_kv_key_context(text: str, quote_start: int) -> bool:
-    """Return False only when the quoted token follows a comparison/value operator (not a KV key)."""
-    prefix = text[:quote_start].rstrip(" \t")
-    # Strip a single Python string prefix (e.g. b"...", r"...") only on a non-identifier boundary.
-    m_pref = re.search(rf'(?:^|[^A-Za-z0-9_]){_STRING_PREFIX_RE_PART}$', prefix)
-    if m_pref:
-        lead = m_pref.group(0)
-        prefix = prefix[: len(prefix) - (len(lead) if len(lead) == 1 or lead[0].isalpha() else len(lead) - 1)].rstrip(" \t")
-    if not prefix:
+    """O(1) backward check: return False only after a comparison/value operator (not a KV key)."""
+    j = quote_start - 1
+    while j >= 0 and text[j] in (" ", "\t"):
+        j -= 1
+    if j < 0:
         return True
-    if prefix.endswith(("===", "!==", "==", "!=", "<=", ">=")):
+    # Fast path for the common JSON/dict/YAML delimiters.
+    if text[j] in ("{", ",", "[", "(", "-", "+", ";", "?"):
+        return True
+    # Skip at most 2 ASCII Python string-prefix characters (e.g. b"...", rf"...") on a non-ident boundary.
+    p = j
+    if text[p] in "rRuUbBfF":
+        if p == 0 or not (text[p - 1].isalnum() or text[p - 1] == "_"):
+            p -= 1
+        elif (
+            p >= 1
+            and text[p - 1] in "rRuUbBfF"
+            and (p == 1 or not (text[p - 2].isalnum() or text[p - 2] == "_"))
+            and text[p - 1 : p + 1].lower() in ("fr", "rf", "br", "rb")
+        ):
+            p -= 2
+        while p >= 0 and text[p] in (" ", "\t"):
+            p -= 1
+    if p < 0:
+        return True
+    ch = text[p]
+    if ch == "=":
+        # Reject ==, ===, !=, !==, <=, >=, and plain = (but allow JS arrow => handled above since ch is '>' not '=').
         return False
-    if prefix.endswith("=") and not prefix.endswith("=>"):
-        return False
-    if re.search(r'(?:^|[^A-Za-z0-9_])(?:in|is|not)$', prefix):
-        return False
+    if ch in ("n", "s", "t"):
+        # Check exact lowercase keywords 'in', 'is', 'not' preceded by a non-identifier boundary.
+        for kw in ("in", "is", "not"):
+            klen = len(kw)
+            kstart = p - klen + 1
+            if kstart >= 0 and text[kstart : p + 1] == kw:
+                if kstart == 0 or not (text[kstart - 1].isalnum() or text[kstart - 1] == "_"):
+                    return False
     return True
 
 
@@ -623,6 +649,14 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                     - rhs_strip.count(")") - rhs_strip.count("]") - rhs_strip.count("}")
                 )
                 if depth > 0:
+                    if (
+                        suffix == ".py"
+                        and sep.strip() == "="
+                        and rhs_strip == "("
+                        and lhs.strip() in _PY_NON_SECRET_TUPLE_KEYS
+                    ):
+                        out_lines.append(line)
+                        continue
                     ambiguous = True
                     continuation_mode = "bracket"
                     bracket_depth = depth
