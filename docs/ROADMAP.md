@@ -92,7 +92,9 @@
   - **新增 `codebuddy` 可选 CLI 适配器（`src/teamupd/adapters/codebuddy.py`）**：接入 `AdapterRegistry`、`cli_versions.py` 与 `model_probe.py` 动态读取本地配置（保持核心内置角色不变），补齐子进程隔离、符号链接/重解析点拦截、option 注入防护与 `session_id` / `error_*` 解析。
   - **Gemini Web 可复用技能模板与文档对齐（`plugins/geminiweb-skill/SKILL.md` + `docs/GEMINI-WEB-MCP.md`）**：明确 9 工具签名、并发上限与非 `code` 卡的 MCP 403 限制，随动态常量校验单测闭环。
   - **GitHub PR 按 SHA 去重审校可复用模块（`src/teamupd/pr_review_loop.py`：`PrReviewLedger` / `fetch_pr_metadata`）**：在 `v0.8.3` 中以已单测覆盖的可复用库/模块能力交付（SQLite 账本支持 40 位 SHA 精确去重与短 SHA 前缀歧义拦截、`BEGIN IMMEDIATE` 原子认领与终态防覆盖、`gh` 元数据脱敏校验），尚未接入现网自动 PR 审校触发主路径。
-  - **L1–L4 分级证据门禁可复用模块（`src/teamupd/evidence_gates.py` + `src/teamupd/artifacts.py`：`evaluate_artifact_evidence`）**：在 `v0.8.3` 中以已单测覆盖的可复用库/模块能力交付（严格连续阶梯 fail-closed，校验实际执行命令语义、禁止 `live_smoke_passed` 越级或自报 `level` 抬阶，退出码要求严格整数 `0` 且拒绝旧 `readback_confirmed` 记录混用），尚未接入现网自动强制放行门禁主路径。
+  - **L1–L4 分级证据门禁可复用模块**。在已有静态检查通过的前提下，L2 要求测试正常结束、至少一项通过，且没有失败、错误或意外成功。测试全部跳过、只有日志、缺少结果或运行中断时显示“没法确认”。失败与没法确认均不能升级到 L2。实机验证和终审不能跳级。
+    - 仅限受信任的本地 Python 测试。调用 `teamupd.evidence_gates.run_python_test_check` 运行 unittest 或 pytest，将返回对象直接交给 `teamupd.artifacts.evaluate_artifact_evidence(checks=...)`。逐次结果见 `details.testResults`。复制出的字典、历史日志、其他工具的退出码均不能证明单测通过。
+    - 本版提供库能力，尚未接入现网自动强制放行门禁主路径。保留旧任务。其他框架、容器内的结果传递和工作台展示需分别接入。
 
 ---
 

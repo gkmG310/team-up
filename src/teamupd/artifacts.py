@@ -9,6 +9,7 @@ Extends the single task ledger beyond Git code changes to support:
 """
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -504,15 +505,19 @@ def evaluate_artifact_acceptance(
 
 def evaluate_artifact_evidence(
     *,
-    checks: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    checks: Iterable[Mapping[str, Any]] | None = None,
     isolated_verified: bool = False,
     live_smoke_passed: bool = False,
     adversarial_approved: bool = False,
     human_approved: bool = False,
     required_level: str = "L0",
 ) -> dict[str, Any]:
-    """Evaluate L0-L4 evidence ladder and gate status for a delivery or artifact."""
-    from collections.abc import Iterable, Mapping
+    """Evaluate an artifact without executing anything or modifying old records.
+
+    For L2, pass the original run_python_test_check result in checks alongside
+    static checks. See details.testResults for passed, failed or unverified.
+    Logs and a successful command exit alone cannot establish test success.
+    """
     from .evidence_gates import check_evidence_gate, evaluate_evidence_ladder, format_evidence_badge
 
     if (

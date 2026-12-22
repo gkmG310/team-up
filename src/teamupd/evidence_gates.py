@@ -6,8 +6,11 @@ import re
 import shlex
 from typing import Any
 
+from .framework_results import _FrameworkCheck, run_python_test_check
+
 __all__ = [
     "EVIDENCE_LEVELS",
+    "run_python_test_check",
     "normalize_evidence_level",
     "classify_check_level",
     "evaluate_evidence_ladder",
@@ -36,8 +39,6 @@ _NAME_L2_RE = re.compile(
 _NAME_L1_RE = re.compile(
     r"(?i)(?:^|[^a-z0-9])(?:py[-_ ]?compile|tsc|ruff|eslint|mypy|flake8|pylint|pyright|biome|cargo[-_ ]?check|go[-_ ]?vet|lint|typecheck|compile|hygiene)(?:$|[^a-z0-9])"
 )
-_NAME_PYTEST_RE = re.compile(r"(?i)(?:^|[^a-z0-9])pytest(?:$|[^a-z0-9])")
-
 _L3_EXES: frozenset[str] = frozenset({"docker", "podman", "playwright", "cypress"})
 _L2_EXES: frozenset[str] = frozenset({"pytest", "vitest", "jest", "mocha", "unittest"})
 _L1_EXES: frozenset[str] = frozenset(
@@ -71,355 +72,6 @@ _INFO_ONLY_FLAGS: frozenset[str] = frozenset({
 _INFO_ONLY_FLAG_PREFIXES: tuple[str, ...] = tuple(
     f"{flag.lower()}=" for flag in _INFO_ONLY_FLAGS if flag.startswith("--") or flag == "-list"
 )
-_ZERO_TESTS_COUNT_KEYS: tuple[str, ...] = (
-    "testsRun",
-    "tests_run",
-    "executedCount",
-    "executed_count",
-    "ran",
-)
-_ANSI_ESCAPE_RE = re.compile(
-    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
-)
-_ZERO_TESTS_OUTPUT_RE = re.compile(
-    r"(?i)\bno tests ran\b|\bran 0 tests\b|\bcollected 0 items\b|\bno tests to run\b"
-)
-_COLLECTION_OR_DESELECTED_RE = re.compile(
-    r"(?i)\b\d+(?:/\d+)?\s+tests?\s+collected\b|\bcollected\s+\d+\s+items?\b|\b\d+\s+deselected\b"
-)
-_COLLECT_ONLY_TESTS_LINE_RE = re.compile(
-    r"(?i)^=*\s*\d+(?:/\d+)?\s+tests?\s+collected(?:\s*\([^)]*\))?(?:,\s*\d+\s+warnings?)*(?:\s+in\s+[\d.]+s)?\s*=*$"
-)
-_FINAL_COLLECT_ONLY_LINE_RE = re.compile(
-    r"(?i)^=*\s*(?:\d+(?:/\d+)?\s+tests?\s+collected(?:\s*\([^)]*\))?(?:,\s*\d+\s+warnings?)*(?:\s+in\s+[\d.]+s)?|collected\s+\d+\s+items?(?:\s*/\s*\d+\s+(?:deselected|selected))*(?:,\s*\d+\s+warnings?)*(?:\s+in\s+[\d.]+s)?)\s*=*$"
-)
-_PYTEST_QQ_COLLECT_COUNT_LINE_RE = re.compile(r"^[^\s:]+\.py:\s*\d+$")
-_FINAL_SKIPPED_ONLY_LINE_RE = re.compile(
-    r"(?i)^=*\s*(?:\d+\s+(?:skipped|deselected|xfailed|warnings?)(?:\s*,\s*)?)+(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
-)
-_ZERO_PASSED_PYTEST_SUMMARY_RE = re.compile(
-    r"(?i)^=*\s*(?:\d+\s+(?:skipped|deselected|xfailed|warnings?)\s*,\s*)*0\s+passed(?:\s*,\s*\d+\s+(?:skipped|deselected|xfailed|warnings?))*(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
-)
-_UNITTEST_RAN_RE = re.compile(r"(?i)^ran\s+(\d+)\s+tests?\b")
-_UNITTEST_OK_SKIPPED_RE = re.compile(r"(?i)^ok\s*\(\s*skipped\s*=\s*(\d+)\s*\)$")
-_UNITTEST_SEP_RE = re.compile(r"^-{5,}$")
-_UNITTEST_PROGRESS_LINE_RE = re.compile(r"^[.suFxXE]+$")
-_UNITTEST_VERBOSE_PASS_LINE_RE = re.compile(
-    r"(?i)^[A-Za-z_]\w*\s+\([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\)\s+\.\.\.\s+(?:ok|expected failure|unexpected success)\s*$"
-)
-_UNITTEST_VERBOSE_HEADER_RE = re.compile(
-    r"^[A-Za-z_]\w*\s+\([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\)$"
-)
-_UNITTEST_VERBOSE_DOC_PASS_RE = re.compile(
-    r"(?i)^.+\s+\.\.\.\s+(?:ok|expected failure|unexpected success)\s*$"
-)
-_UNITTEST_VERBOSE_SKIP_LINE_RE = re.compile(
-    r"(?i)^[A-Za-z_]\w*\s+\([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\)\s+\.\.\.\s+skipped\b"
-)
-_UNITTEST_SUBTEST_SKIP_RE = re.compile(
-    r"(?i)^[A-Za-z_]\w*\s+\([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\)\s+\(.+\)\s+\.\.\.\s+skipped\b"
-)
-_UNITTEST_SUBTEST_HEADER_RE = re.compile(
-    r"^[A-Za-z_]\w*\s+\([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\)\s+\(.+\)$"
-)
-_UNITTEST_VERBOSE_DOC_SKIP_RE = re.compile(r"(?i)^.+\s+\.\.\.\s+skipped\b")
-_UNITTEST_BARE_OUTCOME_RE = re.compile(
-    r"(?i)^(?:ok|skipped\b.*|expected failure|unexpected success|fail|error)$"
-)
-_CARGO_ZERO_PASSED_RE = re.compile(
-    r"(?i)^test result:\s*ok\.\s*0\s+passed;\s*0\s+failed;\s*\d+\s+ignored\b"
-)
-_VITEST_SKIPPED_ONLY_RE = re.compile(r"(?i)^tests\s+\d+\s+skipped\s*\(\d+\)$")
-_JEST_SKIPPED_ONLY_RE = re.compile(
-    r"(?i)^tests:\s+(?:\d+\s+(?:skipped|todo|pending),\s*)+\d+\s+total$"
-)
-_MOCHA_ZERO_PASSING_RE = re.compile(r"(?i)^0\s+passing(?:\s*\([^)]+\))?$")
-_FAILED_PYTEST_SUMMARY_LINE_RE = re.compile(
-    r"(?i)^=*\s*(?:\d+\s+[a-z][a-z ]*,\s*)*[1-9]\d*\s+(?:failed|errors?)(?:\s*,\s*\d+\s+[a-z][a-z ]*)*(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
-)
-_FAILED_CARGO_SUMMARY_LINE_RE = re.compile(r"(?i)^test result:\s*failed\.")
-_POSITIVE_PYTEST_SUMMARY_LINE_RE = re.compile(
-    r"(?i)^=*\s*(?:\d+\s+[a-z][a-z ]*,\s*)*[1-9]\d*\s+(?:passed|failed|errors?|xpassed)(?:\s*,\s*\d+\s+[a-z][a-z ]*)*(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
-)
-_POSITIVE_OTHER_SUMMARY_LINE_RE = re.compile(
-    r"(?i)^(?:ran\s+[1-9]\d*\s+tests?(?:\s+in\s+[\d.]+s)?|test result:\s*ok\.\s*[1-9]\d*\s+passed\b.*|[1-9]\d*\s+passing(?:\s*\([^)]+\))?|tests?:?\s+(?:\d+\s+[a-z]+,\s*)*[1-9]\d*\s+passed\b.*)$"
-)
-_PYTEST_PROGRESS_LINE_RE = re.compile(
-    r"^(?P<syms>[.suFxXE]+)(?:\s+\[\s*(?:\d+%|\d+/\d+)\s*\])?(?:\s+[\d.]+(?:ns|us|\u00b5s|ms|s|m))?$"
-)
-_PYTEST_MARKED_PROGRESS_LINE_RE = re.compile(
-    r"^(?P<syms>[.suFxXE]+)\s+\[\s*(?P<cur>\d+)(?:(?P<pct>%)|/(?P<tot>\d+))\s*\](?:\s+[\d.]+(?:ns|us|\u00b5s|ms|s|m))?$"
-)
-_PYTEST_SECTION_HEADER_RE = re.compile(
-    r"(?i)^=+\s*(?:short test summary info|warnings summary|slowest\s+\d*\s*durations|slowest durations|failures|errors|passes)\s*=+$"
-)
-
-
-def _unittest_verbose_has_real_pass(
-    body_lines: Sequence[str],
-    ut_ran: int,
-    ut_skipped: int,
-) -> bool:
-    skipped_subtests = 0
-    skipped_methods = 0
-    passed_methods = 0
-    for idx, ln in enumerate(body_lines):
-        next_is_bare_outcome = (idx + 1 < len(body_lines)) and bool(
-            _UNITTEST_BARE_OUTCOME_RE.match(body_lines[idx + 1])
-        )
-        if _UNITTEST_SUBTEST_SKIP_RE.match(ln) or (
-            idx > 0
-            and _UNITTEST_SUBTEST_HEADER_RE.match(body_lines[idx - 1])
-            and _UNITTEST_VERBOSE_DOC_SKIP_RE.match(ln)
-        ):
-            skipped_subtests += 1
-        elif _UNITTEST_VERBOSE_SKIP_LINE_RE.match(ln) or (
-            idx > 0
-            and _UNITTEST_VERBOSE_HEADER_RE.match(body_lines[idx - 1])
-            and _UNITTEST_VERBOSE_DOC_SKIP_RE.match(ln)
-        ):
-            skipped_methods += 1
-        elif _UNITTEST_VERBOSE_PASS_LINE_RE.match(ln):
-            if not next_is_bare_outcome:
-                passed_methods += 1
-            elif body_lines[idx + 1].lower().startswith("skipped"):
-                skipped_methods += 1
-        elif (
-            idx > 0
-            and _UNITTEST_VERBOSE_HEADER_RE.match(body_lines[idx - 1])
-            and _UNITTEST_VERBOSE_DOC_PASS_RE.match(ln)
-        ):
-            if not next_is_bare_outcome:
-                passed_methods += 1
-            elif body_lines[idx + 1].lower().startswith("skipped"):
-                skipped_methods += 1
-    return (
-        passed_methods >= 1
-        and skipped_subtests > 0
-        and (ut_skipped - skipped_subtests) < ut_ran
-        and skipped_methods < ut_ran
-    )
-
-
-def _stream_has_pytest_executed_progress(s_lines: Sequence[str]) -> bool:
-    if not s_lines:
-        return False
-    hdr_idx: int | None = None
-    for idx, ln in enumerate(s_lines):
-        if _PYTEST_SECTION_HEADER_RE.match(ln):
-            hdr_idx = idx
-            break
-    if hdr_idx is not None:
-        end_idx = hdr_idx - 1
-    elif (
-        _FINAL_SKIPPED_ONLY_LINE_RE.match(s_lines[-1])
-        or _ZERO_PASSED_PYTEST_SUMMARY_RE.match(s_lines[-1])
-    ):
-        end_idx = len(s_lines) - 2
-    else:
-        end_idx = len(s_lines) - 1
-    if end_idx < 0:
-        return False
-
-    m_end = _PYTEST_MARKED_PROGRESS_LINE_RE.match(s_lines[end_idx])
-    if m_end is None:
-        return bool(
-            (m := _PYTEST_PROGRESS_LINE_RE.match(s_lines[end_idx]))
-            and any(ch in ".uFXE" for ch in m.group("syms"))
-        )
-
-    mode = "pct" if m_end.group("pct") else "cnt"
-    end_cur = int(m_end.group("cur"))
-    end_tot = int(m_end.group("tot")) if m_end.group("tot") else None
-
-    rev_block: list[tuple[str, int]] = [(m_end.group("syms"), end_cur)]
-    prev_cur = end_cur
-    idx = end_idx - 1
-    while idx >= 0:
-        m = _PYTEST_MARKED_PROGRESS_LINE_RE.match(s_lines[idx])
-        if m is None:
-            break
-        row_mode = "pct" if m.group("pct") else "cnt"
-        if row_mode != mode:
-            break
-        row_cur = int(m.group("cur"))
-        if mode == "cnt":
-            row_tot = int(m.group("tot"))
-            if row_tot != end_tot:
-                break
-        if row_cur >= prev_cur:
-            break
-        rev_block.append((m.group("syms"), row_cur))
-        prev_cur = row_cur
-        idx -= 1
-
-    block = list(reversed(rev_block))
-    chosen_block: list[tuple[str, int]] = [block[-1]]
-
-    if mode == "cnt" and end_tot is not None:
-        for start in range(len(block)):
-            cand = block[start:]
-            running = 0
-            ok = True
-            for syms, cur in cand:
-                running += len(syms)
-                if running != cur:
-                    ok = False
-                    break
-            if ok and running == end_tot:
-                chosen_block = cand
-                break
-    elif mode == "pct" and end_cur == 100:
-        for start in range(len(block)):
-            cand = block[start:]
-            total = sum(len(syms) for syms, _ in cand)
-            if total <= 0:
-                continue
-            running = 0
-            ok = True
-            for syms, cur in cand:
-                running += len(syms)
-                if abs((100 * running) // total - cur) > 1:
-                    ok = False
-                    break
-            if ok:
-                chosen_block = cand
-                break
-
-    return any(ch in ".uFXE" for syms, _ in chosen_block for ch in syms)
-
-
-def _is_positive_summary_line(line: str) -> bool:
-    return bool(
-        _POSITIVE_PYTEST_SUMMARY_LINE_RE.match(line)
-        or _POSITIVE_OTHER_SUMMARY_LINE_RE.match(line)
-    )
-
-
-def _has_failed_tests_output(text: str) -> bool:
-    clean_text = _ANSI_ESCAPE_RE.sub("", text)
-    for raw_ln in clean_text.splitlines():
-        ln = raw_ln.strip()
-        if not ln:
-            continue
-        if _FAILED_PYTEST_SUMMARY_LINE_RE.match(ln) or _FAILED_CARGO_SUMMARY_LINE_RE.match(ln):
-            return True
-    return False
-
-
-def _has_zero_tests_output(
-    text: str,
-    *,
-    is_pytest: bool = False,
-    streams: Sequence[str] | None = None,
-    pytest_streams: Sequence[str] | None = None,
-) -> bool:
-    clean_text = _ANSI_ESCAPE_RE.sub("", text)
-    if _ZERO_TESTS_OUTPUT_RE.search(clean_text):
-        return True
-    lines = [ln.strip() for ln in clean_text.splitlines() if ln.strip()]
-    if not lines:
-        return bool(clean_text.strip())
-
-    # Check each non-empty stream independently for collect-only summary lines
-    # (on its last line AND anywhere as a standalone line).
-    stream_lines_list: list[list[str]] = []
-    for raw_stream in (streams if streams is not None else (text,)):
-        if not raw_stream:
-            continue
-        clean_s = _ANSI_ESCAPE_RE.sub("", raw_stream)
-        s_lines = [ln.strip() for ln in clean_s.splitlines() if ln.strip()]
-        if not s_lines:
-            continue
-        stream_lines_list.append(s_lines)
-        if _FINAL_COLLECT_ONLY_LINE_RE.match(s_lines[-1]) or any(
-            _COLLECT_ONLY_TESTS_LINE_RE.match(ln) for ln in s_lines
-        ):
-            return True
-
-    # Unittest all-skipped: attribute Ran/OK/progress strictly per-stream.
-    for s_lines in stream_lines_list:
-        ran_idx: int | None = None
-        ut_ran: int | None = None
-        for idx, ln in enumerate(s_lines):
-            m_ran = _UNITTEST_RAN_RE.match(ln)
-            if m_ran:
-                ran_idx = idx
-                ut_ran = int(m_ran.group(1))
-        if ran_idx is None or ut_ran is None or ut_ran <= 0:
-            continue
-        ut_skipped: int | None = None
-        for ln in s_lines[ran_idx + 1:]:
-            m_skip = _UNITTEST_OK_SKIPPED_RE.match(ln)
-            if m_skip:
-                ut_skipped = int(m_skip.group(1))
-        if ut_skipped is None or ut_skipped < ut_ran:
-            continue
-        sep_idx = ran_idx - 1 if (ran_idx > 0 and _UNITTEST_SEP_RE.match(s_lines[ran_idx - 1])) else ran_idx
-        body_lines = s_lines[:sep_idx]
-        if body_lines and _UNITTEST_PROGRESS_LINE_RE.match(body_lines[-1]):
-            has_ut_pass_indicator = any(ch in ".u" for ch in body_lines[-1])
-        else:
-            has_ut_pass_indicator = _unittest_verbose_has_real_pass(
-                body_lines, ut_ran, ut_skipped
-            )
-        if not has_ut_pass_indicator:
-            return True
-
-    has_positive_pytest_summary = any(_POSITIVE_PYTEST_SUMMARY_LINE_RE.match(ln) for ln in lines)
-    has_positive_summary = has_positive_pytest_summary or any(
-        _POSITIVE_OTHER_SUMMARY_LINE_RE.match(ln) for ln in lines
-    )
-
-    if is_pytest and not has_positive_pytest_summary:
-        if _PYTEST_QQ_COLLECT_COUNT_LINE_RE.match(lines[-1]) or any(
-            _PYTEST_QQ_COLLECT_COUNT_LINE_RE.match(s_lines[-1]) for s_lines in stream_lines_list
-        ):
-            return True
-
-    pytest_stream_lines_list: list[list[str]] = []
-    raw_pytest_streams = (
-        pytest_streams
-        if pytest_streams is not None
-        else (streams if streams is not None else (text,))
-    )
-    for raw_stream in raw_pytest_streams:
-        if not raw_stream:
-            continue
-        clean_s = _ANSI_ESCAPE_RE.sub("", raw_stream)
-        s_lines = [ln.strip() for ln in clean_s.splitlines() if ln.strip()]
-        if s_lines:
-            pytest_stream_lines_list.append(s_lines)
-
-    has_executed_progress = False
-    if is_pytest and not has_positive_summary:
-        has_executed_progress = any(
-            _stream_has_pytest_executed_progress(s_lines)
-            for s_lines in pytest_stream_lines_list
-        )
-
-    if "[notrun]" in clean_text.lower() and not has_positive_summary and not has_executed_progress:
-        return True
-
-    if not has_positive_summary:
-        if _FINAL_SKIPPED_ONLY_LINE_RE.match(lines[-1]):
-            return True
-        for ln in lines:
-            if (
-                _ZERO_PASSED_PYTEST_SUMMARY_RE.match(ln)
-                or _CARGO_ZERO_PASSED_RE.match(ln)
-                or _VITEST_SKIPPED_ONLY_RE.match(ln)
-                or _JEST_SKIPPED_ONLY_RE.match(ln)
-                or _MOCHA_ZERO_PASSING_RE.match(ln)
-            ):
-                return True
-
-    if _COLLECTION_OR_DESELECTED_RE.search(clean_text) and not has_positive_summary:
-        return True
-
-    if is_pytest and not has_positive_summary and not has_executed_progress:
-        return True
-    return False
 _INFO_ONLY_SUBCOMMANDS: frozenset[str] = frozenset({"help", "version", "rule", "linter", "info"})
 _VERSION_SHORT_V_EXES: frozenset[str] = frozenset(
     {"node", "npm", "pnpm", "yarn", "tsc", "eslint", "deno", "bun", "docker", "podman"}
@@ -506,55 +158,6 @@ def _addopts_has_info_flag(opt_val: str) -> bool:
     except ValueError:
         sub_toks = raw_val.split()
     return any(_token_is_info_flag(sub_tok.strip("'\"")) for sub_tok in sub_toks)
-
-
-def _is_pytest_argv(argv: Sequence[Any] | None) -> bool:
-    tokens = _validate_argv(argv)
-    if tokens is None:
-        return False
-    exe = _exe_stem(tokens[0])
-    rest = tokens[1:]
-    if exe in ("uv", "poetry") and rest and rest[0].lower() == "run":
-        sub = rest[1:]
-        while sub and sub[0].startswith("-"):
-            sub = sub[1:]
-        return _is_pytest_argv(sub)
-    if exe in ("npx", "uvx"):
-        sub = list(rest)
-        while sub and sub[0].startswith("-"):
-            sub = sub[1:]
-        return _is_pytest_argv(sub)
-    if exe in ("npm", "pnpm", "yarn") and rest:
-        subcmd = rest[0].lower()
-        if subcmd in ("exec", "dlx"):
-            sub = rest[1:]
-            while sub and sub[0].startswith("-"):
-                sub = sub[1:]
-            return _is_pytest_argv(sub)
-        if subcmd == "run" and len(rest) >= 2:
-            return bool(_NAME_PYTEST_RE.search(rest[1].strip()))
-        return False
-    if exe == "pytest":
-        return True
-    if _PYTHON_EXE_RE.match(exe):
-        idx = 0
-        while idx < len(rest):
-            tok = rest[idx]
-            if tok == "-m" and idx + 1 < len(rest):
-                return rest[idx + 1].strip().lower().split(".", 1)[0] == "pytest"
-            if tok in ("-c", "-"):
-                return False
-            if tok.startswith("-"):
-                idx += 2 if (tok in ("-W", "-X") and idx + 1 < len(rest)) else 1
-                continue
-            break
-    return False
-
-
-def _is_pytest_check(check_name: str, argv: Sequence[Any] | None) -> bool:
-    if argv is not None:
-        return _is_pytest_argv(argv)
-    return bool(isinstance(check_name, str) and _NAME_PYTEST_RE.search(check_name.strip()))
 
 
 def _is_non_executing_info_argv(exe: str, rest: Sequence[str]) -> bool:
@@ -751,6 +354,29 @@ def classify_check_level(
     return "L0"
 
 
+def _test_outcome(raw: Mapping[str, Any]) -> tuple[str, str]:
+    # Legacy commands, user JSON and output previews can never attest to a pass.
+    if type(raw) is not _FrameworkCheck:
+        if any(raw.get(k) is False for k in ("ok", "passed")) or any(
+            type(raw.get(k)) is int and raw[k] != 0 for k in ("exitCode", "exit_code")
+        ):
+            return "failed", "test_command_failed"
+        return "unverified", "missing_framework_result"
+
+    if raw.status != "exited":
+        return "unverified", "test_process_" + raw.status
+    counts = raw.counts
+    if counts is None or type(raw.exit_code) is not int:
+        return "unverified", "missing_framework_result"
+    if counts.failed or counts.errors or counts.unexpected:
+        return "failed", "test_run_failed"
+    if raw.exit_code != 0:
+        return "unverified", "test_process_incomplete"
+    if not counts.passed:
+        return "unverified", "no_passing_tests"
+    return "passed", ""
+
+
 def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         return {
@@ -782,7 +408,8 @@ def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
             "reason": "legacy_artifact_acceptance_check_not_code_evidence",
         }
 
-    auto_level = classify_check_level(clean_name, raw_argv)  # type: ignore[arg-type]
+    # Only the local runner knows the invoked framework without inspecting argv.
+    auto_level = "L2" if type(raw) is _FrameworkCheck else classify_check_level(clean_name, raw_argv)
     level = auto_level
     invalid_level_reason = ""
     if "level" in raw and raw["level"] is not None:
@@ -809,65 +436,26 @@ def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
     passed = bool(verdicts) and all(verdicts)
 
     reason = ""
+    verdict = ""
     if invalid_level_reason:
         passed = False
         reason = invalid_level_reason
     elif level == "L0":
         passed = False
         reason = "unknown_check_level"
-    elif level == "L2":
-        zero_executed = False
-        failed_in_output = False
-        has_explicit_positive_count = False
-        for count_key in _ZERO_TESTS_COUNT_KEYS:
-            if count_key in raw and raw[count_key] is not None:
-                count_val = raw[count_key]
-                if type(count_val) is int and count_val > 0:
-                    has_explicit_positive_count = True
-                else:
-                    zero_executed = True
-                    break
-        if not zero_executed:
-            output_vals: list[str] = []
-            has_output_field = False
-            for out_key in ("stdout", "stderr", "output", "outputPreview"):
-                out_val = raw.get(out_key)
-                if isinstance(out_val, str):
-                    has_output_field = True
-                    if out_val:
-                        output_vals.append(out_val)
-            combined_out = "\n".join(output_vals)
-            combined_clean = _ANSI_ESCAPE_RE.sub("", combined_out)
-            if combined_clean.strip():
-                raw_stdout = raw.get("stdout")
-                pytest_streams = (
-                    [raw_stdout]
-                    if isinstance(raw_stdout, str) and raw_stdout.strip()
-                    else output_vals
-                )
-                if _has_failed_tests_output(combined_out):
-                    failed_in_output = True
-                elif _has_zero_tests_output(
-                    combined_out,
-                    is_pytest=_is_pytest_check(clean_name, raw_argv),
-                    streams=output_vals,
-                    pytest_streams=pytest_streams,
-                ):
-                    zero_executed = True
-            elif has_output_field and not has_explicit_positive_count:
-                zero_executed = True
-        if failed_in_output:
-            passed = False
-            reason = "failed_tests_in_output"
-        elif zero_executed:
-            passed = False
-            reason = "zero_tests_executed"
+    elif "L2" in (auto_level, level):
+        verdict, reason = _test_outcome(raw)
+        passed = verdict == "passed"
 
     out: dict[str, Any] = {
         "name": display_name,
         "level": level,
         "passed": passed,
     }
+    if verdict:
+        out["verdict"] = verdict
+        if type(raw) is _FrameworkCheck and raw.counts is not None:
+            out["counts"] = raw.counts._asdict()
     if reason:
         out["reason"] = reason
     return out
@@ -902,12 +490,15 @@ def evaluate_evidence_ladder(
     passed_by_level: dict[str, list[str]] = {"L0": [], "L1": [], "L2": [], "L3": []}
     failed_by_level: dict[str, list[str]] = {"L0": [], "L1": [], "L2": [], "L3": []}
     failed_checks: list[dict[str, Any]] = []
+    test_results: list[dict[str, Any]] = []
     extra_blockers: list[str] = []
 
     if checks is not None:
         for idx, item in enumerate(checks, start=1):
             rec = _parse_check_record(item, idx)
             lvl = rec["level"]
+            if "verdict" in rec:
+                test_results.append(rec)
             if rec["passed"]:
                 passed_by_level[lvl].append(rec["name"])
             else:
@@ -928,8 +519,10 @@ def evaluate_evidence_ladder(
         blockers.append(f"存在未识别或非法检查记录: {', '.join(failed_by_level['L0'])}")
     if l1_failed:
         blockers.append(f"L1 静态/编译检查未通过: {', '.join(failed_by_level['L1'])}")
-    if l2_failed:
-        blockers.append(f"L2 自动化测试未通过: {', '.join(failed_by_level['L2'])}")
+    for outcome, message in (("failed", "测试失败"), ("unverified", "没法确认")):
+        names = [rec["name"] for rec in test_results if rec["verdict"] == outcome]
+        if names:
+            blockers.append(f"L2 {message} · {', '.join(names)}")
     if l3_failed:
         blockers.append(f"L3 隔离/实机验证未通过: {', '.join(failed_by_level['L3'])}")
     for msg in extra_blockers:
@@ -982,6 +575,7 @@ def evaluate_evidence_ladder(
         "details": {
             "tiers": dict(tiers),
             "failedChecks": list(failed_checks),
+            "testResults": test_results,
         },
     }
 

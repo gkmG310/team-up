@@ -20,10 +20,26 @@ from teamupd.evidence_gates import (
     evaluate_evidence_ladder,
     format_evidence_badge,
     normalize_evidence_level,
+    run_python_test_check,
 )
 
 
 class TestEvidenceGates(unittest.TestCase):
+    def real_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "test_pass.py").write_text(
+                "import unittest\nclass TestPass(unittest.TestCase):\n    def test_ok(self): pass\n",
+                encoding="utf-8",
+            )
+            return run_python_test_check("unittest", ["test_pass"], cwd=Path(tmp))
+
+    def assert_unverified(self, result):
+        self.assertEqual(result["level"], "L1", result)
+        self.assertFalse(result["gate"]["passed"], result)
+        self.assertEqual(result["failedChecks"][0]["verdict"], "unverified", result)
+        self.assertIn("没法确认", " ".join(result["blockers"]))
+
+
     def test_classify_check_level(self) -> None:
         self.assertEqual(classify_check_level("py_compile", ["python", "-m", "py_compile", "a.py"]), "L1")
         self.assertEqual(classify_check_level("typecheck", ["tsc", "--noEmit"]), "L1")
@@ -56,7 +72,7 @@ class TestEvidenceGates(unittest.TestCase):
         # L2: static + unit tests
         checks_l2 = [
             {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "passed": True},
-            {"checkName": "unittest_suite", "argv": ["python", "-m", "unittest"], "exitCode": 0},
+            self.real_check(),
         ]
         r2 = evaluate_evidence_ladder(checks=checks_l2)
         self.assertEqual(r2["level"], "L2")
@@ -135,7 +151,7 @@ class TestEvidenceGates(unittest.TestCase):
         res = evaluate_artifact_evidence(
             checks=[
                 {"name": "py_compile", "passed": True},
-                {"name": "unittest", "passed": True},
+                self.real_check(),
             ],
             isolated_verified=True,
             required_level="L3",
@@ -173,7 +189,7 @@ class TestEvidenceGates(unittest.TestCase):
 
         # L2 only without L1 -> MUST stay L0 (cannot light up L1/L2 without L1 evidence).
         r_l2_only = evaluate_evidence_ladder(
-            checks=[{"name": "pytest", "argv": ["pytest", "-q"], "passed": True}],
+            checks=[self.real_check()],
             isolated_verified=True,
             live_smoke_passed=True,
         )
@@ -188,7 +204,7 @@ class TestEvidenceGates(unittest.TestCase):
         r_spoof_l3 = evaluate_evidence_ladder(
             checks=[
                 {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "passed": True, "level": "L3"},
-                {"name": "unittest", "argv": ["python", "-m", "unittest"], "passed": True, "level": "L3"},
+                self.real_check(),
                 {"name": "live_smoke", "passed": True, "level": "L3"},
             ],
         )
@@ -196,11 +212,12 @@ class TestEvidenceGates(unittest.TestCase):
         self.assertFalse(r_spoof_l3["tiers"]["L3"])
 
         # Self-reported L4 / L9 -> fail-closed passed=False + recorded in blockers.
+        actual = self.real_check()
         for bad_lvl in ("L4", "L9", "L0", "invalid", 3):
             r_bad = evaluate_evidence_ladder(
                 checks=[
                     {"name": "py_compile", "passed": True, "level": bad_lvl},
-                    {"name": "unittest", "passed": True},
+                    actual,
                 ],
                 isolated_verified=True,
             )
@@ -392,8 +409,8 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertFalse(r_l2["tiers"]["L2"])
             self.assertFalse(r_l2["gate"]["passed"])
 
-    def test_real_executed_checks_promote_l2_and_nonzero_exit_fails(self) -> None:
-        # Real ruff check . + pytest -q with exitCode=0 passes L2.
+    def test_exit_zero_without_receipt_is_unknown_and_nonzero_exit_fails(self) -> None:
+        # A command name and exit status alone are not execution evidence.
         r_pass = evaluate_artifact_evidence(
             checks=[
                 {"name": "lint", "argv": ["ruff", "check", "."], "exitCode": 0},
@@ -401,12 +418,9 @@ class TestEvidenceGates(unittest.TestCase):
             ],
             required_level="L2",
         )
-        self.assertEqual(r_pass["level"], "L2")
-        self.assertTrue(r_pass["tiers"]["L1"])
-        self.assertTrue(r_pass["tiers"]["L2"])
-        self.assertTrue(r_pass["gate"]["passed"])
+        self.assert_unverified(r_pass)
 
-        # Real python -m py_compile + python -m unittest -v with exitCode=0 passes L2.
+        # The same applies to module invocations.
         r_py = evaluate_artifact_evidence(
             checks=[
                 {"name": "compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0},
@@ -414,10 +428,7 @@ class TestEvidenceGates(unittest.TestCase):
             ],
             required_level="L2",
         )
-        self.assertEqual(r_py["level"], "L2")
-        self.assertTrue(r_py["gate"]["passed"])
-
-        # Non-zero exitCode fails L2.
+        self.assert_unverified(r_py)
         r_fail = evaluate_artifact_evidence(
             checks=[
                 {"name": "lint", "argv": ["ruff", "check", "."], "exitCode": 0},
@@ -503,8 +514,7 @@ class TestEvidenceGates(unittest.TestCase):
                 ],
                 required_level="L2",
             )
-            self.assertEqual(res_ok["level"], "L2", msg=f"should pass L2: {ok_argv}")
-            self.assertTrue(res_ok["gate"]["passed"])
+            self.assert_unverified(res_ok)
 
     def test_reject_zero_executed_l2_counts_and_output_markers(self) -> None:
         l1_check = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
@@ -540,7 +550,7 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertFalse(res["tiers"]["L2"])
             self.assertFalse(res["gate"]["passed"])
             self.assertEqual(len(res["failedChecks"]), 1)
-            self.assertEqual(res["failedChecks"][0].get("reason"), "zero_tests_executed")
+            self.assertEqual(res["failedChecks"][0].get("reason"), "missing_framework_result")
 
         for good_extra in ({"testsRun": 3}, {"ran": 1}, {"testsRun": None}, {"stdout": "2 passed in 0.05s"}):
             l2_ok: dict[str, object] = {
@@ -553,8 +563,7 @@ class TestEvidenceGates(unittest.TestCase):
                 checks=[l1_check, l2_ok],
                 required_level="L2",
             )
-            self.assertEqual(res_ok["level"], "L2", msg=f"should pass L2 for {good_extra!r}")
-            self.assertTrue(res_ok["gate"]["passed"])
+            self.assert_unverified(res_ok)
 
     def test_subprocess_pytest_setup_plan_and_failing_test_rejected_for_l2(self) -> None:
         if importlib.util.find_spec("pytest") is None:
@@ -627,7 +636,7 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertFalse(ev["tiers"]["L2"], msg=f"should reject L2: {bad_l2!r}")
             self.assertFalse(ev["gate"]["passed"], msg=f"should fail gate: {bad_l2!r}")
 
-        # Mixed passed + deselected MUST still pass L2.
+        # Text alone cannot establish a framework outcome.
         ev_mixed = evaluate_artifact_evidence(
             checks=[
                 base_compile,
@@ -635,8 +644,7 @@ class TestEvidenceGates(unittest.TestCase):
             ],
             required_level="L2",
         )
-        self.assertEqual(ev_mixed["level"], "L2")
-        self.assertTrue(ev_mixed["gate"]["passed"])
+        self.assert_unverified(ev_mixed)
 
     def test_r4_collectonly_pytest_ini_and_partial_k_consistency(self) -> None:
         import importlib.util
@@ -656,7 +664,9 @@ class TestEvidenceGates(unittest.TestCase):
             )
             env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTHONPATH": "", "PYTEST_ADDOPTS": ""}
 
-            def _run(module: str, args: list[str]) -> dict[str, object]:
+            def _run(module: str, args: list[str]):
+                if module == "pytest":
+                    return run_python_test_check(module, args, cwd=p, env=env)
                 argv = [sys.executable, "-B", "-m", module, *args]
                 r = subprocess.run(argv, cwd=tmpdir, env=env, capture_output=True, text=True, check=False)
                 return {
@@ -669,8 +679,8 @@ class TestEvidenceGates(unittest.TestCase):
 
             compile_rec = _run("py_compile", ["test_sample.py"])
             for opts, want_level, want_pass in (
-                (["--collectonly"], "L0", False),
-                (["-oaddopts=--collect-only"], "L0", False),
+                (["--collectonly"], "L1", False),
+                (["-oaddopts=--collect-only"], "L1", False),
                 (["-k", "yes"], "L2", True),
                 (["-k", "yes", "-q"], "L2", True),
                 (["-q"], "L1", False),
@@ -712,7 +722,7 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertFalse(ev["tiers"]["L2"], msg=f"should reject L2: {bad_l2!r}")
             self.assertFalse(ev["gate"]["passed"], msg=f"should fail gate: {bad_l2!r}")
 
-        # Real pytest -qq progress line must still pass L2.
+        # Text alone cannot establish a framework outcome.
         ev_qq = evaluate_artifact_evidence(
             checks=[
                 base_compile,
@@ -720,8 +730,7 @@ class TestEvidenceGates(unittest.TestCase):
             ],
             required_level="L2",
         )
-        self.assertEqual(ev_qq["level"], "L2")
-        self.assertTrue(ev_qq["gate"]["passed"])
+        self.assert_unverified(ev_qq)
 
     def test_r5_empty_output_skipped_and_filename_spoof_unit(self) -> None:
         base_compile = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
@@ -771,9 +780,9 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertEqual(ev["level"], "L1", msg=f"should degrade to L1: {bad_l2!r}")
             self.assertFalse(ev["tiers"]["L2"], msg=f"should reject L2: {bad_l2!r}")
             self.assertFalse(ev["gate"]["passed"], msg=f"should fail gate: {bad_l2!r}")
-            self.assertEqual(ev["failedChecks"][0].get("reason"), "zero_tests_executed")
+            self.assertEqual(ev["failedChecks"][0].get("reason"), "missing_framework_result")
 
-        # Omitted output fields, explicit testsRun=2 overriding empty stdout/stderr, and real passing formats MUST pass L2.
+        # Omitted output fields, explicit testsRun=2 overriding empty stdout/stderr, and real passing formats cannot establish L2.
         for good_l2 in (
             {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-q"], "exitCode": 0},
             {
@@ -805,9 +814,7 @@ class TestEvidenceGates(unittest.TestCase):
             },
         ):
             ev = evaluate_artifact_evidence(checks=[base_compile, good_l2], required_level="L2")
-            self.assertEqual(ev["level"], "L2", msg=f"should pass L2: {good_l2!r}")
-            self.assertTrue(ev["tiers"]["L2"], msg=f"L2 tier should pass: {good_l2!r}")
-            self.assertTrue(ev["gate"]["passed"], msg=f"gate should pass: {good_l2!r}")
+            self.assert_unverified(ev)
 
     def test_r5_subprocess_pytest_all_skipped_spoof_and_passing_modes(self) -> None:
         import os
@@ -825,7 +832,9 @@ class TestEvidenceGates(unittest.TestCase):
                 "PYTEST_ADDOPTS": "",
             }
 
-            def _run(module: str, args: list[str]) -> dict[str, object]:
+            def _run(module: str, args: list[str]):
+                if module == "pytest":
+                    return run_python_test_check(module, args, cwd=p, env=env)
                 argv = [sys.executable, "-B", "-m", module, *args]
                 r = subprocess.run(argv, cwd=tmpdir, env=env, capture_output=True, text=True, check=False)
                 return {
@@ -873,13 +882,13 @@ class TestEvidenceGates(unittest.TestCase):
             compile_spoof = _run("py_compile", [spoof_file.name])
             self.assertEqual(compile_spoof["exitCode"], 0)
 
-            # Direct --collect-only in argv -> L0, marker absent.
+            # No results from collection alone -> L1, marker absent.
             if marker.exists():
                 marker.unlink()
             rec_co = _run("pytest", ["--collect-only", "-q", spoof_file.name])
             self.assertFalse(marker.exists())
             out_co = evaluate_artifact_evidence(checks=[compile_spoof, rec_co], required_level="L2")
-            self.assertEqual(out_co["level"], "L0", msg=f"direct collect-only out={out_co}")
+            self.assertEqual(out_co["level"], "L1", msg=f"direct collect-only out={out_co}")
             self.assertFalse(out_co["gate"]["passed"])
 
             # Hidden --collect-only via pytest.ini (with -k yes fractional collected) -> L1, marker absent.
@@ -931,7 +940,7 @@ class TestEvidenceGates(unittest.TestCase):
 
     def test_r5b_is_pytest_consistency_name_and_js_runners(self) -> None:
         l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
-        # name='pytest' with argv=None and JS wrappers must all enforce pytest output rules.
+        # name='pytest' with argv=None and JS wrappers cannot substitute for a run.
         cases = [
             {"name": "pytest", "exitCode": 0, "stdout": "test_a.py::test_one\n"},
             {"name": "run", "argv": ["pnpm", "exec", "pytest"], "exitCode": 0, "stdout": "test_a.py::test_one\n"},
@@ -945,7 +954,7 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertEqual(out["level"], "L1", msg=f"rec={rec} out={out}")
             self.assertFalse(out["gate"]["passed"], msg=f"rec={rec} out={out}")
 
-        # Real pytest output passes for name='pytest' (argv=None) and JS wrappers.
+        # Neither stdout nor a wrapper name proves execution.
         passing_cases = [
             {"name": "pytest", "exitCode": 0, "stdout": "1 passed in 0.01s\n"},
             {"name": "run", "argv": ["pnpm", "exec", "pytest"], "exitCode": 0, "stdout": ". [100%]\n"},
@@ -954,8 +963,7 @@ class TestEvidenceGates(unittest.TestCase):
         ]
         for rec in passing_cases:
             out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
-            self.assertEqual(out["level"], "L2", msg=f"rec={rec} out={out}")
-            self.assertTrue(out["gate"]["passed"], msg=f"rec={rec} out={out}")
+            self.assert_unverified(out)
 
     def test_r5b_collect_only_bypasses_and_qq_print_dot(self) -> None:
         l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
@@ -1042,7 +1050,7 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertEqual(out["level"], "L1", msg=f"rec={rec} out={out}")
             self.assertFalse(out["gate"]["passed"], msg=f"rec={rec} out={out}")
 
-        # Unittest partial skip (skipped < ran) and Cargo with passed > 0 still pass L2.
+        # Text alone cannot establish a framework outcome.
         accepted = [
             {
                 "name": "unittest",
@@ -1059,8 +1067,7 @@ class TestEvidenceGates(unittest.TestCase):
         ]
         for rec in accepted:
             out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
-            self.assertEqual(out["level"], "L2", msg=f"rec={rec} out={out}")
-            self.assertTrue(out["gate"]["passed"], msg=f"rec={rec} out={out}")
+            self.assert_unverified(out)
 
     def test_r5b_pytest_qq_subtests_and_times_style(self) -> None:
         l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
@@ -1076,8 +1083,7 @@ class TestEvidenceGates(unittest.TestCase):
         ):
             rec = {"name": "pytest", "argv": ["pytest", "-qq"], "exitCode": 0, "stdout": stdout}
             out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
-            self.assertEqual(out["level"], "L2", msg=f"stdout={stdout!r} out={out}")
-            self.assertTrue(out["gate"]["passed"], msg=f"stdout={stdout!r} out={out}")
+            self.assert_unverified(out)
 
         # Skipped-only progress with times style must still be rejected.
         rec_skip = {"name": "pytest", "argv": ["pytest", "-qq"], "exitCode": 0, "stdout": "ss 0.01s\n"}
@@ -1104,13 +1110,13 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertEqual(out["level"], "L1", msg=f"rec={rec} out={out}")
             self.assertFalse(out["gate"]["passed"], msg=f"rec={rec} out={out}")
             self.assertTrue(
-                any(c.get("reason") == "failed_tests_in_output" for c in out["failedChecks"]),
+                any(c.get("reason") == "missing_framework_result" for c in out["failedChecks"]),
                 msg=f"rec={rec} out={out}",
             )
 
     def test_r5b_trailing_stderr_warning_ansi_only_and_jest_colon(self) -> None:
         l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
-        # Item 6: real '1 passed in 0.01s' + stderr '1 warning' stays L2.
+        # Text alone cannot establish a framework outcome.
         rec_warn = {
             "name": "pytest",
             "argv": ["pytest"],
@@ -1119,10 +1125,9 @@ class TestEvidenceGates(unittest.TestCase):
             "stderr": "1 warning\n",
         }
         out_warn = evaluate_artifact_evidence(checks=[l1, rec_warn], required_level="L2")
-        self.assertEqual(out_warn["level"], "L2", msg=f"out={out_warn}")
-        self.assertTrue(out_warn["gate"]["passed"])
+        self.assert_unverified(out_warn)
 
-        # Item 7: ANSI-only output with testsRun > 0 passes L2; without testsRun fails L2.
+        # Text alone cannot establish a framework outcome.
         rec_ansi_ok = {
             "name": "pytest",
             "argv": ["pytest"],
@@ -1131,8 +1136,7 @@ class TestEvidenceGates(unittest.TestCase):
             "testsRun": 2,
         }
         out_ansi_ok = evaluate_artifact_evidence(checks=[l1, rec_ansi_ok], required_level="L2")
-        self.assertEqual(out_ansi_ok["level"], "L2", msg=f"out={out_ansi_ok}")
-        self.assertTrue(out_ansi_ok["gate"]["passed"])
+        self.assert_unverified(out_ansi_ok)
 
         rec_ansi_bad = {
             "name": "pytest",
@@ -1144,20 +1148,19 @@ class TestEvidenceGates(unittest.TestCase):
         self.assertEqual(out_ansi_bad["level"], "L1", msg=f"out={out_ansi_bad}")
         self.assertFalse(out_ansi_bad["gate"]["passed"])
 
-        # Item 8: Jest summary with colon passes L2.
+        # Text alone cannot establish a framework outcome.
         for jest_out in (
             "Test Suites: 1 passed, 1 total\nTests:       3 passed, 3 total\n",
             "Test Suites: 1 passed, 1 total\nTests:       1 skipped, 2 passed, 3 total\n",
         ):
             rec_jest = {"name": "jest", "argv": ["jest"], "exitCode": 0, "stdout": jest_out}
             out_jest = evaluate_artifact_evidence(checks=[l1, rec_jest], required_level="L2")
-            self.assertEqual(out_jest["level"], "L2", msg=f"jest_out={jest_out!r} out={out_jest}")
-            self.assertTrue(out_jest["gate"]["passed"])
+            self.assert_unverified(out_jest)
 
     def test_r5c_non_last_line_collected_items_header_and_collect_only(self) -> None:
         l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
         # Default pytest output with leading 'collected 2 items / 1 deselected / 1 selected'
-        # + trailing passing summary (plain and with --color=yes ANSI) must pass L2.
+        # Text alone cannot establish a framework outcome.
         passing_outputs = [
             (
                 "============================= test session starts =============================\n"
@@ -1175,8 +1178,7 @@ class TestEvidenceGates(unittest.TestCase):
         for stdout in passing_outputs:
             rec = {"name": "pytest", "argv": ["pytest", "-k", "yes", "--color=yes"], "exitCode": 0, "stdout": stdout}
             out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
-            self.assertEqual(out["level"], "L2", msg=f"stdout={stdout!r} out={out}")
-            self.assertTrue(out["gate"]["passed"], msg=f"stdout={stdout!r} out={out}")
+            self.assert_unverified(out)
 
         # '1 test collected, 1 warning in 0.01s' anywhere in a stream still fails L2.
         rec_mid_collect_only = {
@@ -1239,11 +1241,11 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertEqual(out["level"], "L1", msg=f"rec={rec} out={out}")
             self.assertFalse(out["gate"]["passed"], msg=f"rec={rec} out={out}")
             self.assertTrue(
-                any(c.get("reason") == "zero_tests_executed" for c in out["failedChecks"]),
+                any(c.get("reason") == "missing_framework_result" for c in out["failedChecks"]),
                 msg=f"rec={rec} out={out}",
             )
 
-        # Mixed passing + xfailed still promotes to L2.
+        # Mixed passing + xfailed is only a log without a receipt.
         rec_mixed = {
             "name": "pytest",
             "argv": ["pytest", "-q"],
@@ -1251,8 +1253,7 @@ class TestEvidenceGates(unittest.TestCase):
             "stdout": ".x                                                                       [100%]\n1 passed, 1 xfailed in 0.02s\n",
         }
         out_mixed = evaluate_artifact_evidence(checks=[l1, rec_mixed], required_level="L2")
-        self.assertEqual(out_mixed["level"], "L2", msg=f"out={out_mixed}")
-        self.assertTrue(out_mixed["gate"]["passed"])
+        self.assert_unverified(out_mixed)
 
         # Real pytest subprocess checks when pytest is installed.
         if importlib.util.find_spec("pytest") is not None:
@@ -1272,15 +1273,8 @@ class TestEvidenceGates(unittest.TestCase):
                 )
                 for flags in (["-q"], ["-qq", "-s"], ["-q", "-rx"]):
                     argv = [sys.executable, "-m", "pytest", *flags, "test_xfail_only.py"]
-                    proc = subprocess.run(argv, cwd=tmp, env=env, timeout=30, capture_output=True, text=True, check=False)
-                    self.assertEqual(proc.returncode, 0, msg=f"flags={flags} stderr={proc.stderr}")
-                    rec = {
-                        "name": "pytest",
-                        "argv": argv,
-                        "exitCode": proc.returncode,
-                        "stdout": proc.stdout,
-                        "stderr": proc.stderr,
-                    }
+                    rec = run_python_test_check(argv[2], argv[3:], cwd=Path(tmp), env=env, timeout=30)
+                    self.assertEqual(rec.exit_code, 0, msg=rec.stderr)
                     out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
                     self.assertEqual(out["level"], "L1", msg=f"flags={flags} rec={rec} out={out}")
                     self.assertFalse(out["gate"]["passed"], msg=f"flags={flags} out={out}")
@@ -1296,22 +1290,15 @@ class TestEvidenceGates(unittest.TestCase):
                     encoding="utf-8",
                 )
                 argv_mixed = [sys.executable, "-m", "pytest", "-q", "test_xfail_mixed.py"]
-                proc_m = subprocess.run(argv_mixed, cwd=tmp, env=env, timeout=30, capture_output=True, text=True, check=False)
-                self.assertEqual(proc_m.returncode, 0, msg=f"stderr={proc_m.stderr}")
-                rec_m = {
-                    "name": "pytest",
-                    "argv": argv_mixed,
-                    "exitCode": proc_m.returncode,
-                    "stdout": proc_m.stdout,
-                    "stderr": proc_m.stderr,
-                }
+                rec_m = run_python_test_check(argv_mixed[2], argv_mixed[3:], cwd=Path(tmp), env=env, timeout=30)
+                self.assertEqual(rec_m.exit_code, 0, msg=rec_m.stderr)
                 out_m = evaluate_artifact_evidence(checks=[l1, rec_m], required_level="L2")
                 self.assertEqual(out_m["level"], "L2", msg=f"rec={rec_m} out={out_m}")
                 self.assertTrue(out_m["gate"]["passed"])
 
     def test_r6_p2_2_unittest_passing_method_with_skipped_subtests(self) -> None:
         l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
-        # Synthetic default '.ss' and '-v' with 'test_core ... ok' must stay L2.
+        # Text alone cannot establish a framework outcome.
         passing_subtest_outputs = [
             ".ss\n----------------------------------------------------------------------\nRan 1 test in 0.001s\n\nOK (skipped=2)\n",
             (
@@ -1331,8 +1318,7 @@ class TestEvidenceGates(unittest.TestCase):
                 "stderr": stderr,
             }
             out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
-            self.assertEqual(out["level"], "L2", msg=f"stderr={stderr!r} out={out}")
-            self.assertTrue(out["gate"]["passed"])
+            self.assert_unverified(out)
 
         # Pure 2-skipped unittest (default 'ss' and verbose all-skipped) must remain L1.
         all_skipped_outputs = [
@@ -1356,7 +1342,7 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertEqual(out["level"], "L1", msg=f"stderr={stderr!r} out={out}")
             self.assertFalse(out["gate"]["passed"])
             self.assertTrue(
-                any(c.get("reason") == "zero_tests_executed" for c in out["failedChecks"]),
+                any(c.get("reason") == "missing_framework_result" for c in out["failedChecks"]),
                 msg=f"stderr={stderr!r} out={out}",
             )
 
@@ -1377,14 +1363,7 @@ class TestEvidenceGates(unittest.TestCase):
             )
             for extra in ([], ["-v"]):
                 argv = [sys.executable, "-m", "unittest", *extra, "test_subtests_real"]
-                proc = subprocess.run(argv, cwd=tmp, capture_output=True, text=True, check=False)
-                rec = {
-                    "name": "unittest",
-                    "argv": argv,
-                    "exitCode": proc.returncode,
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
+                rec = run_python_test_check(argv[2], argv[3:], cwd=Path(tmp), timeout=30)
                 out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
                 self.assertEqual(out["level"], "L2", msg=f"extra={extra} rec={rec} out={out}")
                 self.assertTrue(out["gate"]["passed"])
@@ -1403,14 +1382,7 @@ class TestEvidenceGates(unittest.TestCase):
             )
             for extra in ([], ["-v"]):
                 argv = [sys.executable, "-m", "unittest", *extra, "test_all_skipped_real"]
-                proc = subprocess.run(argv, cwd=tmp, capture_output=True, text=True, check=False)
-                rec = {
-                    "name": "unittest",
-                    "argv": argv,
-                    "exitCode": proc.returncode,
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
+                rec = run_python_test_check(argv[2], argv[3:], cwd=Path(tmp), timeout=30)
                 out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
                 self.assertEqual(out["level"], "L1", msg=f"extra={extra} rec={rec} out={out}")
                 self.assertFalse(out["gate"]["passed"])
@@ -1440,7 +1412,7 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertEqual(out["level"], "L1", msg=f"stderr={stderr!r} out={out}")
             self.assertFalse(out["gate"]["passed"])
             self.assertTrue(
-                any(c.get("reason") == "zero_tests_executed" for c in out["failedChecks"]),
+                any(c.get("reason") == "missing_framework_result" for c in out["failedChecks"]),
                 msg=f"stderr={stderr!r} out={out}",
             )
 
@@ -1465,14 +1437,7 @@ class TestEvidenceGates(unittest.TestCase):
             )
             for extra in ([], ["-v"]):
                 argv = [sys.executable, "-m", "unittest", *extra, "test_noisy_skip"]
-                proc = subprocess.run(argv, cwd=tmp, timeout=30, capture_output=True, text=True, check=False)
-                rec = {
-                    "name": "unittest",
-                    "argv": argv,
-                    "exitCode": proc.returncode,
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
+                rec = run_python_test_check(argv[2], argv[3:], cwd=Path(tmp), timeout=30)
                 out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
                 self.assertEqual(out["level"], "L1", msg=f"extra={extra} rec={rec} out={out}")
                 self.assertFalse(out["gate"]["passed"])
@@ -1490,14 +1455,7 @@ class TestEvidenceGates(unittest.TestCase):
             )
             for extra in ([], ["-v"]):
                 argv = [sys.executable, "-m", "unittest", *extra, "test_one_pass_one_skip"]
-                proc = subprocess.run(argv, cwd=tmp, timeout=30, capture_output=True, text=True, check=False)
-                rec = {
-                    "name": "unittest",
-                    "argv": argv,
-                    "exitCode": proc.returncode,
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
+                rec = run_python_test_check(argv[2], argv[3:], cwd=Path(tmp), timeout=30)
                 out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
                 self.assertEqual(out["level"], "L2", msg=f"extra={extra} rec={rec} out={out}")
                 self.assertTrue(out["gate"]["passed"])
@@ -1524,15 +1482,8 @@ class TestEvidenceGates(unittest.TestCase):
             )
             for flags in flag_sets:
                 argv = [sys.executable, "-m", "pytest", *flags, "test_r7_xfail_only.py"]
-                proc = subprocess.run(argv, cwd=tmp, env=env, timeout=30, capture_output=True, text=True, check=False)
-                self.assertEqual(proc.returncode, 0, msg=f"flags={flags} stderr={proc.stderr}")
-                rec = {
-                    "name": "pytest",
-                    "argv": argv,
-                    "exitCode": proc.returncode,
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
+                rec = run_python_test_check(argv[2], argv[3:], cwd=Path(tmp), env=env, timeout=30)
+                self.assertEqual(rec.exit_code, 0, msg=rec.stderr)
                 out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
                 self.assertEqual(out["level"], "L1", msg=f"flags={flags} rec={rec} out={out}")
                 self.assertFalse(out["gate"]["passed"], msg=f"flags={flags} out={out}")
@@ -1549,22 +1500,15 @@ class TestEvidenceGates(unittest.TestCase):
             )
             for flags in flag_sets:
                 argv = [sys.executable, "-m", "pytest", *flags, "test_r7_mixed.py"]
-                proc = subprocess.run(argv, cwd=tmp, env=env, timeout=30, capture_output=True, text=True, check=False)
-                self.assertEqual(proc.returncode, 0, msg=f"flags={flags} stderr={proc.stderr}")
-                rec = {
-                    "name": "pytest",
-                    "argv": argv,
-                    "exitCode": proc.returncode,
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
+                rec = run_python_test_check(argv[2], argv[3:], cwd=Path(tmp), env=env, timeout=30)
+                self.assertEqual(rec.exit_code, 0, msg=rec.stderr)
                 out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
                 self.assertEqual(out["level"], "L2", msg=f"flags={flags} rec={rec} out={out}")
                 self.assertTrue(out["gate"]["passed"], msg=f"flags={flags} out={out}")
 
     def test_r8_p2_1_unittest_docstring_two_line_and_noisy_skip(self) -> None:
         l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
-        # Synthetic unittest -v two-line docstring format with skipped subTests -> L2.
+        # Text alone cannot establish a framework outcome.
         doc_two_line_stderr = (
             "test_core (test_doc.TestDoc.test_core)\n"
             "Core is ready. ... ok\n"
@@ -1581,8 +1525,7 @@ class TestEvidenceGates(unittest.TestCase):
             "stderr": doc_two_line_stderr,
         }
         out_doc = evaluate_artifact_evidence(checks=[l1, rec_doc], required_level="L2")
-        self.assertEqual(out_doc["level"], "L2", msg=f"out={out_doc}")
-        self.assertTrue(out_doc["gate"]["passed"])
+        self.assert_unverified(out_doc)
 
         # Unattributed 'Environment check ... ok' in same stream without header -> still L1.
         unattributed_stderr = (
@@ -1635,15 +1578,8 @@ class TestEvidenceGates(unittest.TestCase):
             for mod_name in ("test_r8_doc_subtests", "test_r8_plain_subtests"):
                 for extra in ([], ["-v"]):
                     argv = [sys.executable, "-m", "unittest", *extra, mod_name]
-                    proc = subprocess.run(argv, cwd=tmp, timeout=30, capture_output=True, text=True, check=False)
-                    self.assertEqual(proc.returncode, 0, msg=f"mod={mod_name} extra={extra} stderr={proc.stderr}")
-                    rec = {
-                        "name": "unittest",
-                        "argv": argv,
-                        "exitCode": proc.returncode,
-                        "stdout": proc.stdout,
-                        "stderr": proc.stderr,
-                    }
+                    rec = run_python_test_check(argv[2], argv[3:], cwd=Path(tmp), timeout=30)
+                    self.assertEqual(rec.exit_code, 0, msg=rec.stderr)
                     out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
                     self.assertEqual(out["level"], "L2", msg=f"mod={mod_name} extra={extra} rec={rec} out={out}")
                     self.assertTrue(out["gate"]["passed"], msg=f"mod={mod_name} extra={extra} out={out}")
@@ -1668,15 +1604,8 @@ class TestEvidenceGates(unittest.TestCase):
             )
             for extra in ([], ["-v"]):
                 argv = [sys.executable, "-m", "unittest", *extra, "test_r8_noisy_all_skip"]
-                proc = subprocess.run(argv, cwd=tmp, timeout=30, capture_output=True, text=True, check=False)
-                self.assertEqual(proc.returncode, 0, msg=f"extra={extra} stderr={proc.stderr}")
-                rec = {
-                    "name": "unittest",
-                    "argv": argv,
-                    "exitCode": proc.returncode,
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
+                rec = run_python_test_check(argv[2], argv[3:], cwd=Path(tmp), timeout=30)
+                self.assertEqual(rec.exit_code, 0, msg=rec.stderr)
                 out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
                 self.assertEqual(out["level"], "L1", msg=f"extra={extra} rec={rec} out={out}")
                 self.assertFalse(out["gate"]["passed"], msg=f"extra={extra} out={out}")
@@ -1717,12 +1646,11 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertEqual(out["level"], "L1", msg=f"rec={bad_rec} out={out}")
             self.assertFalse(out["gate"]["passed"], msg=f"rec={bad_rec} out={out}")
 
-        # Passing pytest -qq formats remain L2.
+        # Even plausible pytest output needs a receipt.
         for good_stdout in (". [100%]\n", ". [1/1]\n", "x. [100%]\n"):
             good_rec = {"name": "pytest", "argv": ["pytest", "-qq"], "exitCode": 0, "stdout": good_stdout}
             out = evaluate_artifact_evidence(checks=[l1, good_rec], required_level="L2")
-            self.assertEqual(out["level"], "L2", msg=f"stdout={good_stdout!r} out={out}")
-            self.assertTrue(out["gate"]["passed"], msg=f"stdout={good_stdout!r} out={out}")
+            self.assert_unverified(out)
 
         # Real pytest subprocess checks for -qq -s -rx and -qq -s -ra with '', print('...'), print('...', file=sys.stderr).
         if importlib.util.find_spec("pytest") is None:
@@ -1765,33 +1693,15 @@ class TestEvidenceGates(unittest.TestCase):
 
                 for flags in flag_sets:
                     argv_xf = [sys.executable, "-m", "pytest", *flags, xfail_fname]
-                    proc_xf = subprocess.run(
-                        argv_xf, cwd=tmp, env=env, timeout=30, capture_output=True, text=True, check=False
-                    )
-                    self.assertEqual(proc_xf.returncode, 0, msg=f"label={label} flags={flags} stderr={proc_xf.stderr}")
-                    rec_xf = {
-                        "name": "pytest",
-                        "argv": argv_xf,
-                        "exitCode": proc_xf.returncode,
-                        "stdout": proc_xf.stdout,
-                        "stderr": proc_xf.stderr,
-                    }
+                    rec_xf = run_python_test_check(argv_xf[2], argv_xf[3:], cwd=Path(tmp), env=env, timeout=30)
+                    self.assertEqual(rec_xf.exit_code, 0, msg=rec_xf.stderr)
                     out_xf = evaluate_artifact_evidence(checks=[l1, rec_xf], required_level="L2")
                     self.assertEqual(out_xf["level"], "L1", msg=f"label={label} flags={flags} rec={rec_xf} out={out_xf}")
                     self.assertFalse(out_xf["gate"]["passed"], msg=f"label={label} flags={flags} out={out_xf}")
 
                     argv_mx = [sys.executable, "-m", "pytest", *flags, mixed_fname]
-                    proc_mx = subprocess.run(
-                        argv_mx, cwd=tmp, env=env, timeout=30, capture_output=True, text=True, check=False
-                    )
-                    self.assertEqual(proc_mx.returncode, 0, msg=f"label={label} flags={flags} stderr={proc_mx.stderr}")
-                    rec_mx = {
-                        "name": "pytest",
-                        "argv": argv_mx,
-                        "exitCode": proc_mx.returncode,
-                        "stdout": proc_mx.stdout,
-                        "stderr": proc_mx.stderr,
-                    }
+                    rec_mx = run_python_test_check(argv_mx[2], argv_mx[3:], cwd=Path(tmp), env=env, timeout=30)
+                    self.assertEqual(rec_mx.exit_code, 0, msg=rec_mx.stderr)
                     out_mx = evaluate_artifact_evidence(checks=[l1, rec_mx], required_level="L2")
                     self.assertEqual(out_mx["level"], "L2", msg=f"label={label} flags={flags} rec={rec_mx} out={out_mx}")
                     self.assertTrue(out_mx["gate"]["passed"], msg=f"label={label} flags={flags} out={out_mx}")
@@ -1844,15 +1754,8 @@ class TestEvidenceGates(unittest.TestCase):
                 )
                 for extra in ([], ["-v"]):
                     argv = [sys.executable, "-m", "unittest", *extra, mod_name]
-                    proc = subprocess.run(argv, cwd=tmp, timeout=30, capture_output=True, text=True, check=False)
-                    self.assertEqual(proc.returncode, 0, msg=f"label={label} extra={extra} stderr={proc.stderr}")
-                    rec = {
-                        "name": "unittest",
-                        "argv": argv,
-                        "exitCode": proc.returncode,
-                        "stdout": proc.stdout,
-                        "stderr": proc.stderr,
-                    }
+                    rec = run_python_test_check(argv[2], argv[3:], cwd=Path(tmp), timeout=30)
+                    self.assertEqual(rec.exit_code, 0, msg=rec.stderr)
                     out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
                     self.assertEqual(out["level"], "L1", msg=f"label={label} extra={extra} rec={rec} out={out}")
                     self.assertFalse(out["gate"]["passed"], msg=f"label={label} extra={extra} out={out}")
@@ -1877,15 +1780,8 @@ class TestEvidenceGates(unittest.TestCase):
             )
             for extra in ([], ["-v"]):
                 argv = [sys.executable, "-m", "unittest", *extra, sqlite_mod]
-                proc = subprocess.run(argv, cwd=tmp, timeout=30, capture_output=True, text=True, check=False)
-                self.assertEqual(proc.returncode, 0, msg=f"extra={extra} stderr={proc.stderr}")
-                rec = {
-                    "name": "unittest",
-                    "argv": argv,
-                    "exitCode": proc.returncode,
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
+                rec = run_python_test_check(argv[2], argv[3:], cwd=Path(tmp), timeout=30)
+                self.assertEqual(rec.exit_code, 0, msg=rec.stderr)
                 out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
                 self.assertEqual(out["level"], "L1", msg=f"extra={extra} rec={rec} out={out}")
                 self.assertFalse(out["gate"]["passed"], msg=f"extra={extra} out={out}")
@@ -1907,15 +1803,8 @@ class TestEvidenceGates(unittest.TestCase):
             )
             for extra in ([], ["-v"]):
                 argv = [sys.executable, "-m", "unittest", *extra, doc_sub_mod]
-                proc = subprocess.run(argv, cwd=tmp, timeout=30, capture_output=True, text=True, check=False)
-                self.assertEqual(proc.returncode, 0, msg=f"extra={extra} stderr={proc.stderr}")
-                rec = {
-                    "name": "unittest",
-                    "argv": argv,
-                    "exitCode": proc.returncode,
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
+                rec = run_python_test_check(argv[2], argv[3:], cwd=Path(tmp), timeout=30)
+                self.assertEqual(rec.exit_code, 0, msg=rec.stderr)
                 out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
                 self.assertEqual(out["level"], "L2", msg=f"extra={extra} rec={rec} out={out}")
                 self.assertTrue(out["gate"]["passed"], msg=f"extra={extra} out={out}")
@@ -1961,17 +1850,8 @@ class TestEvidenceGates(unittest.TestCase):
                 )
                 for flags in flag_sets:
                     argv = [sys.executable, "-m", "pytest", *flags, fname]
-                    proc = subprocess.run(
-                        argv, cwd=tmp, env=env, timeout=30, capture_output=True, text=True, check=False
-                    )
-                    self.assertEqual(proc.returncode, 0, msg=f"label={label} flags={flags} stderr={proc.stderr}")
-                    rec = {
-                        "name": "pytest",
-                        "argv": argv,
-                        "exitCode": proc.returncode,
-                        "stdout": proc.stdout,
-                        "stderr": proc.stderr,
-                    }
+                    rec = run_python_test_check(argv[2], argv[3:], cwd=Path(tmp), env=env, timeout=30)
+                    self.assertEqual(rec.exit_code, 0, msg=rec.stderr)
                     out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
                     self.assertEqual(
                         out["level"],
@@ -1992,20 +1872,166 @@ class TestEvidenceGates(unittest.TestCase):
             )
             for flags in (["-qq"], ["-qq", "--durations=1"]):
                 argv = [sys.executable, "-m", "pytest", *flags, single_fname]
-                proc = subprocess.run(
-                    argv, cwd=tmp, env=env, timeout=30, capture_output=True, text=True, check=False
-                )
-                self.assertEqual(proc.returncode, 0, msg=f"flags={flags} stderr={proc.stderr}")
-                rec = {
-                    "name": "pytest",
-                    "argv": argv,
-                    "exitCode": proc.returncode,
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
+                rec = run_python_test_check(argv[2], argv[3:], cwd=Path(tmp), env=env, timeout=30)
+                self.assertEqual(rec.exit_code, 0, msg=rec.stderr)
                 out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
                 self.assertEqual(out["level"], "L2", msg=f"flags={flags} rec={rec} out={out}")
                 self.assertTrue(out["gate"]["passed"], msg=f"flags={flags} out={out}")
+
+
+class FrameworkOutcomeTests(unittest.TestCase):
+    baseline = {"name": "py_compile", "exitCode": 0}
+
+    def run_case(self, framework, source, args=(), timeout=30):
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "test_sample.py").write_text(source, encoding="utf8")
+            env = {**os.environ, "COLUMNS": "80", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                   "PYTEST_ADDOPTS": "", "PYTHONPATH": ""}
+            return run_python_test_check(framework, [*args, "test_sample.py"],
+                                         cwd=root, env=env, timeout=timeout)
+
+    def outcome(self, record, expected):
+        result = evaluate_artifact_evidence(checks=[self.baseline, record], required_level="L2")
+        self.assertEqual(result["details"]["testResults"][0]["verdict"], expected, result)
+        self.assertEqual(result["gate"]["passed"], expected == "passed", result)
+        self.assertEqual(result["level"], "L2" if expected == "passed" else "L1", result)
+        if expected == "unverified":
+            self.assertIn("没法确认", " ".join(result["blockers"]))
+
+    def test_json_cannot_relabel_checks(self):
+        for label in ("L2", "L3", "L4"):
+            fake = {"name": "unittest", "argv": ["python", "-m", "unittest"],
+                    "level": label, "passed": True, "exitCode": 0}
+            result = evaluate_artifact_evidence(checks=[self.baseline, fake], required_level="L2")
+            self.assertFalse(result["gate"]["passed"])
+
+    def test_only_original_framework_results_can_promote(self):
+        record = self.run_case("unittest", "import unittest\nclass T(unittest.TestCase):\n def test_a(self): pass")
+        self.outcome(record, "passed")
+        for plain in (dict(record), {"name": "docker", "argv": ["docker", "ps"], "level": "L2"},
+                      {"name": "unittest", "testsRun": 1}, {"argv": ["go", "test"]}):
+            self.outcome({**plain, "exitCode": 0, "passed": True, "testResults": [{"verdict": "passed"}],
+                          "counts": record.counts._asdict(), "stdout": "123 passed"}, "unverified")
+        for unknown in (dict(record), {"name": "pytest", "passed": True}):
+            result = evaluate_artifact_evidence(checks=[self.baseline, record, unknown],
+                                                isolated_verified=True, human_approved=True, required_level="L4")
+            self.assertEqual(result["level"], "L1")
+        self.outcome({"name": "unittest", "exitCode": 1}, "failed")
+
+    def test_channel_schema_and_binding(self):
+        import json
+        from teamupd.framework_results import _read_counts
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "receipt"
+            def read():
+                return _read_counts(path, "fresh", "pytest", 0)
+
+            self.assertIsNone(read())
+            for malformed in (b"{", b" " * 1200, b"[]"):
+                path.write_bytes(malformed)
+                self.assertIsNone(read())
+            good = [1, 0, 0, 0, 0]
+            for receipt in (["stale", "pytest", 0, good], ["fresh", "unittest", 0, good],
+                            ["fresh", "pytest", 1, good], ["fresh", "pytest", False, good],
+                            ["fresh", "pytest", 0, good[:-1]]):
+                path.write_text(json.dumps(receipt))
+                self.assertIsNone(read())
+            for i in range(len(good)):
+                for invalid in (None, -1, "1", 1.0, False, True):
+                    counts = good.copy()
+                    counts[i] = invalid
+                    path.write_text(json.dumps(["fresh", "pytest", 0, counts]))
+                    self.assertIsNone(read())
+
+    def test_unittest_outcomes_do_not_depend_on_log_layout(self):
+        source = """import unittest, sys, sqlite3
+class 测试(unittest.TestCase):
+    def setUp(self):
+        if self._testMethodName == "test_core" and SKIP_CORE:
+            db = sqlite3.connect(":memory:")
+            self.addCleanup(db.close)
+            print(db.execute("PRAGMA integrity_check").fetchone()[0], file=sys.stderr)
+            print(sqlite3.sqlite_version, file=sys.stderr)
+            self.skipTest("unavailable")
+    def test_core(self):
+        'Core is ready.'
+        pass
+    def test_matrix(self):
+        for i in range(2):
+            with self.subTest("platform", idx=i):
+                self.skipTest("unsupported")
+class Extra(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        raise unittest.SkipTest("no device")
+    def test_never(self):
+        self.fail()
+"""
+        for flags in ([], ["-v"]):
+            for skip in (True, False):
+                rec = self.run_case("unittest", source.replace("SKIP_CORE", str(skip)), flags)
+                self.outcome(rec, "unverified" if skip else "passed")
+                self.assertEqual(rec.counts.passed, int(not skip))
+            mixed = source.replace("SKIP_CORE", "True").replace("self.skipTest(\"unsupported\")",
+                                                               "if i: self.skipTest(\"unsupported\")")
+            self.outcome(self.run_case("unittest", mixed, flags), "passed")
+
+    def test_unittest_expected_failure_error_and_abnormal_end(self):
+        for body, expected in (
+            ("@unittest.expectedFailure\n def test_a(self): self.fail()", "unverified"),
+            ("@unittest.expectedFailure\n def test_a(self): pass", "failed"),
+            ("@unittest.expectedFailure\n def test_a(self):\n  with self.subTest(): pass\n  self.fail()", "unverified"),
+            ("def test_a(self): raise ValueError()", "failed"),
+            ("def test_a(self): self.fail()", "failed"),
+            ("def test_a(self): os._exit(0)", "unverified"),
+        ):
+            self.outcome(self.run_case("unittest", "import os, unittest\nclass T(unittest.TestCase):\n "+body),
+                         expected)
+        rec = self.run_case("unittest", "import time; time.sleep(10)", timeout=0.5)
+        self.outcome(rec, "unverified")
+
+    @unittest.skipUnless(importlib.util.find_spec("pytest"), "pytest not installed")
+    def test_pytest_only_finished_runs_count(self):
+        for source, flags, expected in (
+            ("def test_version(): pass", ["-k", "version"], "passed"),
+            ("def test_ok(): pass", ["-k", "absent"], "unverified"),
+            ("def test_ok(): pass", ["--collect-only"], "unverified"),
+            ("def test_ok(): pass", ["--setup-only"], "unverified"),
+            ("@pytest.mark.xfail\ndef test_x(): assert False", [], "unverified"),
+            ("@pytest.mark.xfail\ndef test_x(): pass", [], "failed"),
+            ("def test_a(): pass\ndef test_b(): pytest.exit('stop', returncode=0)", [], "unverified"),
+            ("def test_a(): pass\ndef test_b(): assert False", [], "failed"),
+            ("def test_a(): pass\ndef teardown_function(): raise RuntimeError()", [], "failed"),
+            ("def test_a(): print('0 passed, 2 failed')", ["-qq", "-s"], "passed"),
+        ):
+            self.outcome(self.run_case("pytest", "import pytest\n"+source, flags), expected)
+
+    @unittest.skipUnless(importlib.util.find_spec("pytest"), "pytest not installed")
+    def test_pytest_subtests_and_repeated_integer_percentages(self):
+        import pytest
+
+        if int(pytest.__version__.split(".")[0]) < 9:
+            self.skipTest("requires pytest's native subtests")
+        subs = """import pytest
+def test_sub(subtests):
+    for i in range(20):
+        with subtests.test(i=i):
+            if SKIP: pytest.skip("pending")
+"""
+        skip = """@pytest.mark.parametrize('i', range(80))
+@pytest.mark.skip(reason="unsupported")
+def test_skip(i): pass
+"""
+        self.outcome(self.run_case("pytest", subs.replace("SKIP", "True")), "unverified")
+        for style in ("count", "times", "progress"):
+            flags = ["-qq", "-o", "console_output_style="+style]
+            self.outcome(self.run_case("pytest", subs.replace("SKIP", "False") + skip, flags), "passed")
+        large = "import pytest\ndef test_a(): pass\n" + skip.replace("range(80)", "range(8000)")
+        self.outcome(self.run_case("pytest", large, ["-qq"]), "passed")
 
 
 if __name__ == "__main__":
