@@ -1796,6 +1796,217 @@ class TestEvidenceGates(unittest.TestCase):
                     self.assertEqual(out_mx["level"], "L2", msg=f"label={label} flags={flags} rec={rec_mx} out={out_mx}")
                     self.assertTrue(out_mx["gate"]["passed"], msg=f"label={label} flags={flags} out={out_mx}")
 
+    def test_r9_p1_1_unittest_terminal_outcome_and_subtest_conservation(self) -> None:
+        l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
+
+        # Synthetic spoofed dotted header + '... ok' with zero skipped subTests -> L1.
+        spoof_dotted = (
+            "test_fake (pkg.mod.Cls.test_fake)\n"
+            "Database ... ok\n"
+            "test_a (pkg.mod.Cls.test_a) ... skipped 'skip a'\n\n"
+            "----------------------------------------------------------------------\n"
+            "Ran 1 test in 0.001s\n\n"
+            "OK (skipped=1)\n"
+        )
+        rec_spoof = {
+            "name": "unittest",
+            "argv": ["python", "-m", "unittest", "-v", "test_spoof"],
+            "exitCode": 0,
+            "stderr": spoof_dotted,
+        }
+        out_spoof = evaluate_artifact_evidence(checks=[l1, rec_spoof], required_level="L2")
+        self.assertEqual(out_spoof["level"], "L1", msg=f"out={out_spoof}")
+        self.assertFalse(out_spoof["gate"]["passed"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1) init-log: Environment (local) + Database ... ok, and empty + Database ... ok with @unittest.skip -> L1.
+            for label, preamble in (
+                (
+                    "env_header",
+                    "import sys\nprint('Environment (local)', file=sys.stderr)\nprint('Database ... ok', file=sys.stderr)\n",
+                ),
+                (
+                    "empty_header",
+                    "import sys\nprint('', file=sys.stderr)\nprint('Database ... ok', file=sys.stderr)\n",
+                ),
+            ):
+                mod_name = f"test_r9_initlog_{label}"
+                (tmp_path / f"{mod_name}.py").write_text(
+                    "import unittest\n"
+                    f"{preamble}\n"
+                    "class TestInitLog(unittest.TestCase):\n"
+                    "    @unittest.skip('not enabled')\n"
+                    "    def test_skip(self):\n"
+                    "        self.assertTrue(True)\n",
+                    encoding="utf-8",
+                )
+                for extra in ([], ["-v"]):
+                    argv = [sys.executable, "-m", "unittest", *extra, mod_name]
+                    proc = subprocess.run(argv, cwd=tmp, timeout=30, capture_output=True, text=True, check=False)
+                    self.assertEqual(proc.returncode, 0, msg=f"label={label} extra={extra} stderr={proc.stderr}")
+                    rec = {
+                        "name": "unittest",
+                        "argv": argv,
+                        "exitCode": proc.returncode,
+                        "stdout": proc.stdout,
+                        "stderr": proc.stderr,
+                    }
+                    out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+                    self.assertEqual(out["level"], "L1", msg=f"label={label} extra={extra} rec={rec} out={out}")
+                    self.assertFalse(out["gate"]["passed"], msg=f"label={label} extra={extra} out={out}")
+
+            # 2) SQLite PRAGMA integrity_check logging 'ok' to stderr inside setUp before skipTest on docstring method -> L1.
+            sqlite_mod = "test_r9_sqlite_setup_skip"
+            (tmp_path / f"{sqlite_mod}.py").write_text(
+                "import sqlite3\n"
+                "import sys\n"
+                "import unittest\n\n"
+                "class TestSqliteSkip(unittest.TestCase):\n"
+                "    def setUp(self):\n"
+                "        con = sqlite3.connect(':memory:')\n"
+                "        row = con.execute('PRAGMA integrity_check').fetchone()\n"
+                "        con.close()\n"
+                "        print(row[0], file=sys.stderr, flush=True)\n"
+                "        self.skipTest('GEOPOLY unavailable')\n\n"
+                "    def test_polygon(self):\n"
+                '        """Polygon spatial index check"""\n'
+                "        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            for extra in ([], ["-v"]):
+                argv = [sys.executable, "-m", "unittest", *extra, sqlite_mod]
+                proc = subprocess.run(argv, cwd=tmp, timeout=30, capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 0, msg=f"extra={extra} stderr={proc.stderr}")
+                rec = {
+                    "name": "unittest",
+                    "argv": argv,
+                    "exitCode": proc.returncode,
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+                out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+                self.assertEqual(out["level"], "L1", msg=f"extra={extra} rec={rec} out={out}")
+                self.assertFalse(out["gate"]["passed"], msg=f"extra={extra} out={out}")
+
+            # 3) Docstring passing method + 2 skipped subTests -> L2.
+            doc_sub_mod = "test_r9_doc_pass_subtests"
+            (tmp_path / f"{doc_sub_mod}.py").write_text(
+                "import unittest\n\n"
+                "class TestDocPassSub(unittest.TestCase):\n"
+                "    def test_core(self):\n"
+                '        """Core invariant holds"""\n'
+                "        self.assertEqual(2 * 3, 6)\n\n"
+                "    def test_platform(self):\n"
+                '        """Platform matrix subtests"""\n'
+                "        for idx in range(2):\n"
+                "            with self.subTest(idx=idx):\n"
+                "                self.skipTest(f'platform {idx} unavailable')\n",
+                encoding="utf-8",
+            )
+            for extra in ([], ["-v"]):
+                argv = [sys.executable, "-m", "unittest", *extra, doc_sub_mod]
+                proc = subprocess.run(argv, cwd=tmp, timeout=30, capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 0, msg=f"extra={extra} stderr={proc.stderr}")
+                rec = {
+                    "name": "unittest",
+                    "argv": argv,
+                    "exitCode": proc.returncode,
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+                out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+                self.assertEqual(out["level"], "L2", msg=f"extra={extra} rec={rec} out={out}")
+                self.assertTrue(out["gate"]["passed"], msg=f"extra={extra} out={out}")
+
+    def test_r9_p2_1_pytest_wrapped_progress_blocks_and_durations(self) -> None:
+        if importlib.util.find_spec("pytest") is None:
+            self.skipTest("pytest is not installed in this environment")
+        import os
+
+        l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
+        env = {
+            **os.environ,
+            "COLUMNS": "80",
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "PYTEST_ADDOPTS": "",
+            "PYTHONPATH": "",
+        }
+        flag_sets = (
+            ["-qq"],
+            ["-qq", "-ra"],
+            ["-qq", "-o", "console_output_style=count"],
+            ["-qq", "--durations=2"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+
+            variants = (
+                ("all_skip", "L1", False, "pytest.skip('skip all')"),
+                ("pass_first", "L2", True, "if idx != 0: pytest.skip('skip rest')"),
+                ("pass_last", "L2", True, "if idx != 100: pytest.skip('skip earlier')"),
+            )
+            for label, expected_level, expected_pass, body in variants:
+                fname = f"test_r9_wrap_{label}.py"
+                (tmp_path / fname).write_text(
+                    "import pytest\n\n"
+                    "@pytest.mark.parametrize('idx', range(101))\n"
+                    "def test_item(idx):\n"
+                    f"    {body}\n"
+                    "    assert idx >= 0\n",
+                    encoding="utf-8",
+                )
+                for flags in flag_sets:
+                    argv = [sys.executable, "-m", "pytest", *flags, fname]
+                    proc = subprocess.run(
+                        argv, cwd=tmp, env=env, timeout=30, capture_output=True, text=True, check=False
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=f"label={label} flags={flags} stderr={proc.stderr}")
+                    rec = {
+                        "name": "pytest",
+                        "argv": argv,
+                        "exitCode": proc.returncode,
+                        "stdout": proc.stdout,
+                        "stderr": proc.stderr,
+                    }
+                    out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+                    self.assertEqual(
+                        out["level"],
+                        expected_level,
+                        msg=f"label={label} flags={flags} rec={rec} out={out}",
+                    )
+                    self.assertEqual(
+                        out["gate"]["passed"],
+                        expected_pass,
+                        msg=f"label={label} flags={flags} out={out}",
+                    )
+
+            # Single pass with -qq and -qq --durations=1 -> L2.
+            single_fname = "test_r9_single_pass.py"
+            (tmp_path / single_fname).write_text(
+                "def test_only():\n    assert True\n",
+                encoding="utf-8",
+            )
+            for flags in (["-qq"], ["-qq", "--durations=1"]):
+                argv = [sys.executable, "-m", "pytest", *flags, single_fname]
+                proc = subprocess.run(
+                    argv, cwd=tmp, env=env, timeout=30, capture_output=True, text=True, check=False
+                )
+                self.assertEqual(proc.returncode, 0, msg=f"flags={flags} stderr={proc.stderr}")
+                rec = {
+                    "name": "pytest",
+                    "argv": argv,
+                    "exitCode": proc.returncode,
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+                out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+                self.assertEqual(out["level"], "L2", msg=f"flags={flags} rec={rec} out={out}")
+                self.assertTrue(out["gate"]["passed"], msg=f"flags={flags} out={out}")
+
 
 if __name__ == "__main__":
     unittest.main()

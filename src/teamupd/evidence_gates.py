@@ -105,11 +105,26 @@ _UNITTEST_OK_SKIPPED_RE = re.compile(r"(?i)^ok\s*\(\s*skipped\s*=\s*(\d+)\s*\)$"
 _UNITTEST_SEP_RE = re.compile(r"^-{5,}$")
 _UNITTEST_PROGRESS_LINE_RE = re.compile(r"^[.suFxXE]+$")
 _UNITTEST_VERBOSE_PASS_LINE_RE = re.compile(
-    r"(?i)^[^\s()]+\s+\([^)]+\)\s+\.\.\.\s+(?:ok|expected failure|unexpected success)\s*$"
+    r"(?i)^[A-Za-z_]\w*\s+\([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\)\s+\.\.\.\s+(?:ok|expected failure|unexpected success)\s*$"
 )
-_UNITTEST_VERBOSE_HEADER_RE = re.compile(r"^[^\s()]+\s+\([^)]+\)$")
+_UNITTEST_VERBOSE_HEADER_RE = re.compile(
+    r"^[A-Za-z_]\w*\s+\([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\)$"
+)
 _UNITTEST_VERBOSE_DOC_PASS_RE = re.compile(
     r"(?i)^.+\s+\.\.\.\s+(?:ok|expected failure|unexpected success)\s*$"
+)
+_UNITTEST_VERBOSE_SKIP_LINE_RE = re.compile(
+    r"(?i)^[A-Za-z_]\w*\s+\([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\)\s+\.\.\.\s+skipped\b"
+)
+_UNITTEST_SUBTEST_SKIP_RE = re.compile(
+    r"(?i)^[A-Za-z_]\w*\s+\([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\)\s+\(.+\)\s+\.\.\.\s+skipped\b"
+)
+_UNITTEST_SUBTEST_HEADER_RE = re.compile(
+    r"^[A-Za-z_]\w*\s+\([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\)\s+\(.+\)$"
+)
+_UNITTEST_VERBOSE_DOC_SKIP_RE = re.compile(r"(?i)^.+\s+\.\.\.\s+skipped\b")
+_UNITTEST_BARE_OUTCOME_RE = re.compile(
+    r"(?i)^(?:ok|skipped\b.*|expected failure|unexpected success|fail|error)$"
 )
 _CARGO_ZERO_PASSED_RE = re.compile(
     r"(?i)^test result:\s*ok\.\s*0\s+passed;\s*0\s+failed;\s*\d+\s+ignored\b"
@@ -132,9 +147,58 @@ _POSITIVE_OTHER_SUMMARY_LINE_RE = re.compile(
 _PYTEST_PROGRESS_LINE_RE = re.compile(
     r"^(?P<syms>[.suFxXE]+)(?:\s+\[\s*(?:\d+%|\d+/\d+)\s*\])?(?:\s+[\d.]+(?:ns|us|\u00b5s|ms|s|m))?$"
 )
-_PYTEST_SECTION_HEADER_RE = re.compile(
-    r"(?i)^=+\s*(?:short test summary info|warnings summary|failures|errors|passes)\s*=+$"
+_PYTEST_MARKED_PROGRESS_LINE_RE = re.compile(
+    r"^(?P<syms>[.suFxXE]+)\s+\[\s*(?P<cur>\d+)(?:(?P<pct>%)|/(?P<tot>\d+))\s*\](?:\s+[\d.]+(?:ns|us|\u00b5s|ms|s|m))?$"
 )
+_PYTEST_SECTION_HEADER_RE = re.compile(
+    r"(?i)^=+\s*(?:short test summary info|warnings summary|slowest\s+\d*\s*durations|slowest durations|failures|errors|passes)\s*=+$"
+)
+
+
+def _unittest_verbose_has_real_pass(
+    body_lines: Sequence[str],
+    ut_ran: int,
+    ut_skipped: int,
+) -> bool:
+    skipped_subtests = 0
+    skipped_methods = 0
+    passed_methods = 0
+    for idx, ln in enumerate(body_lines):
+        next_is_bare_outcome = (idx + 1 < len(body_lines)) and bool(
+            _UNITTEST_BARE_OUTCOME_RE.match(body_lines[idx + 1])
+        )
+        if _UNITTEST_SUBTEST_SKIP_RE.match(ln) or (
+            idx > 0
+            and _UNITTEST_SUBTEST_HEADER_RE.match(body_lines[idx - 1])
+            and _UNITTEST_VERBOSE_DOC_SKIP_RE.match(ln)
+        ):
+            skipped_subtests += 1
+        elif _UNITTEST_VERBOSE_SKIP_LINE_RE.match(ln) or (
+            idx > 0
+            and _UNITTEST_VERBOSE_HEADER_RE.match(body_lines[idx - 1])
+            and _UNITTEST_VERBOSE_DOC_SKIP_RE.match(ln)
+        ):
+            skipped_methods += 1
+        elif _UNITTEST_VERBOSE_PASS_LINE_RE.match(ln):
+            if not next_is_bare_outcome:
+                passed_methods += 1
+            elif body_lines[idx + 1].lower().startswith("skipped"):
+                skipped_methods += 1
+        elif (
+            idx > 0
+            and _UNITTEST_VERBOSE_HEADER_RE.match(body_lines[idx - 1])
+            and _UNITTEST_VERBOSE_DOC_PASS_RE.match(ln)
+        ):
+            if not next_is_bare_outcome:
+                passed_methods += 1
+            elif body_lines[idx + 1].lower().startswith("skipped"):
+                skipped_methods += 1
+    return (
+        passed_methods >= 1
+        and skipped_subtests > 0
+        and (ut_skipped - skipped_subtests) < ut_ran
+        and skipped_methods < ut_ran
+    )
 
 
 def _stream_has_pytest_executed_progress(s_lines: Sequence[str]) -> bool:
@@ -146,18 +210,83 @@ def _stream_has_pytest_executed_progress(s_lines: Sequence[str]) -> bool:
             hdr_idx = idx
             break
     if hdr_idx is not None:
-        candidate = s_lines[hdr_idx - 1] if hdr_idx > 0 else ""
+        end_idx = hdr_idx - 1
     elif (
         _FINAL_SKIPPED_ONLY_LINE_RE.match(s_lines[-1])
         or _ZERO_PASSED_PYTEST_SUMMARY_RE.match(s_lines[-1])
     ):
-        candidate = s_lines[-2] if len(s_lines) >= 2 else ""
+        end_idx = len(s_lines) - 2
     else:
-        candidate = s_lines[-1]
-    return bool(
-        (m := _PYTEST_PROGRESS_LINE_RE.match(candidate))
-        and any(ch in ".uFXE" for ch in m.group("syms"))
-    )
+        end_idx = len(s_lines) - 1
+    if end_idx < 0:
+        return False
+
+    m_end = _PYTEST_MARKED_PROGRESS_LINE_RE.match(s_lines[end_idx])
+    if m_end is None:
+        return bool(
+            (m := _PYTEST_PROGRESS_LINE_RE.match(s_lines[end_idx]))
+            and any(ch in ".uFXE" for ch in m.group("syms"))
+        )
+
+    mode = "pct" if m_end.group("pct") else "cnt"
+    end_cur = int(m_end.group("cur"))
+    end_tot = int(m_end.group("tot")) if m_end.group("tot") else None
+
+    rev_block: list[tuple[str, int]] = [(m_end.group("syms"), end_cur)]
+    prev_cur = end_cur
+    idx = end_idx - 1
+    while idx >= 0:
+        m = _PYTEST_MARKED_PROGRESS_LINE_RE.match(s_lines[idx])
+        if m is None:
+            break
+        row_mode = "pct" if m.group("pct") else "cnt"
+        if row_mode != mode:
+            break
+        row_cur = int(m.group("cur"))
+        if mode == "cnt":
+            row_tot = int(m.group("tot"))
+            if row_tot != end_tot:
+                break
+        if row_cur >= prev_cur:
+            break
+        rev_block.append((m.group("syms"), row_cur))
+        prev_cur = row_cur
+        idx -= 1
+
+    block = list(reversed(rev_block))
+    chosen_block: list[tuple[str, int]] = [block[-1]]
+
+    if mode == "cnt" and end_tot is not None:
+        for start in range(len(block)):
+            cand = block[start:]
+            running = 0
+            ok = True
+            for syms, cur in cand:
+                running += len(syms)
+                if running != cur:
+                    ok = False
+                    break
+            if ok and running == end_tot:
+                chosen_block = cand
+                break
+    elif mode == "pct" and end_cur == 100:
+        for start in range(len(block)):
+            cand = block[start:]
+            total = sum(len(syms) for syms, _ in cand)
+            if total <= 0:
+                continue
+            running = 0
+            ok = True
+            for syms, cur in cand:
+                running += len(syms)
+                if abs((100 * running) // total - cur) > 1:
+                    ok = False
+                    break
+            if ok:
+                chosen_block = cand
+                break
+
+    return any(ch in ".uFXE" for syms, _ in chosen_block for ch in syms)
 
 
 def _is_positive_summary_line(line: str) -> bool:
@@ -231,14 +360,8 @@ def _has_zero_tests_output(
         if body_lines and _UNITTEST_PROGRESS_LINE_RE.match(body_lines[-1]):
             has_ut_pass_indicator = any(ch in ".u" for ch in body_lines[-1])
         else:
-            has_ut_pass_indicator = any(
-                _UNITTEST_VERBOSE_PASS_LINE_RE.match(ln)
-                or (
-                    idx > 0
-                    and _UNITTEST_VERBOSE_HEADER_RE.match(body_lines[idx - 1])
-                    and _UNITTEST_VERBOSE_DOC_PASS_RE.match(ln)
-                )
-                for idx, ln in enumerate(body_lines)
+            has_ut_pass_indicator = _unittest_verbose_has_real_pass(
+                body_lines, ut_ran, ut_skipped
             )
         if not has_ut_pass_indicator:
             return True
