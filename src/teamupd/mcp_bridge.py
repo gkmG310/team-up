@@ -4782,7 +4782,7 @@ class McpLeaseManager:
                         )
                         rc = self._normalize_submit_failure_reason_code(
                             reason_raw[:2000] if reason_raw else reason_full,
-                            summary_raw[:_POLICY_SCAN_SUMMARY_MAX_CHARS] if summary_raw else summary_clean,
+                            redact_secrets_only(summary_raw[:_POLICY_SCAN_SUMMARY_MAX_CHARS]) if summary_raw else summary_clean,
                             last_remote_policy_error=last_policy_err,
                         )
                         conclusion = extract_first_line_conclusion(summary_clean or reason_text, max_chars=220) or "执行失败"

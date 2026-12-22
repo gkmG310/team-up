@@ -51,6 +51,7 @@ _INFO_ONLY_FLAGS: frozenset[str] = frozenset({
     "--co",
     "--fixtures",
     "--fixtures-per-test",
+    "--funcargs",
     "--markers",
     "--setup-plan",
     "--setup-only",
@@ -75,7 +76,10 @@ _ZERO_TESTS_COUNT_KEYS: tuple[str, ...] = (
     "ran",
 )
 _ZERO_TESTS_OUTPUT_RE = re.compile(
-    r"(?i)\bno tests ran\b|\bran 0 tests\b|\bcollected 0 items\b"
+    r"(?i)\bno tests ran\b|\bran 0 tests\b|\bcollected 0 items\b|\bno tests to run\b"
+)
+_DESELECTED_ONLY_RE = re.compile(
+    r"(?i)(?:^|[\n\r,;=]\s*)\d+\s+deselected\b(?![^\n\r]*\b(?:passed|failed|error|errors|xpassed|xfailed)\b)"
 )
 _INFO_ONLY_SUBCOMMANDS: frozenset[str] = frozenset({"help", "version", "rule", "linter", "info"})
 _VERSION_SHORT_V_EXES: frozenset[str] = frozenset(
@@ -149,7 +153,9 @@ def _is_non_executing_info_argv(exe: str, rest: Sequence[str]) -> bool:
         args_before_dd.append(tok)
 
     first_pos = ""
-    for tok in args_before_dd:
+    i = 0
+    while i < len(args_before_dd):
+        tok = args_before_dd[i]
         tok_low = tok.lower()
         if (
             tok in _INFO_ONLY_FLAGS
@@ -157,10 +163,35 @@ def _is_non_executing_info_argv(exe: str, rest: Sequence[str]) -> bool:
             or any(tok_low.startswith(prefix) for prefix in _INFO_ONLY_FLAG_PREFIXES)
         ):
             return True
+        if tok_low in ("-o", "--override-ini") and i + 1 < len(args_before_dd):
+            opt_val = args_before_dd[i + 1].strip()
+            if opt_val.lower().startswith("addopts="):
+                for sub_tok in opt_val.split("=", 1)[1].split():
+                    sub_low = sub_tok.lower()
+                    if (
+                        sub_tok in _INFO_ONLY_FLAGS
+                        or sub_low in _INFO_ONLY_FLAGS
+                        or any(sub_low.startswith(prefix) for prefix in _INFO_ONLY_FLAG_PREFIXES)
+                    ):
+                        return True
+            i += 2
+            continue
+        if tok_low.startswith("--override-ini="):
+            opt_val = tok.split("=", 1)[1].strip()
+            if opt_val.lower().startswith("addopts="):
+                for sub_tok in opt_val.split("=", 1)[1].split():
+                    sub_low = sub_tok.lower()
+                    if (
+                        sub_tok in _INFO_ONLY_FLAGS
+                        or sub_low in _INFO_ONLY_FLAGS
+                        or any(sub_low.startswith(prefix) for prefix in _INFO_ONLY_FLAG_PREFIXES)
+                    ):
+                        return True
         if tok == "-v" and exe in _VERSION_SHORT_V_EXES:
             return True
         if not first_pos and not tok.startswith("-"):
             first_pos = tok_low
+        i += 1
 
     if first_pos in _INFO_ONLY_SUBCOMMANDS:
         return True
@@ -397,9 +428,11 @@ def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
                     zero_executed = True
                     break
         if not zero_executed:
-            for out_key in ("stdout", "output"):
+            for out_key in ("stdout", "stderr", "output", "outputPreview"):
                 out_val = raw.get(out_key)
-                if isinstance(out_val, str) and out_val and _ZERO_TESTS_OUTPUT_RE.search(out_val):
+                if isinstance(out_val, str) and out_val and (
+                    _ZERO_TESTS_OUTPUT_RE.search(out_val) or _DESELECTED_ONLY_RE.search(out_val)
+                ):
                     zero_executed = True
                     break
         if zero_executed:

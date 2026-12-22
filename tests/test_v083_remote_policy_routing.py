@@ -814,6 +814,58 @@ class RemotePolicyRoutingTests(unittest.TestCase):
         self.assertEqual(json.loads(str(t3["policy_excluded_roles_json"])), ["geminiweb"])
         self.assertIsNone(self.store.claim_next_dispatch(available_roles={"geminiweb"}))
 
+    def test_retry_card_and_legacy_rework_preserve_policy_excluded_roles(self) -> None:
+        # Case 1: retry_card() must never wipe policy_excluded_roles_json when resetting exhausted exclusions.
+        run1 = self._create_run(eligible_roles=["geminiweb", "codex"], max_attempts=2)
+        run1_id = str(run1["runId"])
+        ref1 = str(run1["taskRef"])
+        j1 = self.store.claim_next_dispatch(available_roles={"geminiweb"})
+        assert j1 is not None
+        self.store.finish_dispatch(j1["dispatchId"], passed=False, reason_code="sensitive_path_denied", summary="denied")
+        j2 = self.store.claim_next_dispatch(available_roles={"codex"})
+        assert j2 is not None
+        self.store.finish_dispatch(j2["dispatchId"], passed=False, reason_code="test_failed", summary="failed")
+        self.store.retry_card(ref1, card_id="card-1", exclude_role="codex")
+        r1 = self._read_task_row(run1_id, "card-1")
+        self.assertEqual(json.loads(str(r1["excluded_roles_json"])), ["geminiweb"])
+        self.assertEqual(json.loads(str(r1["policy_excluded_roles_json"])), ["geminiweb"])
+        self.assertIsNone(self.store.claim_next_dispatch(available_roles={"geminiweb"}))
+
+        # Case 2: legacy rework must persist inferred policy_excluded_roles_json across round 2.
+        run2 = self._create_run(eligible_roles=["geminiweb", "codex", "kimicode"], max_attempts=3)
+        run2_id = str(run2["runId"])
+        ref2 = str(run2["taskRef"])
+        j3 = self.store.claim_next_dispatch(available_roles={"codex"})
+        assert j3 is not None
+        self.store.finish_dispatch(j3["dispatchId"], passed=True, commit_sha="d" * 40, summary="ok")
+        conn = self.store._connect()
+        try:
+            conn.execute(
+                "UPDATE tasks SET excluded_roles_json = ?, policy_excluded_roles_json = '[]', reason_code = 'sensitive_path_denied' "
+                "WHERE run_id = ? AND card_id = 'card-1'",
+                (json.dumps(["geminiweb"]), run2_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        self.store.rework_cards_from_review(ref2, feedback_by_card={"card-1": "r1"}, exclude_previous_role=True)
+        r2 = self._read_task_row(run2_id, "card-1")
+        self.assertEqual(json.loads(str(r2["policy_excluded_roles_json"])), ["geminiweb"])
+        j4 = self.store.claim_next_dispatch(available_roles={"geminiweb", "codex", "kimicode"})
+        assert j4 is not None and j4["role"] == "kimicode"
+        self.store.finish_dispatch(j4["dispatchId"], passed=True, commit_sha="e" * 40, summary="ok2")
+        self.store.rework_cards_from_review(ref2, feedback_by_card={"card-1": "r2"}, exclude_previous_role=True)
+        self.assertIsNone(self.store.claim_next_dispatch(available_roles={"geminiweb"}))
+
+    def test_secret_value_equal_to_policy_code_not_misclassified(self) -> None:
+        from trisession.readable_diff import redact_secrets_only
+
+        rc = McpLeaseManager._normalize_submit_failure_reason_code(
+            "",
+            redact_secrets_only("token=sensitive_path_denied"),
+        )
+        self.assertEqual(rc, "headless_cli_failed")
+
 
 if __name__ == "__main__":
     unittest.main()

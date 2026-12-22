@@ -4062,22 +4062,49 @@ class TeamUpStore(StoreTelemetryMixin):
                     )
                     if d_pid is not None:
                         pids.append(d_pid)
-                excluded = set(_json_loads(task["excluded_roles_json"], []))
+                excluded = {
+                    str(r).strip().lower()
+                    for r in _json_loads(task["excluded_roles_json"], [])
+                    if str(r).strip()
+                }
+                policy_excluded = {
+                    str(r).strip().lower()
+                    for r in _json_loads(
+                        task["policy_excluded_roles_json"] if "policy_excluded_roles_json" in task.keys() else "[]",
+                        [],
+                    )
+                    if str(r).strip()
+                }
+                if not policy_excluded and str(task["reason_code"] or "") in REMOTE_POLICY_EXCLUDE_ROLE_REASONS:
+                    policy_excluded = set(excluded)
+                excluded |= policy_excluded
                 if exclude_role:
                     excluded.add(exclude_role.strip().lower())
                 elif task["assigned_role"]:
                     excluded.add(str(task["assigned_role"]).lower())
-                eligible = _json_loads(task["eligible_roles_json"], list(_active_roles()))
+                eligible = {
+                    str(r).strip().lower()
+                    for r in _json_loads(task["eligible_roles_json"], list(_active_roles()))
+                    if str(r).strip()
+                }
                 valid_targets = set(_active_roles()) | set(_pull_worker_roles())
-                if not ((set(eligible) & valid_targets) - excluded):
-                    excluded = set()  # reset exclusions if all valid roles exhausted
+                valid_eligible = eligible & valid_targets
+                if not (valid_eligible - policy_excluded):
+                    raise StoreError(
+                        "rework_no_eligible_roles",
+                        f"卡片 {card_id} 无剩余可认领角色（已被策略排除或无可用执行端），请先调整可用角色后再重试",
+                        status=409,
+                    )
+                if not (valid_eligible - excluded):
+                    excluded = set(policy_excluded)  # reset soft exclusions only; never clear policy exclusions
                 new_max = max(int(task["max_attempts"]), int(task["attempt"]) + 1)
                 conn.execute(
                     "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, commit_sha = NULL, "
                     "delivery_json = NULL, verify_failure_json = NULL, excluded_roles_json = ?, "
+                    "policy_excluded_roles_json = ?, "
                     "max_attempts = ?, infra_retries = 0, reason_code = 'pool_card_retry_requested', reason_zh = '人工单卡重试切池', "
                     "ended_at = NULL, updated_at = ? WHERE run_id = ? AND card_id = ?",
-                    (_json_dumps(sorted(excluded)), new_max, now, run_id, card_id),
+                    (_json_dumps(sorted(excluded)), _json_dumps(sorted(policy_excluded)), new_max, now, run_id, card_id),
                 )
                 # Reset ONLY downstream cards belonging to the verified `reopen_ids` set!
                 for dr in downstream_rows:
@@ -4309,6 +4336,7 @@ class TeamUpStore(StoreTelemetryMixin):
                 valid_targets = set(_active_roles()) | set(_pull_worker_roles())
                 unclaimable_cards: list[dict[str, Any]] = []
                 resolved_exclusions: dict[str, set[str]] = {}
+                resolved_policy_exclusions: dict[str, set[str]] = {}
                 target_id_set = {str(t["card_id"]) for t, _ in target_rows}
                 for t in reopen_tasks:
                     cid = str(t["card_id"])
@@ -4362,6 +4390,7 @@ class TeamUpStore(StoreTelemetryMixin):
                         })
                     if cid in target_id_set:
                         resolved_exclusions[cid] = excluded
+                        resolved_policy_exclusions[cid] = policy_excluded
                 if unclaimable_cards:
                     bad_ids = ", ".join(item["cardId"] for item in unclaimable_cards)
                     raise StoreError(
@@ -4394,14 +4423,15 @@ class TeamUpStore(StoreTelemetryMixin):
                         if d_pid is not None:
                             pids.append(d_pid)
                     excluded = resolved_exclusions[cid]
+                    policy_excluded = resolved_policy_exclusions[cid]
                     new_max = max(int(t["max_attempts"]), int(t["attempt"]) + 1)
                     conn.execute(
                         "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, commit_sha = NULL, "
                         "delivery_json = NULL, verify_failure_json = NULL, review_feedback = ?, "
-                        "excluded_roles_json = ?, max_attempts = ?, infra_retries = 0, "
+                        "excluded_roles_json = ?, policy_excluded_roles_json = ?, max_attempts = ?, infra_retries = 0, "
                         "reason_code = 'review_rework_requested', reason_zh = '按评审意见转返工', "
                         "ended_at = NULL, updated_at = ? WHERE run_id = ? AND card_id = ?",
-                        (fb_text, _json_dumps(sorted(excluded)), new_max, now, run_id, cid),
+                        (fb_text, _json_dumps(sorted(excluded)), _json_dumps(sorted(policy_excluded)), new_max, now, run_id, cid),
                     )
                     reworked.append(cid)
 

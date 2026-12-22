@@ -352,7 +352,8 @@ class PrReviewLedger:
                     )
                     conn.execute("COMMIT")
                 except Exception:
-                    conn.execute("ROLLBACK")
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
                     raise
 
     @staticmethod
@@ -615,7 +616,8 @@ class PrReviewLedger:
                     )
                     conn.execute("COMMIT")
                 except Exception:
-                    conn.execute("ROLLBACK")
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
                     raise
 
         return {
@@ -839,7 +841,8 @@ class PrReviewLedger:
                     )
                     conn.execute("COMMIT")
                 except Exception:
-                    conn.execute("ROLLBACK")
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
                     raise
 
         return {

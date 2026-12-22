@@ -608,6 +608,33 @@ class TestEvidenceGates(unittest.TestCase):
             self.assertFalse(ev_real["tiers"]["L2"])
             self.assertFalse(ev_real["gate"]["passed"])
 
+    def test_reject_stderr_preview_deselected_and_addopts_bypasses(self) -> None:
+        base_compile = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
+        for bad_l2 in (
+            {"name": "unit_tests", "argv": ["python", "-m", "unittest", "discover"], "exitCode": 0, "stderr": "Ran 0 tests in 0.000s\n\nOK"},
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-q"], "exitCode": 0, "outputPreview": "no tests ran in 0.01s"},
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-q"], "exitCode": 0, "stdout": "5 deselected in 0.01s"},
+            {"name": "unit_tests", "argv": ["go", "test", "-run", "^$", "./..."], "exitCode": 0, "stdout": "ok pkg 0.001s [no tests to run]"},
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-o", "addopts=--setup-plan", "-q"], "exitCode": 0},
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-o", "addopts=--collect-only"], "exitCode": 0},
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "--override-ini=addopts=--setup-plan"], "exitCode": 0},
+            {"name": "unit_tests", "argv": ["python", "-m", "pytest", "--funcargs"], "exitCode": 0},
+        ):
+            ev = evaluate_artifact_evidence(checks=[base_compile, bad_l2], required_level="L2")
+            self.assertFalse(ev["tiers"]["L2"], msg=f"should reject L2: {bad_l2!r}")
+            self.assertFalse(ev["gate"]["passed"], msg=f"should fail gate: {bad_l2!r}")
+
+        # Mixed passed + deselected MUST still pass L2.
+        ev_mixed = evaluate_artifact_evidence(
+            checks=[
+                base_compile,
+                {"name": "unit_tests", "argv": ["python", "-m", "pytest", "-q"], "exitCode": 0, "stdout": "3 passed, 2 deselected in 0.12s"},
+            ],
+            required_level="L2",
+        )
+        self.assertEqual(ev_mixed["level"], "L2")
+        self.assertTrue(ev_mixed["gate"]["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

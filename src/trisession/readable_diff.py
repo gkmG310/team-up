@@ -181,23 +181,39 @@ def _is_safe_py_multiline_non_secret_paren(
     if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
         return False
     val = tree.body[0].value
-    if isinstance(val, (ast.BoolOp, ast.Compare)):
-        return True
-    if isinstance(val, ast.UnaryOp) and isinstance(val.op, ast.Not):
-        return True
-    if isinstance(val, ast.Constant) and isinstance(val.value, (bool, int, float)):
-        return True
+
+    def _is_safe_leaf(node: ast.AST) -> bool:
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            return True
+        if isinstance(node, ast.Constant) and (node.value is None or isinstance(node.value, (bool, int, float))):
+            return True
+        return False
+
+    def _is_safe_expr(node: ast.AST, *, allow_plain_str: bool) -> bool:
+        if _is_safe_leaf(node):
+            return True
+        if allow_plain_str and isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return True
+        if isinstance(node, ast.Tuple):
+            if len(node.elts) >= 2:
+                return all(_is_safe_expr(e, allow_plain_str=allow_plain_str) for e in node.elts)
+            if len(node.elts) == 1:
+                return _is_safe_expr(node.elts[0], allow_plain_str=False)
+            return True
+        return False
+
     if isinstance(val, ast.Tuple):
+        # Allow multi-element flat tuples of safe leaves/plain string literals (e.g. ("a", "b")),
+        # and 1-element tuples only when the inner value contains no string/bytes/dict/call/f-string.
         if len(val.elts) >= 2:
-            return True
+            return all(
+                _is_safe_leaf(e) or (isinstance(e, ast.Constant) and isinstance(e.value, str))
+                for e in val.elts
+            )
         if len(val.elts) == 1:
-            elt = val.elts[0]
-            if isinstance(elt, (ast.JoinedStr, ast.BinOp)):
-                return False
-            if isinstance(elt, ast.Constant) and isinstance(elt.value, (str, bytes)):
-                return False
-            return True
-    return False
+            return _is_safe_expr(val.elts[0], allow_plain_str=False)
+        return True
+    return _is_safe_leaf(val)
 
 
 def safe_path(path: str) -> str:

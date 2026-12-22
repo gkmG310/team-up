@@ -597,6 +597,24 @@ class ReadableDiffTest(unittest.TestCase):
             self.assertFalse(g_amb, f"unexpected ambiguous: {good_py!r}")
             self.assertNotIn("[SECRET_REDACTED]", g_out, f"unexpected redaction: {good_py!r}")
 
+        # R3 adversarial: nested containers, calls, f-strings, binops, unary not, compare, if-expr
+        # inside Python multiline paren assignments MUST fail-closed (redacted + ambiguous).
+        for nested_bad in (
+            'group_key = (\n    ("review_canary_123",),\n)\n',
+            'group_key = (\n    ["review_canary_123"],\n)\n',
+            'group_key = (\n    {"review_canary_123"},\n)\n',
+            'group_key = (\n    {"k": "review_canary_123"},\n)\n',
+            'group_key = (\n    str("review_canary_123"),\n)\n',
+            'group_key = (\n    "review_canary_123" if True else "x",\n)\n',
+            'group_key = (\n    not "review_canary_123"\n)\n',
+            'group_key = (\n    a == "review_canary_123"\n)\n',
+            'group_key = (\n    f"review_canary_123",\n    "b",\n)\n',
+            'group_key = (\n    "review_canary_123" + "x",\n    "b",\n)\n',
+        ):
+            n_out, n_amb = readable_diff._redact_document_checked(nested_bad, suffix=".py")
+            self.assertNotIn("review_canary_123", n_out, f"leaked in nested .py: {nested_bad!r}")
+            self.assertTrue(n_amb, f"expected ambiguous in nested .py: {nested_bad!r}")
+
 
 if __name__ == "__main__":
     unittest.main()
