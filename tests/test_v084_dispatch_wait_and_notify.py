@@ -2377,5 +2377,143 @@ class TestCodexR2ServerNotifyCliFixes(unittest.TestCase):
                 thread.join(timeout=5.0)
 
 
+    def test_local_role_missing_workspace_prefix_and_card_id_preserved_in_workbench_call(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _store, app = self._make_store_app(root, "proj-real", root / "real-ws")
+            missing_dir = root / "missing-local-ws"
+            _store.create_project(name="LocalMissing", workspace_path=str(missing_dir), project_id="proj-local-nodir")
+
+            req_body = {
+                "projectId": "proj-local-nodir",
+                "artifactType": "code",
+                "baseCommit": "a" * 40,
+                "spec": {
+                    "title": "Local role missing workspace",
+                    "cards": [
+                        {
+                            "cardId": "Card-1",
+                            "title": "C1",
+                            "summary": "edit",
+                            "paths": ["src/a.py"],
+                            "eligibleRoles": ["codex"],
+                            "verifyCommands": [],
+                        },
+                        {
+                            "cardId": "a",
+                            "title": "C2",
+                            "summary": "edit",
+                            "paths": ["src/b.py"],
+                            "eligibleRoles": ["codex"],
+                            "verifyCommands": [],
+                        },
+                    ],
+                },
+            }
+
+            with self.assertRaises(StoreError) as ctx_srv:
+                self._post_dispatch(app, req_body)
+            self.assertEqual(ctx_srv.exception.code, "workspace_missing")
+            self.assertTrue(str(ctx_srv.exception.message).startswith("任务预检未通过："), ctx_srv.exception.message)
+            self.assertNotIn("远程工作卡预检未通过", str(ctx_srv.exception.message))
+
+            token = "tok-local-preflight-0123456789abcdef"
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, format, *args):
+                    pass
+
+                def _write_json(self, status: int, payload: dict) -> None:
+                    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self):
+                    parsed = urlparse(self.path)
+                    if parsed.path == "/api/cli/proof":
+                        challenge = (parse_qs(parsed.query).get("challenge") or [""])[0]
+                        proof = hmac.new(
+                            token.encode("ascii"),
+                            ("teamup.cli_session.v1:" + challenge).encode("ascii"),
+                            hashlib.sha256,
+                        ).hexdigest()
+                        self._write_json(200, {"proof": proof})
+                        return
+                    self._write_json(404, {"ok": False, "code": "not_found"})
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length") or 0)
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    body = json.loads(raw.decode("utf-8"))
+                    if self.path == "/api/cli/dispatch":
+                        h = _InMemoryHandler(app)
+                        try:
+                            h._dispatch_post(self.path, body, is_cli=True)
+                            self._write_json(h.sent_status or 200, h.sent_payload or {"ok": True})
+                        except StoreError as exc:
+                            self._write_json(
+                                exc.status,
+                                {"ok": False, "code": exc.code, "error": exc.message, **exc.details},
+                            )
+                        return
+                    self._write_json(404, {"ok": False, "code": "not_found"})
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                wb = teamup_cli.Workbench.__new__(teamup_cli.Workbench)
+                wb.port = int(srv.server_address[1])
+                wb.token = token
+                with self.assertRaises(teamup_cli.CliError) as ctx_cli:
+                    wb.call("/api/cli/dispatch", data=req_body)
+                self.assertEqual(ctx_cli.exception.code, "workspace_missing")
+                self.assertTrue(ctx_cli.exception.error.startswith("任务预检未通过："), ctx_cli.exception.error)
+                blockers = ctx_cli.exception.details.get("preflightBlockers") or []
+                self.assertEqual([b.get("cardId") for b in blockers], ["Card-1", "a"])
+                self.assertTrue(all(b.get("code") == "workspace_missing" for b in blockers))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=5.0)
+
+    def test_mixed_remote_blockers_keep_remote_preflight_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store, app = self._make_store_app(root, "proj-mixed", root / "real-ws")
+            missing_dir = root / "missing-mixed-ws"
+            store.create_project(name="MixedMissing", workspace_path=str(missing_dir), project_id="proj-mixed-nodir")
+            app.mcp_bridge = SimpleNamespace(
+                _check_isolated_verify_ready=lambda commands=None: (False, "docker_image_missing"),
+            )
+            with self.assertRaises(StoreError) as ctx:
+                self._post_dispatch(app, {
+                    "projectId": "proj-mixed-nodir",
+                    "artifactType": "code",
+                    "baseCommit": "a" * 40,
+                    "spec": {
+                        "title": "Mixed blockers",
+                        "cards": [{
+                            "cardId": "c-gw",
+                            "title": "GW",
+                            "summary": "edit",
+                            "paths": ["src/a.py"],
+                            "eligibleRoles": ["geminiweb"],
+                            "verifyCommands": [],
+                        }],
+                    },
+                })
+            self.assertEqual(ctx.exception.status, 400)
+            codes = {b.get("code") for b in ctx.exception.details.get("preflightBlockers", [])}
+            self.assertIn("workspace_missing", codes)
+            self.assertNotEqual(codes, {"workspace_missing"})
+            self.assertTrue(str(ctx.exception.message).startswith("远程工作卡预检未通过："), ctx.exception.message)
+
+
 if __name__ == "__main__":
     unittest.main()

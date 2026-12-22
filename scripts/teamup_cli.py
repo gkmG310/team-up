@@ -743,7 +743,7 @@ class Workbench:
                                 continue
                             b_entry = {"code": b_code}
                             b_cid = b_item.get("cardId")
-                            if isinstance(b_cid, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,47}", b_cid):
+                            if isinstance(b_cid, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", b_cid):
                                 b_entry["cardId"] = b_cid
                             b_imgs = b_item.get("images")
                             if (isinstance(b_imgs, list) and len(b_imgs) <= 32

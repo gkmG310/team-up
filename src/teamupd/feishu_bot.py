@@ -102,6 +102,12 @@ _FALLBACK_DEDUP_TTL_SEC = 60.0
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_DISPATCH_PROMPT_LEN = 4000
 _PROMPT_UNSAFE_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_PROMPT_SECRET_ASSIGN_RE = re.compile(
+    r"""(?i)\b(?:api[_-]?key|app[_-]?secret|client[_-]?secret|signing[_-]?secret|webhook[_-]?secret|"""
+    r"""jwt[_-]?secret|cli[_-]?token|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|"""
+    r"""secret[_-]?key|private[_-]?key|password|passwd|secret|token)"""
+    r"""['"]?\s*[:=]\s*(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|([A-Za-z0-9_+/=-]{12,}))"""
+)
 
 
 def _clean_str_tuple(raw: Any) -> tuple[str, ...]:
@@ -191,8 +197,14 @@ def _validate_dispatch_prompt(prompt: Any) -> str:
         or _BEARER_RE.search(text)
         or _AUTH_HEADER_RE.search(text)
         or _AUTH_BEARER_HEADER_RE.search(text)
-        or _KV_SECRET_RE.search(text)
     ):
+        return "secret_detected"
+    for m in _PROMPT_SECRET_ASSIGN_RE.finditer(text):
+        val = m.group(1) or m.group(2) or m.group(3) or ""
+        if val.strip().lower() in ("none", "true", "false", "null"):
+            continue
+        if m.group(3) and not any(ch.isdigit() for ch in val) and not re.fullmatch(r"[0-9a-fA-F]{16,}", val):
+            continue
         return "secret_detected"
     return ""
 
@@ -411,8 +423,6 @@ class LarkOapiTransport:
         self._api_client: Any = None
         self._ws_client: Any = None
         self._ws_thread: threading.Thread | None = None
-        self._on_failure: Callable[[str], Any] | None = None
-        self._on_exit: Callable[[str], Any] | None = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._last_error: str = ""
@@ -441,12 +451,17 @@ class LarkOapiTransport:
         lark, reason = self._load_sdk()
         if lark is None:
             return False, reason
+        del on_exit
         with self._lock:
-            if self._ws_thread is not None and self._ws_thread.is_alive():
+            self._last_error = ""
+            if (
+                self._ws_thread is not None
+                and self._ws_thread.is_alive()
+                and not self._stop_event.is_set()
+            ):
                 return True, "already_running"
-            self._on_failure = on_failure
-            self._on_exit = on_exit
-            self._stop_event.clear()
+            run_stop_event = threading.Event()
+            self._stop_event = run_stop_event
             try:
                 self._api_client = (
                     lark.Client.builder()
@@ -464,13 +479,15 @@ class LarkOapiTransport:
                         lambda evt: on_card_action(self._extract_card_event(evt))
                     )
                 handler = builder.build()
-                self._ws_client = lark.ws.Client(
+                ws_client = lark.ws.Client(
                     self._app_id,
                     self._app_secret,
                     event_handler=handler,
                 )
+                self._ws_client = ws_client
                 self._ws_thread = threading.Thread(
                     target=self._run_ws_loop,
+                    args=(ws_client, run_stop_event, on_failure),
                     name="teamup-feishu-ws",
                     daemon=True,
                 )
@@ -479,20 +496,23 @@ class LarkOapiTransport:
             except Exception as exc:
                 return False, f"transport_start_failed:{type(exc).__name__}"
 
-    def _run_ws_loop(self) -> None:
-        ws = self._ws_client
+    def _run_ws_loop(
+        self,
+        ws: Any,
+        stop_ev: threading.Event,
+        on_failure: Callable[[str], Any] | None,
+    ) -> None:
         if ws is None:
             return
         try:
             ws.start()
         except Exception as exc:
-            err = f"ws_loop_failed:{type(exc).__name__}"
-            self._last_error = err
-            if not self._stop_event.is_set():
-                cb = self._on_failure
-                if callable(cb):
+            if not stop_ev.is_set():
+                err = f"ws_loop_failed:{type(exc).__name__}"
+                self._last_error = err
+                if callable(on_failure):
                     try:
-                        cb(err)
+                        on_failure(err)
                     except Exception:
                         pass
 
@@ -885,10 +905,10 @@ class FeishuBotService:
                 if self._state != "disabled":
                     self._state = "stopped"
                 self._detail = "stopped"
-            try:
-                self._transport.stop()
-            except Exception:
-                pass
+        try:
+            self._transport.stop()
+        except Exception:
+            pass
 
     def is_authorized(self, *, open_id: str = "", chat_id: str = "") -> bool:
         """Strict fail-closed whitelist check. Empty whitelist denies ALL inbound traffic."""

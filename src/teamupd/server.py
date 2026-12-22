@@ -2999,9 +2999,14 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 if not msg_parts:
                     msg_parts.append("存在工作卡预检阻断项")
                 err_code = "workspace_missing" if "workspace_missing" in seen_hard_codes else "remote_preflight_blocked"
+                err_prefix = (
+                    "任务预检未通过："
+                    if all(isinstance(b, dict) and b.get("code") == "workspace_missing" for b in hard_preflight_blockers)
+                    else "远程工作卡预检未通过："
+                )
                 raise StoreError(
                     err_code,
-                    "远程工作卡预检未通过：" + "；".join(msg_parts),
+                    err_prefix + "；".join(msg_parts),
                     status=400,
                     details={"preflightBlockers": hard_preflight_blockers},
                 )

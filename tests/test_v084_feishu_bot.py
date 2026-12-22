@@ -943,5 +943,163 @@ class TestFeishuBot(unittest.TestCase):
             self.assertEqual(len(store.list_runs()), 1)
 
 
+    @staticmethod
+    def _fake_lark_sdk(ws_cls):
+        import types
+
+        class _SdkBuilder:
+            def app_id(self, *a): return self
+            def app_secret(self, *a): return self
+            def build(self): return object()
+
+        return types.SimpleNamespace(
+            Client=types.SimpleNamespace(builder=lambda: _SdkBuilder()),
+            EventDispatcherHandler=types.SimpleNamespace(
+                builder=lambda *a, **k: types.SimpleNamespace(build=lambda: object())
+            ),
+            ws=types.SimpleNamespace(Client=ws_cls),
+        )
+
+    def test_ws_restart_clears_stale_error_and_offline_sdk_stays_running(self) -> None:
+        cfg = FeishuBotConfig(enabled=True, app_id="cli_r1", app_secret="sec_r1", allowed_open_ids=("ou_1",))
+        release_1 = threading.Event()
+        entered_1 = threading.Event()
+
+        class _BoomFirstWS:
+            def __init__(self, *a, **k) -> None:
+                pass
+            def start(self) -> None:
+                entered_1.set()
+                release_1.wait(timeout=3.0)
+                raise RuntimeError("first_round_crash")
+            def stop(self) -> None:
+                pass
+
+        transport = LarkOapiTransport(cfg.app_id, cfg.app_secret, importer=lambda name: self._fake_lark_sdk(_BoomFirstWS))
+        svc = FeishuBotService(cfg, transport=transport)
+        self.assertTrue(svc.start()[0])
+        self.assertTrue(entered_1.wait(timeout=2.0))
+        release_1.set()
+        for _ in range(100):
+            if svc.redacted_status()["state"] == "failed":
+                break
+            threading.Event().wait(0.02)
+        self.assertEqual(svc.redacted_status()["state"], "failed")
+        self.assertIn("ws_loop_failed:RuntimeError", svc.redacted_status()["detail"])
+
+        svc.stop()
+        transport._lark = self._fake_lark_sdk(
+            type("_IdleWS", (), {
+                "__init__": lambda self, *a, **k: None,
+                "start": lambda self: None,
+                "stop": lambda self: None,
+            })
+        )
+        ok, reason = svc.start()
+        self.assertTrue(ok, reason)
+        self.assertEqual(svc.redacted_status()["state"], "running")
+        self.assertNotIn("ws_loop_failed", svc.redacted_status()["detail"])
+        threading.Event().wait(0.05)
+        self.assertEqual(svc.redacted_status()["state"], "running")
+        svc.stop()
+
+    def test_stop_start_while_old_thread_alive_creates_isolated_generation(self) -> None:
+        cfg = FeishuBotConfig(enabled=True, app_id="cli_r2", app_secret="sec_r2", allowed_open_ids=("ou_1",))
+        ev_old_entered = threading.Event()
+        ev_old_release = threading.Event()
+        ev_new_entered = threading.Event()
+        ev_new_release = threading.Event()
+        instances: list[object] = []
+
+        class _OldWS:
+            def __init__(self, *a, **k) -> None:
+                instances.append(self)
+            def start(self) -> None:
+                if len(instances) == 1:
+                    ev_old_entered.set()
+                    ev_old_release.wait(timeout=3.0)
+                    raise RuntimeError("stale_old_thread_error")
+                ev_new_entered.set()
+                ev_new_release.wait(timeout=3.0)
+                raise ValueError("new_generation_crash")
+            def stop(self) -> None:
+                pass
+
+        transport = LarkOapiTransport(cfg.app_id, cfg.app_secret, importer=lambda name: self._fake_lark_sdk(_OldWS))
+        svc = FeishuBotService(cfg, transport=transport)
+        self.assertTrue(svc.start()[0])
+        self.assertTrue(ev_old_entered.wait(timeout=2.0))
+        old_thread = transport._ws_thread
+        old_ws_client = transport._ws_client
+
+        svc.stop()
+        self.assertTrue(old_thread.is_alive())
+        ok, reason = svc.start()
+        self.assertTrue(ok)
+        self.assertEqual(reason, "started")
+        self.assertIsNot(transport._ws_thread, old_thread)
+        self.assertIsNot(transport._ws_client, old_ws_client)
+        self.assertTrue(ev_new_entered.wait(timeout=2.0))
+
+        ev_old_release.set()
+        old_thread.join(timeout=2.0)
+        self.assertFalse(old_thread.is_alive())
+        threading.Event().wait(0.05)
+        self.assertEqual(svc.redacted_status()["state"], "running")
+        self.assertNotIn("ws_loop_failed", svc.redacted_status()["detail"])
+
+        ev_new_release.set()
+        for _ in range(100):
+            if svc.redacted_status()["state"] == "failed":
+                break
+            threading.Event().wait(0.02)
+        status = svc.redacted_status()
+        self.assertEqual(status["state"], "failed")
+        self.assertIn("ws_loop_failed:ValueError", status["detail"])
+
+    def test_dispatch_prompt_allows_code_identifiers_and_rejects_real_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = TeamUpStore(Path(td) / "teamup.sqlite3")
+            project = store.create_project(name="CodePrompt", workspace_path=str(Path(td) / "repo"))
+            pid = project["project_id"]
+            svc = FeishuBotService(
+                FeishuBotConfig(
+                    enabled=True, app_id="cli_cp", app_secret="sec",
+                    allowed_open_ids=("ou_1",), rate_limit_per_min=60,
+                ),
+                transport=_FakeTransport(),
+                callbacks=build_feishu_callbacks(store),
+            )
+            self.assertTrue(svc.start()[0])
+
+            allowed = (
+                "def f(token=None):",
+                "bypass=True",
+                "session=db.session()",
+                "pass: true",
+            )
+            proj_ids = [
+                store.create_project(name=f"CodePrompt-{i}", workspace_path=str(Path(td) / f"repo-{i}"))["project_id"]
+                for i in range(len(allowed))
+            ]
+            for idx, prompt in enumerate(allowed):
+                res = svc.handle_inbound_message({
+                    "message_id": f"om_code_{idx}", "open_id": "ou_1", "text": f"/dispatch {proj_ids[idx]} {prompt}",
+                })
+                self.assertTrue(res["ok"], (prompt, res))
+
+            for idx, bad in enumerate((
+                "请使用 sk-1234567890abcdef 作为密钥",
+                "api_key=mysecretvalue123 不要外泄",
+                "token=tok_live_123456789",
+            )):
+                res_bad = svc.handle_inbound_message({
+                    "message_id": f"om_sec_{idx}", "open_id": "ou_1", "text": f"/dispatch {pid} {bad}",
+                })
+                self.assertFalse(res_bad["ok"], (bad, res_bad))
+                self.assertEqual(res_bad["reason"], "secret_detected")
+            self.assertEqual(len(store.list_runs()), len(allowed))
+
+
 if __name__ == "__main__":
     unittest.main()
