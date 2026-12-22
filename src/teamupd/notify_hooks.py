@@ -8,15 +8,21 @@ import os
 from pathlib import Path
 import queue
 import re
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable
+import urllib.error
 from urllib.parse import urlsplit
 import urllib.request
+import uuid
 
 from trisession.readable_diff import redact_secrets_only
+
+from .env_sync import windows_no_window_kwargs
 
 
 TERMINAL_NOTIFY_STATUSES = frozenset((
@@ -32,8 +38,13 @@ DEFAULT_NOTIFY_STATUSES = (
     "review_blocked",
     "failed",
 )
+_RETRYABLE_NOTIFY_STATUSES = frozenset((
+    "ready_to_accept",
+    "review_blocked",
+    "failed",
+))
 
-_BRIDGE_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_BRIDGE_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ALLOWED_NOTIFY_KEYS = frozenset((
     "webhookUrl",
     "webhook_url",
@@ -46,12 +57,67 @@ _TERMINAL_TRIGGER_KINDS = frozenset((
     "review_blocked",
     "workbench_sync",
     "approval_decided",
+    "artifact_accepted",
     "run_completed",
     "run_failed",
     "run_cancelled",
     "task_terminal",
     "final_approval",
 ))
+_ADMIN_WORKBENCH_ACTIONS = frozenset((
+    "rename",
+    "archive",
+    "unarchive",
+    "delete",
+    "move",
+))
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NUMERIC_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
+_HANDOFF_MAX_CHARS = 4000
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler that blocks 301/302/303/307/308 redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"redirect_blocked:{code}",
+            headers,
+            fp,
+        )
+
+
+def _is_global_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
+        return False
+    return bool(ip_obj.is_global) and not (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _is_alternate_ip_literal(host: str) -> bool:
+    if not host:
+        return False
+    if _NUMERIC_LABEL_RE.fullmatch(host):
+        return True
+    parts = host.split(".")
+    if len(parts) >= 2 and all(_NUMERIC_LABEL_RE.fullmatch(p) for p in parts):
+        # Reject octal/hex/shortened dotted IP forms (e.g. 0177.0.0.1, 0x7f.0.0.1, 127.1)
+        if len(parts) != 4:
+            return True
+        for p in parts:
+            if p.lower().startswith("0x") or (len(p) > 1 and p.startswith("0")):
+                return True
+    return False
 
 
 def _validate_webhook_url(raw_url: Any) -> str:
@@ -69,24 +135,59 @@ def _validate_webhook_url(raw_url: Any) -> str:
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError("invalid_notify_webhook_userinfo")
     try:
-        _ = parsed.port
+        port = parsed.port
     except ValueError as exc:
         raise ValueError("invalid_notify_webhook_port") from exc
-    host = (parsed.hostname or "").strip().lower()
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("invalid_notify_webhook_port")
+    raw_host = (parsed.hostname or "").strip().lower()
+    host = raw_host.rstrip(".")
     if not host:
         raise ValueError("invalid_notify_webhook_host")
-    if host in ("0.0.0.0", "::", "169.254.169.254"):
+    if _is_alternate_ip_literal(host):
         raise ValueError("invalid_notify_webhook_ssrf")
     try:
         ip_obj = ipaddress.ip_address(host)
     except ValueError:
         ip_obj = None
-    if ip_obj is not None:
-        if ip_obj.is_unspecified or ip_obj.is_link_local or ip_obj.is_multicast:
-            raise ValueError("invalid_notify_webhook_ssrf")
-    if scheme == "http" and host not in _LOOPBACK_HOSTS:
-        raise ValueError("invalid_notify_webhook_http_non_loopback")
+
+    if scheme == "http":
+        if host not in _LOOPBACK_HOSTS:
+            raise ValueError("invalid_notify_webhook_http_non_loopback")
+        return url
+
+    # https://
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ValueError("invalid_notify_webhook_ssrf")
+    if ip_obj is not None and not _is_global_public_ip(ip_obj):
+        raise ValueError("invalid_notify_webhook_ssrf")
     return url
+
+
+def _assert_safe_resolved_host(url: str) -> None:
+    """Resolve destination hostname at send time and enforce global-public IP check."""
+    clean_url = _validate_webhook_url(url)
+    parsed = urlsplit(clean_url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    if scheme == "http" and host in _LOOPBACK_HOSTS:
+        return
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError("invalid_notify_webhook_dns") from exc
+    if not infos:
+        raise ValueError("invalid_notify_webhook_dns")
+    for info in infos:
+        sockaddr = info[4]
+        addr_str = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(addr_str)
+        except ValueError as exc:
+            raise ValueError("invalid_notify_webhook_ssrf") from exc
+        if not _is_global_public_ip(ip_obj):
+            raise ValueError("invalid_notify_webhook_ssrf")
 
 
 def validate_notify_config(raw: Any) -> dict[str, Any]:
@@ -147,7 +248,7 @@ def validate_notify_config(raw: Any) -> dict[str, Any]:
 
 def _is_feishu_webhook(url: str) -> bool:
     parsed = urlsplit(url)
-    host = (parsed.hostname or "").strip().lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     path = parsed.path or ""
     is_feishu_host = (
         host == "feishu.cn"
@@ -176,6 +277,7 @@ def _format_webhook_body(url: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _default_http_post(url: str, body: dict[str, Any]) -> None:
+    _assert_safe_resolved_host(url)
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -183,25 +285,79 @@ def _default_http_post(url: str, body: dict[str, Any]) -> None:
         headers={"Content-Type": "application/json; charset=utf-8"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10.0) as resp:
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    with opener.open(req, timeout=10.0) as resp:
         resp.read(256)
 
 
-def _default_bridge_sender(alias: str, payload: dict[str, Any]) -> None:
+def _build_handoff_markdown(payload: dict[str, Any]) -> str:
+    task_ref = redact_secrets_only(str(payload.get("taskRef") or ""))
+    project_id = redact_secrets_only(str(payload.get("projectId") or ""))
+    status = redact_secrets_only(str(payload.get("status") or ""))
+    title = redact_secrets_only(str(payload.get("title") or ""))
+    summary = redact_secrets_only(str(payload.get("summary") or ""))
+    ts = redact_secrets_only(str(payload.get("ts") or ""))
+    lines = [
+        f"# Team Up Terminal Notification: {task_ref}",
+        "",
+        f"- **Task**: `{task_ref}`",
+        f"- **Project**: `{project_id}`",
+        f"- **Status**: `{status}`",
+        f"- **Timestamp**: `{ts}`",
+    ]
+    if title:
+        lines.append(f"- **Title**: {title}")
+    if summary:
+        lines.extend(["", "## Summary", "", summary])
+    return "\n".join(lines)[:_HANDOFF_MAX_CHARS] + "\n"
+
+
+def _default_bridge_sender(
+    alias: str,
+    payload: dict[str, Any],
+    *,
+    data_root: Path | None = None,
+) -> None:
     raw_script = str(os.environ.get("TEAMUP_PEER_BRIDGE_SCRIPT") or "").strip()
     if not raw_script:
         return
     script_path = Path(raw_script).expanduser()
     if script_path.suffix.lower() != ".py" or not script_path.is_file():
         return
-    msg = json.dumps(payload, ensure_ascii=False)
+    delivery_id = f"notify-{uuid.uuid4().hex[:16]}"
+    handoff_dir = (
+        Path(data_root) / "notify-handoffs"
+        if data_root is not None
+        else Path(tempfile.gettempdir()) / "teamup-notify-handoffs"
+    )
+    handoff_dir.mkdir(parents=True, exist_ok=True)
+    handoff_path = handoff_dir / f"{delivery_id}.md"
+    handoff_path.write_text(_build_handoff_markdown(payload), encoding="utf-8")
+    msg = redact_secrets_only(json.dumps(payload, ensure_ascii=False))
     subprocess.run(
-        [sys.executable, "-B", str(script_path), "send-to-ag", "--to", alias, "--message", msg],
+        [
+            sys.executable,
+            "-B",
+            str(script_path),
+            "send-to-ag",
+            "--target",
+            alias,
+            "--delivery-id",
+            delivery_id,
+            "--message",
+            msg,
+            "--handoff",
+            str(handoff_path),
+            "--mode",
+            "NO_REPLY",
+        ],
         shell=False,
-        timeout=10.0,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        timeout=10.0,
         check=False,
+        **windows_no_window_kwargs(),
     )
 
 
@@ -214,11 +370,20 @@ class TerminalNotifyService:
         *,
         http_post: Callable[[str, dict[str, Any]], Any] | None = None,
         bridge_sender: Callable[[str, dict[str, Any]], Any] | None = None,
+        data_root: Path | str | None = None,
         enabled: bool = True,
     ) -> None:
         self.store = store
+        self._data_root = Path(data_root) if data_root is not None else None
         self._http_post = http_post or _default_http_post
-        self._bridge_sender = bridge_sender or _default_bridge_sender
+        if bridge_sender is not None:
+            self._bridge_sender = bridge_sender
+        else:
+            self._bridge_sender = lambda alias, payload: _default_bridge_sender(
+                alias,
+                payload,
+                data_root=self._data_root,
+            )
         self.enabled = bool(enabled)
         self._queue: queue.Queue[tuple[dict[str, Any], dict[str, Any]] | None] = queue.Queue(maxsize=64)
         self._cond = threading.Condition()
@@ -231,6 +396,14 @@ class TerminalNotifyService:
         )
         self._worker.start()
 
+    def _release_slot(self, task_ref: str, dedup_key: str) -> None:
+        release_fn = getattr(self.store, "release_terminal_notify_slot", None)
+        if callable(release_fn):
+            try:
+                release_fn(task_ref, dedup_key)
+            except Exception:
+                pass
+
     def _resolve_status_and_detail(
         self,
         ev: dict[str, Any],
@@ -240,6 +413,11 @@ class TerminalNotifyService:
         if kind not in _TERMINAL_TRIGGER_KINDS:
             return None, None
         meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
+        explicit_meta_status = str(meta.get("status") or "").strip().lower()
+        if kind == "workbench_sync":
+            action = str(meta.get("action") or "").strip().lower()
+            if action in _ADMIN_WORKBENCH_ACTIONS and explicit_meta_status not in TERMINAL_NOTIFY_STATUSES:
+                return None, None
         detail: dict[str, Any] | None = None
         get_detail = getattr(self.store, "get_run_detail", None)
         if callable(get_detail):
@@ -251,6 +429,8 @@ class TerminalNotifyService:
                 detail = None
         if kind == "review_blocked":
             return "review_blocked", detail
+        if kind == "artifact_accepted":
+            return "accepted", detail
         for cand in (
             (detail or {}).get("status"),
             meta.get("status"),
@@ -307,6 +487,9 @@ class TerminalNotifyService:
     def handle_event(self, ev: dict[str, Any]) -> None:
         if not self.enabled or not isinstance(ev, dict):
             return
+        with self._cond:
+            if self._stopped:
+                return
         task_ref = str(ev.get("taskId") or ev.get("taskRef") or "").strip()
         if not task_ref or task_ref == "TASK-00000000":
             return
@@ -316,11 +499,24 @@ class TerminalNotifyService:
         cfg = self._resolve_notify_config(task_ref)
         if not cfg or status not in (cfg.get("events") or ()):
             return
+
+        meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
+        raw_iv = (detail or {}).get("issueVersion")
+        if raw_iv is None:
+            raw_iv = meta.get("issueVersion")
+        try:
+            issue_version = max(1, int(raw_iv if raw_iv is not None else 1))
+        except (TypeError, ValueError):
+            issue_version = 1
+        dedup_key = f"{status}:v{issue_version}" if status in _RETRYABLE_NOTIFY_STATUSES else status
+
         claim_fn = getattr(self.store, "claim_terminal_notify_slot", None)
+        claimed = False
         if callable(claim_fn):
             try:
-                if not claim_fn(task_ref, status):
+                if not claim_fn(task_ref, dedup_key):
                     return
+                claimed = True
             except Exception:
                 return
 
@@ -340,10 +536,14 @@ class TerminalNotifyService:
         }
         with self._cond:
             if self._stopped:
+                if claimed:
+                    self._release_slot(task_ref, dedup_key)
                 return
             try:
                 self._queue.put_nowait((cfg, payload))
             except queue.Full:
+                if claimed:
+                    self._release_slot(task_ref, dedup_key)
                 return
             self._pending += 1
 
@@ -364,8 +564,17 @@ class TerminalNotifyService:
 
     def _run_loop(self) -> None:
         while True:
-            item = self._queue.get()
+            try:
+                item = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                with self._cond:
+                    if self._stopped:
+                        self._cond.notify_all()
+                        return
+                continue
             if item is None:
+                with self._cond:
+                    self._cond.notify_all()
                 return
             cfg, payload = item
             try:
@@ -375,13 +584,15 @@ class TerminalNotifyService:
             finally:
                 with self._cond:
                     self._pending = max(0, self._pending - 1)
-                    if self._pending == 0:
+                    if self._pending == 0 or self._stopped:
                         self._cond.notify_all()
 
     def flush(self, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout))
         with self._cond:
             while self._pending > 0:
+                if self._stopped and not self._worker.is_alive():
+                    return False
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
@@ -393,9 +604,12 @@ class TerminalNotifyService:
             if self._stopped:
                 return
             self._stopped = True
+            self._cond.notify_all()
         try:
             self._queue.put_nowait(None)
         except queue.Full:
             pass
         if self._worker.is_alive():
             self._worker.join(timeout=max(0.0, float(timeout)))
+        with self._cond:
+            self._cond.notify_all()

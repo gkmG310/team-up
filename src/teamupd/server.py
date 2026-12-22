@@ -2773,6 +2773,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 effective_spec["taskKind"] = eff_kind
 
             raw_notify = body.get("notify") if ("notify" in body and body.get("notify") is not None) else spec.get("notify")
+            effective_spec.pop("notify", None)
             try:
                 notify_cfg = validate_notify_config(raw_notify)
             except ValueError as exc:
@@ -2785,30 +2786,43 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             preflight_fn = getattr(_mcp_bridge_mod, "preflight_remote_card", None)
             if callable(preflight_fn) and proj.get("workspace_path"):
                 ws_repo_path = Path(proj["workspace_path"])
-                for c_item in cards:
-                    if not isinstance(c_item, dict):
-                        continue
-                    c_roles = [
-                        str(r).strip().lower()
-                        for r in (c_item.get("eligibleRoles") or [])
-                        if str(r).strip()
-                    ]
-                    if "geminiweb" not in c_roles:
-                        continue
-                    pf_res = preflight_fn(c_item, repo_path=ws_repo_path, verify_checker=None)
-                    if not isinstance(pf_res, dict):
-                        continue
-                    c_warns = pf_res.get("warnings") or []
-                    c_blocks = pf_res.get("blockers") or []
-                    if isinstance(c_warns, list):
-                        preflight_warnings.extend(c_warns)
-                    if isinstance(c_blocks, list):
-                        preflight_blockers.extend(c_blocks)
-                        if c_roles == ["geminiweb"]:
-                            for b_item in c_blocks:
-                                b_code = b_item.get("code") if isinstance(b_item, dict) else str(b_item or "")
-                                if b_code in ("ambiguous_redaction_denied", "sensitive_path_denied"):
-                                    hard_preflight_blockers.append(b_item)
+                if ws_repo_path.is_dir():
+                    for c_item in cards:
+                        if not isinstance(c_item, dict):
+                            continue
+                        c_roles = [
+                            str(r).strip().lower()
+                            for r in (c_item.get("eligibleRoles") or [])
+                            if str(r).strip()
+                        ]
+                        if "geminiweb" not in c_roles:
+                            continue
+                        raw_paths = (
+                            list(c_item.get("paths") or [])
+                            if isinstance(c_item.get("paths"), (list, tuple))
+                            else []
+                        )
+                        raw_verify_cmds = c_item.get("verifyCommands") or []
+                        pf_res = preflight_fn(
+                            ws_repo_path,
+                            role="geminiweb",
+                            paths=raw_paths,
+                            verify_commands=raw_verify_cmds,
+                            verify_checker=None,
+                        )
+                        if not isinstance(pf_res, dict):
+                            continue
+                        c_warns = pf_res.get("warnings") or []
+                        c_blocks = pf_res.get("blockers") or []
+                        if isinstance(c_warns, list):
+                            preflight_warnings.extend(c_warns)
+                        if isinstance(c_blocks, list):
+                            preflight_blockers.extend(c_blocks)
+                            if set(c_roles) == {"geminiweb"}:
+                                for b_item in c_blocks:
+                                    b_code = b_item.get("code") if isinstance(b_item, dict) else str(b_item or "")
+                                    if b_code in ("ambiguous_redaction_denied", "sensitive_path_denied"):
+                                        hard_preflight_blockers.append(b_item)
 
             dispatch_warnings = _detect_readonly_code_mismatch_warnings(cli_artifact_type, title, scope, cards)
             if body.get("dryRun"):
@@ -2867,9 +2881,8 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 effort_overrides=top_efforts if isinstance(top_efforts, dict) else None,
                 discussion_ids=cli_disc_ids,
                 expected_discussion_seq=cli_disc_seq,
+                notify_config=notify_cfg,
             )
-            if notify_cfg:
-                self.app.store.set_run_notify_config(detail["taskRef"], notify_cfg)
             self.app.scheduler.wake()
             committed_payload: dict[str, Any] = {
                 "ok": True,

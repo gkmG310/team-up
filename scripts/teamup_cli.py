@@ -1008,7 +1008,11 @@ def wait_task(args, wb):
             }.get(phase))
             if terminal not in _DRAFT_FAILURES | {"accepted", "cancelled", "failed"}:
                 terminal = None
-            approved = bool(re.fullmatch(r"TASK-[0-9A-F]{8}", pref)) and (start == "committed" or args.task.startswith("TASK-"))
+            approved = (
+                bool(re.fullmatch(r"TASK-[0-9A-F]{8}", pref))
+                and start not in ("pending", "pending_approval", "queued")
+                and (start == "committed" or args.task.startswith("TASK-"))
+            )
             collect_ready = task.get("collectReady") is True
             last_state = terminal or ("collect_ready" if collect_ready else start or ("committed" if approved else "unknown"))
             if args.until == "terminal" and terminal:
@@ -1070,6 +1074,20 @@ def quota_summary(pools):
             for pool_id, entry in (pools.get("pools") or {}).items()
         },
     }
+
+
+def _write_json_line(payload_obj, wb=None):
+    text = json.dumps(payload_obj, ensure_ascii=False, allow_nan=False)
+    token = getattr(wb, "token", None) if wb is not None else None
+    if isinstance(token, str) and token:
+        text = text.replace(token, "[redacted]")
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(text.encode("utf-8") + b"\n")
+        buf.flush()
+    else:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
 
 
 def run(args, wb):
@@ -1392,8 +1410,11 @@ def run(args, wb):
             return {"ok": False, "code": exc.code, "error": exc.error, "requestId": data["requestId"],
                     "idempotencyKey": key, **exc.details}
         if getattr(args, "wait", False) and dispatch_out.get("ok") is True:
-            print(json.dumps(dispatch_out, ensure_ascii=False), flush=True)
-            target = dispatch_out.get("taskRef") or dispatch_out.get("requestId")
+            _write_json_line(dispatch_out, wb)
+            if dispatch_out.get("state") in ("pending", "pending_approval"):
+                target = dispatch_out.get("requestId") or dispatch_out.get("taskRef")
+            else:
+                target = dispatch_out.get("taskRef") or dispatch_out.get("requestId")
             wait_ns = argparse.Namespace(
                 task=target,
                 request_id=None,

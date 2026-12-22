@@ -341,6 +341,7 @@ def run_daemon(
     scheduler: DispatchScheduler | None = None
     httpd: TeamUpHTTPServer | None = None
     sound_notifier: SystemSoundNotifier | None = None
+    terminal_notifier: TerminalNotifyService | None = None
     app: TeamUpApp | None = None
     keep_awake: Any | None = None
     sighup_pipe: tuple[int, int, threading.Thread] | None = None
@@ -494,7 +495,7 @@ def run_daemon(
                 print(f"[teamupd] feishu bot init skipped: {exc}", file=sys.stderr)
                 feishu_bot = None
 
-        terminal_notifier = None if sandbox_mode else TerminalNotifyService(store=store)
+        terminal_notifier = None if sandbox_mode else TerminalNotifyService(store=store, data_root=data_root)
 
         app = TeamUpApp(
             store=store,
@@ -571,13 +572,13 @@ def run_daemon(
                     app.feishu_bot.stop()
                 except Exception:
                     pass
-            if getattr(app, "terminal_notifier", None) is not None:
-                try:
-                    app.terminal_notifier.stop()
-                except Exception:
-                    pass
         if scheduler is not None:
             scheduler.stop()
+        if terminal_notifier is not None:
+            try:
+                terminal_notifier.stop()
+            except Exception:
+                pass
         if httpd is not None:
             httpd.server_close()
         if sound_notifier is not None:

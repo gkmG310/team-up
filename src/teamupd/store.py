@@ -792,6 +792,17 @@ class TeamUpStore(StoreTelemetryMixin):
             )
             return bool(cur.rowcount == 1)
 
+    def release_terminal_notify_slot(self, task_ref: str, status_key: str) -> None:
+        ref = str(task_ref or "").strip()
+        st = str(status_key or "").strip().lower()
+        if not ref or not st:
+            return
+        with self._tx() as (conn, _):
+            conn.execute(
+                "DELETE FROM terminal_notify_dedup WHERE task_ref = ? AND status = ?",
+                (ref, st),
+            )
+
     # ── Discussion State Persistence (leadDiscuss / lock enforcement) ─────────
 
     def begin_discussion_ingress(
@@ -1688,6 +1699,7 @@ class TeamUpStore(StoreTelemetryMixin):
         blueprint_ref: dict[str, Any] | None = None,
         artifact_type: str | None = None,
         artifact_spec: dict[str, Any] | None = None,
+        notify_config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         raw_atype = artifact_type if artifact_type is not None else (
             spec.get("artifactType") if isinstance(spec, dict) else "code"
@@ -1806,13 +1818,14 @@ class TeamUpStore(StoreTelemetryMixin):
             conn.execute(
                 "INSERT INTO runs(run_id, task_ref, request_id, project_id, title, scope, lead_role, base_commit, "
                 "approval_mode, allow_partial, status, archived, deleted, spec_json, artifact_type, artifact_spec_json, "
-                "acceptance_evidence_json, issue_version, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, '{}', 1, ?, ?)",
+                "acceptance_evidence_json, issue_version, notify_config_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, '{}', 1, ?, ?, ?)",
                 (
                     run_id, task_ref, req_id, project_id, str(title or task_ref).strip()[:160],
                     str(scope or "").strip(), str(lead_role or "codex").strip().lower(),
                     str(base_commit or "").strip(), policy, 1 if allow_partial else 0,
-                    initial_status, _json_dumps(spec or {}), eff_artifact_type, _json_dumps(eff_artifact_spec), now, now,
+                    initial_status, _json_dumps(spec or {}), eff_artifact_type, _json_dumps(eff_artifact_spec),
+                    _json_dumps(dict(notify_config or {})), now, now,
                 ),
             )
             for c in norm_cards:
