@@ -25,6 +25,7 @@ from teamupd.runtime import (
     LocalWorktreeRuntime,
     WorktreeHandle,
     classify_out_of_scope_path,
+    fingerprint_worktree_path,
     format_scope_mismatch_summary,
     is_line_ending_only_diff,
     update_stage_tracking_post_verify,
@@ -543,6 +544,72 @@ class TestStructuredScopeMismatchDiagnostics(unittest.TestCase):
             pre2 = update_stage_tracking_pre_verify(wt, {"ok.py", "generated.log"}, first_seen, post_fps)
             self.assertEqual(pre2, {"ok.py", "generated.log"})
             self.assertEqual(first_seen["generated.log"], "worker")
+
+    def test_p2_6_reverted_worker_file_recreated_by_verify_is_tagged_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wt = Path(td)
+            (wt / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            (wt / "foo.txt").write_text("worker draft\n", encoding="utf-8")
+
+            first_seen: dict[str, str] = {}
+            post_fps: dict[str, str] = {}
+
+            # Round 0: worker modifies ok.py and foo.txt.
+            pre0 = update_stage_tracking_pre_verify(wt, {"ok.py", "foo.txt"}, first_seen, post_fps)
+            self.assertEqual(pre0, {"ok.py", "foo.txt"})
+            self.assertEqual(first_seen["foo.txt"], "worker")
+            update_stage_tracking_post_verify(wt, {"ok.py", "foo.txt"}, {"ok.py", "foo.txt"}, first_seen, post_fps)
+
+            # Round 1 self-repair: worker reverts foo.txt so it is no longer in pre_set.
+            (wt / "foo.txt").unlink()
+            pre1 = update_stage_tracking_pre_verify(wt, {"ok.py"}, first_seen, post_fps)
+            self.assertEqual(pre1, {"ok.py"})
+            self.assertNotIn("foo.txt", first_seen)
+            self.assertNotIn("foo.txt", post_fps)
+
+            # Round 1 verify recreates foo.txt -> must be attributed to verify, not stale worker.
+            (wt / "foo.txt").write_text("recreated by verify\n", encoding="utf-8")
+            update_stage_tracking_post_verify(wt, {"ok.py"}, {"ok.py", "foo.txt"}, first_seen, post_fps)
+            self.assertEqual(first_seen["foo.txt"], "verify")
+            self.assertIn("foo.txt", post_fps)
+
+    def test_p2_6_fingerprint_worktree_path_blocks_parent_symlink_without_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as td_wt, tempfile.TemporaryDirectory() as td_out:
+            wt = Path(td_wt)
+            out_dir = Path(td_out)
+            outside_file = out_dir / "secret.txt"
+            outside_file.write_text("outside-secret-content\n", encoding="utf-8")
+            (wt / "sub").mkdir(parents=True, exist_ok=True)
+            (wt / "sub" / "plain.txt").write_text("hello\n", encoding="utf-8")
+
+            # Always-run guard: when _has_link_or_reparse_in_tree flags an ancestor symlink/reparse point,
+            # fingerprint_worktree_path must return without calling read_bytes() or lstat() on the leaf.
+            read_calls: list[Path] = []
+            orig_read_bytes = Path.read_bytes
+
+            def _spy_read_bytes(self_path: Path) -> bytes:
+                read_calls.append(self_path)
+                return orig_read_bytes(self_path)
+
+            with (
+                patch("teamupd.runtime._has_link_or_reparse_in_tree", return_value=True),
+                patch.object(Path, "read_bytes", _spy_read_bytes),
+            ):
+                fp_val = fingerprint_worktree_path(wt, "sub/plain.txt")
+                self.assertEqual(fp_val, "symlink:ancestor")
+                self.assertEqual(read_calls, [])
+
+            # When OS permits directory symlinks, verify a real parent symlink is blocked without reading outside_file.
+            link_dir = wt / "linked_dir"
+            try:
+                os.symlink(str(out_dir), str(link_dir), target_is_directory=True)
+            except (OSError, NotImplementedError):
+                return
+            read_calls.clear()
+            with patch.object(Path, "read_bytes", _spy_read_bytes):
+                fp_real = fingerprint_worktree_path(wt, "linked_dir/secret.txt")
+                self.assertEqual(fp_real, "symlink:ancestor")
+                self.assertEqual(read_calls, [])
 
     def test_p2_8_non_timeout_outcomes_reset_consecutive_timeout_streak(self) -> None:
         reset_reviewer_cooldowns()

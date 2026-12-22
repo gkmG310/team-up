@@ -85,6 +85,9 @@ class _StubRuntime:
     def resolve_head_commit(self, repo_path: Path) -> str:
         return "a" * 40
 
+    def is_isolated_verify_ready(self, commands=None) -> tuple[bool, str]:
+        return True, ""
+
 
 class _StubScheduler:
     def __init__(self) -> None:
@@ -625,6 +628,10 @@ class TestStoreNotifyAndService(unittest.TestCase):
             approval_mode="auto",
         )
 
+    def _set_run_status(self, tref: str, status: str) -> None:
+        with self.store._tx() as (conn, _):
+            conn.execute("UPDATE runs SET status = ? WHERE task_ref = ?", (status, tref))
+
     def test_store_notify_config_and_dedup_idempotency_and_release(self) -> None:
         detail = self._create_consult_run()
         tref = detail["taskRef"]
@@ -641,6 +648,7 @@ class TestStoreNotifyAndService(unittest.TestCase):
     def test_service_generic_webhook_bridge_and_dedup(self) -> None:
         detail = self._create_consult_run(title="Release check")
         tref = detail["taskRef"]
+        self._set_run_status(tref, "ready_to_accept")
         self.store.set_run_notify_config(tref, validate_notify_config({
             "webhookUrl": "https://hooks.example.com/notify",
             "bridgeAlias": "ag-main",
@@ -682,6 +690,7 @@ class TestStoreNotifyAndService(unittest.TestCase):
     def test_service_feishu_webhook_format_and_review_blocked(self) -> None:
         detail = self._create_consult_run(title="Review gate")
         tref = detail["taskRef"]
+        self._set_run_status(tref, "ready_to_accept")
         feishu_url = "https://open.feishu.cn/open-apis/bot/v2/hook/abc123"
         self.store.set_run_notify_config(tref, validate_notify_config({"webhookUrl": feishu_url}))
         http_calls: list[tuple[str, dict]] = []
@@ -738,6 +747,7 @@ class TestStoreNotifyAndService(unittest.TestCase):
             self.assertEqual(len(http_calls), 0)
 
             # artifact_accepted triggers 'accepted'
+            self._set_run_status(tref, "accepted")
             svc.handle_event({
                 "kind": "artifact_accepted",
                 "projectId": "proj-default",
@@ -755,6 +765,7 @@ class TestStoreNotifyAndService(unittest.TestCase):
     def test_service_rework_issue_version_renotifies(self) -> None:
         detail = self._create_consult_run(title="Rework task")
         tref = detail["taskRef"]
+        self._set_run_status(tref, "ready_to_accept")
         self.store.set_run_notify_config(tref, validate_notify_config({
             "webhookUrl": "http://127.0.0.1:9999/hook",
         }))
@@ -795,6 +806,7 @@ class TestStoreNotifyAndService(unittest.TestCase):
     def test_service_queue_full_releases_slot_and_stop_under_full_queue(self) -> None:
         detail = self._create_consult_run(title="Queue full task")
         tref = detail["taskRef"]
+        self._set_run_status(tref, "ready_to_accept")
         self.store.set_run_notify_config(tref, validate_notify_config({
             "webhookUrl": "http://127.0.0.1:9999/hook",
         }))
@@ -873,6 +885,7 @@ class TestStoreNotifyAndService(unittest.TestCase):
             self.assertTrue(svc.flush(timeout=2.0))
             self.assertEqual(len(http_calls), 0)
 
+            self._set_run_status(tref, "accepted")
             t0 = time.monotonic()
             svc.handle_event({
                 "kind": "approval_decided",
@@ -972,6 +985,8 @@ class TestNotifyServerCliHardening(unittest.TestCase):
                 approval_mode="auto",
             )
             tref = detail["taskRef"]
+            with store._tx() as (conn, _):
+                conn.execute("UPDATE runs SET status = 'ready_to_accept' WHERE task_ref = ?", (tref,))
             store.set_run_notify_config(tref, validate_notify_config({
                 "webhookUrl": "http://127.0.0.1:9999/hook",
             }))
@@ -1004,6 +1019,8 @@ class TestNotifyServerCliHardening(unittest.TestCase):
                 # 'accepted' must still be claimed; 'ready_to_accept' can fire again
                 self.assertFalse(store.claim_terminal_notify_slot(tref, "accepted"))
 
+                with store._tx() as (conn, _):
+                    conn.execute("UPDATE runs SET status = 'ready_to_accept' WHERE run_id = ?", (detail["runId"],))
                 svc.handle_event({**ev, "text": "round 2 after retry_card"})
                 self.assertTrue(svc.flush(timeout=5.0))
                 self.assertEqual(len(http_calls), 2)
@@ -1018,6 +1035,8 @@ class TestNotifyServerCliHardening(unittest.TestCase):
                 )
                 self.assertFalse(store.claim_terminal_notify_slot(tref, "accepted"))
 
+                with store._tx() as (conn, _):
+                    conn.execute("UPDATE runs SET status = 'ready_to_accept' WHERE run_id = ?", (detail["runId"],))
                 svc.handle_event({**ev, "text": "round 3 after rework"})
                 self.assertTrue(svc.flush(timeout=5.0))
                 self.assertEqual(len(http_calls), 3)
@@ -1456,6 +1475,8 @@ class TestCodexR1CliPreflightNotifyFixes(unittest.TestCase):
                 approval_mode="auto",
             )
             tref = detail["taskRef"]
+            with store._tx() as (conn, _):
+                conn.execute("UPDATE runs SET status = 'ready_to_accept' WHERE task_ref = ?", (tref,))
             store.set_run_notify_config(tref, validate_notify_config({
                 "webhookUrl": "http://127.0.0.1:9999/hook",
                 "bridgeAlias": "ag-main",
@@ -1549,6 +1570,8 @@ class TestCodexR1CliPreflightNotifyFixes(unittest.TestCase):
                 approval_mode="auto",
             )
             tref2 = detail2["taskRef"]
+            with store._tx() as (conn, _):
+                conn.execute("UPDATE runs SET status = 'ready_to_accept' WHERE task_ref = ?", (tref2,))
             store.set_run_notify_config(tref2, validate_notify_config({"bridgeAlias": "ag-main"}))
             svc2 = TerminalNotifyService(
                 store,
@@ -1683,6 +1706,207 @@ class TestCodexR1CliPreflightNotifyFixes(unittest.TestCase):
                 self.assertTrue(svc.flush(timeout=5.0))
                 self.assertEqual(len(http_calls), 2)
                 self.assertEqual(http_calls[1][1]["status"], "failed")
+            finally:
+                svc.stop()
+
+    def test_b_p1_2_empty_verify_commands_code_card_blocked_and_check_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            _store, app = self._make_app(root, repo)
+
+            checker_calls: list[list] = []
+
+            def fake_checker(commands=None):
+                checker_calls.append(list(commands or []))
+                return False, "docker daemon unavailable"
+
+            app.mcp_bridge = SimpleNamespace(_check_isolated_verify_ready=fake_checker)
+
+            def post_dispatch(body: dict):
+                h = _InMemoryHandler(app)
+                h._dispatch_post("/api/cli/dispatch", body, is_cli=True)
+                return h.sent_status, h.sent_payload
+
+            empty_body = {
+                "projectId": "proj-repo",
+                "spec": {
+                    "title": "Empty verify geminiweb code card",
+                    "cards": [{
+                        "cardId": "c-empty",
+                        "title": "Edit ok.py",
+                        "summary": "update",
+                        "paths": ["ok.py"],
+                        "eligibleRoles": ["geminiweb"],
+                        "verifyCommands": [],
+                    }],
+                },
+            }
+            with self.assertRaises(StoreError) as ctx:
+                post_dispatch(empty_body)
+            self.assertEqual(ctx.exception.status, 400)
+            self.assertEqual(ctx.exception.code, "remote_preflight_blocked")
+            codes = {b.get("code") for b in ctx.exception.details.get("preflightBlockers", [])}
+            self.assertIn("isolated_verify_unavailable", codes)
+            self.assertEqual(checker_calls, [[]])
+
+            seen_flags: list[bool] = []
+
+            def fake_pf(repo_path, *, role, paths, verify_commands=None, verify_checker=None, check_verify_when_empty=False):
+                seen_flags.append(check_verify_when_empty)
+                return {"ok": True, "warnings": [], "blockers": []}
+
+            with mock.patch("teamupd.mcp_bridge.preflight_remote_card", new=fake_pf):
+                status, _ = post_dispatch({**empty_body, "dryRun": True})
+            self.assertEqual(status, 200)
+            self.assertEqual(seen_flags, [True])
+
+    def test_b_p2_5_multicard_verify_checker_cached_once_per_image_tuple(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            _store, app = self._make_app(root, repo)
+
+            checker_calls: list[list] = []
+
+            def fake_checker(commands=None):
+                checker_calls.append(list(commands or []))
+                return True, ""
+
+            app.mcp_bridge = SimpleNamespace(_check_isolated_verify_ready=fake_checker)
+            cards = [
+                {
+                    "cardId": f"c-{i}",
+                    "title": f"Edit file {i}",
+                    "summary": "update",
+                    "paths": [f"src/file_{i}.py"],
+                    "eligibleRoles": ["geminiweb"],
+                    "verifyCommands": [f"python -m pytest tests/test_{i}.py"],
+                }
+                for i in range(4)
+            ]
+            h = _InMemoryHandler(app)
+            h._dispatch_post("/api/cli/dispatch", {
+                "projectId": "proj-repo",
+                "spec": {"title": "Batch geminiweb cards", "cards": cards},
+            }, is_cli=True)
+            self.assertEqual(h.sent_status, 200)
+            assert h.sent_payload is not None
+            self.assertTrue(h.sent_payload["ok"])
+            self.assertEqual(len(checker_calls), 1)
+
+    def test_b_p2_5_idempotent_replay_short_circuits_before_docker_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            _store, app = self._make_app(root, repo)
+
+            app.mcp_bridge = SimpleNamespace(
+                _check_isolated_verify_ready=lambda commands=None: (True, ""),
+            )
+            body = {
+                "projectId": "proj-repo",
+                "requestId": "start-replay-docker-guard-1",
+                "spec": {
+                    "title": "Replay with docker down",
+                    "cards": [{
+                        "cardId": "c1",
+                        "title": "Edit ok.py",
+                        "summary": "update",
+                        "paths": ["ok.py"],
+                        "eligibleRoles": ["geminiweb"],
+                        "verifyCommands": ["python -m pytest tests/test_a.py"],
+                    }],
+                },
+            }
+
+            def post_dispatch(payload: dict):
+                h = _InMemoryHandler(app)
+                h._dispatch_post("/api/cli/dispatch", payload, is_cli=True)
+                return h.sent_status, h.sent_payload
+
+            status1, payload1 = post_dispatch(body)
+            self.assertEqual(status1, 200)
+            assert payload1 is not None
+
+            def exploding_checker(commands=None):
+                raise AssertionError("Docker probe must not run during idempotent replay")
+
+            app.mcp_bridge = SimpleNamespace(_check_isolated_verify_ready=exploding_checker)
+            status2, payload2 = post_dispatch({**body, "title": "changed title"})
+            self.assertEqual(status2, 200)
+            assert payload2 is not None
+            self.assertTrue(payload2["ok"])
+            self.assertEqual(payload2["taskRef"], payload1["taskRef"])
+            self.assertEqual(payload2["requestId"], body["requestId"])
+
+    def test_b_p2_4_stale_review_blocked_strict_status_guard_with_and_without_epoch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = TeamUpStore(root / "teamup.sqlite3")
+            http_calls: list[dict] = []
+            svc = TerminalNotifyService(
+                store,
+                http_post=lambda u, b: http_calls.append(b),
+                bridge_sender=lambda a, p: None,
+                max_retries=0,
+                retry_delay_sec=0.0,
+            )
+
+            def make_run(tag: str, status: str) -> str:
+                detail = store.create_run(
+                    project_id="proj-default", title=f"Run {tag}", scope="check",
+                    lead_role="codex", base_commit="",
+                    cards=[{"cardId": "card-1", "title": "c", "summary": "s", "paths": [], "eligibleRoles": ["codex"]}],
+                    artifact_type="consult", approval_mode="auto",
+                )
+                tref = detail["taskRef"]
+                with store._tx() as (conn, _):
+                    conn.execute("UPDATE runs SET status = ? WHERE task_ref = ?", (status, tref))
+                store.set_run_notify_config(tref, validate_notify_config({
+                    "webhookUrl": f"https://hooks.example.com/{tag}",
+                    "events": ["review_blocked", "ready_to_accept", "failed", "accepted", "cancelled"],
+                }))
+                return tref
+
+            try:
+                tref_ok = make_run("ok", "ready_to_accept")
+                tref_acc = make_run("acc", "accepted")
+                tref_cxl = make_run("cxl", "cancelled")
+                for tref in (tref_ok, tref_acc, tref_cxl):
+                    svc.handle_event({
+                        "kind": "review_blocked",
+                        "taskRef": tref,
+                        "text": "late review blocked",
+                        "meta": {"status": "review_blocked"},
+                    })
+                self.assertTrue(svc.flush(timeout=5.0))
+                self.assertEqual(len(http_calls), 1)
+                self.assertEqual(http_calls[0]["taskRef"], tref_ok)
+
+                with store._tx() as (conn, _):
+                    n_rows = conn.execute(
+                        "SELECT COUNT(*) AS c FROM terminal_notify_dedup WHERE task_ref IN (?, ?)",
+                        (tref_acc, tref_cxl),
+                    ).fetchone()["c"]
+                self.assertEqual(n_rows, 0)
+
+                # Direct store mapping checks for all guarded statuses.
+                tref_map = make_run("map", "ready_to_accept")
+                self.assertTrue(store.claim_terminal_notify_slot(tref_map, "k1", expected_status="review_blocked"))
+                self.assertFalse(store.claim_terminal_notify_slot(tref_map, "k2", expected_status="failed"))
+                self.assertFalse(store.claim_terminal_notify_slot(tref_map, "k3", expected_status="accepted"))
+                self.assertFalse(store.claim_terminal_notify_slot(tref_map, "k4", expected_status="cancelled"))
+                with store._tx() as (conn, _):
+                    conn.execute("UPDATE runs SET status = 'failed' WHERE task_ref = ?", (tref_map,))
+                self.assertTrue(store.claim_terminal_notify_slot(tref_map, "k5", expected_status="failed"))
+                self.assertFalse(store.claim_terminal_notify_slot(tref_map, "k6", expected_status="ready_to_accept"))
             finally:
                 svc.stop()
 

@@ -415,6 +415,8 @@ _TS_SERVE_LISTENER_RE = re.compile(
     re.IGNORECASE,
 )
 _TS_SERVE_PROXY_RE = re.compile(r"\bproxy\s+(https?://\S+)", re.IGNORECASE)
+_TS_SERVE_HANDLER_RE = re.compile(r"^\s*(?:\|--|\\--)\s+\S+", re.IGNORECASE)
+_TS_SERVE_NON_PROXY_RE = re.compile(r"\b(?:path|text)\s+\S+", re.IGNORECASE)
 
 
 def inspect_tailscale_serve_conflicts(
@@ -440,6 +442,8 @@ def inspect_tailscale_serve_conflicts(
                 "httpsPort": port_val,
                 "funnel": "funnel" in mode_text,
                 "targets": [],
+                "handlers": [],
+                "hasNonProxyHandler": False,
             }
             entries.append(current)
             continue
@@ -447,6 +451,10 @@ def inspect_tailscale_serve_conflicts(
             m_proxy = _TS_SERVE_PROXY_RE.search(raw_line)
             if m_proxy:
                 current["targets"].append(m_proxy.group(1).strip())
+                current["handlers"].append(raw_line.strip())
+            elif _TS_SERVE_HANDLER_RE.match(raw_line) or _TS_SERVE_NON_PROXY_RE.search(raw_line):
+                current["hasNonProxyHandler"] = True
+                current["handlers"].append(raw_line.strip())
 
     expected_targets = {
         f"http://127.0.0.1:{target_port}",
@@ -460,9 +468,12 @@ def inspect_tailscale_serve_conflicts(
         port_val = int(entry["httpsPort"])
         is_funnel = bool(entry["funnel"])
         targets = list(entry["targets"])
+        handlers = list(entry["handlers"])
+        has_non_proxy = bool(entry["hasNonProxyHandler"])
         other_targets = [t for t in targets if t.rstrip("/").lower() not in expected_targets]
-        if is_funnel or other_targets:
+        if is_funnel or other_targets or has_non_proxy:
             occupied_ports.add(port_val)
+            reported_targets = targets if targets else handlers
             if port_val == 443:
                 reason = "funnel_on_443" if is_funnel else "other_backend_on_443"
                 key = (port_val, reason)
@@ -472,7 +483,7 @@ def inspect_tailscale_serve_conflicts(
                         "port": port_val,
                         "host": entry["host"],
                         "funnel": is_funnel,
-                        "targets": targets,
+                        "targets": reported_targets,
                         "reason": reason,
                     })
             elif port_val == https_port:
@@ -484,7 +495,7 @@ def inspect_tailscale_serve_conflicts(
                         "port": port_val,
                         "host": entry["host"],
                         "funnel": is_funnel,
-                        "targets": targets,
+                        "targets": reported_targets,
                         "reason": reason,
                     })
 
@@ -492,14 +503,14 @@ def inspect_tailscale_serve_conflicts(
     for cand in (https_port, DEFAULT_TAILSCALE_HTTPS_PORT, 10000):
         if cand not in candidates:
             candidates.append(cand)
-    recommended_port = next((p for p in candidates if p not in occupied_ports), 10000)
+    recommended_port = next((p for p in candidates if p not in occupied_ports), None)
 
     return {
         "hasConflict": bool(conflicts),
         "conflicts": conflicts,
         "recommendedHttpsPort": recommended_port,
-        "serveCommand": build_tailscale_serve_command(target_port, https_port=recommended_port),
-        "stopCommand": build_tailscale_serve_off_command(https_port=recommended_port),
+        "serveCommand": build_tailscale_serve_command(target_port, https_port=recommended_port) if recommended_port is not None else "",
+        "stopCommand": build_tailscale_serve_off_command(https_port=recommended_port) if recommended_port is not None else "",
     }
 
 

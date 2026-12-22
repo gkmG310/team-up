@@ -628,13 +628,11 @@ def _normalize_event(event: Mapping[str, Any]) -> _FeishuEvent:
         kind = _WORKBENCH_EVENTS.get(status, "")
     task_ref = field("taskRef", "task_ref", "taskId", "task_id", "runId")
     request_id = field("requestId", "request_id", "approvalId")
-    round_fields = (request_id, field("issueVersion"), field("roundSeq"), field("attempt"))
+    round_fields = (request_id, field("issueVersion"), field("roundSeq"), field("attempt"), field("reviewId"))
     round_key = ""
     if any(round_fields):
         round_key = json.dumps(round_fields, ensure_ascii=False)
-    elif kind == "review_blocked" and field("reviewId"):
-        round_key = f"review:{field('reviewId')}"
-    elif kind in ("ready_to_accept", "task_failed"):
+    elif kind in ("ready_to_accept", "task_failed", "review_blocked"):
         # The store emits one event per status transition and retries get a new sequence.
         seq = field("seq", "id")
         if seq:
@@ -977,19 +975,26 @@ class FeishuBotService:
             return False, sanitize_feishu_text(f"执行失败 ({type(exc).__name__}): {exc}", max_len=300)
 
     def _reply_text(self, *, chat_id: str, open_id: str, text: str) -> None:
-        safe = sanitize_feishu_text(text, max_len=600)
-        if not safe:
-            return
-        try:
-            if chat_id:
-                self._transport.send_text(chat_id, safe, receive_id_type="chat_id")
-            elif open_id:
-                self._transport.send_text(open_id, safe, receive_id_type="open_id")
-        except Exception:
-            pass
+        with self._send_lock:
+            with self._lock:
+                if not self._config.enabled or self._state != "running":
+                    return
+            safe = sanitize_feishu_text(text, max_len=600)
+            if not safe:
+                return
+            try:
+                if chat_id:
+                    self._transport.send_text(chat_id, safe, receive_id_type="chat_id")
+                elif open_id:
+                    self._transport.send_text(open_id, safe, receive_id_type="open_id")
+            except Exception:
+                pass
 
     def handle_inbound_message(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Handle an inbound Feishu text message with whitelist, dedup, rate limit, and command routing."""
+        with self._lock:
+            if not self._config.enabled or self._state != "running":
+                return {"ok": False, "accepted": False, "reason": "disabled_or_not_running"}
         if not isinstance(payload, Mapping):
             return {"ok": False, "accepted": False, "reason": "invalid_payload"}
         open_id = str(payload.get("open_id") or payload.get("openId") or "").strip()
@@ -1052,6 +1057,9 @@ class FeishuBotService:
 
     def handle_card_action(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Handle an interactive Feishu card button callback (approve/reject) with idempotency."""
+        with self._lock:
+            if not self._config.enabled or self._state != "running":
+                return {"ok": False, "accepted": False, "reason": "disabled_or_not_running"}
         if not isinstance(payload, Mapping):
             return {"ok": False, "accepted": False, "reason": "invalid_payload"}
         open_id = str(payload.get("open_id") or payload.get("openId") or "").strip()
@@ -1110,6 +1118,8 @@ def build_feishu_callbacks(
     runtime: RuntimeAdapter | None = None,
 ) -> dict[str, Callable[..., Any]]:
     """Bind authorized Feishu commands to the workbench store and scheduler."""
+    from .store import StoreError
+
     decision_lock = threading.Lock()
 
     def status() -> str:
@@ -1160,14 +1170,20 @@ def build_feishu_callbacks(
             task_ref = detail["taskRef"]
             if detail["archived"] or detail["status"] != "pending_approval":
                 return {"ok": False, "message": f"任务 {task_ref} 已处理或当前不可审批"}
-            if approve:
-                updated = store.approve_run(ref)
-                if updated["startState"] != "committed":
-                    return {"ok": False, "message": f"任务 {task_ref} 当前不可批准"}
-                if scheduler is not None:
-                    scheduler.wake()
-                return {"ok": True, "message": f"已批准任务 {task_ref} 开工"}
-            store.cancel_run(ref, runtime=runtime, reason="feishu_rejected")
+            try:
+                if approve:
+                    updated = store.approve_run(ref, expected_status="pending_approval")
+                    if updated["startState"] != "committed":
+                        return {"ok": False, "message": f"任务 {task_ref} 当前不可批准"}
+                    if scheduler is not None:
+                        scheduler.wake()
+                    return {"ok": True, "message": f"已批准任务 {task_ref} 开工"}
+                store.cancel_run(
+                    ref, runtime=runtime, reason="feishu_rejected",
+                    expected_status="pending_approval",
+                )
+            except StoreError as exc:
+                return {"ok": False, "message": f"任务 {task_ref} 状态已变更，操作未执行：{exc.message}"}
             return {"ok": True, "message": f"已拒绝任务 {task_ref}"}
 
     return {

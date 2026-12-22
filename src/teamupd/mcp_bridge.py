@@ -3363,7 +3363,11 @@ class McpLeaseManager:
 
     @staticmethod
     def _scope_conclusion(scope_res: Any, out_of_scope_details: list[dict[str, str]] | None = None) -> str:
-        out_paths = [str(p) for p in (getattr(scope_res, "out_of_scope_paths", None) or [])]
+        out_paths = [
+            redact_secrets_only(str(p))
+            for p in (getattr(scope_res, "out_of_scope_paths", None) or [])
+            if str(p)
+        ]
         reason_code = str(getattr(scope_res, "reason_code", "") or "headless_write_scope_mismatch")
         details = out_of_scope_details if out_of_scope_details is not None else (getattr(scope_res, "out_of_scope_details", None) or [])
         if out_paths:
@@ -3417,7 +3421,7 @@ class McpLeaseManager:
             "remainingSubmits": max(0, int(max_submit_attempts) - int(submit_attempt)),
             "reasonCode": str(reason_code or ""),
             "conclusion": str(conclusion or "")[:300],
-            "outOfScopePaths": list(out_of_scope_paths or []),
+            "outOfScopePaths": [redact_secrets_only(str(p)) for p in (out_of_scope_paths or [])],
             "worktreePath": str(worktree_path or ""),
         }
         if scope_mismatch_details:
@@ -3448,7 +3452,7 @@ class McpLeaseManager:
             "remainingSubmits": max(0, int(max_submit_attempts) - int(submit_attempt)),
             "reasonCode": str(reason_code or ""),
             "conclusion": str(conclusion or "")[:300],
-            "outOfScopePaths": list(out_of_scope_paths or []),
+            "outOfScopePaths": [redact_secrets_only(str(p)) for p in (out_of_scope_paths or [])],
         }
         if scope_mismatch_details:
             payload["scopeMismatchDetails"] = list(scope_mismatch_details)
@@ -4166,10 +4170,16 @@ class McpLeaseManager:
 
             candidate_paths: list[str] = []
             replay_candidate_paths: list[str] = []
+            pre_verify_changed_set: set[str] = set()
             expected_blob_hashes: dict[str, set[str]] = {}
             expected_snapshot_hashes: dict[str, str] = {}
             expected_modes: dict[str, str] = {}
             if replay_verify is None:
+                pre_verify_changed_set = {
+                    _strip_dot_slash(str(p))
+                    for p in (getattr(scope_res, "changed_paths", None) or [])
+                    if str(p).strip()
+                }
                 candidate_paths = sorted(
                     str(p) for p in (getattr(scope_res, "changed_paths", None) or [])
                     if str(p).strip()
@@ -4181,6 +4191,15 @@ class McpLeaseManager:
                     str(p) for p in (replay_verify.get("verified_candidate_paths") or [])
                     if str(p).strip()
                 ]
+                raw_pre_verify = replay_verify.get("pre_verify_changed")
+                if isinstance(raw_pre_verify, (list, tuple, set, frozenset)):
+                    pre_verify_changed_set = {
+                        _strip_dot_slash(str(p)) for p in raw_pre_verify if str(p).strip()
+                    }
+                else:
+                    pre_verify_changed_set = {
+                        _strip_dot_slash(str(p)) for p in replay_candidate_paths if str(p).strip()
+                    }
                 candidate_paths = list(replay_candidate_paths)
                 raw_blob_hashes = replay_verify.get("verified_blob_hashes")
                 if isinstance(raw_blob_hashes, dict):
@@ -4403,6 +4422,7 @@ class McpLeaseManager:
                             "summary": summary,
                             "verified_fingerprint": verified_fp,
                             "verified_candidate_paths": list(candidate_paths),
+                            "pre_verify_changed": sorted(pre_verify_changed_set),
                             "verified_blob_hashes": {
                                 rel: set(hashes) for rel, hashes in expected_blob_hashes.items()
                             },
@@ -4736,6 +4756,8 @@ class McpLeaseManager:
                 commit_kwargs["expected_blob_hashes"] = expected_blob_hashes
             if expected_modes and _supports_kwarg(commit_fn, "expected_modes"):
                 commit_kwargs["expected_modes"] = expected_modes
+            if verify_commands and _supports_kwarg(commit_fn, "pre_verify_changed"):
+                commit_kwargs["pre_verify_changed"] = pre_verify_changed_set
             commit_res = commit_fn(handle, paths, commit_msg, **commit_kwargs)
         except Exception as exc:
             conclusion = _redact_bounded(f"写入提交失败：{exc}", 240)
@@ -5905,6 +5927,7 @@ def preflight_remote_card(
     paths: Sequence[str],
     verify_commands: Sequence[Any] | None = None,
     verify_checker: Callable[..., Any] | None = None,
+    check_verify_when_empty: bool = False,
 ) -> dict[str, Any]:
     """Run pre-dispatch static & isolated-verify readiness checks for remote pull roles."""
     norm_role = str(role or "").strip().lower()
@@ -6078,9 +6101,10 @@ def preflight_remote_card(
 
     needs_git = commands_need_git_binary(cmds_list)
     node_needs_git = commands_have_node_git_requirement(cmds_list)
+    should_check_verify = bool(cmds_list) or bool(check_verify_when_empty)
     images: list[str] = []
     image_config_error = ""
-    if cmds_list:
+    if should_check_verify:
         try:
             images = required_docker_verify_images(cmds_list)
         except ValueError as exc:
@@ -6099,7 +6123,7 @@ def preflight_remote_card(
             "images": images,
             "message": image_config_error,
         })
-    elif cmds_list and verify_checker is not None:
+    elif should_check_verify and verify_checker is not None:
         chk_ok, chk_reason = call_isolated_verify_checker(
             verify_checker,
             cmds_list,

@@ -7879,6 +7879,7 @@
     }
     if (activeView === "quota" && typeof window.setInterval === "function") {
       quotaAutoRefreshTimer = window.setInterval(() => {
+        if (remoteSessionActive && !remoteSessionAuthenticated) return;
         if (activeView === "quota" && !document.hidden) {
           void triggerAutoQuotaRefresh({ minIntervalMs: 55000 });
         }
@@ -7888,6 +7889,7 @@
 
   if (typeof document.addEventListener === "function") {
     document.addEventListener("visibilitychange", () => {
+      if (remoteSessionActive && !remoteSessionAuthenticated) return;
       if (!document.hidden && activeView === "quota") {
         void triggerAutoQuotaRefresh({ minIntervalMs: QUOTA_AUTO_REFRESH_INTERVAL_MS });
       }
@@ -16215,6 +16217,7 @@
 
   function startPollingFallback() {
     if (eventsMode === "disabled") return;
+    if (remoteSessionActive && !remoteSessionAuthenticated) return;
     eventsMode = "polling";
     eventStreamGen += 1;
     renderConnectionBanner();
@@ -16226,6 +16229,7 @@
   }
 
   function connectEventStream() {
+    if (remoteSessionActive && !remoteSessionAuthenticated) return;
     eventStreamGen += 1;
     sseOverflowResyncInFlight = false;
     const syncGen = eventStreamGen;
@@ -16352,6 +16356,9 @@
       } else if (next === "ops") {
         setDrawer("ops", { keepOpen: true });
       } else {
+        if (typeof setActiveView === "function" && typeof activeView !== "undefined" && activeView === "quota") {
+          setActiveView("task");
+        }
         setDrawer("");
       }
     };
@@ -16481,6 +16488,25 @@
       }
     };
 
+    const teardownRemoteSessionSync = () => {
+      remoteAuthenticated = false;
+      remoteSessionAuthenticated = false;
+      remoteAuthEpoch += 1;
+      if (snapshotPollTimer) {
+        window.clearTimeout(snapshotPollTimer);
+        snapshotPollTimer = null;
+      }
+      if (typeof quotaAutoRefreshTimer !== "undefined" && quotaAutoRefreshTimer !== null) {
+        window.clearInterval(quotaAutoRefreshTimer);
+        quotaAutoRefreshTimer = null;
+      }
+      if (eventSource) {
+        try { eventSource.close(); } catch (_) {}
+        eventSource = null;
+      }
+      if (typeof stopEventTimers === "function") stopEventTimers();
+    };
+
     if (typeof window.fetch === "function" && !window.__teamupRemoteAuthFetchPatched) {
       const origFetch = window.fetch.bind(window);
       window.__teamupRemoteAuthFetchPatched = true;
@@ -16493,9 +16519,8 @@
             const payload = await res.clone().json();
             if (payload && (payload.code === "remote_auth_required" || payload.error === "remote_auth_required")) {
               if (reqEpoch === remoteAuthEpoch && (!remoteAuthenticated || reqWasAuthed)) {
-                remoteAuthenticated = false;
-                remoteSessionAuthenticated = false;
-                showAuthOverlay("远端会话已失效或未认证，请重新输入配对 PIN。");
+                teardownRemoteSessionSync();
+                showAuthOverlay(reqWasAuthed ? "远端会话已失效或未认证，请重新输入配对 PIN。" : "");
               }
             }
           } catch (_) {}
@@ -16592,18 +16617,7 @@
             showLogoutError(String(data.message || data.error || "注销远端会话失败，请稍后重试。"));
             return;
           }
-          remoteAuthenticated = false;
-          remoteSessionAuthenticated = false;
-          remoteAuthEpoch += 1;
-          if (snapshotPollTimer) {
-            window.clearTimeout(snapshotPollTimer);
-            snapshotPollTimer = null;
-          }
-          if (eventSource) {
-            try { eventSource.close(); } catch (_) {}
-            eventSource = null;
-          }
-          if (typeof stopEventTimers === "function") stopEventTimers();
+          teardownRemoteSessionSync();
           showAuthOverlay("已注销当前远端会话，如需继续请重新配对。");
         } catch (_) {
           showLogoutError("网络异常，注销远端会话失败，请稍后重试。");

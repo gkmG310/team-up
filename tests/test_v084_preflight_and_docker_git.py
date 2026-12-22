@@ -3,9 +3,14 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO / "src") not in sys.path:
+    sys.path.insert(0, str(REPO / "src"))
 
 from teamupd import docker_verify, mcp_bridge
 
@@ -393,6 +398,51 @@ class PreflightRemoteCardTests(unittest.TestCase):
         self.assertEqual(called, [])
         self.assertEqual(res["blockers"], [])
 
+    def test_preflight_empty_verify_commands_checked_when_enabled(self) -> None:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in (
+                "TEAMUP_DOCKER_VERIFY_IMAGE",
+                "TEAMUP_DOCKER_NODE_VERIFY_IMAGE",
+                "TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE",
+            )
+        }
+        called: list[object] = []
+
+        def _missing_default_img(cmds: object) -> dict[str, object]:
+            called.append(cmds)
+            return {"ok": False, "reason": "default python image missing"}
+
+        with patch.dict(os.environ, clean_env, clear=True):
+            res = mcp_bridge.preflight_remote_card(
+                self.repo,
+                role="geminiweb",
+                paths=["src/clean.py"],
+                verify_commands=[],
+                check_verify_when_empty=True,
+                verify_checker=_missing_default_img,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(called, [[]])
+            self.assertEqual(res["requiredImages"], [docker_verify.DEFAULT_DOCKER_VERIFY_IMAGE])
+            self.assertEqual(res["blockers"][0]["code"], "isolated_verify_unavailable")
+            self.assertEqual(res["blockers"][0]["message"], "default python image missing")
+
+        # Invalid default image config is also rejected when check_verify_when_empty=True.
+        with patch.dict(os.environ, {**clean_env, "TEAMUP_DOCKER_VERIFY_IMAGE": "bad..img"}, clear=True):
+            res_bad = mcp_bridge.preflight_remote_card(
+                self.repo,
+                role="geminiweb",
+                paths=["src/clean.py"],
+                verify_commands=[],
+                check_verify_when_empty=True,
+                verify_checker=lambda _cmds: {"ok": True, "reason": ""},
+            )
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(res_bad["blockers"][0]["code"], "isolated_verify_unavailable")
+            self.assertIn("invalid TEAMUP_DOCKER_VERIFY_IMAGE", res_bad["blockers"][0]["message"])
+
     def test_non_remote_role_bypassed(self) -> None:
         res = mcp_bridge.preflight_remote_card(
             self.repo,
@@ -580,6 +630,174 @@ class McpScopeMismatchDetailsTests(unittest.TestCase):
             scope_mismatch_details=sanitized,
         )
         self.assertEqual(settled_payload["scopeMismatchDetails"], sanitized)
+        self.assertTrue(all(secret_tok not in p for p in retry_payload["outOfScopePaths"]))
+        self.assertTrue(all(secret_tok not in p for p in settled_payload["outOfScopePaths"]))
+        self.assertIn("[新增未追踪·验收阶段]", conclusion)
+
+    def test_out_of_scope_paths_redacted_and_conclusion_preserves_tag_for_secret_path(self) -> None:
+        from teamupd.runtime import ScopedDiffResult
+
+        secret_tok = "ghp" + "_" + "Y" * 36
+        raw_path = f"src/{secret_tok}.log"
+        scope_res = ScopedDiffResult(
+            ok=False,
+            changed_paths=["src/allowed.py", raw_path],
+            out_of_scope_paths=[raw_path],
+            out_of_scope_details=[{"path": raw_path, "changeKind": "untracked", "stage": "verify"}],
+            reason_code="headless_write_scope_mismatch",
+        )
+        sanitized = mcp_bridge.McpLeaseManager._resolve_scope_mismatch_details(scope_res)
+        self.assertEqual(len(sanitized), 1)
+        self.assertNotIn(secret_tok, sanitized[0]["path"])
+
+        conclusion = mcp_bridge.McpLeaseManager._scope_conclusion(scope_res, sanitized)
+        self.assertNotIn(secret_tok, conclusion)
+        self.assertIn("[新增未追踪·验收阶段]", conclusion)
+
+        retry_payload = mcp_bridge.McpLeaseManager._retry_in_place_response(
+            submit_attempt=1,
+            max_submit_attempts=3,
+            reason_code="headless_write_scope_mismatch",
+            conclusion=conclusion,
+            out_of_scope_paths=scope_res.out_of_scope_paths,
+            scope_mismatch_details=sanitized,
+            worktree_path="D:/fake/wt",
+        )
+        self.assertEqual(len(retry_payload["outOfScopePaths"]), 1)
+        self.assertNotIn(secret_tok, retry_payload["outOfScopePaths"][0])
+
+        settled_payload = mcp_bridge.McpLeaseManager._settled_failure_response(
+            submit_attempt=3,
+            max_submit_attempts=3,
+            reason_code="headless_write_scope_mismatch",
+            conclusion=conclusion,
+            out_of_scope_paths=scope_res.out_of_scope_paths,
+            scope_mismatch_details=sanitized,
+        )
+        self.assertEqual(len(settled_payload["outOfScopePaths"]), 1)
+        self.assertNotIn(secret_tok, settled_payload["outOfScopePaths"][0])
+
+    def test_submit_code_passes_pre_verify_changed_to_commit_scoped_changes(self) -> None:
+        import time as _time
+        from teamupd.runtime import ScopedDiffResult, VerifyResult, WorktreeHandle
+
+        with tempfile.TemporaryDirectory() as td:
+            wt = Path(td)
+            (wt / "src").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "allowed.py").write_text("ok = True\n", encoding="utf-8")
+
+            captured: dict[str, object] = {}
+
+            class _FakeRuntime:
+                name = "fake_runtime"
+
+                def check_scoped_changes(self, handle: WorktreeHandle, exclusive_paths: list[str]) -> ScopedDiffResult:
+                    return ScopedDiffResult(ok=True, changed_paths=["src/allowed.py"])
+
+                def run_verify(
+                    self,
+                    handle: WorktreeHandle,
+                    commands: list[object],
+                    *,
+                    extra_pythonpath: list[str] | None = None,
+                    **kwargs: object,
+                ) -> VerifyResult:
+                    (wt / "src" / "verify_created.log").write_text("created during verify\n", encoding="utf-8")
+                    return VerifyResult(ok=True, passed_count=1, total_count=len(commands))
+
+                def commit_scoped_changes(
+                    self,
+                    handle: WorktreeHandle,
+                    exclusive_paths: list[str],
+                    message: str,
+                    *,
+                    expected_blob_hashes: dict[str, set[str]] | None = None,
+                    expected_modes: dict[str, str] | None = None,
+                    pre_verify_changed: set[str] | frozenset[str] | None = None,
+                ) -> ScopedDiffResult:
+                    captured["pre_verify_changed"] = set(pre_verify_changed) if pre_verify_changed is not None else None
+                    rel = "src/verify_created.log"
+                    stage = "verify" if (pre_verify_changed is not None and rel not in pre_verify_changed) else "worker"
+                    return ScopedDiffResult(
+                        ok=False,
+                        changed_paths=["src/allowed.py", rel],
+                        out_of_scope_paths=[rel],
+                        out_of_scope_details=[{"path": rel, "changeKind": "untracked", "stage": stage}],
+                        reason_code="headless_write_scope_mismatch",
+                    )
+
+                def cleanup_worktree(self, handle: WorktreeHandle) -> None:
+                    return None
+
+            class _FakeStore:
+                def get_dispatch(self, dispatch_id: str) -> dict[str, object]:
+                    return {"dispatchId": dispatch_id, "status": "running", "procMeta": {}}
+
+                def is_dispatch_cancelled(self, dispatch_id: str) -> bool:
+                    return False
+
+                def is_dispatch_drain_held(self, dispatch_id: str) -> bool:
+                    return False
+
+                def mark_dispatch_runtime(self, *args: object, **kwargs: object) -> None:
+                    return None
+
+            class _FakeScheduler:
+                def _finish_dispatch(self, dispatch_id: str, **kwargs: object) -> dict[str, object]:
+                    captured["finish_kwargs"] = dict(kwargs)
+                    return {"dispatchId": dispatch_id, "status": "failed"}
+
+            mgr = mcp_bridge.McpLeaseManager(
+                store=_FakeStore(),
+                runtime=_FakeRuntime(),
+                scheduler=_FakeScheduler(),
+                broadcaster=None,
+                data_root=wt,
+            )
+            handle = WorktreeHandle(
+                repo_path=wt,
+                worktree_dir=wt,
+                branch_name="b-test",
+                base_commit="deadbeef",
+                effective_base="deadbeef",
+            )
+            now_ts = _time.time()
+            lease = mcp_bridge.McpLease(
+                dispatch_id="dsp-test-verify-stage",
+                role="kimiwork",
+                card_id="c-test",
+                task_ref="TASK-TEST",
+                run_id="run-test",
+                job={
+                    "cardTitle": "test card",
+                    "paths": ["src/allowed.py"],
+                    "verifyCommands": ["python -m py_compile src/allowed.py"],
+                    "verifyPythonPath": [],
+                },
+                handle=handle,
+                worktree_path=str(wt),
+                branch_name="b-test",
+                artifact_type="code",
+                created_at=now_ts,
+                lease_expires_at=now_ts + 1800.0,
+            )
+            mgr._leases[lease.dispatch_id] = lease
+
+            res = mgr._submit_code(
+                lease,
+                role="kimiwork",
+                summary="done",
+                attempt_no=1,
+                max_attempts=3,
+            )
+            self.assertEqual(captured.get("pre_verify_changed"), {"src/allowed.py"})
+            self.assertFalse(res["accepted"])
+            self.assertEqual(res["reasonCode"], "headless_write_scope_mismatch")
+            self.assertEqual(
+                res["scopeMismatchDetails"],
+                [{"path": "src/verify_created.log", "changeKind": "untracked", "stage": "verify"}],
+            )
+            self.assertIn("[新增未追踪·验收阶段]", res["conclusion"])
 
 
 if __name__ == "__main__":

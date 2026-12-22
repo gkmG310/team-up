@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import copy
 import hashlib
 import hmac
+import inspect
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -2658,6 +2659,27 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             proj = self.app.store.get_project(pid)
             if not proj:
                 raise StoreError("project_not_found", f"项目不存在: {pid}", status=404)
+            req_id_dispatch = str(body.get("requestId") or "").strip()
+            if not body.get("dryRun") and req_id_dispatch:
+                existing_req = self.app.store.get_run_by_request_id(req_id_dispatch)
+                if existing_req is not None:
+                    if str(existing_req.get("projectId") or "") != pid:
+                        raise StoreError("request_id_conflict", "request_id 已被其他项目占用", status=409)
+                    detail_ex = existing_req.get("detail") or self.app.store.get_run_detail(existing_req["taskRef"])
+                    detail_status_ex = str(detail_ex.get("status") or "").strip().lower()
+                    if detail_status_ex == "pending_approval":
+                        dispatch_state_ex = "pending_approval"
+                    elif detail_status_ex in ("cancelled", "failed", "accepted"):
+                        dispatch_state_ex = detail_status_ex
+                    else:
+                        dispatch_state_ex = "committed"
+                    self._send_json({
+                        "ok": True,
+                        "requestId": detail_ex["startRequestId"],
+                        "taskRef": detail_ex["taskRef"],
+                        "state": dispatch_state_ex,
+                    }, status=202 if detail_status_ex == "pending_approval" else 200, close=is_cli)
+                    return
             cli_disc_ids, has_cli_source_disc = self._extract_discussion_ids(body)
             cli_disc_seq = self._extract_expected_discussion_seq(body, has_source_disc_id=has_cli_source_disc)
             if cli_disc_ids:
@@ -2813,6 +2835,30 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         "probe_docker_verify_for_commands",
                         None,
                     )
+                    base_verify_checker = (
+                        shared_verify_checker if callable(shared_verify_checker)
+                        else fallback_verify_checker if callable(fallback_verify_checker)
+                        else None
+                    )
+                    verify_check_cache: dict[tuple[str, ...], tuple[bool, str]] = {}
+
+                    def cached_verify_checker(commands: Any = None) -> tuple[bool, str]:
+                        try:
+                            cache_key = tuple(_docker_verify_mod.required_docker_verify_images(commands))
+                        except Exception:
+                            cache_key = tuple(repr(c) for c in (commands or ()))
+                        if cache_key not in verify_check_cache:
+                            verify_check_cache[cache_key] = _docker_verify_mod.call_isolated_verify_checker(
+                                base_verify_checker, commands,
+                            )
+                        return verify_check_cache[cache_key]
+
+                    try:
+                        pf_param_names = set(inspect.signature(preflight_fn).parameters)
+                    except (TypeError, ValueError):
+                        pf_param_names = set()
+                    supports_check_when_empty = "check_verify_when_empty" in pf_param_names
+
                     for c_item in norm:
                         c_roles = [
                             str(r).strip().lower()
@@ -2823,26 +2869,44 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                             continue
                         raw_paths = list(c_item.get("paths") or [])
                         raw_verify_cmds = list(c_item.get("verifyCommands") or [])
-                        eff_verify_checker = None
-                        if is_code_artifact and raw_verify_cmds:
-                            if callable(shared_verify_checker):
-                                eff_verify_checker = shared_verify_checker
-                            elif callable(fallback_verify_checker):
-                                eff_verify_checker = fallback_verify_checker
+                        eff_verify_checker = (
+                            cached_verify_checker
+                            if (is_code_artifact and base_verify_checker is not None)
+                            else None
+                        )
+                        extra_pf_kwargs: dict[str, Any] = {}
+                        if supports_check_when_empty:
+                            extra_pf_kwargs["check_verify_when_empty"] = is_code_artifact
                         pf_res = preflight_fn(
                             ws_repo_path,
                             role="geminiweb",
                             paths=raw_paths,
                             verify_commands=raw_verify_cmds,
                             verify_checker=eff_verify_checker,
+                            **extra_pf_kwargs,
                         )
                         if not isinstance(pf_res, dict):
                             continue
                         c_warns = pf_res.get("warnings") or []
-                        c_blocks = pf_res.get("blockers") or []
+                        c_blocks = list(pf_res.get("blockers") or []) if isinstance(pf_res.get("blockers"), list) else []
+                        if (
+                            is_code_artifact
+                            and not raw_verify_cmds
+                            and eff_verify_checker is not None
+                            and not supports_check_when_empty
+                        ):
+                            chk_ok, chk_reason = _docker_verify_mod.call_isolated_verify_checker(
+                                eff_verify_checker, raw_verify_cmds,
+                            )
+                            if not chk_ok:
+                                c_blocks.append({
+                                    "code": "isolated_verify_unavailable",
+                                    "images": list(_docker_verify_mod.required_docker_verify_images(raw_verify_cmds)),
+                                    "message": chk_reason or "隔离验证镜像不可用",
+                                })
                         if isinstance(c_warns, list):
                             preflight_warnings.extend(c_warns)
-                        if isinstance(c_blocks, list):
+                        if c_blocks:
                             preflight_blockers.extend(c_blocks)
                             if set(c_roles) == {"geminiweb"}:
                                 hard_codes = {

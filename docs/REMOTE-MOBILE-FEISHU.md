@@ -174,4 +174,4 @@ pip install lark-oapi
      ```bash
      tailscale funnel status
      ```
-   - 正常情况下，工作台端口 `8766` **绝对不应出现在 `tailscale funnel status` 的任何条目中**（仅允许出现在 `tailscale serve status` 的 tailnet-only 映射中）。若发现误开，立即执行 `tailscale funnel --https=443 off` 关闭公网入口，并运行 `python -m teamupd.remote_access revoke` 吊销既有会话。
+   - 正常情况下，工作台端口 `8766` **绝对不应出现在 `tailscale funnel status` 的任何条目中**（仅允许出现在 `tailscale serve status` 的 tailnet-only 映射中）。若发现误开，仅关闭误开的 Team Up 对应端口（例如 `tailscale funnel --https=8443 off`），并运行 `python -m teamupd.remote_access revoke` 吊销既有会话。**警告**：若 `443` 正在托管其他服务（例如 `127.0.0.1:8767` Gemini Web Remote MCP），**切勿**执行 `tailscale funnel --https=443 off`。

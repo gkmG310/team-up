@@ -538,6 +538,32 @@ class TestV084RemoteAccess(unittest.TestCase):
         self.assertEqual(res_clean["conflicts"], [])
         self.assertEqual(res_clean["recommendedHttpsPort"], 8443)
 
+        # Non-proxy handler (e.g. static path / text) occupies the port and triggers conflict
+        non_proxy_status = (
+            "https://demo.tail000000.ts.net:8443 (tailnet only)\n"
+            "|-- / path /var/www\n"
+        )
+        res_non_proxy = inspect_tailscale_serve_conflicts(non_proxy_status)
+        self.assertTrue(res_non_proxy["hasConflict"])
+        self.assertEqual(len(res_non_proxy["conflicts"]), 1)
+        self.assertEqual(res_non_proxy["conflicts"][0]["port"], 8443)
+        self.assertEqual(res_non_proxy["recommendedHttpsPort"], 10000)
+
+        # All candidate ports (443, 8443, 10000) occupied -> recommendedHttpsPort is None
+        all_busy_status = (
+            "https://demo.tail000000.ts.net (Funnel on)\n"
+            "|-- / proxy http://127.0.0.1:8767\n\n"
+            "https://demo.tail000000.ts.net:8443 (tailnet only)\n"
+            "|-- / path /var/www\n\n"
+            "https://demo.tail000000.ts.net:10000 (tailnet only)\n"
+            "|-- / text \"maintenance\"\n"
+        )
+        res_all_busy = inspect_tailscale_serve_conflicts(all_busy_status)
+        self.assertTrue(res_all_busy["hasConflict"])
+        self.assertIsNone(res_all_busy["recommendedHttpsPort"])
+        self.assertEqual(res_all_busy["serveCommand"], "")
+        self.assertEqual(res_all_busy["stopCommand"], "")
+
     def test_non_443_private_port_allowed_hosts_and_origin(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             mgr = RemoteAccessManager(Path(tmpdir))

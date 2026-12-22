@@ -203,14 +203,21 @@ class TestV084MobilePwa(unittest.TestCase):
     def test_v084_card2_hardening_logout_sse_reorder_toast_error_sw_redirect_docs(self) -> None:
         js = WORKBENCH_JS_PATH.read_text(encoding="utf-8")
 
-        # 1) Logout success path closes active SSE and stops event timers before showing overlay.
+        # 1) Shared teardownRemoteSessionSync() closes active SSE, clears timers, bumps epoch; called by logout and 401.
+        teardown_idx = js.index("const teardownRemoteSessionSync = () => {")
+        teardown_end = js.index("if (typeof window.fetch === \"function\" && !window.__teamupRemoteAuthFetchPatched)", teardown_idx)
+        teardown_block = js[teardown_idx:teardown_end]
+        self.assertIn("remoteAuthEpoch += 1;", teardown_block)
+        self.assertIn("if (eventSource) {", teardown_block)
+        self.assertIn("eventSource.close()", teardown_block)
+        self.assertIn("eventSource = null", teardown_block)
+        self.assertIn("stopEventTimers()", teardown_block)
+        self.assertIn("quotaAutoRefreshTimer", teardown_block)
+        self.assertIn("window.clearInterval(quotaAutoRefreshTimer)", teardown_block)
         logout_idx = js.index('window.fetch("/api/auth/logout"')
         overlay_idx = js.index('showAuthOverlay("已注销当前远端会话', logout_idx)
         logout_success = js[logout_idx:overlay_idx]
-        self.assertIn("if (eventSource) {", logout_success)
-        self.assertIn("eventSource.close()", logout_success)
-        self.assertIn("eventSource = null", logout_success)
-        self.assertIn("stopEventTimers()", logout_success)
+        self.assertIn("teardownRemoteSessionSync();", logout_success)
 
         # 2) Pair success rehydrates with loadProjects().finally(connectEventStream) and fills other loaders.
         pair_idx = js.index('window.fetch("/api/auth/pair"')
@@ -221,7 +228,6 @@ class TestV084MobilePwa(unittest.TestCase):
         self.assertIn("loadProjects().finally(() => {", pair_block)
         self.assertIn("connectEventStream();", pair_block)
         self.assertNotIn("\n          connectEventStream();", pair_block)
-        self.assertIn("remoteAuthEpoch += 1;", logout_success)
         for fn_name in ("loadModelsCatalog", "loadHostModes", "loadPendingDrafts", "refreshStageCacheMeter"):
             self.assertIn(f'typeof {fn_name} === "function"', pair_block)
             self.assertIn(f"void {fn_name}();", pair_block)
@@ -248,19 +254,29 @@ class TestV084MobilePwa(unittest.TestCase):
         helper = helper[: helper.index("\n  initMobilePwaAndRemoteAuth();")]
 
         # Pure-Python structural assertions (always run, including in Python-only containers):
-        # 1) P1-4: setMobileTab uses setDrawer(..., { keepOpen: true }) and setDrawer("") without click-toggle.
+        # 1) P1-4 + A-P1-3: setMobileTab uses setDrawer(..., { keepOpen: true }) / setDrawer("") and exits quota view.
         tab_block = helper[helper.index("const setMobileTab =") : helper.index("if (workbenchRoot && !workbenchRoot.getAttribute")]
         self.assertIn('setDrawer("approvals", { keepOpen: true })', tab_block)
         self.assertIn('setDrawer("ops", { keepOpen: true })', tab_block)
         self.assertIn('setDrawer("")', tab_block)
+        self.assertIn('activeView === "quota"', tab_block)
+        self.assertIn('setActiveView("task")', tab_block)
         self.assertNotIn("approvalsBtn.click()", tab_block)
         self.assertNotIn("opsBtn.click()", tab_block)
 
-        # 2) P1-5: fetch patch captures reqEpoch & reqWasAuthed before request and guards 401 overlay.
+        # 2) P1-5 + A-P1-4: fetch patch captures reqEpoch & reqWasAuthed and calls teardownRemoteSessionSync() on 401.
         fetch_block = helper[helper.index("window.__teamupRemoteAuthFetchPatched") : helper.index("if (authForm)")]
         self.assertIn("const reqEpoch = remoteAuthEpoch;", fetch_block)
         self.assertIn("const reqWasAuthed = remoteAuthenticated;", fetch_block)
         self.assertIn("reqEpoch === remoteAuthEpoch && (!remoteAuthenticated || reqWasAuthed)", fetch_block)
+        self.assertIn("teardownRemoteSessionSync();", fetch_block)
+        # Polling/SSE/quota/visibility guards when unauthenticated in remote session
+        self.assertIn("if (remoteSessionActive && !remoteSessionAuthenticated) return;", js[js.index("function startPollingFallback()") : js.index("function startPollingFallback()") + 260])
+        self.assertIn("if (remoteSessionActive && !remoteSessionAuthenticated) return;", js[js.index("function connectEventStream()") : js.index("function connectEventStream()") + 200])
+        vis_idx = js.index('document.addEventListener("visibilitychange"')
+        self.assertIn("if (remoteSessionActive && !remoteSessionAuthenticated) return;", js[vis_idx : vis_idx + 220])
+        quota_timer_idx = js.index("quotaAutoRefreshTimer = window.setInterval(")
+        self.assertIn("if (remoteSessionActive && !remoteSessionAuthenticated) return;", js[quota_timer_idx : quota_timer_idx + 220])
 
         # 3) P2-2(a): PIN lockout timestamp preserves lockout error message against 401/status refreshes.
         self.assertIn("let pinLockoutUntilMs = 0;", helper)
@@ -365,10 +381,14 @@ async function runScenario() {
   ]);
 
   let activeDrawer = "";
+  let activeView = "task";
   function setDrawer(next, opts = {}) {
     activeDrawer = next === activeDrawer && !opts.keepOpen ? "" : next;
     approvalsDrawer.hidden = activeDrawer !== "approvals";
     opsDrawer.hidden = activeDrawer !== "ops";
+  }
+  function setActiveView(next) {
+    activeView = next;
   }
 
   let snapshotPollTimer = null;
@@ -389,6 +409,10 @@ async function runScenario() {
     loadHostModes: 0,
     loadPendingDrafts: 0,
     refreshStageCacheMeter: 0,
+    stopEventTimers: 0,
+    eventSourceClosed: 0,
+    clearTimeout: [],
+    clearInterval: [],
     selected: [],
   };
 
@@ -409,7 +433,7 @@ async function runScenario() {
   function loadHostModes() { calls.loadHostModes += 1; return Promise.resolve(); }
   function loadPendingDrafts() { calls.loadPendingDrafts += 1; return Promise.resolve(); }
   function refreshStageCacheMeter() { calls.refreshStageCacheMeter += 1; return Promise.resolve(); }
-  function stopEventTimers() {}
+  function stopEventTimers() { calls.stopEventTimers += 1; }
   function poll() {}
 
   let resolveDelayed401 = null;
@@ -419,7 +443,8 @@ async function runScenario() {
   const window = {
     location: { hostname: "demo.tail000000.ts.net", protocol: "https:", search: "?task=TASK-12345678" },
     setTimeout() { return 1; },
-    clearTimeout() {},
+    clearTimeout(id) { calls.clearTimeout.push(id); },
+    clearInterval(id) { calls.clearInterval.push(id); },
     async fetch(url) {
       if (url === "/api/auth/status") {
         return makeResp(200, { remote: true, authenticated: false });
@@ -430,6 +455,9 @@ async function runScenario() {
       if (url === "/api/auth/pair") {
         if (pairBehavior === "lockout") {
           return makeResp(429, { code: "pin_locked_out", retryAfter: 300 });
+        }
+        if (pairBehavior === "bad_pin") {
+          return makeResp(403, { code: "invalid_pin", message: "PIN 错误，请重试" });
         }
         return makeResp(200, { ok: true });
       }
@@ -446,31 +474,36 @@ async function runScenario() {
   const navigator = {};
 
   const fn = new Function(
-    "window", "document", "navigator", "setDrawer",
+    "window", "document", "navigator", "setDrawer", "setActiveView",
     "loadProjects", "connectEventStream", "refreshQuotasApi", "loadHostsCatalog",
     "loadOpsStatus", "loadModelsCatalog", "loadHostModes", "loadPendingDrafts",
     "refreshStageCacheMeter", "stopEventTimers", "poll",
     "projects", "activeProjectId", "findTaskByRef", "selectTask",
-    "getState", "setState",
+    "getState", "getView", "calls",
     `
       let snapshotPollTimer = null;
+      let quotaAutoRefreshTimer = 99;
       let remoteSessionActive = false;
       let remoteSessionAuthenticated = true;
-      let eventSource = null;
+      let eventSource = { close() { calls.eventSourceClosed += 1; } };
+      let activeView = getView();
+      const origSetActiveView = setActiveView;
+      setActiveView = (next) => { activeView = next; origSetActiveView(next); };
       ${helperSrc}
       initMobilePwaAndRemoteAuth();
       return {
         getDrawer: () => getState(),
+        setViewLocal: (v) => { activeView = v; },
       };
     `
   );
-  fn(
-    window, document, navigator, setDrawer,
+  const ctrl = fn(
+    window, document, navigator, setDrawer, setActiveView,
     loadProjects, connectEventStream, refreshQuotasApi, loadHostsCatalog,
     loadOpsStatus, loadModelsCatalog, loadHostModes, loadPendingDrafts,
     refreshStageCacheMeter, stopEventTimers, poll,
     projects, activeProjectId, findTaskByRef, selectTask,
-    () => activeDrawer, () => {}
+    () => activeDrawer, () => activeView, calls
   );
 
   // Flush microtasks for initial checkRemoteAuthStatus()
@@ -484,16 +517,24 @@ async function runScenario() {
     throw new Error("Auth overlay should be visible when remote unauthenticated");
   }
 
-  // 2) Mobile 4-Tab transitions: approvals -> chat -> board -> ops -> ops
+  // 2) Mobile 4-Tab transitions: approvals -> chat (exits quota) -> board (exits quota) -> ops -> ops
   await mobileNav.dispatch("click", { target: tabBtns.approvals });
   if (activeDrawer !== "approvals" || approvalsDrawer.hidden !== false) throw new Error("approvals tab failed");
+  ctrl.setViewLocal("quota");
   await mobileNav.dispatch("click", { target: tabBtns.chat });
   if (activeDrawer !== "" || approvalsDrawer.hidden !== true || workbenchRoot.getAttribute("data-mobile-tab") !== "chat") {
     throw new Error("chat tab did not close approvals drawer");
   }
+  if (activeView !== "task") {
+    throw new Error("chat tab did not exit quota view: " + activeView);
+  }
+  ctrl.setViewLocal("quota");
   await mobileNav.dispatch("click", { target: tabBtns.board });
   if (activeDrawer !== "" || approvalsDrawer.hidden !== true || workbenchRoot.getAttribute("data-mobile-tab") !== "board") {
     throw new Error("board tab did not keep drawers closed");
+  }
+  if (activeView !== "task") {
+    throw new Error("board tab did not exit quota view: " + activeView);
   }
   await mobileNav.dispatch("click", { target: tabBtns.ops });
   if (activeDrawer !== "ops" || opsDrawer.hidden !== false) throw new Error("ops tab failed");
@@ -535,11 +576,29 @@ async function runScenario() {
     throw new Error("Delayed pre-pair 401 wrongly re-opened overlay or hid logout button");
   }
 
-  // Now a current-epoch 401 MUST re-open overlay and hide logout button
+  // Now a current-epoch 401 MUST re-open overlay, hide logout button, and tear down SSE/timers
   nextOps401 = true;
   await window.fetch("/api/post-pair-401");
   if (overlay.hidden !== false || logoutBtn.hidden !== true) {
     throw new Error("Current-epoch 401 failed to re-open overlay");
+  }
+  if (calls.eventSourceClosed !== 1 || calls.stopEventTimers !== 1) {
+    throw new Error("Post-pair 401 did not tear down eventSource/stopEventTimers: " + JSON.stringify(calls));
+  }
+  if (!calls.clearTimeout.includes(1) || !calls.clearInterval.includes(99)) {
+    throw new Error("Post-pair 401 did not clear snapshot/quota timers: " + JSON.stringify(calls));
+  }
+
+  // Subsequent wrong-PIN error message must NOT be overwritten by a background 401
+  pairBehavior = "bad_pin";
+  pinInput.value = "999999";
+  await authForm.dispatch("submit", { preventDefault() {} });
+  if (!authErr.textContent.includes("PIN 错误")) {
+    throw new Error("Expected wrong-PIN message, got: " + authErr.textContent);
+  }
+  await window.fetch("/api/bg-401");
+  if (!authErr.textContent.includes("PIN 错误")) {
+    throw new Error("Background 401 overwrote wrong-PIN message: " + authErr.textContent);
   }
 
   console.log("ALL_BEHAVIOR_CHECKS_PASSED");

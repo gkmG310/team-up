@@ -648,7 +648,7 @@ class TerminalNotifyService:
         claim_fn = getattr(self.store, "claim_terminal_notify_slot", None)
         claimed_slots: dict[str, str] = {}
         expected_epoch_arg: int | None = notify_epoch if has_event_epoch else None
-        expected_status_arg: str | None = status if has_event_epoch else None
+        expected_status_arg: str | None = status
         if callable(claim_fn):
             for ch_name, ch_key in channels:
                 try:

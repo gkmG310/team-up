@@ -848,7 +848,14 @@ class TeamUpStore(StoreTelemetryMixin):
                 cur_status = str(run_row["status"] or "").strip().lower()
                 if exp_epoch is not None and cur_epoch != exp_epoch:
                     return False
-                if exp_status in ("ready_to_accept", "review_blocked", "failed") and cur_status == "running":
+                status_map = {
+                    "ready_to_accept": "ready_to_accept",
+                    "review_blocked": "ready_to_accept",
+                    "failed": "failed",
+                    "accepted": "accepted",
+                    "cancelled": "cancelled",
+                }
+                if exp_status in status_map and cur_status != status_map[exp_status]:
                     return False
             cur = conn.execute(
                 "INSERT OR IGNORE INTO terminal_notify_dedup(task_ref, status, sent_at) VALUES (?, ?, ?)",
@@ -1933,12 +1940,18 @@ class TeamUpStore(StoreTelemetryMixin):
             )
             return self._project_run_detail_conn(conn, task_ref)
 
-    def approve_run(self, ref: str) -> dict[str, Any]:
+    def approve_run(self, ref: str, *, expected_status: str | None = None) -> dict[str, Any]:
         now = utcnow()
         with self._tx() as (conn, pending):
             row = self._resolve_run_row(conn, ref)
             if not row:
                 raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+            if expected_status is not None and row["status"] != expected_status:
+                raise StoreError(
+                    "invalid_run_state",
+                    f"任务当前状态 {row['status']} 与预期 {expected_status} 不符",
+                    status=409,
+                )
             if row["status"] == "pending_approval":
                 conn.execute("UPDATE runs SET status = 'running', updated_at = ? WHERE run_id = ?", (now, row["run_id"]))
                 if row["request_id"]:
@@ -4237,6 +4250,7 @@ class TeamUpStore(StoreTelemetryMixin):
         *,
         reason: str = "task_cancelled",
         prune: bool = True,
+        expected_status: str | None = None,
     ) -> tuple[dict[str, Any], list[int], list[str]]:
         """Cancel a run atomically (serialized with accept/merge) and return (detail, active_pids, cancelled_ids)."""
         resolved_ref = self._resolve_task_ref_unlocked(ref)
@@ -4250,6 +4264,12 @@ class TeamUpStore(StoreTelemetryMixin):
                 row = self._resolve_run_row(conn, resolved_ref)
                 if not row:
                     raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+                if expected_status is not None and row["status"] != expected_status:
+                    raise StoreError(
+                        "invalid_run_state",
+                        f"任务当前状态 {row['status']} 与预期 {expected_status} 不符",
+                        status=409,
+                    )
                 if row["status"] == "accepted":
                     raise StoreError("cannot_cancel_accepted", "已验收合入的任务不能取消", status=409)
                 if row["status"] == "cancelled":

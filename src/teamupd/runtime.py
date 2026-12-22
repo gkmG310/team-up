@@ -254,9 +254,25 @@ _OOS_STAGE_LABELS: dict[str, str] = {
 def fingerprint_worktree_path(worktree_dir: Path, rel: str) -> str:
     """Return a lightweight content/status fingerprint for a repo-relative path without following symlinks."""
     norm_rel = _strip_dot_slash(str(rel or "").replace("\\", "/"))
-    if not norm_rel or ".." in norm_rel.split("/"):
+    if (
+        not norm_rel
+        or norm_rel.startswith("/")
+        or ".." in norm_rel.split("/")
+        or (len(norm_rel) >= 2 and norm_rel[1] == ":")
+    ):
         return "invalid"
-    fp = Path(worktree_dir) / norm_rel
+    wt = Path(worktree_dir)
+    if _has_link_or_reparse_in_tree(wt, norm_rel):
+        parts = [p for p in norm_rel.split("/") if p and p != "."]
+        if len(parts) > 1 and _has_link_or_reparse_in_tree(wt, "/".join(parts[:-1])):
+            return "symlink:ancestor"
+        fp = wt / norm_rel
+        try:
+            target = os.readlink(fp)
+        except OSError:
+            target = ""
+        return f"symlink:{target}"
+    fp = wt / norm_rel
     try:
         st = fp.lstat()
     except FileNotFoundError:
@@ -290,7 +306,13 @@ def update_stage_tracking_pre_verify(
 
     Paths first introduced during an earlier verification round keep stage ``"verify"``
     unless their content/status fingerprint changed during the subsequent self-repair turn.
+    Paths reverted/cleaned since the previous round are evicted so a later verify recreation
+    is attributed to ``"verify"`` rather than retaining stale ``"worker"`` history.
     """
+    stale_keys = (set(first_seen_stage) | set(post_verify_fingerprints)) - set(pre_set)
+    for stale in stale_keys:
+        first_seen_stage.pop(stale, None)
+        post_verify_fingerprints.pop(stale, None)
     worker_paths: set[str] = set()
     for rel in pre_set:
         prior_stage = first_seen_stage.get(rel)
@@ -425,13 +447,16 @@ def format_scope_mismatch_summary(
     max_items: int = 10,
 ) -> str:
     """Format concise Chinese scope_mismatch diagnostics with change-kind and stage tags."""
-    paths = [str(p) for p in out_of_scope_paths if str(p)]
+    def _norm_lookup_key(raw_path: str) -> str:
+        return _strip_dot_slash(redact_secrets_only(str(raw_path or "")).strip().replace("\\", "/"))
+
+    paths = [redact_secrets_only(str(p)) for p in out_of_scope_paths if str(p)]
     details_by_path: dict[str, Mapping[str, Any]] = {}
     has_line_ending_or_verify = False
     for det in out_of_scope_details or ():
         if not isinstance(det, Mapping):
             continue
-        dp = _strip_dot_slash(str(det.get("path") or "").replace("\\", "/"))
+        dp = _norm_lookup_key(str(det.get("path") or ""))
         if dp and dp not in details_by_path:
             details_by_path[dp] = det
         if det.get("changeKind") == "line_ending_only" or det.get("stage") == "verify":
@@ -440,7 +465,7 @@ def format_scope_mismatch_summary(
     limit = max(1, int(max_items))
     formatted: list[str] = []
     for p in paths[:limit]:
-        det = details_by_path.get(_strip_dot_slash(str(p).replace("\\", "/")))
+        det = details_by_path.get(_norm_lookup_key(p))
         if det is not None:
             kind_zh = _OOS_CHANGE_KIND_LABELS.get(str(det.get("changeKind") or ""), str(det.get("changeKind") or "改动"))
             stage_zh = _OOS_STAGE_LABELS.get(str(det.get("stage") or ""), "Worker阶段")

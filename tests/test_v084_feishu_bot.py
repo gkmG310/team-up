@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
@@ -18,9 +19,11 @@ from teamupd.feishu_bot import (
     FeishuBotService,
     LarkOapiTransport,
     SUBSCRIBED_EVENTS,
+    build_feishu_callbacks,
     parse_command,
     sanitize_feishu_text,
 )
+from teamupd.store import StoreError, TeamUpStore
 
 
 class _FakeTransport:
@@ -113,6 +116,7 @@ class TestFeishuBot(unittest.TestCase):
             transport=transport,
             callbacks={"status": lambda: calls.append("status") or "ok"},
         )
+        self.assertTrue(svc_none.start()[0])
         r_msg = svc_none.handle_inbound_message({"open_id": "ou_any", "chat_id": "oc_any", "text": "/status"})
         self.assertFalse(r_msg["accepted"])
         self.assertEqual(r_msg["reason"], "unauthorized")
@@ -121,7 +125,6 @@ class TestFeishuBot(unittest.TestCase):
         )
         self.assertFalse(r_card["accepted"])
         self.assertEqual(r_card["reason"], "unauthorized")
-        self.assertTrue(svc_none.start()[0])
         r_push = svc_none.handle_teamup_event({"kind": "ready_to_accept", "taskRef": "TASK-1"})
         self.assertFalse(r_push["sent"])
         self.assertEqual(r_push["reason"], "whitelist_empty")
@@ -140,6 +143,7 @@ class TestFeishuBot(unittest.TestCase):
             transport=transport,
             callbacks={"status": lambda: calls.append("status") or "healthy"},
         )
+        self.assertTrue(svc_wl.start()[0])
         self.assertEqual(
             svc_wl.handle_inbound_message({"open_id": "ou_stranger", "chat_id": "oc_allowed", "text": "/status"})["reason"],
             "unauthorized",
@@ -284,6 +288,7 @@ class TestFeishuBot(unittest.TestCase):
                 "reject": lambda tid, actor="": actions.append(("reject", tid, actor)) or f"rejected {tid}",
             },
         )
+        self.assertTrue(svc.start()[0])
         r1 = svc.handle_card_action(
             {"open_id": "ou_owner", "action_id": "act-100", "action": "approve", "target_id": "TASK-10"}
         )
@@ -505,6 +510,7 @@ class TestFeishuBot(unittest.TestCase):
             },
         )
         # Malformed card action must NOT consume action_id
+        self.assertTrue(svc.start()[0])
         r_bad = svc.handle_card_action({"open_id": "ou_1", "chat_id": "oc_1", "action_id": "act-reuse", "action": "bogus", "target_id": "T-1"})
         self.assertEqual(r_bad["reason"], "invalid_card_action")
         # Valid call with same action_id succeeds
@@ -572,6 +578,121 @@ class TestFeishuBot(unittest.TestCase):
             else:
                 with self.assertRaises(ValueError):
                     cfg.save(root)
+
+    def test_review_blocked_distinct_review_ids_same_epoch_both_sent(self) -> None:
+        transport = _FakeTransport()
+        cfg = FeishuBotConfig(
+            enabled=True, app_id="cli_1", app_secret="sec_1", allowed_chat_ids=("oc_ops",),
+        )
+        svc = FeishuBotService(cfg, transport=transport)
+        self.assertTrue(svc.start()[0])
+        base = {"kind": "review_blocked", "taskRef": "TASK-R1", "notifyEpoch": 1, "roundSeq": 2}
+        r1 = svc.handle_teamup_event({**base, "reviewId": "rev-001"})
+        r2 = svc.handle_teamup_event({**base, "reviewId": "rev-002"})
+        dup = svc.handle_teamup_event({**base, "reviewId": "rev-001"})
+        self.assertTrue(r1["sent"])
+        self.assertTrue(r2["sent"])
+        self.assertFalse(r2["deduplicated"])
+        self.assertTrue(dup["deduplicated"])
+        self.assertEqual(len(transport.sent_cards), 2)
+
+    def test_disabled_or_stopped_blocks_inbound_card_and_reply(self) -> None:
+        calls: list[str] = []
+        payload_msg = {"open_id": "ou_1", "chat_id": "oc_1", "event_id": "ev-x", "text": "/status"}
+        payload_card = {
+            "open_id": "ou_1", "chat_id": "oc_1", "action_id": "act-x",
+            "action": "approve", "target_id": "req-x",
+        }
+        callbacks = {
+            "status": lambda: calls.append("status") or "ok",
+            "approve": lambda tid, actor="": calls.append(f"approve:{tid}") or "ok",
+        }
+        cfg = FeishuBotConfig(
+            enabled=True, app_id="cli_1", app_secret="sec_1",
+            allowed_open_ids=("ou_1",), allowed_chat_ids=("oc_1",),
+        )
+
+        for mode in ("unstarted", "disabled", "stopped"):
+            with self.subTest(mode=mode):
+                transport = _FakeTransport()
+                svc = FeishuBotService(replace(cfg, enabled=mode != "disabled"), transport=transport, callbacks=callbacks)
+                if mode != "unstarted":
+                    svc.start()
+                if mode == "disabled":
+                    svc._state = "running"
+                if mode == "stopped":
+                    svc.stop()
+                    transport.sent_texts.clear()
+                    transport.sent_cards.clear()
+
+                r_msg = svc.handle_inbound_message(dict(payload_msg))
+                r_card = svc.handle_card_action(dict(payload_card))
+                self.assertFalse(r_msg["accepted"])
+                self.assertFalse(r_msg["ok"])
+                self.assertFalse(r_card["accepted"])
+                self.assertFalse(r_card["ok"])
+                svc._reply_text(chat_id="oc_1", open_id="ou_1", text="direct reply")
+                self.assertEqual(transport.sent_texts, [])
+                self.assertEqual(transport.sent_cards, [])
+        self.assertEqual(calls, [])
+
+    def test_approval_toctou_expected_status_pending_approval_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = TeamUpStore(Path(td) / "teamup.sqlite3")
+            created1 = store.create_run(
+                project_id="proj-default", title="TOCTOU reject", scope="s",
+                cards=[{"cardId": "c1", "title": "t", "summary": "s", "paths": []}],
+                artifact_type="consult", approval_mode="strict", request_id="req-toctou-rej",
+            )
+            tref1 = created1["taskRef"]
+            real_cancel = store.cancel_run
+
+            def racing_cancel(ref, runtime=None, **kwargs):
+                store.approve_run(ref, expected_status="pending_approval")
+                return real_cancel(ref, runtime=runtime, **kwargs)
+
+            class _Sched:
+                def __init__(self) -> None:
+                    self.wakes = 0
+                def wake(self) -> None:
+                    self.wakes += 1
+
+            sched = _Sched()
+            with unittest.mock.patch.object(store, "cancel_run", side_effect=racing_cancel):
+                cbs = build_feishu_callbacks(store, scheduler=sched)
+                res_rej = cbs["reject"]("req-toctou-rej", task_ref=tref1)
+            self.assertFalse(res_rej["ok"])
+            self.assertIn("状态已变更", res_rej["message"])
+            self.assertEqual(store.get_run_detail(tref1)["status"], "running")
+
+            with self.assertRaises(StoreError) as ctx:
+                store.cancel_run("req-toctou-rej", expected_status="pending_approval", prune=False)
+            self.assertEqual(ctx.exception.code, "invalid_run_state")
+            self.assertEqual(ctx.exception.status, 409)
+
+            created2 = store.create_run(
+                project_id="proj-default", title="TOCTOU approve", scope="s",
+                cards=[{"cardId": "c1", "title": "t", "summary": "s", "paths": []}],
+                artifact_type="consult", approval_mode="strict", request_id="req-toctou-app",
+            )
+            tref2 = created2["taskRef"]
+            real_approve = store.approve_run
+
+            def racing_approve(ref, **kwargs):
+                store.cancel_run(ref, reason="web_cancel", prune=False)
+                return real_approve(ref, **kwargs)
+
+            with unittest.mock.patch.object(store, "approve_run", side_effect=racing_approve):
+                cbs2 = build_feishu_callbacks(store, scheduler=sched)
+                res_app = cbs2["approve"]("req-toctou-app", task_ref=tref2)
+            self.assertFalse(res_app["ok"])
+            self.assertEqual(store.get_run_detail(tref2)["status"], "cancelled")
+            self.assertEqual(sched.wakes, 0)
+
+            with self.assertRaises(StoreError) as ctx2:
+                store.approve_run("req-toctou-app", expected_status="pending_approval")
+            self.assertEqual(ctx2.exception.code, "invalid_run_state")
+            self.assertEqual(ctx2.exception.status, 409)
 
 
 if __name__ == "__main__":
