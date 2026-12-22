@@ -102,9 +102,10 @@ _ZERO_PASSED_PYTEST_SUMMARY_RE = re.compile(
 )
 _UNITTEST_RAN_RE = re.compile(r"(?i)^ran\s+(\d+)\s+tests?\b")
 _UNITTEST_OK_SKIPPED_RE = re.compile(r"(?i)^ok\s*\(\s*skipped\s*=\s*(\d+)\s*\)$")
+_UNITTEST_SEP_RE = re.compile(r"^-{5,}$")
 _UNITTEST_PROGRESS_LINE_RE = re.compile(r"^[.suFxXE]+$")
 _UNITTEST_VERBOSE_PASS_LINE_RE = re.compile(
-    r"(?i)\.\.\.\s+(?:ok|expected failure|unexpected success)\s*$"
+    r"(?i)^[^\s()]+\s+\([^)]+\)\s+\.\.\.\s+(?:ok|expected failure|unexpected success)\s*$"
 )
 _CARGO_ZERO_PASSED_RE = re.compile(
     r"(?i)^test result:\s*ok\.\s*0\s+passed;\s*0\s+failed;\s*\d+\s+ignored\b"
@@ -176,24 +177,30 @@ def _has_zero_tests_output(
         ):
             return True
 
-    # Unittest all-skipped: `Ran N tests ...` followed by `OK (skipped=N)` (or skipped >= N).
-    # Keep L2 when a passing-method indicator is present (e.g. `.ss` or `test_core ... ok`
-    # when a passing test method skips multiple subTests).
-    ut_ran: int | None = None
-    ut_skipped: int | None = None
-    for ln in lines:
-        m_ran = _UNITTEST_RAN_RE.match(ln)
-        if m_ran:
-            ut_ran = int(m_ran.group(1))
-        m_skip = _UNITTEST_OK_SKIPPED_RE.match(ln)
-        if m_skip:
-            ut_skipped = int(m_skip.group(1))
-    if ut_ran is not None and ut_skipped is not None and ut_ran > 0 and ut_skipped >= ut_ran:
-        has_ut_pass_indicator = any(
-            (_UNITTEST_PROGRESS_LINE_RE.match(ln) and "." in ln)
-            or _UNITTEST_VERBOSE_PASS_LINE_RE.search(ln)
-            for ln in lines
-        )
+    # Unittest all-skipped: attribute Ran/OK/progress strictly per-stream.
+    for s_lines in stream_lines_list:
+        ran_idx: int | None = None
+        ut_ran: int | None = None
+        for idx, ln in enumerate(s_lines):
+            m_ran = _UNITTEST_RAN_RE.match(ln)
+            if m_ran:
+                ran_idx = idx
+                ut_ran = int(m_ran.group(1))
+        if ran_idx is None or ut_ran is None or ut_ran <= 0:
+            continue
+        ut_skipped: int | None = None
+        for ln in s_lines[ran_idx + 1:]:
+            m_skip = _UNITTEST_OK_SKIPPED_RE.match(ln)
+            if m_skip:
+                ut_skipped = int(m_skip.group(1))
+        if ut_skipped is None or ut_skipped < ut_ran:
+            continue
+        sep_idx = ran_idx - 1 if (ran_idx > 0 and _UNITTEST_SEP_RE.match(s_lines[ran_idx - 1])) else ran_idx
+        body_lines = s_lines[:sep_idx]
+        if body_lines and _UNITTEST_PROGRESS_LINE_RE.match(body_lines[-1]):
+            has_ut_pass_indicator = any(ch in ".u" for ch in body_lines[-1])
+        else:
+            has_ut_pass_indicator = any(_UNITTEST_VERBOSE_PASS_LINE_RE.match(ln) for ln in body_lines)
         if not has_ut_pass_indicator:
             return True
 
@@ -208,7 +215,14 @@ def _has_zero_tests_output(
         ):
             return True
 
-    if "[notrun]" in clean_text.lower() and not has_positive_summary:
+    has_executed_progress = False
+    if is_pytest and not has_positive_summary:
+        has_executed_progress = any(
+            bool((m := _PYTEST_PROGRESS_LINE_RE.match(ln)) and any(ch in ".uFXE" for ch in m.group("syms")))
+            for ln in lines
+        )
+
+    if "[notrun]" in clean_text.lower() and not has_positive_summary and not has_executed_progress:
         return True
 
     if not has_positive_summary:
@@ -227,15 +241,8 @@ def _has_zero_tests_output(
     if _COLLECTION_OR_DESELECTED_RE.search(clean_text) and not has_positive_summary:
         return True
 
-    if is_pytest and not has_positive_summary:
-        has_executed_progress = False
-        for ln in lines:
-            m = _PYTEST_PROGRESS_LINE_RE.match(ln)
-            if m and any(ch in ".uFXE" for ch in m.group("syms")):
-                has_executed_progress = True
-                break
-        if not has_executed_progress:
-            return True
+    if is_pytest and not has_positive_summary and not has_executed_progress:
+        return True
     return False
 _INFO_ONLY_SUBCOMMANDS: frozenset[str] = frozenset({"help", "version", "rule", "linter", "info"})
 _VERSION_SHORT_V_EXES: frozenset[str] = frozenset(
