@@ -1796,6 +1796,23 @@ class McpLeaseManager:
                         shared_dirs=shared_dirs,
                         upstream_commits=job.get("upstreamCommits") or [],
                     )
+                    if (job.get("verifyCommands") and self._requires_isolated_verify(clean, job)
+                            and getattr(self.runtime, "name", "") == "local_worktree"):
+                        from .docker_verify import capture_checkout_pin
+
+                        try:
+                            handle.checkout_pin = capture_checkout_pin(
+                                handle.worktree_dir, handle.effective_base or base_commit,
+                            )
+                        except OSError:
+                            self._requeue_undelivered_claim(
+                                McpLease(dispatch_id=dispatch_id, role=clean, card_id=card_id,
+                                         task_ref=task_ref, run_id=str(job.get("runId") or ""),
+                                         handle=handle, worktree_path=str(handle.worktree_dir)),
+                                summary="无法冻结隔离验测基线，未交付代码卡已退回",
+                            )
+                            return {"ok": False, "claimed": False, "code": "isolated_verify_unavailable",
+                                    "error": "无法冻结隔离验测基线"}
                     ensure = getattr(self.runtime, "ensure_repo_map_file", None)
                     if callable(ensure):
                         try:
@@ -3385,13 +3402,24 @@ class McpLeaseManager:
                 kw["expected_snapshot_files"] = expected_snapshot_files
             if expected_git_base and _accepts_kw(runner, "expected_git_base"):
                 kw["expected_git_base"] = expected_git_base
+            # Resolve legacy calling conventions before execution. A TypeError
+            # raised inside a runner must never launch the same job again.
             try:
+                signature = inspect.signature(runner)
+            except (TypeError, ValueError):
                 return _map_unknown(runner(handle, commands, extra_pythonpath=python_paths, **kw))
-            except TypeError:
+            for args, options in (
+                ((handle, commands), {**kw, "extra_pythonpath": python_paths}),
+                ((handle, commands, python_paths), kw),
+                ((handle, commands), kw),
+            ):
                 try:
-                    return _map_unknown(runner(handle, commands, python_paths, **kw))
+                    signature.bind(*args, **options)
                 except TypeError:
-                    return _map_unknown(runner(handle, commands, **kw))
+                    continue
+                return _map_unknown(runner(*args, **options))
+            raise StoreError("isolated_verify_unavailable" if need_isolated else "verify_hook_config_invalid",
+                             "验测运行时参数不兼容", status=503 if need_isolated else 400)
         verify_fn = getattr(self.runtime, "run_verification", None)
         if callable(verify_fn):
             if need_isolated and not _accepts_kw(verify_fn, "isolated"):
@@ -3965,17 +3993,25 @@ class McpLeaseManager:
                             return self._settle_cancelled(lease, usage_snapshot=usage_snapshot)
                         raise
                     try:
-                        pass_git_base = (
-                            eff_base
-                            if (
-                                eff_base
-                                and (
-                                    getattr(self.runtime, "name", "") == "local_worktree"
-                                    or (Path(worktree_path) / ".git").exists()
-                                )
-                            )
-                            else None
-                        )
+                        pass_git_base = None
+                        if self._requires_isolated_verify(lease.role, lease.job):
+                            if getattr(self.runtime, "name", "") == "local_worktree":
+                                if not eff_base or getattr(handle, "checkout_pin", None) is None:
+                                    raise StoreError("isolated_verify_unavailable", "缺少派发时的验测基线", status=503)
+                                pass_git_base = eff_base
+                            elif eff_base:
+                                try:
+                                    (Path(worktree_path) / ".git").lstat()
+                                except FileNotFoundError:
+                                    pass  # Non-Git runtime
+                                except OSError as exc:
+                                    raise StoreError(
+                                        "isolated_verify_unavailable",
+                                        "无法读取隔离工作树元数据，请稍后重试",
+                                        status=503,
+                                    ) from exc
+                                else:
+                                    pass_git_base = eff_base
                         verify_res = self._run_verify(
                             handle,
                             verify_commands,
@@ -4066,6 +4102,8 @@ class McpLeaseManager:
                             },
                         )
                 verify_rc_raw = str(getattr(verify_res, "reason_code", "") or "")
+                if getattr(verify_res, "prelaunch_unavailable", False) is True:
+                    verify_rc_raw = "isolated_verify_unavailable"
                 verify_executed = verify_rc_raw not in ("isolated_verify_unavailable", "mcp_state_unavailable")
                 if verify_executed:
                     with self._lock:

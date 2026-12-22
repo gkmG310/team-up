@@ -2147,6 +2147,58 @@ class RemoteMcpR3CodexRegressionTests(unittest.TestCase):
                 self.assertEqual(row_c["reason_code"], "orphan_process_drain_unverified")
                 self.assertTrue(harness.app.store._is_dispatch_drain_held(row_c))
 
+    def test_isolated_downstream_verify_binds_normal_and_salvage_commits(self) -> None:
+        from unittest import mock
+
+        from teamupd.adapters.base import HostCliInfo
+        from teamupd.workers import WorkerRunOutcome
+        from trisession.headless_job import HeadlessProcessResult
+
+        clis = {"codex": HostCliInfo(role="codex", configured=True, exe="fake", status="ready", version="local")}
+        probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
+        for salvage in (False, True):
+            for drift in (False, True):
+                with self.subTest(salvage=salvage, drift=drift), _Harness(clis=clis) as harness:
+                    (harness.repo / "item.py").write_bytes(b"x = 1\n")
+                    harness.base_commit = _git_commit_repo(harness.repo, "seed", "item.py")
+                    harness.create_run(role="codex", artifact_type="code", paths=["item.py"],
+                                       verify_commands=[{"name": "unit", "argv": ["python", "-V"]}])
+                    job = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+                    job["isolatedVerifyRequired"] = True
+                    paths = []
+                    seen = []
+
+                    def worker(_cli, workspace, **kw):
+                        paths.append(Path(workspace) / "item.py")
+                        paths[-1].write_bytes(b"x = 2\n")
+                        return WorkerRunOutcome(
+                            completed=not salvage, exit_code=None if salvage else 0, elapsed_sec=5,
+                            reason_code="headless_timed_out" if salvage else "", summary="ok",
+                            session_id="session", actual_model="codex",
+                        )
+
+                    def run(_argv, cwd, **kw):
+                        seen.append((Path(cwd) / "item.py").read_bytes())
+                        if drift:
+                            paths[-1].write_bytes(b"x = 3\n")
+                        return HeadlessProcessResult("exited", 0, b"ok", b"")
+
+                    harness.app.scheduler._worker_runner = worker
+                    with (
+                        mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=probe),
+                        mock.patch("teamupd.docker_verify.run_headless_process", side_effect=run),
+                        mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+                    ):
+                        harness.app.scheduler._execute_job(job, threading.Event())
+                    row = self._dispatch_row(harness, job["dispatchId"])
+                    self.assertEqual(seen, [b"x = 2\n"], row["reason_code"])
+                    if drift:
+                        self.assertEqual(row["reason_code"], "mcp_verify_content_drift")
+                        self.assertFalse(row["commit_sha"])
+                    else:
+                        self.assertEqual(row["status"], "passed", row["reason_code"])
+                        self.assertTrue(row["commit_sha"])
+
     def test_r3_p1_3_geminiweb_read_workspace_file_redacts_all_patch_url_prefixes(self) -> None:
         prefixes = ("", "+", "-", "+ ", "- ")
         fake_val = "FAKE_CRED_PLACEHOLDER_42"

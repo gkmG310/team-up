@@ -219,6 +219,8 @@ class WorktreeHandle:
     effective_base: str = ""
     linked_mounts: list[str] = field(default_factory=list)
     repo_map_injected: bool = False
+    # Immutable bytes as dispatched, after upstream patches but before worker access.
+    checkout_pin: tuple[str, tuple[tuple[str, bytes], ...]] | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -239,6 +241,8 @@ class VerifyResult:
     reason_code: str = ""
     failure: dict[str, Any] | None = None
     pending_proc_meta: dict[str, Any] | None = None
+    # Preserve the preflight reason for diagnostics without charging an unstarted job.
+    prelaunch_unavailable: bool = False
 
 
 class RuntimeAdapter(Protocol):
@@ -926,6 +930,7 @@ class LocalWorktreeRuntime:
                 is_sensitive_fn=_is_sensitive_workspace_path,
                 expected_snapshot_files=expected_snapshot_files,
                 expected_git_base=expected_git_base,
+                checkout_pin=getattr(handle, "checkout_pin", None) if expected_git_base else None,
             )
         if cancel_check and cancel_check():
             return VerifyResult(ok=False, passed_count=0, total_count=len(commands), reason_code="task_cancelled")

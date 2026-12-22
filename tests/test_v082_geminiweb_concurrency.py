@@ -594,13 +594,15 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
         free_sem.release()
 
         with mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", side_effect=RuntimeError("boom")):
-            with self.assertRaises(RuntimeError):
-                run_isolated_docker_verification(
-                    self.root,
-                    [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}],
-                    [],
-                    semaphore=free_sem,
-                )
+            unavailable = run_isolated_docker_verification(
+                self.root,
+                [{"name": "unit", "argv": ["python", "-c", "pass"], "timeoutSec": 5}],
+                [],
+                semaphore=free_sem,
+            )
+            self.assertFalse(unavailable.ok)
+            self.assertEqual(unavailable.reason_code, "isolated_verify_unavailable")
+            self.assertNotIn("boom", str(unavailable.failure))
         self.assertTrue(free_sem.acquire(blocking=False))
         free_sem.release()
 
@@ -938,6 +940,9 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
                 full_sem.release()
                 held_slots -= 1
                 runner_mock.return_value = HeadlessProcessResult("exited", 0, b"ok", b"")
+                # The 65ms budget above tests queue contention only. Allow for
+                # actual SQLite metadata writes once a slot is available.
+                mgr.verify_total_timeout_sec = 10.0
                 sub_ok = mgr.submit(did, role="geminiweb", summary="slot freed", passed=True)
                 self.assertTrue(sub_ok["ok"])
                 self.assertTrue(sub_ok["accepted"])
@@ -4828,10 +4833,35 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
             lease = mgr._leases[did]
             mgr.edit_workspace_file(did, role="geminiweb", path="app.py", mode="write", content="x = 2\n")
 
-            for _ in range(3):
+            self.assertEqual(lease.handle.checkout_pin[0], base_sha)
+            self.assertIn("base.py", dict(lease.handle.checkout_pin[1]))
+            with (
+                mock.patch.object(lease.handle, "checkout_pin", None),
+                mock.patch("teamupd.docker_verify.run_headless_process") as runner,
+                self.assertRaises(StoreError) as missing,
+            ):
+                mgr.submit(did, role="geminiweb", summary="unavailable pin", passed=True)
+            self.assertEqual(missing.exception.status, 503)
+            self.assertEqual(lease.submit_attempts, 0)
+            self.assertEqual(self._r18_usage_rows(did), [])
+            runner.assert_not_called()
+
+            # The last timeout actually consumes the whole preflight budget.
+            # No command has started, so there must be no usage or frozen result.
+            for exhausted in (False, False, True):
+                now = [100.0]
+                clock = mock.Mock(wraps=time)
+                clock.monotonic.side_effect = lambda: now[0]
+
+                def timed_git(cmd, *args, **kwargs):
+                    if exhausted and "ls-tree" in cmd:
+                        now[0] += kwargs["timeout"] + mgr.verify_total_timeout_sec + 1
+                    return _timeout_ls_tree(cmd, *args, **kwargs)
+
                 with (
                     mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
-                    mock.patch("teamupd.docker_verify.subprocess.run", side_effect=_timeout_ls_tree),
+                    mock.patch("teamupd.docker_verify.time", clock),
+                    mock.patch("teamupd.docker_verify.subprocess.run", side_effect=timed_git) as invoked,
                     mock.patch("teamupd.docker_verify.run_headless_process") as runner,
                 ):
                     with self.assertRaises(StoreError) as cm_503:
@@ -4843,12 +4873,35 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
                             model="model-r22",
                             usage=self._r18_usage_payload(120),
                         )
+                self.assertTrue(any("ls-tree" in call.args[0] for call in invoked.call_args_list))
+                self.assertIsNone(lease.pending_verify_result)
+                self.assertIsNone(lease.pending_usage_snapshot)
                 self.assertEqual(cm_503.exception.code, "isolated_verify_unavailable")
                 self.assertEqual(cm_503.exception.status, 503)
                 self.assertIn("隔离快照基线校验基础设施暂不可用", str(cm_503.exception))
                 self.assertEqual(runner.call_count, 0)
                 self.assertEqual(lease.submit_attempts, 0)
                 self.assertEqual(self._r18_usage_rows(did), [])
+
+            # No attempt can be charged if we cannot read the candidate or
+            # reference. A real retry must still be able to consume attempt 1.
+            for helper in ("_snapshot_expected_mismatch", "_snapshot_baseline_mismatch", "parse_verify_command"):
+                with (
+                    self.subTest(stage=helper),
+                    mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                    mock.patch(("teamupd.runtime." if helper == "parse_verify_command" else "teamupd.docker_verify.")
+                               + helper, side_effect=PermissionError("fixture")) as hit,
+                    mock.patch("teamupd.docker_verify.run_headless_process") as runner,
+                ):
+                    with self.assertRaises(StoreError) as failure:
+                        mgr.submit(did, role="geminiweb", summary="unreadable", passed=True,
+                                   model="model-r22", usage=self._r18_usage_payload(120))
+                    self.assertEqual(failure.exception.status, 503)
+                    self.assertEqual(hit.call_count, 1)
+                    self.assertEqual(runner.call_count, 0)
+                    self.assertEqual(lease.submit_attempts, 0)
+                    self.assertIsNone(lease.pending_verify_result)
+                    self.assertEqual(self._r18_usage_rows(did), [])
 
             with (
                 mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
@@ -4983,7 +5036,8 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
 
         real_run = subprocess.run
 
-        # (1) 48 CRLF files under 1s budget: passes with <= 1 batched check-attr call and <= 1 cat-file call.
+        # (1) 48 CRLF files, one batch. Account 100 ms per real Git invocation
+        # on a controlled clock so host load cannot decide the 1s budget assertion.
         cmds_ok: list[list[str]] = []
 
         def _spy_run(cmd: object, *args: object, **kwargs: object) -> object:
@@ -4991,7 +5045,10 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
                 cmds_ok.append([str(c) for c in cmd])
             return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
 
-        with mock.patch("teamupd.docker_verify.subprocess.run", side_effect=_spy_run):
+        with (
+            mock.patch("teamupd.docker_verify.subprocess.run", side_effect=_spy_run),
+            mock.patch("teamupd.docker_verify.time.monotonic", side_effect=lambda: 100.0 + 0.1 * len(cmds_ok)),
+        ):
             res_ok = _snapshot_baseline_mismatch(
                 repo, snap, meta, base_sha, None, lambda _p: False,
                 deadline=time.monotonic() + 1.0,
@@ -5001,7 +5058,10 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
         cat_file_calls = [c for c in cmds_ok if "cat-file" in c]
         self.assertLessEqual(len(check_attr_calls), 1)
         self.assertEqual(len(check_attr_calls), 1)
-        self.assertEqual(len(cat_file_calls), 1)
+        self.assertEqual(len(cat_file_calls), 0)
+        self.assertEqual(sum("checkout-index" in c for c in cmds_ok), 1)
+        self.assertTrue(all("--attr-source=" + base_sha in c for c in cmds_ok if "checkout-index" in c))
+        self.assertLess(len(cmds_ok), 10)
 
         # (2) Deadline exhausted after ls-tree -> returns verify_hook_timeout and starts 0 new git queries.
         cmds_to: list[list[str]] = []
@@ -5055,25 +5115,8 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
         self.assertEqual(len([c for c in cmds_cancel if "cat-file" in c]), 0)
 
     def test_r22_empty_blob_and_non_text_codecs(self) -> None:
-        from teamupd.docker_verify import _encode_working_tree_bytes
-
-        # Empty baseline blobs skip BOM/encoding emission (matching Git checkout).
-        for enc in ("UTF-8-BOM", "UTF-16", "UTF-16LE-BOM", "UTF-32"):
-            out, err = _encode_working_tree_bytes(b"", enc)
-            self.assertEqual(out, b"", enc)
-            self.assertIsNone(err, enc)
-
-        # Non-text and non-portable codecs must fail closed with an error string (never TypeError or str return).
-        for bad_enc in ("base64_codec", "hex_codec", "rot_13", "UTF-16", "UTF-32", "punycode", "idna", "unicode_escape"):
-            out, err = _encode_working_tree_bytes(b"hello", bad_enc)
-            self.assertIsNone(out, bad_enc)
-            self.assertIsNotNone(err, bad_enc)
-
-        # Hyphenated explicit BOM encodings are accepted unambiguously.
-        out_bom, err_bom = _encode_working_tree_bytes(b"ab", "UTF-16-LE-BOM")
-        self.assertIsNone(err_bom)
-        self.assertEqual(out_bom, b"\xff\xfe" + "ab".encode("utf-16-le"))
-
+        self._require_git_or_skip()
+        # Validate the Git checkout, not a Python codec implementation.
         # text=auto eol=crlf must NOT expand binary or already-mixed blobs.
         from teamupd.docker_verify import _snapshot_baseline_mismatch
 
@@ -5086,10 +5129,11 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
         runtime_run_git(repo_auto, "init")
         runtime_run_git(repo_auto, "config", "core.autocrlf", "false")
         # Commit raw mixed-EOL and binary blobs before enabling * text=auto eol=crlf.
+        (repo_auto / "empty.bin").write_bytes(b"")
         (repo_auto / "bin.dat").write_bytes(b"a\x00b\nc\n")
         (repo_auto / "mix_raw.txt").write_bytes(b"a\r\nb\nc\n")
-        runtime_run_git(repo_auto, "add", "--", "bin.dat", "mix_raw.txt")
-        (repo_auto / ".gitattributes").write_bytes(b"* text=auto eol=crlf\n")
+        runtime_run_git(repo_auto, "add", "--", "bin.dat", "mix_raw.txt", "empty.bin")
+        (repo_auto / ".gitattributes").write_bytes(b"* text=auto eol=crlf\nempty.bin working-tree-encoding=UTF-16LE-BOM\n")
         (repo_auto / "norm.txt").write_bytes(b"a\r\nb\nc\n")
         runtime_run_git(repo_auto, "add", "--", ".gitattributes", "norm.txt")
         runtime_run_git(
@@ -5097,13 +5141,128 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
             "commit", "--no-verify", "-m", "text auto eol crlf",
         )
         auto_sha = runtime_run_git(repo_auto, "rev-parse", "HEAD").stdout.strip()
-        (snap_auto / ".gitattributes").write_bytes(b"* text=auto eol=crlf\r\n")
+        (snap_auto / ".gitattributes").write_bytes(b"* text=auto eol=crlf\r\nempty.bin working-tree-encoding=UTF-16LE-BOM\r\n")
+        (snap_auto / "empty.bin").write_bytes(b"")
         (snap_auto / "bin.dat").write_bytes(b"a\x00b\nc\n")
         (snap_auto / "mix_raw.txt").write_bytes(b"a\r\nb\nc\n")
         (snap_auto / "norm.txt").write_bytes(b"a\r\nb\r\nc\r\n")
         self.assertIsNone(
             _snapshot_baseline_mismatch(repo_auto, snap_auto, meta_auto, auto_sha, None, lambda _p: False)
         )
+
+
+    def test_dispatch_pin_tracks_actual_incremental_checkout(self) -> None:
+        self._require_git_or_skip()
+        from teamupd.docker_verify import capture_checkout_pin, _snapshot_baseline_mismatch
+
+        repo, wt, snap, meta = (self.root / x for x in ("git", "dispatch", "snapshot", "meta"))
+        for d in (repo, snap, meta):
+            d.mkdir()
+        runtime_run_git(repo, "init")
+        runtime_run_git(repo, "config", "core.autocrlf", "false")
+        runtime_run_git(repo, "config", "user.name", "Fixture")
+        runtime_run_git(repo, "config", "user.email", "fixture@example.com")
+        (repo / "plain.txt").write_bytes(b"original\n")
+        runtime_run_git(repo, "add", "plain.txt")
+        runtime_run_git(repo, "commit", "-m", "base")
+        base = runtime_run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        (repo / ".gitattributes").write_bytes(b"plain.txt text eol=crlf\n")
+        runtime_run_git(repo, "add", ".gitattributes")
+        runtime_run_git(repo, "commit", "-m", "upstream changes only attributes")
+        upstream = runtime_run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        handle = LocalWorktreeRuntime().prepare_worktree(repo, base, wt, "incremental", upstream_commits=[upstream])
+        self.assertNotEqual(handle.effective_base, base)
+        self.assertEqual((wt / "plain.txt").read_bytes(), b"original\n")
+        pin = capture_checkout_pin(wt, handle.effective_base)
+        seal_worktree_snapshot(wt, snap)
+        def compare(frozen=pin):
+            return _snapshot_baseline_mismatch(wt, snap, meta, handle.effective_base, {},
+                                               lambda _: False, checkout_pin=frozen)
+        self.assertIsNone(compare())
+        self.assertEqual(compare((base, pin[1]))[0], "isolated_verify_unavailable")
+        (snap / "plain.txt").write_bytes(b"original\r\n")
+        self.assertEqual(compare()[0], "mcp_verify_content_drift")
+        self.assertFalse(list(meta.iterdir()))
+
+    def test_reference_matches_real_checkout_and_rejects_transient_changes(self) -> None:
+        self._require_git_or_skip()
+        from teamupd.docker_verify import _snapshot_baseline_mismatch
+
+        repo, ref, snap, meta = (self.root / name for name in ("repo matrix", "ref", "snapshot", "metadata"))
+        for d in (repo, snap, meta):
+            d.mkdir()
+        runtime_run_git(repo, "init")
+        runtime_run_git(repo, "config", "core.autocrlf", "false")
+        payloads = {
+            "ident.txt": b"Version: $Id$\n",
+            "control.txt": b"\x01\x02\nB\n",
+            "late nul.txt": b"A" * 8150 + b"\x00\nB\n",
+            "rename space.txt": b"A\nB\n",
+            "large.bin": b"x" * (2 * 1024 * 1024 + 1),
+            "empty.bin": b"",
+            "unicode.txt": "中文\n".encode(),
+        }
+        for name, raw in payloads.items():
+            (repo / name).write_bytes(raw)
+        runtime_run_git(repo, "add", ".")
+        (repo / ".gitattributes").write_bytes(
+            b"*.txt text=auto eol=crlf\nident.txt -text ident\nunicode.txt text eol=lf working-tree-encoding=UTF-16LE\n"
+        )
+        runtime_run_git(repo, "add", ".gitattributes")
+        runtime_run_git(repo, "-c", "user.name=Fixture", "-c", "user.email=test@example.com", "commit", "-m", "base")
+        head = runtime_run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        runtime_run_git(repo, "worktree", "add", "--detach", str(ref), head)
+        seal_worktree_snapshot(ref, snap)
+        # Edits to the live attributes must not supply reference conversion rules.
+        (repo / ".gitattributes").write_bytes(b"* -text -ident\n")
+        compare = lambda: _snapshot_baseline_mismatch(repo, snap, meta, head, {}, lambda _: False)
+        self.assertIsNone(compare())
+        for name in payloads:
+            with self.subTest(name=name):
+                original = (snap / name).read_bytes()
+                if name == "ident.txt":
+                    changed = payloads[name]
+                elif name in ("control.txt", "late nul.txt"):
+                    changed = original.replace(b"\n", b"\r\n")
+                else:
+                    changed = original + b"!"
+                self.assertNotEqual(original, changed)
+                try:
+                    (snap / name).write_bytes(changed)
+                    self.assertEqual(compare()[0], "mcp_verify_content_drift")
+                finally:
+                    (snap / name).write_bytes(original)
+        self.assertFalse(list(meta.iterdir()))
+
+    def test_reference_rejects_external_filters_before_export(self) -> None:
+        self._require_git_or_skip()
+        from teamupd.docker_verify import _snapshot_baseline_mismatch
+
+        repo, snap, meta = (self.root / name for name in ("filter-repo", "filter-snap", "filter-meta"))
+        for d in (repo, snap, meta):
+            d.mkdir()
+        runtime_run_git(repo, "init")
+        runtime_run_git(repo, "config", "core.autocrlf", "false")
+        (repo / ".gitattributes").write_bytes(b"sample.txt filter=fixture\n")
+        (repo / "sample.txt").write_bytes(b"same bytes")
+        runtime_run_git(repo, "add", ".")
+        runtime_run_git(repo, "-c", "user.name=Fixture", "-c", "user.email=test@example.com", "commit", "-m", "base")
+        sha = runtime_run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        seal_worktree_snapshot(repo, snap)
+        (repo / ".gitattributes").write_bytes(b"sample.txt -filter\n")
+        with mock.patch("teamupd.docker_verify.subprocess.run", wraps=subprocess.run) as calls:
+            result = _snapshot_baseline_mismatch(repo, snap, meta, sha, {}, lambda _: False)
+        self.assertEqual(result[0], "isolated_verify_unavailable")
+        self.assertIn("filter", result[1])
+        self.assertFalse(any("checkout-index" in call.args[0] for call in calls.call_args_list))
+        self.assertFalse(list(meta.iterdir()))
+
+    def test_runner_type_error_is_not_a_second_invocation(self) -> None:
+        mgr, _ = self._make_isolated_verify_manager("r18")
+        with mock.patch.object(mgr.runtime, "run_verify", create=True, side_effect=TypeError("inside runner")) as run:
+            with self.assertRaisesRegex(TypeError, "inside runner"):
+                mgr._run_verify(object(), [["python", "-V"]], [], isolated=True)
+        self.assertEqual(run.call_count, 1)
 
 
 if __name__ == "__main__":

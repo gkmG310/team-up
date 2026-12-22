@@ -16,7 +16,7 @@ Security invariants:
 """
 from __future__ import annotations
 
-import codecs
+from contextlib import ExitStack
 import hashlib
 import math
 import os
@@ -347,10 +347,20 @@ def probe_docker_verify_runtime(
     }
 
 
+def capture_checkout_pin(
+    worktree_dir: Path, base: str, *, is_sensitive_fn: Callable[[str], bool] | None = None,
+) -> tuple[str, tuple[tuple[str, bytes], ...]]:
+    """Use the same visibility rules as the sandbox, before the lease is published."""
+    files: dict[str, bytes] = {}
+    seal_worktree_snapshot(worktree_dir, None, _digests=files, is_sensitive_fn=is_sensitive_fn)
+    return base, tuple(files.items())
+
+
 def seal_worktree_snapshot(
     worktree_dir: Path,
-    snapshot_dir: Path,
+    snapshot_dir: Path | None,
     *,
+    _digests: dict[str, bytes] | None = None,
     is_sensitive_fn: Callable[[str], bool] | None = None,
     max_files: int = _SNAP_MAX_FILES,
     max_bytes: int = _SNAP_MAX_BYTES,
@@ -366,9 +376,12 @@ def seal_worktree_snapshot(
 
         is_sensitive_fn = _is_sensitive_workspace_path
     src_root = Path(worktree_dir).resolve()
-    dst_root = Path(snapshot_dir).resolve()
-    dst_root.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
+    dst_root = Path(snapshot_dir).resolve() if snapshot_dir is not None else None
+    if dst_root is not None:
+        dst_root.mkdir(parents=True, exist_ok=True)
+    elif _digests is None:
+        raise ValueError("a snapshot destination or digest sink is required")
+    if dst_root is not None and os.name != "nt":
         try:
             os.chmod(dst_root, 0o755)
         except OSError:
@@ -404,6 +417,9 @@ def seal_worktree_snapshot(
                     if rel_cf in _SNAP_SKIP_DIRS:
                         skipped += 1
                         continue
+                    if dst_root is None:
+                        stack.append((Path(entry.path), rel))
+                        continue
                     target_dir = dst_root.joinpath(*rel.split("/"))
                     target_dir_res = target_dir.resolve(strict=False)
                     try:
@@ -425,46 +441,41 @@ def seal_worktree_snapshot(
                     raise ValueError(f"snapshot_file_limit_exceeded ({max_files})")
                 if bytes_copied + int(st.st_size) > max_bytes:
                     raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
-                target_path = dst_root.joinpath(*rel.split("/"))
-                target_resolved = target_path.resolve(strict=False)
-                try:
-                    target_resolved.relative_to(dst_root)
-                except ValueError as exc:
-                    raise ValueError(f"snapshot_path_escape: {rel}") from exc
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                copied_this = 0
-                if os.name != "nt":
-                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                    src_fd = os.open(entry.path, flags)
+                target_path = None
+                if dst_root is not None:
+                    target_path = dst_root.joinpath(*rel.split("/"))
                     try:
-                        fst = os.fstat(src_fd)
-                        if not stat.S_ISREG(fst.st_mode):
+                        target_path.resolve(strict=False).relative_to(dst_root)
+                    except ValueError as exc:
+                        raise ValueError(f"snapshot_path_escape: {rel}") from exc
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                copied_this = 0
+                with ExitStack() as resources:
+                    if os.name != "nt":
+                        fd = os.open(entry.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                        resources.callback(os.close, fd)
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
                             raise ValueError(f"snapshot_source_changed_non_regular: {rel}")
-                        with os.fdopen(src_fd, "rb", closefd=False) as src_f, open(target_path, "wb") as dst_f:
-                            while True:
-                                chunk = src_f.read(65536)
-                                if not chunk:
-                                    break
-                                copied_this += len(chunk)
-                                if bytes_copied + copied_this > max_bytes:
-                                    raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
-                                dst_f.write(chunk)
-                    finally:
-                        os.close(src_fd)
+                        src_f = resources.enter_context(os.fdopen(fd, "rb", closefd=False))
+                    else:
+                        src_f = resources.enter_context(open(entry.path, "rb"))
+                    dst_f = resources.enter_context(open(target_path, "wb")) if target_path else None
+                    digest = hashlib.sha256() if _digests is not None else None
+                    while chunk := src_f.read(65536):
+                        copied_this += len(chunk)
+                        if bytes_copied + copied_this > max_bytes:
+                            raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
+                        if dst_f is not None:
+                            dst_f.write(chunk)
+                        if digest is not None:
+                            digest.update(chunk)
+                    if _digests is not None and digest is not None:
+                        _digests[rel] = digest.digest()
+                if target_path and os.name != "nt":
                     try:
                         os.chmod(target_path, 0o644)
                     except OSError:
                         pass
-                else:
-                    with open(entry.path, "rb") as src_f, open(target_path, "wb") as dst_f:
-                        while True:
-                            chunk = src_f.read(65536)
-                            if not chunk:
-                                break
-                            copied_this += len(chunk)
-                            if bytes_copied + copied_this > max_bytes:
-                                raise ValueError(f"snapshot_size_limit_exceeded ({max_bytes} bytes)")
-                            dst_f.write(chunk)
                 files_copied += 1
                 bytes_copied += copied_this
     return {"filesCopied": files_copied, "bytesCopied": bytes_copied, "skipped": skipped, "scanned": scanned}
@@ -551,6 +562,7 @@ def cleanup_isolated_container(container_name: str, *, timeout: float = 15.0) ->
 def _snapshot_expected_mismatch(snapshot_dir: Path, expected_snapshot_files: dict[str, str]) -> str | None:
     """Verify sealed snapshot entries against expected raw SHA-256 values or '<deleted>' markers."""
     root = Path(snapshot_dir)
+    directories: dict[Path, set[str]] = {}
     for raw_rel, raw_expected in expected_snapshot_files.items():
         rel = _container_relpath(str(raw_rel))
         if not rel:
@@ -562,13 +574,13 @@ def _snapshot_expected_mismatch(snapshot_dir: Path, expected_snapshot_files: dic
         target_st: os.stat_result | None = None
         for idx, part in enumerate(parts):
             try:
-                exact_names = os.listdir(cur)
+                if cur not in directories:
+                    directories[cur] = set(os.listdir(cur))
+                exact_names = directories[cur]
             except FileNotFoundError:
                 target_st = None
                 missing = True
                 break
-            except OSError:
-                return f"unable to list snapshot directory: {rel}"
             if part not in exact_names:
                 target_st = None
                 missing = True
@@ -580,8 +592,6 @@ def _snapshot_expected_mismatch(snapshot_dir: Path, expected_snapshot_files: dic
                 target_st = None
                 missing = True
                 break
-            except OSError:
-                return f"unable to stat snapshot entry: {rel}"
             if _is_link_or_reparse(st):
                 return f"snapshot entry is link or reparse point: {rel}"
             if idx < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
@@ -601,17 +611,14 @@ def _snapshot_expected_mismatch(snapshot_dir: Path, expected_snapshot_files: dic
             return f"expected snapshot file is directory: {rel}"
         if not stat.S_ISREG(target_st.st_mode):
             return f"expected snapshot entry is not a regular file: {rel}"
-        try:
-            digest = hashlib.sha256()
-            with open(cur, "rb") as fh:
-                while True:
-                    chunk = fh.read(65536)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-            actual = digest.hexdigest()
-        except OSError:
-            return f"unable to read snapshot file: {rel}"
+        digest = hashlib.sha256()
+        with open(cur, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        actual = digest.hexdigest()
         if actual != expected:
             return f"snapshot sha256 mismatch: {rel}"
     return None
@@ -636,90 +643,17 @@ def _is_snapshot_excluded_path(rel: str, is_sensitive_fn: Callable[[str], bool])
     return False
 
 
-_UNTRUSTED_GIT_ENV_EXACT = frozenset((
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_COMMON_DIR",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-    "GIT_ATTR_SOURCE",
-    "GIT_ATTR_NOSYSTEM",
-))
-
-
 def _sanitized_git_env() -> dict[str, str]:
     """Return a clean environment for host Git checks with inherited GIT_* routing/config stripped."""
     env = {
         k: v
         for k, v in os.environ.items()
-        if k not in _UNTRUSTED_GIT_ENV_EXACT and not k.startswith("GIT_CONFIG")
+        if not k.upper().startswith("GIT_")
     }
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["LC_ALL"] = "C.UTF-8"
     env["GIT_OPTIONAL_LOCKS"] = "0"
     return env
-
-
-_NON_PORTABLE_TEXT_CODECS = frozenset((
-    "punycode",
-    "idna",
-    "raw-unicode-escape",
-    "unicode-escape",
-    "mbcs",
-    "oem",
-))
-_REQUIRED_BASELINE_ATTRS = frozenset(("text", "eol", "working-tree-encoding", "filter", "ident"))
-
-
-def _encode_working_tree_bytes(expected_utf8: bytes, enc_raw: str) -> tuple[bytes | None, str | None]:
-    """Encode UTF-8 baseline bytes according to Git's `working-tree-encoding` attribute."""
-    if not expected_utf8:
-        return b"", None
-    try:
-        text = expected_utf8.decode("utf-8")
-    except UnicodeDecodeError:
-        return None, "baseline blob is not valid UTF-8 for working-tree-encoding"
-    enc_clean = enc_raw.strip()
-    enc_norm = enc_clean.upper().replace("_", "-")
-    try:
-        if enc_norm == "UTF-8":
-            return text.encode("utf-8"), None
-        if enc_norm == "UTF-8-BOM":
-            return b"\xef\xbb\xbf" + text.encode("utf-8"), None
-        if enc_norm in ("UTF-16", "UTF-32"):
-            return None, f"ambiguous endianness working-tree-encoding {enc_raw!r} requires explicit LE/BE"
-        if enc_norm in ("UTF-16LE", "UTF-16-LE"):
-            return text.encode("utf-16-le"), None
-        if enc_norm in ("UTF-16BE", "UTF-16-BE"):
-            return text.encode("utf-16-be"), None
-        if enc_norm in ("UTF-16LE-BOM", "UTF-16-LE-BOM"):
-            return b"\xff\xfe" + text.encode("utf-16-le"), None
-        if enc_norm in ("UTF-16BE-BOM", "UTF-16-BE-BOM"):
-            return b"\xfe\xff" + text.encode("utf-16-be"), None
-        if enc_norm in ("UTF-32LE", "UTF-32-LE"):
-            return text.encode("utf-32-le"), None
-        if enc_norm in ("UTF-32BE", "UTF-32-BE"):
-            return text.encode("utf-32-be"), None
-        if enc_norm in ("UTF-32LE-BOM", "UTF-32-LE-BOM"):
-            return b"\xff\xfe\x00\x00" + text.encode("utf-32-le"), None
-        if enc_norm in ("UTF-32BE-BOM", "UTF-32-BE-BOM"):
-            return b"\x00\x00\xfe\xff" + text.encode("utf-32-be"), None
-        if enc_norm.lower() in _NON_PORTABLE_TEXT_CODECS:
-            return None, f"non-portable working-tree-encoding rejected: {enc_raw!r}"
-        codec_info = codecs.lookup(enc_clean)
-        if not getattr(codec_info, "_is_text_encoding", True):
-            return None, f"non-text working-tree-encoding rejected: {enc_raw!r}"
-        if codec_info.name.lower().replace("_", "-") in _NON_PORTABLE_TEXT_CODECS:
-            return None, f"non-portable working-tree-encoding rejected: {enc_raw!r}"
-        encoded = text.encode(enc_clean)
-        if not isinstance(encoded, bytes):
-            return None, f"working-tree-encoding did not produce bytes: {enc_raw!r}"
-        return encoded, None
-    except (LookupError, UnicodeError, TypeError, ValueError) as exc:
-        return None, f"unsupported or failed working-tree-encoding {enc_raw!r}: {type(exc).__name__}"
 
 
 def _snapshot_baseline_mismatch(
@@ -730,23 +664,27 @@ def _snapshot_baseline_mismatch(
     expected_snapshot_files: dict[str, str] | None,
     is_sensitive_fn: Callable[[str], bool],
     *,
+    checkout_pin: tuple[str, tuple[tuple[str, bytes], ...]] | None = None,
     deadline: float | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[str, str] | None:
     """Verify untouched baseline files and absence of extra files in the sealed snapshot.
 
-    Computes the unique exact expected working-tree bytes from immutable Git baseline blobs
-    and baseline attributes (`--source=<expected_git_base>`) using bounded, batched `subprocess.run`
-    calls (never invoking `snapshot_dir/.gitattributes`, `core.fsmonitor`, or clean filters).
-    Returns `None` on match or `(reason_code, detail)` on mismatch/abort/infrastructure failure.
+    Compare with the actual checkout frozen before dispatch. For standalone
+    callers without a dispatch, Git renders a reference in a private worktree.
+    Both paths use the pinned base for path membership and filter checks.
     """
-    del meta_root
     if not expected_git_base:
         return None
 
-    def _check_abort() -> tuple[str, str] | None:
-        if cancel_check is not None and cancel_check():
-            return ("task_cancelled", "task cancelled during snapshot baseline check")
+    next_poll = 0.0
+
+    def _check_abort(*, force: bool = True) -> tuple[str, str] | None:
+        nonlocal next_poll
+        if cancel_check is not None and (force or time.monotonic() >= next_poll):
+            if cancel_check():
+                return ("task_cancelled", "task cancelled during snapshot baseline check")
+            next_poll = time.monotonic() + 0.25
         if deadline is not None and (deadline - time.monotonic()) <= 0.0:
             return ("verify_hook_timeout", "verification total timeout budget exceeded during snapshot baseline check")
         return None
@@ -763,8 +701,14 @@ def _snapshot_baseline_mismatch(
     if abort is not None:
         return abort
 
-    if not (Path(worktree_dir) / ".git").exists():
+    try:
+        metadata = (Path(worktree_dir) / ".git").lstat()
+        if _is_link_or_reparse(metadata):
+            return ("mcp_verify_content_drift", "unexpected git metadata link")
+    except (FileNotFoundError, NotADirectoryError):
         return ("mcp_verify_content_drift", "expected git baseline metadata missing (.git absent)")
+    except OSError as exc:
+        return ("isolated_verify_unavailable", f"unable to inspect git metadata: {type(exc).__name__}")
 
     from .runtime import _git_exe
 
@@ -781,6 +725,8 @@ def _snapshot_baseline_mismatch(
         cap: float = 30.0,
         input_bytes: bytes | None = None,
         ok_codes: tuple[int, ...] = (0,),
+        reference: Path | None = None,
+        env: dict[str, str] | None = None,
     ) -> tuple[subprocess.CompletedProcess[bytes] | None, tuple[str, str] | None]:
         pre_abort = _check_abort()
         if pre_abort is not None:
@@ -791,7 +737,7 @@ def _snapshot_baseline_mismatch(
         cmd = [
             git_bin,
             "-C",
-            str(worktree_dir),
+            str(reference or worktree_dir),
             "-c",
             f"core.hooksPath={os.devnull}",
             "-c",
@@ -804,7 +750,7 @@ def _snapshot_baseline_mismatch(
                 input=input_bytes,
                 capture_output=True,
                 timeout=rem,
-                env=git_env,
+                env=env if env is not None else git_env,
                 **windows_no_window_kwargs(),
             )
         except subprocess.TimeoutExpired:
@@ -820,13 +766,20 @@ def _snapshot_baseline_mismatch(
         post_abort = _check_abort()
         if post_abort is not None:
             return None, post_abort
+        # checkout-index can exit 0 after a failed working-tree-encoding conversion.
+        if reference is not None and proc.stderr:
+            return None, ("isolated_verify_unavailable", f"git {label} reported a conversion or checkout diagnostic")
         if proc.returncode not in ok_codes:
             return None, ("isolated_verify_unavailable", f"git {label} exited with code {proc.returncode}")
         return proc, None
 
+    if not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", expected_git_base):
+        return ("isolated_verify_unavailable", "a pinned commit is required for verification")
+    git_env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    git_env["GIT_NO_LAZY_FETCH"] = "1"
     # 1) List baseline tree blobs.
     ls_proc, ls_err = _run_git_bounded(
-        ["ls-tree", "-r", "-z", "--full-tree", str(expected_git_base)],
+        ["ls-tree", "-r", "-l", "-z", "--full-tree", str(expected_git_base)],
         label="ls-tree",
         cap=30.0,
     )
@@ -837,22 +790,24 @@ def _snapshot_baseline_mismatch(
     if raw_ls and not raw_ls.endswith(b"\x00"):
         return ("isolated_verify_unavailable", "truncated git ls-tree output during snapshot baseline check")
 
-    base_regular: dict[str, str] = {}
+    base_regular: dict[str, int] = {}
     for raw_entry in raw_ls[:-1].split(b"\x00") if raw_ls else []:
         if not raw_entry:
             continue
         tab_idx = raw_entry.find(b"\t")
         if tab_idx <= 0:
             return ("isolated_verify_unavailable", "malformed git ls-tree entry during snapshot baseline check")
-        hdr_fields = raw_entry[:tab_idx].decode("ascii", errors="replace").split(" ")
-        if len(hdr_fields) < 3:
+        hdr_fields = raw_entry[:tab_idx].decode("ascii", errors="replace").split()
+        if len(hdr_fields) != 4:
             return ("isolated_verify_unavailable", "malformed git ls-tree header during snapshot baseline check")
         mode, obj_type, oid = hdr_fields[0], hdr_fields[1], hdr_fields[2]
         rel = raw_entry[tab_idx + 1 :].decode("utf-8", errors="surrogateescape")
         if os.name == "nt":
             rel = rel.replace("\\", "/")
         if obj_type == "blob" and mode in ("100644", "100755"):
-            base_regular[rel] = oid
+            if not re.fullmatch(r"[0-9]{1,18}", hdr_fields[3]) or rel in base_regular:
+                return ("isolated_verify_unavailable", "invalid baseline file metadata")
+            base_regular[rel] = int(hdr_fields[3])
 
     # 2) Scan snapshot directory and verify extra / missing files.
     cand_present: set[str] = set()
@@ -872,9 +827,6 @@ def _snapshot_baseline_mismatch(
     try:
         stack: list[tuple[Path, str]] = [(Path(snapshot_dir), "")]
         while stack:
-            abort = _check_abort()
-            if abort is not None:
-                return abort
             cur_dir, rel_prefix = stack.pop()
             with os.scandir(cur_dir) as it:
                 for entry in it:
@@ -913,178 +865,171 @@ def _snapshot_baseline_mismatch(
     if missing:
         return ("mcp_verify_content_drift", f"expected baseline file missing from snapshot: {missing[0]}")
 
+    pinned = None
+    if checkout_pin is not None:
+        if checkout_pin[0] != expected_git_base:
+            return ("isolated_verify_unavailable", "dispatch base does not match verification base")
+        pinned = dict(checkout_pin[1])
+        if (pinned.keys() - cand_all) != set(expected_untouched):
+            return ("mcp_verify_content_drift", "dispatch file set differs from Git baseline")
     if not expected_untouched:
         return None
 
-    # 3) Single config query for core.autocrlf and core.eol.
-    cfg_proc, cfg_err = _run_git_bounded(
-        ["config", "--null", "--get-regexp", r"^core\.(autocrlf|eol)$"],
-        label="config",
-        cap=10.0,
-        ok_codes=(0, 1),
-    )
-    if cfg_err is not None or cfg_proc is None:
-        return cfg_err
+    if len(expected_untouched) > _SNAP_MAX_FILES or (
+        pinned is None and sum(base_regular[p] for p in expected_untouched) > _SNAP_MAX_BYTES
+    ):
+        return ("isolated_verify_unavailable", "baseline checkout exceeds snapshot limits")
 
-    raw_cfg = cfg_proc.stdout or b""
-    if raw_cfg and not raw_cfg.endswith(b"\x00"):
-        return ("isolated_verify_unavailable", "truncated git config output during snapshot baseline check")
-
-    autocrlf = ""
-    core_eol = ""
-    if raw_cfg:
-        for entry in raw_cfg[:-1].split(b"\x00"):
-            if not entry:
-                continue
-            key_b, sep, val_b = entry.partition(b"\n")
-            key = key_b.decode("utf-8", errors="replace").strip().lower()
-            val = val_b.decode("utf-8", errors="replace").strip().lower() if sep else ""
-            if key == "core.autocrlf":
-                if val in ("true", "1", "yes", "on"):
-                    autocrlf = "true"
-                elif val in ("false", "0", "no", "off"):
-                    autocrlf = "false"
-                else:
-                    autocrlf = val
-            elif key == "core.eol":
-                core_eol = val
-
-    native_eol = "crlf" if os.name == "nt" else "lf"
-    effective_core_eol = native_eol if core_eol in ("", "native") else core_eol
-
-    # 4) Batched check-attr (up to 500 paths per batch).
-    file_attrs: dict[str, dict[str, str]] = {}
-    for start in range(0, len(expected_untouched), 500):
-        batch = expected_untouched[start : start + 500]
-        stdin_bytes = b"\x00".join(p.encode("utf-8", errors="surrogateescape") for p in batch) + b"\x00"
-        attr_proc, attr_err = _run_git_bounded(
-            [
-                "check-attr",
-                f"--source={expected_git_base}",
-                "-z",
-                "--stdin",
-                "text",
-                "eol",
-                "working-tree-encoding",
-                "filter",
-                "ident",
-            ],
-            label="check-attr",
-            cap=30.0,
-            input_bytes=stdin_bytes,
+    def _check_filters(batch, paths, **opts):
+        attrs, error = _run_git_bounded(
+            ["-c", f"core.attributesFile={os.devnull}", f"--attr-source={expected_git_base}",
+             "check-attr", f"--source={expected_git_base}", "-z", "--stdin", "filter"],
+            label="check-attr", input_bytes=paths, **opts,
         )
-        if attr_err is not None or attr_proc is None:
-            return attr_err
-        raw_attr = attr_proc.stdout or b""
-        if not raw_attr or not raw_attr.endswith(b"\x00"):
-            return ("isolated_verify_unavailable", "truncated git check-attr output during snapshot baseline check")
-        tokens = raw_attr[:-1].split(b"\x00")
-        if len(tokens) != len(batch) * len(_REQUIRED_BASELINE_ATTRS) * 3:
-            return ("isolated_verify_unavailable", "incomplete or malformed git check-attr NUL triplets during snapshot baseline check")
-        for idx in range(0, len(tokens), 3):
-            rel_key = tokens[idx].decode("utf-8", errors="surrogateescape")
-            if os.name == "nt":
-                rel_key = rel_key.replace("\\", "/")
-            attr_name = tokens[idx + 1].decode("utf-8", errors="replace").strip().lower()
-            attr_val = tokens[idx + 2].decode("utf-8", errors="replace").strip()
-            file_attrs.setdefault(rel_key, {})[attr_name] = attr_val
-        if any(not _REQUIRED_BASELINE_ATTRS.issubset(file_attrs.get(rel, ())) for rel in batch):
-            return ("isolated_verify_unavailable", "incomplete git check-attr output during snapshot baseline check")
+        if error:
+            return error
+        assert attrs is not None
+        triplets = attrs.stdout.split(b"\0")
+        if len(triplets) != len(batch) * 3 + 1 or triplets[-1]:
+            return ("isolated_verify_unavailable", "incomplete checkout attributes")
+        for idx, rel in enumerate(batch):
+            name, attr, value = triplets[idx * 3:idx * 3 + 3]
+            if name != rel.encode("utf-8", errors="surrogateescape") or attr != b"filter":
+                return ("isolated_verify_unavailable", "invalid checkout attributes")
+            if value not in (b"unspecified", b"unset"):
+                return ("isolated_verify_unavailable", f"unsupported external checkout filter: {rel}")
+        return None
 
-    # 5) Batched cat-file --batch via subprocess.run (up to 128 blobs per batch).
-    snap_root = Path(snapshot_dir)
-    for start in range(0, len(expected_untouched), 128):
-        batch = expected_untouched[start : start + 128]
-        oids_input = ("\n".join(base_regular[rel] for rel in batch) + "\n").encode("ascii")
-        cat_proc, cat_err = _run_git_bounded(
-            ["cat-file", "--batch"],
-            label="cat-file",
-            cap=30.0,
-            input_bytes=oids_input,
-        )
-        if cat_err is not None or cat_proc is None:
-            return cat_err
-        buf = cat_proc.stdout or b""
-        buf_len = len(buf)
-        pos = 0
-        for rel in batch:
-            abort = _check_abort()
-            if abort is not None:
-                return abort
-            nl_idx = buf.find(b"\n", pos)
-            if nl_idx < 0:
-                return ("isolated_verify_unavailable", f"git cat-file stream ended early for baseline file: {rel}")
-            hdr_parts = buf[pos:nl_idx].decode("ascii", errors="replace").strip().split(" ")
-            if len(hdr_parts) < 3 or hdr_parts[0] != base_regular[rel] or hdr_parts[1] != "blob":
-                return ("isolated_verify_unavailable", f"git baseline object mismatch or non-blob: {rel}")
-            if not (hdr_parts[2].isascii() and hdr_parts[2].isdigit()):
-                return ("isolated_verify_unavailable", f"malformed git cat-file blob size for baseline file: {rel}")
-            blob_size = int(hdr_parts[2])
-            payload_start = nl_idx + 1
-            payload_end = payload_start + blob_size
-            if payload_end + 1 > buf_len or buf[payload_end : payload_end + 1] != b"\n":
-                return ("isolated_verify_unavailable", f"truncated git baseline blob stream: {rel}")
-            base_bytes = buf[payload_start:payload_end]
-            pos = payload_end + 1
-
+    if pinned is not None:
+        # Never materialise a second checkout for a live lease. Git supplies
+        # membership and filter metadata, the dispatch supplies the exact bytes.
+        for start in range(0, len(expected_untouched), 500):
+            batch = expected_untouched[start:start + 500]
+            paths = b"".join(p.encode("utf-8", errors="surrogateescape") + b"\0" for p in batch)
+            error = _check_filters(batch, paths)
+            if error:
+                return error
             try:
-                snap_bytes = (snap_root / rel).read_bytes()
+                # Applying upstream .gitattributes changes incrementally can leave
+                # different bytes than a fresh checkout of exactly the same tree.
+                for rel in batch:
+                    digest = hashlib.sha256()
+                    with (snapshot_dir / rel).open("rb") as snap:
+                        while True:
+                            abort = _check_abort(force=False)
+                            if abort:
+                                return abort
+                            chunk = snap.read(65536)
+                            if not chunk:
+                                break
+                            digest.update(chunk)
+                    if digest.digest() != pinned[rel]:
+                        return ("mcp_verify_content_drift", f"dispatch file modified in snapshot: {rel}")
             except OSError as exc:
-                return ("isolated_verify_unavailable", f"unable to read snapshot file {rel}: {type(exc).__name__}")
+                return ("isolated_verify_unavailable", f"unable to read snapshot: {type(exc).__name__}")
+        return _check_abort()
 
-            attrs = file_attrs.get(rel, {})
-            text_val = attrs.get("text", "unspecified").lower()
-            eol_val = attrs.get("eol", "unspecified").lower()
-            wte_val = attrs.get("working-tree-encoding", "unspecified")
-            wte_low = wte_val.lower()
-            filter_val = attrs.get("filter", "unspecified").lower()
-            ident_val = attrs.get("ident", "unspecified").lower()
+    # Resolve the object store once. Never use the live index, config includes or
+    # mutable .gitattributes in the checkout that supplies the bytes to compare.
+    cfg, error = _run_git_bounded(
+        ["config", "--null", "--get-regexp", r"^core\.(autocrlf|eol)$"],
+        label="config", cap=10.0, ok_codes=(0, 1),
+    )
+    if error:
+        return error
+    eol_config: list[str] = []
+    assert cfg is not None
+    cfg_data = cfg.stdout or b""
+    if cfg_data and not cfg_data.endswith(b"\0"):
+        return ("isolated_verify_unavailable", "truncated git config")
+    for record in cfg_data.split(b"\0"):
+        if not record:
+            continue
+        key, sep, value = record.partition(b"\n")
+        if key.lower() not in (b"core.autocrlf", b"core.eol") or not value.isascii():
+            return ("isolated_verify_unavailable", "invalid git checkout setting")
+        setting = (value if sep else b"true").decode("ascii")
+        eol_config.extend(["-c", f"{key.decode('ascii')}={setting}"])
+    objects, error = _run_git_bounded(
+        ["rev-parse", "--path-format=absolute", "--git-path", "objects"], label="object store",
+    )
+    if error:
+        return error
+    assert objects is not None
+    odb = os.fsdecode(objects.stdout.rstrip(b"\r\n"))
+    if not os.path.isabs(odb) or os.pathsep in odb or "\n" in odb or "\0" in odb:
+        return ("isolated_verify_unavailable", "invalid git object store")
+    isolated_env = {k: v for k, v in git_env.items() if not k.upper().startswith("GIT_")}
+    isolated_env.update(
+        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1",
+        GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0",
+    )
+    try:
+        with tempfile.TemporaryDirectory(dir=meta_root, prefix="base-") as temp:
+            reference = Path(temp)
+            fmt = "sha256" if len(expected_git_base) == 64 else "sha1"
+            _, error = _run_git_bounded(
+                ["init", "-q", "--template=", "--initial-branch=reference", f"--object-format={fmt}"],
+                reference=reference, env=isolated_env, label="init",
+            )
+            if error:
+                return error
+            isolated_env.update(
+                GIT_ALTERNATE_OBJECT_DIRECTORIES=odb,
+                GIT_DIR=str(reference / ".git"),
+                GIT_INDEX_FILE=str(reference / ".git" / "index"),
+                GIT_WORK_TREE=str(reference),
+            )
 
-            if filter_val not in ("unspecified", "unset") and snap_bytes != base_bytes:
-                return ("isolated_verify_unavailable", f"unsupported git filter attribute for baseline file: {rel}")
-            if ident_val == "set" and b"$Id$" in base_bytes and snap_bytes != base_bytes:
-                return ("isolated_verify_unavailable", f"unsupported git ident ($Id$) expansion for baseline file: {rel}")
+            def _reference_git(args: list[str], data: bytes | None = None):
+                return _run_git_bounded(
+                    ["-c", f"core.attributesFile={os.devnull}", "-c", "core.symlinks=false",
+                     *eol_config, f"--attr-source={expected_git_base}", *args],
+                    label=args[0], reference=reference, env=isolated_env, input_bytes=data,
+                )
 
-            if text_val == "unset" or eol_val == "lf":
-                want_crlf = False
-            elif eol_val == "crlf":
-                want_crlf = True
-            elif text_val in ("set", "auto"):
-                if autocrlf == "true":
-                    want_crlf = True
-                elif autocrlf == "input":
-                    want_crlf = False
-                else:
-                    want_crlf = effective_core_eol == "crlf"
-            else:
-                want_crlf = autocrlf == "true"
-
-            is_explicit_text = (text_val == "set") or (eol_val == "crlf" and text_val == "unspecified")
-            if want_crlf:
-                if (not is_explicit_text) and b"\x00" in base_bytes[:8000]:
-                    expected_utf8 = base_bytes
-                elif b"\r" not in base_bytes:
-                    expected_utf8 = base_bytes.replace(b"\n", b"\r\n")
-                elif is_explicit_text:
-                    expected_utf8 = re.sub(rb"(?<!\r)\n", b"\r\n", base_bytes)
-                else:
-                    expected_utf8 = base_bytes
-            else:
-                expected_utf8 = base_bytes
-
-            if wte_low not in ("", "unspecified", "unset"):
-                encoded_bytes, enc_err = _encode_working_tree_bytes(expected_utf8, wte_val)
-                if enc_err is not None or encoded_bytes is None:
-                    return ("isolated_verify_unavailable", f"{enc_err}: {rel}")
-                expected_bytes = encoded_bytes
-            else:
-                expected_bytes = expected_utf8
-
-            if snap_bytes != expected_bytes:
-                return ("mcp_verify_content_drift", f"baseline file modified in snapshot: {rel}")
-        if pos != buf_len:
-            return ("isolated_verify_unavailable", "malformed git cat-file trailing bytes during snapshot baseline check")
-    return None
+            _, error = _reference_git(["read-tree", expected_git_base])
+            if error:
+                return error
+            # Only regular, visible, unchanged paths. No checkout of links, gitlinks
+            # or private files. Compare streams instead of buffering an entire batch.
+            total = 0
+            start = 0
+            while start < len(expected_untouched):
+                batch: list[str] = []
+                raw_bytes = 0
+                for rel in expected_untouched[start:start + 500]:
+                    # Bound transient expansion (e.g. ident) in standalone exports.
+                    if batch and raw_bytes + base_regular[rel] > 4 * 1024 * 1024:
+                        break
+                    batch.append(rel)
+                    raw_bytes += base_regular[rel]
+                start += len(batch)
+                paths = b"".join(p.encode("utf-8", errors="surrogateescape") + b"\0" for p in batch)
+                error = _check_filters(batch, paths, reference=reference, env=isolated_env)
+                if error:
+                    return error
+                _, error = _reference_git(["checkout-index", "-z", "--stdin"], paths)
+                if error:
+                    return error
+                for rel in batch:
+                    with (reference / rel).open("rb") as ref, (snapshot_dir / rel).open("rb") as snap:
+                        while True:
+                            abort = _check_abort(force=False)
+                            if abort:
+                                return abort
+                            chunk = ref.read(64 * 1024)
+                            total += len(chunk)
+                            if total > _SNAP_MAX_BYTES:
+                                return ("isolated_verify_unavailable", "checkout exceeds snapshot size limit")
+                            if chunk != snap.read(64 * 1024):
+                                return ("mcp_verify_content_drift", f"baseline file modified in snapshot: {rel}")
+                            if not chunk:
+                                break
+                    (reference / rel).unlink()
+    except (OSError, ValueError) as exc:
+        return ("isolated_verify_unavailable", f"unable to compare Git checkout: {type(exc).__name__}")
+    return _check_abort()
 
 
 def run_isolated_docker_verification(
@@ -1101,6 +1046,7 @@ def run_isolated_docker_verification(
     semaphore: threading.BoundedSemaphore | None = None,
     expected_snapshot_files: dict[str, str] | None = None,
     expected_git_base: str | None = None,
+    checkout_pin: tuple[str, tuple[tuple[str, bytes], ...]] | None = None,
 ) -> Any:
     """Execute preset `verifyCommands` against a sealed worktree snapshot inside a hardened container."""
     from .runtime import VerifyResult, parse_verify_command
@@ -1137,6 +1083,8 @@ def run_isolated_docker_verification(
     snap_root: Path | None = None
     meta_root: Path | None = None
     keep_snap_root = False
+    passed = 0
+    preflight = True
     try:
         if cancel_check and cancel_check():
             return VerifyResult(
@@ -1154,6 +1102,7 @@ def run_isolated_docker_verification(
                     passed_count=0,
                     total_count=len(commands),
                     reason_code="verify_hook_timeout",
+                    prelaunch_unavailable=(passed == 0),
                     failure={
                         "checkName": "isolated-docker-preflight",
                         "exitCode": None,
@@ -1183,6 +1132,7 @@ def run_isolated_docker_verification(
                     passed_count=0,
                     total_count=len(commands),
                     reason_code="verify_hook_timeout",
+                    prelaunch_unavailable=(passed == 0),
                     failure={
                         "checkName": "isolated-docker-preflight",
                         "exitCode": None,
@@ -1218,6 +1168,7 @@ def run_isolated_docker_verification(
                 passed_count=0,
                 total_count=len(commands),
                 reason_code="verify_hook_timeout",
+                prelaunch_unavailable=(passed == 0),
                 failure={
                     "checkName": "isolated-docker-snapshot",
                     "exitCode": None,
@@ -1282,6 +1233,7 @@ def run_isolated_docker_verification(
                 expected_git_base,
                 expected_snapshot_files,
                 eff_sensitive_fn,
+                checkout_pin=checkout_pin,
                 deadline=deadline,
                 cancel_check=cancel_check,
             )
@@ -1299,6 +1251,7 @@ def run_isolated_docker_verification(
                     passed_count=0,
                     total_count=len(commands),
                     reason_code=err_rc,
+                    prelaunch_unavailable=err_rc == "verify_hook_timeout",
                     failure={
                         "checkName": "isolated-snapshot-verify",
                         "exitCode": None if err_rc in ("mcp_verify_content_drift", "verify_hook_timeout") else -1,
@@ -1325,7 +1278,6 @@ def run_isolated_docker_verification(
                     py_entries.append(c_entry)
         container_pythonpath = ":".join(py_entries)
 
-        passed = 0
         for idx, raw in enumerate(commands):
             if cancel_check and cancel_check():
                 return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
@@ -1353,7 +1305,11 @@ def run_isolated_docker_verification(
                     reason_code="verify_hook_config_invalid",
                     failure={"checkName": name, "exitCode": -1, "outputPreview": f"cwd outside worktree: {cwd_rel}"},
                 )
-            if not snap_cwd.is_dir():
+            try:
+                valid_cwd = stat.S_ISDIR(snap_cwd.stat().st_mode)
+            except (FileNotFoundError, NotADirectoryError):
+                valid_cwd = False
+            if not valid_cwd:
                 return VerifyResult(
                     ok=False, passed_count=passed, total_count=len(commands),
                     reason_code="verify_hook_config_invalid",
@@ -1377,6 +1333,7 @@ def run_isolated_docker_verification(
                     return VerifyResult(
                         ok=False, passed_count=passed, total_count=len(commands),
                         reason_code="verify_hook_timeout",
+                        prelaunch_unavailable=(passed == 0),
                         failure={
                             "checkName": name,
                             "exitCode": None,
@@ -1487,6 +1444,7 @@ def run_isolated_docker_verification(
                             passed_count=passed,
                             total_count=len(commands),
                             reason_code="verify_hook_timeout",
+                            prelaunch_unavailable=(passed == 0),
                             failure={
                                 "checkName": name,
                                 "exitCode": None,
@@ -1498,6 +1456,7 @@ def run_isolated_docker_verification(
                         passed_count=passed,
                         total_count=len(commands),
                         reason_code="headless_launch_failed",
+                        prelaunch_unavailable=(passed == 0),
                         failure={
                             "checkName": name,
                             "exitCode": -1,
@@ -1572,6 +1531,7 @@ def run_isolated_docker_verification(
                     passed_count=passed,
                     total_count=len(commands),
                     reason_code="verify_hook_timeout",
+                    prelaunch_unavailable=(passed == 0),
                     failure={
                         "checkName": name,
                         "exitCode": None,
@@ -1677,6 +1637,7 @@ def run_isolated_docker_verification(
                         passed_count=passed,
                         total_count=len(commands),
                         reason_code="verify_hook_timeout",
+                        prelaunch_unavailable=(passed == 0),
                         failure={
                             "checkName": name,
                             "exitCode": None,
@@ -1693,6 +1654,8 @@ def run_isolated_docker_verification(
             cleanup_ok = True
             pending_meta_out: dict[str, Any] | None = None
             try:
+                # This is the first point at which a command may actually run.
+                preflight = False
                 container_started = True
                 res = run_headless_process(
                     docker_argv,
@@ -1898,6 +1861,17 @@ def run_isolated_docker_verification(
             passed += 1
 
         return VerifyResult(ok=True, passed_count=passed, total_count=len(commands))
+    except (JobDrainUnverified, JobLaunchUnstarted):
+        raise
+    except Exception as exc:
+        if not preflight:
+            raise
+        return VerifyResult(
+            ok=False, passed_count=0, total_count=len(commands),
+            reason_code="isolated_verify_unavailable",
+            failure={"checkName": "isolated-snapshot-verify", "exitCode": -1,
+                     "outputPreview": f"preflight failed: {type(exc).__name__}"},
+        )
     finally:
         try:
             if meta_root is not None:
