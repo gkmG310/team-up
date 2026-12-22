@@ -6,9 +6,14 @@ import json
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
+
+_SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
 
 from teamupd.pr_review_loop import (
     PrReviewLedger,
@@ -238,9 +243,9 @@ class TestPrReviewLoop(unittest.TestCase):
             short_sha2 = full_sha2[:8]
             ledger.record_review("acme/repo", 2, short_sha2, verdict="changes_requested", summary="fix")
             check_full = ledger.should_review("acme/repo", 2, full_sha2)
-            self.assertFalse(check_full["shouldReview"])
-            self.assertEqual(check_full["reason"], "already_reviewed_sha")
-            self.assertEqual(check_full["previousVerdict"], "changes_requested")
+            self.assertTrue(check_full["shouldReview"])
+            self.assertEqual(check_full["reason"], "new_head_sha")
+            self.assertIsNone(check_full["previousVerdict"])
 
             # Ambiguous short SHA matching two recorded full SHAs must raise ValueError
             sha_a = "deadbeef00" + "0" * 30
@@ -456,6 +461,186 @@ class TestPrReviewLoop(unittest.TestCase):
             for bad_limit in (True, False, "10", 1.5):
                 with self.assertRaises(ValueError):
                     ledger.list_pr_history("acme/repo", 88, limit=bad_limit)  # type: ignore[arg-type]
+
+    def test_stale_claim_rejected_after_takeover(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger = PrReviewLedger(Path(tmpdir) / "pr_reviews.db")
+            sha = "a" * 40
+            t0 = datetime(2026, 12, 22, 10, 0, 0, tzinfo=timezone.utc)
+            t_takeover = t0 + timedelta(minutes=31)
+            t_b_done = t0 + timedelta(minutes=32)
+
+            # A claims at t0
+            claim_a = ledger.claim_review(
+                "acme/repo",
+                101,
+                sha,
+                reviewer_role="worker-a",
+                review_id="rev-a",
+                stale_in_progress_sec=1800,
+                now=t0,
+            )
+            self.assertTrue(claim_a["claimed"])
+            self.assertGreater(claim_a["claimGen"], 0)
+
+            # B takes over at t0 + 31m after A's lease becomes stale
+            claim_b = ledger.claim_review(
+                "acme/repo",
+                101,
+                sha,
+                reviewer_role="worker-b",
+                review_id="rev-b",
+                stale_in_progress_sec=1800,
+                now=t_takeover,
+            )
+            self.assertTrue(claim_b["claimed"])
+            self.assertGreater(claim_b["claimGen"], claim_a["claimGen"])
+
+            # B records changes_requested
+            rec_b = ledger.record_review(
+                "acme/repo",
+                101,
+                sha,
+                verdict="changes_requested",
+                reviewer_role="worker-b",
+                summary="needs fix",
+                review_id="rev-b",
+                claim_gen=claim_b["claimGen"],
+                updated_at=t_b_done,
+            )
+            self.assertEqual(rec_b["verdict"], "changes_requested")
+
+            # Idempotent repeat of exact same verdict for same review_id succeeds
+            rec_b_repeat = ledger.record_review(
+                "acme/repo",
+                101,
+                sha,
+                verdict="changes_requested",
+                reviewer_role="worker-b",
+                summary="needs fix",
+                review_id="rev-b",
+                claim_gen=claim_b["claimGen"],
+                updated_at=t_b_done + timedelta(seconds=1),
+            )
+            self.assertEqual(rec_b_repeat["verdict"], "changes_requested")
+
+            # Changing recorded completed verdict without force/override_verdict fails
+            with self.assertRaises(ValueError):
+                ledger.record_review(
+                    "acme/repo",
+                    101,
+                    sha,
+                    verdict="approved",
+                    reviewer_role="worker-b",
+                    review_id="rev-b",
+                    claim_gen=claim_b["claimGen"],
+                )
+
+            # Late A tries to record approved (even with older updated_at) -> rejected
+            with self.assertRaises(ValueError):
+                ledger.record_review(
+                    "acme/repo",
+                    101,
+                    sha,
+                    verdict="approved",
+                    reviewer_role="worker-a",
+                    review_id="rev-a",
+                    claim_gen=claim_a["claimGen"],
+                    updated_at=t0 + timedelta(minutes=1),
+                )
+            with self.assertRaises(ValueError):
+                ledger.record_review(
+                    "acme/repo",
+                    101,
+                    sha,
+                    verdict="approved",
+                    reviewer_role="worker-a",
+                    review_id="rev-a",
+                    updated_at=t0 + timedelta(minutes=1),
+                )
+
+            # should_review and list_pr_history(limit=1) both agree on changes_requested
+            check = ledger.should_review("acme/repo", 101, sha)
+            self.assertFalse(check["shouldReview"])
+            self.assertEqual(check["previousVerdict"], "changes_requested")
+            history = ledger.list_pr_history("acme/repo", 101, limit=1)
+            self.assertEqual(len(history), 1)
+            self.assertEqual(history[0]["verdict"], "changes_requested")
+
+    def test_force_strict_bool_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger = PrReviewLedger(Path(tmpdir) / "pr_reviews.db")
+            sha = "f" * 40
+            ledger.record_review("acme/repo", 102, sha, verdict="approved", summary="ok")
+
+            for bad_force in ("false", "0", "", "no", "true", 1, 0):
+                with self.assertRaises(ValueError):
+                    ledger.should_review("acme/repo", 102, sha, force=bad_force)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    ledger.claim_review("acme/repo", 102, sha, force=bad_force)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    ledger.record_review(
+                        "acme/repo",
+                        102,
+                        sha,
+                        verdict="changes_requested",
+                        force=bad_force,  # type: ignore[arg-type]
+                    )
+
+            check = ledger.should_review("acme/repo", 102, sha)
+            self.assertFalse(check["shouldReview"])
+            self.assertEqual(check["previousVerdict"], "approved")
+
+    def test_repo_case_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger = PrReviewLedger(Path(tmpdir) / "pr_reviews.db")
+            sha = "1" * 40
+            claim = ledger.claim_review("Acme/Repo", 103, sha, reviewer_role="worker-a", review_id="rev-case")
+            self.assertTrue(claim["claimed"])
+            self.assertEqual(claim["repo"], "acme/repo")
+
+            dup_claim = ledger.claim_review("acme/repo", 103, sha, reviewer_role="worker-b", review_id="rev-b")
+            self.assertFalse(dup_claim["claimed"])
+            self.assertEqual(dup_claim["reason"], "review_in_progress")
+
+            rec = ledger.record_review(
+                "ACME/REPO",
+                103,
+                sha,
+                verdict="approved",
+                reviewer_role="worker-a",
+                review_id="rev-case",
+                claim_gen=claim["claimGen"],
+            )
+            self.assertEqual(rec["repo"], "acme/repo")
+
+            check = ledger.should_review("acme/repo", 103, sha)
+            self.assertFalse(check["shouldReview"])
+            self.assertEqual(check["previousVerdict"], "approved")
+
+            hist_upper = ledger.list_pr_history("Acme/Repo", 103, limit=5)
+            hist_lower = ledger.list_pr_history("acme/repo", 103, limit=5)
+            self.assertEqual(len(hist_upper), len(hist_lower))
+            self.assertEqual(hist_upper[0]["verdict"], "approved")
+
+    def test_short_sha_does_not_prove_full_shas_reviewed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger = PrReviewLedger(Path(tmpdir) / "pr_reviews.db")
+            short_sha = "abcdef1"
+            full_sha_a = "abcdef1" + ("a" * 33)
+            full_sha_b = "abcdef1" + ("b" * 33)
+
+            ledger.record_review("acme/repo", 104, short_sha, verdict="approved", summary="short")
+
+            for full_sha in (full_sha_a, full_sha_b):
+                check = ledger.should_review("acme/repo", 104, full_sha)
+                self.assertTrue(check["shouldReview"])
+                self.assertEqual(check["reason"], "new_head_sha")
+                self.assertIsNone(check["previousVerdict"])
+
+                claim = ledger.claim_review("acme/repo", 104, full_sha, reviewer_role="worker", review_id=f"r-{full_sha[7]}")
+                self.assertTrue(claim["claimed"])
+                self.assertEqual(claim["headSha"], full_sha)
 
 
 if __name__ == "__main__":
