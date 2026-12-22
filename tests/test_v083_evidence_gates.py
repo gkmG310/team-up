@@ -1256,6 +1256,9 @@ class TestEvidenceGates(unittest.TestCase):
 
         # Real pytest subprocess checks when pytest is installed.
         if importlib.util.find_spec("pytest") is not None:
+            import os
+
+            env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTHONPATH": "", "PYTEST_ADDOPTS": ""}
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 xfail_only_file = tmp_path / "test_xfail_only.py"
@@ -1268,7 +1271,8 @@ class TestEvidenceGates(unittest.TestCase):
                 )
                 for flags in (["-q"], ["-qq", "-s"], ["-q", "-rx"]):
                     argv = [sys.executable, "-m", "pytest", *flags, str(xfail_only_file)]
-                    proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+                    proc = subprocess.run(argv, env=env, capture_output=True, text=True, check=False)
+                    self.assertEqual(proc.returncode, 0, msg=f"flags={flags} stderr={proc.stderr}")
                     rec = {
                         "name": "pytest",
                         "argv": argv,
@@ -1291,7 +1295,8 @@ class TestEvidenceGates(unittest.TestCase):
                     encoding="utf-8",
                 )
                 argv_mixed = [sys.executable, "-m", "pytest", "-q", str(mixed_file)]
-                proc_m = subprocess.run(argv_mixed, capture_output=True, text=True, check=False)
+                proc_m = subprocess.run(argv_mixed, env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(proc_m.returncode, 0, msg=f"stderr={proc_m.stderr}")
                 rec_m = {
                     "name": "pytest",
                     "argv": argv_mixed,
