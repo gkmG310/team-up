@@ -192,14 +192,14 @@ def commands_need_git_binary(
     from .runtime import parse_verify_command
 
     for idx, raw in enumerate(commands):
-        if isinstance(raw, dict) and (raw.get("requiresGit") is True or raw.get("requires_git") is True):
-            return True
         try:
             _, argv, _, _ = parse_verify_command(raw, idx=idx, timeout_default=timeout_default)
         except ValueError:
             continue
         if not argv:
             continue
+        if isinstance(raw, dict) and (raw.get("requiresGit") is True or raw.get("requires_git") is True):
+            return True
         exe_base = os.path.basename(argv[0].strip().replace("\\", "/")).lower()
         if exe_base in ("git", "git.exe"):
             return True
@@ -218,14 +218,6 @@ def select_docker_verify_image(
         if not _IMAGE_RE.fullmatch(raw) or ".." in raw:
             raise ValueError(f"invalid docker verify image: {raw!r}")
         return raw
-    if needs_git or container_exe == "git":
-        raw_py_git = os.environ.get("TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE")
-        if raw_py_git is not None and raw_py_git != "":
-            return configured_docker_python_git_verify_image()
-        raw_default = os.environ.get("TEAMUP_DOCKER_VERIFY_IMAGE")
-        if raw_default is not None and raw_default != "":
-            return configured_docker_verify_image()
-        return DEFAULT_DOCKER_PYTHON_GIT_VERIFY_IMAGE
     if container_exe in _NODE_CONTAINER_EXES:
         raw_node = os.environ.get("TEAMUP_DOCKER_NODE_VERIFY_IMAGE")
         if raw_node is not None and raw_node != "":
@@ -234,6 +226,14 @@ def select_docker_verify_image(
         if raw_default is not None and raw_default != "":
             return configured_docker_verify_image()
         return DEFAULT_DOCKER_NODE_VERIFY_IMAGE
+    if needs_git or container_exe == "git":
+        raw_py_git = os.environ.get("TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE")
+        if raw_py_git is not None and raw_py_git != "":
+            return configured_docker_python_git_verify_image()
+        raw_default = os.environ.get("TEAMUP_DOCKER_VERIFY_IMAGE")
+        if raw_default is not None and raw_default != "":
+            return configured_docker_verify_image()
+        return DEFAULT_DOCKER_PYTHON_GIT_VERIFY_IMAGE
     return configured_docker_verify_image()
 
 
@@ -287,11 +287,15 @@ def probe_python_git_verify_image(
 ) -> dict[str, Any]:
     """Probe whether the configured Python+git isolated verify image is available."""
     try:
-        img = configured_docker_python_git_verify_image()
+        img = select_docker_verify_image("git")
     except ValueError as exc:
         return {
             "ok": False,
-            "image": str(os.environ.get("TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE") or "").strip(),
+            "image": str(
+                os.environ.get("TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE")
+                or os.environ.get("TEAMUP_DOCKER_VERIFY_IMAGE")
+                or ""
+            ).strip(),
             "hasGitImage": False,
             "reason": str(exc),
         }

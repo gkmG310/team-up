@@ -242,17 +242,29 @@ class TestV034ReviewCommitteeUnit(unittest.TestCase):
         self.assertTrue(agg_empty_sum["blocksRelease"])
         self.assertEqual(agg_empty_sum["blockerCount"], 2)
 
-        # Partial committee failure (1 pass + 1 timed_out) fails closed (blocksRelease=True, incomplete=True)
-        agg_partial = aggregate_committee_verdict(
+        # Partial committee non-timeout failure (1 pass + 1 error) still fails closed
+        agg_partial_err = aggregate_committee_verdict(
+            [
+                {"role": "codex", "lens": "correctness", "lensLabel": "正确性", "status": "completed", "verdict": "pass", "findings": [], "summary": "ok"},
+                {"role": "antigravity", "lens": "security_regression", "lensLabel": "安全", "status": "error", "verdict": "blocker", "findings": [], "summary": "error"},
+            ],
+            task_ref="TASK-11111111", mode="committee", diff_fingerprint="fp1", triggered_by="manual", expected_reviewers=2,
+        )
+        self.assertTrue(agg_partial_err["blocksRelease"])
+        self.assertTrue(agg_partial_err["incomplete"])
+        self.assertNotEqual(agg_partial_err["verdict"], "pass")
+
+        # v0.8.4 single-reviewer timeout degrade (1 pass + 1 timed_out) degrades without blocking
+        agg_partial_timeout = aggregate_committee_verdict(
             [
                 {"role": "codex", "lens": "correctness", "lensLabel": "正确性", "status": "completed", "verdict": "pass", "findings": [], "summary": "ok"},
                 {"role": "antigravity", "lens": "security_regression", "lensLabel": "安全", "status": "timed_out", "verdict": "blocker", "findings": [], "summary": "timeout"},
             ],
             task_ref="TASK-11111111", mode="committee", diff_fingerprint="fp1", triggered_by="manual", expected_reviewers=2,
         )
-        self.assertTrue(agg_partial["blocksRelease"])
-        self.assertTrue(agg_partial["incomplete"])
-        self.assertNotEqual(agg_partial["verdict"], "pass")
+        self.assertFalse(agg_partial_timeout["blocksRelease"])
+        self.assertTrue(agg_partial_timeout["timeoutDegraded"])
+        self.assertTrue(agg_partial_timeout["incomplete"])
 
         # Degraded single reviewer explicitly flagged when only 1 role ran in committee mode
         agg_single = aggregate_committee_verdict(

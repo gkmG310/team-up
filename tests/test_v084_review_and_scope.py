@@ -311,6 +311,20 @@ class TestStructuredScopeMismatchDiagnostics(unittest.TestCase):
             untracked_file = wt / "src" / "new.py"
             untracked_file.write_bytes(b"hello = 1\n")
 
+            def _fake_git(_cwd, *args, **_kwargs):
+                spec = args[-1] if args else ""
+                if args[:2] == ("cat-file", "-s"):
+                    if spec.endswith(":src/crlf.py"):
+                        return subprocess.CompletedProcess(args, 0, stdout="12\n", stderr="")
+                    if spec.endswith(":src/mod.py"):
+                        return subprocess.CompletedProcess(args, 0, stdout="6\n", stderr="")
+                    if spec.endswith(":src/deleted.py"):
+                        return subprocess.CompletedProcess(args, 0, stdout="8\n", stderr="")
+                    return subprocess.CompletedProcess(
+                        args, 128, stdout="", stderr="fatal: path 'src/new.py' does not exist in 'deadbeef'"
+                    )
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
             def _fake_git_bytes(_cwd, *args, **_kwargs):
                 spec = args[-1] if args else ""
                 if spec.endswith(":src/crlf.py"):
@@ -321,7 +335,10 @@ class TestStructuredScopeMismatchDiagnostics(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0, stdout=b"old = 1\n", stderr=b"")
                 return subprocess.CompletedProcess(args, 128, stdout=b"", stderr=b"fatal: path not in base")
 
-            with patch("teamupd.runtime._run_git_bytes", side_effect=_fake_git_bytes):
+            with (
+                patch("teamupd.runtime._run_git", side_effect=_fake_git),
+                patch("teamupd.runtime._run_git_bytes", side_effect=_fake_git_bytes),
+            ):
                 d_sym = classify_out_of_scope_path(wt, "deadbeef", "src/link.py", is_symlink=True, stage="worker")
                 self.assertEqual(d_sym, {"path": "src/link.py", "changeKind": "symlink", "stage": "worker"})
 
@@ -382,6 +399,8 @@ class TestStructuredScopeMismatchDiagnostics(unittest.TestCase):
             def _fake_git(_cwd, *args, **_kwargs):
                 if args[:2] == ("rev-parse", "HEAD"):
                     return subprocess.CompletedProcess(args, 0, stdout=handle.effective_base + "\n", stderr="")
+                if args[:2] == ("cat-file", "-s"):
+                    return subprocess.CompletedProcess(args, 0, stdout="16\n", stderr="")
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
             def _fake_git_bytes(_cwd, *args, **_kwargs):
@@ -414,6 +433,64 @@ class TestStructuredScopeMismatchDiagnostics(unittest.TestCase):
             by_path = {d["path"]: d for d in res.out_of_scope_details}
             self.assertEqual(by_path["src/verify_oos.py"], {"path": "src/verify_oos.py", "changeKind": "line_ending_only", "stage": "verify"})
             self.assertEqual(by_path["src/worker_oos.py"], {"path": "src/worker_oos.py", "changeKind": "content_changed", "stage": "worker"})
+
+    def test_binary_nul_cat_file_size_error_backslash_and_summary_redaction(self) -> None:
+        # Binary NUL bytes are never line_ending_only.
+        self.assertFalse(is_line_ending_only_diff(b"\x00abc\n", b"\x00abc\r\n"))
+        self.assertFalse(is_line_ending_only_diff(b"abc\n", b"abc\x00\r\n"))
+
+        with tempfile.TemporaryDirectory() as td:
+            wt = Path(td)
+            (wt / "src").mkdir()
+            f_big = wt / "src" / "big.txt"
+            f_big.write_bytes(b"hello\r\n")
+            f_win = wt / "src" / "win.py"
+            f_win.write_bytes(b"a = 1\r\n")
+
+            show_called: list[str] = []
+
+            def _fake_git_big(_cwd, *args, **_kwargs):
+                if args[:2] == ("cat-file", "-s"):
+                    return subprocess.CompletedProcess(args, 0, stdout=str(10 * 1024 * 1024) + "\n", stderr="")
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            def _fake_git_bytes_spy(_cwd, *args, **_kwargs):
+                show_called.append(" ".join(args))
+                return subprocess.CompletedProcess(args, 0, stdout=b"a = 1\n", stderr=b"")
+
+            with (
+                patch("teamupd.runtime._run_git", side_effect=_fake_git_big),
+                patch("teamupd.runtime._run_git_bytes", side_effect=_fake_git_bytes_spy),
+            ):
+                det_big = classify_out_of_scope_path(wt, "deadbeef", "src/big.txt", stage="worker")
+                self.assertEqual(det_big, {"path": "src/big.txt", "changeKind": "content_changed", "stage": "worker"})
+                self.assertEqual(show_called, [])
+
+            # Non-missing git error (e.g. corrupt/timeout) conservatively reports content_changed, not untracked.
+            def _fake_git_err(_cwd, *args, **_kwargs):
+                return subprocess.CompletedProcess(args, 128, stdout="", stderr="fatal: unable to read object")
+
+            with patch("teamupd.runtime._run_git", side_effect=_fake_git_err):
+                det_err = classify_out_of_scope_path(wt, "deadbeef", "src/win.py", stage="worker")
+                self.assertEqual(det_err, {"path": "src/win.py", "changeKind": "content_changed", "stage": "worker"})
+
+            # Windows backslash path is slash-normalized before git cat-file / show.
+            def _fake_git_win(_cwd, *args, **_kwargs):
+                if args[:2] == ("cat-file", "-s") and args[-1] == "deadbeef:src/win.py":
+                    return subprocess.CompletedProcess(args, 0, stdout="6\n", stderr="")
+                return subprocess.CompletedProcess(args, 128, stdout="", stderr="fatal: does not exist")
+
+            with (
+                patch("teamupd.runtime._run_git", side_effect=_fake_git_win),
+                patch("teamupd.runtime._run_git_bytes", side_effect=_fake_git_bytes_spy),
+            ):
+                det_win = classify_out_of_scope_path(wt, "deadbeef", r"src\win.py", stage="verify")
+                self.assertEqual(det_win, {"path": "src/win.py", "changeKind": "line_ending_only", "stage": "verify"})
+
+        # format_scope_mismatch_summary redacts secret-like tokens in out-of-scope filenames.
+        secret_tok = "sk-" + "A" * 32
+        summary = format_scope_mismatch_summary([f"src/{secret_tok}.txt"])
+        self.assertNotIn(secret_tok, summary)
 
 
 if __name__ == "__main__":

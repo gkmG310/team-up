@@ -7,8 +7,10 @@ Reuses v0.3.3's hardened read-only advisor execution chain:
 - Committed card diffs (`baseCommit..commitSha`) pass through pre-read size gates
   (`<= 2 MiB`), sensitive-filename exclusions, document-aware secret redaction,
   and marker-reserved diff assembly so omitted files and omission reasons never vanish.
-- Fail-closed verdict aggregation: any `blocker` finding OR any timed-out / failed /
-  invalid reviewer output sets `blocksRelease = True` (never silently passes).
+- Fail-closed verdict aggregation with v0.8.4 single-reviewer timeout degrade:
+  any `blocker` finding, non-timeout error, invalid output, or 0 completed reviewers
+  sets `blocksRelease = True`; a single-reviewer timeout degrades (`timeoutDegraded = True`,
+  `blocksRelease = False`) only when another reviewer completes without blockers.
 """
 from __future__ import annotations
 

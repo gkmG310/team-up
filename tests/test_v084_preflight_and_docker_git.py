@@ -42,12 +42,56 @@ class DockerPythonGitVerifyImageTests(unittest.TestCase):
                 {"name": "git_win", "argv": ["GIT.EXE", "rev-parse", "HEAD"]},
             ])
         )
-        # Invalid command entries should be skipped gracefully.
+        # Invalid command entries should be skipped gracefully, even with requiresGit=True.
         self.assertFalse(
             docker_verify.commands_need_git_binary([
                 {"name": "bad", "argv": []},
+                {"name": "bad_git", "argv": [], "requiresGit": True},
+                {"name": "bad_exe", "argv": ["bash", "-c", "git status"], "requires_git": True},
             ])
         )
+
+    def test_select_docker_verify_image_node_not_routed_to_python_git(self) -> None:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in (
+                "TEAMUP_DOCKER_VERIFY_IMAGE",
+                "TEAMUP_DOCKER_NODE_VERIFY_IMAGE",
+                "TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE",
+            )
+        }
+        with patch.dict(os.environ, clean_env, clear=True):
+            self.assertEqual(
+                docker_verify.select_docker_verify_image("node", needs_git=True),
+                docker_verify.DEFAULT_DOCKER_NODE_VERIFY_IMAGE,
+            )
+            self.assertEqual(
+                docker_verify.select_docker_verify_image("npm", needs_git=True),
+                docker_verify.DEFAULT_DOCKER_NODE_VERIFY_IMAGE,
+            )
+
+    def test_probe_python_git_verify_image_respects_default_image_env(self) -> None:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE", "TEAMUP_DOCKER_VERIFY_IMAGE")
+        }
+        seen: list[str | None] = []
+
+        def ok_probe(*, image: str | None = None, timeout: float = 5.0, deadline: float | None = None) -> dict[str, object]:
+            seen.append(image)
+            return {"ok": True, "image": image, "reason": ""}
+
+        with patch.dict(
+            os.environ,
+            {**clean_env, "TEAMUP_DOCKER_VERIFY_IMAGE": "custom-all:3.12"},
+            clear=True,
+        ):
+            res = docker_verify.probe_python_git_verify_image(probe_fn=ok_probe)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["image"], "custom-all:3.12")
+            self.assertEqual(seen, ["custom-all:3.12"])
 
     def test_select_docker_verify_image_defaults_and_overrides(self) -> None:
         clean_env = {
@@ -311,6 +355,43 @@ class PreflightRemoteCardTests(unittest.TestCase):
             self.assertTrue(res_warn["ok"])
             self.assertTrue(res_warn["needsGit"])
             self.assertEqual(res_warn["warnings"][0]["code"], "requires_git_verify_image")
+
+    def test_preflight_blocks_sensitive_dirs_globs_traversal_and_control_chars(self) -> None:
+        res_sens = mcp_bridge.preflight_remote_card(
+            self.repo,
+            role="geminiweb",
+            paths=[".git/", ".git/**", ".ssh/", ".aws/", ".env*", "secrets/*.pem"],
+        )
+        self.assertFalse(res_sens["ok"])
+        self.assertEqual(len(res_sens["blockers"]), 6)
+        self.assertTrue(all(b["code"] == "sensitive_path_denied" for b in res_sens["blockers"]))
+
+        res_outside = mcp_bridge.preflight_remote_card(
+            self.repo,
+            role="geminiweb",
+            paths=["../etc/passwd", "../dir/", "/etc/hosts", "C:/Windows/win.ini", "src/clean.py\n", "src/a\x00b.py"],
+        )
+        self.assertFalse(res_outside["ok"])
+        self.assertEqual(len(res_outside["blockers"]), 6)
+        self.assertTrue(all(b["code"] == "path_outside_workspace" for b in res_outside["blockers"]))
+
+    def test_preflight_empty_verify_commands_skips_verify_checker(self) -> None:
+        called: list[object] = []
+
+        def _should_not_run(cmds: object) -> dict[str, object]:
+            called.append(cmds)
+            return {"ok": False, "reason": "should not be invoked"}
+
+        res = mcp_bridge.preflight_remote_card(
+            self.repo,
+            role="geminiweb",
+            paths=["src/clean.py"],
+            verify_commands=[],
+            verify_checker=_should_not_run,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(called, [])
+        self.assertEqual(res["blockers"], [])
 
     def test_non_remote_role_bypassed(self) -> None:
         res = mcp_bridge.preflight_remote_card(

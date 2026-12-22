@@ -5863,11 +5863,62 @@ def preflight_remote_card(
     blockers: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
 
+    def _is_sensitive_pattern(raw_pat: str) -> bool:
+        if _is_sensitive_workspace_path(raw_pat):
+            return True
+        clean = _strip_dot_slash(raw_pat).replace("\\", "/")
+        parts = [p.rstrip(". ").casefold() for p in clean.split("/") if p and p != "."]
+        if not parts:
+            return False
+        if any(p.strip("*?") in _WS_SENSITIVE_DIRS for p in parts):
+            return True
+        base = parts[-1]
+        base_stripped = base.rstrip("*?")
+        if base_stripped in _WS_SENSITIVE_NAMES:
+            return True
+        if base.startswith(_WS_SENSITIVE_PREFIXES) or base_stripped.startswith(_WS_SENSITIVE_PREFIXES):
+            return True
+        if base.endswith(_WS_SENSITIVE_SUFFIXES):
+            return True
+        return False
+
     for raw_p in paths or ():
-        raw_str = str(raw_p or "").strip().replace("\\", "/")
-        if not raw_str or raw_str.endswith("/") or "*" in raw_str or "?" in raw_str:
+        raw_orig = str(raw_p or "")
+        if any(ch in raw_orig for ch in ("\n", "\r", "\t", "\x00")) or re.search(r"[\x00-\x1f\x7f]", raw_orig):
+            blockers.append({
+                "code": "path_outside_workspace",
+                "path": repr(raw_orig)[:120],
+                "message": "文件路径包含非法控制字符",
+            })
+            continue
+        raw_str = raw_orig.strip().replace("\\", "/")
+        if not raw_str:
             continue
         rel_hint = _strip_dot_slash(raw_str).rstrip("/") or raw_str
+        if raw_str.startswith("/") or re.match(r"^[A-Za-z]:", raw_str):
+            blockers.append({
+                "code": "path_outside_workspace",
+                "path": rel_hint,
+                "message": f"禁止使用绝对路径或盘符路径: {rel_hint}",
+            })
+            continue
+        raw_parts = [p for p in _strip_dot_slash(raw_str).rstrip("/").split("/") if p and p != "."]
+        if ".." in raw_parts:
+            blockers.append({
+                "code": "path_outside_workspace",
+                "path": rel_hint,
+                "message": f"禁止使用父目录穿越路径 (..): {rel_hint}",
+            })
+            continue
+        if _is_sensitive_pattern(raw_str):
+            blockers.append({
+                "code": "sensitive_path_denied",
+                "path": rel_hint,
+                "message": f"敏感路径禁止远程端读取: {rel_hint}",
+            })
+            continue
+        if raw_str.endswith("/") or "*" in raw_str or "?" in raw_str:
+            continue
         try:
             rel_clean, full_path = _resolve_jailed_relpath(
                 root,
@@ -5890,7 +5941,7 @@ def preflight_remote_card(
                 })
             continue
 
-        if not full_path.exists():
+        if not os.path.lexists(full_path):
             continue
         try:
             st = full_path.lstat()
@@ -5970,10 +6021,10 @@ def preflight_remote_card(
             "images": images,
             "message": image_config_error,
         })
-    elif verify_checker is not None:
+    elif cmds_list and verify_checker is not None:
         chk_ok, chk_reason = call_isolated_verify_checker(
             verify_checker,
-            cmds_list if cmds_list else None,
+            cmds_list,
         )
         if not chk_ok:
             blockers.append({

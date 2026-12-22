@@ -2679,7 +2679,21 @@ class DispatchScheduler:
                     try:
                         collect_fn = getattr(self.runtime, "_collect_worktree_changes", None)
                         if callable(collect_fn):
-                            pre_verify_changed = set(collect_fn(handle))
+                            pre_set = set(collect_fn(handle))
+                            eff_base = handle.effective_base or handle.base_commit
+                            if eff_base:
+                                from .runtime import _collect_committed_diff_paths, _run_git
+
+                                head_proc = _run_git(
+                                    handle.worktree_dir, "rev-parse", "HEAD", check=False, timeout=5.0,
+                                )
+                                cur_head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+                                if cur_head and cur_head != eff_base:
+                                    committed_paths, _ = _collect_committed_diff_paths(
+                                        handle.worktree_dir, eff_base, cur_head,
+                                    )
+                                    pre_set.update(committed_paths)
+                            pre_verify_changed = pre_set
                     except Exception:
                         pre_verify_changed = None
                     try:

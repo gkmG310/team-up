@@ -255,6 +255,8 @@ def is_line_ending_only_diff(base_bytes: bytes, cur_bytes: bytes) -> bool:
     """Return True iff base_bytes and cur_bytes differ only in CRLF/CR/LF line endings."""
     if base_bytes == cur_bytes:
         return False
+    if b"\x00" in base_bytes[:4096] or b"\x00" in cur_bytes[:4096]:
+        return False
     return (
         base_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         == cur_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
@@ -271,41 +273,76 @@ def classify_out_of_scope_path(
 ) -> dict[str, Any]:
     """Classify one out-of-scope changed path into structured diagnostics."""
     norm_stage = "verify" if stage == "verify" else "worker"
-    if is_symlink:
-        return {"path": rel, "changeKind": "symlink", "stage": norm_stage}
-
+    norm_rel = _strip_dot_slash(str(rel or "").replace("\\", "/"))
     wt = Path(worktree_dir)
-    fp = wt / rel
+    if is_symlink or not norm_rel or ".." in norm_rel.split("/") or _has_link_or_reparse_in_tree(wt, norm_rel):
+        return {"path": norm_rel, "changeKind": "symlink", "stage": norm_stage}
+
+    fp = wt / norm_rel
     exists_on_disk = os.path.lexists(fp)
     if exists_on_disk and _is_link_or_reparse_path(fp):
-        return {"path": rel, "changeKind": "symlink", "stage": norm_stage}
+        return {"path": norm_rel, "changeKind": "symlink", "stage": norm_stage}
 
     in_base = False
     base_bytes = b""
     if eff_base:
         try:
-            proc = _run_git_bytes(wt, "show", f"{eff_base}:{rel}", check=False, timeout=5.0)
-            if proc.returncode == 0:
-                in_base = True
-                base_bytes = proc.stdout or b""
+            cat_proc = _run_git(wt, "cat-file", "-s", f"{eff_base}:{norm_rel}", check=False, timeout=5.0)
         except Exception:
-            in_base = False
+            return {
+                "path": norm_rel,
+                "changeKind": "content_changed" if exists_on_disk else "deleted",
+                "stage": norm_stage,
+            }
+        if cat_proc.returncode != 0:
+            err_low = f"{cat_proc.stderr or ''} {cat_proc.stdout or ''}".lower()
+            missing_markers = (
+                "not a valid object",
+                "does not exist",
+                "exists on disk, but not in",
+                "path not in base",
+            )
+            if any(m in err_low for m in missing_markers):
+                in_base = False
+            else:
+                return {
+                    "path": norm_rel,
+                    "changeKind": "content_changed" if exists_on_disk else "deleted",
+                    "stage": norm_stage,
+                }
+        else:
+            in_base = True
+            if not exists_on_disk:
+                return {"path": norm_rel, "changeKind": "deleted", "stage": norm_stage}
+            try:
+                blob_size = int((cat_proc.stdout or "").strip())
+            except ValueError:
+                return {"path": norm_rel, "changeKind": "content_changed", "stage": norm_stage}
+            if blob_size > _MAX_OOS_INSPECT_BYTES:
+                return {"path": norm_rel, "changeKind": "content_changed", "stage": norm_stage}
+            try:
+                proc = _run_git_bytes(wt, "show", f"{eff_base}:{norm_rel}", check=False, timeout=5.0)
+                if proc.returncode != 0:
+                    return {"path": norm_rel, "changeKind": "content_changed", "stage": norm_stage}
+                base_bytes = proc.stdout or b""
+            except Exception:
+                return {"path": norm_rel, "changeKind": "content_changed", "stage": norm_stage}
 
     if not exists_on_disk:
-        return {"path": rel, "changeKind": "deleted" if in_base else "untracked", "stage": norm_stage}
+        return {"path": norm_rel, "changeKind": "deleted" if in_base else "untracked", "stage": norm_stage}
     if not in_base:
-        return {"path": rel, "changeKind": "untracked", "stage": norm_stage}
+        return {"path": norm_rel, "changeKind": "untracked", "stage": norm_stage}
 
     try:
         st = fp.lstat()
         if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_OOS_INSPECT_BYTES or len(base_bytes) > _MAX_OOS_INSPECT_BYTES:
-            return {"path": rel, "changeKind": "content_changed", "stage": norm_stage}
+            return {"path": norm_rel, "changeKind": "content_changed", "stage": norm_stage}
         cur_bytes = fp.read_bytes()
     except OSError:
-        return {"path": rel, "changeKind": "content_changed", "stage": norm_stage}
+        return {"path": norm_rel, "changeKind": "content_changed", "stage": norm_stage}
 
     change_kind = "line_ending_only" if is_line_ending_only_diff(base_bytes, cur_bytes) else "content_changed"
-    return {"path": rel, "changeKind": change_kind, "stage": norm_stage}
+    return {"path": norm_rel, "changeKind": change_kind, "stage": norm_stage}
 
 
 def format_scope_mismatch_summary(
@@ -341,7 +378,7 @@ def format_scope_mismatch_summary(
     base = f"越界文件: {', '.join(formatted)}{extra}"
     if has_line_ending_or_verify:
         base += "（检测到仅行尾变化或验收命令期间产生的越界改动，请检查测试脚本是否写盘改写源文件）"
-    return base
+    return redact_secrets_only(base)
 
 
 @dataclass
