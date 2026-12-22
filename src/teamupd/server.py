@@ -2748,10 +2748,12 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             approval_mode = str(body.get("approvalMode") or self.app.store.get_setting("approval_policy", "auto")).lower()
             base_commit = str(spec.get("baseCommit") or body.get("baseCommit") or "").strip()
             if not base_commit and requires_git_workspace(cli_artifact_type):
-                try:
-                    base_commit = self.app.runtime.resolve_head_commit(Path(proj["workspace_path"]))
-                except RuntimeError as exc:
-                    raise StoreError("invalid_workspace_repo", f"项目目录不是有效的 Git 仓库: {proj['workspace_path']}", status=400) from exc
+                ws_head_path = Path(str(proj.get("workspace_path") or ""))
+                if ws_head_path.is_dir():
+                    try:
+                        base_commit = self.app.runtime.resolve_head_commit(ws_head_path)
+                    except RuntimeError as exc:
+                        raise StoreError("invalid_workspace_repo", f"项目目录不是有效的 Git 仓库: {proj['workspace_path']}", status=400) from exc
             allow_partial = bool(
                 spec["allowPartialAcceptance"]
                 if "allowPartialAcceptance" in spec
@@ -2814,120 +2816,135 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             hard_preflight_blockers: list[Any] = []
             from . import docker_verify as _docker_verify_mod
             from . import mcp_bridge as _mcp_bridge_mod
+            is_code_artifact = requires_git_workspace(cli_artifact_type)
             preflight_fn = getattr(_mcp_bridge_mod, "preflight_remote_card", None)
-            if callable(preflight_fn) and proj.get("workspace_path"):
-                ws_repo_path = Path(proj["workspace_path"])
-                if ws_repo_path.is_dir():
-                    is_code_artifact = requires_git_workspace(cli_artifact_type)
+            raw_ws_path = str(proj.get("workspace_path") or "")
+            ws_repo_path = Path(raw_ws_path) if raw_ws_path else Path()
+            ws_dir_exists = bool(raw_ws_path) and ws_repo_path.is_dir()
+            ws_missing_code = bool(is_code_artifact and not ws_dir_exists)
+            if ws_missing_code:
+                for c_item in norm:
+                    ws_b = {
+                        "code": "workspace_missing",
+                        "cardId": str(c_item.get("cardId") or ""),
+                        "message": f"项目工作区目录不存在，禁止派发代码任务: {raw_ws_path}",
+                    }
+                    preflight_blockers.append(ws_b)
+                    hard_preflight_blockers.append(dict(ws_b))
+            if callable(preflight_fn) and raw_ws_path and (ws_dir_exists or ws_missing_code):
+                shared_verify_checker = getattr(
+                    getattr(self.app, "mcp_bridge", None),
+                    "_check_isolated_verify_ready",
+                    None,
+                )
+                if not callable(shared_verify_checker):
                     shared_verify_checker = getattr(
-                        getattr(self.app, "mcp_bridge", None),
+                        getattr(self.app, "mcp_leases", None),
                         "_check_isolated_verify_ready",
                         None,
                     )
-                    if not callable(shared_verify_checker):
-                        shared_verify_checker = getattr(
-                            getattr(self.app, "mcp_leases", None),
-                            "_check_isolated_verify_ready",
-                            None,
+                fallback_verify_checker = getattr(
+                    _docker_verify_mod,
+                    "probe_docker_verify_for_commands",
+                    None,
+                )
+                base_verify_checker = (
+                    shared_verify_checker if callable(shared_verify_checker)
+                    else fallback_verify_checker if callable(fallback_verify_checker)
+                    else None
+                )
+                verify_check_cache: dict[tuple[str, ...], tuple[bool, str]] = {}
+
+                def cached_verify_checker(commands: Any = None) -> tuple[bool, str]:
+                    try:
+                        cache_key = tuple(_docker_verify_mod.required_docker_verify_images(commands))
+                    except Exception:
+                        cache_key = tuple(repr(c) for c in (commands or ()))
+                    if cache_key not in verify_check_cache:
+                        verify_check_cache[cache_key] = _docker_verify_mod.call_isolated_verify_checker(
+                            base_verify_checker, commands,
                         )
-                    fallback_verify_checker = getattr(
-                        _docker_verify_mod,
-                        "probe_docker_verify_for_commands",
-                        None,
-                    )
-                    base_verify_checker = (
-                        shared_verify_checker if callable(shared_verify_checker)
-                        else fallback_verify_checker if callable(fallback_verify_checker)
+                    return verify_check_cache[cache_key]
+
+                try:
+                    pf_param_names = set(inspect.signature(preflight_fn).parameters)
+                except (TypeError, ValueError):
+                    pf_param_names = set()
+                supports_check_when_empty = "check_verify_when_empty" in pf_param_names
+
+                for c_item in norm:
+                    c_roles = [
+                        str(r).strip().lower()
+                        for r in (c_item.get("eligibleRoles") or [])
+                        if str(r).strip()
+                    ]
+                    if "geminiweb" not in c_roles:
+                        continue
+                    raw_paths = list(c_item.get("paths") or [])
+                    raw_verify_cmds = list(c_item.get("verifyCommands") or [])
+                    eff_verify_checker = (
+                        cached_verify_checker
+                        if (is_code_artifact and base_verify_checker is not None)
                         else None
                     )
-                    verify_check_cache: dict[tuple[str, ...], tuple[bool, str]] = {}
-
-                    def cached_verify_checker(commands: Any = None) -> tuple[bool, str]:
-                        try:
-                            cache_key = tuple(_docker_verify_mod.required_docker_verify_images(commands))
-                        except Exception:
-                            cache_key = tuple(repr(c) for c in (commands or ()))
-                        if cache_key not in verify_check_cache:
-                            verify_check_cache[cache_key] = _docker_verify_mod.call_isolated_verify_checker(
-                                base_verify_checker, commands,
-                            )
-                        return verify_check_cache[cache_key]
-
-                    try:
-                        pf_param_names = set(inspect.signature(preflight_fn).parameters)
-                    except (TypeError, ValueError):
-                        pf_param_names = set()
-                    supports_check_when_empty = "check_verify_when_empty" in pf_param_names
-
-                    for c_item in norm:
-                        c_roles = [
-                            str(r).strip().lower()
-                            for r in (c_item.get("eligibleRoles") or [])
-                            if str(r).strip()
-                        ]
-                        if "geminiweb" not in c_roles:
-                            continue
-                        raw_paths = list(c_item.get("paths") or [])
-                        raw_verify_cmds = list(c_item.get("verifyCommands") or [])
-                        eff_verify_checker = (
-                            cached_verify_checker
-                            if (is_code_artifact and base_verify_checker is not None)
-                            else None
+                    extra_pf_kwargs: dict[str, Any] = {}
+                    if supports_check_when_empty:
+                        extra_pf_kwargs["check_verify_when_empty"] = is_code_artifact
+                    pf_res = preflight_fn(
+                        ws_repo_path,
+                        role="geminiweb",
+                        paths=[] if ws_missing_code else raw_paths,
+                        verify_commands=raw_verify_cmds,
+                        verify_checker=eff_verify_checker,
+                        **extra_pf_kwargs,
+                    )
+                    if not isinstance(pf_res, dict):
+                        continue
+                    c_warns = pf_res.get("warnings") or []
+                    raw_c_blocks = list(pf_res.get("blockers") or []) if isinstance(pf_res.get("blockers"), list) else []
+                    if (
+                        is_code_artifact
+                        and not raw_verify_cmds
+                        and eff_verify_checker is not None
+                        and not supports_check_when_empty
+                    ):
+                        chk_ok, chk_reason = _docker_verify_mod.call_isolated_verify_checker(
+                            eff_verify_checker, raw_verify_cmds,
                         )
-                        extra_pf_kwargs: dict[str, Any] = {}
-                        if supports_check_when_empty:
-                            extra_pf_kwargs["check_verify_when_empty"] = is_code_artifact
-                        pf_res = preflight_fn(
-                            ws_repo_path,
-                            role="geminiweb",
-                            paths=raw_paths,
-                            verify_commands=raw_verify_cmds,
-                            verify_checker=eff_verify_checker,
-                            **extra_pf_kwargs,
-                        )
-                        if not isinstance(pf_res, dict):
-                            continue
-                        c_warns = pf_res.get("warnings") or []
-                        c_blocks = list(pf_res.get("blockers") or []) if isinstance(pf_res.get("blockers"), list) else []
-                        if (
-                            is_code_artifact
-                            and not raw_verify_cmds
-                            and eff_verify_checker is not None
-                            and not supports_check_when_empty
-                        ):
-                            chk_ok, chk_reason = _docker_verify_mod.call_isolated_verify_checker(
-                                eff_verify_checker, raw_verify_cmds,
-                            )
-                            if not chk_ok:
-                                c_blocks.append({
-                                    "code": "isolated_verify_unavailable",
-                                    "images": list(_docker_verify_mod.required_docker_verify_images(raw_verify_cmds)),
-                                    "message": chk_reason or "隔离验证镜像不可用",
-                                })
-                        if isinstance(c_warns, list):
-                            preflight_warnings.extend(c_warns)
-                        if c_blocks:
-                            preflight_blockers.extend(c_blocks)
-                            if set(c_roles) == {"geminiweb"}:
-                                hard_codes = {
-                                    "ambiguous_redaction_denied",
-                                    "sensitive_path_denied",
-                                    "symlink_path_denied",
-                                    "binary_file_denied",
-                                    "file_too_large",
-                                }
-                                if is_code_artifact:
-                                    hard_codes.update((
-                                        "git_verify_image_unavailable",
-                                        "verify_image_unavailable",
-                                        "docker_verify_unavailable",
-                                        "invalid_verify_image",
-                                        "isolated_verify_unavailable",
-                                    ))
-                                for b_item in c_blocks:
-                                    b_code = b_item.get("code") if isinstance(b_item, dict) else str(b_item or "")
-                                    if b_code in hard_codes:
-                                        hard_preflight_blockers.append(b_item)
+                        if not chk_ok:
+                            raw_c_blocks.append({
+                                "code": "isolated_verify_unavailable",
+                                "images": list(_docker_verify_mod.required_docker_verify_images(raw_verify_cmds)),
+                                "message": chk_reason or "隔离验证镜像不可用",
+                            })
+                    if isinstance(c_warns, list):
+                        preflight_warnings.extend(c_warns)
+                    if raw_c_blocks:
+                        c_blocks: list[dict[str, Any]] = []
+                        for b_item in raw_c_blocks:
+                            b_enr = dict(b_item) if isinstance(b_item, dict) else {"code": str(b_item or "")}
+                            b_enr["cardId"] = str(c_item.get("cardId") or "")
+                            c_blocks.append(b_enr)
+                        preflight_blockers.extend(c_blocks)
+                        if set(c_roles) == {"geminiweb"}:
+                            hard_codes = {
+                                "ambiguous_redaction_denied",
+                                "sensitive_path_denied",
+                                "symlink_path_denied",
+                                "binary_file_denied",
+                                "file_too_large",
+                            }
+                            if is_code_artifact:
+                                hard_codes.update((
+                                    "git_verify_image_unavailable",
+                                    "verify_image_unavailable",
+                                    "docker_verify_unavailable",
+                                    "invalid_verify_image",
+                                    "isolated_verify_unavailable",
+                                ))
+                            for b_enr in c_blocks:
+                                if b_enr.get("code") in hard_codes:
+                                    hard_preflight_blockers.append(b_enr)
 
             dispatch_warnings = _detect_readonly_code_mismatch_warnings(cli_artifact_type, title, scope, norm)
             if body.get("dryRun"):
@@ -2955,9 +2972,36 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if hard_preflight_blockers:
+                seen_hard_codes = {
+                    str(b.get("code") or "") for b in hard_preflight_blockers if isinstance(b, dict)
+                }
+                msg_parts: list[str] = []
+                if "workspace_missing" in seen_hard_codes:
+                    msg_parts.append("项目工作区目录缺失（workspace_missing）")
+                if seen_hard_codes & {
+                    "git_verify_image_unavailable",
+                    "verify_image_unavailable",
+                    "docker_verify_unavailable",
+                    "invalid_verify_image",
+                    "isolated_verify_unavailable",
+                }:
+                    msg_parts.append("隔离验证镜像不可用或 Docker 隔离验测运行时就绪检查未通过")
+                if seen_hard_codes & {"sensitive_path_denied", "ambiguous_redaction_denied"}:
+                    msg_parts.append("包含敏感路径或脱敏拦截项")
+                if seen_hard_codes & {
+                    "symlink_path_denied",
+                    "binary_file_denied",
+                    "file_too_large",
+                    "path_outside_workspace",
+                    "invalid_workspace_path",
+                }:
+                    msg_parts.append("包含符号链接、二进制或超大文件等文件限制拦截项")
+                if not msg_parts:
+                    msg_parts.append("存在工作卡预检阻断项")
+                err_code = "workspace_missing" if "workspace_missing" in seen_hard_codes else "remote_preflight_blocked"
                 raise StoreError(
-                    "remote_preflight_blocked",
-                    "远程工作卡预检未通过，包含敏感路径、脱敏或文件限制拦截项",
+                    err_code,
+                    "远程工作卡预检未通过：" + "；".join(msg_parts),
                     status=400,
                     details={"preflightBlockers": hard_preflight_blockers},
                 )

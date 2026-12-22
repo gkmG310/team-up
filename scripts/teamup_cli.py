@@ -730,7 +730,46 @@ class Workbench:
                     "max_active_tasks_reached": "活跃任务已达上限，请等当前任务收尾。",
                     "desktop_role_busy": "同一桌面端已有任务占用，请调整分工或等待交回。",
                 })
-                raise CliError(code, hints.get(code), details)
+                err_text = hints.get(code)
+                if code in ("remote_preflight_blocked", "workspace_missing"):
+                    raw_blockers = parsed.get("preflightBlockers")
+                    if isinstance(raw_blockers, list) and len(raw_blockers) <= 64:
+                        safe_blockers = []
+                        for b_item in raw_blockers:
+                            if not isinstance(b_item, dict):
+                                continue
+                            b_code = b_item.get("code")
+                            if not (isinstance(b_code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", b_code)):
+                                continue
+                            b_entry = {"code": b_code}
+                            b_cid = b_item.get("cardId")
+                            if isinstance(b_cid, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,47}", b_cid):
+                                b_entry["cardId"] = b_cid
+                            b_imgs = b_item.get("images")
+                            if (isinstance(b_imgs, list) and len(b_imgs) <= 32
+                                    and all(isinstance(im, str) and re.fullmatch(r"[a-z0-9][a-z0-9._/:@-]{0,200}", im)
+                                            for im in b_imgs)):
+                                b_entry["images"] = list(b_imgs)
+                            b_msg = b_item.get("message")
+                            if isinstance(b_msg, str):
+                                b_msg_clean = b_msg[:240]
+                                if not (self.token and self.token in b_msg_clean):
+                                    b_entry["message"] = b_msg_clean
+                            safe_blockers.append(b_entry)
+                        if safe_blockers:
+                            details["preflightBlockers"] = safe_blockers
+                    srv_err = parsed.get("error")
+                    if (isinstance(srv_err, str) and 0 < len(srv_err) <= 500
+                            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in srv_err)
+                            and not (self.token and self.token in srv_err)):
+                        err_text = srv_err
+                    elif err_text is None:
+                        err_text = (
+                            "远程工作卡预检未通过，请查看 preflightBlockers 中的阻断明细。"
+                            if code == "remote_preflight_blocked" else
+                            "项目工作区目录不存在，无法派发代码任务。"
+                        )
+                raise CliError(code, err_text, details)
             return parsed
         except (OSError, UnicodeError, http.client.HTTPException):
             code = "write_result_unknown" if method == "POST" and sent else "workbench_unavailable"

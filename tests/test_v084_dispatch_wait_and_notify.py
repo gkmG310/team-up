@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import contextlib
 from email.message import Message
+import http.server
+import hmac
+import hashlib
 import io
 import json
 import os
@@ -17,6 +20,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+from urllib.parse import parse_qs, urlparse
 import urllib.error
 import urllib.request
 
@@ -1909,6 +1913,468 @@ class TestCodexR1CliPreflightNotifyFixes(unittest.TestCase):
                 self.assertFalse(store.claim_terminal_notify_slot(tref_map, "k6", expected_status="ready_to_accept"))
             finally:
                 svc.stop()
+
+
+class TestCodexR2ServerNotifyCliFixes(unittest.TestCase):
+    """Regression tests for Codex R2 P1-5, P2-2, P2-3, and P2-5."""
+
+    def _make_store_app(self, root: Path, project_id: str, ws_path: Path):
+        ws_path.mkdir(parents=True, exist_ok=True)
+        (ws_path / "ok.py").write_text("x = 1\n", encoding="utf-8")
+        store = TeamUpStore(root / "teamup.sqlite3")
+        store.create_project(name=project_id, workspace_path=str(ws_path), project_id=project_id)
+        app = TeamUpApp(
+            store=store,
+            runtime=_StubRuntime(),
+            scheduler=_StubScheduler(),
+            quota_bridge=_StubQuotaBridge(),
+            static_dir=root,
+            port=8766,
+            enable_local_lead_cli=False,
+            data_root=root,
+            repo_root=ws_path,
+            sandbox_mode=False,
+        )
+        return store, app
+
+    @staticmethod
+    def _post_dispatch(app: TeamUpApp, body: dict):
+        h = _InMemoryHandler(app)
+        h._dispatch_post("/api/cli/dispatch", body, is_cli=True)
+        return h.sent_status, h.sent_payload
+
+    def test_p1_5_missing_workspace_blocks_new_code_but_allows_idempotent_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            missing_dir = root / "missing-ws"
+            store, app = self._make_store_app(root, "proj-missing", root / "real-repo")
+            store.create_project(
+                name="proj-missing-dir",
+                workspace_path=str(missing_dir),
+                project_id="proj-nodir-code",
+            )
+
+            def failing_checker(commands=None):
+                return False, "docker_image_missing: teamup-python-git:3.12-slim"
+
+            app.mcp_bridge = SimpleNamespace(_check_isolated_verify_ready=failing_checker)
+
+            body = {
+                "projectId": "proj-nodir-code",
+                "artifactType": "code",
+                "baseCommit": "b" * 40,
+                "requestId": "start-missing-p15-1",
+                "spec": {
+                    "title": "Missing workspace code card",
+                    "cards": [{
+                        "cardId": "c-miss",
+                        "title": "Edit a.py",
+                        "summary": "update a.py",
+                        "paths": ["src/a.py"],
+                        "eligibleRoles": ["geminiweb"],
+                        "verifyCommands": [],
+                    }],
+                },
+            }
+
+            # 1) dryRun lists both workspace_missing and image blocker
+            status_dry, dry = self._post_dispatch(app, {**body, "dryRun": True})
+            self.assertEqual(status_dry, 200)
+            assert dry is not None
+            blockers = dry.get("preflightBlockers") or []
+            codes = {b.get("code") for b in blockers}
+            self.assertIn("workspace_missing", codes)
+            self.assertTrue(codes & {"isolated_verify_unavailable", "git_verify_image_unavailable"})
+            for b in blockers:
+                self.assertEqual(b.get("cardId"), "c-miss")
+            img_blocker = next(
+                b for b in blockers
+                if b.get("code") in ("isolated_verify_unavailable", "git_verify_image_unavailable")
+            )
+            self.assertTrue(img_blocker.get("images"))
+
+            # 2) Formal dispatch raises HTTP 400 and creates NO run
+            with self.assertRaises(StoreError) as ctx:
+                self._post_dispatch(app, body)
+            self.assertEqual(ctx.exception.status, 400)
+            self.assertIn(ctx.exception.code, ("workspace_missing", "remote_preflight_blocked"))
+            err_codes = {b.get("code") for b in ctx.exception.details.get("preflightBlockers", [])}
+            self.assertIn("workspace_missing", err_codes)
+            self.assertTrue(err_codes & {"isolated_verify_unavailable", "git_verify_image_unavailable"})
+            self.assertIsNone(store.get_run_by_request_id("start-missing-p15-1"))
+
+            # 3) Existing requestId idempotent replay short-circuits even after workspace dir disappears
+            app.mcp_bridge = SimpleNamespace(
+                _check_isolated_verify_ready=lambda commands=None: (True, ""),
+            )
+            real_ws = root / "real-repo"
+            replay_body = {
+                "projectId": "proj-missing",
+                "requestId": "start-replay-p15-keep",
+                "baseCommit": "a" * 40,
+                "spec": {
+                    "title": "Replayable task",
+                    "cards": [{
+                        "cardId": "c-rp",
+                        "title": "Edit ok.py",
+                        "summary": "update",
+                        "paths": ["ok.py"],
+                        "eligibleRoles": ["geminiweb"],
+                        "verifyCommands": ["python -m pytest tests/test_x.py"],
+                    }],
+                },
+            }
+            st1, p1 = self._post_dispatch(app, replay_body)
+            self.assertEqual(st1, 200)
+            assert p1 is not None
+            tref1 = p1["taskRef"]
+
+            real_ws.rename(root / "real-repo-moved")
+            self.assertFalse(real_ws.is_dir())
+
+            def exploding_checker(commands=None):
+                raise AssertionError("checker must not run on idempotent replay")
+
+            app.mcp_bridge = SimpleNamespace(_check_isolated_verify_ready=exploding_checker)
+            st2, p2 = self._post_dispatch(app, {**replay_body, "title": "changed"})
+            self.assertEqual(st2, 200)
+            assert p2 is not None
+            self.assertTrue(p2["ok"])
+            self.assertEqual(p2["taskRef"], tref1)
+
+    def test_p2_2_queued_stale_notify_dropped_before_delivery_and_new_epoch_sends(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = TeamUpStore(Path(td) / "teamup.sqlite3")
+
+            def make_run(title: str) -> str:
+                detail = store.create_run(
+                    project_id="proj-default",
+                    title=title,
+                    scope="check",
+                    lead_role="codex",
+                    base_commit="",
+                    cards=[{
+                        "cardId": "card-1",
+                        "title": title,
+                        "summary": "check",
+                        "paths": [],
+                        "eligibleRoles": ["codex"],
+                    }],
+                    artifact_type="consult",
+                    approval_mode="auto",
+                )
+                return detail["taskRef"]
+
+            tref_a = make_run("Task A")
+            with store._tx() as (conn, _):
+                conn.execute("UPDATE runs SET status = 'ready_to_accept' WHERE task_ref = ?", (tref_a,))
+            store.set_run_notify_config(tref_a, validate_notify_config({
+                "webhookUrl": "https://hooks.example.com/task-a",
+                "bridgeAlias": "ag-a",
+                "events": ["ready_to_accept", "failed"],
+            }))
+
+            tref_b = make_run("Task B")
+            job_b1 = store.claim_next_dispatch(available_roles={"codex"})
+            assert job_b1 is not None and job_b1["taskRef"] == tref_b
+            store.finish_dispatch(job_b1["dispatchId"], passed=False, reason_code="headless_cli_failed", summary="B fail 1")
+            store.set_run_notify_config(tref_b, validate_notify_config({
+                "webhookUrl": "https://hooks.example.com/task-b",
+                "bridgeAlias": "ag-b",
+                "events": ["ready_to_accept", "failed"],
+            }))
+
+            a_started = threading.Event()
+            release_a = threading.Event()
+            a_http: list[dict] = []
+            b_http: list[dict] = []
+            b_bridge: list[dict] = []
+
+            def fake_http(url: str, body: dict) -> None:
+                if url.endswith("/task-a"):
+                    a_started.set()
+                    release_a.wait(timeout=5.0)
+                    a_http.append(body)
+                else:
+                    b_http.append(body)
+
+            def fake_bridge(alias: str, payload: dict) -> None:
+                if alias == "ag-b":
+                    b_bridge.append(payload)
+
+            svc = TerminalNotifyService(
+                store,
+                http_post=fake_http,
+                bridge_sender=fake_bridge,
+                max_retries=1,
+                retry_delay_sec=0.0,
+            )
+            try:
+                svc.handle_event({
+                    "kind": "workbench_sync",
+                    "projectId": "proj-default",
+                    "taskId": tref_a,
+                    "text": "A round 1 ready",
+                    "meta": {"status": "ready_to_accept", "notifyEpoch": 1},
+                })
+                self.assertTrue(a_started.wait(timeout=2.0))
+
+                # B enqueues while worker is blocked inside A's HTTP request
+                svc.handle_event({
+                    "kind": "run_failed",
+                    "projectId": "proj-default",
+                    "taskId": tref_b,
+                    "text": "B round 1 failed",
+                    "meta": {"status": "failed", "notifyEpoch": 1},
+                })
+                store.retry_card(tref_b, card_id="card-1")
+                self.assertEqual(store.get_run_detail(tref_b)["notifyEpoch"], 2)
+                self.assertEqual(str(store.get_run_detail(tref_b)["status"]).lower(), "running")
+
+                release_a.set()
+                self.assertTrue(svc.flush(timeout=5.0))
+                self.assertEqual(len(a_http), 1)
+                self.assertEqual(a_http[0].get("notifyEpoch"), 1)
+                self.assertEqual(b_http, [])
+                self.assertEqual(b_bridge, [])
+
+                # New epoch failure for B delivers normally with notifyEpoch=2
+                job_b2 = store.claim_next_dispatch(available_roles={"codex"})
+                assert job_b2 is not None and job_b2["taskRef"] == tref_b
+                store.finish_dispatch(job_b2["dispatchId"], passed=False, reason_code="headless_cli_failed", summary="B fail 2")
+                svc.handle_event({
+                    "kind": "run_failed",
+                    "projectId": "proj-default",
+                    "taskId": tref_b,
+                    "text": "B round 2 failed",
+                    "meta": {"status": "failed", "notifyEpoch": 2},
+                })
+                self.assertTrue(svc.flush(timeout=5.0))
+                self.assertEqual(len(b_http), 1)
+                self.assertEqual(len(b_bridge), 1)
+                self.assertEqual(b_http[0].get("notifyEpoch"), 2)
+                self.assertEqual(b_bridge[0].get("notifyEpoch"), 2)
+                self.assertEqual(b_http[0].get("status"), "failed")
+            finally:
+                release_a.set()
+                svc.stop()
+
+    def test_p2_3_feishu_business_code_failure_releases_slot_and_generic_ok(self) -> None:
+        feishu_url = "https://open.feishu.cn/open-apis/bot/v2/hook/test-hook"
+        generic_url = "https://hooks.example.com/notify"
+
+        class _FakeResp:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n: int = -1) -> bytes:
+                return self._payload[:n]
+
+        fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+        def post_with_response(url: str, payload: bytes) -> None:
+            holder = SimpleNamespace(body=payload)
+            opener = SimpleNamespace(open=lambda req, timeout=None: _FakeResp(holder.body))
+            with mock.patch("socket.getaddrinfo", return_value=fake_addrinfo), \
+                 mock.patch("urllib.request.build_opener", return_value=opener):
+                _default_http_post(url, {"msg_type": "text"})
+
+        # Direct business-code & JSON validation
+        with self.assertRaises(RuntimeError):
+            post_with_response(feishu_url, b'{"code":19024,"msg":"Key Words Not Found"}')
+        with self.assertRaises(RuntimeError):
+            post_with_response(feishu_url, b'{"StatusCode":19024,"StatusMessage":"bad"}')
+        with self.assertRaises(RuntimeError):
+            post_with_response(feishu_url, b'not-json')
+        with self.assertRaises(RuntimeError):
+            post_with_response(feishu_url, b'[1,2,3]')
+        # Feishu success code 0 and generic webhook non-zero body both succeed on HTTP 200
+        post_with_response(feishu_url, b'{"code":0,"msg":"success"}')
+        post_with_response(generic_url, b'{"code":19024,"msg":"Key Words Not Found"}')
+        post_with_response(generic_url, b'ok')
+
+        # End-to-end slot release: all retries fail with code 19024 -> slot freed -> replay with code 0 succeeds
+        with tempfile.TemporaryDirectory() as td:
+            store = TeamUpStore(Path(td) / "teamup.sqlite3")
+            detail = store.create_run(
+                project_id="proj-default",
+                title="Feishu retry",
+                scope="check",
+                lead_role="codex",
+                base_commit="",
+                cards=[{
+                    "cardId": "card-1", "title": "c", "summary": "s", "paths": [], "eligibleRoles": ["codex"],
+                }],
+                artifact_type="consult",
+                approval_mode="auto",
+            )
+            tref = detail["taskRef"]
+            with store._tx() as (conn, _):
+                conn.execute("UPDATE runs SET status = 'ready_to_accept' WHERE task_ref = ?", (tref,))
+            store.set_run_notify_config(tref, validate_notify_config({"webhookUrl": feishu_url}))
+
+            state = {"payload": b'{"code":19024,"msg":"Key Words Not Found"}', "calls": 0, "ok_bodies": []}
+
+            def http_post(u: str, body: dict) -> None:
+                state["calls"] += 1
+                payload = state["payload"]
+                opener = SimpleNamespace(open=lambda req, timeout=None: _FakeResp(payload))
+                with mock.patch("socket.getaddrinfo", return_value=fake_addrinfo), \
+                     mock.patch("urllib.request.build_opener", return_value=opener):
+                    _default_http_post(u, body)
+                state["ok_bodies"].append(body)
+
+            svc = TerminalNotifyService(
+                store,
+                http_post=http_post,
+                bridge_sender=lambda a, p: None,
+                max_retries=2,
+                retry_delay_sec=0.0,
+            )
+            try:
+                ev = {
+                    "kind": "workbench_sync",
+                    "projectId": "proj-default",
+                    "taskId": tref,
+                    "text": "done",
+                    "meta": {"status": "ready_to_accept", "notifyEpoch": 1},
+                }
+                svc.handle_event(ev)
+                self.assertTrue(svc.flush(timeout=5.0))
+                self.assertEqual(state["calls"], 3)
+                self.assertEqual(state["ok_bodies"], [])
+
+                # Slot was released on business failure: replay with Feishu code=0 now delivers
+                state["payload"] = b'{"code":0,"msg":"success"}'
+                svc.handle_event(ev)
+                self.assertTrue(svc.flush(timeout=5.0))
+                self.assertEqual(state["calls"], 4)
+                self.assertEqual(len(state["ok_bodies"]), 1)
+            finally:
+                svc.stop()
+
+    def test_p2_5_real_workbench_call_and_dispatch_output_preserve_blockers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            _store, app = self._make_store_app(root, "proj-repo", repo)
+            app.mcp_bridge = SimpleNamespace(
+                _check_isolated_verify_ready=lambda commands=None: (
+                    False, "docker_image_missing: teamup-python-git:3.12-slim",
+                ),
+            )
+
+            token = "tok-r2-p25-test-0123456789abcdef"
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, format, *args):
+                    pass
+
+                def _write_json(self, status: int, payload: dict) -> None:
+                    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_GET(self):
+                    parsed = urlparse(self.path)
+                    if parsed.path == "/api/cli/proof":
+                        challenge = (parse_qs(parsed.query).get("challenge") or [""])[0]
+                        proof = hmac.new(
+                            token.encode("ascii"),
+                            ("teamup.cli_session.v1:" + challenge).encode("ascii"),
+                            hashlib.sha256,
+                        ).hexdigest()
+                        self._write_json(200, {"proof": proof})
+                        return
+                    self._write_json(404, {"ok": False, "code": "not_found"})
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length") or 0)
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    body = json.loads(raw.decode("utf-8"))
+                    if self.path == "/api/cli/dispatch":
+                        h = _InMemoryHandler(app)
+                        try:
+                            h._dispatch_post(self.path, body, is_cli=True)
+                            self._write_json(h.sent_status or 200, h.sent_payload or {"ok": True})
+                        except StoreError as exc:
+                            self._write_json(
+                                exc.status,
+                                {"ok": False, "code": exc.code, "error": exc.message, **exc.details},
+                            )
+                        return
+                    self._write_json(404, {"ok": False, "code": "not_found"})
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+
+            wb = teamup_cli.Workbench.__new__(teamup_cli.Workbench)
+            wb.port = int(srv.server_address[1])
+            wb.token = token
+
+            spec = {
+                "title": "Exclusive geminiweb git verify",
+                "cards": [{
+                    "cardId": "c-img",
+                    "title": "Edit ok.py",
+                    "summary": "edit ok.py",
+                    "paths": ["ok.py"],
+                    "eligibleRoles": ["geminiweb"],
+                    "verifyCommands": [{"name": "git-check", "cmd": "git status", "requiresGit": True}],
+                }],
+            }
+            req_body = {"projectId": "proj-repo", "spec": spec, "baseCommit": "a" * 40}
+
+            try:
+                # 1) Real Workbench.call() extracts filtered preflightBlockers and clear error
+                with self.assertRaises(teamup_cli.CliError) as ctx:
+                    wb.call("/api/cli/dispatch", data=req_body)
+                self.assertEqual(ctx.exception.code, "remote_preflight_blocked")
+                self.assertIn("镜像", str(ctx.exception.error))
+                blockers = ctx.exception.details.get("preflightBlockers") or []
+                img_items = [b for b in blockers if b.get("code") == "git_verify_image_unavailable"]
+                self.assertTrue(img_items)
+                self.assertEqual(img_items[0].get("cardId"), "c-img")
+                self.assertTrue(img_items[0].get("images"))
+                self.assertTrue(all("path" not in b for b in blockers))
+
+                # 2) Full dispatch CLI flow via run() returns JSON error with preflightBlockers
+                spec_file = root / "spec.json"
+                spec_file.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+                args = teamup_cli.parser().parse_args([
+                    "dispatch",
+                    "--project", "proj-repo",
+                    "--spec-file", str(spec_file),
+                ])
+                out = teamup_cli.run(args, wb)
+                self.assertFalse(out["ok"])
+                self.assertEqual(out["code"], "remote_preflight_blocked")
+                self.assertIn("镜像", str(out["error"]))
+                self.assertIn("隔离", str(out["error"]))
+                out_items = [
+                    b for b in (out.get("preflightBlockers") or [])
+                    if b.get("code") == "git_verify_image_unavailable"
+                ]
+                self.assertTrue(out_items)
+                self.assertEqual(out_items[0]["cardId"], "c-img")
+                self.assertTrue(out_items[0]["images"])
+                json.dumps(out, ensure_ascii=False, allow_nan=False)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=5.0)
 
 
 if __name__ == "__main__":

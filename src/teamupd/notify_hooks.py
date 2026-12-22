@@ -385,7 +385,17 @@ def _default_http_post(url: str, body: dict[str, Any]) -> None:
         _NoRedirectHandler(),
     )
     with opener.open(req, timeout=10.0) as resp:
-        resp.read(256)
+        raw_resp = resp.read(8192)
+    if _is_feishu_webhook(url):
+        try:
+            parsed_resp = json.loads(raw_resp.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise RuntimeError("feishu_webhook_invalid_json_response") from exc
+        if not isinstance(parsed_resp, dict):
+            raise RuntimeError("feishu_webhook_invalid_json_response")
+        for key in ("code", "StatusCode"):
+            if key in parsed_resp and parsed_resp[key] is not None and parsed_resp[key] != 0:
+                raise RuntimeError(f"feishu_webhook_business_error:{key}={parsed_resp[key]}")
 
 
 def _sanitize_bridge_message(raw: str, *, max_bytes: int = 4096) -> str:
@@ -694,6 +704,7 @@ class TerminalNotifyService:
             "title": title,
             "summary": summary,
             "ts": ts,
+            "notifyEpoch": notify_epoch,
         }
         with self._cond:
             if self._stopped:
@@ -701,16 +712,69 @@ class TerminalNotifyService:
                     self._release_slot(task_ref, ch_key)
                 return
             try:
-                self._queue.put_nowait((delivery_cfg, payload, task_ref, claimed_slots))
+                self._queue.put_nowait((delivery_cfg, payload, task_ref, claimed_slots, notify_epoch, status))
             except queue.Full:
                 for ch_key in claimed_slots.values():
                     self._release_slot(task_ref, ch_key)
                 return
             self._pending += 1
 
-    def _run_with_retries(self, fn: Callable[[], Any]) -> bool:
+    def _is_delivery_current(self, task_ref: str, event_epoch: Any, event_status: Any) -> bool:
+        if not task_ref or event_epoch is None or not event_status:
+            return True
+        try:
+            exp_epoch = max(1, int(event_epoch))
+        except (TypeError, ValueError):
+            return False
+        exp_status = str(event_status or "").strip().lower()
+        status_map = {
+            "ready_to_accept": "ready_to_accept",
+            "review_blocked": "ready_to_accept",
+            "failed": "failed",
+            "accepted": "accepted",
+            "cancelled": "cancelled",
+        }
+        expected_run_status = status_map.get(exp_status)
+        read_ctx = getattr(self.store, "_read", None)
+        if callable(read_ctx):
+            try:
+                with read_ctx() as conn:
+                    row = conn.execute(
+                        "SELECT status, COALESCE(notify_epoch, 1) AS notify_epoch FROM runs WHERE task_ref = ?",
+                        (task_ref,),
+                    ).fetchone()
+            except Exception:
+                return False
+            if row is None:
+                return False
+            cur_epoch = max(1, int(row["notify_epoch"] or 1))
+            cur_status = str(row["status"] or "").strip().lower()
+        else:
+            get_detail = getattr(self.store, "get_run_detail", None)
+            if not callable(get_detail):
+                return True
+            try:
+                detail = get_detail(task_ref)
+            except Exception:
+                return False
+            if not isinstance(detail, dict):
+                return False
+            try:
+                cur_epoch = max(1, int(detail.get("notifyEpoch") or 1))
+            except (TypeError, ValueError):
+                return False
+            cur_status = str(detail.get("status") or "").strip().lower()
+        if cur_epoch != exp_epoch:
+            return False
+        if expected_run_status is not None and cur_status != expected_run_status:
+            return False
+        return True
+
+    def _run_with_retries(self, fn: Callable[[], Any], should_send: Callable[[], bool] | None = None) -> bool:
         attempts = 1 + self._max_retries
         for idx in range(attempts):
+            if should_send is not None and not should_send():
+                return False
             try:
                 fn()
                 return True
@@ -731,15 +795,25 @@ class TerminalNotifyService:
         *,
         task_ref: str = "",
         claimed_slots: dict[str, str] | None = None,
+        event_epoch: Any = None,
+        event_status: Any = None,
     ) -> None:
         slots = claimed_slots if isinstance(claimed_slots, dict) else {}
+        if event_epoch is None and isinstance(payload, dict):
+            event_epoch = payload.get("notifyEpoch")
+        if not event_status and isinstance(payload, dict):
+            event_status = payload.get("status")
+
+        def _still_current() -> bool:
+            return self._is_delivery_current(task_ref, event_epoch, event_status)
+
         url = cfg.get("webhookUrl")
         if isinstance(url, str) and url:
             def _send_webhook() -> None:
                 body = _format_webhook_body(url, payload)
                 self._http_post(url, body)
 
-            if not self._run_with_retries(_send_webhook):
+            if not self._run_with_retries(_send_webhook, should_send=_still_current):
                 wh_key = slots.get("webhook")
                 if task_ref and wh_key:
                     self._release_slot(task_ref, wh_key)
@@ -748,7 +822,7 @@ class TerminalNotifyService:
             def _send_bridge() -> None:
                 self._bridge_sender(alias, dict(payload))
 
-            if not self._run_with_retries(_send_bridge):
+            if not self._run_with_retries(_send_bridge, should_send=_still_current):
                 br_key = slots.get("bridge")
                 if task_ref and br_key:
                     self._release_slot(task_ref, br_key)
@@ -767,7 +841,11 @@ class TerminalNotifyService:
                 with self._cond:
                     self._cond.notify_all()
                 return
-            if isinstance(item, tuple) and len(item) == 4:
+            event_epoch = None
+            event_status = None
+            if isinstance(item, tuple) and len(item) == 6:
+                cfg, payload, task_ref, claimed_slots, event_epoch, event_status = item
+            elif isinstance(item, tuple) and len(item) == 4:
                 cfg, payload, task_ref, claimed_slots = item
             elif isinstance(item, tuple) and len(item) == 2:
                 cfg, payload = item
@@ -776,7 +854,19 @@ class TerminalNotifyService:
             else:
                 cfg, payload, task_ref, claimed_slots = {}, {}, "", {}
             try:
-                self._deliver(cfg, payload, task_ref=task_ref, claimed_slots=claimed_slots)
+                if not self._is_delivery_current(task_ref, event_epoch, event_status):
+                    for ch_key in (claimed_slots or {}).values():
+                        if task_ref and ch_key:
+                            self._release_slot(task_ref, ch_key)
+                else:
+                    self._deliver(
+                        cfg,
+                        payload,
+                        task_ref=task_ref,
+                        claimed_slots=claimed_slots,
+                        event_epoch=event_epoch,
+                        event_status=event_status,
+                    )
             except Exception:
                 pass
             finally:
