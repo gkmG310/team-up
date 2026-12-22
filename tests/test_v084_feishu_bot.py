@@ -695,5 +695,253 @@ class TestFeishuBot(unittest.TestCase):
             self.assertEqual(ctx2.exception.status, 409)
 
 
+    def test_p1_2_dispatch_prompt_verbatim_and_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = TeamUpStore(Path(td) / "teamup.sqlite3")
+            project = store.create_project(name="P12", workspace_path=str(Path(td) / "repo"))
+            pid = project["project_id"]
+            cbs = build_feishu_callbacks(store)
+            cfg = FeishuBotConfig(
+                enabled=True, app_id="cli_p12", app_secret="sec",
+                allowed_open_ids=("ou_1",), rate_limit_per_min=60,
+            )
+            svc = FeishuBotService(cfg, transport=_FakeTransport(), callbacks=cbs)
+            self.assertTrue(svc.start()[0])
+
+            tail = "DO NOT edit app.py"
+            body = (
+                "实现登录页改造，保留围栏代码原样：\n```python\ndef hello():\n    return 1\n```\n"
+                + "补充说明：执行端必须遵守完整上下文约束。\n" * 40
+                + tail
+            )
+            self.assertGreater(len(body), 510)
+            res = svc.handle_inbound_message({
+                "message_id": "om_p12_1", "open_id": "ou_1", "text": f"/dispatch {pid} {body}",
+            })
+            self.assertTrue(res["ok"], res)
+            runs = store.list_runs()
+            self.assertEqual(len(runs), 1)
+            detail = store.get_run_detail(runs[0]["taskRef"])
+            self.assertEqual(detail["scope"], body)
+            self.assertTrue(detail["scope"].endswith(tail))
+            self.assertEqual(detail["cards"][0]["summary"], body)
+            self.assertIn("```python", detail["scope"])
+
+            # Over-limit, real secret patterns, and unsafe control chars must be rejected without creating runs.
+            for idx, bad_prompt in enumerate((
+                "x" * 4001,
+                "帮我配置 sk-proj-1234567890abcdef 到环境变量",
+                "使用 api_key=mysecretvalue123 调用接口",
+                "包含控制字符\x00或\x07响铃",
+            )):
+                bad = svc.handle_inbound_message({
+                    "message_id": f"om_bad_{idx}", "open_id": "ou_1", "text": f"/dispatch {pid} {bad_prompt}",
+                })
+                self.assertFalse(bad["ok"], bad)
+                self.assertEqual(len(store.list_runs()), 1)
+            direct = cbs["dispatch"](pid, "请使用 token=tok_live_123456789 访问")
+            self.assertFalse(direct["ok"])
+            self.assertEqual(len(store.list_runs()), 1)
+
+    def test_p1_3_cross_restart_request_id_dedup_after_reject(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = TeamUpStore(Path(td) / "teamup.sqlite3")
+            store.set_setting("approval_policy", "strict")
+            project = store.create_project(name="P13", workspace_path=str(Path(td) / "repo"))
+            pid = project["project_id"]
+            cfg = FeishuBotConfig(
+                enabled=True, app_id="cli_p13", app_secret="sec",
+                allowed_open_ids=("ou_1",), rate_limit_per_min=60,
+            )
+
+            class _Sched:
+                def __init__(self) -> None:
+                    self.wakes = 0
+                def wake(self) -> None:
+                    self.wakes += 1
+
+            sched1 = _Sched()
+            svc1 = FeishuBotService(
+                cfg, transport=_FakeTransport(), callbacks=build_feishu_callbacks(store, scheduler=sched1),
+            )
+            self.assertTrue(svc1.start()[0])
+            cmd = f"/dispatch {pid} 重构鉴权模块并保持接口兼容"
+            r1 = svc1.handle_inbound_message({"message_id": "om_stable_1", "event_id": "ev_stable_1", "open_id": "ou_1", "text": cmd})
+            self.assertTrue(r1["ok"], r1)
+            self.assertEqual(len(store.list_runs()), 1)
+            self.assertEqual(sched1.wakes, 1)
+            ref = store.list_runs()[0]["taskRef"]
+            req_id = store.get_run_detail(ref)["startRequestId"]
+
+            # Reject/cancel the task, then rebuild service (restart clears in-memory action dedup).
+            rejected = svc1._callbacks["reject"](req_id)
+            self.assertTrue(rejected["ok"], rejected)
+            self.assertEqual(store.get_run_detail(ref)["status"], "cancelled")
+            svc1.stop()
+
+            sched2 = _Sched()
+            svc2 = FeishuBotService(
+                cfg, transport=_FakeTransport(), callbacks=build_feishu_callbacks(store, scheduler=sched2),
+            )
+            self.assertTrue(svc2.start()[0])
+            replay = svc2.handle_inbound_message({
+                "message_id": "om_stable_1", "event_id": "ev_stable_1", "open_id": "ou_1", "text": cmd,
+            })
+            self.assertTrue(replay["ok"], replay)
+            self.assertIn("不重复建单", replay["reply"])
+            self.assertEqual(len(store.list_runs()), 1)
+            self.assertEqual(sched2.wakes, 0)
+
+            # Event_id-only identity also survives restart dedup; new message_id with same body creates new run.
+            ev_only = {"event_id": "ev_only_1", "open_id": "ou_1", "text": cmd}
+            self.assertTrue(svc2.handle_inbound_message(ev_only)["ok"])
+            self.assertEqual(len(store.list_runs()), 2)
+            open_run = next(r for r in store.list_runs() if r["phase"] != "cancelled")
+            store.cancel_run(open_run["taskRef"], reason="cleanup_for_fresh_msg")
+            svc2.stop()
+
+            svc3 = FeishuBotService(
+                cfg, transport=_FakeTransport(), callbacks=build_feishu_callbacks(store, scheduler=sched2),
+            )
+            self.assertTrue(svc3.start()[0])
+            self.assertTrue(svc3.handle_inbound_message(dict(ev_only))["ok"])
+            self.assertEqual(len(store.list_runs()), 2)
+
+            fresh_msg = svc3.handle_inbound_message({
+                "message_id": "om_stable_2", "event_id": "ev_stable_2", "open_id": "ou_1", "text": cmd,
+            })
+            self.assertTrue(fresh_msg["ok"], fresh_msg)
+            self.assertEqual(len(store.list_runs()), 3)
+
+    def test_p1_4_async_ws_failure_marks_failed_and_blocks_traffic(self) -> None:
+        cfg = FeishuBotConfig(
+            enabled=True, app_id="cli_p14", app_secret="sec",
+            allowed_open_ids=("ou_1",), allowed_chat_ids=("oc_1",),
+        )
+        callbacks = {
+            "status": lambda: "ok",
+            "approve": lambda tid, actor="": "ok",
+        }
+
+        # Case 1: transport invokes on_failure synchronously before start() returns True.
+        class _SyncFailTransport(_FakeTransport):
+            def start(self, *, on_message, on_card_action, on_failure=None, on_exit=None):
+                super().start(on_message=on_message, on_card_action=on_card_action)
+                if on_failure is not None:
+                    on_failure("ws_loop_failed:RuntimeError")
+                return True, "started"
+
+        svc_sync = FeishuBotService(cfg, transport=_SyncFailTransport(), callbacks=callbacks)
+        self.assertFalse(svc_sync.start()[0])
+        self.assertEqual(svc_sync.redacted_status()["state"], "failed")
+
+        # Case 2: real LarkOapiTransport background ws.Client.start() raises RuntimeError after running.
+        import types
+        ws_entered = threading.Event()
+        ws_release = threading.Event()
+
+        class _BoomWS:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+            def start(self) -> None:
+                ws_entered.set()
+                ws_release.wait(timeout=3.0)
+                raise RuntimeError("simulated ws crash")
+            def stop(self) -> None:
+                pass
+
+        class _SdkBuilder:
+            def app_id(self, *a): return self
+            def app_secret(self, *a): return self
+            def build(self): return object()
+
+        fake_lark = types.SimpleNamespace(
+            Client=types.SimpleNamespace(builder=lambda: _SdkBuilder()),
+            EventDispatcherHandler=types.SimpleNamespace(builder=lambda *a, **k: types.SimpleNamespace(build=lambda: object())),
+            ws=types.SimpleNamespace(Client=_BoomWS),
+        )
+        transport = LarkOapiTransport(cfg.app_id, cfg.app_secret, importer=lambda name: fake_lark)
+        svc = FeishuBotService(cfg, transport=transport, callbacks=callbacks)
+        self.assertTrue(svc.start()[0])
+        self.assertTrue(ws_entered.wait(timeout=2.0))
+        self.assertEqual(svc.redacted_status()["state"], "running")
+        ws_release.set()
+
+        deadline = threading.Event()
+        for _ in range(100):
+            if svc.redacted_status()["state"] == "failed":
+                break
+            deadline.wait(0.02)
+        status = svc.redacted_status()
+        self.assertEqual(status["state"], "failed")
+        self.assertIn("ws_loop_failed:RuntimeError", status["detail"])
+
+        inactive = {"ok": False, "sent": False, "reason": "disabled_or_not_running"}
+        self.assertEqual(svc.handle_teamup_event({"kind": "ready_to_accept", "taskRef": "TASK-1"}), inactive)
+        r_msg = svc.handle_inbound_message({"open_id": "ou_1", "message_id": "m-fail", "text": "/status"})
+        self.assertFalse(r_msg["accepted"])
+        self.assertFalse(r_msg["ok"])
+        r_card = svc.handle_card_action({"open_id": "ou_1", "action_id": "a-fail", "action": "approve", "target_id": "T-1"})
+        self.assertFalse(r_card["accepted"])
+        self.assertFalse(r_card["ok"])
+
+    def test_p2_1_stop_barrier_no_deadlock_and_rolls_back_inflight(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = TeamUpStore(Path(td) / "teamup.sqlite3")
+            project = store.create_project(name="P21", workspace_path=str(Path(td) / "repo"))
+            pid = project["project_id"]
+            cfg = FeishuBotConfig(
+                enabled=True, app_id="cli_p21", app_secret="sec",
+                allowed_open_ids=("ou_1",), rate_limit_per_min=60,
+            )
+            callbacks = build_feishu_callbacks(store)
+
+            for kind in ("message", "card"):
+                svc = FeishuBotService(cfg, transport=_FakeTransport(), callbacks=callbacks)
+                self.assertTrue(svc.start()[0])
+                orig_remember = svc._remember_action_id
+                entered = threading.Event()
+                release = threading.Event()
+
+                def gated_remember(dedup_id, *, ttl_sec=None, _orig=orig_remember, _entered=entered, _release=release):
+                    added = _orig(dedup_id, ttl_sec=ttl_sec)
+                    _entered.set()
+                    _release.wait(timeout=5.0)
+                    return added
+
+                svc._remember_action_id = gated_remember  # type: ignore[method-assign]
+                results: list[dict] = []
+                if kind == "message":
+                    payload = {"open_id": "ou_1", "message_id": f"m-barrier-{id(svc)}", "text": f"/dispatch {pid} 屏障测试需求"}
+                    target = lambda: results.append(svc.handle_inbound_message(payload))
+                else:
+                    payload = {"open_id": "ou_1", "action_id": f"act-barrier-{id(svc)}", "action": "approve", "target_id": "req-x"}
+                    target = lambda: results.append(svc.handle_card_action(payload))
+
+                worker = threading.Thread(target=target)
+                worker.start()
+                self.assertTrue(entered.wait(timeout=2.0))
+
+                # Main thread calls stop() while worker is blocked inside _remember_action_id: must not deadlock.
+                before_runs = len(store.list_runs())
+                svc.stop()
+                self.assertEqual(svc.redacted_status()["state"], "stopped")
+                release.set()
+                worker.join(timeout=3.0)
+                self.assertFalse(worker.is_alive(), f"{kind} worker stuck")
+                self.assertFalse(results[0]["accepted"], results)
+                self.assertFalse(results[0]["ok"])
+                self.assertEqual(results[0]["reason"], "disabled_or_not_running")
+                self.assertEqual(len(store.list_runs()), before_runs)
+
+            # Restarting a fresh generation on the same service still works normally.
+            svc_new = FeishuBotService(cfg, transport=_FakeTransport(), callbacks=callbacks)
+            self.assertTrue(svc_new.start()[0])
+            self.assertTrue(svc_new.handle_inbound_message({
+                "open_id": "ou_1", "message_id": "m-after-restart", "text": f"/dispatch {pid} 重启后正常建单",
+            })["ok"])
+            self.assertEqual(len(store.list_runs()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import importlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -99,6 +100,8 @@ _TS_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:
 _MENTION_PREFIX_RE = re.compile(r"^(?:@_user_\d+\s+|@\S+\s+)+")
 _FALLBACK_DEDUP_TTL_SEC = 60.0
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_MAX_DISPATCH_PROMPT_LEN = 4000
+_PROMPT_UNSAFE_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 def _clean_str_tuple(raw: Any) -> tuple[str, ...]:
@@ -170,6 +173,38 @@ def sanitize_feishu_text(text: Any, *, max_len: int = 240, first_line_only: bool
     if max_len > 0 and len(s) > max_len:
         s = s[: max(1, max_len - 1)].rstrip() + "…"
     return s
+
+
+def _validate_dispatch_prompt(prompt: Any) -> str:
+    """Return empty string when prompt is safe to persist verbatim, else a rejection reason."""
+    text = str(prompt or "")
+    if not text.strip():
+        return "empty_prompt"
+    if len(text) > _MAX_DISPATCH_PROMPT_LEN:
+        return "prompt_too_long"
+    if _PROMPT_UNSAFE_CTRL_RE.search(text):
+        return "unsafe_control_chars"
+    if (
+        _PEM_BLOCK_RE.search(text)
+        or _PEM_HEADER_RE.search(text)
+        or _TOKEN_PREFIX_RE.search(text)
+        or _BEARER_RE.search(text)
+        or _AUTH_HEADER_RE.search(text)
+        or _AUTH_BEARER_HEADER_RE.search(text)
+        or _KV_SECRET_RE.search(text)
+    ):
+        return "secret_detected"
+    return ""
+
+
+def _accepts_kwarg(func: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params and params[name].kind != inspect.Parameter.POSITIONAL_ONLY:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 @dataclass(frozen=True)
@@ -376,6 +411,8 @@ class LarkOapiTransport:
         self._api_client: Any = None
         self._ws_client: Any = None
         self._ws_thread: threading.Thread | None = None
+        self._on_failure: Callable[[str], Any] | None = None
+        self._on_exit: Callable[[str], Any] | None = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._last_error: str = ""
@@ -398,6 +435,8 @@ class LarkOapiTransport:
         *,
         on_message: Callable[[dict[str, Any]], Any],
         on_card_action: Callable[[dict[str, Any]], Any],
+        on_failure: Callable[[str], Any] | None = None,
+        on_exit: Callable[[str], Any] | None = None,
     ) -> tuple[bool, str]:
         lark, reason = self._load_sdk()
         if lark is None:
@@ -405,6 +444,8 @@ class LarkOapiTransport:
         with self._lock:
             if self._ws_thread is not None and self._ws_thread.is_alive():
                 return True, "already_running"
+            self._on_failure = on_failure
+            self._on_exit = on_exit
             self._stop_event.clear()
             try:
                 self._api_client = (
@@ -445,7 +486,23 @@ class LarkOapiTransport:
         try:
             ws.start()
         except Exception as exc:
-            self._last_error = f"ws_loop_failed:{type(exc).__name__}"
+            err = f"ws_loop_failed:{type(exc).__name__}"
+            self._last_error = err
+            if not self._stop_event.is_set():
+                cb = self._on_failure
+                if callable(cb):
+                    try:
+                        cb(err)
+                    except Exception:
+                        pass
+        else:
+            if not self._stop_event.is_set():
+                cb = self._on_exit or self._on_failure
+                if callable(cb):
+                    try:
+                        cb("ws_loop_exited")
+                    except Exception:
+                        pass
 
     def stop(self) -> None:
         with self._lock:
@@ -744,6 +801,8 @@ class FeishuBotService:
         self._clock = clock
         self._lock = threading.RLock()
         self._send_lock = threading.RLock()
+        self._exec_lock = threading.RLock()
+        self._state_gen = 0
         self._state = "disabled" if not config.enabled else "stopped"
         self._detail = ""
         self._event_dedup: OrderedDict[tuple[str, str, str], float] = OrderedDict()
@@ -770,42 +829,69 @@ class FeishuBotService:
                 detail = f"{detail}; {ws_err}"
             return self._config.redacted_status(state=self._state, detail=detail)
 
+    def _handle_transport_failure(self, gen: int, reason: str) -> None:
+        with self._lock:
+            if self._state_gen != gen or self._state in ("stopped", "disabled", "failed"):
+                return
+            self._state = "failed"
+            self._detail = str(reason or "transport_failed")
+
     def start(self) -> tuple[bool, str]:
-        with self._send_lock, self._lock:
-            if not self._config.enabled:
-                self._state = "disabled"
-                self._detail = "disabled_by_config"
-                return False, "disabled"
-            if not self._config.has_credentials:
-                self._state = "disabled"
-                self._detail = "missing_credentials"
-                return False, "missing_credentials"
+        with self._exec_lock:
+            with self._lock:
+                if not self._config.enabled:
+                    self._state = "disabled"
+                    self._detail = "disabled_by_config"
+                    return False, "disabled"
+                if not self._config.has_credentials:
+                    self._state = "disabled"
+                    self._detail = "missing_credentials"
+                    return False, "missing_credentials"
+                self._state_gen += 1
+                gen = self._state_gen
+                self._state = "starting"
+                self._detail = ""
+
+            start_kwargs: dict[str, Any] = {
+                "on_message": self.handle_inbound_message,
+                "on_card_action": self.handle_card_action,
+            }
+            on_failure = lambda reason, _gen=gen: self._handle_transport_failure(_gen, reason)  # noqa: E731
+            if _accepts_kwarg(self._transport.start, "on_failure"):
+                start_kwargs["on_failure"] = on_failure
+            if _accepts_kwarg(self._transport.start, "on_exit"):
+                start_kwargs["on_exit"] = on_failure
             try:
-                ok, reason = self._transport.start(
-                    on_message=self.handle_inbound_message,
-                    on_card_action=self.handle_card_action,
-                )
+                ok, reason = self._transport.start(**start_kwargs)
             except Exception as exc:
-                self._state = "error"
-                self._detail = f"transport_start_exception:{type(exc).__name__}"
+                with self._lock:
+                    if self._state_gen == gen and self._state not in ("failed", "stopped"):
+                        self._state = "failed"
+                        self._detail = f"transport_start_exception:{type(exc).__name__}"
+                    return False, self._detail
+
+            with self._lock:
+                if self._state_gen != gen or self._state in ("failed", "stopped"):
+                    return False, self._detail or "transport_failed"
+                if ok:
+                    self._state = "running"
+                    self._detail = reason or "started"
+                    return True, self._detail
+                if reason == "dependency_missing":
+                    self._state = "dependency_missing"
+                elif reason == "missing_credentials":
+                    self._state = "disabled"
+                else:
+                    self._state = "error"
+                self._detail = reason or "start_failed"
                 return False, self._detail
-            if ok:
-                self._state = "running"
-                self._detail = reason or "started"
-                return True, self._detail
-            if reason == "dependency_missing":
-                self._state = "dependency_missing"
-            elif reason == "missing_credentials":
-                self._state = "disabled"
-            else:
-                self._state = "error"
-            self._detail = reason or "start_failed"
-            return False, self._detail
 
     def stop(self) -> None:
-        with self._send_lock, self._lock:
-            if self._state == "running":
-                self._state = "stopped"
+        with self._exec_lock:
+            with self._lock:
+                self._state_gen += 1
+                if self._state != "disabled":
+                    self._state = "stopped"
                 self._detail = "stopped"
             try:
                 self._transport.stop()
@@ -995,6 +1081,7 @@ class FeishuBotService:
         with self._lock:
             if not self._config.enabled or self._state != "running":
                 return {"ok": False, "accepted": False, "reason": "disabled_or_not_running"}
+            gen = self._state_gen
         if not isinstance(payload, Mapping):
             return {"ok": False, "accepted": False, "reason": "invalid_payload"}
         open_id = str(payload.get("open_id") or payload.get("openId") or "").strip()
@@ -1002,7 +1089,9 @@ class FeishuBotService:
         if not self.is_authorized(open_id=open_id, chat_id=chat_id):
             return {"ok": False, "accepted": False, "reason": "unauthorized"}
 
-        event_id = str(payload.get("event_id") or payload.get("eventId") or payload.get("message_id") or "").strip()
+        message_id = str(payload.get("message_id") or payload.get("messageId") or "").strip()
+        event_id = str(payload.get("event_id") or payload.get("eventId") or message_id or "").strip()
+        msg_identity = message_id or event_id
         actor_key = open_id or chat_id
         raw_text = str(payload.get("text") or "")
         is_fallback = not event_id
@@ -1031,26 +1120,45 @@ class FeishuBotService:
             self._reply_text(chat_id=chat_id, open_id=open_id, text=reply)
             return {"ok": False, "accepted": True, "command": "unknown", "reply": reply}
 
+        if cmd == "dispatch":
+            prompt_err = _validate_dispatch_prompt(parsed["prompt"])
+            if prompt_err:
+                reply = f"需求已拒收：{prompt_err}"
+                self._reply_text(chat_id=chat_id, open_id=open_id, text=reply)
+                return {"ok": False, "accepted": False, "reason": prompt_err, "reply": reply}
+
         if not self._remember_action_id(dedup_key, ttl_sec=dedup_ttl):
             return {"ok": True, "accepted": False, "deduplicated": True, "reason": "duplicate_event"}
 
-        if cmd == "status":
-            ok, reply = self._invoke_callback("status")
-        elif cmd == "tasks":
-            ok, reply = self._invoke_callback("tasks")
-        elif cmd == "approve":
-            ok, reply = self._invoke_callback("approve", parsed["target_id"], actor=open_id)
-        elif cmd == "reject":
-            ok, reply = self._invoke_callback("reject", parsed["target_id"], actor=open_id)
-        elif cmd == "dispatch":
-            ok, reply = self._invoke_callback(
-                "dispatch",
-                parsed["project"],
-                sanitize_feishu_text(parsed["prompt"], max_len=500),
-                actor=open_id,
-            )
-        else:
-            ok, reply = False, "不支持的指令"
+        with self._exec_lock:
+            with self._lock:
+                active = self._config.enabled and self._state == "running" and self._state_gen == gen
+            if not active:
+                with self._lock:
+                    self._action_dedup.pop(dedup_key, None)
+                return {"ok": False, "accepted": False, "reason": "disabled_or_not_running"}
+            if cmd == "status":
+                ok, reply = self._invoke_callback("status")
+            elif cmd == "tasks":
+                ok, reply = self._invoke_callback("tasks")
+            elif cmd == "approve":
+                ok, reply = self._invoke_callback("approve", parsed["target_id"], actor=open_id)
+            elif cmd == "reject":
+                ok, reply = self._invoke_callback("reject", parsed["target_id"], actor=open_id)
+            elif cmd == "dispatch":
+                req_kwargs: dict[str, Any] = {"actor": open_id}
+                cb = self._callbacks.get("dispatch")
+                if msg_identity and callable(cb) and _accepts_kwarg(cb, "request_id"):
+                    req_id = f"feishu-{hashlib.sha256(f'{self._config.app_id}:{msg_identity}'.encode('utf-8')).hexdigest()[:24]}"
+                    req_kwargs["request_id"] = req_id
+                ok, reply = self._invoke_callback(
+                    "dispatch",
+                    parsed["project"],
+                    parsed["prompt"],
+                    **req_kwargs,
+                )
+            else:
+                ok, reply = False, "不支持的指令"
 
         self._reply_text(chat_id=chat_id, open_id=open_id, text=reply)
         return {"ok": ok, "accepted": True, "command": cmd, "reply": reply}
@@ -1060,6 +1168,7 @@ class FeishuBotService:
         with self._lock:
             if not self._config.enabled or self._state != "running":
                 return {"ok": False, "accepted": False, "reason": "disabled_or_not_running"}
+            gen = self._state_gen
         if not isinstance(payload, Mapping):
             return {"ok": False, "accepted": False, "reason": "invalid_payload"}
         open_id = str(payload.get("open_id") or payload.get("openId") or "").strip()
@@ -1098,7 +1207,14 @@ class FeishuBotService:
 
         task_ref = str(payload.get("task_ref") or payload.get("taskRef") or "").strip()
         identity = {"task_ref": task_ref} if task_ref else {}
-        ok, reply = self._invoke_callback(action, target_id, actor=open_id, **identity)
+        with self._exec_lock:
+            with self._lock:
+                active = self._config.enabled and self._state == "running" and self._state_gen == gen
+            if not active:
+                with self._lock:
+                    self._action_dedup.pop(dedup_key, None)
+                return {"ok": False, "accepted": False, "reason": "disabled_or_not_running"}
+            ok, reply = self._invoke_callback(action, target_id, actor=open_id, **identity)
         return {
             "ok": ok,
             "accepted": True,
@@ -1144,16 +1260,34 @@ def build_feishu_callbacks(
             for run in rows
         ) or "暂无任务"
 
-    def dispatch(project_id: str, prompt: str, *, actor: str = "") -> dict[str, Any]:
+    def dispatch(project_id: str, prompt: str, *, actor: str = "", request_id: str = "") -> dict[str, Any]:
+        del actor
+        prompt_text = str(prompt or "").strip()
+        prompt_err = _validate_dispatch_prompt(prompt_text)
+        if prompt_err:
+            return {"ok": False, "message": f"需求已拒收：{prompt_err}"}
+        req_id = str(request_id or "").strip()
+        if req_id:
+            existing = store.get_run_by_request_id(req_id)
+            if existing is not None:
+                detail = existing.get("detail") or {}
+                existing_ref = str(existing.get("taskRef") or detail.get("taskRef") or "")
+                return {
+                    "ok": True,
+                    "message": f"该消息已处理，任务 {existing_ref} 已存在，不重复建单",
+                    "deduplicated": True,
+                    "taskRef": existing_ref,
+                }
         project = store.get_project(project_id)
         if not project or project["archived"]:
             return {"ok": False, "message": f"项目不存在或已归档：{project_id}"}
-        title = prompt.splitlines()[0][:120] if prompt else ""
+        title = prompt_text.splitlines()[0][:120] if prompt_text else ""
         if not title:
             return {"ok": False, "message": "任务说明不能为空"}
         detail = store.create_run(
-            project_id=project_id, title=title, scope=prompt,
-            cards=[{"cardId": "card-1", "title": title, "summary": prompt, "paths": ["*"]}],
+            project_id=project_id, title=title, scope=prompt_text,
+            cards=[{"cardId": "card-1", "title": title, "summary": prompt_text, "paths": ["*"]}],
+            request_id=req_id,
         )
         if scheduler is not None:
             scheduler.wake()

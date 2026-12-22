@@ -1071,10 +1071,9 @@ class RemoteAccessManager:
 
 
 def _default_data_root() -> Path:
-    env_root = os.environ.get("TEAMUP_DATA_ROOT", "").strip()
-    if env_root:
-        return Path(env_root)
-    return Path.cwd() / "data"
+    from . import _resolve_default_data_root
+
+    return _resolve_default_data_root()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1110,20 +1109,52 @@ def main(argv: list[str] | None = None) -> int:
     mgr = RemoteAccessManager(data_root)
 
     if args.command == "status":
-        print(json.dumps(mgr.redacted_status(), ensure_ascii=False, indent=2))
+        payload = mgr.redacted_status()
+        payload["dataRoot"] = str(mgr.data_root)
+        payload["configExists"] = mgr.config_path.exists()
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "pin":
         pin_val = args.pin.strip() if args.pin else f"{secrets.randbelow(1_000_000):06d}"
         status = mgr.set_pin(pin_val)
+        status["dataRoot"] = str(mgr.data_root)
+        status["configExists"] = mgr.config_path.exists()
         if not args.pin:
             print(f"Generated Pairing PIN (shown once): {pin_val}")
         print(json.dumps(status, ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "revoke":
+        config_exists = mgr.config_path.exists()
+        if not config_exists:
+            print(
+                json.dumps(
+                    {
+                        "revoked": False,
+                        "revokedSessions": 0,
+                        "deviceGeneration": mgr.device_generation,
+                        "dataRoot": str(mgr.data_root),
+                        "configExists": False,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        revoked_sessions = int(mgr.redacted_status().get("activeSessionCount") or 0)
         new_gen = mgr.revoke_all_sessions()
-        print(json.dumps({"revoked": True, "deviceGeneration": new_gen}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {
+                    "revoked": True,
+                    "revokedSessions": revoked_sessions,
+                    "deviceGeneration": new_gen,
+                    "dataRoot": str(mgr.data_root),
+                    "configExists": True,
+                },
+                ensure_ascii=False,
+            )
+        )
         return 0
 
     return 2

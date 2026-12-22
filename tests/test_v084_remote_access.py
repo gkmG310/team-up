@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from email.message import Message
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -15,12 +16,14 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
+from teamupd import DEFAULT_DATA_ROOT
 from teamupd.remote_access import (
     COOKIE_NAME,
     DEFAULT_TAILSCALE_HTTPS_PORT,
     MAX_PIN_FAILURES,
     PIN_LOCKOUT_SECONDS,
     RemoteAccessManager,
+    _default_data_root,
     build_tailscale_serve_command,
     build_tailscale_serve_off_command,
     inspect_tailscale_serve_conflicts,
@@ -617,6 +620,78 @@ class TestV084RemoteAccess(unittest.TestCase):
                 ),
                 (False, 403, "remote_origin_denied"),
             )
+
+    def test_default_data_root_matches_daemon_and_cli_echoes_data_root_and_revoke(self) -> None:
+        orig_cwd = os.getcwd()
+        orig_env = os.environ.get("TEAMUP_DATA_ROOT")
+        try:
+            with tempfile.TemporaryDirectory() as cwd_tmp:
+                os.environ.pop("TEAMUP_DATA_ROOT", None)
+                os.chdir(cwd_tmp)
+                resolved = _default_data_root()
+                self.assertEqual(resolved, DEFAULT_DATA_ROOT)
+                self.assertNotEqual(resolved, Path.cwd() / "data")
+        finally:
+            os.chdir(orig_cwd)
+            if orig_env is None:
+                os.environ.pop("TEAMUP_DATA_ROOT", None)
+            else:
+                os.environ["TEAMUP_DATA_ROOT"] = orig_env
+
+        # Revoke on an empty directory must report configExists=False and revokedSessions=0 without creating a file.
+        with tempfile.TemporaryDirectory() as empty_tmp:
+            empty_root = Path(empty_tmp)
+            buf_empty = io.StringIO()
+            with redirect_stdout(buf_empty):
+                rc_empty = main(["--data-root", str(empty_root), "revoke"])
+            self.assertEqual(rc_empty, 0)
+            out_empty = json.loads(buf_empty.getvalue())
+            self.assertEqual(out_empty["dataRoot"], os.path.abspath(empty_root))
+            self.assertFalse(out_empty["configExists"])
+            self.assertFalse(out_empty["revoked"])
+            self.assertEqual(out_empty["revokedSessions"], 0)
+            self.assertFalse((empty_root / "remote_access.json").exists())
+
+        # On a real data root, status/pin/revoke echo dataRoot & configExists, and revoke invalidates active session.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            server_mgr = RemoteAccessManager(root)
+            server_mgr.configure(enabled=True, allowed_hosts=["my-pc.tail12345.ts.net"])
+
+            buf_pin = io.StringIO()
+            with redirect_stdout(buf_pin):
+                rc_pin = main(["--data-root", str(root), "pin", "--pin", "654321"])
+            self.assertEqual(rc_pin, 0)
+            out_pin = json.loads(buf_pin.getvalue())
+            self.assertEqual(out_pin["dataRoot"], os.path.abspath(root))
+            self.assertTrue(out_pin["configExists"])
+            self.assertTrue(out_pin["hasPin"])
+
+            token, _ = server_mgr.create_session("iPhone Safari", is_https=True)
+            self.assertTrue(server_mgr.validate_session(f"{COOKIE_NAME}={token}"))
+
+            buf_status = io.StringIO()
+            with redirect_stdout(buf_status):
+                rc_status = main(["--data-root", str(root), "status"])
+            self.assertEqual(rc_status, 0)
+            out_status = json.loads(buf_status.getvalue())
+            self.assertEqual(out_status["dataRoot"], os.path.abspath(root))
+            self.assertTrue(out_status["configExists"])
+            self.assertEqual(out_status["activeSessionCount"], 1)
+
+            buf_revoke = io.StringIO()
+            with redirect_stdout(buf_revoke):
+                rc_revoke = main(["--data-root", str(root), "revoke"])
+            self.assertEqual(rc_revoke, 0)
+            out_revoke = json.loads(buf_revoke.getvalue())
+            self.assertEqual(out_revoke["dataRoot"], os.path.abspath(root))
+            self.assertTrue(out_revoke["configExists"])
+            self.assertTrue(out_revoke["revoked"])
+            self.assertEqual(out_revoke["revokedSessions"], 1)
+            self.assertEqual(out_revoke["deviceGeneration"], 2)
+
+            # Running daemon manager must immediately reject the revoked session cookie.
+            self.assertFalse(server_mgr.validate_session(f"{COOKIE_NAME}={token}"))
 
 
 if __name__ == "__main__":

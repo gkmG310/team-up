@@ -401,6 +401,60 @@ class TestV084Integration(unittest.TestCase):
             self.assertFalse(transport.started)
             self.assertEqual(transport.cards, [])
 
+    def test_feishu_verbatim_dispatch_and_cross_restart_replay(self) -> None:
+        project = self.store.create_project(name="Verbatim", workspace_path=str(self.root / "verbatim-repo"))
+        pid = project["project_id"]
+        self.store.set_setting("approval_policy", "strict")
+        identity = {"open_id": "ou_owner_1", "chat_id": "oc_owner_1"}
+        prompt = (
+            "请实现导出功能，以下为参考代码：\n```python\nprint('keep me')\n```\n"
+            + "边界条件说明与验收细节补充。\n" * 40
+            + "DO NOT edit app.py"
+        )
+        self.assertGreater(len(prompt), 510)
+
+        r1 = self.fake_transport.on_message({
+            **identity, "message_id": "om_verbatim_1", "event_id": "ev_verbatim_1",
+            "text": f"/dispatch {pid} {prompt}",
+        })
+        self.assertTrue(r1["ok"], r1)
+        before = len(self.store.list_runs())
+        run = next(r for r in self.store.list_runs() if r["title"].startswith("请实现导出功能"))
+        detail = self.store.get_run_detail(run["taskRef"])
+        self.assertEqual(detail["scope"], prompt)
+        self.assertEqual(detail["cards"][0]["summary"], prompt)
+
+        # Reject the task, then rebuild a brand-new bot service against the same store (cross-restart).
+        reject_ref = detail["startRequestId"]
+        self.assertTrue(self.fake_transport.on_card_action({
+            **identity, "action": "reject", "targetId": reject_ref, "actionId": "act-rej-verbatim",
+        })["ok"])
+        self.assertEqual(self.store.get_run_detail(run["taskRef"])["status"], "cancelled")
+        self.feishu_bot.stop()
+
+        transport2 = _FakeFeishuTransport()
+        bot2 = create_feishu_bot_service(
+            data_root=self.data_root, store=self.store, scheduler=self.scheduler,
+            runtime=self.runtime, transport=transport2,
+        )
+        self.assertTrue(bot2.start()[0])
+        try:
+            replay = transport2.on_message({
+                **identity, "message_id": "om_verbatim_1", "event_id": "ev_verbatim_1",
+                "text": f"/dispatch {pid} {prompt}",
+            })
+            self.assertTrue(replay["ok"], replay)
+            self.assertEqual(len(self.store.list_runs()), before)
+
+            fresh = transport2.on_message({
+                **identity, "message_id": "om_verbatim_2", "event_id": "ev_verbatim_2",
+                "text": f"/dispatch {pid} {prompt}",
+            })
+            self.assertTrue(fresh["ok"], fresh)
+            self.assertEqual(len(self.store.list_runs()), before + 1)
+        finally:
+            bot2.stop()
+
     def test_reloader_declares_v084_snapshot_files(self) -> None:
         for rel in (
             "src/teamupd/remote_access.py",

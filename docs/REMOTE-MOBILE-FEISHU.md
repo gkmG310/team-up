@@ -49,13 +49,15 @@ tailscale serve --bg --https=8443 http://127.0.0.1:8766
 
 ### 2.2 设置 Pairing PIN 与常用运维命令
 
+`python -m teamupd.remote_access` 默认与 `teamupd` 守护进程共用同一个 `DEFAULT_DATA_ROOT`（优先读取环境变量 `TEAMUP_DATA_ROOT`；未设置时在 Windows 若存在 `D:\Teamup\data` 则使用该目录，其余平台回退 `~/.teamup/data`）。若启动 `daemon.py` 时传了自定义 `--data-dir <PATH>`，所有 `remote_access` 运维命令（`pin`、`status`、`revoke`）**必须同步传 `--data-root <PATH>`** 指向同一目录（命令输出的 JSON 会回显 `dataRoot` 与 `configExists` 以便核对）：
+
 ```bash
 # 1) 设置或自动生成一次性的 6 位 Pairing PIN（仅在设置时显示一次，磁盘仅存 PBKDF2 哈希）
 python -m teamupd.remote_access pin
-# 或手动指定 4-64 位 PIN：
-python -m teamupd.remote_access pin --pin <YOUR_PAIRING_PIN>
+# 或手动指定 4-64 位 PIN（若 daemon 使用自定义 --data-dir <PATH>，同步加 --data-root <PATH>）：
+python -m teamupd.remote_access --data-root <PATH> pin --pin <YOUR_PAIRING_PIN>
 
-# 2) 查看脱敏后的远程访问状态（不含 pinHash / pinSalt / 会话令牌）
+# 2) 查看脱敏后的远程访问状态（不含 pinHash / pinSalt / 会话令牌，回显 dataRoot 与 configExists）
 python -m teamupd.remote_access status
 
 # 3) 一键吊销全部已配对手机/远端会话（递增 deviceGeneration，旧 Cookie 立即失效）
@@ -174,4 +176,4 @@ pip install lark-oapi
      ```bash
      tailscale funnel status
      ```
-   - 正常情况下，工作台端口 `8766` **绝对不应出现在 `tailscale funnel status` 的任何条目中**（仅允许出现在 `tailscale serve status` 的 tailnet-only 映射中）。若发现误开，仅关闭误开的 Team Up 对应端口（例如 `tailscale funnel --https=8443 off`），并运行 `python -m teamupd.remote_access revoke` 吊销既有会话。**警告**：若 `443` 正在托管其他服务（例如 `127.0.0.1:8767` Gemini Web Remote MCP），**切勿**执行 `tailscale funnel --https=443 off`。
+   - 正常情况下，工作台端口 `8766` **绝对不应出现在 `tailscale funnel status` 的任何条目中**（仅允许出现在 `tailscale serve status` 的 tailnet-only 映射中）。若发现误开，仅关闭误开的 Team Up 对应端口（例如 `tailscale funnel --https=8443 off`），并运行 `python -m teamupd.remote_access revoke`（若 `daemon.py` 启动时指定了自定义 `--data-dir <PATH>`，请同步传 `--data-root <PATH>`，并核对输出 JSON 中的 `dataRoot` 与 `configExists: true`）吊销既有会话。**警告**：若 `443` 正在托管其他服务（例如 `127.0.0.1:8767` Gemini Web Remote MCP），**切勿**执行 `tailscale funnel --https=443 off`。

@@ -644,6 +644,308 @@ runScenario().catch((err) => {
         self.assertIn("--wait-until terminal", roadmap)
         self.assertIn("--notify-url", roadmap)
 
+    def test_v084_r2_revoke_in_flight_poll_events_never_resurrects(self) -> None:
+        js = WORKBENCH_JS_PATH.read_text(encoding="utf-8")
+
+        # Pure-Python structural assertions for P2-4 guards
+        teardown_idx = js.index("const teardownRemoteSessionSync = () => {")
+        teardown_end = js.index("if (typeof window.fetch === \"function\" && !window.__teamupRemoteAuthFetchPatched)", teardown_idx)
+        teardown_block = js[teardown_idx:teardown_end]
+        self.assertIn("eventStreamGen += 1;", teardown_block)
+        self.assertIn('eventsMode = "idle";', teardown_block)
+
+        poll_events_idx = js.index("async function pollEventsOnce(")
+        poll_events_end = js.index("function startPollingFallback()", poll_events_idx)
+        poll_events_block = js[poll_events_idx:poll_events_end]
+        self.assertGreaterEqual(
+            poll_events_block.count("(remoteSessionActive && !remoteSessionAuthenticated) || pollGen !== eventStreamGen"),
+            3,
+        )
+
+        poll_idx = js.index("function poll() {")
+        poll_end = js.index("function initMobilePwaAndRemoteAuth()", poll_idx)
+        poll_block = js[poll_idx:poll_end]
+        self.assertGreaterEqual(
+            poll_block.count("if (remoteSessionActive && !remoteSessionAuthenticated)"),
+            2,
+        )
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        # Extract the exact contiguous runtime block from workbench.js covering
+        # stopEventTimers -> pollEventsOnce -> startPollingFallback -> connectEventStream -> poll -> initMobilePwaAndRemoteAuth
+        runtime_slice = js[js.index("function stopEventTimers()") : js.index("\n  initMobilePwaAndRemoteAuth();")]
+
+        harness = r"""
+const runtimeSrc = process.env.RUNTIME_SRC;
+
+function makeEl(id) {
+  return {
+    id,
+    hidden: true,
+    disabled: false,
+    value: "",
+    textContent: "",
+    attrs: {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+    addEventListener() {},
+    querySelectorAll() { return []; },
+    focus() {},
+  };
+}
+
+function makeResp(status, bodyObj) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    clone() { return makeResp(status, bodyObj); },
+    async json() { return bodyObj; },
+  };
+}
+
+async function runScenario() {
+  const overlay = makeEl("remote-auth-overlay");
+  const authForm = makeEl("remote-auth-form");
+  const pinInput = makeEl("remote-auth-pin");
+  const authErr = makeEl("remote-auth-error");
+  const authSubmit = makeEl("remote-auth-submit");
+  const logoutBtn = makeEl("remote-auth-logout-btn");
+  const byId = new Map([
+    ["remote-auth-overlay", overlay],
+    ["remote-auth-form", authForm],
+    ["remote-auth-pin", pinInput],
+    ["remote-auth-error", authErr],
+    ["remote-auth-submit", authSubmit],
+    ["remote-auth-logout-btn", logoutBtn],
+  ]);
+
+  let nextTimerId = 100;
+  const scheduledTimers = [];
+  const clearedTimers = new Set();
+  const createdEventSources = [];
+  let resolveInFlightEventsFetch = null;
+  let eventsFetchCount = 0;
+
+  class FakeEventSource {
+    constructor(url) {
+      this.url = url;
+      this.closed = false;
+      this.readyState = 0;
+      this.listeners = {};
+      createdEventSources.push(this);
+    }
+    addEventListener(type, fn) {
+      this.listeners[type] = fn;
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 2;
+    }
+  }
+
+  let lastScript = null;
+  const window = {
+    EventSource: FakeEventSource,
+    location: { hostname: "demo.tail000000.ts.net", protocol: "https:", search: "" },
+    setTimeout(cb, delay) {
+      const id = ++nextTimerId;
+      scheduledTimers.push({ id, cb, delay });
+      return id;
+    },
+    clearTimeout(id) { clearedTimers.add(id); },
+    clearInterval(id) { clearedTimers.add(id); },
+    dispatchEvent() {},
+    async fetch(url) {
+      if (url === "/api/auth/status") {
+        return makeResp(200, { remote: true, authenticated: true });
+      }
+      if (String(url).startsWith("/api/events?")) {
+        eventsFetchCount += 1;
+        if (eventsFetchCount === 1) {
+          // Initial SSE sync fetch succeeds cleanly
+          return makeResp(200, { events: [], latestSeq: 1, cursor: 1, hasMore: false });
+        }
+        // Polling fallback in-flight fetch: hold until we simulate 401 revocation
+        return await new Promise((resolve) => { resolveInFlightEventsFetch = resolve; });
+      }
+      return makeResp(200, { ok: true });
+    },
+  };
+
+  const document = {
+    head: {
+      append(el) { lastScript = el; },
+    },
+    createElement() {
+      return { remove() {}, onload: null, onerror: null, src: "" };
+    },
+    getElementById(id) { return byId.get(id) || null; },
+  };
+  const navigator = {};
+  const EventCtor = function(name) { this.type = name; };
+
+  const fn = new Function(
+    "window", "document", "navigator", "Event",
+    `
+      let eventSource = null;
+      let eventPollTimer = null;
+      let eventReconnectTimer = null;
+      let quotaAutoRefreshTimer = 55;
+      let eventStreamGen = 0;
+      let eventsMode = "idle";
+      let lastEventSeq = 0;
+      let sseOverflowResyncInFlight = false;
+      let pendingOpsStatusRefresh = false;
+      let snapshotFetchFailed = false;
+      let activeView = "task";
+      let activeProjectId = "proj-1";
+      const projects = [];
+      const sseEventKinds = [];
+      const seenPostEventIds = new Set();
+      const sseGate = {
+        syncing: false,
+        beginSync() { this.syncing = true; },
+        commitHistoryWatermark(seq) { this.syncing = false; return { watermark: seq, overflow: false }; },
+        onSseEvent(ev, deliver) { deliver(ev); },
+        resetForEpochChange() {},
+      };
+      function handleLiveChatEvent() {}
+      function renderConnectionBanner() {}
+      function syncWorkbench() { return Promise.resolve(); }
+      function syncServerEpoch() { return false; }
+      function isEventStreamAlive() { return Boolean(eventSource && eventSource.readyState === 1); }
+      function findTaskByRef() { return null; }
+      function findActiveTask() { return null; }
+      function applyDiscussionStateToTask() {}
+      function renderActiveWorkspace() {}
+      function loadTaskMessages() { return Promise.resolve(); }
+      function loadOpsStatus() { return Promise.resolve(); }
+      function loadProjects() { return Promise.resolve(true); }
+      function refreshQuotasApi() { return Promise.resolve(); }
+      function loadHostsCatalog() { return Promise.resolve(); }
+      function loadModelsCatalog() { return Promise.resolve(); }
+      function loadHostModes() { return Promise.resolve(); }
+      function loadPendingDrafts() { return Promise.resolve(); }
+      function refreshStageCacheMeter() { return Promise.resolve(); }
+      function updateSessions() {}
+      function applyFilter() {}
+      function readDraftStatus() { return Promise.resolve(); }
+      function setDrawer() {}
+      function setActiveView(v) { activeView = v; }
+      async function apiJson(url) {
+        const res = await window.fetch(url);
+        const data = await res.json().catch(() => null);
+        return { ok: res.ok, status: res.status, data, unavailable: false, networkError: false };
+      }
+      ${runtimeSrc}
+      initMobilePwaAndRemoteAuth();
+      return {
+        getState: () => ({
+          eventStreamGen,
+          eventsMode,
+          eventPollTimer,
+          eventReconnectTimer,
+          snapshotPollTimer,
+          remoteSessionActive,
+          remoteSessionAuthenticated,
+        }),
+        triggerPoll: () => poll(),
+        triggerPollEvents: (gen) => pollEventsOnce(gen),
+      };
+    `
+  );
+
+  const ctrl = fn(window, document, navigator, EventCtor);
+  await new Promise((r) => setTimeout(r, 15));
+
+  if (createdEventSources.length !== 1) {
+    throw new Error("Expected 1 SSE connection after authenticated boot, got " + createdEventSources.length);
+  }
+
+  // Step 1: Simulate SSE 503 error -> triggers startPollingFallback() and starts in-flight pollEventsOnce(pollGen)
+  createdEventSources[0].onerror();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const stateDuringFallback = ctrl.getState();
+  if (stateDuringFallback.eventsMode !== "polling") {
+    throw new Error("Expected eventsMode=polling after SSE error, got " + stateDuringFallback.eventsMode);
+  }
+  if (typeof resolveInFlightEventsFetch !== "function") {
+    throw new Error("Expected in-flight /api/events polling fetch");
+  }
+  const genBeforeRevoke = stateDuringFallback.eventStreamGen;
+  const timersBeforeRevoke = scheduledTimers.length;
+
+  // Step 2: Resolve in-flight /api/events fetch with 401 remote_auth_required (session revoked)
+  resolveInFlightEventsFetch(makeResp(401, { code: "remote_auth_required" }));
+  await new Promise((r) => setTimeout(r, 15));
+
+  const stateAfterRevoke = ctrl.getState();
+  if (stateAfterRevoke.remoteSessionAuthenticated !== false) {
+    throw new Error("Expected remoteSessionAuthenticated=false after 401 revoke");
+  }
+  if (stateAfterRevoke.eventStreamGen <= genBeforeRevoke) {
+    throw new Error(
+      "Expected eventStreamGen to increment on teardown (" +
+      stateAfterRevoke.eventStreamGen + " <= " + genBeforeRevoke + ")"
+    );
+  }
+  if (stateAfterRevoke.eventsMode !== "idle") {
+    throw new Error("Expected eventsMode=idle after teardown, got " + stateAfterRevoke.eventsMode);
+  }
+  if (stateAfterRevoke.eventPollTimer !== null) {
+    throw new Error("Expected eventPollTimer=null after revoke, got " + stateAfterRevoke.eventPollTimer);
+  }
+  const newTimersAfterRevoke = scheduledTimers.slice(timersBeforeRevoke);
+  if (newTimersAfterRevoke.length !== 0) {
+    throw new Error("Polling resurrected! Scheduled " + newTimersAfterRevoke.length + " timer(s) after 401 revoke");
+  }
+
+  // Step 3: Calling pollEventsOnce with stale or current gen while unauthenticated must also schedule 0 timers
+  const staleRes = await ctrl.triggerPollEvents(genBeforeRevoke);
+  const currRes = await ctrl.triggerPollEvents(stateAfterRevoke.eventStreamGen);
+  if (staleRes.ok !== false || currRes.ok !== false) {
+    throw new Error("pollEventsOnce should abort when unauthenticated");
+  }
+  if (scheduledTimers.length !== timersBeforeRevoke) {
+    throw new Error("pollEventsOnce scheduled a timer while unauthenticated");
+  }
+
+  // Step 4: Calling poll() while unauthenticated must not schedule snapshotPollTimer
+  ctrl.triggerPoll();
+  if (ctrl.getState().snapshotPollTimer !== null || scheduledTimers.length !== timersBeforeRevoke) {
+    throw new Error("poll() rescheduled snapshotPollTimer while unauthenticated");
+  }
+  if (overlay.hidden !== false) {
+    throw new Error("Auth overlay should be visible after 401 revoke");
+  }
+
+  console.log("POLLING_NO_RESURRECTION_PASSED");
+}
+
+runScenario().catch((err) => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            env={**os.environ, "RUNTIME_SRC": runtime_slice},
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Node polling-no-resurrection harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("POLLING_NO_RESURRECTION_PASSED", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

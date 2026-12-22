@@ -16069,7 +16069,7 @@
       return { ok: false, incompletePagination: false, reachedCursor: lastEventSeq };
     }
     const pollGen = (typeof expectedGen === "number") ? expectedGen : eventStreamGen;
-    if (pollGen !== eventStreamGen) {
+    if ((remoteSessionActive && !remoteSessionAuthenticated) || pollGen !== eventStreamGen) {
       return { ok: false, incompletePagination: false, reachedCursor: lastEventSeq };
     }
     const commitWatermarkOnComplete = opts?.commitWatermarkOnComplete === true;
@@ -16082,7 +16082,7 @@
         pages += 1;
         const prevCursor = historyCursor;
         const res = await apiJson("/api/events?since=" + encodeURIComponent(String(historyCursor)));
-        if (pollGen !== eventStreamGen) {
+        if ((remoteSessionActive && !remoteSessionAuthenticated) || pollGen !== eventStreamGen) {
           return { ok: false, incompletePagination: false, reachedCursor: historyCursor };
         }
         if (res.unavailable && !res.networkError) {
@@ -16184,7 +16184,7 @@
         }
       }
     }
-    if (pollGen !== eventStreamGen) {
+    if ((remoteSessionActive && !remoteSessionAuthenticated) || pollGen !== eventStreamGen) {
       return { ok: false, incompletePagination: false, reachedCursor: historyCursor };
     }
     const completedCleanly = !fetchFailed && !incompletePagination;
@@ -16193,6 +16193,9 @@
     }
     if (commitWatermarkOnComplete && completedCleanly) {
       flushSseWatermark(pollGen);
+    }
+    if ((remoteSessionActive && !remoteSessionAuthenticated) || pollGen !== eventStreamGen) {
+      return { ok: false, incompletePagination: false, reachedCursor: historyCursor };
     }
     if (eventsMode === "polling") {
       eventPollTimer = window.setTimeout(
@@ -16224,6 +16227,7 @@
     stopEventTimers();
     void pollEventsOnce(eventStreamGen);
     eventReconnectTimer = window.setTimeout(() => {
+      if (remoteSessionActive && !remoteSessionAuthenticated) return;
       if (eventsMode === "polling") connectEventStream();
     }, 15000);
   }
@@ -16309,14 +16313,18 @@
       updateSessions(loaded);
       if (loaded) window.dispatchEvent(new Event("teamup:snapshot"));
       applyFilter();
+      if (remoteSessionActive && !remoteSessionAuthenticated) {
+        snapshotPollTimer = null;
+        return;
+      }
       void readDraftStatus();
       void loadPendingDrafts();
       if (activeView === "quota") void refreshQuotasApi();
-      if (!remoteSessionActive || remoteSessionAuthenticated) {
-        snapshotPollTimer = window.setTimeout(poll, 8000);
-      } else {
+      if (remoteSessionActive && !remoteSessionAuthenticated) {
         snapshotPollTimer = null;
+        return;
       }
+      snapshotPollTimer = window.setTimeout(poll, 8000);
     };
     script.onload = () => finish(true);
     script.onerror = () => finish(false);
@@ -16492,6 +16500,12 @@
       remoteAuthenticated = false;
       remoteSessionAuthenticated = false;
       remoteAuthEpoch += 1;
+      if (typeof eventStreamGen === "number") {
+        eventStreamGen += 1;
+      }
+      if (typeof eventsMode !== "undefined" && eventsMode !== "disabled") {
+        eventsMode = "idle";
+      }
       if (snapshotPollTimer) {
         window.clearTimeout(snapshotPollTimer);
         snapshotPollTimer = null;
