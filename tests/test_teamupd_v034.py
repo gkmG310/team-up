@@ -271,7 +271,7 @@ class TestV034ReviewCommitteeUnit(unittest.TestCase):
             repo = root / "repo"
             base = _init_git_repo(repo)
             (repo / ".env").write_text("TOKEN=initial\n", encoding="utf-8")
-            (repo / "src" / "huge.py").write_text(("a = 1\n" * 45000) + "TAIL = 'old'\n", encoding="utf-8")
+            (repo / "src" / "huge.py").write_text(("a = 1\n" * 360000) + "TAIL = 'old'\n", encoding="utf-8")
             subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
             subprocess.run(["git", "commit", "-m", "add env and huge"], cwd=repo, check=True, capture_output=True)
             base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
@@ -283,7 +283,7 @@ class TestV034ReviewCommitteeUnit(unittest.TestCase):
                 'def add(a: int, b: int) -> int:\n    SECRET_KEY = """\nmultiline_secret_77777\n"""\n    return a + b\n',
                 encoding="utf-8",
             )
-            (h.worktree_dir / "src" / "huge.py").write_text(("a = 1\n" * 45000) + "TAIL = 'new'\n", encoding="utf-8")
+            (h.worktree_dir / "src" / "huge.py").write_text(("a = 1\n" * 360000) + "TAIL = 'new'\n", encoding="utf-8")
             (h.worktree_dir / "src" / "auth.py").write_text("def check_token(t: str) -> bool:\n    return True\n", encoding="utf-8")
             subprocess.run(["git", "add", "-A"], cwd=h.worktree_dir, check=True, capture_output=True)
             subprocess.run(["git", "commit", "-m", "card commit"], cwd=h.worktree_dir, check=True, capture_output=True)
@@ -309,7 +309,7 @@ class TestV034ReviewCommitteeUnit(unittest.TestCase):
             self.assertNotIn("leaked_env_value_999", brief)
             self.assertNotIn("multiline_secret_77777", brief)
             self.assertNotIn(str(repo), brief)
-            self.assertIn("exceeds 256 KiB inspection limit", brief)
+            self.assertIn("exceeds 2048 KiB inspection limit", brief)
             self.assertIn(("c1", "src/auth.py"), meta["outOfScope"])
             self.assertEqual(meta["diffFingerprint"], compute_diff_fingerprint(detail))
 

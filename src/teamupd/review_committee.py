@@ -5,7 +5,7 @@ Reuses v0.3.3's hardened read-only advisor execution chain:
 - Every reviewer runs in its own throwaway isolated temp directory (`cwd = temp_dir`)
   with a read-only `review-brief.md`, NEVER inside the repository or worker worktrees.
 - Committed card diffs (`baseCommit..commitSha`) pass through pre-read size gates
-  (`<= 256 KiB`), sensitive-filename exclusions, document-aware secret redaction,
+  (`<= 2 MiB`), sensitive-filename exclusions, document-aware secret redaction,
   and marker-reserved diff assembly so omitted files and omission reasons never vanish.
 - Fail-closed verdict aggregation: any `blocker` finding OR any timed-out / failed /
   invalid reviewer output sets `blocksRelease = True` (never silently passes).
@@ -51,9 +51,26 @@ AUTO_REVIEW_MIN_LINES = 150
 
 _MAX_REVIEW_DIFF_CHARS = 14_000
 _MAX_REVIEW_FINDINGS_PER_REVIEWER = 12
-_MAX_BLOB_INSPECT_BYTES = 256 * 1024
+_MAX_BLOB_INSPECT_BYTES = 2 * 1024 * 1024
 _MAX_DIFF_FILES_PER_CARD = 16
-_DEFAULT_REVIEW_TIMEOUT_SEC = 60
+_DEFAULT_REVIEW_TIMEOUT_SEC = 180
+_MIN_REVIEW_TIMEOUT_SEC = 15
+_MAX_REVIEW_TIMEOUT_SEC = 600
+
+
+def _configured_review_timeout_sec() -> int:
+    """Return validated review timeout from TEAMUP_REVIEW_TIMEOUT_SEC clamped to [15, 600]."""
+    raw = os.environ.get("TEAMUP_REVIEW_TIMEOUT_SEC")
+    if raw is None or isinstance(raw, bool):
+        return _DEFAULT_REVIEW_TIMEOUT_SEC
+    text = str(raw).strip()
+    if not text or text.lower() in ("true", "false"):
+        return _DEFAULT_REVIEW_TIMEOUT_SEC
+    try:
+        val = int(text, 10)
+    except ValueError:
+        return _DEFAULT_REVIEW_TIMEOUT_SEC
+    return max(_MIN_REVIEW_TIMEOUT_SEC, min(_MAX_REVIEW_TIMEOUT_SEC, val))
 
 COMMITTEE_LENSES: tuple[tuple[str, str, str], ...] = (
     (
@@ -1145,11 +1162,12 @@ def run_review_committee(
     *,
     mode: str = "committee",
     triggered_by: str = "manual",
-    timeout_seconds: int = _DEFAULT_REVIEW_TIMEOUT_SEC,
+    timeout_seconds: int | None = None,
     cancel_check: Callable[[], bool] | None = None,
     contract_verifier: Callable[[HostCliInfo], tuple[bool, str]] | None = None,
 ) -> dict[str, Any]:
     """Run read-only adversarial code review across verified sandboxed roles (`codex` / `antigravity`)."""
+    eff_timeout = _configured_review_timeout_sec() if timeout_seconds is None else int(timeout_seconds)
     norm_mode = "advisor" if str(mode or "").strip().lower() == "advisor" else "committee"
     task_ref = str(detail.get("taskRef") or "")
     brief_text, brief_meta = build_review_brief(detail, repo_path)
@@ -1183,7 +1201,7 @@ def run_review_committee(
             lens_key=lk,
             lens_title=lt,
             lens_focus=lf,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=eff_timeout,
             scrub_roots=scrub_roots,
             card_changed_map=brief_meta["cardChangedMap"],
             card_allowed_map=brief_meta["cardAllowedMap"],
@@ -1200,7 +1218,7 @@ def run_review_committee(
                     lens_key=lk,
                     lens_title=lt,
                     lens_focus=lf,
-                    timeout_seconds=timeout_seconds,
+                    timeout_seconds=eff_timeout,
                     scrub_roots=scrub_roots,
                     card_changed_map=brief_meta["cardChangedMap"],
                     card_allowed_map=brief_meta["cardAllowedMap"],
