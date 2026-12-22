@@ -2803,7 +2803,8 @@ class DispatchScheduler:
                             salvage_origin_rc = out_rc
                             salvage_origin_exit = outcome.exit_code
                             break
-                        # Preserve task_cancelled (or daemon shutdown interruption) and non-retryable verify_hook_config_invalid!
+                        # A definitive rejection of the isolated candidate takes
+                        # precedence over the initial worker exit that led to salvage.
                         fail_code = (
                             salvage_verify.reason_code
                             if salvage_verify.reason_code in (
@@ -2811,7 +2812,9 @@ class DispatchScheduler:
                                 "verify_hook_config_invalid",
                                 "isolated_verify_unavailable",
                                 "orphan_process_drain_unverified",
-                            )
+                            ) or (bind_isolated and salvage_verify.reason_code in (
+                                "mcp_verify_content_drift", "headless_write_scope_mismatch",
+                            ))
                             else (out_rc or "headless_timed_out")
                         )
                         if fail_code == "task_cancelled":
@@ -2822,6 +2825,11 @@ class DispatchScheduler:
                             self._capture_handoff(
                                 job, handle, reason_code=fail_code, verify_failure=salvage_verify.failure,
                             )
+                        failed_stats = self._build_stats(
+                            outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info,
+                        )
+                        if bind_isolated and fail_code != out_rc:
+                            failed_stats.update(salvageReasonCode=out_rc, salvageExitCode=outcome.exit_code)
                         self._finish_dispatch(
                             dispatch_id,
                             passed=False,
@@ -2831,7 +2839,7 @@ class DispatchScheduler:
                             actual_model=outcome.actual_model,
                             summary=self._best_summary(outcome),
                             verify_failure=salvage_verify.failure,
-                            stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                            stats=failed_stats,
                         )
                         return
 
