@@ -495,14 +495,6 @@ class LarkOapiTransport:
                         cb(err)
                     except Exception:
                         pass
-        else:
-            if not self._stop_event.is_set():
-                cb = self._on_exit or self._on_failure
-                if callable(cb):
-                    try:
-                        cb("ws_loop_exited")
-                    except Exception:
-                        pass
 
     def stop(self) -> None:
         with self._lock:

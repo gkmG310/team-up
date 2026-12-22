@@ -627,12 +627,14 @@ class TestV084RemoteAccess(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as cwd_tmp:
                 os.environ.pop("TEAMUP_DATA_ROOT", None)
-                os.chdir(cwd_tmp)
-                resolved = _default_data_root()
-                self.assertEqual(resolved, DEFAULT_DATA_ROOT)
-                self.assertNotEqual(resolved, Path.cwd() / "data")
+                try:
+                    os.chdir(cwd_tmp)
+                    resolved = _default_data_root()
+                    self.assertEqual(resolved, DEFAULT_DATA_ROOT)
+                    self.assertNotEqual(resolved, Path.cwd() / "data")
+                finally:
+                    os.chdir(orig_cwd)
         finally:
-            os.chdir(orig_cwd)
             if orig_env is None:
                 os.environ.pop("TEAMUP_DATA_ROOT", None)
             else:
