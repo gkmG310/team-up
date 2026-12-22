@@ -777,7 +777,7 @@ class TestV034HttpAndTurboE2E(unittest.TestCase):
         block_flag = {"block": True}
 
         def _fake_worker(cli, workspace, prompt, **kw):
-            if "c2" in prompt:
+            if cli.role == "kimicode":
                 (Path(workspace) / "src" / "auth.py").write_text("def check_token(t: str) -> bool:\n    return len(t) > 3\n", encoding="utf-8")
             else:
                 (Path(workspace) / "src" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8")
@@ -928,7 +928,7 @@ class TestV034HttpAndTurboE2E(unittest.TestCase):
 
         # Codex R1 P1-3: 2 passed cards in turbo + ZERO configured reviewer CLIs MUST pause auto-merge and emit review_blocked!
         def _fake_worker(cli, workspace, prompt, **kw):
-            if "c2" in prompt:
+            if cli.role == "kimicode":
                 (Path(workspace) / "src" / "auth.py").write_text("def check_token(t: str) -> bool:\n    return len(t) > 5\n", encoding="utf-8")
             else:
                 (Path(workspace) / "src" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 3\n", encoding="utf-8")
@@ -1031,7 +1031,7 @@ class TestV034HttpAndTurboE2E(unittest.TestCase):
         proj_b = self.store.create_project(name="proj-b", workspace_path=str(repo_b), repo_branch="main")
 
         def _worker_edit(cli, workspace, prompt, **kw):
-            if "c2" in prompt:
+            if cli.role == "kimicode":
                 (Path(workspace) / "src" / "auth.py").write_text("def check_token(t: str) -> bool:\n    return len(t) > 7\n", encoding="utf-8")
             else:
                 (Path(workspace) / "src" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 9\n", encoding="utf-8")
