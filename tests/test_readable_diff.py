@@ -470,6 +470,49 @@ class ReadableDiffTest(unittest.TestCase):
             readable_diff._redact_document_checked(adv_pat, suffix=".patch")
             self.assertLess(time.monotonic() - t1, 2.0)
 
+    def test_v083_python_control_flow_and_lowercase_key_not_ambiguous(self) -> None:
+        py_sample = "\n".join([
+            'if path == "/api/ops/credential-dialog":',
+            '    pass',
+            'elif reason == "missing_credentials":',
+            '    pass',
+            'if grant_type == "refresh_token":',
+            '    pass',
+            'if bare != b"core.bare\\ntrue\\0":',
+            '    pass',
+            'dedup_key = (',
+            '    "a",',
+            '    "b",',
+            ')',
+            'is_quoted_key = (',
+            '    True',
+            ')',
+        ]) + "\n"
+        out, ambig = readable_diff._redact_document_checked(py_sample, suffix=".py")
+        self.assertFalse(ambig)
+        self.assertNotIn("[SECRET_REDACTED]", out)
+
+        # Uppercase *_KEY secrets and multiline assignments MUST still redact / fail-closed.
+        upper_out, upper_ambig = readable_diff._redact_document_checked(
+            'STRIPE_KEY = "sk_live_1234567890abcdef"\n', suffix=".py"
+        )
+        self.assertFalse(upper_ambig)
+        self.assertNotIn("sk_live_1234567890abcdef", upper_out)
+        self.assertIn("[SECRET_REDACTED]", upper_out)
+
+        _, ml_ambig = readable_diff._redact_document_checked('API_KEY="part1\npart2"\n', suffix=".env")
+        self.assertTrue(ml_ambig)
+
+        # Real JSON / dict secrets MUST still redact or flag ambiguous.
+        json_out, _ = readable_diff._redact_document_checked('{"credential": "my-secret-val"}', suffix=".py")
+        self.assertNotIn("my-secret-val", json_out)
+        self.assertIn("[SECRET_REDACTED]", json_out)
+
+        _, dict_ambig = readable_diff._redact_document_checked('{\n    "api_key":\n        "my-secret-val"\n}', suffix=".py")
+        self.assertNotIn("my-secret-val", _)
+        self.assertIn("[SECRET_REDACTED]", _)
+        self.assertFalse(dict_ambig)
+
 
 if __name__ == "__main__":
     unittest.main()

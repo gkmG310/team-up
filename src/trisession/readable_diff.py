@@ -61,17 +61,17 @@ _YAML_KV_RE = re.compile(
     rf'^([ \t]*(?:-\s+)?)(["\']?(?:\\.|[^"\':\r\n])*?["\']?)(\s*:\s*)(.*)$'
 )
 _ASSIGN_KV_RE = re.compile(
-    rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
+    rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|(?-i:[A-Z][A-Z0-9_]*_KEY)))'
     rf'(\s*(?::?=|:)\s*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;"\\\'`]+)',
     re.IGNORECASE,
 )
 _UNCLOSED_KV_RE = re.compile(
-    rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
+    rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|(?-i:[A-Z][A-Z0-9_]*_KEY)))'
     rf'(\s*(?::?=|:)\s*)(?:{_STRING_PREFIX_RE_PART}?["\'][^\r\n]*)',
     re.IGNORECASE,
 )
 _ASSIGN_START_RE = re.compile(
-    rf'^([ \t]*(?:(?:export|const|let|var|readonly)[ \t]+)*(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
+    rf'^([ \t]*(?:(?:export|const|let|var|readonly)[ \t]+)*(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|(?-i:[A-Z][A-Z0-9_]*_KEY)))'
     r'(\s*(?::?=|:)\s*)(.*)$',
     re.IGNORECASE,
 )
@@ -228,6 +228,17 @@ def _scan_balanced_container(text: str, start: int) -> tuple[int | None, int, bo
     return None, len(stack), False
 
 
+def _is_kv_key_context(text: str, quote_start: int) -> bool:
+    """Return True when the quoted token at quote_start can start a JSON/dict/YAML key."""
+    prefix = text[:quote_start].rstrip(" \t")
+    # Strip a single Python string prefix (e.g. b"...", r"...") only on a non-identifier boundary.
+    m_pref = re.search(rf'(?:^|[^A-Za-z0-9_]){_STRING_PREFIX_RE_PART}$', prefix)
+    if m_pref:
+        lead = m_pref.group(0)
+        prefix = prefix[: len(prefix) - (len(lead) if len(lead) == 1 or lead[0].isalpha() else len(lead) - 1)].rstrip(" \t")
+    return not prefix or prefix[-1] in ("{", ",", "-")
+
+
 def _redact_json_kv_line_ex(text: str) -> tuple[str, bool, int]:
     ambiguous = False
     unclosed_depth = 0
@@ -253,7 +264,7 @@ def _redact_json_kv_line_ex(text: str) -> tuple[str, bool, int]:
 
         raw_key = text[i : key_end + 1]
         sep_m = _COLON_SEP_RE.match(text, key_end + 1)
-        if sep_m is None:
+        if sep_m is None or not _is_kv_key_context(text, i):
             inner = raw_key[1:-1]
             if ":" in inner and ('"' in inner or "'" in inner):
                 # Inspect JSON/dict text embedded inside an outer string literal (e.g. CFG = '{...}').
