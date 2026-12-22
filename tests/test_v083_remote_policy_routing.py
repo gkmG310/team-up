@@ -601,6 +601,219 @@ class RemotePolicyRoutingTests(unittest.TestCase):
         self.assertEqual(t2["status"], "passed")
         self.assertEqual(json.loads(str(t2["excluded_roles_json"])), ["geminiweb"])
 
+    def test_long_summary_694_chars_only_policy_code_excludes_geminiweb_and_bounds_stored_summary(self) -> None:
+        run = self._create_run(eligible_roles=["geminiweb", "codex"], max_attempts=2)
+        run_id = str(run["runId"])
+        claimed = self.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
+        self.assertTrue(claimed.get("claimed"))
+        did = str(claimed["card"]["dispatchId"])
+
+        suffix = " sensitive_path_denied"
+        long_summary = ("s" * (694 - len(suffix))) + suffix
+        self.assertEqual(len(long_summary), 694)
+
+        res = self.mgr.submit(
+            did,
+            role="geminiweb",
+            passed=False,
+            reason="",
+            summary=long_summary,
+        )
+        self.assertEqual(res["reasonCode"], "sensitive_path_denied")
+        t1 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(t1["status"], "queued")
+        self.assertEqual(t1["reason_code"], "sensitive_path_denied")
+        self.assertEqual(json.loads(str(t1["excluded_roles_json"])), ["geminiweb"])
+        self.assertEqual(json.loads(str(t1["policy_excluded_roles_json"])), ["geminiweb"])
+        self.assertIsNone(self.store.claim_next_dispatch(available_roles={"geminiweb"}))
+
+        disp = self._read_latest_dispatch(run_id, "card-1")
+        self.assertLessEqual(len(str(disp["summary"] or "")), 600)
+
+    def test_long_summary_8000_chars_boundary_policy_code_excludes_geminiweb_and_bounds_stored_summary(self) -> None:
+        run = self._create_run(eligible_roles=["geminiweb", "codex"], max_attempts=2)
+        run_id = str(run["runId"])
+        claimed = self.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
+        self.assertTrue(claimed.get("claimed"))
+        did = str(claimed["card"]["dispatchId"])
+
+        suffix = " sensitive_path_denied"
+        long_summary = ("s" * (8000 - len(suffix))) + suffix
+        self.assertEqual(len(long_summary), 8000)
+        self.assertTrue(long_summary.endswith("sensitive_path_denied"))
+
+        res = self.mgr.submit(
+            did,
+            role="geminiweb",
+            passed=False,
+            reason="",
+            summary=long_summary,
+        )
+        self.assertEqual(res["reasonCode"], "sensitive_path_denied")
+        t1 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(t1["status"], "queued")
+        self.assertEqual(t1["reason_code"], "sensitive_path_denied")
+        self.assertEqual(json.loads(str(t1["excluded_roles_json"])), ["geminiweb"])
+        self.assertEqual(json.loads(str(t1["policy_excluded_roles_json"])), ["geminiweb"])
+        self.assertIsNone(self.store.claim_next_dispatch(available_roles={"geminiweb"}))
+
+        disp = self._read_latest_dispatch(run_id, "card-1")
+        self.assertLessEqual(len(str(disp["summary"] or "")), 600)
+
+    def test_non_policy_reason_timeout_wins_over_policy_code_in_800_char_summary(self) -> None:
+        run = self._create_run(eligible_roles=["geminiweb", "codex"], max_attempts=2)
+        run_id = str(run["runId"])
+        claimed = self.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
+        self.assertTrue(claimed.get("claimed"))
+        did = str(claimed["card"]["dispatchId"])
+
+        suffix = " sensitive_path_denied"
+        long_summary = ("y" * (800 - len(suffix))) + suffix
+        self.assertEqual(len(long_summary), 800)
+
+        res = self.mgr.submit(
+            did,
+            role="geminiweb",
+            passed=False,
+            reason="timeout",
+            summary=long_summary,
+        )
+        self.assertEqual(res["reasonCode"], "timeout")
+        t1 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(t1["status"], "queued")
+        self.assertEqual(t1["reason_code"], "timeout")
+        self.assertEqual(json.loads(str(t1["excluded_roles_json"])), [])
+        self.assertEqual(json.loads(str(t1["policy_excluded_roles_json"])), [])
+
+    def test_rework_two_role_rotation_alternates_across_three_rounds(self) -> None:
+        run = self._create_run(eligible_roles=["codex", "kimicode"], max_attempts=2)
+        run_id = str(run["runId"])
+        task_ref = str(run["taskRef"])
+
+        # Round 1: codex claims and passes.
+        j1 = self.store.claim_next_dispatch(available_roles={"codex"})
+        self.assertIsNotNone(j1)
+        assert j1 is not None
+        self.assertEqual(j1["role"], "codex")
+        self.store.finish_dispatch(j1["dispatchId"], passed=True, commit_sha="1" * 40, summary="r1 ok")
+
+        # Rework 1 -> excludes codex so kimicode claims.
+        self.store.rework_cards_from_review(
+            task_ref,
+            feedback_by_card={"card-1": "Fix round 1"},
+            exclude_previous_role=True,
+        )
+        t_after_1 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(json.loads(str(t_after_1["excluded_roles_json"])), ["codex"])
+        self.assertEqual(json.loads(str(t_after_1["policy_excluded_roles_json"])), [])
+
+        # Round 2: kimicode claims and passes.
+        j2 = self.store.claim_next_dispatch(available_roles={"codex", "kimicode"})
+        self.assertIsNotNone(j2)
+        assert j2 is not None
+        self.assertEqual(j2["role"], "kimicode")
+        self.store.finish_dispatch(j2["dispatchId"], passed=True, commit_sha="2" * 40, summary="r2 ok")
+
+        # Rework 2 -> soft exclusion rotates to ['kimicode'] (does not stick on ['codex']).
+        self.store.rework_cards_from_review(
+            task_ref,
+            feedback_by_card={"card-1": "Fix round 2"},
+            exclude_previous_role=True,
+        )
+        t_after_2 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(json.loads(str(t_after_2["excluded_roles_json"])), ["kimicode"])
+        self.assertEqual(json.loads(str(t_after_2["policy_excluded_roles_json"])), [])
+
+        # Round 3: codex claims and passes.
+        j3 = self.store.claim_next_dispatch(available_roles={"codex", "kimicode"})
+        self.assertIsNotNone(j3)
+        assert j3 is not None
+        self.assertEqual(j3["role"], "codex")
+        self.store.finish_dispatch(j3["dispatchId"], passed=True, commit_sha="3" * 40, summary="r3 ok")
+
+        # Rework 3 -> rotates back to ['codex'].
+        self.store.rework_cards_from_review(
+            task_ref,
+            feedback_by_card={"card-1": "Fix round 3"},
+            exclude_previous_role=True,
+        )
+        t_after_3 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(json.loads(str(t_after_3["excluded_roles_json"])), ["codex"])
+
+    def test_rework_three_role_rotation_preserves_hard_policy_excluded_role_every_round(self) -> None:
+        run = self._create_run(eligible_roles=["geminiweb", "codex", "kimicode"], max_attempts=3)
+        run_id = str(run["runId"])
+        task_ref = str(run["taskRef"])
+
+        # Step 0: geminiweb hits sensitive_path_denied -> hard policy exclusion.
+        j0 = self.store.claim_next_dispatch(available_roles={"geminiweb"})
+        self.assertIsNotNone(j0)
+        assert j0 is not None
+        self.store.finish_dispatch(
+            j0["dispatchId"],
+            passed=False,
+            reason_code="sensitive_path_denied",
+            summary="denied .env",
+        )
+        t0 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(t0["status"], "queued")
+        self.assertEqual(json.loads(str(t0["excluded_roles_json"])), ["geminiweb"])
+        self.assertEqual(json.loads(str(t0["policy_excluded_roles_json"])), ["geminiweb"])
+
+        # Round 1: codex claims and passes.
+        j1 = self.store.claim_next_dispatch(available_roles={"codex"})
+        self.assertIsNotNone(j1)
+        assert j1 is not None
+        self.assertEqual(j1["role"], "codex")
+        self.store.finish_dispatch(j1["dispatchId"], passed=True, commit_sha="a" * 40, summary="codex r1")
+
+        # Rework 1 -> excludes geminiweb (policy) + codex (rotation).
+        self.store.rework_cards_from_review(
+            task_ref,
+            feedback_by_card={"card-1": "Rework 1"},
+            exclude_previous_role=True,
+        )
+        t1 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(json.loads(str(t1["excluded_roles_json"])), ["codex", "geminiweb"])
+        self.assertEqual(json.loads(str(t1["policy_excluded_roles_json"])), ["geminiweb"])
+        self.assertIsNone(self.store.claim_next_dispatch(available_roles={"geminiweb"}))
+
+        # Round 2: kimicode claims and passes.
+        j2 = self.store.claim_next_dispatch(available_roles={"geminiweb", "codex", "kimicode"})
+        self.assertIsNotNone(j2)
+        assert j2 is not None
+        self.assertEqual(j2["role"], "kimicode")
+        self.store.finish_dispatch(j2["dispatchId"], passed=True, commit_sha="b" * 40, summary="kimicode r2")
+
+        # Rework 2 -> rotates soft exclusion to kimicode while keeping geminiweb policy-excluded.
+        self.store.rework_cards_from_review(
+            task_ref,
+            feedback_by_card={"card-1": "Rework 2"},
+            exclude_previous_role=True,
+        )
+        t2 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(json.loads(str(t2["excluded_roles_json"])), ["geminiweb", "kimicode"])
+        self.assertEqual(json.loads(str(t2["policy_excluded_roles_json"])), ["geminiweb"])
+        self.assertIsNone(self.store.claim_next_dispatch(available_roles={"geminiweb"}))
+
+        # Round 3: codex claims and passes.
+        j3 = self.store.claim_next_dispatch(available_roles={"geminiweb", "codex", "kimicode"})
+        self.assertIsNotNone(j3)
+        assert j3 is not None
+        self.assertEqual(j3["role"], "codex")
+        self.store.finish_dispatch(j3["dispatchId"], passed=True, commit_sha="c" * 40, summary="codex r3")
+
+        # Rework 3 -> rotates back to codex while still preserving geminiweb in both columns.
+        self.store.rework_cards_from_review(
+            task_ref,
+            feedback_by_card={"card-1": "Rework 3"},
+            exclude_previous_role=True,
+        )
+        t3 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(json.loads(str(t3["excluded_roles_json"])), ["codex", "geminiweb"])
+        self.assertEqual(json.loads(str(t3["policy_excluded_roles_json"])), ["geminiweb"])
+        self.assertIsNone(self.store.claim_next_dispatch(available_roles={"geminiweb"}))
+
 
 if __name__ == "__main__":
     unittest.main()

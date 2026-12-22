@@ -242,6 +242,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     depends_on_json TEXT NOT NULL DEFAULT '[]',
     eligible_roles_json TEXT NOT NULL DEFAULT '[]',
     excluded_roles_json TEXT NOT NULL DEFAULT '[]',
+    policy_excluded_roles_json TEXT NOT NULL DEFAULT '[]',
     verify_commands_json TEXT NOT NULL DEFAULT '[]',
     verify_python_path_json TEXT NOT NULL DEFAULT '[]',
     model_overrides_json TEXT NOT NULL DEFAULT '{}',
@@ -495,6 +496,8 @@ class TeamUpStore(StoreTelemetryMixin):
                 task_cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
                 if "review_feedback" not in task_cols:
                     conn.execute("ALTER TABLE tasks ADD COLUMN review_feedback TEXT")
+                if "policy_excluded_roles_json" not in task_cols:
+                    conn.execute("ALTER TABLE tasks ADD COLUMN policy_excluded_roles_json TEXT NOT NULL DEFAULT '[]'")
                 dispatch_cols = {r[1] for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
                 if "pgid" not in dispatch_cols:
                     conn.execute("ALTER TABLE dispatches ADD COLUMN pgid INTEGER")
@@ -2702,10 +2705,20 @@ class TeamUpStore(StoreTelemetryMixin):
                             for r in _json_loads(task["excluded_roles_json"], [])
                             if str(r).strip()
                         }
+                        policy_excluded = {
+                            str(r).strip().lower()
+                            for r in _json_loads(
+                                task["policy_excluded_roles_json"] if "policy_excluded_roles_json" in task.keys() else "[]",
+                                [],
+                            )
+                            if str(r).strip()
+                        }
                         disp_role = str(disp["role"] or "").strip().lower()
                         if disp_role:
                             excluded.add(disp_role)
+                            policy_excluded.add(disp_role)
                         excluded_sorted = sorted(excluded)
+                        policy_excluded_sorted = sorted(policy_excluded)
                         eligible = {
                             str(r).strip().lower()
                             for r in _json_loads(task["eligible_roles_json"], list(_active_roles()))
@@ -2716,11 +2729,12 @@ class TeamUpStore(StoreTelemetryMixin):
                         if remaining and int(task["attempt"]) < int(task["max_attempts"]):
                             conn.execute(
                                 "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, "
-                                "excluded_roles_json = ?, reason_code = ?, reason_zh = ?, "
+                                "excluded_roles_json = ?, policy_excluded_roles_json = ?, reason_code = ?, reason_zh = ?, "
                                 "verify_failure_json = ?, updated_at = ? "
                                 "WHERE run_id = ? AND card_id = ?",
                                 (
                                     _json_dumps(excluded_sorted),
+                                    _json_dumps(policy_excluded_sorted),
                                     code_norm, zh_norm,
                                     _json_dumps(verify_failure) if verify_failure else None,
                                     now, run_id, card_id,
@@ -2729,11 +2743,12 @@ class TeamUpStore(StoreTelemetryMixin):
                         else:
                             conn.execute(
                                 "UPDATE tasks SET status = 'blocked_failed', active_dispatch_id = NULL, "
-                                "excluded_roles_json = ?, reason_code = ?, reason_zh = ?, "
+                                "excluded_roles_json = ?, policy_excluded_roles_json = ?, reason_code = ?, reason_zh = ?, "
                                 "verify_failure_json = ?, ended_at = ?, updated_at = ? "
                                 "WHERE run_id = ? AND card_id = ?",
                                 (
                                     _json_dumps(excluded_sorted),
+                                    _json_dumps(policy_excluded_sorted),
                                     code_norm, zh_norm,
                                     _json_dumps(verify_failure) if verify_failure else None,
                                     now, now, run_id, card_id,
@@ -4302,17 +4317,42 @@ class TeamUpStore(StoreTelemetryMixin):
                         for r in _json_loads(t["excluded_roles_json"], [])
                         if str(r).strip()
                     }
+                    policy_excluded = {
+                        str(r).strip().lower()
+                        for r in _json_loads(
+                            t["policy_excluded_roles_json"] if "policy_excluded_roles_json" in t.keys() else "[]",
+                            [],
+                        )
+                        if str(r).strip()
+                    }
+                    if not policy_excluded and str(t["reason_code"] or "") in REMOTE_POLICY_EXCLUDE_ROLE_REASONS:
+                        policy_excluded = set(prior_excluded)
                     eligible = {
                         str(r).strip().lower()
                         for r in _json_loads(t["eligible_roles_json"], list(_active_roles()))
                         if str(r).strip()
                     }
                     valid_eligible = eligible & valid_targets
-                    excluded = set(prior_excluded)
+                    if not (valid_eligible - prior_excluded):
+                        unclaimable_cards.append({
+                            "cardId": cid,
+                            "reasonCode": str(t["reason_code"] or ""),
+                            "eligibleRoles": sorted(eligible),
+                            "excludedRoles": sorted(prior_excluded),
+                        })
+                        continue
+                    excluded = set(prior_excluded) | set(policy_excluded)
                     if cid in target_id_set and exclude_previous_role and t["assigned_role"]:
-                        excluded.add(str(t["assigned_role"]).strip().lower())
-                        if not (valid_eligible - excluded):
-                            excluded = set(prior_excluded)
+                        prev = str(t["assigned_role"]).strip().lower()
+                        cand = excluded | {prev}
+                        if valid_eligible - cand:
+                            excluded = cand
+                        else:
+                            rot = set(policy_excluded) | {prev}
+                            if valid_eligible - rot:
+                                excluded = rot
+                            else:
+                                excluded = set(policy_excluded)
                     if not (valid_eligible - excluded):
                         unclaimable_cards.append({
                             "cardId": cid,
