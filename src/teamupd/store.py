@@ -1826,6 +1826,7 @@ class TeamUpStore(StoreTelemetryMixin):
         per_project_concurrency: int | None = None,
         max_active_projects: int | None = None,
         exclude_global_cap_roles: set[str] | frozenset[str] | None = None,
+        card_filter: Callable[[sqlite3.Row, sqlite3.Row], bool] | None = None,
     ) -> dict[str, Any] | None:
         """Atomically pick one ready DAG task and the least-active eligible role."""
         now = utcnow()
@@ -1906,6 +1907,7 @@ class TeamUpStore(StoreTelemetryMixin):
                     role_project_active_counts=role_project_active_counts,
                     per_project_concurrency=per_project_concurrency,
                     max_active_projects=max_active_projects,
+                    card_filter=card_filter,
                 )
 
     def _claim_next_dispatch_locked(
@@ -1923,6 +1925,7 @@ class TeamUpStore(StoreTelemetryMixin):
         role_project_active_counts: dict[str, dict[str, int]] | None = None,
         per_project_concurrency: int | None = None,
         max_active_projects: int | None = None,
+        card_filter: Callable[[sqlite3.Row, sqlite3.Row], bool] | None = None,
     ) -> dict[str, Any] | None:
             excluded_artifacts = {
                 normalize_artifact_type(a) for a in (exclude_artifact_types or ()) if str(a or "").strip()
@@ -2023,6 +2026,8 @@ class TeamUpStore(StoreTelemetryMixin):
                         and _role_allowed_for_project(r, run_project_id)
                     ]
                     if not candidates:
+                        continue
+                    if card_filter is not None and not card_filter(run, task):
                         continue
 
                     # Role rotation: strongly prefer roles that haven't failed on this card yet.
@@ -4361,7 +4366,15 @@ class TeamUpStore(StoreTelemetryMixin):
                         if str(r).strip()
                     }
                     valid_eligible = eligible & valid_targets
-                    if not (valid_eligible - prior_excluded):
+                    if not (valid_eligible - policy_excluded):
+                        unclaimable_cards.append({
+                            "cardId": cid,
+                            "reasonCode": str(t["reason_code"] or ""),
+                            "eligibleRoles": sorted(eligible),
+                            "excludedRoles": sorted(policy_excluded),
+                        })
+                        continue
+                    if cid not in target_id_set and not (valid_eligible - prior_excluded):
                         unclaimable_cards.append({
                             "cardId": cid,
                             "reasonCode": str(t["reason_code"] or ""),
@@ -4381,6 +4394,17 @@ class TeamUpStore(StoreTelemetryMixin):
                                 excluded = rot
                             else:
                                 excluded = set(policy_excluded)
+                    elif cid in target_id_set and not (valid_eligible - excluded):
+                        if policy_excluded and (valid_eligible - policy_excluded):
+                            excluded = set(policy_excluded)
+                        else:
+                            unclaimable_cards.append({
+                                "cardId": cid,
+                                "reasonCode": str(t["reason_code"] or ""),
+                                "eligibleRoles": sorted(eligible),
+                                "excludedRoles": sorted(prior_excluded),
+                            })
+                            continue
                     if not (valid_eligible - excluded):
                         unclaimable_cards.append({
                             "cardId": cid,

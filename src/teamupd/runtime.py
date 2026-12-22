@@ -895,10 +895,10 @@ class LocalWorktreeRuntime:
             return [comspec, "/d", "/c", "call", resolved, *cmd[1:]]
         return [resolved, *cmd[1:]]
 
-    def is_isolated_verify_ready(self) -> tuple[bool, str]:
-        from .docker_verify import probe_docker_verify_runtime
+    def is_isolated_verify_ready(self, commands: list[Any] | tuple[Any, ...] | None = None) -> tuple[bool, str]:
+        from .docker_verify import probe_docker_verify_for_commands
 
-        probe = probe_docker_verify_runtime()
+        probe = probe_docker_verify_for_commands(commands)
         return bool(probe.get("ok")), str(probe.get("reason") or "")
 
     def run_verification(

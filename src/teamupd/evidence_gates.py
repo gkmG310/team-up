@@ -48,6 +48,7 @@ _INFO_ONLY_FLAGS: frozenset[str] = frozenset({
     "--help",
     "-h",
     "--collect-only",
+    "--collectonly",
     "--co",
     "--fixtures",
     "--fixtures-per-test",
@@ -78,16 +79,21 @@ _ZERO_TESTS_COUNT_KEYS: tuple[str, ...] = (
 _ZERO_TESTS_OUTPUT_RE = re.compile(
     r"(?i)\bno tests ran\b|\bran 0 tests\b|\bcollected 0 items\b|\bno tests to run\b"
 )
-_DESELECTED_ONLY_RE = re.compile(r"(?i)\b\d+\s+deselected\b")
-_EXECUTED_SUMMARY_RE = re.compile(r"(?i)\b(?:passed|failed|error|errors|xpassed|xfailed)\b")
+_COLLECTION_OR_DESELECTED_RE = re.compile(
+    r"(?i)\b\d+\s+tests?\s+collected\b|\bcollected\s+\d+\s+items?\b|\b\d+\s+deselected\b"
+)
+_POSITIVE_EXECUTED_SUMMARY_RE = re.compile(
+    r"(?i)\b[1-9]\d*\s+(?:passed|failed|error|errors|xpassed|xfailed|passing)\b"
+    r"|\bran\s+[1-9]\d*\s+tests?\b"
+    r"|\btest result:\s*ok\.\s*[1-9]\d*\s+passed\b"
+)
 
 
 def _has_zero_tests_output(text: str) -> bool:
     if _ZERO_TESTS_OUTPUT_RE.search(text):
         return True
-    for line in text.splitlines():
-        if _DESELECTED_ONLY_RE.search(line) and not _EXECUTED_SUMMARY_RE.search(line):
-            return True
+    if _COLLECTION_OR_DESELECTED_RE.search(text) and not _POSITIVE_EXECUTED_SUMMARY_RE.search(text):
+        return True
     return False
 _INFO_ONLY_SUBCOMMANDS: frozenset[str] = frozenset({"help", "version", "rule", "linter", "info"})
 _VERSION_SHORT_V_EXES: frozenset[str] = frozenset(
@@ -184,6 +190,17 @@ def _is_non_executing_info_argv(exe: str, rest: Sequence[str]) -> bool:
                         return True
             i += 2
             continue
+        if tok_low.startswith("-o") and len(tok) > 2:
+            opt_val = tok[2:].strip()
+            if opt_val.lower().startswith("addopts="):
+                for sub_tok in opt_val.split("=", 1)[1].split():
+                    sub_low = sub_tok.lower()
+                    if (
+                        sub_tok in _INFO_ONLY_FLAGS
+                        or sub_low in _INFO_ONLY_FLAGS
+                        or any(sub_low.startswith(prefix) for prefix in _INFO_ONLY_FLAG_PREFIXES)
+                    ):
+                        return True
         if tok_low.startswith("--override-ini="):
             opt_val = tok.split("=", 1)[1].strip()
             if opt_val.lower().startswith("addopts="):
@@ -436,11 +453,13 @@ def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
                     zero_executed = True
                     break
         if not zero_executed:
-            for out_key in ("stdout", "stderr", "output", "outputPreview"):
-                out_val = raw.get(out_key)
-                if isinstance(out_val, str) and out_val and _has_zero_tests_output(out_val):
-                    zero_executed = True
-                    break
+            combined_out = "\n".join(
+                out_val
+                for out_key in ("stdout", "stderr", "output", "outputPreview")
+                if isinstance((out_val := raw.get(out_key)), str) and out_val
+            )
+            if combined_out and _has_zero_tests_output(combined_out):
+                zero_executed = True
         if zero_executed:
             passed = False
             reason = "zero_tests_executed"

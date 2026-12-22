@@ -72,6 +72,9 @@ def _configured_review_timeout_sec() -> int:
         return _DEFAULT_REVIEW_TIMEOUT_SEC
     return max(_MIN_REVIEW_TIMEOUT_SEC, min(_MAX_REVIEW_TIMEOUT_SEC, val))
 
+
+configured_review_timeout_sec = _configured_review_timeout_sec
+
 COMMITTEE_LENSES: tuple[tuple[str, str, str], ...] = (
     (
         "correctness",

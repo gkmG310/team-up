@@ -92,6 +92,14 @@ class ReviewCommitteeHardeningTests(unittest.TestCase):
             self.assertNotIn("sk_untouched_secret_987654", brief)
             self.assertIn("exceeds 2048 KiB inspection limit", brief)
 
+    def test_workbench_review_timeout_tracks_backend_and_exceeds_default(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        js_text = (repo_root / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+        self.assertNotIn("timeoutMs: 135000", js_text)
+        self.assertIn("let reviewTimeoutSec = 180;", js_text)
+        self.assertIn("reviewTimeoutSec", (repo_root / "src" / "teamupd" / "server.py").read_text(encoding="utf-8"))
+        self.assertIn("Math.max(210000, (Number(reviewTimeoutSec || 180) + 30) * 1000)", js_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -638,6 +638,55 @@ class TestEvidenceGates(unittest.TestCase):
         self.assertEqual(ev_mixed["level"], "L2")
         self.assertTrue(ev_mixed["gate"]["passed"])
 
+    def test_r4_collectonly_pytest_ini_and_partial_k_consistency(self) -> None:
+        import importlib.util
+        import os
+        import subprocess
+        import sys
+        import tempfile
+
+        if importlib.util.find_spec("pytest") is None:
+            self.skipTest("pytest is not installed in this environment")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir)
+            (p / "test_sample.py").write_text(
+                "def test_yes(): assert True\ndef test_no(): assert False\n",
+                encoding="utf-8",
+            )
+            env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTHONPATH": "", "PYTEST_ADDOPTS": ""}
+
+            def _run(module: str, args: list[str]) -> dict[str, object]:
+                argv = [sys.executable, "-B", "-m", module, *args]
+                r = subprocess.run(argv, cwd=tmpdir, env=env, capture_output=True, text=True, check=False)
+                return {
+                    "name": module,
+                    "argv": argv,
+                    "exitCode": r.returncode,
+                    "stdout": r.stdout,
+                    "stderr": r.stderr,
+                }
+
+            compile_rec = _run("py_compile", ["test_sample.py"])
+            for opts, want_level, want_pass in (
+                (["--collectonly"], "L0", False),
+                (["-oaddopts=--collect-only"], "L0", False),
+                (["-k", "yes"], "L2", True),
+                (["-k", "yes", "-q"], "L2", True),
+                (["-q"], "L1", False),
+            ):
+                rec = _run("pytest", opts)
+                out = evaluate_artifact_evidence(checks=[compile_rec, rec], required_level="L2")
+                self.assertEqual(out["level"], want_level, msg=f"opts={opts} out={out}")
+                self.assertEqual(out["gate"]["passed"], want_pass, msg=f"opts={opts} out={out}")
+
+            # pytest.ini addopts=--collect-only + `pytest -q` must NOT promote to L2.
+            (p / "pytest.ini").write_text("[pytest]\naddopts=--collect-only\n", encoding="utf-8")
+            rec_ini = _run("pytest", ["-q"])
+            out_ini = evaluate_artifact_evidence(checks=[compile_rec, rec_ini], required_level="L2")
+            self.assertEqual(out_ini["level"], "L1", msg=f"ini out={out_ini}")
+            self.assertFalse(out_ini["gate"]["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -186,6 +186,75 @@ def select_docker_verify_image(container_exe: str, *, explicit_image: str | None
     return configured_docker_verify_image()
 
 
+def required_docker_verify_images(
+    commands: list[Any] | tuple[Any, ...] | None = None,
+    *,
+    explicit_image: str | None = None,
+    timeout_default: int = 180,
+) -> list[str]:
+    """Return the ordered distinct Docker images required to run `commands`."""
+    required: list[str] = []
+    if commands:
+        from .runtime import parse_verify_command
+
+        for idx, raw in enumerate(commands):
+            try:
+                _, argv, _, _ = parse_verify_command(raw, idx=idx, timeout_default=timeout_default)
+            except ValueError:
+                continue
+            if not argv:
+                continue
+            exe_base = argv[0].strip().lower()
+            container_exe = _CONTAINER_EXE_MAP.get(exe_base)
+            if not container_exe:
+                continue
+            req_img = select_docker_verify_image(container_exe, explicit_image=explicit_image)
+            if req_img not in required:
+                required.append(req_img)
+    if not required:
+        required.append(
+            select_docker_verify_image("", explicit_image=explicit_image)
+            if explicit_image is not None
+            else configured_docker_verify_image()
+        )
+    return required
+
+
+def probe_docker_verify_for_commands(
+    commands: list[Any] | tuple[Any, ...] | None = None,
+    *,
+    explicit_image: str | None = None,
+    timeout: float = 5.0,
+    deadline: float | None = None,
+    timeout_default: int = 180,
+) -> dict[str, Any]:
+    """Probe every Docker image required by `commands`, failing closed on the first missing/invalid image."""
+    try:
+        images = required_docker_verify_images(
+            commands,
+            explicit_image=explicit_image,
+            timeout_default=timeout_default,
+        )
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "dockerExe": "",
+            "image": str(explicit_image).strip() if explicit_image is not None else "",
+            "images": [],
+            "osType": "",
+            "reason": str(exc),
+        }
+    last_probe: dict[str, Any] | None = None
+    for req_img in images:
+        probe = probe_docker_verify_runtime(image=req_img, timeout=timeout, deadline=deadline)
+        last_probe = probe
+        if not probe.get("ok"):
+            return {**probe, "images": images}
+    if last_probe is None:
+        return {"ok": False, "dockerExe": "", "image": "", "images": images, "osType": "", "reason": "no_docker_image"}
+    return {**last_probe, "images": images}
+
+
 def _minimal_host_docker_env() -> dict[str, str]:
     """Build a minimal environment for invoking `docker.exe` itself (never passed into container)."""
     out: dict[str, str] = {}
@@ -1121,7 +1190,6 @@ def run_isolated_docker_verification(
                 total_count=len(commands),
                 reason_code="task_cancelled",
             )
-        required_images: list[str | None] = []
         cmd_image_by_idx: dict[int, str] = {}
         try:
             for idx, raw in enumerate(commands):
@@ -1133,16 +1201,14 @@ def run_isolated_docker_verification(
                 container_exe = _CONTAINER_EXE_MAP.get(exe_base)
                 if not container_exe:
                     continue
-                req_img = select_docker_verify_image(container_exe, explicit_image=image)
-                cmd_image_by_idx[idx] = req_img
-                if req_img not in required_images:
-                    required_images.append(req_img)
-            if not required_images:
-                required_images.append(
-                    select_docker_verify_image("", explicit_image=image)
-                    if image is not None
-                    else configured_docker_verify_image()
+                cmd_image_by_idx[idx] = select_docker_verify_image(container_exe, explicit_image=image)
+            required_images: list[str | None] = list(
+                required_docker_verify_images(
+                    commands,
+                    explicit_image=image,
+                    timeout_default=timeout_default,
                 )
+            )
         except ValueError as exc:
             return VerifyResult(
                 ok=False,

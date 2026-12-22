@@ -31,7 +31,12 @@ from . import BUILTIN_PULL_ROLES, SUPPORTED_ROLES
 from .adapters import get_registry
 from .artifacts import normalize_artifact_type
 from .context_budget import extract_first_line_conclusion
-from .docker_verify import REMOTE_ISOLATED_VERIFY_ROLES, probe_docker_verify_runtime
+from .docker_verify import (
+    REMOTE_ISOLATED_VERIFY_ROLES,
+    probe_docker_verify_for_commands,
+    probe_docker_verify_runtime,
+    required_docker_verify_images,
+)
 from .runtime import (
     VerifyResult,
     _has_link_or_reparse_in_tree,
@@ -1656,7 +1661,9 @@ class McpLeaseManager:
                     normalize_artifact_type(popped_job.get("artifactType") or "code") == "code"
                     and self._requires_isolated_verify(role, popped_job)
                 ):
-                    iso_ok, iso_reason = self._check_isolated_verify_ready()
+                    iso_ok, iso_reason = self._check_isolated_verify_ready(
+                        _json_list(popped_job.get("verifyCommands"), [])
+                    )
                     if not iso_ok:
                         self._requeue_undelivered_claim(
                             lease,
@@ -1732,6 +1739,33 @@ class McpLeaseManager:
             iso_ready = True
             iso_reason = ""
             limits = self.role_concurrency_limits(clean)
+            probe_cache: dict[tuple[str, ...], tuple[bool, str]] = {}
+
+            def _isolated_card_filter(run_row: Any, task_row: Any) -> bool:
+                nonlocal iso_ready, iso_reason
+                run_atype = normalize_artifact_type(
+                    run_row["artifact_type"] if "artifact_type" in run_row.keys() else "code"
+                )
+                if run_atype != "code":
+                    return True
+                cmds = _json_list(task_row["verify_commands_json"], [])
+                try:
+                    img_key = tuple(required_docker_verify_images(cmds))
+                except ValueError as exc:
+                    iso_ready = False
+                    iso_reason = str(exc)
+                    return False
+                cached = probe_cache.get(img_key)
+                if cached is None:
+                    cached = self._check_isolated_verify_ready(cmds)
+                    probe_cache[img_key] = cached
+                ok, reason = cached
+                if not ok:
+                    iso_ready = False
+                    iso_reason = reason
+                    return False
+                return True
+
             if clean in REMOTE_ISOLATED_VERIFY_ROLES:
                 claim_kwargs: dict[str, Any] = {
                     "available_roles": {clean},
@@ -1742,10 +1776,8 @@ class McpLeaseManager:
                     "max_concurrency": None,
                     "per_project_concurrency": int(limits["perProject"]),
                     "max_active_projects": int(limits["maxProjects"]),
+                    "card_filter": _isolated_card_filter,
                 }
-                iso_ready, iso_reason = self._check_isolated_verify_ready()
-                if not iso_ready:
-                    claim_kwargs["exclude_artifact_types"] = {"code"}
             else:
                 claim_kwargs = {
                     "available_roles": {clean},
@@ -1763,8 +1795,11 @@ class McpLeaseManager:
                 normalize_artifact_type(job.get("artifactType") or "code") == "code"
                 and self._requires_isolated_verify(clean, job)
             ):
+                job_cmds = _json_list(job.get("verifyCommands"), [])
                 if clean not in REMOTE_ISOLATED_VERIFY_ROLES:
-                    iso_ready, iso_reason = self._check_isolated_verify_ready()
+                    iso_ready, iso_reason = self._check_isolated_verify_ready(job_cmds)
+                else:
+                    iso_ready, iso_reason = self._check_isolated_verify_ready(job_cmds)
                 if not iso_ready:
                     did_refuse = str(job.get("dispatchId") or "")
                     self._requeue_undelivered_claim(
@@ -2143,8 +2178,22 @@ class McpLeaseManager:
                             and clean in REMOTE_ISOLATED_VERIFY_ROLES
                             and all(normalize_artifact_type(c.get("artifactType") or "code") == "code" for c in cards)
                         ):
-                            iso_ok, _iso_reason = self._check_isolated_verify_ready()
-                            if not iso_ok:
+                            wait_probe_cache: dict[tuple[str, ...], bool] = {}
+                            any_card_ready = False
+                            for cand_card in cards:
+                                cand_cmds = _json_list(cand_card.get("verifyCommands"), [])
+                                try:
+                                    img_key = tuple(required_docker_verify_images(cand_cmds))
+                                except ValueError:
+                                    continue
+                                ok_cached = wait_probe_cache.get(img_key)
+                                if ok_cached is None:
+                                    ok_cached, _iso_reason = self._check_isolated_verify_ready(cand_cmds)
+                                    wait_probe_cache[img_key] = ok_cached
+                                if ok_cached:
+                                    any_card_ready = True
+                                    break
+                            if not any_card_ready:
                                 wait_timeout = min(2.0, max(0.0, deadline - time.monotonic()))
                                 if timeout == 0 or wait_timeout <= 0:
                                     return {"ok": True, "claimed": False, "timeout": True, "role": clean}
@@ -3199,19 +3248,22 @@ class McpLeaseManager:
             or bool((job or {}).get("isolatedVerifyRequired"))
         )
 
-    def _check_isolated_verify_ready(self) -> tuple[bool, str]:
+    def _check_isolated_verify_ready(self, commands: list[Any] | tuple[Any, ...] | None = None) -> tuple[bool, str]:
         checker = getattr(self.runtime, "is_isolated_verify_ready", None)
         if callable(checker):
             try:
-                ok, reason = checker()
+                try:
+                    ok, reason = checker(commands)
+                except TypeError:
+                    ok, reason = checker()
                 return bool(ok), str(reason or "")
             except Exception as exc:
                 return False, f"isolated_probe_error: {type(exc).__name__}"
-        probe = probe_docker_verify_runtime()
+        probe = probe_docker_verify_for_commands(commands)
         return bool(probe.get("ok")), str(probe.get("reason") or "")
 
-    def _require_isolated_verify_ready(self) -> None:
-        ok, reason = self._check_isolated_verify_ready()
+    def _require_isolated_verify_ready(self, commands: list[Any] | tuple[Any, ...] | None = None) -> None:
+        ok, reason = self._check_isolated_verify_ready(commands)
         if not ok:
             raise StoreError(
                 "isolated_verify_unavailable",
@@ -3805,7 +3857,7 @@ class McpLeaseManager:
 
         try:
             if replay_verify is None and self._requires_isolated_verify(lease.role, lease.job):
-                self._require_isolated_verify_ready()
+                self._require_isolated_verify_ready(_json_list(lease.job.get("verifyCommands"), []))
 
             detach = (
                 getattr(self.runtime, "detach_repo_map", None)
@@ -3962,7 +4014,7 @@ class McpLeaseManager:
                     )
                 else:
                     if self._requires_isolated_verify(lease.role, lease.job):
-                        self._require_isolated_verify_ready()
+                        self._require_isolated_verify_ready(_json_list(lease.job.get("verifyCommands"), []))
                     try:
                         verify_timeout = self._prepare_verify_lease_budget(lease, usage_snapshot=usage_snapshot)
                     except StoreError as exc:
@@ -5323,7 +5375,7 @@ class McpLeaseManager:
             if lease.artifact_type != "code" or not lease.worktree_path:
                 raise StoreError("readonly_artifact_write_denied", "仅 code 工作树租约允许修改文件", status=403)
             if self._requires_isolated_verify(lease.role, lease.job):
-                self._require_isolated_verify_ready()
+                self._require_isolated_verify_ready(_json_list(lease.job.get("verifyCommands"), []))
             if not isinstance(mode, str):
                 raise StoreError("invalid_edit_mode", "mode 必须为字符串 'replace' 或 'write'", status=400)
             clean_mode = mode.strip().lower()
@@ -5510,7 +5562,7 @@ class McpLeaseManager:
             if cancel_before is None:
                 raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，已中止验证", status=503)
             if self._requires_isolated_verify(lease.role, lease.job):
-                self._require_isolated_verify_ready()
+                self._require_isolated_verify_ready(commands)
             verify_timeout = self._prepare_verify_lease_budget(lease)
             try:
                 vres = self._run_verify(

@@ -867,6 +867,66 @@ class RemotePolicyRoutingTests(unittest.TestCase):
         )
         self.assertEqual(rc, "headless_cli_failed")
 
+    def test_soft_rotation_plus_policy_exclusion_recovers_legal_role_without_unexcluding_policy_role(self) -> None:
+        run = self._create_run(
+            eligible_roles=["codex", "geminiweb"],
+            cards=[
+                {
+                    "cardId": "card-1",
+                    "title": "target",
+                    "summary": "change",
+                    "paths": ["src/target.py"],
+                    "eligibleRoles": ["codex", "geminiweb"],
+                },
+                {
+                    "cardId": "card-2",
+                    "title": "second",
+                    "summary": "other",
+                    "paths": ["src/ok.py"],
+                    "eligibleRoles": ["codex"],
+                },
+            ],
+        )
+        run_id = str(run["runId"])
+        ref = str(run["taskRef"])
+        for i in range(2):
+            d = self.store.claim_next_dispatch(available_roles={"codex"})
+            assert d is not None
+            self.store.finish_dispatch(d["dispatchId"], passed=True, summary="ok", commit_sha=str(i + 1) * 40)
+
+        def _rework() -> object:
+            rev = self.store.save_run_review_result(
+                ref,
+                {"summary": "Need fix", "findings": [{"severity": "blocker", "cardId": "card-1", "summary": "fix"}]},
+            )
+            return self.store.rework_cards_from_review(
+                ref,
+                requested_card_ids=["card-1"],
+                expected_review_id=rev["reviewResult"]["reviewId"],
+                expected_review_fingerprint=rev["diffFingerprint"],
+                require_review_identity=True,
+                exclude_previous_role=True,
+            )
+
+        _rework()
+        j = self.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
+        self.assertTrue(j.get("claimed"))
+        self.mgr.release(j["card"]["dispatchId"], role="geminiweb", reason="sensitive_path_denied")
+        row = self._read_task_row(run_id, "card-1")
+        self.assertEqual(set(json.loads(str(row["excluded_roles_json"]))), {"codex", "geminiweb"})
+        self.assertEqual(json.loads(str(row["policy_excluded_roles_json"])), ["geminiweb"])
+
+        # Second rework must recover codex while keeping geminiweb hard-excluded!
+        _rework()
+        row2 = self._read_task_row(run_id, "card-1")
+        self.assertEqual(json.loads(str(row2["excluded_roles_json"])), ["geminiweb"])
+        self.assertEqual(json.loads(str(row2["policy_excluded_roles_json"])), ["geminiweb"])
+        self.assertIsNone(self.store.claim_next_dispatch(available_roles={"geminiweb"}))
+        j_codex = self.store.claim_next_dispatch(available_roles={"codex"})
+        self.assertIsNotNone(j_codex)
+        assert j_codex is not None
+        self.assertEqual(j_codex["role"], "codex")
+
 
 if __name__ == "__main__":
     unittest.main()

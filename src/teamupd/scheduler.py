@@ -2388,13 +2388,17 @@ class DispatchScheduler:
 
                 need_isolated_job = bool(job.get("isolatedVerifyRequired"))
                 if need_isolated_job:
+                    job_cmds = job.get("verifyCommands")
                     iso_checker = getattr(self.runtime, "is_isolated_verify_ready", None)
                     if callable(iso_checker):
-                        iso_ok, iso_reason = iso_checker()
+                        try:
+                            iso_ok, iso_reason = iso_checker(job_cmds)
+                        except TypeError:
+                            iso_ok, iso_reason = iso_checker()
                     else:
-                        from .docker_verify import probe_docker_verify_runtime
+                        from .docker_verify import probe_docker_verify_for_commands
 
-                        probe = probe_docker_verify_runtime()
+                        probe = probe_docker_verify_for_commands(job_cmds)
                         iso_ok, iso_reason = bool(probe.get("ok")), str(probe.get("reason") or "")
                     if not iso_ok:
                         self._finish_dispatch(

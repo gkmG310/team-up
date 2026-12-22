@@ -169,6 +169,84 @@ class DockerMultiRuntimeTests(unittest.TestCase):
         run_mock.assert_not_called()
         seal_mock.assert_not_called()
 
+    def test_claim_probes_per_card_required_images_and_skips_unavailable_node_card(self) -> None:
+        from teamupd.runtime import LocalWorktreeRuntime
+        from test_v083_remote_policy_routing import RemotePolicyRoutingTests
+
+        # Pure Node card with only node:22-slim -> probes node:22-slim only, claimed=True.
+        t1 = RemotePolicyRoutingTests()
+        t1.setUp()
+        try:
+            verify_js = [{"name": "js", "argv": ["node", "--check", "src/target.js"]}]
+            t1._create_run(
+                eligible_roles=["geminiweb"],
+                cards=[{
+                    "cardId": "card-1",
+                    "title": "node card",
+                    "summary": "js",
+                    "paths": ["src/target.js"],
+                    "verifyCommands": verify_js,
+                    "eligibleRoles": ["geminiweb"],
+                }],
+            )
+            t1.runtime.is_isolated_verify_ready = LocalWorktreeRuntime().is_isolated_verify_ready
+            calls: list[str] = []
+
+            def _probe_node_only(image=None, **kw):
+                img = image or docker_verify.DEFAULT_DOCKER_VERIFY_IMAGE
+                calls.append(img)
+                return {"ok": img == "node:22-slim", "reason": "" if img == "node:22-slim" else "missing", "image": img}
+
+            with mock.patch.object(docker_verify, "probe_docker_verify_runtime", side_effect=_probe_node_only):
+                res = t1.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
+            self.assertTrue(res.get("claimed"))
+            self.assertEqual(set(calls), {"node:22-slim"})
+        finally:
+            t1.doCleanups()
+
+        # Pure Node card + healthy Python card in queue when only python:3.12-slim exists ->
+        # skips Node card (0 attempts burned) and claims the healthy Python card!
+        t2 = RemotePolicyRoutingTests()
+        t2.setUp()
+        try:
+            r_node = t2._create_run(
+                eligible_roles=["geminiweb"],
+                cards=[{
+                    "cardId": "card-1",
+                    "title": "node card",
+                    "summary": "js",
+                    "paths": ["src/target.js"],
+                    "verifyCommands": [{"name": "js", "argv": ["node", "--check", "src/target.js"]}],
+                    "eligibleRoles": ["geminiweb"],
+                }],
+            )
+            r_py = t2._create_run(
+                eligible_roles=["geminiweb"],
+                cards=[{
+                    "cardId": "card-1",
+                    "title": "py card",
+                    "summary": "py",
+                    "paths": ["src/ok.py"],
+                    "verifyCommands": [{"name": "py", "argv": ["python", "-B", "-m", "py_compile", "src/ok.py"]}],
+                    "eligibleRoles": ["geminiweb"],
+                }],
+            )
+            t2.runtime.is_isolated_verify_ready = LocalWorktreeRuntime().is_isolated_verify_ready
+
+            def _probe_py_only(image=None, **kw):
+                img = image or docker_verify.DEFAULT_DOCKER_VERIFY_IMAGE
+                return {"ok": img == "python:3.12-slim", "reason": "" if img == "python:3.12-slim" else "missing", "image": img}
+
+            with mock.patch.object(docker_verify, "probe_docker_verify_runtime", side_effect=_probe_py_only):
+                res = t2.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
+            self.assertTrue(res.get("claimed"))
+            self.assertEqual(res["card"]["taskRef"], r_py["taskRef"])
+            node_row = t2._read_task_row(r_node["runId"], "card-1")
+            self.assertEqual(node_row["status"], "queued")
+            self.assertEqual(int(node_row["attempt"]), 0)
+        finally:
+            t2.doCleanups()
+
 
 if __name__ == "__main__":
     unittest.main()
