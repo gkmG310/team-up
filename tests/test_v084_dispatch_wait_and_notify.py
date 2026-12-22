@@ -1257,5 +1257,435 @@ class TestNotifyServerCliHardening(unittest.TestCase):
         self.assertEqual(lines[1]["dispatch"]["taskRef"], "TASK-33333333")
 
 
+class TestCodexR1CliPreflightNotifyFixes(unittest.TestCase):
+    """Regression tests for Codex R1 P1-6, P1-7, P2-3, and P2-4."""
+
+    def _make_app(self, root: Path, repo: Path) -> tuple[TeamUpStore, TeamUpApp]:
+        store = TeamUpStore(root / "teamup.sqlite3")
+        store.create_project(name="Repo", workspace_path=str(repo), project_id="proj-repo")
+        app = TeamUpApp(
+            store=store,
+            runtime=_StubRuntime(),
+            scheduler=_StubScheduler(),
+            quota_bridge=_StubQuotaBridge(),
+            static_dir=root,
+            port=8766,
+            enable_local_lead_cli=False,
+            data_root=root,
+            repo_root=repo,
+            sandbox_mode=False,
+        )
+        return store, app
+
+    def test_p1_6_strict_dispatch_cancelled_before_approval_never_reports_approved(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            store, app = self._make_app(root, repo)
+
+            class _LiveWorkbench:
+                token = ""
+
+                def call(self, endpoint: str, *, query: dict | None = None, data: dict | None = None, timeout: float | None = None):
+                    h = _InMemoryHandler(app)
+                    if data is not None:
+                        h._dispatch_post(endpoint, data, is_cli=True)
+                    else:
+                        qs = query or {}
+                        h._dispatch_get(endpoint, {k: [v] for k, v in qs.items()}, is_cli=True)
+                    assert h.sent_payload is not None
+                    return h.sent_payload
+
+                def wait_for_event(self, project_id: str, cursor: int, deadline: float):
+                    return cursor
+
+            wb = _LiveWorkbench()
+            idem_key = "strict-cancel-idem-1"
+            p = teamup_cli.parser()
+
+            # 1) Initial strict dispatch -> pending_approval
+            spec_file = root / "spec.json"
+            spec_file.write_text(json.dumps({
+                "title": "Strict cancel test",
+                "cards": [{
+                    "cardId": "c-1",
+                    "title": "Edit app.py",
+                    "summary": "edit",
+                    "paths": ["app.py"],
+                    "eligibleRoles": ["codex"],
+                }],
+            }), encoding="utf-8")
+            args_init = p.parse_args([
+                "dispatch", "--project", "proj-repo",
+                "--spec-file", str(spec_file),
+                "--approval-mode", "strict",
+                "--idempotency-key", idem_key,
+            ])
+            out1 = teamup_cli.run(args_init, wb)
+            self.assertTrue(out1["ok"])
+            self.assertEqual(out1["state"], "pending_approval")
+            tref = out1["taskRef"]
+
+            # 2) Cancel the run before approval
+            store.cancel_run(tref, prune=False)
+
+            # 3) Replay with same idempotency key + --wait --wait-until approved -> MUST fail as task_cancelled
+            args_approved = p.parse_args([
+                "dispatch", "--project", "proj-repo",
+                "--spec-file", str(spec_file),
+                "--approval-mode", "strict",
+                "--idempotency-key", idem_key,
+                "--wait", "--wait-until", "approved", "--wait-timeout", "10",
+            ])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                out_approved = teamup_cli.run(args_approved, wb)
+            self.assertFalse(out_approved["ok"])
+            self.assertEqual(out_approved["event"], "cancelled")
+            self.assertEqual(out_approved["code"], "task_cancelled")
+            self.assertEqual(out_approved["dispatch"]["state"], "cancelled")
+
+            # 4) Replay with --wait --wait-until terminal -> still returns ok=True, event=cancelled
+            args_terminal = p.parse_args([
+                "dispatch", "--project", "proj-repo",
+                "--spec-file", str(spec_file),
+                "--approval-mode", "strict",
+                "--idempotency-key", idem_key,
+                "--wait", "--wait-until", "terminal", "--wait-timeout", "10",
+            ])
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                out_terminal = teamup_cli.run(args_terminal, wb)
+            self.assertTrue(out_terminal["ok"])
+            self.assertEqual(out_terminal["event"], "cancelled")
+
+    def test_p1_7_exclusive_geminiweb_code_card_calls_real_verify_checker_and_blocks_missing_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            _store, app = self._make_app(root, repo)
+
+            checker_calls: list[list] = []
+
+            def fake_checker(commands=None):
+                checker_calls.append(list(commands or []))
+                return False, "docker_image_missing: teamup-python-git:3.12-slim"
+
+            app.mcp_bridge = SimpleNamespace(_check_isolated_verify_ready=fake_checker)
+
+            def post_dispatch(body: dict) -> tuple[int | None, dict | None]:
+                h = _InMemoryHandler(app)
+                h._dispatch_post("/api/cli/dispatch", body, is_cli=True)
+                return h.sent_status, h.sent_payload
+
+            exclusive_body = {
+                "projectId": "proj-repo",
+                "spec": {
+                    "title": "Geminiweb code card with git verify",
+                    "cards": [{
+                        "cardId": "c-gw",
+                        "title": "Edit ok.py",
+                        "summary": "update ok.py",
+                        "paths": ["ok.py"],
+                        "eligibleRoles": ["geminiweb"],
+                        "verifyCommands": [{"name": "git-check", "cmd": "git status", "requiresGit": True}],
+                    }],
+                },
+            }
+
+            # 1) dryRun surfaces git_verify_image_unavailable blocker and calls the real checker
+            status_dry, dry_payload = post_dispatch({**exclusive_body, "dryRun": True})
+            self.assertEqual(status_dry, 200)
+            assert dry_payload is not None
+            self.assertTrue(len(checker_calls) >= 1)
+            self.assertTrue(
+                any(b.get("code") == "git_verify_image_unavailable" for b in dry_payload.get("preflightBlockers", []))
+            )
+
+            # 2) Non-dryRun exclusive geminiweb card fails with HTTP 400 remote_preflight_blocked
+            with self.assertRaises(StoreError) as ctx:
+                post_dispatch(exclusive_body)
+            self.assertEqual(ctx.exception.status, 400)
+            self.assertEqual(ctx.exception.code, "remote_preflight_blocked")
+
+            # 3) Card with local fallback role (codex) is still allowed to enqueue
+            fallback_body = {
+                "projectId": "proj-repo",
+                "spec": {
+                    "title": "Multi-role code card with git verify",
+                    "cards": [{
+                        "cardId": "c-multi",
+                        "title": "Edit ok.py",
+                        "summary": "update ok.py",
+                        "paths": ["ok.py"],
+                        "eligibleRoles": ["geminiweb", "codex"],
+                        "verifyCommands": [{"name": "git-check", "cmd": "git status", "requiresGit": True}],
+                    }],
+                },
+            }
+            status_ok, ok_payload = post_dispatch(fallback_body)
+            self.assertEqual(status_ok, 200)
+            assert ok_payload is not None
+            self.assertTrue(ok_payload["ok"])
+            self.assertTrue(
+                any(b.get("code") == "git_verify_image_unavailable" for b in ok_payload.get("preflightBlockers", []))
+            )
+
+    def test_p2_3_per_channel_dedup_retry_and_bridge_failure_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = TeamUpStore(root / "teamup.sqlite3")
+            detail = store.create_run(
+                project_id="proj-default",
+                title="Per-channel notify",
+                scope="check",
+                lead_role="codex",
+                base_commit="",
+                cards=[{
+                    "cardId": "card-1",
+                    "title": "Card 1",
+                    "summary": "check",
+                    "paths": [],
+                    "eligibleRoles": ["codex"],
+                }],
+                artifact_type="consult",
+                approval_mode="auto",
+            )
+            tref = detail["taskRef"]
+            store.set_run_notify_config(tref, validate_notify_config({
+                "webhookUrl": "http://127.0.0.1:9999/hook",
+                "bridgeAlias": "ag-main",
+            }))
+
+            # 1) HTTP times out (fails all retries) while bridge succeeds; replay retries ONLY HTTP, never duplicates bridge
+            fail_http = {"flag": True}
+            http_attempts = 0
+            http_succeeded: list[dict] = []
+            bridge_calls: list[tuple[str, dict]] = []
+
+            def flaky_http(url: str, body: dict) -> None:
+                nonlocal http_attempts
+                http_attempts += 1
+                if fail_http["flag"]:
+                    raise TimeoutError("webhook timeout")
+                http_succeeded.append(body)
+
+            svc = TerminalNotifyService(
+                store,
+                http_post=flaky_http,
+                bridge_sender=lambda a, p: bridge_calls.append((a, p)),
+                max_retries=2,
+                retry_delay_sec=0.0,
+            )
+            try:
+                ev = {
+                    "kind": "workbench_sync",
+                    "projectId": "proj-default",
+                    "taskId": tref,
+                    "text": "ready round 1",
+                    "meta": {"status": "ready_to_accept"},
+                }
+                svc.handle_event(ev)
+                self.assertTrue(svc.flush(timeout=5.0))
+                # HTTP tried 1 + 2 retries = 3 times and failed; bridge succeeded once
+                self.assertEqual(http_attempts, 3)
+                self.assertEqual(len(http_succeeded), 0)
+                self.assertEqual(len(bridge_calls), 1)
+
+                # Replay with HTTP now healthy -> HTTP succeeds once, bridge NOT re-sent
+                fail_http["flag"] = False
+                svc.handle_event(ev)
+                self.assertTrue(svc.flush(timeout=5.0))
+                self.assertEqual(len(http_succeeded), 1)
+                self.assertEqual(len(bridge_calls), 1)
+
+                # Third replay -> neither channel re-sent
+                svc.handle_event(ev)
+                self.assertTrue(svc.flush(timeout=5.0))
+                self.assertEqual(len(http_succeeded), 1)
+                self.assertEqual(len(bridge_calls), 1)
+            finally:
+                svc.stop()
+
+            # 2) _default_bridge_sender raises on missing script and on non-zero returncode, releasing bridge slot
+            with mock.patch.dict(os.environ, {"TEAMUP_PEER_BRIDGE_SCRIPT": ""}, clear=False):
+                with self.assertRaises(RuntimeError) as ctx_missing:
+                    _default_bridge_sender("ag-main", {"taskRef": tref}, data_root=root)
+                self.assertEqual(str(ctx_missing.exception), "bridge_script_missing")
+
+            missing_path = root / "does_not_exist.py"
+            with mock.patch.dict(os.environ, {"TEAMUP_PEER_BRIDGE_SCRIPT": str(missing_path)}, clear=False):
+                with self.assertRaises(RuntimeError) as ctx_missing2:
+                    _default_bridge_sender("ag-main", {"taskRef": tref}, data_root=root)
+                self.assertEqual(str(ctx_missing2.exception), "bridge_script_missing")
+
+            fake_bridge = root / "bridge_fail.py"
+            fake_bridge.write_text("# stub\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"TEAMUP_PEER_BRIDGE_SCRIPT": str(fake_bridge)}, clear=False), \
+                 mock.patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=2, stdout="", stderr="err")):
+                with self.assertRaises(RuntimeError) as ctx_rc:
+                    _default_bridge_sender("ag-main", {"taskRef": tref}, data_root=root)
+                self.assertEqual(str(ctx_rc.exception), "bridge_sender_failed:2")
+
+            # Verify bridge failure inside TerminalNotifyService releases the bridge slot for subsequent delivery
+            detail2 = store.create_run(
+                project_id="proj-default",
+                title="Bridge fail release",
+                scope="check",
+                lead_role="codex",
+                base_commit="",
+                cards=[{
+                    "cardId": "card-1",
+                    "title": "Card 1",
+                    "summary": "check",
+                    "paths": [],
+                    "eligibleRoles": ["codex"],
+                }],
+                artifact_type="consult",
+                approval_mode="auto",
+            )
+            tref2 = detail2["taskRef"]
+            store.set_run_notify_config(tref2, validate_notify_config({"bridgeAlias": "ag-main"}))
+            svc2 = TerminalNotifyService(
+                store,
+                http_post=lambda u, b: None,
+                data_root=root,
+                max_retries=1,
+                retry_delay_sec=0.0,
+            )
+            try:
+                ev2 = {
+                    "kind": "workbench_sync",
+                    "projectId": "proj-default",
+                    "taskId": tref2,
+                    "text": "done",
+                    "meta": {"status": "ready_to_accept"},
+                }
+                with mock.patch.dict(os.environ, {"TEAMUP_PEER_BRIDGE_SCRIPT": ""}, clear=False):
+                    svc2.handle_event(ev2)
+                    self.assertTrue(svc2.flush(timeout=5.0))
+                # Slot was released on missing script; now with working script it succeeds
+                bridge_ok_runs: list[list[str]] = []
+
+                def ok_run(argv, **kwargs):
+                    bridge_ok_runs.append(list(argv))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+                with mock.patch.dict(os.environ, {"TEAMUP_PEER_BRIDGE_SCRIPT": str(fake_bridge)}, clear=False), \
+                     mock.patch.object(subprocess, "run", side_effect=ok_run):
+                    svc2.handle_event(ev2)
+                    self.assertTrue(svc2.flush(timeout=5.0))
+                self.assertEqual(len(bridge_ok_runs), 1)
+            finally:
+                svc2.stop()
+
+    def test_p2_4_stale_failure_callback_after_retry_and_rework_does_not_fire_or_pollute_next_round(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = TeamUpStore(root / "teamup.sqlite3")
+            detail = store.create_run(
+                project_id="proj-default",
+                title="Epoch concurrency test",
+                scope="check",
+                lead_role="codex",
+                base_commit="",
+                cards=[{
+                    "cardId": "card-1",
+                    "title": "Card 1",
+                    "summary": "check",
+                    "paths": [],
+                    "eligibleRoles": ["codex"],
+                    "maxAttempts": 1,
+                }],
+                artifact_type="consult",
+                approval_mode="auto",
+            )
+            tref = detail["taskRef"]
+            store.set_run_notify_config(tref, validate_notify_config({
+                "webhookUrl": "http://127.0.0.1:9999/hook",
+                "events": ["failed", "ready_to_accept"],
+            }))
+
+            http_calls: list[tuple[str, dict]] = []
+            svc = TerminalNotifyService(
+                store,
+                http_post=lambda u, b: http_calls.append((u, b)),
+                bridge_sender=lambda a, p: None,
+                max_retries=0,
+                retry_delay_sec=0.0,
+            )
+            paused_events: list[dict] = []
+            pause_mode = {"active": True}
+
+            def on_event(ev: dict) -> None:
+                if pause_mode["active"] and ev.get("kind") == "workbench_sync" and (ev.get("meta") or {}).get("status") == "failed":
+                    paused_events.append(ev)
+                    return
+                svc.handle_event(ev)
+
+            store._on_event = on_event
+
+            try:
+                # --- Round 1: claim & fail card -> store emits failed event with notifyEpoch=1, paused before delivery ---
+                job1 = store.claim_next_dispatch(available_roles={"codex"})
+                assert job1 is not None
+                store.finish_dispatch(job1["dispatchId"], passed=False, reason_code="headless_cli_failed", summary="round 1 fail")
+                self.assertEqual(len(paused_events), 1)
+                stale_ev_1 = paused_events[0]
+                self.assertEqual(stale_ev_1["meta"]["notifyEpoch"], 1)
+                self.assertEqual(stale_ev_1["meta"]["roundSeq"], 1)
+
+                # Retry card -> runs.status = 'running', notify_epoch = 2
+                store.retry_card(tref, card_id="card-1")
+                self.assertEqual(store.get_run_detail(tref)["notifyEpoch"], 2)
+
+                # Release stale round-1 failure callback AFTER retry_card -> must be rejected and NOT sent
+                svc.handle_event(stale_ev_1)
+                self.assertTrue(svc.flush(timeout=5.0))
+                self.assertEqual(len(http_calls), 0)
+
+                # --- Round 2: real failure in epoch 2 MUST be delivered cleanly ---
+                pause_mode["active"] = False
+                job2 = store.claim_next_dispatch(available_roles={"codex"})
+                assert job2 is not None
+                store.finish_dispatch(job2["dispatchId"], passed=False, reason_code="headless_cli_failed", summary="round 2 fail")
+                self.assertTrue(svc.flush(timeout=5.0))
+                self.assertEqual(len(http_calls), 1)
+                self.assertEqual(http_calls[0][1]["status"], "failed")
+
+                # --- Round 3: rework_cards_from_review bumps notify_epoch to 3; stale round-2 failure must not fire ---
+                pause_mode["active"] = True
+                paused_events.clear()
+                store.rework_cards_from_review(tref, feedback_by_card={"card-1": "fix issue"})
+                self.assertEqual(store.get_run_detail(tref)["notifyEpoch"], 3)
+
+                # Replay stale epoch-2 event while epoch is 3 -> must NOT send or pollute epoch 3
+                stale_ev_2 = {
+                    "kind": "workbench_sync",
+                    "projectId": "proj-default",
+                    "taskId": tref,
+                    "text": "stale round 2 fail",
+                    "meta": {"status": "failed", "notifyEpoch": 2, "roundSeq": 2},
+                }
+                svc.handle_event(stale_ev_2)
+                self.assertTrue(svc.flush(timeout=5.0))
+                self.assertEqual(len(http_calls), 1)
+
+                # Real failure in epoch 3 -> delivered cleanly!
+                pause_mode["active"] = False
+                job3 = store.claim_next_dispatch(available_roles={"codex"})
+                assert job3 is not None
+                store.finish_dispatch(job3["dispatchId"], passed=False, reason_code="headless_cli_failed", summary="round 3 fail")
+                self.assertTrue(svc.flush(timeout=5.0))
+                self.assertEqual(len(http_calls), 2)
+                self.assertEqual(http_calls[1][1]["status"], "failed")
+            finally:
+                svc.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

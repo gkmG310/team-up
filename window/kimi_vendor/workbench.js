@@ -16289,7 +16289,15 @@
     }
   }
 
+  let snapshotPollTimer = null;
+  let remoteSessionActive = false;
+  let remoteSessionAuthenticated = true;
+
   function poll() {
+    if (remoteSessionActive && !remoteSessionAuthenticated) {
+      snapshotPollTimer = null;
+      return;
+    }
     const script = document.createElement("script");
     const finish = (loaded) => {
       script.remove();
@@ -16300,7 +16308,11 @@
       void readDraftStatus();
       void loadPendingDrafts();
       if (activeView === "quota") void refreshQuotasApi();
-      window.setTimeout(poll, 8000);
+      if (!remoteSessionActive || remoteSessionAuthenticated) {
+        snapshotPollTimer = window.setTimeout(poll, 8000);
+      } else {
+        snapshotPollTimer = null;
+      }
     };
     script.onload = () => finish(true);
     script.onerror = () => finish(false);
@@ -16336,11 +16348,11 @@
         }
       }
       if (next === "approvals") {
-        const approvalsBtn = document.getElementById("nav-approvals-btn");
-        if (approvalsBtn && typeof approvalsBtn.click === "function") approvalsBtn.click();
+        setDrawer("approvals", { keepOpen: true });
       } else if (next === "ops") {
-        const opsBtn = document.getElementById("nav-ops-btn");
-        if (opsBtn && typeof opsBtn.click === "function") opsBtn.click();
+        setDrawer("ops", { keepOpen: true });
+      } else {
+        setDrawer("");
       }
     };
     if (workbenchRoot && !workbenchRoot.getAttribute("data-mobile-tab")) {
@@ -16364,10 +16376,63 @@
     const authSubmit = document.getElementById("remote-auth-submit");
     const logoutBtn = document.getElementById("remote-auth-logout-btn");
     let remoteAuthEpoch = 0;
+    let remoteAuthenticated = false;
+    let pinLockoutUntilMs = 0;
+    let protectedBootStarted = false;
+
+    const getRequestedTaskRef = () => {
+      try {
+        const search = String(window.location && window.location.search || "");
+        if (!search) return "";
+        const params = new URLSearchParams(search);
+        const raw = String(params.get("task") || "").trim();
+        return /^TASK-[A-Za-z0-9_-]+$/.test(raw) ? raw : "";
+      } catch (_) {
+        return "";
+      }
+    };
+    let pendingDeepLinkTaskRef = getRequestedTaskRef();
+    const trySelectDeepLinkTask = () => {
+      if (!pendingDeepLinkTaskRef) return false;
+      const target = typeof findTaskByRef === "function" ? findTaskByRef(pendingDeepLinkTaskRef) : null;
+      if (!target) return false;
+      const ownerProj = Array.isArray(projects)
+        ? projects.find((p) => Array.isArray(p.tasks) && p.tasks.includes(target))
+        : null;
+      const projectId = (ownerProj && ownerProj.id) || target.projectId || activeProjectId;
+      pendingDeepLinkTaskRef = "";
+      if (typeof selectTask === "function") {
+        selectTask(projectId, target.id);
+      }
+      return true;
+    };
+
+    const startProtectedBootSync = () => {
+      if (protectedBootStarted) return;
+      protectedBootStarted = true;
+      const bootEpoch = remoteAuthEpoch;
+      void loadProjects().finally(() => {
+        trySelectDeepLinkTask();
+        if (bootEpoch === remoteAuthEpoch && (!overlay || overlay.hidden)) {
+          connectEventStream();
+        }
+      });
+      void refreshQuotasApi();
+      void loadHostsCatalog();
+      if (typeof loadModelsCatalog === "function") void loadModelsCatalog();
+      if (typeof loadHostModes === "function") void loadHostModes();
+      if (typeof loadPendingDrafts === "function") void loadPendingDrafts();
+      void loadOpsStatus();
+      if (typeof refreshStageCacheMeter === "function") void refreshStageCacheMeter();
+      if (!snapshotPollTimer) {
+        snapshotPollTimer = window.setTimeout(poll, 8000);
+      }
+    };
 
     const showAuthOverlay = (msg) => {
+      const lockoutActive = pinLockoutUntilMs > Date.now() && Boolean(authErr && String(authErr.textContent || "").trim());
       const keepExistingMsg = Boolean(
-        !msg && overlay && !overlay.hidden && authErr && String(authErr.textContent || "").trim()
+        lockoutActive || (!msg && overlay && !overlay.hidden && authErr && String(authErr.textContent || "").trim())
       );
       if (overlay) overlay.hidden = false;
       if (logoutBtn) logoutBtn.hidden = true;
@@ -16377,6 +16442,9 @@
       }
     };
     const hideAuthOverlay = (isRemoteAuthenticated) => {
+      pinLockoutUntilMs = 0;
+      remoteAuthenticated = Boolean(isRemoteAuthenticated);
+      remoteSessionAuthenticated = true;
       if (overlay) overlay.hidden = true;
       if (authErr) authErr.textContent = "";
       if (pinInput) pinInput.value = "";
@@ -16392,15 +16460,21 @@
         if (!data || typeof data !== "object") return;
         const isRemote = Boolean(data.remote || data.isRemote);
         const authed = Boolean(data.authenticated);
+        remoteSessionActive = isRemote;
         if (isRemote && !authed) {
+          remoteAuthenticated = false;
+          remoteSessionAuthenticated = false;
           const alreadyVisibleWithMsg = Boolean(
             overlay && !overlay.hidden && authErr && String(authErr.textContent || "").trim()
           );
-          if (!alreadyVisibleWithMsg) {
+          const lockoutActive = pinLockoutUntilMs > Date.now();
+          if (!alreadyVisibleWithMsg && !lockoutActive) {
             showAuthOverlay("");
           }
+          return { isRemote: true, authenticated: false };
         } else {
           hideAuthOverlay(isRemote && authed);
+          return { isRemote, authenticated: true };
         }
       } catch (_) {
         // Static sandbox without backend: fail silently.
@@ -16411,12 +16485,18 @@
       const origFetch = window.fetch.bind(window);
       window.__teamupRemoteAuthFetchPatched = true;
       window.fetch = async (input, init) => {
+        const reqEpoch = remoteAuthEpoch;
+        const reqWasAuthed = remoteAuthenticated;
         const res = await origFetch(input, init);
         if (res && res.status === 401) {
           try {
             const payload = await res.clone().json();
             if (payload && (payload.code === "remote_auth_required" || payload.error === "remote_auth_required")) {
-              showAuthOverlay("远端会话已失效或未认证，请重新输入配对 PIN。");
+              if (reqEpoch === remoteAuthEpoch && (!remoteAuthenticated || reqWasAuthed)) {
+                remoteAuthenticated = false;
+                remoteSessionAuthenticated = false;
+                showAuthOverlay("远端会话已失效或未认证，请重新输入配对 PIN。");
+              }
             }
           } catch (_) {}
         }
@@ -16447,6 +16527,8 @@
             let errText = "";
             if (errCode === "pin_locked_out") {
               const retrySec = Number(data.retryAfter ?? data.retry_after);
+              const lockSec = Number.isFinite(retrySec) && retrySec > 0 ? retrySec : 60;
+              pinLockoutUntilMs = Date.now() + lockSec * 1000;
               errText = Number.isFinite(retrySec) && retrySec > 0
                 ? `配对 PIN 连续输错次数过多，已锁定，请在 ${Math.ceil(retrySec)} 秒后重试。`
                 : "配对 PIN 连续输错次数过多，已暂时锁定，请稍后重试。";
@@ -16459,8 +16541,10 @@
             return;
           }
           hideAuthOverlay(true);
+          protectedBootStarted = true;
           const pairEpoch = ++remoteAuthEpoch;
           void loadProjects().finally(() => {
+            trySelectDeepLinkTask();
             if (pairEpoch === remoteAuthEpoch && (!overlay || overlay.hidden)) {
               connectEventStream();
             }
@@ -16472,6 +16556,9 @@
           if (typeof loadHostModes === "function") void loadHostModes();
           if (typeof loadPendingDrafts === "function") void loadPendingDrafts();
           if (typeof refreshStageCacheMeter === "function") void refreshStageCacheMeter();
+          if (!snapshotPollTimer) {
+            snapshotPollTimer = window.setTimeout(poll, 8000);
+          }
         } catch (_) {
           if (authErr) authErr.textContent = "网络异常，请稍后重试。";
         } finally {
@@ -16505,7 +16592,13 @@
             showLogoutError(String(data.message || data.error || "注销远端会话失败，请稍后重试。"));
             return;
           }
+          remoteAuthenticated = false;
+          remoteSessionAuthenticated = false;
           remoteAuthEpoch += 1;
+          if (snapshotPollTimer) {
+            window.clearTimeout(snapshotPollTimer);
+            snapshotPollTimer = null;
+          }
           if (eventSource) {
             try { eventSource.close(); } catch (_) {}
             eventSource = null;
@@ -16518,21 +16611,14 @@
       });
     }
 
-    void checkRemoteAuthStatus();
+    void checkRemoteAuthStatus().then((authState) => {
+      if (!authState || !authState.isRemote || authState.authenticated) {
+        startProtectedBootSync();
+      }
+    });
   }
 
   initMobilePwaAndRemoteAuth();
   updateSessions();
   applyFilter();
-  void loadProjects().finally(() => {
-    connectEventStream();
-  });
-  void refreshQuotasApi();
-  void loadHostsCatalog();
-  void loadModelsCatalog();
-  void loadHostModes();
-  void loadPendingDrafts();
-  void loadOpsStatus();
-  void refreshStageCacheMeter();
-  window.setTimeout(poll, 8000);
 })();

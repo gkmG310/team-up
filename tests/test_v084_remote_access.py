@@ -17,10 +17,13 @@ if str(REPO / "src") not in sys.path:
 
 from teamupd.remote_access import (
     COOKIE_NAME,
+    DEFAULT_TAILSCALE_HTTPS_PORT,
     MAX_PIN_FAILURES,
     PIN_LOCKOUT_SECONDS,
     RemoteAccessManager,
     build_tailscale_serve_command,
+    build_tailscale_serve_off_command,
+    inspect_tailscale_serve_conflicts,
     is_cli_or_mcp_path,
     is_public_shell_path,
     is_remote_request,
@@ -469,9 +472,9 @@ class TestV084RemoteAccess(unittest.TestCase):
             for secret_field in ("pinHash", "pinSalt", "sessions", "135790", token):
                 self.assertNotIn(secret_field, serialized)
 
-            # tailscale-cmd prints private serve command and never contains funnel
+            # tailscale-cmd prints private serve command (defaults to 8443) and never contains funnel
             cmd = build_tailscale_serve_command()
-            self.assertEqual(cmd, "tailscale serve --bg --https=443 http://127.0.0.1:8766")
+            self.assertEqual(cmd, "tailscale serve --bg --https=8443 http://127.0.0.1:8766")
             self.assertNotIn("funnel", cmd.lower())
 
             buf = io.StringIO()
@@ -479,8 +482,115 @@ class TestV084RemoteAccess(unittest.TestCase):
                 rc = main(["tailscale-cmd"])
             self.assertEqual(rc, 0)
             cli_out = buf.getvalue().strip()
-            self.assertEqual(cli_out, "tailscale serve --bg --https=443 http://127.0.0.1:8766")
+            self.assertEqual(cli_out, "tailscale serve --bg --https=8443 http://127.0.0.1:8766")
             self.assertNotIn("funnel", cli_out.lower())
+
+    def test_tailscale_serve_8443_off_and_conflict_detection(self) -> None:
+        self.assertEqual(DEFAULT_TAILSCALE_HTTPS_PORT, 8443)
+        self.assertEqual(
+            build_tailscale_serve_command(8766, https_port=10000),
+            "tailscale serve --bg --https=10000 http://127.0.0.1:8766",
+        )
+        self.assertEqual(
+            build_tailscale_serve_off_command(),
+            "tailscale serve --https=8443 off",
+        )
+        self.assertEqual(
+            build_tailscale_serve_off_command(10000),
+            "tailscale serve --https=10000 off",
+        )
+        with self.assertRaises(ValueError):
+            build_tailscale_serve_command(8766, https_port=0)
+        with self.assertRaises(ValueError):
+            build_tailscale_serve_off_command(70000)
+
+        # Realistic status where 443 is occupied by Gemini Web Remote MCP Funnel -> 127.0.0.1:8767
+        funnel_443_status = (
+            "https://demo.tail000000.ts.net (Funnel on)\n"
+            "|-- / proxy http://127.0.0.1:8767\n"
+        )
+        res = inspect_tailscale_serve_conflicts(funnel_443_status)
+        self.assertTrue(res["hasConflict"])
+        self.assertEqual(len(res["conflicts"]), 1)
+        self.assertEqual(res["conflicts"][0]["port"], 443)
+        self.assertTrue(res["conflicts"][0]["funnel"])
+        self.assertIn("http://127.0.0.1:8767", res["conflicts"][0]["targets"])
+        self.assertEqual(res["recommendedHttpsPort"], 8443)
+        self.assertEqual(res["serveCommand"], "tailscale serve --bg --https=8443 http://127.0.0.1:8766")
+        self.assertEqual(res["stopCommand"], "tailscale serve --https=8443 off")
+
+        # When both 443 and 8443 are occupied by other backends, recommend 10000
+        both_busy_status = (
+            "https://demo.tail000000.ts.net (Funnel on)\n"
+            "|-- / proxy http://127.0.0.1:8767\n\n"
+            "https://demo.tail000000.ts.net:8443 (tailnet only)\n"
+            "|-- / proxy http://127.0.0.1:9000\n"
+        )
+        res_busy = inspect_tailscale_serve_conflicts(both_busy_status)
+        self.assertTrue(res_busy["hasConflict"])
+        self.assertEqual(res_busy["recommendedHttpsPort"], 10000)
+        self.assertEqual(res_busy["serveCommand"], "tailscale serve --bg --https=10000 http://127.0.0.1:8766")
+        self.assertEqual(res_busy["stopCommand"], "tailscale serve --https=10000 off")
+
+        # Clean status has no conflict
+        res_clean = inspect_tailscale_serve_conflicts("No serve config\n")
+        self.assertFalse(res_clean["hasConflict"])
+        self.assertEqual(res_clean["conflicts"], [])
+        self.assertEqual(res_clean["recommendedHttpsPort"], 8443)
+
+    def test_non_443_private_port_allowed_hosts_and_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = RemoteAccessManager(Path(tmpdir))
+            mgr.configure(enabled=True, allowed_hosts=["demo.tail000000.ts.net:8443"])
+            self.assertEqual(mgr.allowed_hosts, ["demo.tail000000.ts.net:8443"])
+            self.assertTrue(mgr.is_allowed_host("demo.tail000000.ts.net:8443", allow_loopback=False))
+            self.assertFalse(mgr.is_allowed_host("demo.tail000000.ts.net", allow_loopback=False))
+            self.assertTrue(mgr.is_allowed_origin("https://demo.tail000000.ts.net:8443", allow_loopback=False))
+            self.assertFalse(mgr.is_allowed_origin("https://demo.tail000000.ts.net", allow_loopback=False))
+            self.assertFalse(mgr.is_allowed_origin("http://demo.tail000000.ts.net:8443", allow_loopback=False))
+
+            self.assertEqual(
+                mgr.authorize_request(
+                    "100.64.0.10",
+                    "/",
+                    {
+                        "Host": "demo.tail000000.ts.net:8443",
+                        "Origin": "https://demo.tail000000.ts.net:8443",
+                    },
+                ),
+                (True, 200, "public_shell"),
+            )
+            self.assertEqual(
+                mgr.authorize_request(
+                    "100.64.0.10",
+                    "/",
+                    {
+                        "Host": "127.0.0.1:8766",
+                        "Forwarded": 'for=100.64.0.10;proto=https;host="demo.tail000000.ts.net:8443"',
+                        "Origin": "https://demo.tail000000.ts.net:8443",
+                    },
+                ),
+                (True, 200, "public_shell"),
+            )
+            self.assertEqual(
+                mgr.authorize_request(
+                    "100.64.0.10",
+                    "/",
+                    {
+                        "Host": "demo.tail000000.ts.net:8443",
+                        "Origin": "https://demo.tail000000.ts.net",
+                    },
+                ),
+                (False, 403, "remote_origin_denied"),
+            )
+            self.assertEqual(
+                mgr.authorize_request(
+                    "100.64.0.10",
+                    "/",
+                    {"Host": "demo.tail000000.ts.net"},
+                ),
+                (False, 403, "remote_origin_denied"),
+            )
 
 
 if __name__ == "__main__":

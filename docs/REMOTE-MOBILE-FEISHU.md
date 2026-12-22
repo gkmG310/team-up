@@ -8,10 +8,10 @@
 
 Team Up v0.8.4 采用三层纵深防护，确保开发机上的源码、凭据与本地控制面绝不暴露在公网：
 
-1. **私有 Tailscale Serve HTTPS（绝不开公网 Funnel）**
+1. **私有 Tailscale Serve HTTPS（绝不开公网 Funnel，且默认隔离 443 端口）**
    - `teamupd` 工作台继续仅监听本机回环 `http://127.0.0.1:8766`。
-   - 通过 `tailscale serve` 将本机 `8766` 端口发布为仅限本人 **tailnet 内网设备** 可达的私有 HTTPS 地址（`https://<your-machine>.<your-tailnet>.ts.net`）。
-   - **严禁对工作台端口 `8766` 开启 `tailscale funnel`**（Funnel 会把服务暴露到公网）。
+   - 默认通过 `tailscale serve --bg --https=8443 http://127.0.0.1:8766` 将本机 `8766` 端口发布到非 443 私有 HTTPS 端口（`https://<your-machine>.<your-tailnet>.ts.net:8443`），避免与本机已占用的 `443` 端口（例如 Gemini Web Remote MCP 的公网 Funnel `-> http://127.0.0.1:8767`）发生冲突。
+   - **严禁覆盖或关闭既有 443 端口的 Funnel 映射，也严禁对工作台端口 `8766` 开启 `tailscale funnel`**（Funnel 会把服务暴露到公网）。
 2. **非回环 Pairing PIN + 设备代次 Cookie 安全锁**
    - 本机纯回环访问（`127.0.0.1` / `localhost` / `::1` 且无代理头）保持零摩擦直通，原有桌面体验零变更。
    - 任何远端或经代理转发的请求必须同时满足：已显式启用远程访问（`enabled: true`）、`Host` 与 `Origin` 命中显式配置的 `*.ts.net` 白名单（禁止通配 `*`，远端 Origin 必须为 `https://`）、并通过 **Pairing PIN** 配对验证。
@@ -29,17 +29,22 @@ Team Up v0.8.4 采用三层纵深防护，确保开发机上的源码、凭据�
 
 确保本机和手机均已登录同一 Tailscale 账号（加入同一 tailnet），并在 Tailscale 管理后台启用了 **MagicDNS** 与 **HTTPS Certificates**。
 
-### 2.1 生成并执行私有 Tailscale Serve 命令
+### 2.1 检查端口占用并执行私有 Tailscale Serve 命令
+
+执行映射前，先查看当前机台已存在的 `tailscale serve` / `funnel` 配置，避免覆盖 `443` 端口上的既有服务（例如 Gemini Web Remote MCP 的公网 Funnel `-> http://127.0.0.1:8767`）：
 
 ```bash
-# 查看标准私有 Tailscale Serve 启动命令（绝不含 funnel）
+# 1) 先检查现有端口映射（确认 443 是否已被占用，例如 Gemini Web Remote MCP -> 127.0.0.1:8767）
+tailscale serve status
+
+# 2) 查看标准私有 Tailscale Serve 启动命令（默认 --https=8443，绝不含 funnel）
 python -m teamupd.remote_access tailscale-cmd
 ```
 
-执行输出的标准命令，将本机 `8766` 端口发布到私有 tailnet HTTPS：
+执行输出的标准命令，将本机 `8766` 端口发布到私有 tailnet HTTPS 的 `8443` 端口（不触碰 `443` 端口的既有 Funnel 映射）：
 
 ```bash
-tailscale serve --bg --https=443 http://127.0.0.1:8766
+tailscale serve --bg --https=8443 http://127.0.0.1:8766
 ```
 
 ### 2.2 设置 Pairing PIN 与常用运维命令
@@ -56,11 +61,11 @@ python -m teamupd.remote_access status
 # 3) 一键吊销全部已配对手机/远端会话（递增 deviceGeneration，旧 Cookie 立即失效）
 python -m teamupd.remote_access revoke
 
-# 4) 关闭私有 Tailscale Serve 映射
-tailscale serve --https=443 off
+# 4) 关闭工作台的私有 Tailscale Serve 映射（仅停 8443，切勿对 443 执行 off 以免误伤其他服务）
+tailscale serve --https=8443 off
 ```
 
-> **提示**：在 `data_root/remote_access.json` 中开启 `"enabled": true` 并将 `"allowedHosts"` 配置为你的完整 tailnet 域名（例如 `["<your-machine>.<your-tailnet>.ts.net"]`），不要使用通配符。
+> **提示**：在 `data_root/remote_access.json` 中开启 `"enabled": true` 并将 `"allowedHosts"` 配置为包含私有端口的完整 tailnet 地址（例如 `["<your-machine>.<your-tailnet>.ts.net:8443"]`），不要使用通配符。
 
 ---
 
@@ -72,11 +77,11 @@ tailscale serve --https=443 off
 
 - **iOS（Safari）**：
   1. 确认手机已开启 Tailscale VPN 并连接到同一 tailnet。
-  2. 在 Safari 中打开 `https://<your-machine>.<your-tailnet>.ts.net/`。
+  2. 在 Safari 中打开 `https://<your-machine>.<your-tailnet>.ts.net:8443/`。
   3. 点击底部工具栏的 **「分享」** 图标 → 选择 **「添加到主屏幕」** → 确认名称为 **Team Up** 并点击 **「添加」**。
 - **Android（Chrome）**：
   1. 确认手机已开启 Tailscale VPN 并连接到同一 tailnet。
-  2. 在 Chrome 中打开 `https://<your-machine>.<your-tailnet>.ts.net/`。
+  2. 在 Chrome 中打开 `https://<your-machine>.<your-tailnet>.ts.net:8443/`。
   3. 点击地址栏右侧菜单（`⋮`）→ 选择 **「安装应用」** 或 **「添加到主屏幕」**，按提示完成安装。
 
 ### 3.2 首次配对 PIN 登录与注销
@@ -118,7 +123,7 @@ tailscale serve --https=443 off
   "appSecret": "<YOUR_FEISHU_APP_SECRET>",
   "allowedOpenIds": ["<YOUR_FEISHU_OPEN_ID>"],
   "allowedChatIds": ["<YOUR_FEISHU_CHAT_ID>"],
-  "baseUrl": "https://<your-machine>.<your-tailnet>.ts.net"
+  "baseUrl": "https://<your-machine>.<your-tailnet>.ts.net:8443"
 }
 ```
 
@@ -152,10 +157,10 @@ pip install lark-oapi
 
 ## 5. 常见问题与排障清单
 
-1. **手机打不开工作台或提示无法连接（未开 tailnet）**
+1. **手机打不开工作台或提示无法连接（未开 tailnet / 端口不匹配）**
    - 检查手机与开发机是否都已开启 Tailscale 并登录同一账号。
-   - 在开发机执行 `tailscale serve status`，确认 `https://` 映射指向 `http://127.0.0.1:8766` 且 `teamupd` 正在运行。
-   - 检查 `remote_access.json` 中 `"enabled"` 是否为 `true`，以及 `"allowedHosts"` 是否准确包含当前访问的 `*.ts.net` 域名。
+   - 在开发机执行 `tailscale serve status`，确认 `https://<your-machine>.<your-tailnet>.ts.net:8443` 映射指向 `http://127.0.0.1:8766` 且 `teamupd` 正在运行（若 `443` 已被 Gemini Web Remote MCP Funnel 占用，保持 `443` 不动并使用 `8443`）。
+   - 检查 `remote_access.json` 中 `"enabled"` 是否为 `true`，以及 `"allowedHosts"` 是否准确包含当前访问的 `*.ts.net:8443` 地址。
 2. **输入 Pairing PIN 返回 `429`（PIN 锁定）**
    - 连续 5 次输入错误 PIN 会自动锁定 300 秒以防止暴力破解。
    - 等待锁定期满（参考响应中的 `retryAfter` 秒数），或在开发机本机执行 `python -m teamupd.remote_access pin` 重新设置 PIN（重置 PIN 会立即清零失败计数并解除锁定）。

@@ -133,7 +133,8 @@ def record_reviewer_outcome(role: str, status: str, *, now: float | None = None)
             _REVIEWER_CONSECUTIVE_TIMEOUTS[norm_role] = cnt
             if cnt >= _configured_review_cooldown_threshold():
                 _REVIEWER_COOLDOWN_UNTIL[norm_role] = ts + float(_configured_review_cooldown_sec())
-        elif norm_status == "completed":
+        elif norm_status:
+            # Any non-timeout finished outcome (completed, error, invalid_output, etc.) breaks the consecutive streak.
             _REVIEWER_CONSECUTIVE_TIMEOUTS[norm_role] = 0
             _REVIEWER_COOLDOWN_UNTIL.pop(norm_role, None)
 

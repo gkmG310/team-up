@@ -2479,6 +2479,8 @@ class DispatchScheduler:
             last_verify = None
             verified_commit: dict[str, Any] = {}
             pre_verify_changed: set[str] | None = None
+            first_seen_stage: dict[str, str] = {}
+            post_verify_fingerprints: dict[str, str] = {}
             salvaged = False
             salvage_origin_rc = ""
             salvage_origin_exit: int | None = None
@@ -2676,26 +2678,42 @@ class DispatchScheduler:
                             v_kwargs.update(expected_git_base=base, expected_snapshot_files=snapshots)
                             verified_commit.update(expected_blob_hashes=blobs, expected_modes=modes)
                     nonlocal pre_verify_changed
-                    try:
-                        collect_fn = getattr(self.runtime, "_collect_worktree_changes", None)
-                        if callable(collect_fn):
-                            pre_set = set(collect_fn(handle))
-                            eff_base = handle.effective_base or handle.base_commit
-                            if eff_base:
-                                from .runtime import _collect_committed_diff_paths, _run_git
+                    pre_set_snapshot: set[str] | None = None
 
-                                head_proc = _run_git(
-                                    handle.worktree_dir, "rev-parse", "HEAD", check=False, timeout=5.0,
+                    def _snapshot_changed_paths() -> set[str]:
+                        collect_fn = getattr(self.runtime, "_collect_worktree_changes", None)
+                        if not callable(collect_fn):
+                            return set()
+                        snap = set(collect_fn(handle))
+                        eff_base = handle.effective_base or handle.base_commit
+                        if eff_base:
+                            from .runtime import _collect_committed_diff_paths, _run_git
+
+                            head_proc = _run_git(
+                                handle.worktree_dir, "rev-parse", "HEAD", check=False, timeout=5.0,
+                            )
+                            cur_head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+                            if cur_head and cur_head != eff_base:
+                                committed_paths, _ = _collect_committed_diff_paths(
+                                    handle.worktree_dir, eff_base, cur_head,
                                 )
-                                cur_head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
-                                if cur_head and cur_head != eff_base:
-                                    committed_paths, _ = _collect_committed_diff_paths(
-                                        handle.worktree_dir, eff_base, cur_head,
-                                    )
-                                    pre_set.update(committed_paths)
-                            pre_verify_changed = pre_set
+                                snap.update(committed_paths)
+                        return snap
+
+                    try:
+                        if callable(getattr(self.runtime, "_collect_worktree_changes", None)):
+                            from .runtime import update_stage_tracking_pre_verify
+
+                            pre_set_snapshot = _snapshot_changed_paths()
+                            pre_verify_changed = update_stage_tracking_pre_verify(
+                                handle.worktree_dir,
+                                pre_set_snapshot,
+                                first_seen_stage,
+                                post_verify_fingerprints,
+                            )
                     except Exception:
                         pre_verify_changed = None
+                        pre_set_snapshot = None
                     try:
                         return self.runtime.run_verification(
                             handle,
@@ -2719,6 +2737,21 @@ class DispatchScheduler:
                                 },
                             )
                         raise
+                    finally:
+                        if pre_set_snapshot is not None:
+                            try:
+                                from .runtime import update_stage_tracking_post_verify
+
+                                post_set_snapshot = _snapshot_changed_paths()
+                                update_stage_tracking_post_verify(
+                                    handle.worktree_dir,
+                                    pre_set_snapshot,
+                                    post_set_snapshot,
+                                    first_seen_stage,
+                                    post_verify_fingerprints,
+                                )
+                            except Exception:
+                                pass
 
                 runner_kwargs: dict[str, Any] = {
                     "workspace": handle.worktree_dir,

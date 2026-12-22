@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -35,12 +36,16 @@ __all__ = [
     "MAX_PIN_FAILURES",
     "PIN_LOCKOUT_SECONDS",
     "DEFAULT_SESSION_TTL_SECONDS",
+    "DEFAULT_TAILSCALE_HTTPS_PORT",
     "PUBLIC_SHELL_PATHS",
     "RemoteAccessManager",
     "is_remote_request",
     "is_public_shell_path",
     "is_cli_or_mcp_path",
     "build_tailscale_serve_command",
+    "build_tailscale_serve_off_command",
+    "inspect_tailscale_serve_conflicts",
+    "detect_tailscale_serve_conflicts",
     "main",
 ]
 
@@ -49,6 +54,7 @@ DEFAULT_PIN_ITERATIONS = 200_000
 MAX_PIN_FAILURES = 5
 PIN_LOCKOUT_SECONDS = 300
 DEFAULT_SESSION_TTL_SECONDS = 7 * 24 * 3600
+DEFAULT_TAILSCALE_HTTPS_PORT = 8443
 MAX_ACTIVE_SESSIONS = 32
 
 _LOOPBACK_IPS = frozenset(("127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"))
@@ -257,14 +263,17 @@ def _parse_forwarded_header(raw: str) -> tuple[str, str] | None:
 def _normalize_allowed_host(raw: object) -> str:
     if not isinstance(raw, str):
         raise ValueError(f"invalid_allowed_host: {raw!r}")
-    host = _extract_hostname(raw)
+    parsed = _extract_host_port(raw)
+    if parsed is None:
+        raise ValueError(f"invalid_allowed_host: wildcards or malformed host not allowed: {raw!r}")
+    host, port = parsed
     if not host or "*" in host:
         raise ValueError(f"invalid_allowed_host: wildcards or malformed host not allowed: {raw!r}")
     if host in _LOOPBACK_HOSTS:
         raise ValueError(f"invalid_allowed_host: loopback host not allowed in remote allowedHosts: {raw!r}")
     if not _TS_HOST_RE.fullmatch(host):
         raise ValueError(f"invalid_allowed_host: only *.ts.net hosts are allowed: {raw!r}")
-    return host
+    return host if port == 443 else f"{host}:{port}"
 
 
 def _is_symlink_or_reparse(path: Path) -> bool:
@@ -377,11 +386,157 @@ def is_cli_or_mcp_path(path: str) -> bool:
     return False
 
 
-def build_tailscale_serve_command(port: int = 8766) -> str:
-    """Return the private Tailscale Serve command (never Tailscale Funnel)."""
+def _validate_port(port: int, *, label: str = "port") -> int:
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
-        raise ValueError(f"invalid_port: {port!r}")
-    return f"tailscale serve --bg --https=443 http://127.0.0.1:{port}"
+        raise ValueError(f"invalid_{label}: {port!r}")
+    return port
+
+
+def build_tailscale_serve_command(
+    port: int = 8766,
+    https_port: int = DEFAULT_TAILSCALE_HTTPS_PORT,
+) -> str:
+    """Return the private Tailscale Serve command (defaults to --https=8443, never Funnel)."""
+    _validate_port(port, label="port")
+    _validate_port(https_port, label="https_port")
+    return f"tailscale serve --bg --https={https_port} http://127.0.0.1:{port}"
+
+
+def build_tailscale_serve_off_command(
+    https_port: int = DEFAULT_TAILSCALE_HTTPS_PORT,
+) -> str:
+    """Return the Tailscale Serve stop command for a specific HTTPS port (never touches other ports)."""
+    _validate_port(https_port, label="https_port")
+    return f"tailscale serve --https={https_port} off"
+
+
+_TS_SERVE_LISTENER_RE = re.compile(
+    r"^\s*https://([^\s/:]+)(?::(\d+))?(?:\s+\(([^)]*)\))?",
+    re.IGNORECASE,
+)
+_TS_SERVE_PROXY_RE = re.compile(r"\bproxy\s+(https?://\S+)", re.IGNORECASE)
+
+
+def inspect_tailscale_serve_conflicts(
+    status_text: str,
+    *,
+    https_port: int = DEFAULT_TAILSCALE_HTTPS_PORT,
+    target_port: int = 8766,
+) -> dict[str, Any]:
+    """Parse `tailscale serve status` output and detect 443 / target HTTPS port conflicts."""
+    _validate_port(https_port, label="https_port")
+    _validate_port(target_port, label="port")
+
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for raw_line in str(status_text or "").splitlines():
+        m_listener = _TS_SERVE_LISTENER_RE.match(raw_line)
+        if m_listener:
+            host = m_listener.group(1).strip().lower()
+            port_val = int(m_listener.group(2)) if m_listener.group(2) else 443
+            mode_text = (m_listener.group(3) or "").strip().lower()
+            current = {
+                "host": host,
+                "httpsPort": port_val,
+                "funnel": "funnel" in mode_text,
+                "targets": [],
+            }
+            entries.append(current)
+            continue
+        if current is not None:
+            m_proxy = _TS_SERVE_PROXY_RE.search(raw_line)
+            if m_proxy:
+                current["targets"].append(m_proxy.group(1).strip())
+
+    expected_targets = {
+        f"http://127.0.0.1:{target_port}",
+        f"http://localhost:{target_port}",
+    }
+    conflicts: list[dict[str, Any]] = []
+    occupied_ports: set[int] = set()
+    seen_conflict_keys: set[tuple[int, str]] = set()
+
+    for entry in entries:
+        port_val = int(entry["httpsPort"])
+        is_funnel = bool(entry["funnel"])
+        targets = list(entry["targets"])
+        other_targets = [t for t in targets if t.rstrip("/").lower() not in expected_targets]
+        if is_funnel or other_targets:
+            occupied_ports.add(port_val)
+            if port_val == 443:
+                reason = "funnel_on_443" if is_funnel else "other_backend_on_443"
+                key = (port_val, reason)
+                if key not in seen_conflict_keys:
+                    seen_conflict_keys.add(key)
+                    conflicts.append({
+                        "port": port_val,
+                        "host": entry["host"],
+                        "funnel": is_funnel,
+                        "targets": targets,
+                        "reason": reason,
+                    })
+            elif port_val == https_port:
+                reason = "funnel_on_target_port" if is_funnel else "other_backend_on_target_port"
+                key = (port_val, reason)
+                if key not in seen_conflict_keys:
+                    seen_conflict_keys.add(key)
+                    conflicts.append({
+                        "port": port_val,
+                        "host": entry["host"],
+                        "funnel": is_funnel,
+                        "targets": targets,
+                        "reason": reason,
+                    })
+
+    candidates: list[int] = []
+    for cand in (https_port, DEFAULT_TAILSCALE_HTTPS_PORT, 10000):
+        if cand not in candidates:
+            candidates.append(cand)
+    recommended_port = next((p for p in candidates if p not in occupied_ports), 10000)
+
+    return {
+        "hasConflict": bool(conflicts),
+        "conflicts": conflicts,
+        "recommendedHttpsPort": recommended_port,
+        "serveCommand": build_tailscale_serve_command(target_port, https_port=recommended_port),
+        "stopCommand": build_tailscale_serve_off_command(https_port=recommended_port),
+    }
+
+
+def detect_tailscale_serve_conflicts(
+    *,
+    https_port: int = DEFAULT_TAILSCALE_HTTPS_PORT,
+    target_port: int = 8766,
+    timeout_sec: float = 5.0,
+) -> dict[str, Any]:
+    """Read-only wrapper that runs `tailscale serve status` and inspects port conflicts."""
+    _validate_port(https_port, label="https_port")
+    _validate_port(target_port, label="port")
+    try:
+        proc = subprocess.run(
+            ["tailscale", "serve", "status"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        status_text = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        result = inspect_tailscale_serve_conflicts(
+            status_text,
+            https_port=https_port,
+            target_port=target_port,
+        )
+        result["statusAvailable"] = proc.returncode == 0
+        return result
+    except (FileNotFoundError, OSError, subprocess.SubprocessError):
+        result = inspect_tailscale_serve_conflicts(
+            "",
+            https_port=https_port,
+            target_port=target_port,
+        )
+        result["statusAvailable"] = False
+        return result
 
 
 class RemoteAccessManager:
@@ -767,16 +922,18 @@ class RemoteAccessManager:
             return int(self._state["deviceGeneration"])
 
     def is_allowed_host(self, host: str, *, allow_loopback: bool = True) -> bool:
-        hostname = _extract_hostname(host)
-        if not hostname:
+        parsed = _extract_host_port(host)
+        if parsed is None:
             return False
+        hostname, port = parsed
         if hostname in _LOOPBACK_HOSTS:
             return bool(allow_loopback)
         if not _TS_HOST_RE.fullmatch(hostname):
             return False
+        canonical = hostname if port == 443 else f"{hostname}:{port}"
         with self._lock:
             self._reload_if_changed_locked()
-            return hostname in self._state["allowedHosts"]
+            return canonical in self._state["allowedHosts"]
 
     def is_allowed_origin(self, origin: str, *, allow_loopback: bool = True) -> bool:
         if not isinstance(origin, str) or not origin.strip():
@@ -803,7 +960,8 @@ class RemoteAccessManager:
             return scheme in ("http", "https")
         if scheme != "https":
             return False
-        return self.is_allowed_host(hostname, allow_loopback=allow_loopback)
+        target_host = hostname if (port is None or port == 443) else f"{hostname}:{port}"
+        return self.is_allowed_host(target_host, allow_loopback=allow_loopback)
 
     def authorize_request(
         self,
@@ -851,7 +1009,7 @@ class RemoteAccessManager:
         if (forwarded_host or fwd_host) and raw_host and not self.is_allowed_host(raw_host, allow_loopback=True):
             return False, 403, "remote_origin_denied"
         effective_parts = _extract_host_port(effective_host)
-        if effective_parts is None or effective_parts[1] != 443:
+        if effective_parts is None:
             return False, 403, "remote_origin_denied"
         effective_hostname, effective_port = effective_parts
 
@@ -925,10 +1083,16 @@ def main(argv: list[str] | None = None) -> int:
 
     ts_parser = sub.add_parser("tailscale-cmd", help="Print private Tailscale Serve command (never Funnel).")
     ts_parser.add_argument("--port", type=int, default=8766, help="Local teamupd HTTP port (default: 8766).")
+    ts_parser.add_argument(
+        "--https-port",
+        type=int,
+        default=DEFAULT_TAILSCALE_HTTPS_PORT,
+        help=f"Private Tailscale Serve HTTPS port (default: {DEFAULT_TAILSCALE_HTTPS_PORT}).",
+    )
 
     args = parser.parse_args(argv)
     if args.command == "tailscale-cmd":
-        print(build_tailscale_serve_command(args.port))
+        print(build_tailscale_serve_command(args.port, https_port=args.https_port))
         return 0
 
     data_root = Path(args.data_root) if args.data_root else _default_data_root()

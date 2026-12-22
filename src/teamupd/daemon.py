@@ -36,7 +36,7 @@ else:
 from . import DEFAULT_DATA_ROOT, DEFAULT_PORT, DEPLOYMENT_ID, VERSION
 from .diagnostics import DiagnosticsTracker
 from .env_sync import sync_login_path
-from .feishu_bot import FeishuBotConfig, FeishuBotService
+from .feishu_bot import FeishuBotService, create_feishu_bot_service
 from .notify_hooks import TerminalNotifyService
 try:
     from .env_sync import sanitize_process_env_inplace
@@ -487,10 +487,9 @@ def run_daemon(
         feishu_bot: FeishuBotService | None = None
         if not sandbox_mode:
             try:
-                feishu_cfg = FeishuBotConfig.load(data_root)
-                feishu_bot = FeishuBotService(config=feishu_cfg)
-                if feishu_cfg.enabled:
-                    feishu_bot.start()
+                feishu_bot = create_feishu_bot_service(
+                    data_root=data_root, store=store, scheduler=scheduler, runtime=runtime,
+                )
             except Exception as exc:
                 print(f"[teamupd] feishu bot init skipped: {exc}", file=sys.stderr)
                 feishu_bot = None
@@ -521,6 +520,8 @@ def run_daemon(
             terminal_notifier=terminal_notifier,
         )
         httpd = TeamUpHTTPServer(("127.0.0.1", int(port)), app)
+        if feishu_bot is not None and feishu_bot.config.enabled:
+            feishu_bot.start()
 
         if not skip_session_publish:
             _publish_cli_session_and_shim(repo_root=repo_root, port=port, cli_token=cli_token, data_root=data_root)

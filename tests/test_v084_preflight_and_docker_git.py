@@ -506,6 +506,81 @@ class PreflightRemoteCardTests(unittest.TestCase):
             self.assertTrue(res_with_chk["ok"])
             self.assertEqual([w["code"] for w in res_with_chk["warnings"]], ["node_git_verify_unsupported"])
 
+    def test_p1_7_python_image_unavailable_blocked_via_mock_verify_checker(self) -> None:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in (
+                "TEAMUP_DOCKER_VERIFY_IMAGE",
+                "TEAMUP_DOCKER_NODE_VERIFY_IMAGE",
+                "TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE",
+            )
+        }
+        with patch.dict(os.environ, clean_env, clear=True):
+            py_cmds = [{"name": "py_unit", "argv": ["python", "-m", "unittest"]}]
+            res = mcp_bridge.preflight_remote_card(
+                self.repo,
+                role="geminiweb",
+                paths=["src/clean.py"],
+                verify_commands=py_cmds,
+                verify_checker=lambda _cmds: {"ok": False, "reason": "python image missing"},
+            )
+            self.assertFalse(res["ok"])
+            self.assertFalse(res["needsGit"])
+            self.assertEqual(res["requiredImages"], [docker_verify.DEFAULT_DOCKER_VERIFY_IMAGE])
+            self.assertEqual(res["blockers"][0]["code"], "isolated_verify_unavailable")
+            self.assertEqual(res["blockers"][0]["message"], "python image missing")
+
+
+class McpScopeMismatchDetailsTests(unittest.TestCase):
+    """Verify P2-7: MCP scope rejection reuses format_scope_mismatch_summary & returns redacted details."""
+
+    def test_scope_conclusion_and_redacted_details_preserve_line_ending_and_verify_stage(self) -> None:
+        from teamupd.runtime import ScopedDiffResult
+
+        secret_tok = "sk-" + "Z" * 32
+        raw_details = [
+            {"path": "src/a.py", "changeKind": "line_ending_only", "stage": "verify"},
+            {"path": f"src/{secret_tok}.log", "changeKind": "untracked", "stage": "verify"},
+        ]
+        scope_res = ScopedDiffResult(
+            ok=False,
+            changed_paths=["src/allowed.py", "src/a.py", f"src/{secret_tok}.log"],
+            out_of_scope_paths=["src/a.py", f"src/{secret_tok}.log"],
+            out_of_scope_details=raw_details,
+            reason_code="headless_write_scope_mismatch",
+        )
+        sanitized = mcp_bridge.McpLeaseManager._resolve_scope_mismatch_details(scope_res)
+        self.assertEqual(sanitized[0], {"path": "src/a.py", "changeKind": "line_ending_only", "stage": "verify"})
+        self.assertNotIn(secret_tok, sanitized[1]["path"])
+        self.assertEqual(sanitized[1]["stage"], "verify")
+
+        conclusion = mcp_bridge.McpLeaseManager._scope_conclusion(scope_res, sanitized)
+        self.assertIn("仅行尾CRLF/LF", conclusion)
+        self.assertIn("验收阶段", conclusion)
+        self.assertNotIn(secret_tok, conclusion)
+
+        retry_payload = mcp_bridge.McpLeaseManager._retry_in_place_response(
+            submit_attempt=1,
+            max_submit_attempts=3,
+            reason_code="headless_write_scope_mismatch",
+            conclusion=conclusion,
+            out_of_scope_paths=scope_res.out_of_scope_paths,
+            scope_mismatch_details=sanitized,
+            worktree_path="D:/fake/wt",
+        )
+        self.assertEqual(retry_payload["scopeMismatchDetails"], sanitized)
+
+        settled_payload = mcp_bridge.McpLeaseManager._settled_failure_response(
+            submit_attempt=3,
+            max_submit_attempts=3,
+            reason_code="headless_write_scope_mismatch",
+            conclusion=conclusion,
+            out_of_scope_paths=scope_res.out_of_scope_paths,
+            scope_mismatch_details=sanitized,
+        )
+        self.assertEqual(settled_payload["scopeMismatchDetails"], sanitized)
+
 
 if __name__ == "__main__":
     unittest.main()

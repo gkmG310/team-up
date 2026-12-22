@@ -98,7 +98,7 @@
 - [ ] **`v0.8.4`（发布候选 · 待审合入）**（`release/v0.8.4`，私有 HTTPS + 移动端 PWA + 飞书长连接机器人 + 现网防漏单与稳健性加固）
   - **Tailscale Serve 私有 HTTPS 与移动端 PWA**：纯私有 `tailscale serve` HTTPS + 非回环配对 PIN / `HttpOnly` Cookie / Origin 门禁，配套移动端底部 4 Tab PWA（`/api/*` 严禁缓存）与飞书自建应用出站 WebSocket 长连接推卡及双向指令。
   - **评审会、预检与写域诊断加固**：评审会单审超时降级与角色冷却熔断、`geminiweb` 派单前预检（脱敏/`git` 镜像检查）与可选 Python+Git 隔离验测镜像、`headless_write_scope_mismatch` 结构化归因（含行尾变更与 worker/verify 阶段区分）。
-  - **防漏单一步等待与终态主动通知**：支持 `teamup dispatch --wait` 一步派单并同步等待终态，以及守护进程终态主动通知回调（SSRF 加固 Webhook / 飞书与本地桥接）。
+  - **防漏单一步等待与终态主动通知**：支持 `teamup dispatch --wait` 一步派单并默认同步等待至 `collect_ready`（可配 `--wait-until terminal` 等待终态），以及按数据库默认配置与任务级 CLI 参数（`--notify-url` / `--notify-bridge-alias`）触发的守护进程终态主动通知回调（SSRF 加固 Webhook / 飞书与本地桥接）。
 
 ---
 

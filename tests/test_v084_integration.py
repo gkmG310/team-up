@@ -1,6 +1,7 @@
 """End-to-end integration tests for Team Up v0.8.4 (remote access, PWA, Feishu bot, reloader)."""
 from __future__ import annotations
 
+from dataclasses import replace
 import http.client
 import json
 from pathlib import Path
@@ -8,12 +9,13 @@ import sys
 import tempfile
 import threading
 import unittest
+from urllib.parse import urlsplit
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
-from teamupd.feishu_bot import FeishuBotConfig, FeishuBotService
+from teamupd.feishu_bot import FeishuBotConfig, create_feishu_bot_service
 from teamupd.quota_bridge import NoopQuotaProvider, QuotaAndModelBridge
 from teamupd.reloader import REQUIRED_SNAPSHOT_FILES, _STAGING_IMPORT_MODULES
 from teamupd.runtime import LocalWorktreeRuntime
@@ -29,8 +31,11 @@ class _FakeFeishuTransport:
         self.started = False
         self.stopped = False
 
-    def start(self, on_message=None, on_card_action=None) -> None:
+    def start(self, *, on_message, on_card_action) -> tuple[bool, str]:
+        self.on_message = on_message
+        self.on_card_action = on_card_action
         self.started = True
+        return True, "started"
 
     def stop(self) -> None:
         self.stopped = True
@@ -55,16 +60,18 @@ class TestV084Integration(unittest.TestCase):
         self.scheduler = DispatchScheduler(self.store, self.runtime, self.data_root, clis={})
         self.quota_bridge = QuotaAndModelBridge(provider=NoopQuotaProvider())
         self.fake_transport = _FakeFeishuTransport()
-        self.feishu_cfg = FeishuBotConfig.from_mapping({
+        FeishuBotConfig.from_mapping({
             "enabled": True,
             "appId": "cli_test_app_id",
             "appSecret": "super_secret_feishu_value_123456",
             "allowedOpenIds": ["ou_owner_1"],
             "allowedChatIds": ["oc_owner_1"],
             "baseUrl": "https://demo.tail000000.ts.net",
-        })
-        self.feishu_bot = FeishuBotService(config=self.feishu_cfg, transport=self.fake_transport)
-        self.feishu_bot.start()
+        }, env={}).save(self.data_root)
+        self.feishu_bot = create_feishu_bot_service(
+            data_root=self.data_root, store=self.store, scheduler=self.scheduler,
+            runtime=self.runtime, transport=self.fake_transport,
+        )
         self.app = TeamUpApp(
             store=self.store,
             runtime=self.runtime,
@@ -79,6 +86,8 @@ class TestV084Integration(unittest.TestCase):
             feishu_bot=self.feishu_bot,
         )
         self.httpd = TeamUpHTTPServer(("127.0.0.1", 0), self.app)
+        if self.feishu_bot.config.enabled:
+            self.assertTrue(self.feishu_bot.start()[0])
         self.port = int(self.httpd.server_address[1])
         self.app.port = self.port
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -267,6 +276,130 @@ class TestV084Integration(unittest.TestCase):
         card_blob = json.dumps(self.fake_transport.cards[0], ensure_ascii=False)
         self.assertNotIn("sk-secret1234567890abcd", card_blob)
         self.assertNotIn("abcdef123456", card_blob)
+
+    def test_feishu_production_assembly_dispatch_approval_and_terminal_events(self) -> None:
+        project = self.store.create_project(name="Feishu", workspace_path=str(self.root / "repo"))
+        project_id = project["project_id"]
+        identity = {"open_id": "ou_owner_1", "chat_id": "oc_owner_1"}
+
+        def command(text: str, **overrides) -> dict:
+            return self.fake_transport.on_message({**identity, "text": text, **overrides})
+
+        def strict_run(title: str) -> dict:
+            return self.store.create_run(
+                project_id=project_id, title=title, approval_mode="strict",
+                cards=[{"cardId": "c1", "title": title, "paths": [f"{title}.py"],
+                        "eligibleRoles": ["opencode"], "maxAttempts": 1}],
+            )
+
+        def latest_card(label: str, task_ref: str) -> list[dict]:
+            card = self.fake_transport.cards[-1]["card"]
+            self.assertIn(f"[{label}] {task_ref}", card["header"]["title"]["content"])
+            return card["elements"][-1]["actions"]
+
+        def finish(ref: str, *, passed: bool) -> None:
+            job = self.store.claim_next_dispatch(available_roles={"opencode"})
+            self.assertIsNotNone(job)
+            self.assertEqual(job["taskRef"], ref)
+            self.store.finish_dispatch(job["dispatchId"], passed=passed, summary="完成",
+                                       commit_sha="b" * 40 if passed else "")
+            self.assertEqual(self.store.get_run_detail(ref)["status"], "ready_to_accept" if passed else "failed")
+
+        ready = strict_run("ready")
+        ready_ref = ready["taskRef"]
+        approval, rejection, link = latest_card("待批准", ready_ref)
+        self.assertEqual(approval["value"]["targetId"], ready["startRequestId"])
+        self.assertEqual(rejection["value"]["targetId"], ready["startRequestId"])
+        self.assertEqual(self.fake_transport.cards[-1]["target_id"], identity["chat_id"])
+
+        # Use the card's exact request target against a real loopback workbench server.
+        url = urlsplit(link["url"])
+        self.assertEqual((url.scheme, url.hostname), ("https", "demo.tail000000.ts.net"))
+        http_status, _, headers = self._req("GET", f"{url.path}?{url.query}")
+        self.assertEqual(http_status, 200)
+        self.assertIn("text/html", headers["content-type"])
+
+        self.assertIsNone(self.store.claim_next_dispatch(available_roles={"opencode"}))
+        denied = self.fake_transport.on_card_action({**identity, **approval["value"], "open_id": "ou_stranger"})
+        self.assertEqual(denied["reason"], "unauthorized")
+        self.scheduler._wake.clear()
+        approve_click = {**identity, **approval["value"]}
+        stale_click = {**approve_click, "targetId": "req-stale", "actionId": "act-stale"}
+        self.assertIn("不匹配", self.fake_transport.on_card_action(stale_click)["reply"])
+        self.assertEqual(self.store.get_run_detail(ready_ref)["status"], "pending_approval")
+        self.assertTrue(self.fake_transport.on_card_action(approve_click)["ok"])
+        self.assertTrue(self.scheduler._wake.is_set())
+        self.assertTrue(self.fake_transport.on_card_action(approve_click)["deduplicated"])
+        self.assertFalse(self.fake_transport.on_card_action({**identity, **rejection["value"]})["ok"])
+        self.assertEqual(self.store.get_run_detail(ready_ref)["status"], "running")
+        finish(ready_ref, passed=True)
+        self.assertEqual(len(latest_card("待验收", ready_ref)), 1)
+
+        failed = strict_run("failed")
+        failed_ref = failed["taskRef"]
+        latest_card("待批准", failed_ref)
+        status = command("/status")["reply"]
+        self.assertIn("运行中 0 · 待批准 1 · 待验收 1", status)
+        tasks = command("/tasks")["reply"]
+        self.assertIn(f"{failed_ref} · 待批准 · failed", tasks)
+        self.assertIn(f"{ready_ref} · 待验收 · ready", tasks)
+        self.assertFalse(command(f"/approve {ready_ref}")["ok"])
+        self.assertIn("未找到", command("/approve req-missing")["reply"])
+        self.assertTrue(command(f"/approve {failed['startRequestId']}")["ok"])
+        self.assertFalse(command(f"/approve {failed_ref}")["ok"])
+        self.assertIn("运行中 1 · 待批准 0 · 待验收 1", command("/status", event_id="msg-status-2")["reply"])
+        finish(failed_ref, passed=False)
+        self.assertEqual(len(latest_card("任务失败", failed_ref)), 1)
+
+        events, _, _, _ = self.store.list_events_page(project_id=project_id)
+        failed_event = next(ev for ev in events if ev["taskId"] == failed_ref and ev["meta"].get("status") == "failed")
+        self.assertTrue(self.feishu_bot.handle_teamup_event(failed_event)["deduplicated"])
+        count = len(self.fake_transport.cards)
+        self.store.retry_card(failed_ref, card_id="c1")
+        finish(failed_ref, passed=False)
+        self.assertEqual(len(self.fake_transport.cards), count + 1)
+        latest_card("任务失败", failed_ref)
+
+        for task_ref in (ready_ref, failed_ref):
+            before = len(self.fake_transport.cards)
+            self.store.save_run_review_result(task_ref, {"blocksRelease": True, "summary": "发现阻断"})
+            self.assertEqual(len(self.fake_transport.cards), before + 1)
+            self.assertEqual(len(latest_card("审查阻断", task_ref)), 1)
+
+        self.assertFalse(command("/dispatch missing-project demo")["ok"])
+        dispatch_project = self.store.create_project(name="Dispatch", workspace_path=str(self.root / "dispatch"))
+        dispatch_cmd = f"/dispatch {dispatch_project['project_id']} 操作说明"
+        self.store.set_setting("approval_policy", "strict")
+        self.scheduler._wake.clear()
+        dispatched = command(dispatch_cmd, event_id="msg-dispatch-1")
+        self.assertTrue(dispatched["ok"], dispatched)
+        self.assertTrue(self.scheduler._wake.is_set())
+        dispatched_ref = dispatched["reply"].split()[-1]
+        self.assertEqual(self.store.get_run_detail(dispatched_ref)["status"], "pending_approval")
+        _, reject_button, _ = latest_card("待批准", dispatched_ref)
+        self.assertTrue(self.fake_transport.on_card_action({**identity, **reject_button["value"]})["ok"])
+        self.assertEqual(self.store.get_run_detail(dispatched_ref)["status"], "cancelled")
+        self.assertTrue(command(dispatch_cmd, event_id="msg-dispatch-1")["deduplicated"])
+        reject_ref = strict_run("reject")["taskRef"]
+        self.assertTrue(command(f"/reject {reject_ref}")["ok"])
+        self.assertFalse(command(f"/reject {reject_ref}", event_id="msg-reject-2")["ok"])
+        self.assertEqual(self.store.get_run_detail(reject_ref)["status"], "cancelled")
+
+        self.feishu_bot.stop()
+        count = len(self.fake_transport.cards)
+        strict_run("stopped")
+        self.assertEqual(len(self.fake_transport.cards), count)
+
+        for enabled in (True, False):
+            transport = _FakeFeishuTransport()
+            bot = create_feishu_bot_service(
+                data_root=self.data_root, store=self.store, scheduler=self.scheduler, runtime=self.runtime,
+                config=replace(self.feishu_bot.config, enabled=enabled), transport=transport,
+            )
+            self.app.feishu_bot = bot
+            strict_run(f"inactive-{enabled}")
+            self.assertFalse(transport.started)
+            self.assertEqual(transport.cards, [])
 
     def test_reloader_declares_v084_snapshot_files(self) -> None:
         for rel in (

@@ -1010,7 +1010,8 @@ def wait_task(args, wb):
                 terminal = None
             approved = (
                 bool(re.fullmatch(r"TASK-[0-9A-F]{8}", pref))
-                and start not in ("pending", "pending_approval", "queued")
+                and start not in ("pending", "pending_approval", "queued", "cancelled", "failed")
+                and terminal not in ("cancelled", "failed")
                 and (start == "committed" or args.task.startswith("TASK-"))
             )
             collect_ready = task.get("collectReady") is True
@@ -1019,8 +1020,6 @@ def wait_task(args, wb):
                 return output(True, terminal)
             if terminal in _DRAFT_FAILURES:
                 return output(False, terminal, code="draft_" + terminal)
-            if args.until == "approved" and (approved or start == "queued"):
-                return output(True, "queued" if start == "queued" else "approved")
             if terminal == "cancelled":
                 return output(False, terminal, code="task_cancelled")
             if terminal == "failed":
@@ -1028,6 +1027,8 @@ def wait_task(args, wb):
                 if code not in ("all_cards_failed", "pool_partial_disallowed", "all_workers_blocked"):
                     code = "pool_failed"
                 return output(False, terminal, code=code)
+            if args.until == "approved" and (approved or start == "queued"):
+                return output(True, "queued" if start == "queued" else "approved")
             if args.until == "accepted" and terminal == "accepted":
                 return output(True, "accepted")
             if args.until == "collect_ready" and (collect_ready or terminal == "accepted"):
@@ -1411,7 +1412,7 @@ def run(args, wb):
                     "idempotencyKey": key, **exc.details}
         if getattr(args, "wait", False) and dispatch_out.get("ok") is True:
             _write_json_line(dispatch_out, wb)
-            if dispatch_out.get("state") in ("pending", "pending_approval"):
+            if dispatch_out.get("state") in ("pending", "pending_approval", "cancelled"):
                 target = dispatch_out.get("requestId") or dispatch_out.get("taskRef")
             else:
                 target = dispatch_out.get("taskRef") or dispatch_out.get("requestId")

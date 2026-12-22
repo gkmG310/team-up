@@ -2790,11 +2790,29 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             preflight_warnings: list[Any] = []
             preflight_blockers: list[Any] = []
             hard_preflight_blockers: list[Any] = []
+            from . import docker_verify as _docker_verify_mod
             from . import mcp_bridge as _mcp_bridge_mod
             preflight_fn = getattr(_mcp_bridge_mod, "preflight_remote_card", None)
             if callable(preflight_fn) and proj.get("workspace_path"):
                 ws_repo_path = Path(proj["workspace_path"])
                 if ws_repo_path.is_dir():
+                    is_code_artifact = requires_git_workspace(cli_artifact_type)
+                    shared_verify_checker = getattr(
+                        getattr(self.app, "mcp_bridge", None),
+                        "_check_isolated_verify_ready",
+                        None,
+                    )
+                    if not callable(shared_verify_checker):
+                        shared_verify_checker = getattr(
+                            getattr(self.app, "mcp_leases", None),
+                            "_check_isolated_verify_ready",
+                            None,
+                        )
+                    fallback_verify_checker = getattr(
+                        _docker_verify_mod,
+                        "probe_docker_verify_for_commands",
+                        None,
+                    )
                     for c_item in norm:
                         c_roles = [
                             str(r).strip().lower()
@@ -2805,12 +2823,18 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                             continue
                         raw_paths = list(c_item.get("paths") or [])
                         raw_verify_cmds = list(c_item.get("verifyCommands") or [])
+                        eff_verify_checker = None
+                        if is_code_artifact and raw_verify_cmds:
+                            if callable(shared_verify_checker):
+                                eff_verify_checker = shared_verify_checker
+                            elif callable(fallback_verify_checker):
+                                eff_verify_checker = fallback_verify_checker
                         pf_res = preflight_fn(
                             ws_repo_path,
                             role="geminiweb",
                             paths=raw_paths,
                             verify_commands=raw_verify_cmds,
-                            verify_checker=None,
+                            verify_checker=eff_verify_checker,
                         )
                         if not isinstance(pf_res, dict):
                             continue
@@ -2821,15 +2845,24 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                         if isinstance(c_blocks, list):
                             preflight_blockers.extend(c_blocks)
                             if set(c_roles) == {"geminiweb"}:
+                                hard_codes = {
+                                    "ambiguous_redaction_denied",
+                                    "sensitive_path_denied",
+                                    "symlink_path_denied",
+                                    "binary_file_denied",
+                                    "file_too_large",
+                                }
+                                if is_code_artifact:
+                                    hard_codes.update((
+                                        "git_verify_image_unavailable",
+                                        "verify_image_unavailable",
+                                        "docker_verify_unavailable",
+                                        "invalid_verify_image",
+                                        "isolated_verify_unavailable",
+                                    ))
                                 for b_item in c_blocks:
                                     b_code = b_item.get("code") if isinstance(b_item, dict) else str(b_item or "")
-                                    if b_code in (
-                                        "ambiguous_redaction_denied",
-                                        "sensitive_path_denied",
-                                        "symlink_path_denied",
-                                        "binary_file_denied",
-                                        "file_too_large",
-                                    ):
+                                    if b_code in hard_codes:
                                         hard_preflight_blockers.append(b_item)
 
             dispatch_warnings = _detect_readonly_code_mismatch_warnings(cli_artifact_type, title, scope, norm)
@@ -2885,11 +2918,18 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 notify_config=notify_cfg,
             )
             self.app.scheduler.wake()
+            detail_status = str(detail.get("status") or "").strip().lower()
+            if detail_status == "pending_approval":
+                dispatch_state = "pending_approval"
+            elif detail_status in ("cancelled", "failed", "accepted"):
+                dispatch_state = detail_status
+            else:
+                dispatch_state = "committed"
             committed_payload: dict[str, Any] = {
                 "ok": True,
                 "requestId": detail["startRequestId"],
                 "taskRef": detail["taskRef"],
-                "state": "pending_approval" if detail["status"] == "pending_approval" else "committed",
+                "state": dispatch_state,
             }
             if dispatch_warnings:
                 committed_payload["warnings"] = dispatch_warnings
@@ -2897,7 +2937,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 committed_payload["preflightWarnings"] = preflight_warnings
             if preflight_blockers:
                 committed_payload["preflightBlockers"] = preflight_blockers
-            self._send_json(committed_payload, status=202 if detail["status"] == "pending_approval" else 200, close=is_cli)
+            self._send_json(committed_payload, status=202 if detail_status == "pending_approval" else 200, close=is_cli)
             return
 
         if path == "/api/lead/discuss":

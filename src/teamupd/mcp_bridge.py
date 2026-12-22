@@ -46,6 +46,8 @@ from .runtime import (
     _has_link_or_reparse_in_tree,
     _path_within_allowed,
     _strip_dot_slash,
+    classify_out_of_scope_path,
+    format_scope_mismatch_summary,
 )
 from .store import StoreError
 
@@ -3315,16 +3317,60 @@ class McpLeaseManager:
     # ── Submit (Option A in-place hot self-repair) ───────────────────────────
 
     @staticmethod
-    def _scope_conclusion(scope_res: Any) -> str:
+    def _sanitize_scope_mismatch_details(raw_details: Any, *, max_items: int = 20) -> list[dict[str, str]]:
+        if not isinstance(raw_details, (list, tuple)):
+            return []
+        cleaned: list[dict[str, str]] = []
+        for det in raw_details[:max(1, int(max_items))]:
+            if not isinstance(det, dict):
+                continue
+            rel = redact_secrets_only(str(det.get("path") or "").strip())
+            if not rel:
+                continue
+            kind = str(det.get("changeKind") or "content_changed").strip() or "content_changed"
+            stage = "verify" if str(det.get("stage") or "").strip().lower() == "verify" else "worker"
+            cleaned.append({
+                "path": rel,
+                "changeKind": kind,
+                "stage": stage,
+            })
+        return cleaned
+
+    @classmethod
+    def _resolve_scope_mismatch_details(
+        cls,
+        scope_res: Any,
+        *,
+        handle: Any = None,
+        default_stage: str = "worker",
+    ) -> list[dict[str, str]]:
+        out_paths = [str(p) for p in (getattr(scope_res, "out_of_scope_paths", None) or []) if str(p).strip()]
+        raw_details = getattr(scope_res, "out_of_scope_details", None) or []
+        if not raw_details and out_paths and handle is not None:
+            wt = getattr(handle, "worktree_dir", None)
+            if wt is not None:
+                eff_base = str(getattr(handle, "effective_base", "") or getattr(handle, "base_commit", "") or "")
+                computed: list[dict[str, Any]] = []
+                for p in out_paths[:20]:
+                    try:
+                        computed.append(
+                            classify_out_of_scope_path(Path(wt), eff_base, p, stage=default_stage)
+                        )
+                    except Exception:
+                        computed.append({"path": p, "changeKind": "content_changed", "stage": default_stage})
+                raw_details = computed
+        return cls._sanitize_scope_mismatch_details(raw_details)
+
+    @staticmethod
+    def _scope_conclusion(scope_res: Any, out_of_scope_details: list[dict[str, str]] | None = None) -> str:
         out_paths = [str(p) for p in (getattr(scope_res, "out_of_scope_paths", None) or [])]
         reason_code = str(getattr(scope_res, "reason_code", "") or "headless_write_scope_mismatch")
+        details = out_of_scope_details if out_of_scope_details is not None else (getattr(scope_res, "out_of_scope_details", None) or [])
         if out_paths:
-            shown = ", ".join(out_paths[:10])
-            if len(out_paths) > 10:
-                shown += f" (+{len(out_paths) - 10})"
+            summary = format_scope_mismatch_summary(out_paths, details)
             return extract_first_line_conclusion(
-                f"改动超出批准路径（越界文件：{shown}）；请撤回越界改动并在批准 paths 内重新提交",
-                max_chars=240,
+                f"改动超出批准路径（{summary}）；请撤回越界改动并在批准 paths 内重新提交",
+                max_chars=300,
             )
         if reason_code == "headless_no_project_changes":
             return "未检测到有效代码改动；请在批准路径内完成修改后重新提交"
@@ -3357,6 +3403,7 @@ class McpLeaseManager:
         reason_code: str,
         conclusion: str,
         out_of_scope_paths: list[str] | None = None,
+        scope_mismatch_details: list[dict[str, str]] | None = None,
         verify_failure: dict[str, Any] | None = None,
         worktree_path: str = "",
     ) -> dict[str, Any]:
@@ -3373,6 +3420,8 @@ class McpLeaseManager:
             "outOfScopePaths": list(out_of_scope_paths or []),
             "worktreePath": str(worktree_path or ""),
         }
+        if scope_mismatch_details:
+            payload["scopeMismatchDetails"] = list(scope_mismatch_details)
         if verify_failure is not None:
             payload["verifyFailure"] = verify_failure
         return payload
@@ -3385,6 +3434,7 @@ class McpLeaseManager:
         reason_code: str,
         conclusion: str,
         out_of_scope_paths: list[str] | None = None,
+        scope_mismatch_details: list[dict[str, str]] | None = None,
         verify_failure: dict[str, Any] | None = None,
         settled: bool = True,
     ) -> dict[str, Any]:
@@ -3400,6 +3450,8 @@ class McpLeaseManager:
             "conclusion": str(conclusion or "")[:300],
             "outOfScopePaths": list(out_of_scope_paths or []),
         }
+        if scope_mismatch_details:
+            payload["scopeMismatchDetails"] = list(scope_mismatch_details)
         if not settled:
             payload["settlementPending"] = True
         if verify_failure is not None:
@@ -4071,7 +4123,8 @@ class McpLeaseManager:
             if replay_verify is None and not getattr(scope_res, "ok", False):
                 scope_rc = str(getattr(scope_res, "reason_code", "") or "headless_write_scope_mismatch")
                 out_of_scope = [str(p) for p in (getattr(scope_res, "out_of_scope_paths", None) or [])]
-                conclusion = self._scope_conclusion(scope_res)
+                out_details = self._resolve_scope_mismatch_details(scope_res, handle=handle, default_stage="worker")
+                conclusion = self._scope_conclusion(scope_res, out_details)
                 if attempt_no < max_attempts:
                     self._record_retry_attempt_usage(lease, None if usage_snapshot is _UNSET else usage_snapshot)
                     self._mark_status(lease, "running")
@@ -4091,6 +4144,7 @@ class McpLeaseManager:
                         reason_code=scope_rc,
                         conclusion=conclusion,
                         out_of_scope_paths=out_of_scope,
+                        scope_mismatch_details=out_details,
                         worktree_path=worktree_path,
                     )
                 settled_fail = self._settle_failure(
@@ -4106,6 +4160,7 @@ class McpLeaseManager:
                     reason_code=scope_rc,
                     conclusion=conclusion,
                     out_of_scope_paths=out_of_scope,
+                    scope_mismatch_details=out_details,
                     settled=settled_fail is not None,
                 )
 
@@ -4704,10 +4759,11 @@ class McpLeaseManager:
                 return _reject_content_drift()
             commit_rc = commit_rc_raw or "headless_write_scope_mismatch"
             out_of_scope = [str(p) for p in (getattr(commit_res, "out_of_scope_paths", None) or [])]
+            out_details = self._resolve_scope_mismatch_details(commit_res, handle=handle, default_stage="verify")
             if commit_rc == "mcp_verify_mount_restore_failed":
                 conclusion = "提交校验失败后无法恢复隔离工作树挂载，已冻结现场"
             else:
-                conclusion = self._scope_conclusion(commit_res)
+                conclusion = self._scope_conclusion(commit_res, out_details)
             settled_fail = self._settle_failure(
                 lease,
                 reason_code=commit_rc,
@@ -4722,6 +4778,7 @@ class McpLeaseManager:
                 reason_code=commit_rc,
                 conclusion=conclusion,
                 out_of_scope_paths=out_of_scope,
+                scope_mismatch_details=out_details,
                 settled=settled_fail is not None,
             )
         commit_record: dict[str, Any] = {

@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -14,6 +17,8 @@ MOBILE_CSS_PATH = VENDOR / "mobile.css"
 INDEX_HTML_PATH = VENDOR / "index.html"
 WORKBENCH_JS_PATH = VENDOR / "workbench.js"
 DOCS_PATH = REPO / "docs" / "REMOTE-MOBILE-FEISHU.md"
+SKILL_PATH = REPO / "SKILL.md"
+ROADMAP_PATH = REPO / "docs" / "ROADMAP.md"
 
 
 def _check_balanced_js_delimiters(source: str) -> None:
@@ -236,6 +241,348 @@ class TestV084MobilePwa(unittest.TestCase):
         # 5) docs include card.action.trigger callback subscription matching feishu_bot.py.
         doc = DOCS_PATH.read_text(encoding="utf-8")
         self.assertIn("card.action.trigger", doc)
+
+    def test_v084_mobile_tabs_delayed_401_pin_lockout_and_boot_gate_behavior(self) -> None:
+        js = WORKBENCH_JS_PATH.read_text(encoding="utf-8")
+        helper = js[js.index("function initMobilePwaAndRemoteAuth()") :]
+        helper = helper[: helper.index("\n  initMobilePwaAndRemoteAuth();")]
+
+        # Pure-Python structural assertions (always run, including in Python-only containers):
+        # 1) P1-4: setMobileTab uses setDrawer(..., { keepOpen: true }) and setDrawer("") without click-toggle.
+        tab_block = helper[helper.index("const setMobileTab =") : helper.index("if (workbenchRoot && !workbenchRoot.getAttribute")]
+        self.assertIn('setDrawer("approvals", { keepOpen: true })', tab_block)
+        self.assertIn('setDrawer("ops", { keepOpen: true })', tab_block)
+        self.assertIn('setDrawer("")', tab_block)
+        self.assertNotIn("approvalsBtn.click()", tab_block)
+        self.assertNotIn("opsBtn.click()", tab_block)
+
+        # 2) P1-5: fetch patch captures reqEpoch & reqWasAuthed before request and guards 401 overlay.
+        fetch_block = helper[helper.index("window.__teamupRemoteAuthFetchPatched") : helper.index("if (authForm)")]
+        self.assertIn("const reqEpoch = remoteAuthEpoch;", fetch_block)
+        self.assertIn("const reqWasAuthed = remoteAuthenticated;", fetch_block)
+        self.assertIn("reqEpoch === remoteAuthEpoch && (!remoteAuthenticated || reqWasAuthed)", fetch_block)
+
+        # 3) P2-2(a): PIN lockout timestamp preserves lockout error message against 401/status refreshes.
+        self.assertIn("let pinLockoutUntilMs = 0;", helper)
+        self.assertIn("pinLockoutUntilMs = Date.now() + lockSec * 1000;", helper)
+        self.assertIn("const lockoutActive = pinLockoutUntilMs > Date.now()", helper)
+
+        # 4) P2-2(b) + P2-1: boot gates protected polling behind checkRemoteAuthStatus and restores ?task=TASK-...
+        self.assertIn("void checkRemoteAuthStatus().then((authState) => {", helper)
+        self.assertIn("startProtectedBootSync();", helper)
+        self.assertIn("new URLSearchParams(search)", helper)
+        self.assertIn("trySelectDeepLinkTask()", helper)
+        boot_tail = js[js.index("\n  initMobilePwaAndRemoteAuth();") :]
+        self.assertNotIn("loadProjects()", boot_tail)
+        self.assertNotIn("connectEventStream()", boot_tail)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        harness = r"""
+const helperSrc = process.env.HELPER_SRC;
+function makeEl(id, attrs = {}) {
+  const listeners = new Map();
+  const classes = new Set();
+  const el = {
+    id,
+    hidden: true,
+    disabled: false,
+    value: "",
+    textContent: "",
+    attrs: { ...attrs },
+    children: [],
+    classList: {
+      toggle(cls, force) {
+        const next = force === undefined ? !classes.has(cls) : Boolean(force);
+        if (next) classes.add(cls); else classes.delete(cls);
+        return next;
+      },
+      contains(cls) { return classes.has(cls); },
+    },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    async dispatch(type, ev = {}) {
+      const fns = listeners.get(type) || [];
+      for (const fn of fns) { await fn(ev); }
+    },
+    closest(sel) {
+      if (sel === "[data-mobile-tab]" && this.getAttribute("data-mobile-tab")) return this;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "[data-mobile-tab]") return this.children;
+      return [];
+    },
+    focus() {},
+  };
+  return el;
+}
+
+function makeResp(status, bodyObj) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    clone() { return makeResp(status, bodyObj); },
+    async json() { return bodyObj; },
+  };
+}
+
+async function runScenario() {
+  const workbenchRoot = makeEl("teamup-workbench");
+  const mobileNav = makeEl("mobile-bottom-nav");
+  const tabBtns = {};
+  for (const name of ["chat", "board", "approvals", "ops"]) {
+    const b = makeEl("tab-" + name, { "data-mobile-tab": name });
+    tabBtns[name] = b;
+    mobileNav.children.push(b);
+  }
+  const overlay = makeEl("remote-auth-overlay");
+  const authForm = makeEl("remote-auth-form");
+  const pinInput = makeEl("remote-auth-pin");
+  const authErr = makeEl("remote-auth-error");
+  const authSubmit = makeEl("remote-auth-submit");
+  const logoutBtn = makeEl("remote-auth-logout-btn");
+  const approvalsDrawer = makeEl("approvals-drawer");
+  const opsDrawer = makeEl("ops-drawer");
+
+  const byId = new Map([
+    ["teamup-workbench", workbenchRoot],
+    ["mobile-bottom-nav", mobileNav],
+    ["remote-auth-overlay", overlay],
+    ["remote-auth-form", authForm],
+    ["remote-auth-pin", pinInput],
+    ["remote-auth-error", authErr],
+    ["remote-auth-submit", authSubmit],
+    ["remote-auth-logout-btn", logoutBtn],
+    ["approvals-drawer", approvalsDrawer],
+    ["ops-drawer", opsDrawer],
+  ]);
+
+  let activeDrawer = "";
+  function setDrawer(next, opts = {}) {
+    activeDrawer = next === activeDrawer && !opts.keepOpen ? "" : next;
+    approvalsDrawer.hidden = activeDrawer !== "approvals";
+    opsDrawer.hidden = activeDrawer !== "ops";
+  }
+
+  let snapshotPollTimer = null;
+  let remoteSessionActive = false;
+  let remoteSessionAuthenticated = true;
+  let eventSource = null;
+  let activeProjectId = "proj-default";
+  const projects = [
+    { id: "proj-1", tasks: [{ id: "live:TASK-12345678", taskRef: "TASK-12345678", projectId: "proj-1" }] },
+  ];
+  const calls = {
+    loadProjects: 0,
+    connectEventStream: 0,
+    refreshQuotasApi: 0,
+    loadHostsCatalog: 0,
+    loadOpsStatus: 0,
+    loadModelsCatalog: 0,
+    loadHostModes: 0,
+    loadPendingDrafts: 0,
+    refreshStageCacheMeter: 0,
+    selected: [],
+  };
+
+  function findTaskByRef(ref) {
+    for (const p of projects) {
+      const hit = p.tasks.find((t) => t.taskRef === ref);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  function selectTask(projectId, taskId) { calls.selected.push([projectId, taskId]); }
+  function loadProjects() { calls.loadProjects += 1; return Promise.resolve(true); }
+  function connectEventStream() { calls.connectEventStream += 1; }
+  function refreshQuotasApi() { calls.refreshQuotasApi += 1; return Promise.resolve(); }
+  function loadHostsCatalog() { calls.loadHostsCatalog += 1; return Promise.resolve(); }
+  function loadOpsStatus() { calls.loadOpsStatus += 1; return Promise.resolve(); }
+  function loadModelsCatalog() { calls.loadModelsCatalog += 1; return Promise.resolve(); }
+  function loadHostModes() { calls.loadHostModes += 1; return Promise.resolve(); }
+  function loadPendingDrafts() { calls.loadPendingDrafts += 1; return Promise.resolve(); }
+  function refreshStageCacheMeter() { calls.refreshStageCacheMeter += 1; return Promise.resolve(); }
+  function stopEventTimers() {}
+  function poll() {}
+
+  let resolveDelayed401 = null;
+  let pairBehavior = "lockout";
+  let nextOps401 = false;
+
+  const window = {
+    location: { hostname: "demo.tail000000.ts.net", protocol: "https:", search: "?task=TASK-12345678" },
+    setTimeout() { return 1; },
+    clearTimeout() {},
+    async fetch(url) {
+      if (url === "/api/auth/status") {
+        return makeResp(200, { remote: true, authenticated: false });
+      }
+      if (url === "/api/delayed-prepair") {
+        return await new Promise((resolve) => { resolveDelayed401 = resolve; });
+      }
+      if (url === "/api/auth/pair") {
+        if (pairBehavior === "lockout") {
+          return makeResp(429, { code: "pin_locked_out", retryAfter: 300 });
+        }
+        return makeResp(200, { ok: true });
+      }
+      if (url === "/api/post-pair-401" && nextOps401) {
+        return makeResp(401, { code: "remote_auth_required" });
+      }
+      if (url === "/api/bg-401") {
+        return makeResp(401, { code: "remote_auth_required" });
+      }
+      return makeResp(200, { ok: true });
+    },
+  };
+  const document = { getElementById(id) { return byId.get(id) || null; } };
+  const navigator = {};
+
+  const fn = new Function(
+    "window", "document", "navigator", "setDrawer",
+    "loadProjects", "connectEventStream", "refreshQuotasApi", "loadHostsCatalog",
+    "loadOpsStatus", "loadModelsCatalog", "loadHostModes", "loadPendingDrafts",
+    "refreshStageCacheMeter", "stopEventTimers", "poll",
+    "projects", "activeProjectId", "findTaskByRef", "selectTask",
+    "getState", "setState",
+    `
+      let snapshotPollTimer = null;
+      let remoteSessionActive = false;
+      let remoteSessionAuthenticated = true;
+      let eventSource = null;
+      ${helperSrc}
+      initMobilePwaAndRemoteAuth();
+      return {
+        getDrawer: () => getState(),
+      };
+    `
+  );
+  fn(
+    window, document, navigator, setDrawer,
+    loadProjects, connectEventStream, refreshQuotasApi, loadHostsCatalog,
+    loadOpsStatus, loadModelsCatalog, loadHostModes, loadPendingDrafts,
+    refreshStageCacheMeter, stopEventTimers, poll,
+    projects, activeProjectId, findTaskByRef, selectTask,
+    () => activeDrawer, () => {}
+  );
+
+  // Flush microtasks for initial checkRemoteAuthStatus()
+  await new Promise((r) => setTimeout(r, 10));
+
+  // 1) Boot auth gate: remote unauthenticated must NOT start protected polling
+  if (calls.loadProjects !== 0 || calls.connectEventStream !== 0 || calls.refreshQuotasApi !== 0 || calls.loadOpsStatus !== 0) {
+    throw new Error("Protected polling started while unauthenticated: " + JSON.stringify(calls));
+  }
+  if (overlay.hidden !== false) {
+    throw new Error("Auth overlay should be visible when remote unauthenticated");
+  }
+
+  // 2) Mobile 4-Tab transitions: approvals -> chat -> board -> ops -> ops
+  await mobileNav.dispatch("click", { target: tabBtns.approvals });
+  if (activeDrawer !== "approvals" || approvalsDrawer.hidden !== false) throw new Error("approvals tab failed");
+  await mobileNav.dispatch("click", { target: tabBtns.chat });
+  if (activeDrawer !== "" || approvalsDrawer.hidden !== true || workbenchRoot.getAttribute("data-mobile-tab") !== "chat") {
+    throw new Error("chat tab did not close approvals drawer");
+  }
+  await mobileNav.dispatch("click", { target: tabBtns.board });
+  if (activeDrawer !== "" || approvalsDrawer.hidden !== true || workbenchRoot.getAttribute("data-mobile-tab") !== "board") {
+    throw new Error("board tab did not keep drawers closed");
+  }
+  await mobileNav.dispatch("click", { target: tabBtns.ops });
+  if (activeDrawer !== "ops" || opsDrawer.hidden !== false) throw new Error("ops tab failed");
+  await mobileNav.dispatch("click", { target: tabBtns.ops });
+  if (activeDrawer !== "ops" || opsDrawer.hidden !== false) throw new Error("second ops tap toggled drawer closed");
+
+  // 3) PIN lockout 429 message preserved against background 401
+  pinInput.value = "000000";
+  await authForm.dispatch("submit", { preventDefault() {} });
+  if (!authErr.textContent.includes("300")) {
+    throw new Error("Expected lockout message with 300s, got: " + authErr.textContent);
+  }
+  await window.fetch("/api/bg-401");
+  if (!authErr.textContent.includes("300")) {
+    throw new Error("Background 401 overwrote lockout message: " + authErr.textContent);
+  }
+
+  // 4) Delayed pre-pair 401 must NOT override newly paired session; post-pair 401 MUST re-lock
+  const delayedPromise = window.fetch("/api/delayed-prepair");
+  pairBehavior = "ok";
+  pinInput.value = "123456";
+  await authForm.dispatch("submit", { preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+
+  if (overlay.hidden !== true || logoutBtn.hidden !== false) {
+    throw new Error("Pair success should hide overlay and show logout button");
+  }
+  if (calls.loadProjects !== 1 || calls.connectEventStream !== 1) {
+    throw new Error("Pair success should start protected sync once: " + JSON.stringify(calls));
+  }
+  if (calls.selected.length !== 1 || calls.selected[0][1] !== "live:TASK-12345678") {
+    throw new Error("Deep link ?task=TASK-12345678 was not selected after pairing: " + JSON.stringify(calls.selected));
+  }
+
+  // Resolve delayed pre-pair 401
+  resolveDelayed401(makeResp(401, { code: "remote_auth_required" }));
+  await delayedPromise;
+  if (overlay.hidden !== true || logoutBtn.hidden !== false) {
+    throw new Error("Delayed pre-pair 401 wrongly re-opened overlay or hid logout button");
+  }
+
+  // Now a current-epoch 401 MUST re-open overlay and hide logout button
+  nextOps401 = true;
+  await window.fetch("/api/post-pair-401");
+  if (overlay.hidden !== false || logoutBtn.hidden !== true) {
+    throw new Error("Current-epoch 401 failed to re-open overlay");
+  }
+
+  console.log("ALL_BEHAVIOR_CHECKS_PASSED");
+}
+
+runScenario().catch((err) => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            env={**os.environ, "HELPER_SRC": helper},
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Node behavioral harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("ALL_BEHAVIOR_CHECKS_PASSED", proc.stdout)
+
+    def test_v084_docs_align_with_8443_and_notify_wait_cli(self) -> None:
+        doc = DOCS_PATH.read_text(encoding="utf-8")
+        self.assertIn("tailscale serve status", doc)
+        self.assertIn("--https=8443", doc)
+        self.assertIn("tailscale serve --https=8443 off", doc)
+        self.assertIn("127.0.0.1:8767", doc)
+        self.assertIn(".ts.net:8443", doc)
+
+        skill = SKILL_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("TEAMUP_NOTIFY_", skill)
+        self.assertIn("--wait-until terminal", skill)
+        self.assertIn("--notify-url", skill)
+        self.assertIn("--notify-bridge-alias", skill)
+
+        roadmap = ROADMAP_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("TEAMUP_NOTIFY_", roadmap)
+        self.assertIn("--wait-until terminal", roadmap)
+        self.assertIn("--notify-url", roadmap)
 
 
 if __name__ == "__main__":

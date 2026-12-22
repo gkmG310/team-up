@@ -251,6 +251,79 @@ _OOS_STAGE_LABELS: dict[str, str] = {
 }
 
 
+def fingerprint_worktree_path(worktree_dir: Path, rel: str) -> str:
+    """Return a lightweight content/status fingerprint for a repo-relative path without following symlinks."""
+    norm_rel = _strip_dot_slash(str(rel or "").replace("\\", "/"))
+    if not norm_rel or ".." in norm_rel.split("/"):
+        return "invalid"
+    fp = Path(worktree_dir) / norm_rel
+    try:
+        st = fp.lstat()
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "error"
+    if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400):
+        try:
+            target = os.readlink(fp)
+        except OSError:
+            target = ""
+        return f"symlink:{target}"
+    if stat.S_ISREG(st.st_mode):
+        if st.st_size <= _MAX_OOS_INSPECT_BYTES:
+            try:
+                digest = hashlib.sha256(fp.read_bytes()).hexdigest()
+                return f"file:{st.st_mode}:{st.st_size}:{digest}"
+            except OSError:
+                pass
+        return f"file:{st.st_mode}:{st.st_size}:{st.st_mtime_ns}"
+    return f"other:{st.st_mode}"
+
+
+def update_stage_tracking_pre_verify(
+    worktree_dir: Path,
+    pre_set: set[str] | frozenset[str],
+    first_seen_stage: dict[str, str],
+    post_verify_fingerprints: dict[str, str],
+) -> set[str]:
+    """Update first-seen stage map before verification and return paths attributable to the worker.
+
+    Paths first introduced during an earlier verification round keep stage ``"verify"``
+    unless their content/status fingerprint changed during the subsequent self-repair turn.
+    """
+    worker_paths: set[str] = set()
+    for rel in pre_set:
+        prior_stage = first_seen_stage.get(rel)
+        if prior_stage is None:
+            first_seen_stage[rel] = "worker"
+            worker_paths.add(rel)
+        elif prior_stage == "verify":
+            cur_fp = fingerprint_worktree_path(worktree_dir, rel)
+            prev_fp = post_verify_fingerprints.get(rel)
+            if prev_fp is not None and cur_fp != prev_fp:
+                first_seen_stage[rel] = "worker"
+                worker_paths.add(rel)
+        else:
+            worker_paths.add(rel)
+    return worker_paths
+
+
+def update_stage_tracking_post_verify(
+    worktree_dir: Path,
+    pre_set: set[str] | frozenset[str],
+    post_set: set[str] | frozenset[str],
+    first_seen_stage: dict[str, str],
+    post_verify_fingerprints: dict[str, str],
+) -> None:
+    """Record verify-introduced paths and refresh fingerprints after verification completes."""
+    for rel in post_set:
+        if rel not in pre_set and rel not in first_seen_stage:
+            first_seen_stage[rel] = "verify"
+            post_verify_fingerprints[rel] = fingerprint_worktree_path(worktree_dir, rel)
+        elif first_seen_stage.get(rel) == "verify":
+            post_verify_fingerprints[rel] = fingerprint_worktree_path(worktree_dir, rel)
+
+
 def is_line_ending_only_diff(base_bytes: bytes, cur_bytes: bytes) -> bool:
     """Return True iff base_bytes and cur_bytes differ only in CRLF/CR/LF line endings."""
     if base_bytes == cur_bytes:

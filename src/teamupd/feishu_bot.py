@@ -10,7 +10,7 @@ Pure-stdlib core with an optional dynamic `lark_oapi` transport adapter (zero ma
 """
 from __future__ import annotations
 
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
@@ -23,8 +23,13 @@ import secrets
 import tempfile
 import threading
 import time
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from urllib.parse import quote, urlsplit
+
+if TYPE_CHECKING:
+    from .runtime import RuntimeAdapter
+    from .scheduler import DispatchScheduler
+    from .store import TeamUpStore
 
 try:
     from trisession.readable_diff import redact_secrets_only as _external_redact_secrets
@@ -40,6 +45,8 @@ __all__ = [
     "sanitize_feishu_text",
     "parse_command",
     "build_event_card",
+    "build_feishu_callbacks",
+    "create_feishu_bot_service",
 ]
 
 SUBSCRIBED_EVENTS: frozenset[str] = frozenset(
@@ -51,6 +58,13 @@ _EVENT_META: dict[str, tuple[str, str]] = {
     "approval_required": ("待批准", "orange"),
     "review_blocked": ("审查阻断", "red"),
     "task_failed": ("任务失败", "red"),
+}
+
+_WORKBENCH_EVENTS = {
+    "pending_approval": "approval_required",
+    "ready_to_accept": "ready_to_accept",
+    "failed": "task_failed",
+    "review_blocked": "review_blocked",
 }
 
 _MAX_DEDUP_ENTRIES = 2048
@@ -554,6 +568,7 @@ class LarkOapiTransport:
             "chat_id": str(getattr(ctx, "open_chat_id", "") or ""),
             "action": str(val_dict.get("action") or ""),
             "target_id": str(val_dict.get("targetId") or ""),
+            "task_ref": str(val_dict.get("taskRef") or ""),
         }
 
 
@@ -583,35 +598,64 @@ def parse_command(raw_text: str) -> dict[str, Any] | None:
     return {"command": "unknown", "raw": cmd}
 
 
-def build_event_card(
-    event: Mapping[str, Any],
-    *,
-    base_url: str = "",
-) -> dict[str, Any]:
+@dataclass(frozen=True)
+class _FeishuEvent:
+    kind: str
+    task_ref: str
+    status: str
+    request_id: str
+    round_key: str
+    title: str
+    conclusion: str
+
+
+def _normalize_event(event: Mapping[str, Any]) -> _FeishuEvent:
+    meta = event.get("meta")
+    sources = (event, meta) if isinstance(meta, Mapping) else (event,)
+
+    def field(*names: str) -> str:
+        for name in names:
+            for source in sources:
+                value = source.get(name)
+                if type(value) in (str, int) and str(value).strip():
+                    return str(value).strip()
+        return ""
+
+    raw_kind = field("kind", "event", "type").lower()
+    status = field("status").lower()
+    kind = raw_kind
+    if raw_kind == "workbench_sync" or (raw_kind == "lead_plan" and status == "pending_approval"):
+        kind = _WORKBENCH_EVENTS.get(status, "")
+    task_ref = field("taskRef", "task_ref", "taskId", "task_id", "runId")
+    request_id = field("requestId", "request_id", "approvalId")
+    round_fields = (request_id, field("issueVersion"), field("roundSeq"), field("attempt"))
+    round_key = ""
+    if any(round_fields):
+        round_key = json.dumps(round_fields, ensure_ascii=False)
+    elif kind == "review_blocked" and field("reviewId"):
+        round_key = f"review:{field('reviewId')}"
+    elif kind in ("ready_to_accept", "task_failed"):
+        # The store emits one event per status transition and retries get a new sequence.
+        seq = field("seq", "id")
+        if seq:
+            round_key = f"transition:{seq}"
+
+    return _FeishuEvent(
+        kind, task_ref, status, request_id, round_key, field("title", "runTitle"),
+        field("conclusion", "summary", "reason", "message", "text"),
+    )
+
+
+def build_event_card(event: Mapping[str, Any], *, base_url: str = "") -> dict[str, Any]:
     """Build a redacted Feishu interactive card for a subscribed Team Up event."""
-    kind = str(event.get("kind") or event.get("event") or event.get("type") or "").strip().lower()
-    label, template_color = _EVENT_META.get(kind, ("通知", "blue"))
-    task_ref = sanitize_feishu_text(
-        event.get("taskRef") or event.get("task_ref") or event.get("runId") or "unknown",
-        max_len=80,
-        first_line_only=True,
-    )
-    request_id = sanitize_feishu_text(
-        event.get("requestId") or event.get("request_id") or event.get("approvalId") or "",
-        max_len=80,
-        first_line_only=True,
-    )
-    target_id = request_id or task_ref
-    title_raw = event.get("title") or event.get("runTitle") or task_ref
-    title = sanitize_feishu_text(title_raw, max_len=120, first_line_only=True)
-    conclusion_raw = (
-        event.get("conclusion")
-        or event.get("summary")
-        or event.get("reason")
-        or event.get("message")
-        or ""
-    )
-    first_line = sanitize_feishu_text(conclusion_raw, max_len=240, first_line_only=True)
+    return _build_event_card(_normalize_event(event), base_url=base_url)
+
+
+def _build_event_card(event: _FeishuEvent, *, base_url: str) -> dict[str, Any]:
+    label, template_color = _EVENT_META.get(event.kind, ("通知", "blue"))
+    task_ref = sanitize_feishu_text(event.task_ref, max_len=80, first_line_only=True)
+    title = sanitize_feishu_text(event.title, max_len=120, first_line_only=True)
+    first_line = sanitize_feishu_text(event.conclusion, max_len=240, first_line_only=True)
     if not first_line:
         first_line = f"{label}：{task_ref}"
 
@@ -625,48 +669,47 @@ def build_event_card(
         }
     ]
 
-    approve_label = "验收通过" if kind == "ready_to_accept" else "批准"
-    reject_label = "拒绝"
-    actions: list[dict[str, Any]] = [
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": approve_label},
-            "type": "primary",
-            "value": {
-                "action": "approve",
-                "actionId": f"act-{secrets.token_hex(8)}",
-                "targetId": target_id,
-                "taskRef": task_ref,
-                "eventKind": kind,
-            },
-        },
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": reject_label},
-            "type": "danger",
-            "value": {
-                "action": "reject",
-                "actionId": f"act-{secrets.token_hex(8)}",
-                "targetId": target_id,
-                "taskRef": task_ref,
-                "eventKind": kind,
-            },
-        },
-    ]
+    actions: list[dict[str, Any]] = []
+    safe_task_ref = bool(task_ref and task_ref == event.task_ref)
+    if (
+        event.kind == "approval_required"
+        and event.status == "pending_approval"
+        and safe_task_ref
+        and re.fullmatch(r"[A-Za-z0-9._-]{1,160}", event.request_id)
+        and event.request_id == sanitize_feishu_text(event.request_id, max_len=160)
+    ):
+        for action, caption, style in (("approve", "批准", "primary"), ("reject", "拒绝", "danger")):
+            actions.append({
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": caption},
+                "type": style,
+                "value": {
+                    "action": action,
+                    "actionId": f"act-{secrets.token_hex(8)}",
+                    "targetId": event.request_id,
+                    "taskRef": task_ref,
+                    "eventKind": event.kind,
+                },
+            })
 
     clean_base = _normalize_base_url(base_url)
-    if clean_base:
-        deep_link = f"{clean_base}/tasks/{quote(task_ref, safe='')}"
+    if clean_base and safe_task_ref:
+        deep_link = f"{clean_base}/?task={quote(task_ref, safe='')}"
         actions.append(
             {
                 "tag": "button",
-                "text": {"tag": "plain_text", "content": "打开 Team Up"},
+                "text": {"tag": "plain_text", "content": "打开任务"},
                 "type": "default",
                 "url": deep_link,
             }
         )
 
-    elements.append({"tag": "action", "actions": actions})
+    if actions:
+        elements.append({"tag": "action", "actions": actions})
+
+    heading = f"[{label}] {task_ref}".rstrip()
+    if title and title != task_ref:
+        heading = f"{heading} · {title}"
 
     return {
         "config": {"wide_screen_mode": True},
@@ -674,7 +717,7 @@ def build_event_card(
             "template": template_color,
             "title": {
                 "tag": "plain_text",
-                "content": f"[{label}] {title}",
+                "content": heading,
             },
         },
         "elements": elements,
@@ -702,7 +745,7 @@ class FeishuBotService:
         self._callbacks: dict[str, Callable[..., Any]] = dict(callbacks or {})
         self._clock = clock
         self._lock = threading.RLock()
-        self._stop_event = threading.Event()
+        self._send_lock = threading.RLock()
         self._state = "disabled" if not config.enabled else "stopped"
         self._detail = ""
         self._event_dedup: OrderedDict[tuple[str, str, str], float] = OrderedDict()
@@ -730,7 +773,7 @@ class FeishuBotService:
             return self._config.redacted_status(state=self._state, detail=detail)
 
     def start(self) -> tuple[bool, str]:
-        with self._lock:
+        with self._send_lock, self._lock:
             if not self._config.enabled:
                 self._state = "disabled"
                 self._detail = "disabled_by_config"
@@ -739,7 +782,6 @@ class FeishuBotService:
                 self._state = "disabled"
                 self._detail = "missing_credentials"
                 return False, "missing_credentials"
-            self._stop_event.clear()
             try:
                 ok, reason = self._transport.start(
                     on_message=self.handle_inbound_message,
@@ -763,15 +805,14 @@ class FeishuBotService:
             return False, self._detail
 
     def stop(self) -> None:
-        with self._lock:
-            self._stop_event.set()
+        with self._send_lock, self._lock:
+            if self._state == "running":
+                self._state = "stopped"
+                self._detail = "stopped"
             try:
                 self._transport.stop()
             except Exception:
                 pass
-            if self._state == "running":
-                self._state = "stopped"
-                self._detail = "stopped"
 
     def is_authorized(self, *, open_id: str = "", chat_id: str = "") -> bool:
         """Strict fail-closed whitelist check. Empty whitelist denies ALL inbound traffic."""
@@ -863,25 +904,22 @@ class FeishuBotService:
 
     def handle_teamup_event(self, event: Mapping[str, Any]) -> dict[str, Any]:
         """Push a redacted interactive card for subscribed Team Up lifecycle events."""
+        inactive = {"ok": False, "sent": False, "reason": "disabled_or_not_running"}
+        with self._lock:
+            if not self._config.enabled or self._state != "running":
+                return inactive
         if not isinstance(event, Mapping):
             return {"ok": False, "sent": False, "reason": "invalid_event"}
-        kind = str(event.get("kind") or event.get("event") or event.get("type") or "").strip().lower()
-        if kind not in SUBSCRIBED_EVENTS:
+        normalized = _normalize_event(event)
+        if normalized.kind not in SUBSCRIBED_EVENTS:
             return {"ok": True, "sent": False, "reason": "unsubscribed_event"}
+        if not normalized.task_ref or _CONTROL_CHARS_RE.search(normalized.task_ref):
+            return {"ok": False, "sent": False, "reason": "missing_task_ref"}
         targets = self._outbound_targets()
         if not targets:
             return {"ok": False, "sent": False, "reason": "whitelist_empty"}
 
-        task_ref = str(event.get("taskRef") or event.get("task_ref") or event.get("runId") or "").strip()
-        attempt_or_req = str(
-            event.get("requestId")
-            or event.get("request_id")
-            or event.get("approvalId")
-            or event.get("attempt")
-            or event.get("issueVersion")
-            or ""
-        ).strip()
-        dedup_key = (kind, task_ref, attempt_or_req)
+        dedup_key = (normalized.kind, normalized.task_ref, normalized.round_key)
         with self._lock:
             if dedup_key in self._event_dedup or dedup_key in self._event_inflight:
                 return {
@@ -892,15 +930,22 @@ class FeishuBotService:
                 }
             self._event_inflight.add(dedup_key)
 
-        card = build_event_card(event, base_url=self._config.base_url)
         deliveries: list[dict[str, Any]] = []
         any_sent = False
         try:
+            card = _build_event_card(normalized, base_url=self._config.base_url)
             for recv_type, target_id in targets:
-                try:
-                    ok, reason = self._transport.send_card(target_id, card, receive_id_type=recv_type)
-                except Exception as exc:
-                    ok, reason = False, f"send_exception:{type(exc).__name__}"
+                with self._send_lock:
+                    with self._lock:
+                        running = self._config.enabled and self._state == "running"
+                    if not running:
+                        if not deliveries:
+                            return inactive
+                        break
+                    try:
+                        ok, reason = self._transport.send_card(target_id, card, receive_id_type=recv_type)
+                    except Exception as exc:
+                        ok, reason = False, f"send_exception:{type(exc).__name__}"
                 deliveries.append({"receiveIdType": recv_type, "targetId": target_id, "ok": ok, "reason": reason})
                 if ok:
                     any_sent = True
@@ -1043,7 +1088,9 @@ class FeishuBotService:
         if not self._remember_action_id(dedup_key, ttl_sec=dedup_ttl):
             return {"ok": True, "accepted": False, "deduplicated": True, "reason": "duplicate_action"}
 
-        ok, reply = self._invoke_callback(action, target_id, actor=open_id)
+        task_ref = str(payload.get("task_ref") or payload.get("taskRef") or "").strip()
+        identity = {"task_ref": task_ref} if task_ref else {}
+        ok, reply = self._invoke_callback(action, target_id, actor=open_id, **identity)
         return {
             "ok": ok,
             "accepted": True,
@@ -1055,3 +1102,94 @@ class FeishuBotService:
                 "content": reply or ("操作成功" if ok else "操作失败"),
             },
         }
+
+
+def build_feishu_callbacks(
+    store: TeamUpStore,
+    scheduler: DispatchScheduler | None = None,
+    runtime: RuntimeAdapter | None = None,
+) -> dict[str, Callable[..., Any]]:
+    """Bind authorized Feishu commands to the workbench store and scheduler."""
+    decision_lock = threading.Lock()
+
+    def status() -> str:
+        phases = Counter(run["phase"] for run in store.list_runs())
+        service = "运行中"
+        if scheduler is not None and scheduler.is_draining():
+            service = "排空中"
+        elif scheduler is not None and scheduler.is_admission_paused():
+            service = "调度暂停"
+        return (
+            f"Team Up {service}\n运行中 {phases['open']} · 待批准 {phases['pending_approval']}"
+            f" · 待验收 {phases['collect_ready']}"
+        )
+
+    def tasks() -> str:
+        labels = {"open": "运行中", "pending_approval": "待批准", "collect_ready": "待验收",
+                  "accepted": "已验收", "failed": "失败", "cancelled": "已取消"}
+        rows = store.list_runs()[:5]
+        return "\n".join(
+            f"{run['taskRef']} · {labels.get(run['phase'], run['phase'])} · "
+            f"{sanitize_feishu_text(run['title'], max_len=80, first_line_only=True)}"
+            for run in rows
+        ) or "暂无任务"
+
+    def dispatch(project_id: str, prompt: str, *, actor: str = "") -> dict[str, Any]:
+        project = store.get_project(project_id)
+        if not project or project["archived"]:
+            return {"ok": False, "message": f"项目不存在或已归档：{project_id}"}
+        title = prompt.splitlines()[0][:120] if prompt else ""
+        if not title:
+            return {"ok": False, "message": "任务说明不能为空"}
+        detail = store.create_run(
+            project_id=project_id, title=title, scope=prompt,
+            cards=[{"cardId": "card-1", "title": title, "summary": prompt, "paths": ["*"]}],
+        )
+        if scheduler is not None:
+            scheduler.wake()
+        return {"ok": True, "message": f"已创建任务 {detail['taskRef']}"}
+
+    def decide(ref: str, *, approve: bool, task_ref: str) -> dict[str, Any]:
+        # A button and a slash command may arrive concurrently for the same request.
+        with decision_lock:
+            detail = store.get_run_detail(task_ref or ref)
+            if detail is None:
+                return {"ok": False, "message": f"未找到任务或审批请求：{ref}"}
+            if task_ref and (detail["taskRef"] != task_ref or detail["startRequestId"] != ref):
+                return {"ok": False, "message": "审批请求与当前任务不匹配"}
+            task_ref = detail["taskRef"]
+            if detail["archived"] or detail["status"] != "pending_approval":
+                return {"ok": False, "message": f"任务 {task_ref} 已处理或当前不可审批"}
+            if approve:
+                updated = store.approve_run(ref)
+                if updated["startState"] != "committed":
+                    return {"ok": False, "message": f"任务 {task_ref} 当前不可批准"}
+                if scheduler is not None:
+                    scheduler.wake()
+                return {"ok": True, "message": f"已批准任务 {task_ref} 开工"}
+            store.cancel_run(ref, runtime=runtime, reason="feishu_rejected")
+            return {"ok": True, "message": f"已拒绝任务 {task_ref}"}
+
+    return {
+        "status": status,
+        "tasks": tasks,
+        "dispatch": dispatch,
+        "approve": lambda ref, actor="", task_ref="": decide(ref, approve=True, task_ref=task_ref),
+        "reject": lambda ref, actor="", task_ref="": decide(ref, approve=False, task_ref=task_ref),
+    }
+
+
+def create_feishu_bot_service(
+    data_root: Path | str,
+    store: TeamUpStore | None = None,
+    scheduler: DispatchScheduler | None = None,
+    runtime: RuntimeAdapter | None = None,
+    config: FeishuBotConfig | None = None,
+    transport: FeishuTransport | None = None,
+) -> FeishuBotService:
+    """Assemble the Feishu service used by the daemon."""
+    return FeishuBotService(
+        config=config if config is not None else FeishuBotConfig.load(data_root),
+        transport=transport,
+        callbacks=build_feishu_callbacks(store, scheduler, runtime) if store is not None else None,
+    )

@@ -485,6 +485,8 @@ class TeamUpStore(StoreTelemetryMixin):
                     conn.execute("ALTER TABLE runs ADD COLUMN acceptance_evidence_json TEXT NOT NULL DEFAULT '{}'")
                 if "issue_version" not in run_cols:
                     conn.execute("ALTER TABLE runs ADD COLUMN issue_version INTEGER NOT NULL DEFAULT 1")
+                if "notify_epoch" not in run_cols:
+                    conn.execute("ALTER TABLE runs ADD COLUMN notify_epoch INTEGER NOT NULL DEFAULT 1")
                 if "notify_config_json" not in run_cols:
                     conn.execute("ALTER TABLE runs ADD COLUMN notify_config_json TEXT NOT NULL DEFAULT '{}'")
                 msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
@@ -639,6 +641,26 @@ class TeamUpStore(StoreTelemetryMixin):
         ev_id = "evt-" + uuid.uuid4().hex[:16]
         ts = utcnow()
         meta_obj = dict(meta or {})
+        if task_ref and kind in (
+            "workbench_sync",
+            "review_blocked",
+            "approval_decided",
+            "artifact_accepted",
+            "run_completed",
+            "run_failed",
+            "run_cancelled",
+            "task_terminal",
+            "final_approval",
+        ):
+            if "notifyEpoch" not in meta_obj or "roundSeq" not in meta_obj:
+                run_ep = conn.execute(
+                    "SELECT COALESCE(notify_epoch, 1) AS notify_epoch FROM runs WHERE task_ref = ?",
+                    (task_ref,),
+                ).fetchone()
+                if run_ep is not None:
+                    ep_val = max(1, int(run_ep["notify_epoch"] or 1))
+                    meta_obj.setdefault("notifyEpoch", ep_val)
+                    meta_obj.setdefault("roundSeq", ep_val)
         cur = conn.execute(
             "INSERT INTO events(event_id, ts, project_id, task_ref, sender_role, kind, text, meta_json) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -788,19 +810,46 @@ class TeamUpStore(StoreTelemetryMixin):
         conn.execute(
             "DELETE FROM terminal_notify_dedup WHERE task_ref = ? AND ("
             "status IN ('ready_to_accept', 'review_blocked', 'failed') "
-            "OR status LIKE 'ready_to_accept:v%' "
-            "OR status LIKE 'review_blocked:v%' "
-            "OR status LIKE 'failed:v%'"
+            "OR status LIKE 'ready_to_accept:%' "
+            "OR status LIKE 'review_blocked:%' "
+            "OR status LIKE 'failed:%'"
             ")",
             (ref,),
         )
 
-    def claim_terminal_notify_slot(self, task_ref: str, status: str) -> bool:
+    def claim_terminal_notify_slot(
+        self,
+        task_ref: str,
+        status_key: str,
+        *,
+        expected_epoch: int | None = None,
+        expected_status: str | None = None,
+    ) -> bool:
         ref = str(task_ref or "").strip()
-        st = str(status or "").strip().lower()
+        st = str(status_key or "").strip().lower()
         if not ref or not st:
             return False
+        exp_epoch: int | None = None
+        if expected_epoch is not None:
+            try:
+                exp_epoch = max(1, int(expected_epoch))
+            except (TypeError, ValueError):
+                return False
+        exp_status = str(expected_status or "").strip().lower() if expected_status is not None else ""
         with self._tx() as (conn, _):
+            if exp_epoch is not None or exp_status:
+                run_row = conn.execute(
+                    "SELECT status, COALESCE(notify_epoch, 1) AS notify_epoch FROM runs WHERE task_ref = ?",
+                    (ref,),
+                ).fetchone()
+                if run_row is None:
+                    return False
+                cur_epoch = max(1, int(run_row["notify_epoch"] or 1))
+                cur_status = str(run_row["status"] or "").strip().lower()
+                if exp_epoch is not None and cur_epoch != exp_epoch:
+                    return False
+                if exp_status in ("ready_to_accept", "review_blocked", "failed") and cur_status == "running":
+                    return False
             cur = conn.execute(
                 "INSERT OR IGNORE INTO terminal_notify_dedup(task_ref, status, sent_at) VALUES (?, ?, ?)",
                 (ref, st, utcnow()),
@@ -4488,7 +4537,8 @@ class TeamUpStore(StoreTelemetryMixin):
                             (now, run_id, dr_cid),
                         )
                 conn.execute(
-                    "UPDATE runs SET status = 'running', review_result_json = NULL, updated_at = ? WHERE run_id = ?",
+                    "UPDATE runs SET status = 'running', review_result_json = NULL, "
+                    "notify_epoch = COALESCE(notify_epoch, 1) + 1, updated_at = ? WHERE run_id = ?",
                     (now, run_id),
                 )
                 self._clear_retryable_terminal_notify_dedup_conn(conn, row["task_ref"])
@@ -4836,7 +4886,8 @@ class TeamUpStore(StoreTelemetryMixin):
                         )
 
                 conn.execute(
-                    "UPDATE runs SET status = 'running', review_result_json = NULL, updated_at = ? WHERE run_id = ?",
+                    "UPDATE runs SET status = 'running', review_result_json = NULL, "
+                    "notify_epoch = COALESCE(notify_epoch, 1) + 1, updated_at = ? WHERE run_id = ?",
                     (now, run_id),
                 )
                 self._clear_retryable_terminal_notify_dedup_conn(conn, row["task_ref"])
@@ -6940,6 +6991,7 @@ class TeamUpStore(StoreTelemetryMixin):
             "artifactAcceptance": acc_ev_out,
             "readbackGrants": rb_grants_out,
             "issueVersion": int(run["issue_version"] or 1) if "issue_version" in run.keys() else 1,
+            "notifyEpoch": int(run["notify_epoch"] or 1) if "notify_epoch" in run.keys() else 1,
             "createdAt": run["created_at"],
             "updatedAt": run["updated_at"],
         }

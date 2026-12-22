@@ -1,11 +1,17 @@
 """Offline unit tests for Feishu enterprise long-connection bot (v0.8.4)."""
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import unittest
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO / "src") not in sys.path:
+    sys.path.insert(0, str(REPO / "src"))
 
 from teamupd.feishu_bot import (
     FeishuBotConfig,
@@ -115,6 +121,7 @@ class TestFeishuBot(unittest.TestCase):
         )
         self.assertFalse(r_card["accepted"])
         self.assertEqual(r_card["reason"], "unauthorized")
+        self.assertTrue(svc_none.start()[0])
         r_push = svc_none.handle_teamup_event({"kind": "ready_to_accept", "taskRef": "TASK-1"})
         self.assertFalse(r_push["sent"])
         self.assertEqual(r_push["reason"], "whitelist_empty")
@@ -160,6 +167,7 @@ class TestFeishuBot(unittest.TestCase):
             base_url="https://teamup.tailnet.ts.net",
         )
         svc = FeishuBotService(cfg, transport=transport)
+        self.assertTrue(svc.start()[0])
 
         dirty_summary = (
             "结论含敏感值 sk-proj-1234567890abcdef "
@@ -189,7 +197,7 @@ class TestFeishuBot(unittest.TestCase):
             self.assertNotIn("abc12345", card_str)
             self.assertNotIn("raw_source_code_leak", card_str)
             self.assertNotIn("第二行不应出现在首行结论", card_str)
-            self.assertIn(f"https://teamup.tailnet.ts.net/tasks/TASK-{idx}", card_str)
+            self.assertIn(f"https://teamup.tailnet.ts.net/?task=TASK-{idx}", card_str)
 
             # Exact duplicate (same kind, taskRef, requestId) is deduplicated.
             res_dup = svc.handle_teamup_event(ev)
@@ -202,6 +210,63 @@ class TestFeishuBot(unittest.TestCase):
         r_unsub = svc.handle_teamup_event({"kind": "heartbeat_tick", "taskRef": "TASK-9"})
         self.assertFalse(r_unsub["sent"])
         self.assertEqual(r_unsub["reason"], "unsubscribed_event")
+
+    def test_event_normalization_requires_task_and_current_approval_identity(self) -> None:
+        cfg = FeishuBotConfig(
+            enabled=True, app_id="cli_1", app_secret="secret", allowed_chat_ids=("oc_ops",),
+            base_url="https://teamup.tailnet.ts.net",
+        )
+        svc = FeishuBotService(cfg, transport=_FakeTransport())
+        self.assertTrue(svc.start()[0])
+        meta = {"task_id": "TASK/a+b", "status": "pending_approval", "approvalId": "req-1", "roundSeq": 0}
+        event = {"kind": "workbench_sync", "taskId": "  ", "text": "等待批准", "meta": meta}
+        first = svc.handle_teamup_event(event)
+        self.assertTrue(first["sent"])
+        actions = first["card"]["elements"][-1]["actions"]
+        self.assertEqual([button["value"]["targetId"] for button in actions[:2]], ["req-1", "req-1"])
+        self.assertEqual(actions[-1]["url"], "https://teamup.tailnet.ts.net/?task=TASK%2Fa%2Bb")
+        replay = {"kind": "approval_required", "taskRef": "TASK/a+b", "requestId": "req-1",
+                  "status": "pending_approval", "roundSeq": 0}
+        self.assertTrue(svc.handle_teamup_event(replay)["deduplicated"])
+        self.assertTrue(svc.handle_teamup_event({**event, "meta": {**meta, "roundSeq": 1}})["sent"])
+
+        for bad_event in (
+            {"kind": "approval_required", "taskRef": "TASK-1", "requestId": "req-1"},
+            {"kind": "approval_required", "taskRef": "TASK-2", "status": "pending_approval"},
+            {"kind": "approval_required", "taskRef": "TASK-3", "status": "pending_approval", "requestId": "[REDACTED]"},
+            {"kind": "ready_to_accept", "taskRef": "TASK-4", "status": "pending_approval", "requestId": "req-1"},
+        ):
+            with self.subTest(event=bad_event):
+                result = svc.handle_teamup_event(bad_event)
+                self.assertTrue(result["sent"])
+                self.assertEqual(len(result["card"]["elements"][-1]["actions"]), 1)
+        for event_id in ("evt-1", "evt-2"):
+            result = svc.handle_teamup_event({"kind": "review_blocked", "id": event_id, "taskId": "  "})
+            self.assertEqual(result, {"ok": False, "sent": False, "reason": "missing_task_ref"})
+
+    def test_event_delivery_requires_successful_start_and_running_service(self) -> None:
+        class FailingTransport(_FakeTransport):
+            def start(self, **kwargs):
+                return False, "start_failed"
+
+        cfg = FeishuBotConfig(enabled=True, app_id="cli_1", app_secret="secret", allowed_chat_ids=("oc_ops",))
+        event = {"kind": "review_blocked", "taskRef": "TASK-1"}
+        inactive = {"ok": False, "sent": False, "reason": "disabled_or_not_running"}
+        for config, transport in ((replace(cfg, enabled=False), _FakeTransport()), (cfg, FailingTransport())):
+            with self.subTest(config_enabled=config.enabled):
+                svc = FeishuBotService(config, transport=transport)
+                self.assertFalse(svc.start()[0])
+                self.assertEqual(svc.handle_teamup_event(event), inactive)
+                self.assertEqual(transport.sent_cards, [])
+
+        transport = _FakeTransport()
+        svc = FeishuBotService(cfg, transport=transport)
+        self.assertEqual(svc.handle_teamup_event(event), inactive)
+        self.assertEqual(transport.sent_cards, [])
+        self.assertTrue(svc.start()[0])
+        svc.stop()
+        self.assertEqual(svc.handle_teamup_event(event), inactive)
+        self.assertEqual(transport.sent_cards, [])
 
     def test_card_callback_approve_reject_idempotency(self) -> None:
         actions: list[tuple[str, str, str]] = []
@@ -345,7 +410,8 @@ class TestFeishuBot(unittest.TestCase):
 
         # Card buttons include unique actionId; empty action_id falls back to hash dedup; failed send does not lock dedup.
         from teamupd.feishu_bot import build_event_card
-        card = build_event_card({"kind": "approval_required", "taskRef": "T-9", "requestId": "req-9"}, base_url="https://demo.tail000000.ts.net")
+        card = build_event_card({"kind": "approval_required", "taskRef": "T-9", "requestId": "req-9",
+                                 "status": "pending_approval"}, base_url="https://demo.tail000000.ts.net")
         action_btns = [el for el in card["elements"] if el.get("tag") == "action"][0]["actions"]
         self.assertTrue(action_btns[0]["value"]["actionId"].startswith("act-"))
         self.assertNotEqual(action_btns[0]["value"]["actionId"], action_btns[1]["value"]["actionId"])
@@ -376,6 +442,7 @@ class TestFeishuBot(unittest.TestCase):
             "allowedChatIds": ["oc_1"],
         })
         svc2 = FeishuBotService(cfg2, transport=_FlakyTransport(), callbacks={"approve": lambda tid, actor="": calls.append(tid) or "ok"})
+        self.assertTrue(svc2.start()[0])
         r_fail = svc2.handle_teamup_event({"kind": "ready_to_accept", "taskRef": "T-10", "requestId": "r1"})
         self.assertFalse(r_fail["sent"])
         fail_first[0] = False
@@ -475,6 +542,7 @@ class TestFeishuBot(unittest.TestCase):
                 return True, "ok"
 
         svc3 = FeishuBotService(cfg, transport=_SlowTransport())
+        self.assertTrue(svc3.start()[0])
         ev = {"kind": "ready_to_accept", "taskRef": "T-RACE", "requestId": "req-race"}
         res1: list[dict] = []
         t1 = threading.Thread(target=lambda: res1.append(svc3.handle_teamup_event(ev)))

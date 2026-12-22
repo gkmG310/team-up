@@ -27,6 +27,8 @@ from teamupd.runtime import (
     classify_out_of_scope_path,
     format_scope_mismatch_summary,
     is_line_ending_only_diff,
+    update_stage_tracking_post_verify,
+    update_stage_tracking_pre_verify,
 )
 from teamupd.workers import HostCliInfo
 
@@ -511,6 +513,66 @@ class TestStructuredScopeMismatchDiagnostics(unittest.TestCase):
         secret_tok = "sk-" + "A" * 32
         summary = format_scope_mismatch_summary([f"src/{secret_tok}.txt"])
         self.assertNotIn(secret_tok, summary)
+
+    def test_p2_6_multi_round_self_repair_preserves_verify_stage_until_worker_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wt = Path(td)
+            (wt / "ok.py").write_text("x = 1\n", encoding="utf-8")
+
+            # Case 1: Round 0 verify creates generated.log; Round 1 self-repair only edits ok.py.
+            first_seen: dict[str, str] = {}
+            post_fps: dict[str, str] = {}
+            pre0 = update_stage_tracking_pre_verify(wt, {"ok.py"}, first_seen, post_fps)
+            self.assertEqual(pre0, {"ok.py"})
+            self.assertEqual(first_seen, {"ok.py": "worker"})
+
+            # Verify creates generated.log.
+            (wt / "generated.log").write_text("verify output\n", encoding="utf-8")
+            update_stage_tracking_post_verify(wt, {"ok.py"}, {"ok.py", "generated.log"}, first_seen, post_fps)
+            self.assertEqual(first_seen["generated.log"], "verify")
+            self.assertIn("generated.log", post_fps)
+
+            # Round 1 worker only edits ok.py (generated.log untouched).
+            (wt / "ok.py").write_text("x = 2\n", encoding="utf-8")
+            pre1 = update_stage_tracking_pre_verify(wt, {"ok.py", "generated.log"}, first_seen, post_fps)
+            self.assertEqual(pre1, {"ok.py"})
+            self.assertEqual(first_seen["generated.log"], "verify")
+
+            # Case 2: Round 2 worker edits generated.log -> fingerprint changes -> attributed to worker.
+            (wt / "generated.log").write_text("verify output + worker edit\n", encoding="utf-8")
+            pre2 = update_stage_tracking_pre_verify(wt, {"ok.py", "generated.log"}, first_seen, post_fps)
+            self.assertEqual(pre2, {"ok.py", "generated.log"})
+            self.assertEqual(first_seen["generated.log"], "worker")
+
+    def test_p2_8_non_timeout_outcomes_reset_consecutive_timeout_streak(self) -> None:
+        reset_reviewer_cooldowns()
+        try:
+            with patch.dict(
+                os.environ,
+                {"TEAMUP_REVIEW_COOLDOWN_SEC": "120", "TEAMUP_REVIEW_COOLDOWN_THRESHOLD": "2"},
+            ):
+                # timed_out -> error -> timed_out must NOT enter cooldown.
+                record_reviewer_outcome("codex", "timed_out", now=100.0)
+                record_reviewer_outcome("codex", "error", now=105.0)
+                self.assertEqual(get_reviewer_cooldown_snapshot(now=106.0)["codex"]["consecutiveTimeouts"], 0)
+                record_reviewer_outcome("codex", "timed_out", now=110.0)
+                self.assertFalse(is_reviewer_in_cooldown("codex", now=111.0))
+                self.assertEqual(get_reviewer_cooldown_snapshot(now=111.0)["codex"]["consecutiveTimeouts"], 1)
+
+                # timed_out -> invalid_output -> timed_out must NOT enter cooldown.
+                record_reviewer_outcome("antigravity", "timed_out", now=200.0)
+                record_reviewer_outcome("antigravity", "invalid_output", now=205.0)
+                self.assertEqual(get_reviewer_cooldown_snapshot(now=206.0)["antigravity"]["consecutiveTimeouts"], 0)
+                record_reviewer_outcome("antigravity", "timed_out", now=210.0)
+                self.assertFalse(is_reviewer_in_cooldown("antigravity", now=211.0))
+                self.assertEqual(get_reviewer_cooldown_snapshot(now=211.0)["antigravity"]["consecutiveTimeouts"], 1)
+
+                # Adjacent timed_out -> timed_out MUST enter cooldown.
+                record_reviewer_outcome("antigravity", "timed_out", now=215.0)
+                self.assertTrue(is_reviewer_in_cooldown("antigravity", now=216.0))
+                self.assertEqual(get_reviewer_cooldown_snapshot(now=216.0)["antigravity"]["consecutiveTimeouts"], 2)
+        finally:
+            reset_reviewer_cooldowns()
 
 
 if __name__ == "__main__":

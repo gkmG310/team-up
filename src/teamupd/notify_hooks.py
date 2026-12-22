@@ -426,10 +426,10 @@ def _default_bridge_sender(
 ) -> None:
     raw_script = str(os.environ.get("TEAMUP_PEER_BRIDGE_SCRIPT") or "").strip()
     if not raw_script:
-        return
+        raise RuntimeError("bridge_script_missing")
     script_path = Path(raw_script).expanduser()
     if script_path.suffix.lower() != ".py" or not script_path.is_file():
-        return
+        raise RuntimeError("bridge_script_missing")
     delivery_id = f"notify-{uuid.uuid4().hex[:16]}"
     handoff_dir = (
         (Path(data_root) / "notify-handoffs").resolve()
@@ -440,7 +440,7 @@ def _default_bridge_sender(
     handoff_path = handoff_dir / f"{delivery_id}.md"
     handoff_path.write_text(_build_handoff_markdown(payload), encoding="utf-8")
     msg = _sanitize_bridge_message(redact_secrets_only(json.dumps(payload, ensure_ascii=False)))
-    subprocess.run(
+    proc = subprocess.run(
         [
             sys.executable,
             "-B",
@@ -465,6 +465,9 @@ def _default_bridge_sender(
         check=False,
         **windows_no_window_kwargs(),
     )
+    rc = int(getattr(proc, "returncode", 0) or 0)
+    if rc != 0:
+        raise RuntimeError(f"bridge_sender_failed:{rc}")
 
 
 class TerminalNotifyService:
@@ -478,6 +481,8 @@ class TerminalNotifyService:
         bridge_sender: Callable[[str, dict[str, Any]], Any] | None = None,
         data_root: Path | str | None = None,
         enabled: bool = True,
+        max_retries: int = 2,
+        retry_delay_sec: float = 0.02,
     ) -> None:
         self.store = store
         self._data_root = Path(data_root) if data_root is not None else None
@@ -491,7 +496,9 @@ class TerminalNotifyService:
                 data_root=self._data_root,
             )
         self.enabled = bool(enabled)
-        self._queue: queue.Queue[tuple[dict[str, Any], dict[str, Any]] | None] = queue.Queue(maxsize=64)
+        self._max_retries = max(0, int(max_retries))
+        self._retry_delay_sec = max(0.0, float(retry_delay_sec))
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=64)
         self._cond = threading.Condition()
         self._pending = 0
         self._stopped = False
@@ -614,17 +621,65 @@ class TerminalNotifyService:
             issue_version = max(1, int(raw_iv if raw_iv is not None else 1))
         except (TypeError, ValueError):
             issue_version = 1
-        dedup_key = f"{status}:v{issue_version}" if status in _RETRYABLE_NOTIFY_STATUSES else status
+
+        has_event_epoch = "notifyEpoch" in meta and meta.get("notifyEpoch") is not None
+        raw_epoch = meta.get("notifyEpoch") if has_event_epoch else (detail or {}).get("notifyEpoch")
+        try:
+            notify_epoch = max(1, int(raw_epoch if raw_epoch is not None else 1))
+        except (TypeError, ValueError):
+            notify_epoch = 1
+
+        base_key = (
+            f"{status}:e{notify_epoch}:v{issue_version}"
+            if status in _RETRYABLE_NOTIFY_STATUSES
+            else status
+        )
+
+        channels: list[tuple[str, str]] = []
+        url = cfg.get("webhookUrl")
+        if isinstance(url, str) and url:
+            channels.append(("webhook", f"{base_key}::webhook"))
+        alias = cfg.get("bridgeAlias")
+        if isinstance(alias, str) and alias:
+            channels.append(("bridge", f"{base_key}::bridge"))
+        if not channels:
+            return
 
         claim_fn = getattr(self.store, "claim_terminal_notify_slot", None)
-        claimed = False
+        claimed_slots: dict[str, str] = {}
+        expected_epoch_arg: int | None = notify_epoch if has_event_epoch else None
+        expected_status_arg: str | None = status if has_event_epoch else None
         if callable(claim_fn):
-            try:
-                if not claim_fn(task_ref, dedup_key):
-                    return
-                claimed = True
-            except Exception:
+            for ch_name, ch_key in channels:
+                try:
+                    try:
+                        ok_claim = claim_fn(
+                            task_ref,
+                            ch_key,
+                            expected_epoch=expected_epoch_arg,
+                            expected_status=expected_status_arg,
+                        )
+                    except TypeError:
+                        ok_claim = claim_fn(task_ref, ch_key)
+                except Exception:
+                    ok_claim = False
+                if ok_claim:
+                    claimed_slots[ch_name] = ch_key
+            if not claimed_slots:
                 return
+        else:
+            for ch_name, ch_key in channels:
+                claimed_slots[ch_name] = ch_key
+
+        delivery_cfg: dict[str, Any] = {}
+        if "webhook" in claimed_slots and isinstance(url, str) and url:
+            delivery_cfg["webhookUrl"] = url
+        if "bridge" in claimed_slots and isinstance(alias, str) and alias:
+            delivery_cfg["bridgeAlias"] = alias
+        if not delivery_cfg:
+            for ch_key in claimed_slots.values():
+                self._release_slot(task_ref, ch_key)
+            return
 
         project_id = str((detail or {}).get("projectId") or ev.get("projectId") or "")
         title = redact_secrets_only(str((detail or {}).get("title") or ""))[:160]
@@ -642,31 +697,61 @@ class TerminalNotifyService:
         }
         with self._cond:
             if self._stopped:
-                if claimed:
-                    self._release_slot(task_ref, dedup_key)
+                for ch_key in claimed_slots.values():
+                    self._release_slot(task_ref, ch_key)
                 return
             try:
-                self._queue.put_nowait((cfg, payload))
+                self._queue.put_nowait((delivery_cfg, payload, task_ref, claimed_slots))
             except queue.Full:
-                if claimed:
-                    self._release_slot(task_ref, dedup_key)
+                for ch_key in claimed_slots.values():
+                    self._release_slot(task_ref, ch_key)
                 return
             self._pending += 1
 
-    def _deliver(self, cfg: dict[str, Any], payload: dict[str, Any]) -> None:
+    def _run_with_retries(self, fn: Callable[[], Any]) -> bool:
+        attempts = 1 + self._max_retries
+        for idx in range(attempts):
+            try:
+                fn()
+                return True
+            except Exception:
+                if idx + 1 >= attempts:
+                    return False
+                with self._cond:
+                    if self._stopped:
+                        return False
+                if self._retry_delay_sec > 0:
+                    time.sleep(self._retry_delay_sec)
+        return False
+
+    def _deliver(
+        self,
+        cfg: dict[str, Any],
+        payload: dict[str, Any],
+        *,
+        task_ref: str = "",
+        claimed_slots: dict[str, str] | None = None,
+    ) -> None:
+        slots = claimed_slots if isinstance(claimed_slots, dict) else {}
         url = cfg.get("webhookUrl")
         if isinstance(url, str) and url:
-            try:
+            def _send_webhook() -> None:
                 body = _format_webhook_body(url, payload)
                 self._http_post(url, body)
-            except Exception:
-                pass
+
+            if not self._run_with_retries(_send_webhook):
+                wh_key = slots.get("webhook")
+                if task_ref and wh_key:
+                    self._release_slot(task_ref, wh_key)
         alias = cfg.get("bridgeAlias")
         if isinstance(alias, str) and alias:
-            try:
+            def _send_bridge() -> None:
                 self._bridge_sender(alias, dict(payload))
-            except Exception:
-                pass
+
+            if not self._run_with_retries(_send_bridge):
+                br_key = slots.get("bridge")
+                if task_ref and br_key:
+                    self._release_slot(task_ref, br_key)
 
     def _run_loop(self) -> None:
         while True:
@@ -682,9 +767,16 @@ class TerminalNotifyService:
                 with self._cond:
                     self._cond.notify_all()
                 return
-            cfg, payload = item
+            if isinstance(item, tuple) and len(item) == 4:
+                cfg, payload, task_ref, claimed_slots = item
+            elif isinstance(item, tuple) and len(item) == 2:
+                cfg, payload = item
+                task_ref = str(payload.get("taskRef") or "") if isinstance(payload, dict) else ""
+                claimed_slots = {}
+            else:
+                cfg, payload, task_ref, claimed_slots = {}, {}, "", {}
             try:
-                self._deliver(cfg, payload)
+                self._deliver(cfg, payload, task_ref=task_ref, claimed_slots=claimed_slots)
             except Exception:
                 pass
             finally:

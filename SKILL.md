@@ -69,7 +69,7 @@ teamup wait --task TASK-XXXXXXXX --until collect_ready --timeout 1800
 
 - 派单成功后拿到 `taskRef`（`TASK-XXXXXXXX`），用 `teamup wait --until collect_ready` 阻塞等待，直到任务可进入验收或已验收；命令命中即输出一行 JSON 并退出，适合放在后台命令中等待，禁止高频轮询 `teamup task status` 消耗上下文。
 - `--until collect_ready` 同时覆盖验收就绪与已验收状态；如需等待审批结果用 `--until approved`，等待整单终态用 `--until terminal`。
-- 也支持 `teamup dispatch --wait` 一步派单并同步等待终态，以及通过 `TEAMUP_NOTIFY_*` 环境变量启用守护进程终态主动通知回调（防漏单）。
+- 也支持 `teamup dispatch --wait` 一步派单并同步等待至 `collect_ready`（如需等待至终态可显式加 `--wait-until terminal`）；守护进程终态主动通知回调按数据库默认配置及任务级配置生效（可通过 CLI `--notify-url` / `--notify-bridge-alias` 为单次任务传入通知回调，防漏单）。
 - 超时或失败时返回 `ok: false` 与对应 `code`（如 `wait_timeout`、`pool_failed`），按返回的失败卡片与 `reason` 处理，不要盲目重派整批。
 - 收到 `collect_ready` 后查看脱敏 diff（`teamup diff --task TASK-XXXXXXXX --card <CARD_ID> --text`，可用 `--role <ROLE>` 替代 `--card <CARD_ID>`），确认无误再执行 `teamup task accept --task TASK-XXXXXXXX`（`turbo` 已自动合入的批次无需重复验收）。
 
