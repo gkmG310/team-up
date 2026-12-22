@@ -1621,7 +1621,7 @@ class GeminiWebConcurrencyTests(unittest.TestCase):
             with mock.patch.object(
                 mgr,
                 "_require_isolated_verify_ready",
-                side_effect=lambda: setattr(lease_sub_exp, "lease_expires_at", base_t - 1.0),
+                side_effect=lambda *_args, **_kwargs: setattr(lease_sub_exp, "lease_expires_at", base_t - 1.0),
             ):
                 with self.assertRaises(StoreError) as cm_se:
                     mgr.submit(did_sub_exp, role="geminiweb", summary="expired during preflight", passed=True)

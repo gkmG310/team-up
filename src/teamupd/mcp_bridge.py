@@ -8,6 +8,7 @@ preserves readonly mounts and the repository worktree across retries.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import contextvars
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -78,6 +79,10 @@ _WS_SENSITIVE_NAMES = frozenset((
 _WS_SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm", ".db", ".db-wal", ".db-shm")
 _WS_SENSITIVE_PREFIXES = (".env.", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "teamup.db")
 _WIN_RESERVED_DEVICE_RE = re.compile(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$", re.IGNORECASE)
+_WAIT_PROBE_CACHE: contextvars.ContextVar[dict[tuple[str, ...], tuple[bool, str]] | None] = contextvars.ContextVar(
+    "_WAIT_PROBE_CACHE",
+    default=None,
+)
 _REMOTE_POLICY_EXCLUDE_CODES = frozenset((
     "ambiguous_redaction_denied",
     "sensitive_path_denied",
@@ -1694,7 +1699,6 @@ class McpLeaseManager:
         role: str,
         *,
         lease_sec: int = 1800,
-        _probe_cache: dict[tuple[str, ...], tuple[bool, str]] | None = None,
     ) -> dict[str, Any]:
         clean = self._require_pull_role(role)
         lease_seconds = _clamp_lease_sec(lease_sec)
@@ -1743,7 +1747,10 @@ class McpLeaseManager:
 
         try:
             limits = self.role_concurrency_limits(clean)
-            probe_cache: dict[tuple[str, ...], tuple[bool, str]] = dict(_probe_cache or {})
+            inherited_cache = _WAIT_PROBE_CACHE.get()
+            probe_cache: dict[tuple[str, ...], tuple[bool, str]] = (
+                dict(inherited_cache) if inherited_cache is not None else {}
+            )
 
             if clean in REMOTE_ISOLATED_VERIFY_ROLES:
                 # Pre-probe distinct required Docker image tuples BEFORE entering
@@ -2245,7 +2252,11 @@ class McpLeaseManager:
                                 "role": clean,
                             }
                         try:
-                            res = self.claim_next(clean, _probe_cache=wait_probe_cache)
+                            cache_token = _WAIT_PROBE_CACHE.set(wait_probe_cache)
+                            try:
+                                res = self.claim_next(clean)
+                            finally:
+                                _WAIT_PROBE_CACHE.reset(cache_token)
                         except StoreError as exc:
                             if exc.code == "draining_or_paused":
                                 return {
