@@ -87,10 +87,27 @@ class _UnittestResult(unittest.TextTestResult):
 
 class _Runner(unittest.TextTestRunner):
     resultclass = _UnittestResult
+    last_result = None
+
+    def _makeResult(self):
+        result = super()._makeResult()
+        type(self).last_result = result
+        return result
 
 
 def _unittest(args: list[str]) -> tuple[int, _Counts | None, str]:
-    program = unittest.main(module=None, argv=["unittest", *args], testRunner=_Runner, exit=False)
+    _Runner.last_result = None
+    try:
+        program = unittest.main(module=None, argv=["unittest", *args], testRunner=_Runner, exit=False)
+    except KeyboardInterrupt:
+        r = _Runner.last_result
+        if r is not None and not r.wasSuccessful():
+            counts = _Counts(
+                r.successes, len(r.failures), len(r.errors),
+                len(r.skipped) + len(r.expectedFailures), len(r.unexpectedSuccesses),
+            )
+            return 1, counts, "completed"
+        return 2, None, "interrupted"
     r = program.result
     if r.shouldStop and r.wasSuccessful():
         return 2, None, "interrupted"
@@ -168,17 +185,10 @@ def _main() -> int:
     # Remove the private channel from the framework's CLI before loading tests.
     _, destination, nonce, framework, *args = sys.argv
     sys.argv[:] = [framework, *args]
-    script_dir = Path(__file__).resolve().parent
-    cwd = os.getcwd()
-    if (
-        not sys.flags.safe_path
-        and sys.path
-        and sys.path[0]
-        and Path(sys.path[0]).resolve() == script_dir
-    ):
-        sys.path[0] = cwd
-    elif cwd not in sys.path:
-        sys.path.insert(0, cwd)
+    if not sys.flags.safe_path:
+        script_dir = Path(__file__).resolve().parent
+        if sys.path and sys.path[0] and Path(sys.path[0]).resolve() == script_dir:
+            sys.path[0] = os.getcwd()
     code, counts, receipt_state = {"unittest": _unittest, "pytest": _pytest}[framework](args)
     if receipt_state == "completed" and counts is not None:
         with open(destination, "xb") as out:

@@ -2218,7 +2218,7 @@ def test_skip(i): pass
             env = {
                 **os.environ,
                 "PYTHONSAFEPATH": "1",
-                "PYTHONPATH": str(lib_dir),
+                "PYTHONPATH": os.pathsep.join([str(lib_dir), str(root)]),
                 "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
                 "PYTEST_ADDOPTS": "",
             }
@@ -2227,6 +2227,160 @@ def test_skip(i): pass
             if importlib.util.find_spec("pytest") is not None:
                 rec_pt = run_python_test_check("pytest", ["test_pt_p14.py"], cwd=root, env=env, timeout=30)
                 self.outcome(rec_pt, "passed")
+
+    def test_r2_p1_pythonsafepath_exact_python_m_parity(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lib_dir = root / "ext_lib"
+            lib_dir.mkdir()
+
+            # 1) cwd-only unittest module under PYTHONSAFEPATH=1 + PYTHONPATH=lib_dir (no root) -> fails like native python -B -m.
+            (root / "test_cwd_only.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+                encoding="utf8",
+            )
+            env_safe = {
+                **os.environ,
+                "PYTHONSAFEPATH": "1",
+                "PYTHONPATH": str(lib_dir),
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                "PYTEST_ADDOPTS": "",
+            }
+            native_cwd_only = subprocess.run(
+                [sys.executable, "-B", "-m", "unittest", "test_cwd_only"],
+                cwd=root,
+                env=env_safe,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(native_cwd_only.returncode, 0)
+            rec_cwd_only = run_python_test_check("unittest", ["test_cwd_only"], cwd=root, env=env_safe, timeout=30)
+            self.outcome(rec_cwd_only, "failed")
+
+            # 2) Same-name test_sample.py: lib fails vs root passes.
+            (lib_dir / "test_sample.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_s(self): self.fail('from lib')\n",
+                encoding="utf8",
+            )
+            (root / "test_sample.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_s(self): self.assertTrue(True)\n",
+                encoding="utf8",
+            )
+            native_safe = subprocess.run(
+                [sys.executable, "-B", "-m", "unittest", "test_sample"],
+                cwd=root,
+                env=env_safe,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(native_safe.returncode, 0)
+            rec_safe = run_python_test_check("unittest", ["test_sample"], cwd=root, env=env_safe, timeout=30)
+            self.outcome(rec_safe, "failed")
+
+            env_unsafe = {**env_safe, "PYTHONSAFEPATH": ""}
+            native_unsafe = subprocess.run(
+                [sys.executable, "-B", "-m", "unittest", "test_sample"],
+                cwd=root,
+                env=env_unsafe,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(native_unsafe.returncode, 0)
+            rec_unsafe = run_python_test_check("unittest", ["test_sample"], cwd=root, env=env_unsafe, timeout=30)
+            self.outcome(rec_unsafe, "passed")
+
+            # 3) Same-name dependency fixturedata.py under pytest --import-mode=importlib.
+            if importlib.util.find_spec("pytest") is not None:
+                (lib_dir / "fixturedata.py").write_text("value = False\n", encoding="utf8")
+                (root / "fixturedata.py").write_text("value = True\n", encoding="utf8")
+                (root / "test_import.py").write_text(
+                    "import fixturedata\n\ndef test_dep():\n    assert fixturedata.value is True\n",
+                    encoding="utf8",
+                )
+                pt_args = ["--import-mode=importlib", "-p", "no:cacheprovider", "test_import.py"]
+                native_pt_safe = subprocess.run(
+                    [sys.executable, "-B", "-m", "pytest", *pt_args],
+                    cwd=root,
+                    env=env_safe,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(native_pt_safe.returncode, 0)
+                rec_pt_safe = run_python_test_check("pytest", pt_args, cwd=root, env=env_safe, timeout=30)
+                self.outcome(rec_pt_safe, "failed")
+
+                native_pt_unsafe = subprocess.run(
+                    [sys.executable, "-B", "-m", "pytest", *pt_args],
+                    cwd=root,
+                    env=env_unsafe,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(native_pt_unsafe.returncode, 0)
+                rec_pt_unsafe = run_python_test_check("pytest", pt_args, cwd=root, env=env_unsafe, timeout=30)
+                self.outcome(rec_pt_unsafe, "passed")
+
+    def test_r2_p2_keyboard_interrupt_parity_unittest_and_pytest(self):
+        # 1) unittest: test_a passes + test_b raises KeyboardInterrupt -> unverified (receipt_state='interrupted').
+        rec_ut_int = self.run_case(
+            "unittest",
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_a(self): self.assertTrue(True)\n"
+            "    def test_b(self): raise KeyboardInterrupt()\n",
+        )
+        self.assertEqual(rec_ut_int.receipt_state, "interrupted", msg=f"rec={rec_ut_int}")
+        self.outcome(rec_ut_int, "unverified")
+
+        # 2) unittest: test_a fails + test_b raises KeyboardInterrupt -> failed (counts.failed >= 1).
+        rec_ut_fail_int = self.run_case(
+            "unittest",
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_a(self): self.fail('prior failure')\n"
+            "    def test_b(self): raise KeyboardInterrupt()\n",
+        )
+        self.assertIsNotNone(rec_ut_fail_int.counts)
+        self.assertGreaterEqual(rec_ut_fail_int.counts.failed, 1, msg=f"rec={rec_ut_fail_int}")
+        self.outcome(rec_ut_fail_int, "failed")
+
+        # 3) Verify invalid flag, os._exit(1) -> failed, normal @unittest.skip -> unverified.
+        self.outcome(
+            self.run_case("unittest", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n", ["--bad-flag"]),
+            "failed",
+        )
+        self.outcome(
+            self.run_case("unittest", "import os, unittest\nclass T(unittest.TestCase):\n    def test_a(self): os._exit(1)\n"),
+            "failed",
+        )
+        self.outcome(
+            self.run_case("unittest", "import unittest\nclass T(unittest.TestCase):\n    @unittest.skip('s')\n    def test_a(self): pass\n"),
+            "unverified",
+        )
+
+        # 4) pytest parity for KeyboardInterrupt after pass vs after failure.
+        if importlib.util.find_spec("pytest") is not None:
+            rec_pt_int = self.run_case(
+                "pytest",
+                "def test_a(): assert True\ndef test_b(): raise KeyboardInterrupt()\n",
+            )
+            self.assertEqual(rec_pt_int.receipt_state, "interrupted", msg=f"rec={rec_pt_int}")
+            self.outcome(rec_pt_int, "unverified")
+
+            rec_pt_fail_int = self.run_case(
+                "pytest",
+                "def test_a(): assert False\ndef test_b(): raise KeyboardInterrupt()\n",
+            )
+            self.assertIsNotNone(rec_pt_fail_int.counts)
+            self.assertGreaterEqual(rec_pt_fail_int.counts.failed, 1, msg=f"rec={rec_pt_fail_int}")
+            self.outcome(rec_pt_fail_int, "failed")
 
     def test_p2_1_early_return_details_include_test_results(self):
         res_bad = evaluate_evidence_ladder(checks="not-a-sequence")  # type: ignore[arg-type]
