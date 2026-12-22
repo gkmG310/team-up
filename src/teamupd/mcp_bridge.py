@@ -1372,7 +1372,8 @@ class McpLeaseManager:
                     "paths": [str(p) for p in (card.get("paths") or [])],
                     "dependsOn": deps,
                     "eligibleRoles": eligible,
-                    "verifyCommands": card.get("verifyCommands") or [],
+                    "verifyCommands": card.get("verifyCommands"),
+                    "verifyCommandsKnown": ("verifyCommands" in card and card.get("verifyCommands") is not None),
                     "verifyPythonPath": card.get("verifyPythonPath") or [],
                     "timeoutSeconds": int(card.get("timeoutSeconds") or 1200),
                     "maxAttempts": int(card.get("maxAttempts") or 2),
@@ -2310,7 +2311,33 @@ class McpLeaseManager:
                                 if not cand_card.get("isolatedVerifyRequired"):
                                     any_card_ready = True
                                     break
-                                cand_cmds = _json_list(cand_card.get("verifyCommands"), [])
+                                raw_cand_cmds = cand_card.get("verifyCommands")
+                                if raw_cand_cmds is None:
+                                    matched_cmds: Any = None
+                                    list_ready_fn = getattr(self.store, "list_claimable_ready_candidates", None)
+                                    if callable(list_ready_fn):
+                                        try:
+                                            auth_cands = list_ready_fn(
+                                                available_roles={clean},
+                                                per_project_concurrency=int(limits["perProject"]),
+                                                max_active_projects=int(limits["maxProjects"]),
+                                            )
+                                        except Exception:
+                                            auth_cands = []
+                                        target_key = (str(cand_card.get("runId") or ""), str(cand_card.get("cardId") or ""))
+                                        for auth_cand in auth_cands or []:
+                                            if (
+                                                isinstance(auth_cand, dict)
+                                                and (str(auth_cand.get("runId") or ""), str(auth_cand.get("cardId") or "")) == target_key
+                                            ):
+                                                matched_cmds = auth_cand.get("verifyCommands")
+                                                break
+                                    if matched_cmds is None:
+                                        any_card_ready = True
+                                        break
+                                    cand_cmds = _json_list(matched_cmds, [])
+                                else:
+                                    cand_cmds = _json_list(raw_cand_cmds, [])
                                 try:
                                     img_key = tuple(required_docker_verify_images(cand_cmds))
                                 except ValueError:

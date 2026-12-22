@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -203,6 +204,106 @@ class TurboReviewTerminalTests(unittest.TestCase):
             self.assertEqual(len(blocked), 1)
             self.assertIn("reviewer process failed", blocked[0]["text"])
             accept_mock.assert_not_called()
+
+    def test_atomic_emit_event_suppresses_concurrent_accept_or_cancel_review_blocked(self) -> None:
+        for terminal_status in ("accepted", "cancelled"):
+            with self.subTest(terminal_status=terminal_status):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    store, detail = self._setup_ready_turbo_run(root)
+                    task_ref = detail["taskRef"]
+                    entered_emit = threading.Barrier(2)
+                    transition_done = threading.Barrier(2)
+                    orig_emit_event = store.emit_event
+                    intercepted = {"count": 0}
+                    emit_returns: list[object] = []
+
+                    def _failing_review_runner(*args, **kwargs):
+                        del args, kwargs
+                        raise RuntimeError("reviewer failed before concurrent terminal transition")
+
+                    def _barriering_emit_event(*args, **kwargs):
+                        kind = args[1] if len(args) > 1 else kwargs.get("kind")
+                        if kind == "review_blocked" and intercepted["count"] == 0:
+                            intercepted["count"] += 1
+                            entered_emit.wait(timeout=5.0)
+                            transition_done.wait(timeout=5.0)
+                        res = orig_emit_event(*args, **kwargs)
+                        if kind == "review_blocked":
+                            emit_returns.append(res)
+                        return res
+
+                    sched = DispatchScheduler(
+                        store=store,
+                        runtime=_DummyRuntime(),
+                        data_root=root / "sched",
+                        clis={},
+                        review_runner=_failing_review_runner,
+                    )
+                    errors: list[BaseException] = []
+
+                    def _run_turbo() -> None:
+                        try:
+                            sched._maybe_auto_accept_turbo(detail)
+                        except BaseException as exc:
+                            errors.append(exc)
+
+                    def _run_terminal_transition() -> None:
+                        try:
+                            entered_emit.wait(timeout=5.0)
+                            self._set_run_status(store, task_ref, terminal_status)
+                            transition_done.wait(timeout=5.0)
+                        except BaseException as exc:
+                            errors.append(exc)
+
+                    with (
+                        mock.patch.object(
+                            scheduler_mod,
+                            "should_auto_review_turbo",
+                            return_value=(True, {"reason": "test"}),
+                        ),
+                        mock.patch.object(store, "emit_event", side_effect=_barriering_emit_event),
+                        mock.patch.object(store, "accept_run_safely") as accept_mock,
+                    ):
+                        t1 = threading.Thread(target=_run_turbo)
+                        t2 = threading.Thread(target=_run_terminal_transition)
+                        t1.start()
+                        t2.start()
+                        t1.join(timeout=5.0)
+                        t2.join(timeout=5.0)
+
+                    self.assertEqual(errors, [])
+                    self.assertEqual(intercepted["count"], 1)
+                    self.assertEqual(emit_returns, [None])
+                    self.assertEqual(self._review_blocked_events(store, task_ref), [])
+                    accept_mock.assert_not_called()
+
+        # Control: active ready_to_accept run with matching fingerprint still emits 1 review_blocked.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store, detail = self._setup_ready_turbo_run(root)
+            task_ref = detail["taskRef"]
+            res_mismatch = store.emit_event(
+                task_ref=task_ref,
+                kind="review_blocked",
+                text="stale fp",
+                only_if_status="ready_to_accept",
+                require_active=True,
+                expected_fingerprint="deadbeef",
+            )
+            self.assertIsNone(res_mismatch)
+            res_ok = store.emit_event(
+                task_ref=task_ref,
+                kind="review_blocked",
+                text="active failure",
+                only_if_status="ready_to_accept",
+                require_active=True,
+                expected_fingerprint=str(detail["diffFingerprint"]),
+            )
+            self.assertIsNotNone(res_ok)
+            blocked = self._review_blocked_events(store, task_ref)
+            self.assertEqual(len(blocked), 1)
+            self.assertEqual(blocked[0]["text"], "active failure")
 
 
 if __name__ == "__main__":

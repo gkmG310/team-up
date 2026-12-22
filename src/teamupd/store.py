@@ -659,8 +659,28 @@ class TeamUpStore(StoreTelemetryMixin):
         sender_role: str = "system",
         text: str = "",
         meta: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        only_if_status: str | tuple[str, ...] | None = None,
+        require_active: bool = False,
+        expected_fingerprint: str = "",
+    ) -> dict[str, Any] | None:
         with self._tx() as (conn, pending):
+            if task_ref and (only_if_status is not None or require_active or expected_fingerprint):
+                row = conn.execute(
+                    "SELECT run_id, task_ref, status, archived, deleted FROM runs WHERE task_ref = ?",
+                    (task_ref,),
+                ).fetchone()
+                if row is None:
+                    return None
+                if require_active and (row["archived"] or row["deleted"]):
+                    return None
+                if only_if_status is not None:
+                    allowed = (only_if_status,) if isinstance(only_if_status, str) else tuple(only_if_status)
+                    if str(row["status"]) not in allowed:
+                        return None
+                if expected_fingerprint:
+                    cur_fp = str(self._project_run_detail_conn(conn, str(row["task_ref"])).get("diffFingerprint") or "")
+                    if cur_fp != expected_fingerprint:
+                        return None
             return self._append_event(
                 conn, pending,
                 kind=kind, project_id=project_id, task_ref=task_ref,

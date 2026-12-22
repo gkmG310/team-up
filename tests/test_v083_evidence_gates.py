@@ -1200,6 +1200,215 @@ class TestEvidenceGates(unittest.TestCase):
         self.assertEqual(out_trailing["level"], "L1", msg=f"out={out_trailing}")
         self.assertFalse(out_trailing["gate"]["passed"])
 
+    def test_r6_p1_1_xfail_run_false_and_xfailed_only(self) -> None:
+        l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
+        # Synthetic xfail(run=False) / bare x / xfailed-only must NOT promote to L2.
+        l1_cases = [
+            {
+                "name": "pytest",
+                "argv": ["pytest", "-q"],
+                "exitCode": 0,
+                "stdout": "x                                                                        [100%]\n1 xfailed in 0.01s\n",
+            },
+            {
+                "name": "pytest",
+                "argv": ["pytest", "-qq", "-s"],
+                "exitCode": 0,
+                "stdout": "x\n",
+            },
+            {
+                "name": "pytest",
+                "argv": ["pytest", "-q", "-rx"],
+                "exitCode": 0,
+                "stdout": (
+                    "x                                                                        [100%]\n"
+                    "=========================== short test summary info ============================\n"
+                    "XFAIL test_x.py::test_notrun - reason: not run [NOTRUN]\n"
+                    "1 xfailed in 0.01s\n"
+                ),
+            },
+            {
+                "name": "pytest",
+                "argv": ["pytest", "-q"],
+                "exitCode": 0,
+                "stdout": "XFAIL test_x.py::test_notrun [NOTRUN]\n",
+            },
+        ]
+        for rec in l1_cases:
+            out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+            self.assertEqual(out["level"], "L1", msg=f"rec={rec} out={out}")
+            self.assertFalse(out["gate"]["passed"], msg=f"rec={rec} out={out}")
+            self.assertTrue(
+                any(c.get("reason") == "zero_tests_executed" for c in out["failedChecks"]),
+                msg=f"rec={rec} out={out}",
+            )
+
+        # Mixed passing + xfailed still promotes to L2.
+        rec_mixed = {
+            "name": "pytest",
+            "argv": ["pytest", "-q"],
+            "exitCode": 0,
+            "stdout": ".x                                                                       [100%]\n1 passed, 1 xfailed in 0.02s\n",
+        }
+        out_mixed = evaluate_artifact_evidence(checks=[l1, rec_mixed], required_level="L2")
+        self.assertEqual(out_mixed["level"], "L2", msg=f"out={out_mixed}")
+        self.assertTrue(out_mixed["gate"]["passed"])
+
+        # Real pytest subprocess checks when pytest is installed.
+        if importlib.util.find_spec("pytest") is not None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                xfail_only_file = tmp_path / "test_xfail_only.py"
+                xfail_only_file.write_text(
+                    "import pytest\n\n"
+                    "@pytest.mark.xfail(run=False, reason='skip body')\n"
+                    "def test_not_executed():\n"
+                    "    assert False\n",
+                    encoding="utf-8",
+                )
+                for flags in (["-q"], ["-qq", "-s"], ["-q", "-rx"]):
+                    argv = [sys.executable, "-m", "pytest", *flags, str(xfail_only_file)]
+                    proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+                    rec = {
+                        "name": "pytest",
+                        "argv": argv,
+                        "exitCode": proc.returncode,
+                        "stdout": proc.stdout,
+                        "stderr": proc.stderr,
+                    }
+                    out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+                    self.assertEqual(out["level"], "L1", msg=f"flags={flags} rec={rec} out={out}")
+                    self.assertFalse(out["gate"]["passed"], msg=f"flags={flags} out={out}")
+
+                mixed_file = tmp_path / "test_xfail_mixed.py"
+                mixed_file.write_text(
+                    "import pytest\n\n"
+                    "def test_real_pass():\n"
+                    "    assert True\n\n"
+                    "@pytest.mark.xfail(run=False, reason='skip body')\n"
+                    "def test_not_executed():\n"
+                    "    assert False\n",
+                    encoding="utf-8",
+                )
+                argv_mixed = [sys.executable, "-m", "pytest", "-q", str(mixed_file)]
+                proc_m = subprocess.run(argv_mixed, capture_output=True, text=True, check=False)
+                rec_m = {
+                    "name": "pytest",
+                    "argv": argv_mixed,
+                    "exitCode": proc_m.returncode,
+                    "stdout": proc_m.stdout,
+                    "stderr": proc_m.stderr,
+                }
+                out_m = evaluate_artifact_evidence(checks=[l1, rec_m], required_level="L2")
+                self.assertEqual(out_m["level"], "L2", msg=f"rec={rec_m} out={out_m}")
+                self.assertTrue(out_m["gate"]["passed"])
+
+    def test_r6_p2_2_unittest_passing_method_with_skipped_subtests(self) -> None:
+        l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0}
+        # Synthetic default '.ss' and '-v' with 'test_core ... ok' must stay L2.
+        passing_subtest_outputs = [
+            ".ss\n----------------------------------------------------------------------\nRan 1 test in 0.001s\n\nOK (skipped=2)\n",
+            (
+                "test_core (test_sub.TestSub.test_core) ... ok\n"
+                "test_core (test_sub.TestSub.test_core) (i=0) ... skipped 'skip 0'\n"
+                "test_core (test_sub.TestSub.test_core) (i=1) ... skipped 'skip 1'\n\n"
+                "----------------------------------------------------------------------\n"
+                "Ran 1 test in 0.001s\n\n"
+                "OK (skipped=2)\n"
+            ),
+        ]
+        for stderr in passing_subtest_outputs:
+            rec = {
+                "name": "unittest",
+                "argv": ["python", "-m", "unittest", "test_sub"],
+                "exitCode": 0,
+                "stderr": stderr,
+            }
+            out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+            self.assertEqual(out["level"], "L2", msg=f"stderr={stderr!r} out={out}")
+            self.assertTrue(out["gate"]["passed"])
+
+        # Pure 2-skipped unittest (default 'ss' and verbose all-skipped) must remain L1.
+        all_skipped_outputs = [
+            "ss\n----------------------------------------------------------------------\nRan 2 tests in 0.001s\n\nOK (skipped=2)\n",
+            (
+                "test_a (test_skip.TestSkip.test_a) ... skipped 'nope'\n"
+                "test_b (test_skip.TestSkip.test_b) ... skipped 'nope'\n\n"
+                "----------------------------------------------------------------------\n"
+                "Ran 2 tests in 0.001s\n\n"
+                "OK (skipped=2)\n"
+            ),
+        ]
+        for stderr in all_skipped_outputs:
+            rec = {
+                "name": "unittest",
+                "argv": ["python", "-m", "unittest", "test_skip"],
+                "exitCode": 0,
+                "stderr": stderr,
+            }
+            out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+            self.assertEqual(out["level"], "L1", msg=f"stderr={stderr!r} out={out}")
+            self.assertFalse(out["gate"]["passed"])
+            self.assertTrue(
+                any(c.get("reason") == "zero_tests_executed" for c in out["failedChecks"]),
+                msg=f"stderr={stderr!r} out={out}",
+            )
+
+        # Real unittest subprocess verification (default and -v).
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            subtest_file = tmp_path / "test_subtests_real.py"
+            subtest_file.write_text(
+                "import unittest\n\n"
+                "class TestSub(unittest.TestCase):\n"
+                "    def test_core(self):\n"
+                "        self.assertEqual(1 + 1, 2)\n\n"
+                "    def test_subtests(self):\n"
+                "        for i in range(2):\n"
+                "            with self.subTest(i=i):\n"
+                "                self.skipTest(f'skip {i}')\n",
+                encoding="utf-8",
+            )
+            for extra in ([], ["-v"]):
+                argv = [sys.executable, "-m", "unittest", *extra, "test_subtests_real"]
+                proc = subprocess.run(argv, cwd=tmp, capture_output=True, text=True, check=False)
+                rec = {
+                    "name": "unittest",
+                    "argv": argv,
+                    "exitCode": proc.returncode,
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+                out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+                self.assertEqual(out["level"], "L2", msg=f"extra={extra} rec={rec} out={out}")
+                self.assertTrue(out["gate"]["passed"])
+
+            all_skip_file = tmp_path / "test_all_skipped_real.py"
+            all_skip_file.write_text(
+                "import unittest\n\n"
+                "class TestAllSkip(unittest.TestCase):\n"
+                "    @unittest.skip('skip a')\n"
+                "    def test_a(self):\n"
+                "        self.assertTrue(True)\n\n"
+                "    @unittest.skip('skip b')\n"
+                "    def test_b(self):\n"
+                "        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            for extra in ([], ["-v"]):
+                argv = [sys.executable, "-m", "unittest", *extra, "test_all_skipped_real"]
+                proc = subprocess.run(argv, cwd=tmp, capture_output=True, text=True, check=False)
+                rec = {
+                    "name": "unittest",
+                    "argv": argv,
+                    "exitCode": proc.returncode,
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+                out = evaluate_artifact_evidence(checks=[l1, rec], required_level="L2")
+                self.assertEqual(out["level"], "L1", msg=f"extra={extra} rec={rec} out={out}")
+                self.assertFalse(out["gate"]["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

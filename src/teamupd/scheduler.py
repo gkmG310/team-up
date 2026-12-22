@@ -3973,10 +3973,7 @@ class DispatchScheduler:
                                 self.wake()
                             self._sync_keep_awake_from_state()
                             return
-                        if (
-                            exc.code in ("run_already_terminal", "task_archived", "task_not_found")
-                            or self._is_run_terminal_or_inactive(task_ref)
-                        ):
+                        if exc.code in ("run_already_terminal", "task_archived", "task_not_found"):
                             return
                         if _turbo_dispatch_fenced():
                             return
@@ -3987,12 +3984,15 @@ class DispatchScheduler:
                                 task_ref=task_ref,
                                 text=f"turbo 合入前只读评审未能完成，已暂停自动合入: {redact_secrets_only(str(exc))[:240]}",
                                 meta={"autoReviewError": redact_secrets_only(str(exc))[:300], "gateMetrics": gate_metrics},
+                                only_if_status="ready_to_accept",
+                                require_active=True,
+                                expected_fingerprint=expected_fp,
                             )
                         except Exception:
                             pass
                         return
                     except Exception as exc:
-                        if _turbo_dispatch_fenced() or self._is_run_terminal_or_inactive(task_ref):
+                        if _turbo_dispatch_fenced():
                             return
                         try:
                             self.store.emit_event(
@@ -4001,6 +4001,9 @@ class DispatchScheduler:
                                 task_ref=task_ref,
                                 text=f"turbo 合入前只读评审未能完成，已暂停自动合入: {redact_secrets_only(str(exc))[:240]}",
                                 meta={"autoReviewError": redact_secrets_only(str(exc))[:300], "gateMetrics": gate_metrics},
+                                only_if_status="ready_to_accept",
+                                require_active=True,
+                                expected_fingerprint=expected_fp,
                             )
                         except Exception:
                             pass
@@ -4018,7 +4021,7 @@ class DispatchScheduler:
                         if any_configured
                         else "未配置可用的只读评审端（Codex 或 Antigravity），已暂停 turbo 自动合入，请人工复核或配置评审端。"
                     )
-                    if _turbo_dispatch_fenced() or self._is_run_terminal_or_inactive(task_ref):
+                    if _turbo_dispatch_fenced():
                         return
                     try:
                         self.store.emit_event(
@@ -4027,6 +4030,9 @@ class DispatchScheduler:
                             task_ref=task_ref,
                             text=err_text,
                             meta={"autoReviewError": err_code, "gateMetrics": gate_metrics},
+                            only_if_status="ready_to_accept",
+                            require_active=True,
+                            expected_fingerprint=expected_fp,
                         )
                     except Exception:
                         pass
@@ -4041,7 +4047,7 @@ class DispatchScheduler:
                 expected_fingerprint=expected_fp,
             )
         except Exception as exc:
-            if _turbo_dispatch_fenced() or self._is_run_terminal_or_inactive(task_ref):
+            if _turbo_dispatch_fenced():
                 return
             try:
                 self.store.emit_event(
@@ -4050,6 +4056,9 @@ class DispatchScheduler:
                     task_ref=task_ref,
                     text=f"turbo 自动合入冲突，保留在待验收状态: {redact_secrets_only(str(exc))[:240]}",
                     meta={"autoAcceptError": redact_secrets_only(str(exc))[:300]},
+                    only_if_status="ready_to_accept",
+                    require_active=True,
+                    expected_fingerprint=expected_fp,
                 )
             except Exception:
                 pass

@@ -974,6 +974,80 @@ class DockerMultiRuntimeTests(unittest.TestCase):
         finally:
             t.doCleanups()
 
+    def test_r6_fallback_unknown_verify_commands_probes_node_and_claims(self) -> None:
+        import sqlite3
+        from teamupd import docker_verify
+        from teamupd.runtime import LocalWorktreeRuntime
+        from test_v083_remote_policy_routing import RemotePolicyRoutingTests
+
+        t = RemotePolicyRoutingTests()
+        t.setUp()
+        try:
+            run = t._create_run(
+                eligible_roles=["geminiweb", "kimiwork"],
+                cards=[
+                    {
+                        "cardId": "card-1",
+                        "title": "remote up",
+                        "summary": "up",
+                        "paths": ["src/ok.py"],
+                        "eligibleRoles": ["geminiweb"],
+                    },
+                    {
+                        "cardId": "card-2",
+                        "title": "inherited node downstream",
+                        "summary": "down",
+                        "paths": ["src/target.js"],
+                        "dependsOn": ["card-1"],
+                        "verifyCommands": [{"name": "js", "argv": ["node", "--check", "src/target.js"]}],
+                        "eligibleRoles": ["kimiwork"],
+                    },
+                ],
+            )
+            up_job = t.store.claim_next_dispatch(available_roles={"geminiweb"})
+            self.assertIsNotNone(up_job)
+            t.store.finish_dispatch(up_job["dispatchId"], passed=True, commit_sha="f" * 40, summary="ok")
+
+            # Verify fallback directly marks verifyCommands as unknown (None, verifyCommandsKnown=False).
+            fb = t.mgr._queued_cards_fallback("kimiwork")
+            self.assertEqual(len(fb), 1)
+            self.assertIsNone(fb[0]["verifyCommands"])
+            self.assertFalse(fb[0]["verifyCommandsKnown"])
+
+            probed_images: list[str] = []
+
+            def _fake_probe(image: str = "", **kwargs):
+                del kwargs
+                img = str(image or "")
+                probed_images.append(img)
+                if img == "node:22-slim":
+                    return {"ok": True, "reason": "", "image": img, "dockerVersion": "27.0"}
+                return {"ok": False, "reason": f"docker_image_missing: {img}", "image": img}
+
+            t.runtime.is_isolated_verify_ready = LocalWorktreeRuntime().is_isolated_verify_ready
+            orig_read = t.store._read
+            failed_once = {"done": False}
+
+            def _flaky_read():
+                if not failed_once["done"]:
+                    failed_once["done"] = True
+                    raise sqlite3.OperationalError("simulated primary queued_cards SQL error")
+                return orig_read()
+
+            with (
+                mock.patch.object(t.store, "_read", side_effect=_flaky_read),
+                mock.patch.object(docker_verify, "probe_docker_verify_runtime", side_effect=_fake_probe),
+            ):
+                res = t.mgr.wait_for_card(role="kimiwork", timeout_sec=0, auto_claim=True)
+
+            self.assertTrue(failed_once["done"])
+            self.assertTrue(res.get("claimed"), msg=f"unexpected wait_for_card result: {res}")
+            self.assertEqual(res.get("card", {}).get("cardId") or res.get("cardId"), "card-2")
+            self.assertIn("node:22-slim", probed_images)
+            self.assertNotIn("python:3.12-slim", probed_images)
+        finally:
+            t.doCleanups()
+
 
 if __name__ == "__main__":
     unittest.main()

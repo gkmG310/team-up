@@ -95,13 +95,17 @@ _FINAL_COLLECT_ONLY_LINE_RE = re.compile(
 )
 _PYTEST_QQ_COLLECT_COUNT_LINE_RE = re.compile(r"^[^\s:]+\.py:\s*\d+$")
 _FINAL_SKIPPED_ONLY_LINE_RE = re.compile(
-    r"(?i)^=*\s*(?:\d+\s+(?:skipped|deselected|warnings?)(?:\s*,\s*)?)+(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
+    r"(?i)^=*\s*(?:\d+\s+(?:skipped|deselected|xfailed|warnings?)(?:\s*,\s*)?)+(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
 )
 _ZERO_PASSED_PYTEST_SUMMARY_RE = re.compile(
-    r"(?i)^=*\s*(?:\d+\s+(?:skipped|deselected|warnings?)\s*,\s*)*0\s+passed(?:\s*,\s*\d+\s+(?:skipped|deselected|warnings?))*(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
+    r"(?i)^=*\s*(?:\d+\s+(?:skipped|deselected|xfailed|warnings?)\s*,\s*)*0\s+passed(?:\s*,\s*\d+\s+(?:skipped|deselected|xfailed|warnings?))*(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
 )
 _UNITTEST_RAN_RE = re.compile(r"(?i)^ran\s+(\d+)\s+tests?\b")
 _UNITTEST_OK_SKIPPED_RE = re.compile(r"(?i)^ok\s*\(\s*skipped\s*=\s*(\d+)\s*\)$")
+_UNITTEST_PROGRESS_LINE_RE = re.compile(r"^[.suFxXE]+$")
+_UNITTEST_VERBOSE_PASS_LINE_RE = re.compile(
+    r"(?i)\.\.\.\s+(?:ok|expected failure|unexpected success)\s*$"
+)
 _CARGO_ZERO_PASSED_RE = re.compile(
     r"(?i)^test result:\s*ok\.\s*0\s+passed;\s*0\s+failed;\s*\d+\s+ignored\b"
 )
@@ -115,7 +119,7 @@ _FAILED_PYTEST_SUMMARY_LINE_RE = re.compile(
 )
 _FAILED_CARGO_SUMMARY_LINE_RE = re.compile(r"(?i)^test result:\s*failed\.")
 _POSITIVE_PYTEST_SUMMARY_LINE_RE = re.compile(
-    r"(?i)^=*\s*(?:\d+\s+[a-z][a-z ]*,\s*)*[1-9]\d*\s+(?:passed|failed|errors?|xpassed|xfailed)(?:\s*,\s*\d+\s+[a-z][a-z ]*)*(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
+    r"(?i)^=*\s*(?:\d+\s+[a-z][a-z ]*,\s*)*[1-9]\d*\s+(?:passed|failed|errors?|xpassed)(?:\s*,\s*\d+\s+[a-z][a-z ]*)*(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?\s*=*$"
 )
 _POSITIVE_OTHER_SUMMARY_LINE_RE = re.compile(
     r"(?i)^(?:ran\s+[1-9]\d*\s+tests?(?:\s+in\s+[\d.]+s)?|test result:\s*ok\.\s*[1-9]\d*\s+passed\b.*|[1-9]\d*\s+passing(?:\s*\([^)]+\))?|tests?:?\s+(?:\d+\s+[a-z]+,\s*)*[1-9]\d*\s+passed\b.*)$"
@@ -173,6 +177,8 @@ def _has_zero_tests_output(
             return True
 
     # Unittest all-skipped: `Ran N tests ...` followed by `OK (skipped=N)` (or skipped >= N).
+    # Keep L2 when a passing-method indicator is present (e.g. `.ss` or `test_core ... ok`
+    # when a passing test method skips multiple subTests).
     ut_ran: int | None = None
     ut_skipped: int | None = None
     for ln in lines:
@@ -182,8 +188,14 @@ def _has_zero_tests_output(
         m_skip = _UNITTEST_OK_SKIPPED_RE.match(ln)
         if m_skip:
             ut_skipped = int(m_skip.group(1))
-    if ut_ran is not None and ut_skipped is not None and ut_skipped >= ut_ran:
-        return True
+    if ut_ran is not None and ut_skipped is not None and ut_ran > 0 and ut_skipped >= ut_ran:
+        has_ut_pass_indicator = any(
+            (_UNITTEST_PROGRESS_LINE_RE.match(ln) and "." in ln)
+            or _UNITTEST_VERBOSE_PASS_LINE_RE.search(ln)
+            for ln in lines
+        )
+        if not has_ut_pass_indicator:
+            return True
 
     has_positive_pytest_summary = any(_POSITIVE_PYTEST_SUMMARY_LINE_RE.match(ln) for ln in lines)
     has_positive_summary = has_positive_pytest_summary or any(
@@ -195,6 +207,9 @@ def _has_zero_tests_output(
             _PYTEST_QQ_COLLECT_COUNT_LINE_RE.match(s_lines[-1]) for s_lines in stream_lines_list
         ):
             return True
+
+    if "[notrun]" in clean_text.lower() and not has_positive_summary:
+        return True
 
     if not has_positive_summary:
         if _FINAL_SKIPPED_ONLY_LINE_RE.match(lines[-1]):
@@ -216,7 +231,7 @@ def _has_zero_tests_output(
         has_executed_progress = False
         for ln in lines:
             m = _PYTEST_PROGRESS_LINE_RE.match(ln)
-            if m and any(ch in ".uFxXE" for ch in m.group("syms")):
+            if m and any(ch in ".uFXE" for ch in m.group("syms")):
                 has_executed_progress = True
                 break
         if not has_executed_progress:
