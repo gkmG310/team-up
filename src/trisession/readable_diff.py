@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import ast
 from difflib import unified_diff
 from itertools import islice, zip_longest
 import json
 from pathlib import Path
 import re
+import textwrap
 from time import monotonic
 
 from .attempt_worktree import GitOutputLimitError, _git
@@ -118,13 +120,84 @@ def _is_numeric_token_metric(key: str | None, value: str) -> bool:
     return bool(key and key.casefold() in _NUMERIC_TOKEN_METRIC_KEYS and re.fullmatch(r"[0-9]+", value))
 
 
-def _redact_assignment_kv(match: re.Match[str]) -> str:
+def _redact_assignment_kv(match: re.Match[str], *, suffix: str = "") -> str:
     key, sep, value = match.groups()
     if value == _REDACTED or _is_numeric_token_metric(key, value):
         return match.group(0)
-    if key in _PY_NON_SECRET_TUPLE_KEYS and sep.strip() in ("==", "==="):
+    if suffix == ".py" and key in _PY_NON_SECRET_TUPLE_KEYS and sep.strip() in ("==", "==="):
         return match.group(0)
     return f"{key}{sep}{_REDACTED}"
+
+
+def _is_safe_py_multiline_non_secret_paren(
+    lines: list[str],
+    start_idx: int,
+    *,
+    max_lines: int = 40,
+) -> bool:
+    """Return True iff lines[start_idx..] form a complete, safe Python assignment expression.
+
+    Rejects single-quoted/concatenated string wrappers and 1-element string/bytes/f-string/binop
+    tuples (which can hide secrets across lines), while allowing multi-element tuple keys,
+    numeric tuples, booleans, and comparisons/boolops.
+    """
+    collected: list[str] = []
+    depth = 0
+    end_limit = min(len(lines), start_idx + max_lines)
+    for j in range(start_idx, end_limit):
+        cur = lines[j]
+        collected.append(cur)
+        in_q = ""
+        k = 0
+        while k < len(cur):
+            ch = cur[k]
+            if in_q:
+                if ch == "\\":
+                    k += 2
+                    continue
+                if ch == in_q:
+                    in_q = ""
+            else:
+                if ch == "#":
+                    break
+                if ch in ('"', "'"):
+                    in_q = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            k += 1
+        if j > start_idx and depth <= 0:
+            if depth < 0:
+                return False
+            break
+    if depth != 0:
+        return False
+    try:
+        stmt = textwrap.dedent("\n".join(collected))
+        tree = ast.parse(stmt)
+    except (SyntaxError, ValueError):
+        return False
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
+        return False
+    val = tree.body[0].value
+    if isinstance(val, (ast.BoolOp, ast.Compare)):
+        return True
+    if isinstance(val, ast.UnaryOp) and isinstance(val.op, ast.Not):
+        return True
+    if isinstance(val, ast.Constant) and isinstance(val.value, (bool, int, float)):
+        return True
+    if isinstance(val, ast.Tuple):
+        if len(val.elts) >= 2:
+            return True
+        if len(val.elts) == 1:
+            elt = val.elts[0]
+            if isinstance(elt, (ast.JoinedStr, ast.BinOp)):
+                return False
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, (str, bytes)):
+                return False
+            return True
+    return False
 
 
 def safe_path(path: str) -> str:
@@ -378,7 +451,7 @@ def _redact_json_kv_line(text: str) -> tuple[str, bool]:
     return out, ambiguous
 
 
-def _redact_line_checked_ex(text: str) -> tuple[str, bool, int]:
+def _redact_line_checked_ex(text: str, *, suffix: str = "") -> tuple[str, bool, int]:
     if not text:
         return text, False, 0
     out = _PEM_BEGIN_RE.sub(_REDACTED, text)
@@ -392,7 +465,7 @@ def _redact_line_checked_ex(text: str) -> tuple[str, bool, int]:
         json_ambig, unclosed_depth = False, 0
     out = _AUTH_HEADER_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
-    out = _ASSIGN_KV_RE.sub(_redact_assignment_kv, out)
+    out = _ASSIGN_KV_RE.sub(lambda m: _redact_assignment_kv(m, suffix=suffix), out)
     for pat in _TOKEN_PATTERNS:
         out = pat.sub(_REDACTED, out)
     out = _PEM_BASE64_LINE_RE.sub(_REDACTED, out)
@@ -521,7 +594,7 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
     continuation_mode: str | None = None
     bracket_depth = 0
 
-    for line in lines:
+    for line_idx, line in enumerate(lines):
         if in_pem:
             out_lines.append(_REDACTED)
             end_matches = list(_PEM_END_RE.finditer(line))
@@ -628,7 +701,7 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                 continue
             if rhs_strip.startswith("`"):
                 if _has_closed_single_quote(rhs_strip, "`"):
-                    redacted_line, line_ambig, unclosed_depth = _redact_line_checked_ex(line)
+                    redacted_line, line_ambig, unclosed_depth = _redact_line_checked_ex(line, suffix=suffix)
                     if line_ambig:
                         ambiguous = True
                     if unclosed_depth > 0:
@@ -656,6 +729,7 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                         and sep.strip() == "="
                         and rhs_strip == "("
                         and lhs.strip() in _PY_NON_SECRET_TUPLE_KEYS
+                        and _is_safe_py_multiline_non_secret_paren(lines, line_idx)
                     ):
                         out_lines.append(line)
                         continue
@@ -736,7 +810,7 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                     numeric_yaml_line_index = len(out_lines)
                     numeric_yaml_redacted = f"{prefix}{raw_key}{sep}{_REDACTED}"
 
-        redacted_line, line_ambig, unclosed_depth = _redact_line_checked_ex(line)
+        redacted_line, line_ambig, unclosed_depth = _redact_line_checked_ex(line, suffix=suffix)
         if line_ambig:
             ambiguous = True
         if unclosed_depth > 0:

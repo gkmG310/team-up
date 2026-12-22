@@ -572,6 +572,31 @@ class ReadableDiffTest(unittest.TestCase):
         self.assertNotIn("supersecret", spaced_eq)
         self.assertIn("[SECRET_REDACTED]", spaced_eq)
 
+        # Codex R2 P1-1: multiline paren wrapping a string / concatenated string / 1-elem string tuple
+        # MUST redact & flag ambiguous; .ini `group_key==secret` MUST NOT hit Python `==` exemption.
+        for bad_py in (
+            'group_key = (\n    "review_canary_123"\n)\n',
+            'group_key = (\n    "review_canary_123"\n    "part2"\n)\n',
+            'group_key = (\n    "review_canary_123",\n)\n',
+        ):
+            b_out, b_amb = readable_diff._redact_document_checked(bad_py, suffix=".py")
+            self.assertNotIn("review_canary_123", b_out, f"leaked in .py: {bad_py!r}")
+            self.assertTrue(b_amb, f"expected ambiguous in .py: {bad_py!r}")
+
+        ini_eq_out, _ = readable_diff._redact_document_checked("group_key==review_canary_123", suffix=".ini")
+        self.assertNotIn("review_canary_123", ini_eq_out)
+        self.assertIn("[SECRET_REDACTED]", ini_eq_out)
+
+        # Positive controls: numeric 1-elem tuple, multi-elem tuple, and Python bool/compare stay readable.
+        for good_py in (
+            "dedup_key = (\n    1,\n)\n",
+            'dedup_key = (\n    "a",\n    "b",\n)\n',
+            "is_quoted_key = (\n    True\n)\n",
+        ):
+            g_out, g_amb = readable_diff._redact_document_checked(good_py, suffix=".py")
+            self.assertFalse(g_amb, f"unexpected ambiguous: {good_py!r}")
+            self.assertNotIn("[SECRET_REDACTED]", g_out, f"unexpected redaction: {good_py!r}")
+
 
 if __name__ == "__main__":
     unittest.main()
