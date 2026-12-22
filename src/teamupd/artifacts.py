@@ -524,14 +524,18 @@ def evaluate_artifact_evidence(
         legacy_failed: list[dict[str, Any]] = []
         legacy_kinds: list[str] = []
         for item in checks_list:
-            if (
-                isinstance(item, Mapping)
-                and "kind" in item
+            if not isinstance(item, Mapping):
+                continue
+            raw_kind = item.get("kind")
+            clean_kind = str(raw_kind).strip().lower() if isinstance(raw_kind, str) else ""
+            is_legacy_kind = clean_kind in ("readback_confirmed", "conclusion_present", "citations_present")
+            if is_legacy_kind or (
+                "kind" in item
                 and not item.get("name")
                 and not item.get("checkName")
                 and not item.get("argv")
             ):
-                kind = str(item.get("kind") or "").strip() or "artifact_acceptance_check"
+                kind = str(raw_kind or "").strip() or "artifact_acceptance_check"
                 legacy_kinds.append(kind)
                 legacy_failed.append(
                     {

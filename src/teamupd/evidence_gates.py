@@ -42,6 +42,14 @@ _L1_EXES: frozenset[str] = frozenset(
     {"py_compile", "tsc", "ruff", "eslint", "mypy", "flake8", "pylint", "pyright", "biome"}
 )
 _PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$|^py$")
+_INFO_ONLY_FLAGS: frozenset[str] = frozenset({"--version", "-V", "--help", "-h"})
+_INFO_ONLY_SUBCOMMANDS: frozenset[str] = frozenset({"help", "version"})
+_VERSION_SHORT_V_EXES: frozenset[str] = frozenset(
+    {"node", "npm", "pnpm", "yarn", "tsc", "eslint", "deno", "bun"}
+)
+_LEGACY_ARTIFACT_CHECK_KINDS: frozenset[str] = frozenset(
+    {"readback_confirmed", "conclusion_present", "citations_present"}
+)
 
 
 def normalize_evidence_level(raw: Any) -> str:
@@ -83,16 +91,83 @@ def _classify_name_only(check_name: str) -> str:
     return ""
 
 
+def _validate_argv(argv: Any) -> list[str] | None:
+    """Return stripped argv token list iff argv is a non-empty list/tuple of non-empty strings."""
+    if not isinstance(argv, (list, tuple)) or len(argv) == 0:
+        return None
+    out: list[str] = []
+    for tok in argv:
+        if not isinstance(tok, str):
+            return None
+        clean = tok.strip()
+        if not clean:
+            return None
+        out.append(clean)
+    return out
+
+
+def _is_non_executing_info_argv(exe: str, rest: Sequence[str]) -> bool:
+    """Return True if argv only queries version/help info rather than executing a real check."""
+    args_before_dd: list[str] = []
+    for tok in rest:
+        if tok == "--":
+            break
+        args_before_dd.append(tok)
+
+    first_pos = ""
+    for tok in args_before_dd:
+        if tok in _INFO_ONLY_FLAGS:
+            return True
+        if tok == "-v" and exe in _VERSION_SHORT_V_EXES:
+            return True
+        if not first_pos and not tok.startswith("-"):
+            first_pos = tok.lower()
+
+    if first_pos in _INFO_ONLY_SUBCOMMANDS:
+        return True
+
+    # Bare `ruff -v` (with no subcommand or target path) does not execute a lint check.
+    if exe == "ruff" and not first_pos and "-v" in args_before_dd:
+        return True
+
+    return False
+
+
+def _is_python_script_argv(tokens: Sequence[str]) -> bool:
+    """Return True iff tokens invoke a Python interpreter with a script path (not -c/-m/info)."""
+    if not tokens:
+        return False
+    exe = _exe_stem(tokens[0])
+    if not _PYTHON_EXE_RE.match(exe):
+        return False
+    rest = tokens[1:]
+    if _is_non_executing_info_argv(exe, rest):
+        return False
+    idx = 0
+    while idx < len(rest):
+        tok = rest[idx]
+        if tok in ("-m", "-c", "-"):
+            return False
+        if tok.startswith("-"):
+            if tok in ("-W", "-X") and idx + 1 < len(rest):
+                idx += 2
+            else:
+                idx += 1
+            continue
+        return True
+    return False
+
+
 def _classify_argv_command(argv: Sequence[Any] | None) -> str:
     """Classify strictly from executable and subcommand/module tokens, never file paths or -k args."""
-    if not isinstance(argv, Sequence) or isinstance(argv, (str, bytes, bytearray)):
-        return ""
-    tokens = [tok.strip() for tok in argv if isinstance(tok, str) and tok.strip()]
-    if not tokens:
+    tokens = _validate_argv(argv)
+    if tokens is None:
         return ""
 
     exe = _exe_stem(tokens[0])
     rest = tokens[1:]
+    if _is_non_executing_info_argv(exe, rest):
+        return ""
 
     # Unwrap common runners (uv run ..., poetry run ..., npx ..., pnpm/yarn exec/dlx ...)
     if exe in ("uv", "poetry") and rest and rest[0].lower() == "run":
@@ -155,6 +230,9 @@ def _classify_argv_command(argv: Sequence[Any] | None) -> str:
             tok = rest[idx]
             if tok == "-m" and idx + 1 < len(rest):
                 mod = rest[idx + 1].strip().lower().split(".", 1)[0]
+                mod_rest = rest[idx + 2 :]
+                if _is_non_executing_info_argv(mod, mod_rest):
+                    return ""
                 if mod in _L3_EXES:
                     return "L3"
                 if mod in _L2_EXES:
@@ -184,11 +262,20 @@ def classify_check_level(
 ) -> str:
     """Classify a verification check into L1/L2/L3 from check name and executable/subcommand only.
 
+    When `argv` is explicitly provided, it MUST be a well-formed executed check command
+    (not a version/help probe, unknown executable, or malformed argv) to promote to L1/L2.
     Returns 'L0' (fail-closed unknown) when neither command nor check name identifies a known tier.
     """
-    cmd_level = _classify_argv_command(argv)
-    if cmd_level:
-        return cmd_level
+    if argv is not None:
+        tokens = _validate_argv(argv)
+        if tokens is None:
+            return "L0"
+        cmd_level = _classify_argv_command(tokens)
+        if cmd_level:
+            return cmd_level
+        if _is_python_script_argv(tokens) and _classify_name_only(check_name) == "L3":
+            return "L3"
+        return "L0"
     name_level = _classify_name_only(check_name)
     if name_level:
         return name_level
@@ -206,10 +293,27 @@ def _parse_check_record(raw: Any, idx: int) -> dict[str, Any]:
     raw_name = raw.get("name") if raw.get("name") is not None else raw.get("checkName")
     clean_name = str(raw_name).strip() if isinstance(raw_name, str) else ""
     display_name = clean_name or f"check-{idx}"
-    raw_argv = raw.get("argv")
-    argv = list(raw_argv) if isinstance(raw_argv, (list, tuple)) else None
+    has_argv = "argv" in raw and raw["argv"] is not None
+    raw_argv = raw.get("argv") if has_argv else None
 
-    auto_level = classify_check_level(clean_name, argv)
+    raw_kind = raw.get("kind")
+    clean_kind = str(raw_kind).strip().lower() if isinstance(raw_kind, str) else ""
+    if clean_kind in _LEGACY_ARTIFACT_CHECK_KINDS or (
+        "kind" in raw and not clean_name and not has_argv
+    ):
+        legacy_name = (
+            str(raw_kind).strip()
+            if isinstance(raw_kind, str) and str(raw_kind).strip()
+            else display_name
+        )
+        return {
+            "name": legacy_name,
+            "level": "L0",
+            "passed": False,
+            "reason": "legacy_artifact_acceptance_check_not_code_evidence",
+        }
+
+    auto_level = classify_check_level(clean_name, raw_argv)  # type: ignore[arg-type]
     level = auto_level
     invalid_level_reason = ""
     if "level" in raw and raw["level"] is not None:

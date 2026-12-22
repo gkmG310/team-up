@@ -1,7 +1,13 @@
 """Offline unit tests for L1-L4 evidence gates and artifacts integration."""
 from __future__ import annotations
 
+from pathlib import Path
+import sys
 import unittest
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO / "src") not in sys.path:
+    sys.path.insert(0, str(REPO / "src"))
 
 from teamupd.artifacts import evaluate_artifact_evidence
 from teamupd.evidence_gates import (
@@ -299,6 +305,127 @@ class TestEvidenceGates(unittest.TestCase):
         self.assertTrue(res["blockers"])
         self.assertEqual(res["failedChecks"][0]["name"], "readback_confirmed")
         self.assertNotEqual(res["failedChecks"][0]["name"], "check-1")
+
+    def test_reject_version_and_help_probes_regardless_of_check_name(self) -> None:
+        # ruff --version + pytest --version (exitCode=0) MUST NOT pass L2.
+        r_ver = evaluate_artifact_evidence(
+            checks=[
+                {"name": "lint", "argv": ["ruff", "--version"], "exitCode": 0},
+                {"name": "unit_tests", "argv": ["pytest", "--version"], "exitCode": 0},
+            ],
+            required_level="L2",
+        )
+        self.assertEqual(r_ver["level"], "L0")
+        self.assertFalse(r_ver["tiers"]["L1"])
+        self.assertFalse(r_ver["tiers"]["L2"])
+        self.assertFalse(r_ver["gate"]["passed"])
+
+        # python -V + python -V (exitCode=0, names lint/unit_tests) MUST NOT pass L2.
+        r_py_v = evaluate_artifact_evidence(
+            checks=[
+                {"name": "lint", "argv": ["python", "-V"], "exitCode": 0},
+                {"name": "unit_tests", "argv": ["python", "-V"], "exitCode": 0},
+            ],
+            required_level="L2",
+        )
+        self.assertEqual(r_py_v["level"], "L0")
+        self.assertFalse(r_py_v["tiers"]["L1"])
+        self.assertFalse(r_py_v["tiers"]["L2"])
+        self.assertFalse(r_py_v["gate"]["passed"])
+
+        # Additional help/version probes (python --help, tsc -v, ruff help, python -m pytest --version).
+        for name, argv in (
+            ("lint", ["python", "--help"]),
+            ("unit_tests", ["python", "-h"]),
+            ("typecheck", ["tsc", "-v"]),
+            ("lint", ["eslint", "-v"]),
+            ("lint", ["ruff", "help"]),
+            ("lint", ["ruff", "-v"]),
+            ("unit_tests", ["python", "-m", "pytest", "--version"]),
+            ("unit_tests", ["uv", "run", "pytest", "--help"]),
+        ):
+            self.assertEqual(classify_check_level(name, argv), "L0", msg=f"{name}: {argv}")
+
+    def test_reject_legacy_readback_confirmed_even_with_lint_name(self) -> None:
+        entry = {"kind": "readback_confirmed", "name": "lint", "ok": True}
+        r_art = evaluate_artifact_evidence(checks=[entry], required_level="L1")
+        self.assertEqual(r_art["level"], "L0")
+        self.assertFalse(r_art["tiers"]["L1"])
+        self.assertFalse(r_art["gate"]["passed"])
+
+        r_lad = evaluate_evidence_ladder(checks=[entry])
+        self.assertEqual(r_lad["level"], "L0")
+        self.assertFalse(r_lad["tiers"]["L1"])
+        self.assertTrue(r_lad["blockers"])
+
+    def test_reject_unknown_executable_and_malformed_argv_from_l1_l2(self) -> None:
+        bad_argvs: list[object] = [
+            ["echo", "ok"],
+            ["true"],
+            [],
+            "ruff check .",
+            123,
+            ["ruff", 123],
+            ["ruff", ""],
+            ["   "],
+        ]
+        for bad_argv in bad_argvs:
+            r_l1 = evaluate_artifact_evidence(
+                checks=[{"name": "lint", "argv": bad_argv, "exitCode": 0}],
+                required_level="L1",
+            )
+            self.assertEqual(r_l1["level"], "L0", msg=f"L1 should reject argv={bad_argv!r}")
+            self.assertFalse(r_l1["tiers"]["L1"])
+            self.assertFalse(r_l1["gate"]["passed"])
+
+            r_l2 = evaluate_artifact_evidence(
+                checks=[
+                    {"name": "lint", "argv": ["ruff", "check", "."], "exitCode": 0},
+                    {"name": "unit_tests", "argv": bad_argv, "exitCode": 0},
+                ],
+                required_level="L2",
+            )
+            self.assertEqual(r_l2["level"], "L0", msg=f"L2 should reject argv={bad_argv!r}")
+            self.assertFalse(r_l2["tiers"]["L2"])
+            self.assertFalse(r_l2["gate"]["passed"])
+
+    def test_real_executed_checks_promote_l2_and_nonzero_exit_fails(self) -> None:
+        # Real ruff check . + pytest -q with exitCode=0 passes L2.
+        r_pass = evaluate_artifact_evidence(
+            checks=[
+                {"name": "lint", "argv": ["ruff", "check", "."], "exitCode": 0},
+                {"name": "unit_tests", "argv": ["pytest", "-q"], "exitCode": 0},
+            ],
+            required_level="L2",
+        )
+        self.assertEqual(r_pass["level"], "L2")
+        self.assertTrue(r_pass["tiers"]["L1"])
+        self.assertTrue(r_pass["tiers"]["L2"])
+        self.assertTrue(r_pass["gate"]["passed"])
+
+        # Real python -m py_compile + python -m unittest -v with exitCode=0 passes L2.
+        r_py = evaluate_artifact_evidence(
+            checks=[
+                {"name": "compile", "argv": ["python", "-m", "py_compile", "a.py"], "exitCode": 0},
+                {"name": "unit_tests", "argv": ["python", "-B", "-m", "unittest", "tests.test_foo", "-v"], "exitCode": 0},
+            ],
+            required_level="L2",
+        )
+        self.assertEqual(r_py["level"], "L2")
+        self.assertTrue(r_py["gate"]["passed"])
+
+        # Non-zero exitCode fails L2.
+        r_fail = evaluate_artifact_evidence(
+            checks=[
+                {"name": "lint", "argv": ["ruff", "check", "."], "exitCode": 0},
+                {"name": "unit_tests", "argv": ["pytest", "-q"], "exitCode": 1},
+            ],
+            required_level="L2",
+        )
+        self.assertEqual(r_fail["level"], "L1")
+        self.assertTrue(r_fail["tiers"]["L1"])
+        self.assertFalse(r_fail["tiers"]["L2"])
+        self.assertFalse(r_fail["gate"]["passed"])
 
 
 if __name__ == "__main__":
