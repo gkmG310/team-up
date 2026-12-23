@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import gzip
 import http.client
 import json
 from pathlib import Path
@@ -264,6 +265,81 @@ class TestV084Integration(unittest.TestCase):
         self.app.remote_access.revoke_all_sessions()
         self.app.broadcaster.notify_live_progress()
         self.assertTrue(sse_closed.wait(timeout=3.0), "SSE stream must terminate after revoke_all")
+
+    def _raw_get(self, path: str, headers: dict | None = None) -> tuple[int, dict, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request("GET", path, headers=dict(headers or {}))
+            resp = conn.getresponse()
+            body = resp.read()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+        finally:
+            conn.close()
+
+    def test_static_gzip_compression_and_light_remote_pair(self) -> None:
+        js_path = REPO / "window" / "kimi_vendor" / "workbench.js"
+        raw_js = js_path.read_bytes()
+
+        st, hdrs, gz_body = self._raw_get("/workbench.js", {"Accept-Encoding": "gzip"})
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("content-encoding"), "gzip")
+        self.assertIn("Accept-Encoding", hdrs.get("vary", ""))
+        self.assertEqual(hdrs.get("cache-control"), "no-store")
+        self.assertEqual(int(hdrs["content-length"]), len(gz_body))
+        self.assertEqual(gzip.decompress(gz_body), raw_js)
+        self.assertLess(len(gz_body) / len(raw_js), 0.35)
+        self.assertGreaterEqual(len(self.app._gzip_cache), 1)
+
+        st_q0, h_q0, body_q0 = self._raw_get("/workbench.js", {"Accept-Encoding": "gzip;q=0"})
+        self.assertEqual(st_q0, 200)
+        self.assertNotIn("content-encoding", h_q0)
+        self.assertIn("Accept-Encoding", h_q0.get("vary", ""))
+        self.assertEqual(body_q0, raw_js)
+
+        st_no, h_no, body_no = self._raw_get("/workbench.js")
+        self.assertEqual(st_no, 200)
+        self.assertNotIn("content-encoding", h_no)
+        self.assertIn("Accept-Encoding", h_no.get("vary", ""))
+        self.assertEqual(body_no, raw_js)
+
+        from teamupd.server import _accepts_gzip
+        self.assertTrue(_accepts_gzip("br, gzip;q=1.0"))
+        self.assertFalse(_accepts_gzip("gzip;q=0.0"))
+        self.assertFalse(_accepts_gzip("br, deflate"))
+
+        self.app.remote_access.set_pin("135790")
+        self.app.remote_access.configure(enabled=True, allowed_hosts=["demo.tail000000.ts.net"])
+        remote_hdrs = {
+            "Host": "demo.tail000000.ts.net",
+            "X-Forwarded-Host": "demo.tail000000.ts.net",
+            "X-Forwarded-Proto": "https",
+            "Origin": "https://demo.tail000000.ts.net",
+        }
+        for p in ("/", "/index.html"):
+            st_r, h_r, pair_html = self._raw_get(p, remote_hdrs)
+            self.assertEqual(st_r, 200)
+            self.assertLess(len(pair_html), 4096)
+            self.assertIn("Accept-Encoding", h_r.get("vary", ""))
+            self.assertIn(b"remote-pair.js", pair_html)
+            self.assertIn(b'id="remote-auth-form"', pair_html)
+            self.assertNotIn(b"workbench.js", pair_html)
+            self.assertNotIn(b"app.js", pair_html)
+            self.assertNotIn(b"snapshot.js", pair_html)
+
+        st_pair, p_pair, h_pair = self._req("POST", "/api/auth/pair", body={"pin": "135790"}, headers=remote_hdrs)
+        self.assertEqual(st_pair, 200)
+        self.assertTrue(p_pair["authenticated"])
+        cookie_kv = h_pair["set-cookie"].split(";", 1)[0]
+        authed_hdrs = {**remote_hdrs, "Cookie": cookie_kv}
+        st_full, _, full_html = self._raw_get("/", authed_hdrs)
+        self.assertEqual(st_full, 200)
+        self.assertIn(b"workbench.js", full_html)
+        self.assertIn(b'id="teamup-workbench"', full_html)
+
+        st_loc, _, loc_html = self._raw_get("/", {"Host": f"127.0.0.1:{self.port}"})
+        self.assertEqual(st_loc, 200)
+        self.assertIn(b"workbench.js", loc_html)
+        self.assertIn(b'id="teamup-workbench"', loc_html)
 
     def test_store_event_forwards_to_feishu_bot_redacted(self) -> None:
         self.app._on_store_event({

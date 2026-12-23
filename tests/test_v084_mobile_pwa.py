@@ -626,6 +626,163 @@ runScenario().catch((err) => {
         )
         self.assertIn("ALL_BEHAVIOR_CHECKS_PASSED", proc.stdout)
 
+    def test_remote_pair_html_js_contract_and_node_behavior(self) -> None:
+        html_path = VENDOR / "remote-pair.html"
+        js_path = VENDOR / "remote-pair.js"
+        html_bytes = html_path.read_bytes()
+        js_bytes = js_path.read_bytes()
+        self.assertLess(len(html_bytes), 4096)
+        self.assertLess(len(html_bytes), 2560)
+        self.assertLess(len(js_bytes), 2560)
+        html = html_bytes.decode("utf-8")
+        js = js_bytes.decode("utf-8")
+
+        csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'"
+        self.assertIn(csp, html)
+        self.assertNotIn("<style", html.lower())
+        self.assertNotRegex(html, r'\sstyle\s*=')
+        self.assertNotRegex(html, r'\son[a-z]+\s*=')
+        for body in re.findall(r"<script\b[^>]*>(.*?)</script>", html, re.S | re.I):
+            self.assertEqual(body.strip(), "")
+        self.assertIn('<link rel="manifest" href="/manifest.json">', html)
+        self.assertIn('<link rel="stylesheet" href="/mobile.css">', html)
+        self.assertIn('<script defer src="/remote-pair.js"></script>', html)
+        for forbidden in ("workbench.js", "app.js", "snapshot.js"):
+            self.assertNotIn(forbidden, html)
+
+        overlay_m = re.search(r'<[^>]*id="remote-auth-overlay"[^>]*>', html)
+        self.assertIsNotNone(overlay_m)
+        self.assertNotIn("hidden", overlay_m.group(0))
+        for el_id in (
+            "remote-auth-title", "remote-auth-form", "remote-auth-pin",
+            "remote-auth-error", "remote-auth-submit",
+        ):
+            self.assertIn(f'id="{el_id}"', html)
+
+        _check_balanced_js_delimiters(js)
+        self.assertNotIn("workbench.js", js)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        harness = r"""
+const vm = require("vm");
+const src = process.env.PAIR_SRC;
+
+function makeEl(id) {
+  const listeners = {};
+  return {
+    id, value: "", textContent: "", disabled: false, hidden: false,
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    async dispatch(type, ev = {}) {
+      for (const fn of (listeners[type] || [])) await fn(ev);
+    },
+  };
+}
+
+function makeResp(status, bodyObj) {
+  return { ok: status >= 200 && status < 300, status, async json() { return bodyObj; } };
+}
+
+async function flush() {
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 10));
+}
+
+async function runEnv(statusResp, pairImpl) {
+  const els = {};
+  for (const id of ["remote-auth-form", "remote-auth-pin", "remote-auth-error", "remote-auth-submit"]) {
+    els[id] = makeEl(id);
+  }
+  let reloads = 0;
+  const calls = [];
+  let disabledAtPair = null;
+  const mockFetch = async (url, opts = {}) => {
+    calls.push({ url, opts });
+    if (url === "/api/auth/status") return makeResp(statusResp.status || 200, statusResp.body);
+    if (url === "/api/auth/pair") {
+      disabledAtPair = els["remote-auth-submit"].disabled;
+      return pairImpl(url, opts);
+    }
+    throw new Error("unexpected url " + url);
+  };
+  const windowObj = {
+    fetch: mockFetch,
+    location: { reload() { reloads += 1; } },
+  };
+  const sandbox = {
+    window: windowObj,
+    document: { getElementById(id) { return els[id] || null; } },
+    fetch: mockFetch,
+  };
+  vm.runInNewContext(src, sandbox);
+  await flush();
+  return { els, calls, pairResult: () => reloads, getReloads: () => reloads, getDisabledAtPair: () => disabledAtPair };
+}
+
+async function main() {
+  // 1) Successful pairing triggers reload and keeps credentials/body intact
+  let env = await runEnv({ body: { authenticated: false, isRemote: true } }, async () => makeResp(200, { ok: true, authenticated: true }));
+  env.els["remote-auth-pin"].value = "123456";
+  await env.els["remote-auth-form"].dispatch("submit", { preventDefault() {} });
+  await flush();
+  if (env.getReloads() !== 1) throw new Error("expected reload on pair success, got " + env.getReloads());
+  if (env.getDisabledAtPair() !== true) throw new Error("submit button not disabled during pair");
+  if (env.els["remote-auth-submit"].disabled) throw new Error("submit button not re-enabled after pair");
+  const pairCall = env.calls.find((c) => c.url === "/api/auth/pair");
+  if (!pairCall || pairCall.opts.credentials !== "same-origin" || pairCall.opts.method !== "POST") {
+    throw new Error("bad pair fetch options: " + JSON.stringify(pairCall));
+  }
+  if (JSON.parse(pairCall.opts.body).pin !== "123456") throw new Error("bad pair body");
+  const statusCall = env.calls.find((c) => c.url === "/api/auth/status");
+  if (!statusCall || statusCall.opts.credentials !== "same-origin") throw new Error("bad status fetch options");
+
+  // 2) 429 pin_locked_out shows retryAfter seconds and does not reload
+  env = await runEnv({ body: { authenticated: false, isRemote: true } }, async () => makeResp(429, { ok: false, code: "pin_locked_out", retryAfter: 137 }));
+  env.els["remote-auth-pin"].value = "000000";
+  await env.els["remote-auth-form"].dispatch("submit", { preventDefault() {} });
+  await flush();
+  const lockMsg = env.els["remote-auth-error"].textContent;
+  if (!lockMsg.includes("137") || !lockMsg.includes("锁")) throw new Error("bad lockout message: " + lockMsg);
+  if (env.getReloads() !== 0) throw new Error("lockout must not reload");
+  if (env.els["remote-auth-submit"].disabled) throw new Error("button stuck disabled after lockout");
+
+  // 3) Wrong PIN shows error and does not reload
+  env = await runEnv({ body: { authenticated: false, isRemote: true } }, async () => makeResp(401, { ok: false, code: "invalid_pin" }));
+  env.els["remote-auth-pin"].value = "999999";
+  await env.els["remote-auth-form"].dispatch("submit", { preventDefault() {} });
+  await flush();
+  if (!env.els["remote-auth-error"].textContent.trim()) throw new Error("wrong PIN must set error text");
+  if (env.getReloads() !== 0) throw new Error("wrong PIN must not reload");
+
+  // 4) Already authenticated status triggers reload
+  env = await runEnv({ body: { authenticated: true, isRemote: true } }, async () => makeResp(200, {}));
+  if (env.getReloads() !== 1) throw new Error("expected reload when already authenticated");
+
+  // 5) Non-remote status triggers reload
+  env = await runEnv({ body: { authenticated: true, isRemote: false } }, async () => makeResp(200, {}));
+  if (env.getReloads() !== 1) throw new Error("expected reload for non-remote status");
+
+  console.log("REMOTE_PAIR_BEHAVIOR_PASSED");
+}
+
+main().catch((err) => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            env={**os.environ, "PAIR_SRC": js},
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("REMOTE_PAIR_BEHAVIOR_PASSED", proc.stdout)
+
     def test_v084_docs_align_with_8443_and_notify_wait_cli(self) -> None:
         doc = DOCS_PATH.read_text(encoding="utf-8")
         self.assertIn("tailscale serve status", doc)

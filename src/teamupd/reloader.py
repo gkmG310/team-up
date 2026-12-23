@@ -93,6 +93,8 @@ REQUIRED_SNAPSHOT_FILES = (
     Path("window/kimi_vendor/index.html"),
     Path("window/kimi_vendor/manifest.json"),
     Path("window/kimi_vendor/mobile.css"),
+    Path("window/kimi_vendor/remote-pair.html"),
+    Path("window/kimi_vendor/remote-pair.js"),
     Path("window/kimi_vendor/styles.css"),
     Path("window/kimi_vendor/sw.js"),
     Path("window/kimi_vendor/public-projection.js"),

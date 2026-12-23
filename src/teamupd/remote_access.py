@@ -86,6 +86,8 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 PUBLIC_SHELL_PATHS: frozenset[str] = frozenset((
     "/",
     "/index.html",
+    "/remote-pair.html",
+    "/remote-pair.js",
     "/styles.css",
     "/mobile.css",
     "/app.js",

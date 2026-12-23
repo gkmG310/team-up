@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import copy
+import gzip
 import hashlib
 import hmac
 import inspect
@@ -331,6 +332,30 @@ class EventBroadcaster:
             return self._seq, self._live_tick
 
 
+_GZIP_COMPRESSIBLE_SUFFIXES = frozenset((".js", ".css", ".html", ".json", ".svg"))
+_GZIP_CACHE_MAX_ITEMS = 32
+
+
+def _accepts_gzip(header_value: str) -> bool:
+    for part in str(header_value or "").split(","):
+        name, sep, params = part.strip().lower().partition(";")
+        if name.strip() != "gzip":
+            continue
+        allowed = True
+        if sep:
+            for param in params.split(";"):
+                key, eq, val = param.strip().partition("=")
+                if eq and key.strip().lower() == "q":
+                    try:
+                        if float(val.strip()) <= 0:
+                            allowed = False
+                    except ValueError:
+                        allowed = False
+        if allowed:
+            return True
+    return False
+
+
 class TeamUpApp:
     """Shared application state bound into the ThreadingHTTPServer."""
 
@@ -396,6 +421,8 @@ class TeamUpApp:
         self.lead_discusser = lead_discusser
         self.lead_synthesizer = lead_synthesizer
         self.lead_request_budget_sec = float(lead_request_budget_sec) if lead_request_budget_sec > 0 else 110.0
+        self._gzip_cache: dict[tuple[str, bool, int, int], bytes] = {}
+        self._gzip_cache_lock = threading.Lock()
         self._lead_session_lock = threading.Lock()
         self._lead_session_cache: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
         self._lead_session_gen: dict[tuple[str, str, str, str, str], int] = {}
@@ -1741,13 +1768,39 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             ctype = "text/css; charset=utf-8"
         elif target.suffix == ".html":
             ctype = "text/html; charset=utf-8"
+        compressible = target.suffix.lower() in _GZIP_COMPRESSIBLE_SUFFIXES
+        body = raw
+        use_gzip = False
+        if compressible and len(raw) >= 512 and _accepts_gzip(self.headers.get("Accept-Encoding") or ""):
+            try:
+                st = target.stat()
+            except OSError:
+                st = None
+            if st is not None:
+                key = (str(target), target.name.lower() == "index.html", st.st_mtime_ns, len(raw))
+                with self.app._gzip_cache_lock:
+                    gz = self.app._gzip_cache.get(key)
+                if gz is None:
+                    gz = gzip.compress(raw, compresslevel=6)
+                    with self.app._gzip_cache_lock:
+                        cache = self.app._gzip_cache
+                        if key not in cache and len(cache) >= _GZIP_CACHE_MAX_ITEMS:
+                            cache.pop(next(iter(cache)), None)
+                        cache[key] = gz
+                if len(gz) < len(raw):
+                    body = gz
+                    use_gzip = True
         self.send_response(200)
         self.send_header("Content-Type", ctype or "application/octet-stream")
-        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if compressible:
+            self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(raw)
+        self.wfile.write(body)
 
     def _handle_sse(self, since: int, project_id: str) -> None:
         self.send_response(200)
@@ -1851,7 +1904,9 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
         # Static workbench assets
         if not path.startswith("/api/") and path != "/snapshot.js":
-            if self._is_remote():
+            is_remote = self._is_remote()
+            ok_rem = False
+            if is_remote:
                 ok_rem, _, st_rem, code_rem = self._authorize_request(path, write=False)
                 if not ok_rem:
                     self._send_json({"ok": False, "code": code_rem}, status=st_rem, close=True)
@@ -1859,6 +1914,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             elif not self._local_host_ok():
                 self._send_json({"ok": False, "code": "forbidden"}, status=403, close=True)
                 return
+            if is_remote and path in ("/", "/index.html") and ok_rem:
+                if not self.app.remote_access.validate_session(self.headers.get("Cookie") or ""):
+                    self._serve_static("remote-pair.html")
+                    return
             self._serve_static("index.html" if path == "/" else path)
             return
 
