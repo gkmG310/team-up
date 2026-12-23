@@ -691,7 +691,28 @@
     ["^最后更新 (.+)$", "Last updated $1"],
     ["^版本 (.+)$", "Version $1"],
     ["^工作区 (.+)$", "Workspace $1"],
-    ["^分支 (.+)$", "Branch $1"]
+    ["^分支 (.+)$", "Branch $1"],
+    ["^独立复核\\s*·\\s*(.+)$", "Independent Review · $1"],
+    ["^复核结果[:：]\\s*(.+)$", "Review Verdict: $1"],
+    ["^CLI\\s*·\\s*主控统筹\\s*·\\s*(\\d+/\\d+)\\s*绿灯$", "CLI · Lead Orchestration · $1 passed"],
+    ["^正在统筹\\s*(\\d+)\\s*张卡片：已绿灯交付\\s*(\\d+)\\s*张，执行中\\s*(\\d+)\\s*张。?$", "Coordinating $1 cards: $2 passed, $3 active."],
+    ["^我把「(.+)」拆给下面几位成员同步推进：$", "Split \"$1\" across these agents in parallel:"],
+    ["^已交付\\s*「(.+)」$", "Delivered \"$1\""],
+    ["^执行中\\s*「(.+)」$", "Running \"$1\""],
+    ["^当前项目共\\s*(\\d+)\\s*条记录（敏感字段已脱敏）$", "$1 record(s) in current project (secrets redacted)"],
+    ["^开工审批\\s*·\\s*(.+)$", "Start Approval · $1"],
+    ["^(\\d+)\\s*张工作卡$", "$1 cards"],
+    ["^(.+)\\s*·\\s*(\\d+)\\s*个会话$", "$1 · $2 sessions"],
+    ["^看改动\\s*→$", "View Diff →"],
+    ["^本次推进需要你确认后继续放行$", "Approval required to continue"],
+    ["^等待你确认$", "Awaiting your OK"],
+    ["^主协调提醒$", "Lead Reminder"],
+    ["^已通过$", "Approved"],
+    ["^说下想做什么，主控会按复杂度自动规划分工（说「先讨论」可先只读探讨）\\s*(?:\\.\\.\\.|…)$", "Describe what to build — the lead plans & routes by complexity (say 'discuss first' for read-only)..."],
+    ["^已加载改动预览$", "Diff preview loaded"],
+    ["^修改\\s*·\\s*(.+)$", "Modified · $1"],
+    ["^新增\\s*·\\s*(.+)$", "Added · $1"],
+    ["^删除\\s*·\\s*(.+)$", "Deleted · $1"]
   ];
 
   var COMPILED_RULES = ZH_EN_RULES.map(function (pair) {
@@ -795,6 +816,11 @@
     if (typeof el.removeAttribute === "function") el.removeAttribute(name);
   }
 
+  function isBuiltInSentinelText(el) {
+    var txt = (el && typeof el.textContent === "string") ? el.textContent.trim() : "";
+    return txt === "新任务" || txt === "默认项目" || txt === "New Task" || txt === "Default Project";
+  }
+
   function isSkippedElement(el) {
     if (!el || el.nodeType !== 1) return false;
     var tag = (el.tagName || el.nodeName || "").toUpperCase();
@@ -807,6 +833,7 @@
     var ce = getAttr(el, "contenteditable");
     if (ce !== null && String(ce).toLowerCase() !== "false") return true;
     if (el.isContentEditable) return true;
+    if (isBuiltInSentinelText(el)) return false;
     var id = el.id || getAttr(el, "id") || "";
     if (id && SKIP_IDS[id]) return true;
     if (el.classList && typeof el.classList.contains === "function") {
@@ -927,6 +954,11 @@
       return;
     }
     if (node.nodeType === 1) {
+      var tagName = (node.tagName || node.nodeName || "").toUpperCase();
+      if (tagName === "TEXTAREA") {
+        if (!hasSkippedAncestor(node)) syncElementAttrs(node);
+        return;
+      }
       if (isSkippedElement(node) || hasSkippedAncestor(node)) return;
       syncElementAttrs(node);
     }
