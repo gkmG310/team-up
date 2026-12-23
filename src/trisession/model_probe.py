@@ -39,7 +39,7 @@ _OPENCODE_GO_URL = re.compile(r"https://opencode\.ai/(?:zen/go(?:/v1)?|inference
 UNKNOWN_DISPLAY_NAME = "未识别档位"
 REASONING_EFFORTS = frozenset({"disabled", "enabled", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "on", "off"})
 _CODEX_EFFORTS = REASONING_EFFORTS - {"disabled", "enabled", "on", "off"}
-ROLE_EFFORT_OVERRIDES = frozenset({"codex", "dsh", "opencode", "antigravity", "kimicode", "zcode"})
+ROLE_EFFORT_OVERRIDES = frozenset({"codex", "dsh", "opencode", "antigravity", "kimicode", "zcode", "codebuddy"})
 ANTIGRAVITY_EXE = "AppData/Local/agy/bin/agy.exe"
 # Ascending effort order for the Antigravity slider; new levels must keep low->high ranking.
 _AGY_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -1839,6 +1839,7 @@ def _probe_zcode(profile: Path, pin: object = None, *, local_direct: bool = Fals
 
 
 _CODEBUDDY_HELP_MODELS_RE = re.compile(r"Currently supported\s*:\s*\(([^)]+)\)", re.IGNORECASE)
+_CODEBUDDY_EFFORTS = frozenset(("minimal", "low", "medium", "high", "xhigh", "max"))
 _CODEBUDDY_META_MAX = 120
 _CODEBUDDY_HELP_OUTPUT_LIMIT = 64 * 1024
 _CODEBUDDY_HELP_CACHE_LOCK = threading.Lock()
@@ -1955,6 +1956,7 @@ def _probe_codebuddy(
 ) -> dict[str, Any]:
     """Read-only probe of CodeBuddy settings, whitelisted models.json metadata, and --help model list."""
     default_model: str | None = None
+    default_effort: str | None = None
     candidates: list[str] = []
     sources: list[str] = []
     meta_by_id: dict[str, dict[str, Any]] = {}
@@ -1970,6 +1972,11 @@ def _probe_codebuddy(
                 default_model = dm
                 candidates.append(dm)
                 sources.append("codebuddy_settings")
+            for field in ("effort", "reasoningEffort"):
+                raw_effort = settings_data.get(field)
+                if isinstance(raw_effort, str) and raw_effort.strip().lower() in _CODEBUDDY_EFFORTS:
+                    default_effort = raw_effort.strip().lower()
+                    break
 
         models_data, models_err = _safe_read_json(home_path / ".codebuddy" / "models.json")
         had_error = had_error or models_err
@@ -2046,14 +2053,20 @@ def _probe_codebuddy(
         if default_entry
         else (display_name_for_model(default_model) if default_model else None)
     )
+    stale = (had_error and not sources) or not sources
+    supports_effort_override = not stale and any(
+        entry.get("supportedEfforts") and not entry.get("effortLocked") for entry in avail
+    )
     return {
         "defaultModel": default_model,
+        "defaultEffort": default_effort,
         "defaultDisplayName": default_display,
         "availableModels": avail,
         "supportsCliOverride": True,
+        "supportsEffortOverride": supports_effort_override,
         "cliFlag": ROLE_CLI_FLAGS["codebuddy"],
         "source": "+".join(sources) if sources else "unavailable",
-        "stale": (had_error and not sources) or not sources,
+        "stale": stale,
     }
 
 
