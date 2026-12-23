@@ -160,7 +160,7 @@ class TestFeishuBot(unittest.TestCase):
     def test_four_subscribed_events_redaction_and_deduplication(self) -> None:
         self.assertEqual(
             SUBSCRIBED_EVENTS,
-            {"ready_to_accept", "approval_required", "review_blocked", "task_failed"},
+            {"ready_to_accept", "approval_required", "review_blocked", "task_failed", "task_accepted"},
         )
         transport = _FakeTransport()
         cfg = FeishuBotConfig(
@@ -208,7 +208,45 @@ class TestFeishuBot(unittest.TestCase):
             self.assertFalse(res_dup["sent"])
             self.assertTrue(res_dup["deduplicated"])
 
-        self.assertEqual(len(transport.sent_cards), 4)
+        # Real store code acceptance (approval_decided status=accepted) & artifact acceptance map to task_accepted
+        # and deduplicate across event shapes for the same task, while non-accepted approval_decided is ignored.
+        ignored = svc.handle_teamup_event({
+            "kind": "approval_decided",
+            "taskRef": "TASK-ACC-1",
+            "text": "起跑已批准",
+            "meta": {"status": "running", "outcome": "approved"},
+        })
+        self.assertFalse(ignored["sent"])
+        self.assertEqual(ignored["reason"], "unsubscribed_event")
+
+        acc_code = svc.handle_teamup_event({
+            "kind": "approval_decided",
+            "taskRef": "TASK-ACC-1",
+            "text": "任务 TASK-ACC-1 验收合入完成",
+            "meta": {"finalRequestId": "final-1", "status": "accepted", "outcome": "approved"},
+        })
+        self.assertTrue(acc_code["sent"])
+        self.assertIn("[已完成] TASK-ACC-1", json.dumps(acc_code["card"], ensure_ascii=False))
+
+        acc_dup = svc.handle_teamup_event({
+            "kind": "workbench_sync",
+            "taskRef": "TASK-ACC-1",
+            "text": "已合入",
+            "meta": {"status": "accepted"},
+        })
+        self.assertFalse(acc_dup["sent"])
+        self.assertTrue(acc_dup["deduplicated"])
+
+        acc_art = svc.handle_teamup_event({
+            "kind": "artifact_accepted",
+            "taskRef": "TASK-ACC-2",
+            "text": "产物验收完成",
+            "meta": {"artifactType": "doc", "status": "accepted"},
+        })
+        self.assertTrue(acc_art["sent"])
+        self.assertIn("[已完成] TASK-ACC-2", json.dumps(acc_art["card"], ensure_ascii=False))
+
+        self.assertEqual(len(transport.sent_cards), 7)
 
         # Unsubscribed event is ignored.
         r_unsub = svc.handle_teamup_event({"kind": "heartbeat_tick", "taskRef": "TASK-9"})

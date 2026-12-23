@@ -51,7 +51,7 @@ __all__ = [
 ]
 
 SUBSCRIBED_EVENTS: frozenset[str] = frozenset(
-    {"ready_to_accept", "approval_required", "review_blocked", "task_failed"}
+    {"ready_to_accept", "approval_required", "review_blocked", "task_failed", "task_accepted"}
 )
 
 _EVENT_META: dict[str, tuple[str, str]] = {
@@ -59,11 +59,13 @@ _EVENT_META: dict[str, tuple[str, str]] = {
     "approval_required": ("待批准", "orange"),
     "review_blocked": ("审查阻断", "red"),
     "task_failed": ("任务失败", "red"),
+    "task_accepted": ("已完成", "blue"),
 }
 
 _WORKBENCH_EVENTS = {
     "pending_approval": "approval_required",
     "ready_to_accept": "ready_to_accept",
+    "accepted": "task_accepted",
     "failed": "task_failed",
     "review_blocked": "review_blocked",
 }
@@ -695,12 +697,16 @@ def _normalize_event(event: Mapping[str, Any]) -> _FeishuEvent:
     kind = raw_kind
     if raw_kind == "workbench_sync" or (raw_kind == "lead_plan" and status == "pending_approval"):
         kind = _WORKBENCH_EVENTS.get(status, "")
+    elif raw_kind == "artifact_accepted" or (raw_kind == "approval_decided" and status == "accepted") or raw_kind == "accepted":
+        kind = "task_accepted"
     task_ref = field("taskRef", "task_ref", "taskId", "task_id", "runId")
     request_id = field("requestId", "request_id", "approvalId")
     round_fields = (request_id, field("issueVersion"), field("roundSeq"), field("attempt"), field("reviewId"))
     round_key = ""
     if any(round_fields):
         round_key = json.dumps(round_fields, ensure_ascii=False)
+    elif kind == "task_accepted":
+        round_key = "accepted"
     elif kind in ("ready_to_accept", "task_failed", "review_blocked"):
         # The store emits one event per status transition and retries get a new sequence.
         seq = field("seq", "id")
