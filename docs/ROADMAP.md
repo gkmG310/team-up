@@ -2,8 +2,8 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项、**合回 `main` 分支（确保 `main` 始终指向最新已发布稳定版）**、在 `main` 上打 tag 并推送；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.8.5`（`main` / `refs/tags/v0.8.5`，最后同步日期：2026-12-24）
-> **推进总路线（已拍板）**：**`v0.3.0`–`v0.8.5` 已发布；后续唯一顺序：`v0.8.6` A 主线提速/并发/成本控制 + B/C 并行私测 → `v0.8.7` 官方轻云受限写入复审窗口 → `v0.9.0` 风险触发异构核验 + 最小已验收记忆。**
+> **现网基线**：`v0.8.5`（`main` / `refs/tags/v0.8.5.1`，最后同步日期：2026-12-24）
+> **推进总路线（已拍板 · 全球化本地优先主线）**：**`v0.3.0`–`v0.8.5.1` 已发布；后续唯一顺序：`v0.8.6` 全球开箱与传播破冰（一键安装 / EN-ZH 双语 / Gemini Web 2 分钟向导）→ `v0.8.7` 海外交付闭环与重度内核提速（GitHub PR + 证据门禁/审校接主路径 + Slack/Discord + ACP + 单位成本/并发提速）→ `v0.8.8` Tauri v2 100% Rust 原生桌面薄壳与社区模块化 → `v0.9.0` 风险触发异构核验 + 最小已验收记忆 + Web/Desktop 开放规范。**
 
 ---
 
@@ -104,17 +104,28 @@
   - **全自动默认推进与飞书人话任务卡**：默认启用 `turbo` 尽量自动推进；飞书卡片重构为 `[状态] 项目名 · 任务标题` 与人话目标/参与者/改动摘要/结论（任务号下沉页脚、过滤内部枚举），自动验收合入时抑制 `[待验收]` 重复推卡与二次提示音，合并冲突/异常稳定告警。
   - **零刷新平滑 SSE 与慢网/移动首屏提速**：SSE 服务端推送可见 `event: keepalive`，前端解除永久断连锁并支持指数退避、45s 心跳看门狗与切屏静默回补；静态资产启用内容哈希 ETag + `Cache-Control: no-cache`（304 零字节秒开，排除 `sw.js`/`remote-pair.html`）、`/snapshot.js` 启用 gzip 压缩，并新增零内联脚本的苹果风启动进度条 `#v5-boot-loader`。
   - **P0 Badcase 根治与 CodeBuddy `--effort` 解锁**：worktree 签出与越界修复强制 LF、自动清理良性行尾/验测阶段越界漂移、严格归一远程 MCP 失败 `reason_code` 并在环境受阻时自动换端；解锁 `CodeBuddyAdapter` 与 `model_probe` 六档推理等级（`minimal/low/medium/high/xhigh/max`）。
+  - **发版后增补（`v0.8.5.1` / `refs/tags/v0.8.5.1`）**：新增项目文件夹归档与一键恢复（`projects.deleted` 事务原子迁移、旧已删文件夹不回魂、左栏隐藏且任务不散落、二级抽屉「任务管理」新增「已归档项目」卡片、保护 `proj-default` 与拦截进行中/待验收任务）。
 
 ---
 
-## 二、下一阶段工程演进路线（R4 联合路线图，已拍板）
+## 二、下一阶段工程演进路线（全球化本地优先主线，已拍板）
 
-1. **`v0.8.6`（重度用户提速/并发/成本控制主线 + 两个并行私测，不阻塞主线）**：
-   - **A 主线**：修复 `runtime.py` 假零值与 512 KiB 新文件少计、单卡净值 SSE、批量只读 `read_files_batch`、条件写（`expectedHash`/`operationId`）、并发入场背压与全链路分段计时、缓存命中率与每次验收单位成本面板、扩展原 `AdapterCapabilities`。
-   - **B 并行私测**：Rust/Tauri 薄壳 + 签名 Python sidecar（Python 独占业务内核）+ Doctor，Windows 干净机首单独立验收，`macOS` 分平台独立验收。
-   - **C 并行私测（默认关闭）**：官方轻云中继只读试点（单人单机单项目、WSS、边缘不承诺 E2EE，保留 `v0.8.2` 自管通道）。
-2. **`v0.8.7`（官方轻云受限写入准出复审窗口，非自动开通）**：通过受理前/执行中/写后记账前/回执丢失四点断线重放、撤权/设备接管、隔离与预算实测后另请用户批准。
-3. **`v0.9.0`（保留编号，顺延交付时间）**：风险触发异构核验（A，复用 `review_committee.py`，限 1 轮返工）+ 最小已验收记忆（C）；标准 A2A 独立端互通（B，Windows→Mac 独立实现委托闭环为称谓门槛）与声明式配方复用（D）分门槛，交易延后。
+1. **`v0.8.6`（全球开箱与传播破冰版 · Global Launch Readiness）**：
+   - **10 秒一键安装**：补齐零运行时外部依赖 `pyproject.toml` 发布 PyPI，支持 `uvx teamup` / `pipx run teamup` 及单行 `curl | sh` / `irm | iex` 安装启动，保留源码直跑兼容。
+   - **工作台 EN / ZH 双语 i18n 与英文资产**：按浏览器 `Accept-Language` 自动切换中/英文（支持手动切换）；为 `README.en.md` 配备纯英文 2x HiDPI 截图，并产出 45 秒核心视觉演示动图（*Gemini Web + Codex 并行写码 → 单测绿灯 → 对抗评审 → 合入*）。
+   - **Gemini Web 2 分钟一键向导**：新增 `teamup remote-mcp setup`，自动检测 Tailscale Funnel、初始化 OAuth 凭据并输出一键可复制连接配置。
+   - **开源协议最终拍板**：对外冲星推广前完成协议决策（评估 `MITNC-1.0` 与标准 OSI `MIT` / `Apache-2.0` 的全球受众权衡并统一首页措辞）。
+2. **`v0.8.7`（海外交付闭环 + 重度内核提速与成本观测 · Global Workflow & Power-User Core）**：
+   - **GitHub PR 原生交付 + 已有高价值库接主路径**：验收出口新增「一键创建/更新 GitHub PR（`gh pr create`）」模式（与本地合入并列）；将 `v0.8.3` 已完成的 `pr_review_loop.py`（40 位 SHA 去重审校）与 `evidence_gates.py`（L1–L4 分级证据门禁）正式接入调度与工作台主路径。
+   - **Slack / Discord 人话任务卡 + ACP 通用适配器**：复用现有通知与人话摘要体系扩展 Slack / Discord Webhook 卡片；接入 **ACP（Agent Client Protocol）** 通用适配器，自动兼容海外新兴 CLI 生态。
+   - **重度内核提速与单位成本账本（原 `v0.8.6A` 精华）**：修复 `runtime.py` 假零值与 512 KiB 新文件少计、批量只读 `read_files_batch` + 条件写（`expectedHash`/`operationId`）、单卡净值 SSE、并发入场背压与全链路分段计时，以及「缓存命中率 × 每次验收单位成本」透明看板。
+3. **`v0.8.8`（100% Rust 原生桌面薄壳与社区模块化 · Native Packaging & Contributor Ergonomics）**：
+   - **Tauri v2 原生桌面薄壳（已拍板锁定架构）**：**壳子 100% Rust（Tauri v2，~10MB 零 Electron，负责原生窗口、系统托盘、单实例锁、开机自启、自动更新与 `Doctor` 自检）+ 100% 复用现有 `v0.8.5` Apple Stack-Glass Web 前端（桌面与手机 PWA 共享一套代码）+ 签名 Python sidecar（Python 独占业务内核，绝不用 Rust 自绘重写 UI，绝不用 Rust 重写 Python 引擎）**；发布 Windows 安装包、macOS `.dmg` 与 Homebrew Cask。
+   - **核心巨石文件模块化与三平台 CI**：按模块拆解 `workbench.js`、`store.py`、`server.py`、`mcp_bridge.py`（零行为变更），补齐 Windows / macOS / Linux GitHub Actions 自动测试、仓库卫生门禁与 `CONTRIBUTING.md`。
+4. **`v0.9.0`（自主质量智能与开放算力生态 · Autonomous Intelligence）**：
+   - **风险触发异构核验**：复用 `review_committee.py` + `evidence_gates.py`，按改动风险面（安全/并发/跨模块）自动触发异构模型复核并支持限 1 轮自动返工。
+   - **最小已验收项目记忆**：从已验收任务中提炼轻量、可验证、可失效的仓库约定与常见坑点，注入后续派单上下文（零黑盒向量库）。
+   - **Web / Desktop Worker 开放接入规范**：将 Gemini Web（Remote MCP）与 Kimi Work（Stdio MCP）的接入协议沉淀为开放规范，支持社区扩展更多网页与桌面端 Agent；标准 A2A 独立端互通与声明式配方复用按门槛延后。
 
 ---
 
@@ -126,8 +137,10 @@
 
 ## 四、已裁剪项说明（奥卡姆剃刀）
 
+- ~~`官方轻云中继（原 v0.8.6C / v0.8.7）`~~：已冻结移除，彻底坚守 100% Local-First 零云端依赖原则（移动远程已由局域网扫码 + Tailscale 私有 HTTPS 闭环满足）。
+- ~~`自研原生 iOS/Android App / Rust 自绘重造桌面 UI / 内置完整代码编辑器`~~：不与 Orca/IDE 拼大而全、不把桌面与手机 PWA 分裂为两套前端；专注「最强多端确定性交付引擎」。
 - ~~`providerSwitch`（工作台在线切换外部 CLI 上游 Provider）~~：已从路线图移除，上游 Provider 与密钥统一由用户现有 `cc-switch` 管理，Team Up 专注多端熔断与健康路由。
-- ~~`MicroVM / 容器级强隔离运行时`~~：已从路线图移除，Team Up 锚定 Orca 同款本机 A 级定位（Git worktree + 写域门禁 + 原生 CLI 只读沙箱），避免破坏本机 CLI 登录与依赖联结。
+- ~~`MicroVM / 容器级强隔离运行时`~~：已从路线图移除，Team Up 锚定本机 A 级定位（Git worktree + 写域门禁 + 原生 CLI 只读沙箱），避免破坏本机 CLI 登录与依赖联结。
 - ~~独立审批台（`approvalFocus`）~~：已内联至工作台 `workbench_inline_v030`，不再单建独立弹窗服务。
 
 ---
