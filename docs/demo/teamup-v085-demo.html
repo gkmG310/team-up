@@ -598,20 +598,6 @@
     }
     .row-more-btn:hover { background: var(--bg-press); color: var(--ink-1); }
 
-    .rail-arch-toggle {
-      width: 100%;
-      display: flex;
-      align-items: center;
-      gap: 5px;
-      padding: 5px 10px;
-      margin-top: 2px;
-      border-radius: 8px;
-      font-size: 11.5px;
-      color: var(--ink-3);
-      text-align: left;
-    }
-    .rail-arch-toggle:hover { background: var(--bg-hover); color: var(--ink-2); }
-
     .ctx-menu {
       position: fixed;
       z-index: 90;
@@ -2365,7 +2351,6 @@
         briefOpen: false,
         search: "",
         closedProjects: new Set(),
-        openArchProjects: new Set(),
         lanEnabled: true,
         lanNic: "http://192.168.1.23:8766/",
         feishuEnabled: true,
@@ -2789,45 +2774,6 @@
             inner.appendChild(row);
           }
 
-          /* Inline per-project archived fold (matching live v0.8.4.4) */
-          const projArch = archivedTasks.filter((a) => a.project === proj);
-          if (projArch.length) {
-            const archOpen = state.openArchProjects.has(proj);
-            const archBtn = document.createElement("button");
-            archBtn.type = "button";
-            archBtn.className = "rail-arch-toggle";
-            archBtn.dataset.action = "toggle-proj-arch";
-            archBtn.dataset.project = proj;
-            archBtn.textContent = (archOpen ? "▾" : "▸") + " 已归档 (" + projArch.length + ")";
-            inner.appendChild(archBtn);
-            if (archOpen) {
-              for (const a of projArch) {
-                const aRow = document.createElement("div");
-                aRow.className = "task-row";
-                aRow.dataset.archId = a.id;
-                const aBtn = document.createElement("button");
-                aBtn.type = "button";
-                aBtn.className = "task-item is-archived";
-                aBtn.dataset.action = "arch-menu";
-                aBtn.dataset.archId = a.id;
-                aBtn.innerHTML = '<span class="dot"></span><span class="task-title"></span>';
-                aBtn.querySelector(".task-title").textContent = a.title;
-
-                const aMore = document.createElement("button");
-                aMore.type = "button";
-                aMore.className = "row-more-btn";
-                aMore.dataset.action = "arch-menu";
-                aMore.dataset.archId = a.id;
-                aMore.title = "已归档会话操作（取消归档/删除）";
-                aMore.setAttribute("aria-label", "已归档会话操作");
-                aMore.innerHTML = '<svg class="icon icon-sm"><use href="#ic-more"/></svg>';
-
-                aRow.append(aBtn, aMore);
-                inner.appendChild(aRow);
-              }
-            }
-          }
-
           acc.appendChild(inner);
           groupEl.append(headRow, acc);
           railTree.appendChild(groupEl);
@@ -2865,19 +2811,6 @@
           ev.stopPropagation();
           const r = target.getBoundingClientRect();
           openTaskCtxMenu(target.dataset.taskId, false, r.right + 4, r.top, target.closest(".task-row"));
-          return;
-        }
-        if (act === "arch-menu") {
-          ev.stopPropagation();
-          const r = target.getBoundingClientRect();
-          openTaskCtxMenu(target.dataset.archId, true, r.right + 4, r.top, target.closest(".task-row"));
-          return;
-        }
-        if (act === "toggle-proj-arch") {
-          const proj = target.dataset.project;
-          if (state.openArchProjects.has(proj)) state.openArchProjects.delete(proj);
-          else state.openArchProjects.add(proj);
-          renderRail();
           return;
         }
         if (act === "toggle-proj") {
@@ -3791,7 +3724,7 @@
           arcCard.innerHTML = '<div class="card-row"><span class="card-title">历史与归档</span><span class="crumb num">' + archivedTasks.length + ' 项</span></div>'
             + '<div class="kv-list">'
             + (archivedTasks.length
-              ? archivedTasks.map((a) => '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">' + escapeHtml(a.title) + '</div><div class="kv-item-sub">' + escapeHtml(a.project) + ' · ' + a.doneAt + '</div></div><button class="btn btn-secondary" type="button" data-action="restore-arc" data-arc-id="' + a.id + '">恢复</button></div>').join("")
+              ? archivedTasks.map((a) => '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">' + escapeHtml(a.title) + '</div><div class="kv-item-sub">' + escapeHtml(a.project) + ' · ' + a.doneAt + '</div></div><button class="btn btn-secondary" type="button" data-action="restore-arc" data-arc-id="' + a.id + '" style="height:26px;padding:0 10px">取消归档</button><button class="btn btn-danger" type="button" data-action="delete-arc" data-arc-id="' + a.id + '" style="height:26px;padding:0 8px">删除</button></div>').join("")
               : '<span class="crumb" style="padding:8px 0">暂无归档任务</span>')
             + '</div>';
           panel.appendChild(arcCard);
@@ -3997,17 +3930,9 @@
         } else if (act === "set-apf") {
           state.approvalFilter = el.dataset.apf; renderSheet(false);
         } else if (act === "restore-arc") {
-          const idx = archivedTasks.findIndex((a) => a.id === el.dataset.arcId);
-          if (idx >= 0) {
-            const [item] = archivedTasks.splice(idx, 1);
-            tasks.push({
-              id: item.id, project: item.project, title: item.title, stage: "release", stepIndex: 3, published: true,
-              badge: "已发布", badgeTone: "is-muted", meta: "已发布", metaTone: "is-muted", avatars: ["G"],
-              checks: [{ label: "历史已完成任务", ok: true }], messages: [{ role: "team", text: "已从归档恢复。" }], diffs: [],
-            });
-            syncOnlineCount(); renderRail(); renderSheet(false);
-            showToast("已恢复到任务列表");
-          }
+          unarchiveTaskById(el.dataset.arcId);
+        } else if (act === "delete-arc") {
+          armTwoStepConfirm(el, "删除", "确认删除？", () => deleteTaskById(el.dataset.arcId, true));
         } else if (act === "ops-check") {
           showToast("自检通过：服务、网络与飞书连接均正常");
         } else if (act === "switch-lead") {
