@@ -33,7 +33,7 @@ else:
     except ImportError:  # pragma: no cover
         fcntl = None
 
-from . import DEFAULT_DATA_ROOT, DEFAULT_PORT, DEPLOYMENT_ID, VERSION
+from . import DEFAULT_DATA_ROOT, DEFAULT_PORT, DEPLOYMENT_ID, VERSION, resolve_runtime_root
 from .diagnostics import DiagnosticsTracker
 from .env_sync import sync_login_path
 from .feishu_bot import FeishuBotService, create_feishu_bot_service
@@ -343,7 +343,7 @@ def run_daemon(
         except Exception:
             pass
     data_root = Path(data_root).expanduser().resolve()
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = resolve_runtime_root()
     static_dir = repo_root / "window" / "kimi_vendor"
     data_root.mkdir(parents=True, exist_ok=True)
     (data_root / "logs").mkdir(parents=True, exist_ok=True)

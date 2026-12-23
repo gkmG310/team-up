@@ -4,7 +4,7 @@
 
 **把网页端、桌面端与本机全部 AI CLI，编排成一支并行、可验证、可观测的本地工程团队**
 
-[![Version](https://img.shields.io/badge/version-v0.8.5-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.8.6-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
 [![License](https://img.shields.io/badge/License-MITNC--1.0-ef4444?style=flat-square)](LICENSE)
@@ -101,19 +101,26 @@ teamup task accept --task TASK-XXXXXXXX
 
 ---
 
-## 5 分钟上手
+## 10 秒上手（一行安装 / `uvx`）
 
-> 仅需 **Python 3.11+**（纯标准库，零 `pip install`）+ **Git 2.30+** + 至少 1 个已登录端（CLI / Kimi Work / Gemini Web）。
+> 仅需 **Python 3.11+**（纯标准库，零 `pip install` 第三方依赖）+ **Git 2.30+** + 至少 1 个已登录端（CLI / Kimi Work / Gemini Web）。
 
 ```bash
-git clone https://github.com/tiboman310/team-up.git && cd team-up
-
-# Windows (PowerShell)
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_teamupd.ps1 -OpenBrowser
-
+# 方式 A：单行安装并启动
 # macOS / Linux
-chmod +x ./scripts/start_teamupd.sh ./scripts/stop_teamupd.sh
-./scripts/start_teamupd.sh --open-browser
+curl -fsSL https://raw.githubusercontent.com/tiboman310/team-up/main/scripts/install.sh | sh
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/tiboman310/team-up/main/scripts/install.ps1 | iex
+
+# 方式 B：通过 uvx 零 clone 运行
+uvx --from git+https://github.com/tiboman310/team-up.git teamup start --open-browser
+
+# 方式 C：源码直跑
+git clone https://github.com/tiboman310/team-up.git && cd team-up
+./scripts/start_teamupd.sh --open-browser  # Windows: .\scripts\start_teamupd.ps1 -OpenBrowser
+
+# Gemini Web 2 分钟一键向导（自动检测 Tailscale Funnel、认证配置与 Docker 验测镜像）
+teamup remote-mcp setup
 ```
 
 浏览器打开 `http://127.0.0.1:8766` 即可使用。支持通过 `~/.teamup/hosts.json` 声明式扩展任意无头 CLI，或用环境变量 `TEAMUP_HOST_<ROLE>_EXE` 覆写路径：
@@ -160,7 +167,7 @@ chmod +x ./scripts/start_teamupd.sh ./scripts/stop_teamupd.sh
 | [docs/START-STOP.md](docs/START-STOP.md) | Windows / macOS / Linux 启停脚本、热重载与排障指南 |
 | [docs/DESIGN.md](docs/DESIGN.md) | 单进程引擎、SQLite 状态机、DAG 并发与对抗评审会架构设计 |
 | [docs/SECURITY.md](docs/SECURITY.md) | 本机安全边界、跨帧脱敏与威胁模型 |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | 版本演进记录与路线图单一真相页（当前基线 `v0.8.5`） |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 版本演进记录与路线图单一真相页（当前基线 `v0.8.6`） |
 
 ## 测试与许可
 

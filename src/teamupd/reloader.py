@@ -43,6 +43,7 @@ REQUIRED_SNAPSHOT_FILES = (
     Path("src/teamupd/adapters/zcode.py"),
     Path("src/teamupd/advisor.py"),
     Path("src/teamupd/artifacts.py"),
+    Path("src/teamupd/cli_entry.py"),
     Path("src/teamupd/cli_versions.py"),
     Path("src/teamupd/context_budget.py"),
     Path("src/teamupd/daemon.py"),
@@ -62,6 +63,7 @@ REQUIRED_SNAPSHOT_FILES = (
     Path("src/teamupd/quota_bridge.py"),
     Path("src/teamupd/reloader.py"),
     Path("src/teamupd/remote_access.py"),
+    Path("src/teamupd/remote_mcp_setup.py"),
     Path("src/teamupd/review_committee.py"),
     Path("src/teamupd/runtime.py"),
     Path("src/teamupd/scheduler.py"),
@@ -90,6 +92,7 @@ REQUIRED_SNAPSHOT_FILES = (
     Path("src/trisession/repo_map.py"),
     Path("src/trisession/verify_hooks.py"),
     Path("scripts/teamup_cli.py"),
+    Path("window/kimi_vendor/i18n.js"),
     Path("window/kimi_vendor/index.html"),
     Path("window/kimi_vendor/manifest.json"),
     Path("window/kimi_vendor/mobile.css"),
@@ -131,6 +134,8 @@ _STAGING_IMPORT_MODULES = (
     "teamupd.store_telemetry",
     "teamupd.quota_bridge",
     "teamupd.sound_notify",
+    "teamupd.cli_entry",
+    "teamupd.remote_mcp_setup",
 )
 _RESET_UPGRADE_KEYS = (
     "rollbackActive",

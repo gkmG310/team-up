@@ -76,8 +76,8 @@ class _LegacyCustomAdapter(CliAdapter):
 
 class DshReadOnlyIsolationTests(unittest.TestCase):
     def test_version_bumped_to_062(self) -> None:
-        self.assertEqual(VERSION, "0.8.5")
-        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V085-LOCAL")
+        self.assertEqual(VERSION, "0.8.6")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V086-LOCAL")
 
     def test_dsh_needs_clean_cwd_matrix(self) -> None:
         adapter = DshAdapter()

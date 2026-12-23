@@ -235,6 +235,16 @@ def parser():
     reload_cmd.add_argument("--wait", action="store_true", help="等待换版完成并通过握手就绪")
     reload_cmd.add_argument("--timeout", type=int, default=1800, help="等待秒数，5 至 7200，默认 1800")
     reload_cmd.add_argument("--reason", default="", help="可选原因，最多 160 字符")
+    remote_mcp = cmd.add_parser("remote-mcp", help="远程 MCP 配置与诊断（离线可用，无需守护进程）").add_subparsers(
+        dest="action", required=True
+    )
+    remote_mcp_setup_cmd = remote_mcp.add_parser("setup", help="检查 Tailscale Funnel、Docker 与远程 MCP 网关就绪状态")
+    remote_mcp_setup_cmd.add_argument("--port", type=int, default=8767, help="远程 MCP 网关本机回环端口（默认 8767）")
+    remote_mcp_setup_cmd.add_argument("--public-url", default="", help="可选显式公网 HTTPS 基础地址")
+    remote_mcp_setup_cmd.add_argument("--data-dir", default="", help="可选 Team Up 数据目录")
+    remote_mcp_setup_cmd.add_argument("--dry-run", action="store_true", help="演练模式（仅只读探测）")
+    remote_mcp_setup_cmd.add_argument("--json", action="store_true", help="输出结构化 UTF-8 JSON")
+    remote_mcp_setup_cmd.add_argument("--lang", choices=["zh", "en"], default="zh", help="输出语言（默认 zh）")
     return root
 
 
@@ -1726,10 +1736,10 @@ def run(args, wb):
     return {"ok": True, **quota_summary(wb.call("/api/quota-pools/refresh", data={}))}
 
 
-def main():
+def main(argv=None):
     wb = None
     try:
-        args = parser().parse_args()
+        args = parser().parse_args(argv)
         if args.skill:
             repo_root = Path(__file__).resolve().parents[1]
             src_root = str(repo_root / "src")
@@ -1745,6 +1755,22 @@ def main():
             return 0
         if not args.command:
             raise CliError("invalid_arguments", "Use --help for the command syntax.")
+        if args.command == "remote-mcp" and args.action == "setup":
+            repo_root = Path(__file__).resolve().parents[1]
+            src_root = str(repo_root / "src")
+            if not sys.path or sys.path[0] != src_root:
+                sys.path.insert(0, src_root)
+            from teamupd import remote_mcp_setup
+            forwarded_argv = ["--port", str(args.port), "--lang", str(args.lang)]
+            if args.public_url:
+                forwarded_argv.extend(["--public-url", str(args.public_url)])
+            if args.data_dir:
+                forwarded_argv.extend(["--data-dir", str(args.data_dir)])
+            if args.dry_run:
+                forwarded_argv.append("--dry-run")
+            if args.json:
+                forwarded_argv.append("--json")
+            return int(remote_mcp_setup.main(forwarded_argv))
         wb = Workbench()
         result = run(args, wb)
     except HelpRequested as exc:

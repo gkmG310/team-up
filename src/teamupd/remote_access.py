@@ -101,6 +101,7 @@ PUBLIC_SHELL_PATHS: frozenset[str] = frozenset((
     "/public-projection.js",
     "/dsh-adapter.js",
     "/workbench-sse.js",
+    "/i18n.js",
     "/window-status.js",
     "/workbench.js",
     "/manifest.json",
