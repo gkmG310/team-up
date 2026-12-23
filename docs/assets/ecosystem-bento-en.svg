@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 566" width="1200" height="566" role="img" aria-label="Team Up 11-Agent Unified Ecosystem">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f8faff"/>
+      <stop offset="52%" stop-color="#f5f7fe"/>
+      <stop offset="100%" stop-color="#f6f9ff"/>
+    </linearGradient>
+    <radialGradient id="auroraCyan" cx="18%" cy="14%" r="48%">
+      <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#06b6d4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="auroraPurple" cx="84%" cy="18%" r="50%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="heroCardGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#eef2ff" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="geminiGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4f46e5"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+    <linearGradient id="kimiGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#4338ca"/>
+    </linearGradient>
+    <linearGradient id="stageLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="50%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+  <rect x="0.5" y="0.5" width="1199" height="565" rx="24" fill="url(#bgGrad)" stroke="#dbe4f3" stroke-width="1"/>
+  <rect x="1" y="1" width="1198" height="564" rx="23" fill="url(#auroraCyan)"/>
+  <rect x="1" y="1" width="1198" height="564" rx="23" fill="url(#auroraPurple)"/>
+<rect x="36" y="28" width="196" height="28" rx="14.0" fill="#eef2ff" stroke="#c7d2fe" stroke-width="1"/><text x="134.0" y="46.32" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#4338ca" text-anchor="middle">11-AGENT UNIFIED MATRIX</text>
+<text x="36" y="86" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="24" font-weight="700" fill="#0f172a" text-anchor="start">Beyond CLIs: Web, Desktop &amp; 9 Headless CLIs in One Parallel Team</text>
+<text x="36" y="112" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13" font-weight="400" fill="#475569" text-anchor="start">Zero extra API relay · Reuse your existing local &amp; web subscriptions · One board, one write-scope gate, one acceptance loop</text>
+<g filter="url(#cardShadow)">
+<rect x="36" y="134" width="596" height="308" rx="18" fill="url(#heroCardGrad)" stroke="#c7d2fe" stroke-width="1.2"/>
+</g>
+<rect x="56" y="154" width="184" height="24" rx="12.0" fill="#4f46e5"/><text x="148.0" y="169.96" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#ffffff" text-anchor="middle">SIGNATURE · MCP DUO</text>
+<text x="252" y="170" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#4338ca" text-anchor="start">Rare capability: Web &amp; Desktop agents claim cards and ship code</text>
+<rect x="56" y="192" width="272" height="230" rx="14" fill="#ffffff" stroke="#dbeafe" stroke-width="1.2"/>
+<rect x="74" y="210" width="38" height="38" rx="10" fill="url(#geminiGrad)"/>
+<path d="M93 218 L96.2 226.8 L105 229 L96.2 231.2 L93 240 L89.8 231.2 L81 229 L89.8 226.8 Z" fill="#ffffff"/>
+<text x="124" y="227" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="17" font-weight="700" fill="#0f172a" text-anchor="start">Gemini Web</text>
+<text x="124" y="244" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#0284c7" text-anchor="start">Remote MCP · Web Direct</text>
+<circle cx="80" cy="272" r="3" fill="#06b6d4"/>
+<text x="92" y="276" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Tailscale Funnel + OAuth 2.0 PKCE</text>
+<circle cx="80" cy="300" r="3" fill="#06b6d4"/>
+<text x="92" y="304" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">9 sandboxed read/edit/verify tools</text>
+<circle cx="80" cy="328" r="3" fill="#06b6d4"/>
+<text x="92" y="332" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">10x10 projects · 4-slot Docker verify</text>
+<circle cx="80" cy="356" r="3" fill="#06b6d4"/>
+<text x="92" y="360" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Turn web quota into verified commits</text>
+<rect x="74" y="386" width="98" height="22" rx="11.0" fill="#ecfeff" stroke="#a5f3fc" stroke-width="1"/><text x="123.0" y="400.6" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="600" fill="#0e7490" text-anchor="middle">Streamable HTTP</text>
+<rect x="178" y="386" width="132" height="22" rx="11.0" fill="#f1f5f9"/><text x="244.0" y="400.6" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="600" fill="#475569" text-anchor="middle">0 External Deps</text>
+<rect x="340" y="192" width="272" height="230" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+<rect x="358" y="210" width="38" height="38" rx="10" fill="url(#kimiGrad)"/>
+<g stroke="#ffffff" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<rect x="367" y="220" width="20" height="13" rx="2"/><path d="M373 237h8M377 233v4"/>
+</g>
+<text x="408" y="227" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="17" font-weight="700" fill="#0f172a" text-anchor="start">Kimi Work</text>
+<text x="408" y="244" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#4f46e5" text-anchor="start">Desktop Stdio MCP Watchdog</text>
+<circle cx="364" cy="272" r="3" fill="#6366f1"/>
+<text x="376" y="276" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Native plugin · zero-token idle wait</text>
+<circle cx="364" cy="300" r="3" fill="#6366f1"/>
+<text x="376" y="304" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Explicit routing · zero race with CLIs</text>
+<circle cx="364" cy="328" r="3" fill="#6366f1"/>
+<text x="376" y="332" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">In-place warm self-fix &amp; lease renew</text>
+<circle cx="364" cy="356" r="3" fill="#6366f1"/>
+<text x="376" y="360" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Reports model &amp; cache on same board</text>
+<rect x="358" y="386" width="84" height="22" rx="11.0" fill="#eef2ff" stroke="#c7d2fe" stroke-width="1"/><text x="400.0" y="400.6" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="600" fill="#4338ca" text-anchor="middle">Stdio MCP</text>
+<rect x="448" y="386" width="146" height="22" rx="11.0" fill="#f1f5f9"/><text x="521.0" y="400.6" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="600" fill="#475569" text-anchor="middle">One-Click Plugin</text>
+<g filter="url(#cardShadow)">
+<rect x="648" y="134" width="516" height="308" rx="18" fill="#ffffff" fill-opacity="0.94" stroke="#e2e8f0" stroke-width="1.2"/>
+</g>
+<rect x="668" y="154" width="166" height="24" rx="12.0" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/><text x="751.0" y="169.96" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#1e293b" text-anchor="middle">9 HEADLESS CLIs + CUSTOM</text>
+<text x="846" y="170" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#64748b" text-anchor="start">Dynamic model &amp; effort probing</text>
+<rect x="668" y="192" width="152" height="54" rx="11" fill="#ecfdf5" stroke="#e2e8f0" stroke-width="1"/>
+<circle cx="682" cy="212" r="3.5" fill="#10b981"/>
+<text x="692" y="216" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Codex</text>
+<text x="682" y="234" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="500" fill="#10b981" text-anchor="start">Lead · Exec · Review</text>
+<rect x="830" y="192" width="152" height="54" rx="11" fill="#eef2ff" stroke="#e2e8f0" stroke-width="1"/>
+<circle cx="844" cy="212" r="3.5" fill="#4f46e5"/>
+<text x="854" y="216" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Antigravity</text>
+<text x="844" y="234" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="500" fill="#4f46e5" text-anchor="start">Lead · Exec · Review</text>
+<rect x="992" y="192" width="152" height="54" rx="11" fill="#fffbeb" stroke="#e2e8f0" stroke-width="1"/>
+<circle cx="1006" cy="212" r="3.5" fill="#d97706"/>
+<text x="1016" y="216" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Claude Code</text>
+<text x="1006" y="234" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="500" fill="#d97706" text-anchor="start">Stream · Warm Resume</text>
+<rect x="668" y="256" width="152" height="54" rx="11" fill="#f0f9ff" stroke="#e2e8f0" stroke-width="1"/>
+<circle cx="682" cy="276" r="3.5" fill="#0284c7"/>
+<text x="692" y="280" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Gemini CLI</text>
+<text x="682" y="298" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="500" fill="#0284c7" text-anchor="start">Stream · Warm Resume</text>
+<rect x="830" y="256" width="152" height="54" rx="11" fill="#f1f5f9" stroke="#e2e8f0" stroke-width="1"/>
+<circle cx="844" cy="276" r="3.5" fill="#334155"/>
+<text x="854" y="280" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">OpenCode</text>
+<text x="844" y="298" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="500" fill="#334155" text-anchor="start">Multi-Model · Go</text>
+<rect x="992" y="256" width="152" height="54" rx="11" fill="#eff6ff" stroke="#e2e8f0" stroke-width="1"/>
+<circle cx="1006" cy="276" r="3.5" fill="#2563eb"/>
+<text x="1016" y="280" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Kimi Code</text>
+<text x="1006" y="298" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="500" fill="#2563eb" text-anchor="start">Auto Auth Renewal</text>
+<rect x="668" y="320" width="152" height="54" rx="11" fill="#f5f3ff" stroke="#e2e8f0" stroke-width="1"/>
+<circle cx="682" cy="340" r="3.5" fill="#7c3aed"/>
+<text x="692" y="344" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">CodeBuddy</text>
+<text x="682" y="362" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="500" fill="#7c3aed" text-anchor="start">6-Level Effort</text>
+<rect x="830" y="320" width="152" height="54" rx="11" fill="#f0fdfa" stroke="#e2e8f0" stroke-width="1"/>
+<circle cx="844" cy="340" r="3.5" fill="#0f766e"/>
+<text x="854" y="344" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">DSH</text>
+<text x="844" y="362" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="500" fill="#0f766e" text-anchor="start">Clean-CWD ReadOnly</text>
+<rect x="992" y="320" width="152" height="54" rx="11" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<circle cx="1006" cy="340" r="3.5" fill="#475569"/>
+<text x="1016" y="344" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Z-Code</text>
+<text x="1006" y="362" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="500" fill="#475569" text-anchor="start">Smart 429 Cutoff</text>
+<rect x="668" y="388" width="476" height="36" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-dasharray="4 3" stroke-width="1"/>
+<text x="684" y="410" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12" font-weight="600" fill="#4f46e5" text-anchor="start">+ ~/.teamup/hosts.json</text>
+<text x="872" y="410" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#475569" text-anchor="start">Plug in any custom headless CLI declaratively</text>
+<g filter="url(#cardShadow)">
+<rect x="36" y="458" width="1128" height="84" rx="16" fill="#ffffff" fill-opacity="0.95" stroke="#e2e8f0" stroke-width="1.2"/>
+</g>
+<circle cx="62" cy="488" r="4.5" fill="#4f46e5"/>
+<text x="74" y="492" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">Apple Stack-Glass UI</text>
+<text x="74" y="516" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="400" fill="#64748b" text-anchor="start">Layered panes · Zero-refresh SSE</text>
+<line x1="318" y1="474" x2="318" y2="526" stroke="#e2e8f0" stroke-width="1"/>
+<circle cx="340" cy="488" r="4.5" fill="#0284c7"/>
+<text x="352" y="492" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">Mobile LAN / Tailscale PWA</text>
+<text x="352" y="516" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="400" fill="#64748b" text-anchor="start">ETag 304 instant reload · PIN lock</text>
+<line x1="596" y1="474" x2="596" y2="526" stroke="#e2e8f0" stroke-width="1"/>
+<circle cx="618" cy="488" r="4.5" fill="#059669"/>
+<text x="630" y="492" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">Feishu Long-Conn Bot</text>
+<text x="630" y="516" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="400" fill="#64748b" text-anchor="start">Human task cards · Outbound WS</text>
+<line x1="874" y1="474" x2="874" y2="526" stroke="#e2e8f0" stroke-width="1"/>
+<circle cx="896" cy="488" r="4.5" fill="#7c3aed"/>
+<text x="908" y="492" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">Agent-First JSON CLI</text>
+<text x="908" y="516" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="400" fill="#64748b" text-anchor="start">One-call dispatch + --wait gate</text>
+</svg>
