@@ -4,7 +4,7 @@
 
 **把你本机所有的 AI CLI 与桌面端协作成员，编排成一支并行、可控、可观测的本地工程团队**
 
-[![Version](https://img.shields.io/badge/version-v0.8.4-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.8.5-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
 [![License](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
@@ -218,7 +218,7 @@ chmod +x ./scripts/start_teamupd.sh ./scripts/stop_teamupd.sh
 | [docs/DESIGN.md](docs/DESIGN.md) | 单进程引擎、SQLite 状态机、DAG 并行、对抗评审会与跨平台进程树监督设计 |
 | [docs/SECURITY.md](docs/SECURITY.md) | 本地安全边界、脱敏机制与威胁模型 |
 | [docs/GEMINI-WEB-MCP.md](docs/GEMINI-WEB-MCP.md) | Gemini 网页端远程 MCP 网关接入指南（Tailscale Funnel + OAuth 2.0 PKCE） |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | 版本演进记录与路线图单一真相页（当前基线 `v0.8.4`） |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 版本演进记录与路线图单一真相页（当前基线 `v0.8.5`） |
 
 ---
 

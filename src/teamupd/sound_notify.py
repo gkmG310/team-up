@@ -142,12 +142,29 @@ def classify_sound_event(ev: dict[str, Any]) -> str | None:
         return "attention"
     if kind == "workbench_sync":
         status = meta.get("status")
+        if bool(meta.get("autoAcceptError")):
+            return "attention"
         if status == "ready_to_accept":
+            approval_mode = str(meta.get("approvalMode") or ev.get("approvalMode") or "").strip().lower()
+            eligible = meta.get("turboAutoAcceptEligible")
+            if eligible is None:
+                eligible = ev.get("turboAutoAcceptEligible")
+            if eligible is None:
+                eligible = True
+            if approval_mode == "turbo" and bool(eligible):
+                return None
             return "ready"
         if status == "failed":
             return "attention"
-        if bool(meta.get("autoAcceptError")):
-            return "attention"
+    is_accept = kind == "artifact_accepted" or (
+        kind == "approval_decided" and meta.get("status") == "accepted"
+    )
+    if is_accept:
+        approval_mode = str(
+            meta.get("approvalMode") or meta.get("approval_mode") or ev.get("approvalMode") or ""
+        ).strip().lower()
+        if meta.get("autoAccepted") or ev.get("autoAccepted") or approval_mode == "turbo":
+            return "ready"
     return None
 
 

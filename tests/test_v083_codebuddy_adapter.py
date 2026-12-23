@@ -140,7 +140,7 @@ class TestCodeBuddyAdapter(unittest.TestCase):
             self.assertTrue(adapter.capabilities.worker)
             self.assertTrue(adapter.capabilities.resume_session)
             self.assertTrue(adapter.capabilities.model_override)
-            self.assertFalse(adapter.capabilities.effort_override)
+            self.assertTrue(adapter.capabilities.effort_override)
             self.assertEqual(adapter.capabilities.priority_rank, 36)
 
     def test_cli_versions_supports_codebuddy(self) -> None:
@@ -202,6 +202,8 @@ class TestCodeBuddyAdapter(unittest.TestCase):
             self.assertIn("codebuddy_settings", res["source"])
             self.assertIn("codebuddy_models", res["source"])
             self.assertIn("codebuddy_help", res["source"])
+            self.assertTrue(res["supportsEffortOverride"])
+            self.assertIsNone(res["defaultEffort"])
 
             ids = [m["id"] for m in res["availableModels"]]
             self.assertEqual(ids, ["glm-4.7-cb", "deepseek-v3.2", "claude-4.5-sonnet", "gpt-5.3"])
@@ -233,9 +235,119 @@ class TestCodeBuddyAdapter(unittest.TestCase):
                 full_probe = probe_host_models(home_dir=home, cc_switch_dir=home / ".cc-switch")
             self.assertIn("codebuddy", full_probe["roles"])
             self.assertEqual(full_probe["roles"]["codebuddy"]["defaultModel"], "glm-4.7-cb")
+            self.assertTrue(full_probe["roles"]["codebuddy"]["supportsEffortOverride"])
             full_serialized = json.dumps(full_probe["roles"]["codebuddy"], ensure_ascii=False)
             self.assertNotIn(secret_key, full_serialized)
             self.assertNotIn(secret_url, full_serialized)
+
+    def test_probe_codebuddy_effort_support_and_default_effort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            cb_dir = home / ".codebuddy"
+            cb_dir.mkdir(parents=True, exist_ok=True)
+            (cb_dir / "settings.json").write_text(
+                json.dumps({"model": "glm-4.7-cb", "effort": "High"}),
+                encoding="utf-8",
+            )
+            (cb_dir / "models.json").write_text(
+                json.dumps({"models": [{"id": "glm-4.7-cb"}]}),
+                encoding="utf-8",
+            )
+            res = _probe_codebuddy(home, help_text="", run_subprocess=False)
+            self.assertEqual(res["defaultEffort"], "high")
+            self.assertEqual(res["availableModels"][0]["efforts"], [])
+            self.assertNotIn("supportedEfforts", res["availableModels"][0])
+            self.assertFalse(res["supportsEffortOverride"])
+
+            (cb_dir / "settings.json").write_text(
+                json.dumps({"model": "glm-4.7-cb", "effort": "--bad", "reasoningEffort": "medium"}),
+                encoding="utf-8",
+            )
+            (cb_dir / "models.json").write_text(
+                json.dumps({
+                    "models": [{
+                        "id": "glm-4.7-cb",
+                        "reasoning": {"supportedEfforts": ["low", "medium", "high"]},
+                    }]
+                }),
+                encoding="utf-8",
+            )
+            res2 = _probe_codebuddy(home, help_text="", run_subprocess=False)
+            self.assertEqual(res2["defaultEffort"], "medium")
+            self.assertTrue(res2["supportsEffortOverride"])
+            self.assertEqual(res2["availableModels"][0]["supportedEfforts"], ["low", "medium", "high"])
+
+            (cb_dir / "settings.json").write_text(
+                json.dumps({"model": "glm-4.7-cb", "effort": "ultra"}),
+                encoding="utf-8",
+            )
+            (cb_dir / "models.json").write_text(
+                json.dumps({"models": [{"id": "glm-4.7-cb", "reasoning": {"supportedEfforts": []}}]}),
+                encoding="utf-8",
+            )
+            res3 = _probe_codebuddy(home, help_text="", run_subprocess=False)
+            self.assertIsNone(res3["defaultEffort"])
+            self.assertFalse(res3["supportsEffortOverride"])
+
+    def test_probe_codebuddy_supported_efforts_filters_unsupported_levels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            cb_dir = home / ".codebuddy"
+            cb_dir.mkdir(parents=True, exist_ok=True)
+            (cb_dir / "settings.json").write_text(
+                json.dumps({"model": "cb-model-x", "effort": "none"}),
+                encoding="utf-8",
+            )
+            (cb_dir / "models.json").write_text(
+                json.dumps({
+                    "models": [
+                        {
+                            "id": "cb-model-x",
+                            "reasoning": {
+                                "supportedEfforts": ["none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max"]
+                            },
+                        },
+                        {
+                            "id": "cb-model-none-only",
+                            "reasoning": {"supportedEfforts": ["none", "ultra"]},
+                        },
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            res = _probe_codebuddy(home, help_text="", run_subprocess=False)
+            models = {m["id"]: m for m in res["availableModels"]}
+            self.assertEqual(
+                models["cb-model-x"]["supportedEfforts"],
+                ["minimal", "low", "medium", "high", "xhigh", "max"],
+            )
+            self.assertEqual(models["cb-model-x"]["efforts"], ["minimal", "low", "medium", "high", "xhigh", "max"])
+            self.assertIsNone(res["defaultEffort"])
+            self.assertNotIn("supportedEfforts", models["cb-model-none-only"])
+            self.assertEqual(models["cb-model-none-only"]["efforts"], [])
+
+    def test_build_argv_effort_override(self) -> None:
+        adapter = CodeBuddyAdapter()
+        cli = HostCliInfo(role="codebuddy", configured=True, exe="/usr/local/bin/codebuddy", status="ready")
+        ws = Path("/tmp/demo-ws")
+
+        argv = adapter.build_argv(cli, workspace=ws, prompt="hi", model="deepseek-v3.2", effort="high")
+        model_idx = argv.index("--model")
+        self.assertEqual(argv[model_idx:model_idx + 4], ["--model", "deepseek-v3.2", "--effort", "high"])
+        self.assertEqual(argv[-3:], ["-p", "--", "hi"])
+
+        argv_upper = adapter.build_argv(cli, workspace=ws, prompt="hi", effort="HIGH")
+        effort_idx = argv_upper.index("--effort")
+        self.assertEqual(argv_upper[effort_idx:effort_idx + 2], ["--effort", "high"])
+
+        for valid in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            out = adapter.build_argv(cli, workspace=ws, prompt="hi", effort=valid)
+            idx = out.index("--effort")
+            self.assertEqual(out[idx:idx + 2], ["--effort", valid])
+
+        for bad in ("--bad", "ultra", "", "  ", "high; rm -rf /", "high\x00"):
+            with self.assertRaises(ValueError, msg=f"effort {bad!r} must be rejected"):
+                adapter.build_argv(cli, workspace=ws, prompt="hi", effort=bad)
 
     def test_parse_output_preserves_earlier_system_session_id_and_rejects_error_subtypes(self) -> None:
         adapter = CodeBuddyAdapter()

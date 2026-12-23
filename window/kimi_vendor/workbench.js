@@ -21,6 +21,7 @@
   let hostsCatalogById = new Map();
   let hostsCatalogRevision = 0;
   let reloadingHostsCatalog = false;
+  let hostsCatalogInFlight = null;
   let hostModes = null;
   let hostModeRevision = 0;
   let changingHostMode = "";
@@ -94,45 +95,59 @@
   }
 
   async function loadHostsCatalog({ reload = false } = {}) {
-    if (reloadingHostsCatalog) {
+    if (!reload && reloadingHostsCatalog) {
       // Do not let concurrent SSE workbench_sync clobber an in-flight explicit reload
-      return null;
+      return hostsCatalogInFlight || null;
     }
+    if (reload && reloadingHostsCatalog) return null;
     if (reload) reloadingHostsCatalog = true;
     const revision = ++hostsCatalogRevision;
-    try {
-      const result = reload
-        ? await apiJson("/api/hosts/reload", { method: "POST", body: {} })
-        : await apiJson("/api/hosts");
-      if (revision !== hostsCatalogRevision) return null;
-      if (!result.ok || !Array.isArray(result.data?.hosts)) return null;
-      hostsCatalog = result.data;
-      const nextMap = new Map();
-      for (const h of result.data.hosts) {
-        if (!h || typeof h !== "object") continue;
-        const id = String(h.id || "").trim().toLowerCase();
-        if (id) nextMap.set(id, h);
-      }
-      hostsCatalogById = nextMap;
-      if (hostModes && typeof hostModes === "object" && Array.isArray(result.data.roles)) {
-        const allowedSet = new Set(result.data.roles.map((r) => String(r || "").trim().toLowerCase()));
-        const pruned = {};
-        for (const [k, v] of Object.entries(hostModes)) {
-          if (allowedSet.has(k)) pruned[k] = v;
+    let request = null;
+    request = (async () => {
+      try {
+        const result = reload
+          ? await apiJson("/api/hosts/reload", { method: "POST", body: {} })
+          : await apiJson("/api/hosts");
+        if (revision !== hostsCatalogRevision) {
+          if (hostsCatalogInFlight && hostsCatalogInFlight !== request) {
+            return hostsCatalogInFlight;
+          }
+          return null;
         }
-        hostModes = pruned;
+        if (!result.ok || !Array.isArray(result.data?.hosts)) return null;
+        hostsCatalog = result.data;
+        const nextMap = new Map();
+        for (const h of result.data.hosts) {
+          if (!h || typeof h !== "object") continue;
+          const id = String(h.id || "").trim().toLowerCase();
+          if (id) nextMap.set(id, h);
+        }
+        hostsCatalogById = nextMap;
+        if (hostModes && typeof hostModes === "object" && Array.isArray(result.data.roles)) {
+          const allowedSet = new Set(result.data.roles.map((r) => String(r || "").trim().toLowerCase()));
+          const pruned = {};
+          for (const [k, v] of Object.entries(hostModes)) {
+            if (allowedSet.has(k)) pruned[k] = v;
+          }
+          hostModes = pruned;
+        }
+        syncLeadSelectors();
+        renderHostModeSettings();
+        updateComposerModelUi();
+        updateSessions();
+        if (latestOpsCard) renderOpsCard(latestOpsCard);
+        if (isQuotaPanelVisible()) renderQuotaDashboard();
+        if (activeView === "task") renderActiveWorkspace();
+        syncV5HubStatus();
+        maybeAutoOpenV5Onboarding();
+        return result.data;
+      } finally {
+        if (reload) reloadingHostsCatalog = false;
+        if (hostsCatalogInFlight === request) hostsCatalogInFlight = null;
       }
-      syncLeadSelectors();
-      renderHostModeSettings();
-      updateComposerModelUi();
-      updateSessions();
-      if (latestOpsCard) renderOpsCard(latestOpsCard);
-      if (activeView === "quota") renderQuotaDashboard();
-      if (activeView === "task") renderActiveWorkspace();
-      return result.data;
-    } finally {
-      if (reload) reloadingHostsCatalog = false;
-    }
+    })();
+    hostsCatalogInFlight = request;
+    return request;
   }
   const tierLabels = {
     auto: "常规自动 · 关键确认",
@@ -208,6 +223,44 @@
   if (!shell || !splitPane) return;
 
   shell.hidden = false;
+  const earlyBootLoader = document.getElementById("v5-boot-loader");
+  const earlyBootGuard = { released: false, timer: null, onError: null };
+  if (earlyBootLoader) {
+    if (earlyBootLoader.dataset) earlyBootLoader.dataset.bootStage = "scripts";
+    else if (typeof earlyBootLoader.setAttribute === "function") earlyBootLoader.setAttribute("data-boot-stage", "scripts");
+  }
+  const releaseEarlyBootLoader = () => {
+    if (earlyBootGuard.released) return;
+    earlyBootGuard.released = true;
+    if (earlyBootGuard.timer !== null) {
+      try { window.clearTimeout(earlyBootGuard.timer); } catch (_) {}
+      earlyBootGuard.timer = null;
+    }
+    if (earlyBootGuard.onError && typeof window.removeEventListener === "function") {
+      try { window.removeEventListener("error", earlyBootGuard.onError); } catch (_) {}
+      earlyBootGuard.onError = null;
+    }
+    if (!earlyBootLoader) return;
+    earlyBootLoader.hidden = true;
+    if (earlyBootLoader.dataset) earlyBootLoader.dataset.bootReady = "true";
+    if (typeof earlyBootLoader.setAttribute === "function") {
+      earlyBootLoader.setAttribute("data-boot-ready", "true");
+      earlyBootLoader.setAttribute("aria-hidden", "true");
+    }
+  };
+  if (typeof window.setTimeout === "function") {
+    earlyBootGuard.timer = window.setTimeout(releaseEarlyBootLoader, 6000);
+  }
+  if (typeof window.addEventListener === "function") {
+    earlyBootGuard.onError = () => {
+      if (!earlyBootGuard.released) releaseEarlyBootLoader();
+    };
+    try {
+      window.addEventListener("error", earlyBootGuard.onError, { once: true });
+    } catch (_) {
+      window.addEventListener("error", earlyBootGuard.onError);
+    }
+  }
   document.body.classList.add("workbench-v3");
 
   const storedTheme = (() => {
@@ -250,7 +303,8 @@
   const storedTier = (() => {
     try { return window.localStorage.getItem("teamup_v4_tier"); } catch { return null; }
   })();
-  let approvalTier = normalizePolicyKey(storedTier) || "";
+  let approvalTier = normalizePolicyKey(storedTier) || "turbo";
+  let approvalTierTouched = Boolean(normalizePolicyKey(storedTier));
   let confirmedPolicy = "";
   let policyRequestSeq = 0;
   let pendingPolicy = (() => {
@@ -672,6 +726,35 @@
   const historicalSnapshots = new Map();
   const historicalLoadSeq = new Map();
   let activeDrawer = "";
+  const V5_LAYER2_TABS = ["team", "cache", "tasks", "connect", "system"];
+  const V5_DRAWER_TO_TAB = {
+    sessions: "team",
+    analytics: "cache",
+    archive: "tasks",
+    approvals: "tasks",
+    ops: "system",
+  };
+  const V5_TAB_PRIMARY_DRAWER = {
+    team: "sessions",
+    cache: "analytics",
+    tasks: "archive",
+    connect: "",
+    system: "ops",
+  };
+  let v5Layer2Open = false;
+  let v5Layer2Tab = "team";
+  let v5Layer2SuppressSync = false;
+
+  function isQuotaPanelVisible() {
+    return activeView === "quota" || (v5Layer2Open && v5Layer2Tab === "team");
+  }
+  let v5OnboardOpen = false;
+  let v5OnboardAutoShown = false;
+  let v5OnboardSelected = new Set();
+  let v5ReducedMotion = (() => {
+    try { return window.localStorage.getItem("teamup_v5_reduced_motion") === "1"; } catch { return false; }
+  })();
+  let railActivePillEl = null;
   let boardFullscreen = false;
   const seenLiveEventSigs = new Map();
   const seenChatEventIds = new Set();
@@ -2863,9 +2946,11 @@
       if (active && active.kind === "live") {
         void loadTaskMessages(active);
       }
+      const v5Layer2OpsVisible = typeof v5Layer2Open !== "undefined" && v5Layer2Open
+        && (v5Layer2Tab === "system" || v5Layer2Tab === "connect");
       const opsVisible = typeof activeDrawer !== "undefined" && activeDrawer === "ops";
       const opsLoaded = typeof latestOpsCard !== "undefined" && Boolean(latestOpsCard);
-      if (opsVisible || opsLoaded) {
+      if (opsVisible || opsLoaded || v5Layer2OpsVisible) {
         void loadOpsStatus();
       }
       return true;
@@ -4280,17 +4365,18 @@
       const matchedArchived = proj.tasks
         .filter((t) => t.archived && (projHit || taskMatchesQuery(proj, t)))
         .sort((a, b) => taskActivityTs(b) - taskActivityTs(a));
-      if (q && !projHit && !matchedActive.length && !matchedArchived.length) continue;
+      if (q && !projHit && !matchedActive.length) continue;
 
       const isCollapsed = q ? false : Boolean(proj.collapsed);
       const group = node("div", "", "project-group" + (isCollapsed ? " is-collapsed" : ""));
+      const headRow = node("div", "", "v5-proj-head-row");
       const head = node("button", "", "project-group-head");
       head.type = "button";
       head.append(svgIcon("icon-chevron-down", "project-chevron"), svgIcon("icon-folder"), node("span", proj.name, "project-group-name"));
       head.addEventListener("click", () => {
         if (q) {
           // While searching, project groups are forced open; select matching task or select empty project without mutating collapsed state
-          const firstMatch = matchedActive[0] || matchedArchived[0];
+          const firstMatch = matchedActive[0];
           if (firstMatch) {
             selectTask(proj.id, firstMatch.id);
           } else if (!proj.tasks.length) {
@@ -4318,7 +4404,19 @@
         ev.preventDefault();
         openProjectContextMenu(proj, ev.clientX, ev.clientY);
       });
-      group.append(head);
+      const projMore = node("button", "⋯", "proj-nav-more");
+      projMore.type = "button";
+      projMore.title = "文件夹操作";
+      projMore.setAttribute("aria-label", "文件夹操作");
+      projMore.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        const rect = typeof projMore.getBoundingClientRect === "function"
+          ? projMore.getBoundingClientRect()
+          : { right: ev?.clientX || 180, bottom: ev?.clientY || 120 };
+        openProjectContextMenu(proj, rect.right, rect.bottom);
+      });
+      headRow.append(head, projMore);
+      group.append(headRow);
       if (proj.workspacePath && !isCollapsed) {
         const metaText = proj.repoBranch ? `${proj.workspacePath} (${proj.repoBranch})` : proj.workspacePath;
         group.append(node("div", metaText, "project-group-meta"));
@@ -4342,22 +4440,6 @@
           renderSidebarTree();
         });
         list.append(foldBtn);
-      }
-      if (archivedTasks.length) {
-        const showArch = Boolean(q || proj.showArchived);
-        const archToggle = node("button", `${showArch ? "▾" : "▸"} 已归档 (${archivedTasks.length})`, "task-archive-toggle");
-        archToggle.type = "button";
-        archToggle.addEventListener("click", () => {
-          if (q) return;
-          proj.showArchived = !proj.showArchived;
-          renderSidebarTree();
-        });
-        list.append(archToggle);
-        if (showArch) {
-          for (const task of archivedTasks) {
-            list.append(buildTaskNavRow(proj, task));
-          }
-        }
       }
       group.append(list);
       nodes.push(group);
@@ -4384,8 +4466,13 @@
     if (q && !nodes.length) {
       nodes.push(node("div", `未找到匹配「${sidebarSearchQuery.trim()}」的项目或会话`, "sidebar-search-empty"));
     }
+    const pill = ensureV5RailActivePill();
+    if (pill) nodes.unshift(pill);
     projectTree.replaceChildren(...nodes);
+    positionV5RailActivePill();
     renderArchiveDrawer();
+    if (v5Layer2Open && v5Layer2Tab === "tasks") renderV5TasksActiveList();
+    syncV5RailCounts();
   }
 
   const activeArchiveActions = new Set();
@@ -4394,7 +4481,7 @@
     const listed = projects.flatMap((project) => project.tasks.filter((task) => task.archived)
       .map((task) => ({ project, task })));
     if (sidebarArchiveCount) sidebarArchiveCount.textContent = String(listed.length);
-    if (!archiveDrawerBody || activeDrawer !== "archive") return;
+    if (!archiveDrawerBody || (activeDrawer !== "archive" && !(v5Layer2Open && v5Layer2Tab === "tasks"))) return;
     const cards = listed.map(({ project, task }) => {
       const card = node("article", "", "drawer-row-card archive-task");
       const read = node("button", displayTaskTitle(task), "archive-task-title");
@@ -4571,16 +4658,31 @@
         scheduleTaskScrollRestore(activeTaskId);
       }
     }
+    if (!v5Layer2SuppressSync) {
+      if (isQuota) openV5Layer2("team", { fromQuotaView: true });
+      else if (v5Layer2Open) closeV5Layer2({ keepDrawer: true, keepQuotaView: true });
+    }
   }
 
   navQuotaBtn?.addEventListener("click", () => {
-    setActiveView(activeView === "quota" ? "task" : "quota");
+    const hostedInLayer2 = Boolean(
+      quotaView
+      && (quotaView.parentNode || (typeof quotaView.closest === "function" && quotaView.closest("#v5-slot-quota")))
+    );
+    if (hostedInLayer2) openV5Layer2("team");
+    else setActiveView("quota");
     if (window.innerWidth <= U1_MOBILE_BREAKPOINT) {
       setMobileSidebarOpen(false);
-      (activeView === "quota" ? quotaSidebarExpand : sidebarExpandBtn)?.focus({ preventScroll: true });
+      navQuotaBtn?.focus?.({ preventScroll: true });
     }
   });
-  quotaBackBtn?.addEventListener("click", () => setActiveView("task"));
+  quotaBackBtn?.addEventListener("click", () => {
+    if (v5Layer2Open) {
+      closeV5Layer2();
+      return;
+    }
+    setActiveView("task");
+  });
 
   function _setBoundedMap(map, key, value, maxEntries = 64) {
     if (map.has(key)) map.delete(key);
@@ -4805,7 +4907,7 @@
       discussionState: null,
       draft: null,
       leadPlan: null,
-      pinnedRoles: new Set(),
+      pinnedRoles: new Set(getV5PreferredRoles()),
       reviewResult: null,
       requestId: "",
     };
@@ -4832,8 +4934,7 @@
       projectModalFeedback.className = "approval-modal-feedback";
     }
     projectModal.hidden = false;
-    if (reducedMotion.matches) projectModal.classList.add("is-open");
-    else { void projectModal.offsetWidth; projectModal.classList.add("is-open"); }
+    projectModal.classList.add("is-open");
     projectNameInput?.focus({ preventScroll: true });
   }
 
@@ -5330,8 +5431,7 @@
     if (prevTimer) { window.clearTimeout(prevTimer); drawerTimers.delete(el); }
     if (open) {
       el.hidden = false;
-      if (reducedMotion.matches) el.classList.add("is-open");
-      else { void el.offsetWidth; el.classList.add("is-open"); }
+      el.classList.add("is-open");
       return;
     }
     el.classList.remove("is-open");
@@ -5348,6 +5448,10 @@
 
   function setDrawer(next, opts = {}) {
     hideGanttTooltip();
+    if (!v5Layer2SuppressSync && next && Object.hasOwn(V5_DRAWER_TO_TAB, next)) {
+      openV5Layer2(V5_DRAWER_TO_TAB[next], { sourceDrawer: next });
+      return;
+    }
     if (next && activeView === "quota") setActiveView("task");
     const prev = activeDrawer;
     activeDrawer = next === prev && !opts.keepOpen ? "" : next;
@@ -5390,6 +5494,9 @@
       blueprintFocusRole = "";
       if (window.innerWidth <= U1_MOBILE_BREAKPOINT) sidebarExpandBtn?.focus({ preventScroll: true });
       else drawerRegistry.find(([name]) => name === prev)?.[2]?.focus({ preventScroll: true });
+    }
+    if (!v5Layer2SuppressSync && v5Layer2Open && (next === "" || (next && !Object.hasOwn(V5_DRAWER_TO_TAB, next)))) {
+      closeV5Layer2({ keepDrawer: true });
     }
   }
 
@@ -5640,7 +5747,7 @@
       }
       updateComposerModelUi();
       renderComposerModelPopover();
-      if (activeView === "quota" || liveQuotaPoolsData) renderQuotaDashboard();
+      if (isQuotaPanelVisible() || liveQuotaPoolsData) renderQuotaDashboard();
       if (activeDrawer === "blueprint") renderBlueprintDrawer();
       if (opsDrawer && !opsDrawer.hidden) void loadOpsStatus();
       const label = modelId ? shortModelLabel(roleId) : "端默认";
@@ -5987,7 +6094,7 @@
       modelsCatalog = res.data.roles;
       modelCatalogReadFailed = false;
       updateComposerModelUi();
-      if (activeView === "quota" || liveQuotaPoolsData) renderQuotaDashboard();
+      if (isQuotaPanelVisible() || liveQuotaPoolsData) renderQuotaDashboard();
       if (activeDrawer === "blueprint") renderBlueprintDrawer();
     } else if (!modelsCatalog) {
       modelCatalogReadFailed = true;
@@ -6511,7 +6618,7 @@
   });
   composerModelQuotaLink?.addEventListener("click", () => {
     setComposerModelPopoverOpen(false);
-    setActiveView("quota");
+    openV5Layer2("team");
   });
   document.addEventListener("click", (e) => {
     if (!composerModelPopover || composerModelPopover.hidden || !composerModelWrap) return;
@@ -6760,6 +6867,8 @@
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
+      if (v5OnboardOpen) { event.preventDefault(); closeV5Onboarding(false); return; }
+      if (v5Layer2Open) { event.preventDefault(); closeV5Layer2(); return; }
       if (projectModal && !projectModal.hidden) { event.preventDefault(); closeProjectModal(); return; }
       if (approvalModal && !approvalModal.hidden) { event.preventDefault(); closeApprovalModal({ userDismissed: true }); return; }
       if (activeDrawer) { event.preventDefault(); setDrawer(""); return; }
@@ -6789,9 +6898,12 @@
     approvalTierSelect.addEventListener("change", async () => {
       const nextTier = normalizePolicyKey(approvalTierSelect.value);
       if (!nextTier) return;
+      approvalTierTouched = true;
       const baseTier = confirmedPolicy || approvalTier || "auto";
       approvalTierSelect.value = baseTier;
       if (confirmedPolicy && nextTier === confirmedPolicy) {
+        approvalTier = nextTier;
+        try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
         syncPolicyUI();
         return;
       }
@@ -7006,6 +7118,7 @@
   function setBoardViewMode(mode) {
     const allowed = new Set(["result", "kanban", "gantt", "diff"]);
     const next = allowed.has(mode) ? mode : "kanban";
+    const prevMode = boardViewMode;
     boardViewMode = next;
     hideGanttTooltip();
     for (const b of boardViewButtons) {
@@ -7019,6 +7132,13 @@
     if (todosResultView) todosResultView.hidden = next !== "result";
     if (todosDiffView) todosDiffView.hidden = next !== "diff";
     if (activeView === "task") renderKanban();
+    positionV5BoardThumb();
+    if (prevMode !== next) {
+      const order = ["result", "kanban", "gantt", "diff"];
+      const dir = order.indexOf(next) >= order.indexOf(prevMode) ? 1 : -1;
+      const target = next === "result" ? todosResultView : next === "gantt" ? todosGantt : next === "diff" ? todosDiffView : todosColumns;
+      animateV5Directional(target, dir);
+    }
   }
 
   for (const btn of boardViewButtons) {
@@ -7037,7 +7157,7 @@
     chatBriefBtn?.click();
   });
   stageCacheMeter?.addEventListener("click", () => {
-    navAnalyticsBtn?.click();
+    openV5Layer2("cache");
   });
   composerMentionBtn?.addEventListener("click", () => {
     if (!message || message.readOnly || message.disabled || isReadOnlyTask()) return;
@@ -7621,6 +7741,22 @@
         if (isNow) el.setAttribute("aria-current", "step");
         else el.removeAttribute("aria-current");
       });
+      const needsHuman = !allDone && !isFailed && !isCancelled && (
+        pendingDecs.length > 0 || label === "待你确认" || task?.pendingStrict === true || taskHasPendingApproval(task, hasSnapshotView ? effSnap : null)
+      );
+      const autoFlow = !isFailed && !isCancelled && !needsHuman && (approvalTier || "turbo") === "turbo";
+      stageStepper.classList.toggle("is-v5-auto-flow", autoFlow);
+      stageStepper.classList.toggle("is-v5-all-done", allDone);
+      stageStepper.classList.toggle("is-v5-attention", isFailed || needsHuman);
+      stageStepper.title = allDone
+        ? (approvalTier === "turbo" ? "已自动完成验收，全部产物已就绪" : "已完成验收，全部产物已就绪")
+        : isFailed
+          ? "执行受阻，点击查看处理详情"
+          : needsHuman
+            ? "有事项等你拍板，点击查看"
+            : autoFlow
+              ? `全自动推进中 · ${label}`
+              : "查看任务进展简报";
     }
 
     if (chatRosterAvatars) {
@@ -7917,10 +8053,10 @@
       window.clearInterval(quotaAutoRefreshTimer);
       quotaAutoRefreshTimer = null;
     }
-    if (activeView === "quota" && typeof window.setInterval === "function") {
+    if (isQuotaPanelVisible() && typeof window.setInterval === "function") {
       quotaAutoRefreshTimer = window.setInterval(() => {
         if (remoteSessionActive && !remoteSessionAuthenticated) return;
-        if (activeView === "quota" && !document.hidden) {
+        if (isQuotaPanelVisible() && !document.hidden) {
           void triggerAutoQuotaRefresh({ minIntervalMs: 55000 });
         }
       }, QUOTA_AUTO_REFRESH_INTERVAL_MS);
@@ -7930,7 +8066,7 @@
   if (typeof document.addEventListener === "function") {
     document.addEventListener("visibilitychange", () => {
       if (remoteSessionActive && !remoteSessionAuthenticated) return;
-      if (!document.hidden && activeView === "quota") {
+      if (!document.hidden && isQuotaPanelVisible()) {
         void triggerAutoQuotaRefresh({ minIntervalMs: QUOTA_AUTO_REFRESH_INTERVAL_MS });
       }
     });
@@ -7999,7 +8135,7 @@
     }
     if (changed) {
       updateComposerModelUi();
-      if (activeView === "quota" || liveQuotaPoolsData) renderQuotaDashboard();
+      if (isQuotaPanelVisible() || liveQuotaPoolsData) renderQuotaDashboard();
       else if (activeView === "task") {
         const activeTask = findActiveTask();
         if (activeTask) renderTaskChatHistory(activeTask);
@@ -8084,7 +8220,7 @@
     const next = { label, region, ...details };
     if (previous && JSON.stringify(previous) === JSON.stringify(next)) return;
     poolLoginActivity.set(pool.id, next);
-    if (activeView === "quota") renderQuotaDashboard();
+    if (typeof isQuotaPanelVisible === "function" ? isQuotaPanelVisible() : activeView === "quota") renderQuotaDashboard();
     if (pool.reauthRole === "kimicode") showToast(label, tone);
   }
 
@@ -9889,9 +10025,12 @@
       el.style.transition = "none";
       el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(1.015)`;
       el.style.zIndex = "3";
-      void el.offsetWidth;
-      el.style.transition = "transform 320ms cubic-bezier(0.22, 1, 0.36, 1)";
-      el.style.transform = "";
+      const replayCardFlight = () => {
+        el.style.transition = "transform 320ms cubic-bezier(0.22, 1, 0.36, 1)";
+        el.style.transform = "";
+      };
+      if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(replayCardFlight);
+      else replayCardFlight();
       window.setTimeout(() => { el.style.transition = ""; el.style.zIndex = ""; }, 340);
     }
   }
@@ -9905,7 +10044,7 @@
   }
 
   function buildKanbanCard({ cardId, title: cardTitle, roleId, statusKey, chips, meta, reasonCode, actionLabel, onAction, synthetic = false }) {
-    const card = node("article", "", "kanban-card");
+    const card = node("article", "", "kanban-card glass-sheen");
     card.dataset.cardId = cardId;
     card.dataset.role = roleId;
     card.dataset.state = statusKey;
@@ -11300,6 +11439,7 @@
     if (chatDiffBtn) chatDiffBtn.hidden = !(canLoadTaskDiff(task) && diffRole?.options.length);
     renderNoticeAudit(task);
     updateU1TopicAndStage(task, effSnap, effHasSnapshot);
+    updateV5Pulse(task, effSnap, effHasSnapshot);
     renderTaskBriefPanel(task);
     renderTaskDecisionStrip(task);
     renderTaskChatHistory(task);
@@ -11760,8 +11900,7 @@
     }
 
     approvalModal.hidden = false;
-    if (reducedMotion.matches) approvalModal.classList.add("is-open");
-    else { void approvalModal.offsetWidth; approvalModal.classList.add("is-open"); }
+    approvalModal.classList.add("is-open");
     approvalModalConfirm.focus({ preventScroll: true });
   }
 
@@ -12082,12 +12221,15 @@
         approvalTier = snapPolicy;
         try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
         showToast("确认方式已生效：" + (tierLabels[snapPolicy] || snapPolicy), "ok");
-      } else {
+      } else if (approvalTierTouched || !approvalTier) {
         approvalTier = snapPolicy;
+        try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
+      } else if (snapPolicy === "strict") {
+        approvalTier = "strict";
         try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
       }
     } else if (!approvalTier) {
-      approvalTier = snapPolicy || "auto";
+      approvalTier = snapPolicy || "turbo";
     }
     syncPolicyUI();
 
@@ -13261,7 +13403,7 @@
             try {
               reloaded = await loadHostsCatalog({ reload: true });
               await Promise.all([loadHostModes(), loadModelsCatalog(), loadOpsStatus()]);
-              if (activeView === "quota") renderQuotaDashboard();
+              if (isQuotaPanelVisible()) renderQuotaDashboard();
               if (activeView === "task") renderActiveWorkspace();
             } finally {
               reloadBtn.disabled = false;
@@ -13563,7 +13705,9 @@
       };
       if (opsStatusMsg) opsStatusMsg.textContent = "已更新只读运行状态（敏感字段已脱敏）";
       renderOpsCard(latestOpsCard);
+      afterV5OpsStatusLoaded();
       if (activeView === "quota") renderQuotaDashboard();
+      else if (v5Layer2Open && v5Layer2Tab === "team") renderQuotaDashboard();
       return;
     }
 
@@ -13571,6 +13715,7 @@
       latestOpsCard = { ...latestOpsCard, cliHealth: null };
       renderOpsCard(latestOpsCard);
       if (activeView === "quota") renderQuotaDashboard();
+      else if (v5Layer2Open && v5Layer2Tab === "team") renderQuotaDashboard();
     }
     if (res.unavailable) {
       if (opsStatusMsg) opsStatusMsg.textContent = "当前模式未连接运维自检接口（仅在线联调/生产环境可用）。";
@@ -13589,8 +13734,10 @@
   }
 
   function syncLanAccessVisibility() {
-    if (!opsLanAccessBox) return;
-    opsLanAccessBox.hidden = !lanAccessIsLocal();
+    const local = lanAccessIsLocal();
+    if (opsLanAccessBox) opsLanAccessBox.hidden = !local;
+    const lanCard = document.getElementById("v5-lan-card");
+    if (lanCard) lanCard.hidden = !local;
   }
 
   function extractLanUrls(data) {
@@ -13629,8 +13776,12 @@
     if (!box) return;
     if (!lanAccessIsLocal()) {
       box.hidden = true;
+      const lanCard = document.getElementById("v5-lan-card");
+      if (lanCard) lanCard.hidden = true;
       return;
     }
+    const lanCard = document.getElementById("v5-lan-card");
+    if (lanCard) lanCard.hidden = false;
     box.hidden = false;
     const state = rawState && typeof rawState === "object" ? rawState : {};
     const enabled = Boolean(state.lanEnabled ?? state.lan_enabled);
@@ -15834,7 +15985,8 @@
   }
 
   message.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.isComposing && (event.ctrlKey || event.metaKey || !event.shiftKey)) {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229 && (event.ctrlKey || event.metaKey || !event.shiftKey)) {
       event.preventDefault();
       form.requestSubmit();
     }
@@ -15982,6 +16134,7 @@
       if (frozenDraft.artifactType && frozenDraft.artifactType !== "code") {
         wireDraft.artifactType = frozenDraft.artifactType;
       }
+      wireDraft.approvalMode = normalizePolicyKey(approvalTier) || "turbo";
       if (frozenDraft.artifactSpec && typeof frozenDraft.artifactSpec === "object") {
         wireDraft.artifactSpec = frozenDraft.artifactSpec;
       }
@@ -16169,7 +16322,7 @@
         await loadProjects();
         const active = findActiveTask();
         await Promise.all([active ? loadTaskMessages(active) : null, loadHostsCatalog(), loadModelsCatalog(), loadHostModes()]);
-        if (activeView === "quota") void refreshQuotasApi();
+        if (isQuotaPanelVisible()) void refreshQuotasApi();
       }
     } finally {
       workbenchSyncRunning = false;
@@ -16182,7 +16335,7 @@
       lastEventSeq = ev.seq;
     }
     if (ev.kind === "workbench_sync") {
-      void syncWorkbench();
+      scheduleSyncWorkbench();
       return;
     }
     if (ev.kind === "approval_decided") {
@@ -16405,6 +16558,66 @@
   function stopEventTimers() {
     if (eventPollTimer) { window.clearTimeout(eventPollTimer); eventPollTimer = null; }
     if (eventReconnectTimer) { window.clearTimeout(eventReconnectTimer); eventReconnectTimer = null; }
+    if (workbenchSyncDebounceTimer) { window.clearTimeout(workbenchSyncDebounceTimer); workbenchSyncDebounceTimer = null; }
+  }
+
+  const SSE_RECOVERY_BACKOFF_MS = [3000, 6000, 12000, 20000];
+  let sseRecoveryBackoffIndex = 0;
+  let lastSseActivityAt = Date.now();
+  let sseConnectStartedAt = 0;
+  let sseOpenedAt = 0;
+  let sseFastReconnectUsed = false;
+  let workbenchSyncDebounceTimer = null;
+  let sseWatchdogTimer = null;
+
+  function noteSseActivity() {
+    lastSseActivityAt = Date.now();
+  }
+
+  function nextSseRecoveryBackoffMs() {
+    const delay = SSE_RECOVERY_BACKOFF_MS[Math.min(sseRecoveryBackoffIndex, SSE_RECOVERY_BACKOFF_MS.length - 1)];
+    sseRecoveryBackoffIndex = Math.min(sseRecoveryBackoffIndex + 1, SSE_RECOVERY_BACKOFF_MS.length - 1);
+    return delay;
+  }
+
+  function scheduleSyncWorkbench() {
+    if (workbenchSyncDebounceTimer) window.clearTimeout(workbenchSyncDebounceTimer);
+    workbenchSyncDebounceTimer = window.setTimeout(() => {
+      workbenchSyncDebounceTimer = null;
+      if (remoteSessionActive && !remoteSessionAuthenticated) return;
+      void syncWorkbench();
+    }, 250);
+  }
+
+  function handleSseForegroundResume() {
+    if (eventsMode === "disabled" || !bootAuthVerified) return;
+    if (remoteSessionActive && !remoteSessionAuthenticated) return;
+    const idleTooLong = Date.now() - lastSseActivityAt > 35000;
+    if (eventsMode !== "sse" || !isEventStreamAlive() || idleTooLong) {
+      connectEventStream();
+      scheduleSyncWorkbench();
+    }
+  }
+
+  if (typeof window.setInterval === "function") {
+    sseWatchdogTimer = window.setInterval(() => {
+      if (eventsMode === "disabled" || !bootAuthVerified) return;
+      if (remoteSessionActive && !remoteSessionAuthenticated) return;
+      if (eventsMode === "sse" && !document.hidden && Date.now() - lastSseActivityAt > 45000) {
+        connectEventStream();
+      }
+    }, 15000);
+  }
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
+      handleSseForegroundResume();
+    });
+  }
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("online", () => {
+      handleSseForegroundResume();
+    });
   }
 
   function deliverSseEvent(ev) {
@@ -16485,11 +16698,8 @@
           return { ok: false, incompletePagination: false, reachedCursor: historyCursor };
         }
         if (res.unavailable && !res.networkError) {
-          eventsMode = "disabled";
-          eventStreamGen += 1;
-          stopEventTimers();
-          renderConnectionBanner();
-          return { ok: false, incompletePagination: false, reachedCursor: historyCursor };
+          fetchFailed = true;
+          break;
         }
         if (!res.ok || !res.data) {
           fetchFailed = true;
@@ -16587,6 +16797,7 @@
       return { ok: false, incompletePagination: false, reachedCursor: historyCursor };
     }
     const completedCleanly = !fetchFailed && !incompletePagination;
+    if (completedCleanly) sseRecoveryBackoffIndex = 0;
     if (opts?.isOverflowRecovery === true && completedCleanly) {
       sseOverflowResyncInFlight = false;
     }
@@ -16597,21 +16808,30 @@
       return { ok: false, incompletePagination: false, reachedCursor: historyCursor };
     }
     if (eventsMode === "polling") {
+      const retryDelay = incompletePagination ? 50 : (fetchFailed ? nextSseRecoveryBackoffMs() : 3000);
       eventPollTimer = window.setTimeout(
         () => void pollEventsOnce(
           pollGen,
           incompletePagination ? { startCursor: historyCursor, commitWatermarkOnComplete } : {}
         ),
-        incompletePagination ? 50 : 3000
+        retryDelay
       );
-    } else if ((incompletePagination || (commitWatermarkOnComplete && fetchFailed)) && eventsMode !== "disabled") {
+    } else if ((incompletePagination || fetchFailed) && eventsMode !== "disabled") {
+      const retryDelay = incompletePagination ? 50 : nextSseRecoveryBackoffMs();
       eventPollTimer = window.setTimeout(
-        () => void pollEventsOnce(pollGen, {
-          startCursor: historyCursor,
-          commitWatermarkOnComplete,
-          isOverflowRecovery: opts?.isOverflowRecovery === true,
-        }),
-        incompletePagination ? 50 : 1000
+        () => {
+          if ((remoteSessionActive && !remoteSessionAuthenticated) || pollGen !== eventStreamGen) return;
+          if (fetchFailed && !incompletePagination && !isEventStreamAlive() && typeof window.EventSource === "function") {
+            connectEventStream();
+          } else {
+            void pollEventsOnce(pollGen, {
+              startCursor: historyCursor,
+              commitWatermarkOnComplete,
+              isOverflowRecovery: opts?.isOverflowRecovery === true,
+            });
+          }
+        },
+        retryDelay
       );
     }
     return { ok: !fetchFailed, incompletePagination, reachedCursor: historyCursor };
@@ -16625,10 +16845,11 @@
     renderConnectionBanner();
     stopEventTimers();
     void pollEventsOnce(eventStreamGen);
+    const reconnectDelay = 15000 * Math.max(1, sseRecoveryBackoffIndex);
     eventReconnectTimer = window.setTimeout(() => {
       if (remoteSessionActive && !remoteSessionAuthenticated) return;
       if (eventsMode === "polling") connectEventStream();
-    }, 15000);
+    }, reconnectDelay);
   }
 
   function connectEventStream() {
@@ -16644,6 +16865,9 @@
       eventSource = null;
     }
     stopEventTimers();
+    sseConnectStartedAt = Date.now();
+    sseOpenedAt = 0;
+    noteSseActivity();
     if (typeof sseGate !== "undefined" && sseGate && typeof sseGate.beginSync === "function") {
       sseGate.beginSync();
     }
@@ -16654,6 +16878,10 @@
       es.onopen = () => {
         if (eventSource !== es) return;
         eventsMode = "sse";
+        sseOpenedAt = Date.now();
+        sseFastReconnectUsed = false;
+        sseRecoveryBackoffIndex = 0;
+        noteSseActivity();
         if (eventReconnectTimer) { window.clearTimeout(eventReconnectTimer); eventReconnectTimer = null; }
         if (!(typeof sseGate !== "undefined" && sseGate && sseGate.syncing) && eventPollTimer) {
           window.clearTimeout(eventPollTimer);
@@ -16662,6 +16890,7 @@
         renderConnectionBanner();
       };
       const onPayload = (msgEvent) => {
+        noteSseActivity();
         try {
           const parsed = JSON.parse(msgEvent.data);
           const deliver = (ev) => handleLiveChatEvent(ev, { advanceCursor: true });
@@ -16673,13 +16902,18 @@
         } catch (_) {}
       };
       es.onmessage = onPayload;
+      es.addEventListener("keepalive", () => {
+        noteSseActivity();
+      });
       es.addEventListener("server_epoch", (msgEvent) => {
+        noteSseActivity();
         try {
           const parsed = JSON.parse(msgEvent.data);
           if (parsed?.serverEpoch) syncServerEpoch(parsed.serverEpoch);
         } catch (_) {}
       });
       es.addEventListener("discussion_states", (msgEvent) => {
+        noteSseActivity();
         try { applyDiscussionSnapshots(JSON.parse(msgEvent.data)); } catch (_) {}
       });
       for (const kind of sseEventKinds) {
@@ -16687,8 +16921,21 @@
       }
       void pollEventsOnce(syncGen, { startCursor: lastEventSeq, commitWatermarkOnComplete: true }).catch(() => {});
       es.onerror = () => {
+        if (eventSource !== es) return;
         try { es.close(); } catch {}
-        if (eventSource === es) eventSource = null;
+        eventSource = null;
+        const connectedSince = sseOpenedAt || sseConnectStartedAt;
+        if (!sseFastReconnectUsed && connectedSince > 0 && Date.now() - connectedSince > 240000) {
+          sseFastReconnectUsed = true;
+          if (eventReconnectTimer) { window.clearTimeout(eventReconnectTimer); eventReconnectTimer = null; }
+          eventReconnectTimer = window.setTimeout(() => {
+            eventReconnectTimer = null;
+            if (remoteSessionActive && !remoteSessionAuthenticated) return;
+            connectEventStream();
+          }, 500);
+          renderConnectionBanner();
+          return;
+        }
         startPollingFallback();
       };
     } catch (_) {
@@ -16700,6 +16947,7 @@
   let remoteSessionActive = false;
   let remoteSessionAuthenticated = true;
   let remoteAuthEpoch = 0;
+  let bootAuthVerified = false;
 
   function poll() {
     const pollEpoch = remoteAuthEpoch;
@@ -16722,10 +16970,28 @@
       }
       void readDraftStatus();
       void loadPendingDrafts();
-      if (activeView === "quota") void refreshQuotasApi();
+      if (typeof isQuotaPanelVisible === "function" ? isQuotaPanelVisible() : activeView === "quota") {
+        void refreshQuotasApi();
+      }
       if (remoteSessionActive && !remoteSessionAuthenticated) {
         snapshotPollTimer = null;
         return;
+      }
+      if (typeof findActiveTask === "function" && typeof loadTaskMessages === "function") {
+        const activeTaskForSync = findActiveTask();
+        if (activeTaskForSync) {
+          const primaryTaskRef = String(window.SANYUAN_SAMPLE?.task?.id || window.SANYUAN_SAMPLE?.task?.taskRef || "");
+          const activeTaskRef = String(activeTaskForSync.taskRef || activeTaskForSync.liveTaskId || activeTaskForSync.id || "");
+          const activeTaskStatus = String(activeTaskForSync.status || "").toLowerCase();
+          if (activeTaskRef && activeTaskRef !== primaryTaskRef
+              && ["executing", "running", "queued", "pending", "waiting", "approval", "verifying", "retrying"].includes(activeTaskStatus)
+              && !activeTaskForSync.__pollMessagesLoading) {
+            activeTaskForSync.__pollMessagesLoading = true;
+            Promise.resolve(loadTaskMessages(activeTaskForSync)).catch(() => {}).finally(() => {
+              activeTaskForSync.__pollMessagesLoading = false;
+            });
+          }
+        }
       }
       if (snapshotPollTimer) window.clearTimeout(snapshotPollTimer);
       snapshotPollTimer = window.setTimeout(poll, 8000);
@@ -16736,7 +17002,798 @@
     document.head.append(script);
   }
 
+  function isMotionReduced() {
+    return Boolean(
+      v5ReducedMotion
+      || reducedMotion?.matches
+      || document.body?.classList?.contains?.("v5-reduced-motion")
+    );
+  }
+
+  function animateV5Directional(el, dir, distance = 12, duration = 210) {
+    if (!el || isMotionReduced() || typeof el.animate !== "function") return;
+    try {
+      el.animate(
+        [
+          { opacity: 0.2, transform: `translate3d(${Math.round(dir || 1) * distance}px, 0, 0)` },
+          { opacity: 1, transform: "translate3d(0, 0, 0)" },
+        ],
+        { duration, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+      );
+    } catch (_) {}
+  }
+
+  function ensureV5RailActivePill() {
+    if (!railActivePillEl) railActivePillEl = document.getElementById("rail-active-pill");
+    if (!railActivePillEl && typeof document.createElement === "function") {
+      railActivePillEl = node("div", "", "rail-active-pill");
+      railActivePillEl.id = "rail-active-pill";
+      railActivePillEl.setAttribute("aria-hidden", "true");
+    }
+    return railActivePillEl;
+  }
+
+  function positionV5RailActivePill() {
+    const pill = ensureV5RailActivePill();
+    if (!pill || !projectTree) return;
+    let active = null;
+    try {
+      active = Array.from(projectTree.querySelectorAll(".task-nav-item") || []).find((el) => el.classList?.contains("is-active")) || null;
+    } catch (_) { active = null; }
+    const collapsed = active && typeof active.closest === "function" ? active.closest(".project-group.is-collapsed") : null;
+    const rect = active && typeof active.getBoundingClientRect === "function" ? active.getBoundingClientRect() : null;
+    const treeRect = typeof projectTree.getBoundingClientRect === "function" ? projectTree.getBoundingClientRect() : null;
+    const h = Number(rect?.height || active?.offsetHeight || 0);
+    if (!active || collapsed || !rect || h <= 0) {
+      pill.classList.remove("is-visible");
+      return;
+    }
+    const top = rect.top - Number(treeRect?.top || 0);
+    pill.style.setProperty("height", h.toFixed(1) + "px");
+    pill.style.setProperty("transform", `translate3d(0, ${top.toFixed(1)}px, 0)`);
+    pill.classList.add("is-visible");
+  }
+
+  function positionThumbInSwitch(switchEl, thumbEl, activeBtn) {
+    if (!switchEl || !thumbEl || !activeBtn) return;
+    const rect = typeof activeBtn.getBoundingClientRect === "function" ? activeBtn.getBoundingClientRect() : null;
+    const swRect = typeof switchEl.getBoundingClientRect === "function" ? switchEl.getBoundingClientRect() : null;
+    const w = Number(rect?.width || activeBtn.offsetWidth || 0);
+    const h = Number(rect?.height || activeBtn.offsetHeight || 32);
+    if (w <= 0) {
+      thumbEl.classList.remove("is-ready");
+      return;
+    }
+    const x = rect ? rect.left - Number(swRect?.left || 0) : Number(activeBtn.offsetLeft || 0);
+    const y = rect ? rect.top - Number(swRect?.top || 0) : Number(activeBtn.offsetTop || 0);
+    thumbEl.style.setProperty("--u1-seg-x", x.toFixed(1) + "px");
+    thumbEl.style.setProperty("--u1-seg-y", y.toFixed(1) + "px");
+    thumbEl.style.setProperty("--u1-seg-w", w.toFixed(1) + "px");
+    thumbEl.style.setProperty("--u1-seg-h", h.toFixed(1) + "px");
+    thumbEl.classList.add("is-ready");
+  }
+
+  function positionV5BoardThumb() {
+    const switchEl = document.getElementById("board-view-switch");
+    const thumbEl = document.getElementById("board-seg-thumb");
+    const activeBtn = boardViewButtons.find((b) => b.classList?.contains("is-active")) || boardViewButtons[0] || null;
+    positionThumbInSwitch(switchEl, thumbEl, activeBtn);
+  }
+
+  function positionV5Layer2Thumb() {
+    const switchEl = document.getElementById("v5-layer2-tabs");
+    const thumbEl = document.getElementById("v5-layer2-thumb");
+    const activeBtn = document.getElementById("v5-tab-" + v5Layer2Tab);
+    positionThumbInSwitch(switchEl, thumbEl, activeBtn);
+  }
+
+  function mountV5RealPanels() {
+    const pairs = [
+      ["v5-slot-sessions", sessionsDrawer],
+      ["v5-slot-quota", quotaView],
+      ["v5-slot-analytics", analyticsDrawer],
+      ["v5-slot-archive", archiveDrawer],
+      ["v5-slot-approvals", approvalsDrawer],
+      ["v5-slot-ops", opsDrawer],
+      ["v5-slot-lan", opsLanAccessBox],
+    ];
+    for (const [slotId, panel] of pairs) {
+      const slot = document.getElementById(slotId);
+      if (!slot || !panel || slot === panel || typeof slot.append !== "function") continue;
+      if (panel.parentNode !== slot) {
+        try { slot.append(panel); } catch (_) {}
+      }
+      if (panel.classList?.contains?.("workbench-drawer")) panel.classList.add("v5-hosted-panel");
+    }
+    syncLanAccessVisibility();
+  }
+
+  function setV5PanelHidden(el, hide) {
+    if (!el) return;
+    const timer = drawerTimers.get(el);
+    if (timer) {
+      window.clearTimeout(timer);
+      drawerTimers.delete(el);
+    }
+    if (el.classList?.contains?.("workbench-drawer")) el.classList.toggle("is-open", !hide);
+    el.hidden = Boolean(hide);
+  }
+
+  function syncV5Layer2HostedControls() {
+    const hosted = Boolean(v5Layer2Open);
+    const controls = [
+      quotaBackBtn,
+      quotaSidebarExpand,
+      sessionsDrawerClose,
+      opsDrawerClose,
+      analyticsDrawerClose,
+      approvalsDrawerClose,
+      archiveDrawerClose,
+    ];
+    for (const el of controls) {
+      if (el) el.hidden = hosted;
+    }
+    if (!hosted && typeof syncSidebarExpandVisibility === "function") syncSidebarExpandVisibility();
+  }
+
+  function syncV5Layer2PanelsVisibility() {
+    const ownership = [
+      [sessionsDrawer, "team"],
+      [quotaView, "team"],
+      [analyticsDrawer, "cache"],
+      [archiveDrawer, "tasks"],
+      [approvalsDrawer, "tasks"],
+      [opsDrawer, "system"],
+    ];
+    for (const [el, ownerTab] of ownership) {
+      setV5PanelHidden(el, !(v5Layer2Open && v5Layer2Tab === ownerTab));
+    }
+    stageCacheMeter?.setAttribute("aria-expanded", String(v5Layer2Open && v5Layer2Tab === "cache"));
+    syncV5Layer2HostedControls();
+  }
+
+  function setV5TriggerExpanded(el, expanded, active = expanded) {
+    if (!el) return;
+    el.setAttribute("aria-expanded", String(Boolean(expanded)));
+    el.classList?.toggle("is-active", Boolean(active));
+  }
+
+  function syncV5Layer2TriggerStates() {
+    setV5TriggerExpanded(railSessions, v5Layer2Open && v5Layer2Tab === "team");
+    setV5TriggerExpanded(navAnalyticsBtn, v5Layer2Open && v5Layer2Tab === "cache");
+    setV5TriggerExpanded(navOpsBtn, v5Layer2Open && v5Layer2Tab === "system");
+    setV5TriggerExpanded(navApprovalsBtn, v5Layer2Open && v5Layer2Tab === "tasks");
+    setV5TriggerExpanded(navArchivedBtn, v5Layer2Open && v5Layer2Tab === "tasks");
+    setV5TriggerExpanded(document.getElementById("v5-tasks-entry"), v5Layer2Open, v5Layer2Open && v5Layer2Tab === "tasks");
+    setV5TriggerExpanded(document.getElementById("v5-settings-entry"), v5Layer2Open, v5Layer2Open && v5Layer2Tab !== "tasks");
+  }
+
+  function openV5Layer2(tab, opts = {}) {
+    const nextTab = V5_LAYER2_TABS.includes(tab) ? tab : "team";
+    const prevTab = v5Layer2Tab;
+    const tabChanged = !v5Layer2Open || prevTab !== nextTab;
+    const dir = V5_LAYER2_TABS.indexOf(nextTab) >= V5_LAYER2_TABS.indexOf(prevTab) ? 1 : -1;
+    mountV5RealPanels();
+
+    if (activeDrawer && !Object.hasOwn(V5_DRAWER_TO_TAB, activeDrawer)) {
+      v5Layer2SuppressSync = true;
+      try { setDrawer("", { keepOpen: true }); } finally { v5Layer2SuppressSync = false; }
+    }
+
+    v5Layer2Open = true;
+    v5Layer2Tab = nextTab;
+    const sheet = document.getElementById("v5-layer2-sheet");
+    const backdrop = document.getElementById("v5-layer2-backdrop");
+    if (sheet) {
+      sheet.hidden = false;
+      sheet.setAttribute("aria-hidden", "false");
+      sheet.classList.add("is-open");
+    }
+    if (backdrop) {
+      backdrop.hidden = false;
+      backdrop.classList.add("is-open");
+    }
+    shell?.classList?.add("has-v5-sheet");
+
+    for (const t of V5_LAYER2_TABS) {
+      const btn = document.getElementById("v5-tab-" + t);
+      if (btn) {
+        const on = t === nextTab;
+        btn.classList.toggle("is-active", on);
+        btn.setAttribute("aria-selected", String(on));
+        btn.tabIndex = on ? 0 : -1;
+      }
+      const pane = document.getElementById("v5-pane-" + t);
+      if (pane) pane.hidden = t !== nextTab;
+    }
+    syncV5Layer2PanelsVisibility();
+    syncV5Layer2TriggerStates();
+    positionV5Layer2Thumb();
+    if (typeof window.requestAnimationFrame === "function") {
+      try { window.requestAnimationFrame(() => positionV5Layer2Thumb()); } catch (_) {}
+    }
+
+    if (tabChanged) {
+      animateV5Directional(document.getElementById("v5-pane-" + nextTab), dir, 16, 230);
+    }
+
+    if (nextTab === "team") {
+      void loadHostModes();
+      void loadHostsCatalog();
+      renderQuotaDashboard();
+      void triggerAutoQuotaRefresh({ minIntervalMs: 3000 });
+      if (typeof syncQuotaAutoRefreshTimer === "function") syncQuotaAutoRefreshTimer();
+    } else if (nextTab === "cache") {
+      void loadAnalyticsSummary();
+    } else if (nextTab === "tasks") {
+      renderV5TasksActiveList();
+      renderArchiveDrawer();
+      void loadApprovalHistory();
+      void loadProjects();
+    } else if (nextTab === "connect") {
+      renderV5FeishuStatus();
+      void loadOpsStatus();
+    } else if (nextTab === "system") {
+      renderV5Diagnostics();
+      void loadOpsStatus();
+    }
+    syncV5RailCounts();
+  }
+
+  function closeV5Layer2(opts = {}) {
+    if (!v5Layer2Open) return;
+    v5Layer2Open = false;
+    if (typeof stopOpsUpgradePoll === "function") stopOpsUpgradePoll();
+    for (const el of [sessionsDrawer, analyticsDrawer, archiveDrawer, approvalsDrawer, opsDrawer]) {
+      setV5PanelHidden(el, true);
+    }
+    if (quotaView && (opts.keepQuotaView || activeView !== "quota")) quotaView.hidden = true;
+    if (activeDrawer && Object.hasOwn(V5_DRAWER_TO_TAB, activeDrawer) && !opts.keepDrawer) {
+      activeDrawer = "";
+    }
+    const sheet = document.getElementById("v5-layer2-sheet");
+    const backdrop = document.getElementById("v5-layer2-backdrop");
+    if (sheet) {
+      sheet.classList.remove("is-open");
+      sheet.setAttribute("aria-hidden", "true");
+      sheet.hidden = true;
+    }
+    if (backdrop) {
+      backdrop.classList.remove("is-open");
+      backdrop.hidden = true;
+    }
+    shell?.classList?.remove("has-v5-sheet");
+    syncV5Layer2HostedControls();
+    syncV5Layer2TriggerStates();
+    const mobileTab = shell?.getAttribute?.("data-mobile-tab") || "";
+    if (mobileTab === "approvals" || mobileTab === "ops") {
+      shell?.setAttribute?.("data-mobile-tab", "chat");
+      const mobileNav = document.getElementById("mobile-bottom-nav");
+      if (mobileNav && typeof mobileNav.querySelectorAll === "function") {
+        for (const btn of mobileNav.querySelectorAll("[data-mobile-tab]")) {
+          const isActive = btn.getAttribute("data-mobile-tab") === "chat";
+          btn.classList?.toggle("is-active", isActive);
+          btn.setAttribute("aria-selected", isActive ? "true" : "false");
+        }
+      }
+    }
+    if (activeView === "quota" && !opts.keepQuotaView) {
+      v5Layer2SuppressSync = true;
+      try { setActiveView("task"); } finally { v5Layer2SuppressSync = false; }
+    }
+    if (typeof syncQuotaAutoRefreshTimer === "function") syncQuotaAutoRefreshTimer();
+  }
+
+  function syncV5RailCounts() {
+    const countEl = document.getElementById("v5-tasks-count");
+    let activeCount = 0;
+    let archivedCount = 0;
+    for (const proj of projects || []) {
+      if (proj.folderDeleted) continue;
+      for (const t of proj.tasks || []) {
+        if (t.archived) archivedCount += 1;
+        else activeCount += 1;
+      }
+    }
+    if (countEl && countEl.textContent !== String(activeCount)) countEl.textContent = String(activeCount);
+    if (sidebarArchiveCount) sidebarArchiveCount.textContent = String(archivedCount);
+    syncV5HubStatus();
+  }
+
+  function renderV5TasksActiveList() {
+    const listEl = document.getElementById("v5-tasks-active-list");
+    if (!listEl) return;
+    const rows = [];
+    for (const proj of projects || []) {
+      if (proj.folderDeleted) continue;
+      for (const task of proj.tasks || []) {
+        if (!task.archived) rows.push({ project: proj, task });
+      }
+    }
+    rows.sort((a, b) => taskActivityTs(b.task) - taskActivityTs(a.task));
+    if (!rows.length) {
+      listEl.replaceChildren(node("p", "当前没有进行中的任务", "chat-msg-meta"));
+      return;
+    }
+    const cards = rows.slice(0, 60).map(({ project, task }) => {
+      const row = node("div", "", "drawer-row-card v5-task-row");
+      const main = node("button", "", "v5-task-main");
+      main.type = "button";
+      main.append(
+        node("strong", displayTaskTitle(task)),
+        node("span", `${project.name || project.id} · ${task.statusNote || task.status || "进行中"}`, "chat-msg-meta"),
+      );
+      main.addEventListener("click", () => {
+        closeV5Layer2({ keepDrawer: true, keepQuotaView: true });
+        selectTask(project.id, task.id);
+      });
+      const actions = node("div", "", "drawer-row-controls");
+      const renameBtn = node("button", "重命名", "button button-secondary");
+      renameBtn.type = "button";
+      renameBtn.addEventListener("click", () => openTaskRename(project, task));
+      const archBtn = node("button", "归档", "button button-secondary");
+      archBtn.type = "button";
+      const protectedTask = isProtectedActiveLiveTask(task);
+      archBtn.disabled = protectedTask;
+      if (protectedTask) archBtn.title = "运行中主任务不可归档";
+      archBtn.addEventListener("click", () => {
+        void manageTaskSession(project, task, "archive");
+      });
+      actions.append(renameBtn, archBtn);
+      row.append(main, actions);
+      return row;
+    });
+    listEl.replaceChildren(...cards);
+  }
+
+  function getV5PreferredRoles() {
+    try {
+      const raw = window.localStorage.getItem("teamup_v5_pinned_roles");
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.map((r) => String(r || "").trim().toLowerCase()).filter(Boolean) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function getV5HostReadiness() {
+    const statusText = (st) => {
+      if (st === "ready") return "就绪";
+      if (st === "needs_attention") return "待处理";
+      if (st === "missing") return "未配置";
+      if (st === "disabled") return "已停用";
+      if (st === "unverified") return "待核验";
+      return st || "状态读取中";
+    };
+    const opsHosts = latestOpsCard?.hosts;
+    if (opsHosts && typeof opsHosts === "object" && Object.keys(opsHosts).length > 0) {
+      const entries = Object.entries(opsHosts).map(([id, info]) => {
+        const st = String(info?.status || "unknown");
+        return { id, label: humanRoleName(id), status: st, statusLabel: statusText(st), ready: st === "ready" };
+      });
+      return { known: true, readyCount: entries.filter((e) => e.ready).length, entries };
+    }
+    if (Array.isArray(hostsCatalog?.hosts) && hostsCatalog.hosts.length > 0) {
+      const entries = hostsCatalog.hosts
+        .filter((h) => h && h.id)
+        .map((h) => {
+          const st = String(h.status || (h.enabled === false ? "disabled" : "unknown"));
+          return {
+            id: String(h.id),
+            label: humanRoleName(String(h.id), h.label || h.name),
+            status: st,
+            statusLabel: statusText(st),
+            ready: st === "ready",
+          };
+        });
+      return { known: true, readyCount: entries.filter((e) => e.ready).length, entries };
+    }
+    return {
+      known: false,
+      readyCount: 0,
+      entries: roles.map(([id, name]) => ({ id, label: name, status: "unknown", statusLabel: "状态读取中", ready: false })),
+    };
+  }
+
+  function syncV5HubStatus() {
+    const el = document.getElementById("v5-hub-status");
+    if (!el) return;
+    const r = getV5HostReadiness();
+    el.hidden = !r.known;
+    if (r.known) el.textContent = `${r.readyCount} 可用`;
+  }
+
+  function renderV5FeishuStatus() {
+    const body = document.getElementById("v5-feishu-body");
+    if (!body) return;
+    const fs = latestOpsCard?.capabilities?.feishuBot;
+    if (!fs || typeof fs !== "object") {
+      body.replaceChildren(node("p", "暂未读取到飞书连接状态，点击右上角「刷新」重试。", "chat-msg-meta"));
+      return;
+    }
+    const st = String(fs.state || "").toLowerCase();
+    const stateLabel = !fs.enabled
+      ? "已关闭"
+      : ["running", "connected", "online", "ok", "ready"].includes(st)
+        ? "已连接"
+        : st === "disabled" || st === "stopped"
+          ? "已停止"
+          : fs.state || "待核验";
+    const wrap = node("div", "", "v5-tasks-list");
+    const row = node("div", "", "v5-pane-bar");
+    row.append(
+      node("strong", "连接状态", "v5-pane-caption"),
+      node("span", String(stateLabel), `kanban-chip ${fs.enabled && stateLabel === "已连接" ? "is-healthy" : "is-muted"}`),
+    );
+    const details = node("p", `应用凭证：${fs.configured ? "已配置" : "未配置"} · 安全白名单：${fs.whitelistConfigured ? "已设置" : "未设置"}`, "chat-msg-meta");
+    wrap.append(row, details);
+    if (fs.detail) wrap.append(node("p", String(fs.detail), "chat-msg-meta"));
+    if (!fs.configured) wrap.append(node("p", "在服务端配置飞书应用凭证后，机器人会自动连接并推送待办与结果。", "chat-msg-meta"));
+    body.replaceChildren(wrap);
+  }
+
+  function renderV5Diagnostics() {
+    const body = document.getElementById("v5-diag-body");
+    if (!body) return;
+    const card = latestOpsCard || {};
+    const capCount = card.capabilities && typeof card.capabilities === "object" ? Object.keys(card.capabilities).length : 0;
+    const activeCount = Array.isArray(card.activeTasks) ? card.activeTasks.length : null;
+    const overall = opsOverallLabels[card.overall]?.[0] || card.overall || card.status || "待自检";
+    const hostText = typeof location !== "undefined" ? String(location.host || "") : "";
+    const lines = [
+      `服务地址：${hostText || "本机服务"}`,
+      `运行自检：${overall}`,
+      `已接入能力：${capCount} 项`,
+      `进行中任务：${activeCount === null ? "待读取" : activeCount + " 个"}`,
+      `部署标识：${card.deploymentId || "—"}`,
+    ];
+    body.replaceChildren(...lines.map((t) => node("div", t)));
+  }
+
+  function updateV5OnboardStatus() {
+    const statusEl = document.getElementById("v5-onboard-status");
+    const confirmBtn = document.getElementById("v5-onboard-confirm");
+    const r = getV5HostReadiness();
+    if (confirmBtn) confirmBtn.disabled = v5OnboardSelected.size === 0;
+    if (!statusEl) return;
+    if (!v5OnboardSelected.size) {
+      statusEl.textContent = "至少勾选 1 位助手；若稍后配置，可点「稍后设置」。";
+    } else if (r.known && r.readyCount === 0) {
+      statusEl.textContent = `已选 ${v5OnboardSelected.size} 位偏好，当前成员尚未就绪，可先去「成员与额度」检查连接。`;
+    } else {
+      statusEl.textContent = `已选 ${v5OnboardSelected.size} 位优先助手，其余按任务复杂度自动安排。`;
+    }
+  }
+
+  function renderV5OnboardingList() {
+    const list = document.getElementById("v5-onboard-list");
+    if (!list) return;
+    const r = getV5HostReadiness();
+    const rows = r.entries.map((entry) => {
+      const row = node("div", "", "v5-onboard-row glass-sheen");
+      const main = node("div", "", "v5-onboard-row-main");
+      main.append(
+        node("span", entry.label, "v5-onboard-row-title"),
+        node("span", entry.ready ? "可立即参与任务" : entry.statusLabel, "v5-onboard-row-meta"),
+      );
+      const sw = node("button", "", "v5-switch");
+      sw.type = "button";
+      sw.setAttribute("role", "switch");
+      sw.setAttribute("aria-label", "优先使用 " + entry.label);
+      sw.setAttribute("aria-checked", String(v5OnboardSelected.has(entry.id)));
+      sw.append(node("span", "", "v5-switch-knob"));
+      sw.addEventListener("click", () => {
+        if (v5OnboardSelected.has(entry.id)) v5OnboardSelected.delete(entry.id);
+        else v5OnboardSelected.add(entry.id);
+        sw.setAttribute("aria-checked", String(v5OnboardSelected.has(entry.id)));
+        updateV5OnboardStatus();
+      });
+      row.append(main, sw);
+      return row;
+    });
+    list.replaceChildren(...rows);
+    updateV5OnboardStatus();
+  }
+
+  function openV5Onboarding(manual = false) {
+    const modal = document.getElementById("v5-onboard-modal");
+    if (!modal) return;
+    const saved = getV5PreferredRoles();
+    const r = getV5HostReadiness();
+    if (saved.length) v5OnboardSelected = new Set(saved);
+    else v5OnboardSelected = new Set(r.entries.filter((e) => e.ready || !r.known).map((e) => e.id));
+    if (manual) v5OnboardAutoShown = true;
+    renderV5OnboardingList();
+    modal.hidden = false;
+    modal.classList.add("is-open");
+    v5OnboardOpen = true;
+  }
+
+  function closeV5Onboarding(saveSelection = false) {
+    const modal = document.getElementById("v5-onboard-modal");
+    if (!v5OnboardOpen && modal?.hidden) return false;
+    if (saveSelection) {
+      const list = Array.from(v5OnboardSelected);
+      try { window.localStorage.setItem("teamup_v5_pinned_roles", JSON.stringify(list)); } catch {}
+      const t = findActiveTask();
+      if (t && t.kind !== "live" && !t._hasSubmittedDraft) t.pinnedRoles = new Set(list);
+      showToast(list.length ? `已记住 ${list.length} 位优先助手，新任务将自动推进` : "已交由系统自动安排助手", "ok");
+    }
+    try { window.localStorage.setItem("teamup_v5_onboard_seen", "1"); } catch {}
+    v5OnboardOpen = false;
+    if (modal) {
+      modal.classList.remove("is-open");
+      modal.hidden = true;
+    }
+    return true;
+  }
+
+  function maybeAutoOpenV5Onboarding() {
+    if (v5OnboardOpen || v5OnboardAutoShown) return;
+    try { if (window.localStorage.getItem("teamup_v5_onboard_seen")) return; } catch {}
+    const r = getV5HostReadiness();
+    if (!r.known || r.readyCount > 0) return;
+    if (approvalModal && !approvalModal.hidden) return;
+    const authOverlay = document.getElementById("remote-auth-overlay");
+    if (authOverlay && !authOverlay.hidden) return;
+    v5OnboardAutoShown = true;
+    openV5Onboarding(false);
+  }
+
+  function afterV5OpsStatusLoaded() {
+    syncV5HubStatus();
+    if (v5Layer2Open && v5Layer2Tab === "connect") renderV5FeishuStatus();
+    if (v5Layer2Open && v5Layer2Tab === "system") renderV5Diagnostics();
+    maybeAutoOpenV5Onboarding();
+  }
+
+  function setV5TextSmooth(el, text) {
+    if (!el) return;
+    const next = String(text || "");
+    if (el.textContent === next) return;
+    el.textContent = next;
+    if (!isMotionReduced() && typeof el.animate === "function") {
+      try {
+        el.animate(
+          [{ opacity: 0.3, transform: "translate3d(0, 3px, 0)" }, { opacity: 1, transform: "translate3d(0, 0, 0)" }],
+          { duration: 180, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+        );
+      } catch (_) {}
+    }
+  }
+
+  function updateV5Pulse(task, effSnap, hasSnapshotView) {
+    const wrap = document.getElementById("v5-pulse-wrap");
+    if (!wrap) return;
+    const fileEl = document.getElementById("v5-pulse-file");
+    const diffEl = document.getElementById("v5-pulse-diff");
+    const metaEl = document.getElementById("v5-pulse-meta");
+    const snapTask = hasSnapshotView ? effSnap?.task : null;
+    const st = String(snapTask?.status || task?.status || "").toLowerCase();
+    const poolCards = Array.isArray(snapTask?.dispatchPool?.cards) ? snapTask.dispatchPool.cards : [];
+    const runningStatuses = new Set(["executing", "running", "verifying", "retrying", "rescuing"]);
+    const runningCards = poolCards.filter((c) => runningStatuses.has(String(c?.status || "").toLowerCase()));
+    const taskRunning = runningCards.length > 0 || ["running", "executing", "queued"].includes(st);
+    const isAccepted = st === "accepted" || task?.confirmedTerminal === "done" || task?.status === "done";
+    const isFailed = st === "failed" || task?.confirmedTerminal === "failed" || task?.status === "failed";
+
+    wrap.classList.remove("is-live", "is-done", "is-warn");
+    if (taskRunning) {
+      const c = runningCards[0] || poolCards[0] || null;
+      const lp = c?.liveProgress && typeof c.liveProgress === "object" ? c.liveProgress : {};
+      const rawPaths = Array.isArray(lp.changedPaths) && lp.changedPaths.length
+        ? lp.changedPaths
+        : Array.isArray(c?.delivery?.changedFiles) ? c.delivery.changedFiles : [];
+      const paths = rawPaths.map((p) => (typeof p === "string" ? p : String(p?.path || ""))).filter(Boolean);
+      const fileText = String(lp.filePath || lp.currentFile || paths[paths.length - 1] || c?.title || task?.title || "正在准备执行环境");
+      const ds = lp.diffStats || c?.delivery?.diffStats || null;
+      const ins = Number(ds?.insertions ?? lp?.insertions);
+      const del = Number(ds?.deletions ?? lp?.deletions);
+      const hasLineStats = Boolean(ds) || Number.isFinite(ins) || Number.isFinite(del);
+      const diffText = hasLineStats
+        ? `+${Number.isFinite(ins) ? ins : 0}  -${Number.isFinite(del) ? del : 0}`
+        : paths.length ? `${paths.length} 个文件` : "";
+      const phaseKey = String(lp.phase || "").trim().toLowerCase();
+      const phaseLabel = LIVE_PHASE_LABELS[phaseKey] || String(lp.currentAction || "").trim();
+      const elapsed = formatElapsedSec(lp.elapsedSec);
+      const roleLabel = c?.assignedRole ? humanRoleName(c.assignedRole) : "";
+      const metaParts = [roleLabel, phaseLabel, elapsed ? `已运行 ${elapsed}` : "", runningCards.length > 1 ? `${runningCards.length} 项并行` : ""].filter(Boolean);
+      wrap.hidden = false;
+      wrap.classList.add("is-live");
+      wrap.classList.toggle("is-visible", !wrap.hidden);
+      setV5TextSmooth(fileEl, fileText);
+      if (fileEl) fileEl.title = fileText;
+      setV5TextSmooth(diffEl, diffText);
+      setV5TextSmooth(metaEl, metaParts.join(" · "));
+      return;
+    }
+    if (isAccepted) {
+      const doneCard = [...poolCards].reverse().find((item) => item?.delivery) || null;
+      const delivery = doneCard?.delivery || null;
+      const changed = Array.isArray(delivery?.changedFiles) ? delivery.changedFiles : [];
+      const fileText = changed.length
+        ? String(changed[changed.length - 1]?.path || changed[changed.length - 1] || displayTaskTitle(task))
+        : displayTaskTitle(task) || "任务成果";
+      const diffText = delivery ? formatDeliveryDiffStats(delivery) : "";
+      wrap.hidden = false;
+      wrap.classList.add("is-done");
+      wrap.classList.toggle("is-visible", !wrap.hidden);
+      setV5TextSmooth(fileEl, fileText);
+      if (fileEl) fileEl.title = fileText;
+      setV5TextSmooth(diffEl, diffText);
+      setV5TextSmooth(metaEl, (approvalTier || "turbo") === "turbo" ? "已自动完成验收 · 成果已就绪" : "已完成验收 · 成果已就绪");
+      return;
+    }
+    if (isFailed || task?.status === "approval" || task?.pendingStrict) {
+      wrap.hidden = false;
+      wrap.classList.add("is-warn");
+      wrap.classList.toggle("is-visible", !wrap.hidden);
+      setV5TextSmooth(fileEl, isFailed ? "执行受阻，需要处理" : "等待你确认后继续");
+      setV5TextSmooth(diffEl, "");
+      setV5TextSmooth(metaEl, String(task?.statusNote || (isFailed ? "点击查看详情" : "待拍板")).slice(0, 60));
+      return;
+    }
+    wrap.hidden = true;
+    wrap.classList.toggle("is-visible", !wrap.hidden);
+  }
+
+  function syncV5ReducedMotionUi() {
+    document.body?.classList?.toggle("v5-reduced-motion", v5ReducedMotion);
+    if (document.documentElement && typeof document.documentElement.setAttribute === "function") {
+      document.documentElement.setAttribute("data-reduced-motion", v5ReducedMotion ? "true" : "false");
+    }
+  }
+
+  function initV5WorkbenchShell() {
+    syncV5ReducedMotionUi();
+    mountV5RealPanels();
+    ensureV5RailActivePill();
+    positionV5RailActivePill();
+    positionV5BoardThumb();
+    positionV5Layer2Thumb();
+    syncV5RailCounts();
+
+    const rmSwitch = document.getElementById("v5-reduced-motion-toggle");
+    if (rmSwitch) {
+      rmSwitch.setAttribute("aria-checked", String(v5ReducedMotion));
+      rmSwitch.addEventListener("click", () => {
+        v5ReducedMotion = !v5ReducedMotion;
+        try { window.localStorage.setItem("teamup_v5_reduced_motion", v5ReducedMotion ? "1" : "0"); } catch {}
+        rmSwitch.setAttribute("aria-checked", String(v5ReducedMotion));
+        syncV5ReducedMotionUi();
+      });
+    }
+
+    document.getElementById("v5-tasks-entry")?.addEventListener("click", () => openV5Layer2("tasks"));
+    document.getElementById("v5-settings-entry")?.addEventListener("click", () => openV5Layer2("team"));
+    document.getElementById("v5-layer2-close")?.addEventListener("click", () => closeV5Layer2());
+    document.getElementById("v5-layer2-backdrop")?.addEventListener("click", () => closeV5Layer2());
+    for (const t of V5_LAYER2_TABS) {
+      const btn = document.getElementById("v5-tab-" + t);
+      if (!btn) continue;
+      btn.addEventListener("click", () => openV5Layer2(t));
+      btn.addEventListener("keydown", (ev) => {
+        const idx = V5_LAYER2_TABS.indexOf(t);
+        let nextIdx = -1;
+        if (ev.key === "ArrowRight") nextIdx = (idx + 1) % V5_LAYER2_TABS.length;
+        else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + V5_LAYER2_TABS.length) % V5_LAYER2_TABS.length;
+        else if (ev.key === "Home") nextIdx = 0;
+        else if (ev.key === "End") nextIdx = V5_LAYER2_TABS.length - 1;
+        if (nextIdx < 0) return;
+        ev.preventDefault();
+        openV5Layer2(V5_LAYER2_TABS[nextIdx]);
+        document.getElementById("v5-tab-" + V5_LAYER2_TABS[nextIdx])?.focus?.();
+      });
+    }
+
+    document.getElementById("v5-team-refresh-btn")?.addEventListener("click", () => {
+      void loadHostsCatalog();
+      void loadHostModes();
+      void loadModelsCatalog();
+      void refreshQuotaByRequest();
+    });
+    document.getElementById("v5-reopen-onboard-btn")?.addEventListener("click", () => openV5Onboarding(true));
+    document.getElementById("v5-tasks-new-project")?.addEventListener("click", () => openProjectModal());
+    document.getElementById("v5-feishu-refresh-btn")?.addEventListener("click", () => void loadOpsStatus());
+    document.getElementById("v5-diag-details")?.addEventListener("toggle", (ev) => {
+      if (ev.currentTarget?.open || ev.target?.open) renderV5Diagnostics();
+    });
+
+    document.getElementById("v5-onboard-close")?.addEventListener("click", () => closeV5Onboarding(false));
+    document.getElementById("v5-onboard-later")?.addEventListener("click", () => closeV5Onboarding(false));
+    document.getElementById("v5-onboard-confirm")?.addEventListener("click", () => closeV5Onboarding(true));
+    document.getElementById("v5-onboard-modal")?.addEventListener("click", (ev) => {
+      if (ev.target === ev.currentTarget) closeV5Onboarding(false);
+    });
+
+    window.addEventListener("resize", () => {
+      positionV5BoardThumb();
+      positionV5Layer2Thumb();
+      positionV5RailActivePill();
+    });
+
+    if (window.matchMedia && window.matchMedia("(hover: hover) and (pointer: fine)").matches) {
+      let sheenRaf = 0;
+      let pendingSheenMove = null;
+      const flushSheenMove = () => {
+        sheenRaf = 0;
+        const pending = pendingSheenMove;
+        pendingSheenMove = null;
+        const target = pending?.target || null;
+        if (!target || isMotionReduced()) return;
+        const r = target.getBoundingClientRect();
+        if (!r.width) return;
+        target.style.setProperty("--mx", (pending.clientX - r.left).toFixed(1) + "px");
+        target.style.setProperty("--my", (pending.clientY - r.top).toFixed(1) + "px");
+      };
+      document.addEventListener("pointermove", (ev) => {
+        const target = ev.target && typeof ev.target.closest === "function" ? ev.target.closest(".glass-sheen") : null;
+        if (!target || isMotionReduced()) return;
+        pendingSheenMove = { target, clientX: ev.clientX, clientY: ev.clientY };
+        if (sheenRaf) return;
+        if (typeof window.requestAnimationFrame === "function") {
+          sheenRaf = window.requestAnimationFrame(flushSheenMove);
+        } else {
+          flushSheenMove();
+        }
+      }, { passive: true });
+    }
+
+    maybeAutoOpenV5Onboarding();
+  }
+
   function initMobilePwaAndRemoteAuth() {
+    const bootLoader = document.getElementById("v5-boot-loader");
+    let bootReleased = false;
+    let bootSafetyTimer = null;
+    const setBootStage = (stage) => {
+      if (!bootLoader) return;
+      if (bootLoader.dataset) bootLoader.dataset.bootStage = stage;
+      else if (typeof bootLoader.setAttribute === "function") bootLoader.setAttribute("data-boot-stage", stage);
+    };
+    const hideBootLoaderNow = () => {
+      if (!bootLoader) return;
+      bootLoader.hidden = true;
+      if (typeof bootLoader.setAttribute === "function") bootLoader.setAttribute("aria-hidden", "true");
+    };
+    const finishBootLoader = (immediate = false) => {
+      if (bootReleased) return;
+      bootReleased = true;
+      if (bootSafetyTimer !== null) {
+        try { window.clearTimeout(bootSafetyTimer); } catch (_) {}
+        bootSafetyTimer = null;
+      }
+      if (typeof earlyBootGuard !== "undefined" && earlyBootGuard) {
+        earlyBootGuard.released = true;
+        if (earlyBootGuard.timer !== null) {
+          try { window.clearTimeout(earlyBootGuard.timer); } catch (_) {}
+          earlyBootGuard.timer = null;
+        }
+        if (earlyBootGuard.onError) {
+          if (typeof window.removeEventListener === "function") {
+            try { window.removeEventListener("error", earlyBootGuard.onError); } catch (_) {}
+          }
+          earlyBootGuard.onError = null;
+        }
+      }
+      if (!bootLoader) return;
+      setBootStage("ready");
+      if (bootLoader.dataset) bootLoader.dataset.bootReady = "true";
+      if (typeof bootLoader.setAttribute === "function") bootLoader.setAttribute("data-boot-ready", "true");
+      if (immediate || typeof window.setTimeout !== "function") {
+        hideBootLoaderNow();
+      } else {
+        window.setTimeout(hideBootLoaderNow, 200);
+      }
+    };
+    if (bootLoader) {
+      bootLoader.hidden = false;
+      setBootStage("scripts");
+      if (typeof window.setTimeout === "function") {
+        bootSafetyTimer = window.setTimeout(() => finishBootLoader(true), 6000);
+      }
+    }
+
     // 1) Safe Service Worker registration (HTTPS or loopback only), deferred until primary boot load finishes.
     const registerServiceWorkerSafely = () => {
       try {
@@ -16830,8 +17887,10 @@
     const startProtectedBootSync = () => {
       if (protectedBootStarted) return;
       protectedBootStarted = true;
+      bootAuthVerified = true;
       const bootEpoch = remoteAuthEpoch;
       void loadProjects().finally(() => {
+        finishBootLoader(false);
         trySelectDeepLinkTask();
         if (bootEpoch === remoteAuthEpoch && (!overlay || overlay.hidden)) {
           connectEventStream();
@@ -16857,6 +17916,7 @@
         lockoutActive || (!msg && overlay && !overlay.hidden && authErr && String(authErr.textContent || "").trim())
       );
       if (overlay) overlay.hidden = false;
+      finishBootLoader(true);
       if (logoutBtn) logoutBtn.hidden = true;
       if (authErr && !keepExistingMsg) authErr.textContent = msg ? String(msg) : "";
       if (pinInput && typeof pinInput.focus === "function") {
@@ -16867,6 +17927,7 @@
       pinLockoutUntilMs = 0;
       remoteAuthenticated = Boolean(isRemoteAuthenticated);
       remoteSessionAuthenticated = true;
+      bootAuthVerified = true;
       if (overlay) overlay.hidden = true;
       if (authErr) authErr.textContent = "";
       if (pinInput) pinInput.value = "";
@@ -16907,6 +17968,7 @@
     const teardownRemoteSessionSync = () => {
       remoteAuthenticated = false;
       remoteSessionAuthenticated = false;
+      bootAuthVerified = false;
       remoteAuthEpoch += 1;
       if (typeof eventStreamGen === "number") {
         eventStreamGen += 1;
@@ -16991,6 +18053,7 @@
           protectedBootStarted = true;
           const pairEpoch = ++remoteAuthEpoch;
           void loadProjects().finally(() => {
+            finishBootLoader(false);
             trySelectDeepLinkTask();
             if (pairEpoch === remoteAuthEpoch && (!overlay || overlay.hidden)) {
               connectEventStream();
@@ -17059,4 +18122,5 @@
   initMobilePwaAndRemoteAuth();
   updateSessions();
   applyFilter();
+  initV5WorkbenchShell();
 })();

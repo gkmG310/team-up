@@ -93,6 +93,8 @@ _REMOTE_POLICY_EXCLUDE_CODES = frozenset((
     "sensitive_path_denied",
     "symlink_path_denied",
     "binary_file_denied",
+    "verify_sandbox_missing_git",
+    "remote_env_blocked",
 ))
 _STRUCTURED_REASON_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
 _REMOTE_POLICY_CODE_TOKEN_RE = re.compile(
@@ -100,7 +102,19 @@ _REMOTE_POLICY_CODE_TOKEN_RE = re.compile(
     + "|".join(re.escape(c) for c in sorted(_REMOTE_POLICY_EXCLUDE_CODES))
     + r")(?![A-Za-z0-9_])"
 )
-
+_REMOTE_ENV_BLOCK_RE = re.compile(
+    r"(?:lacks?\s+['\"`]?git\b"
+    r"|no such file or directory:\s*['\"`]?git"
+    r"|unfixable\s+environment"
+    r"|missing_git"
+    r"|git\s+(?:binary\s+)?(?:is\s+)?(?:missing|not\s+found|unavailable)"
+    r"|command\s+not\s+found[^\n]{0,40}\bgit\b)",
+    re.IGNORECASE,
+)
+_REMOTE_VERIFY_FAIL_RE = re.compile(
+    r"(?:verifyCommands|verify_hook|pytest|unittest|CR\s+byte)",
+    re.IGNORECASE,
+)
 
 def _is_sensitive_workspace_path(rel: str) -> bool:
     clean = _strip_dot_slash(str(rel or "")).replace("\\", "/")
@@ -2816,6 +2830,9 @@ class McpLeaseManager:
                 self._fs_sampler_running = False
             return False
 
+    def _call_finish_dispatch(self, dispatch_id: str, fin_kw: dict[str, Any]) -> dict[str, Any]:
+        return self.scheduler._finish_dispatch(dispatch_id, **fin_kw)
+
     def _persist_settlement(
         self,
         dispatch_id: str,
@@ -2918,7 +2935,7 @@ class McpLeaseManager:
                     }
                     if frozen.get("proc_meta"):
                         fin_kw["proc_meta"] = frozen["proc_meta"]
-                    settled = self.scheduler._finish_dispatch(dispatch_id, **fin_kw)
+                    settled = self._call_finish_dispatch(dispatch_id, fin_kw)
             except Exception:
                 settled = None
                 with self._lock:
@@ -3049,7 +3066,7 @@ class McpLeaseManager:
                         }
                         if frozen.get("proc_meta"):
                             fin_kw["proc_meta"] = frozen["proc_meta"]
-                        settled = self.scheduler._finish_dispatch(dispatch_id, **fin_kw)
+                        settled = self._call_finish_dispatch(dispatch_id, fin_kw)
                 except Exception:
                     with self._lock:
                         cur = self._pending_settlements.get(dispatch_id)
@@ -4940,22 +4957,40 @@ class McpLeaseManager:
         last_remote_policy_error: str = "",
         default_code: str = "headless_cli_failed",
     ) -> str:
-        # Preserve an explicit reason code or non-policy failure message so historical
-        # summary prose or a stale policy error cannot wrongly exclude the role.
+        fallback_code = default_code if _STRUCTURED_REASON_CODE_RE.fullmatch(str(default_code or "")) else "headless_cli_failed"
         if reason_text:
             if _STRUCTURED_REASON_CODE_RE.fullmatch(reason_text):
                 return reason_text
             m = _REMOTE_POLICY_CODE_TOKEN_RE.search(reason_text)
             if m:
                 return m.group(1)
-            return _redact_bounded(reason_text, 120) or default_code
+            long_free_text = (
+                len(reason_text) > 64
+                or "\n" in reason_text
+                or len(reason_text.split()) >= 10
+            )
+            if long_free_text and summary_clean:
+                ms = _REMOTE_POLICY_CODE_TOKEN_RE.search(summary_clean)
+                if ms:
+                    return ms.group(1)
+            if _REMOTE_ENV_BLOCK_RE.search(reason_text):
+                return "remote_env_blocked"
+            if _REMOTE_VERIFY_FAIL_RE.search(reason_text):
+                return "remote_verify_failed"
+            if long_free_text and last_remote_policy_error in _REMOTE_POLICY_EXCLUDE_CODES:
+                return last_remote_policy_error
+            return fallback_code
         if summary_clean:
             m = _REMOTE_POLICY_CODE_TOKEN_RE.search(summary_clean)
             if m:
                 return m.group(1)
+            if _REMOTE_ENV_BLOCK_RE.search(summary_clean):
+                return "remote_env_blocked"
+            if _REMOTE_VERIFY_FAIL_RE.search(summary_clean):
+                return "remote_verify_failed"
         if last_remote_policy_error in _REMOTE_POLICY_EXCLUDE_CODES:
             return last_remote_policy_error
-        return default_code
+        return fallback_code
 
     def submit(
         self,

@@ -181,9 +181,11 @@ class RemotePolicyRoutingTests(unittest.TestCase):
             "sensitive_path_denied",
             "symlink_path_denied",
             "binary_file_denied",
+            "verify_sandbox_missing_git",
+            "remote_env_blocked",
         }
         self.assertEqual(set(REMOTE_POLICY_EXCLUDE_ROLE_REASONS), expected)
-        for code in expected:
+        for code in expected | {"remote_verify_failed"}:
             self.assertIn(code, REASON_ZH)
             self.assertTrue(REASON_ZH[code].strip())
 
@@ -369,10 +371,10 @@ class RemotePolicyRoutingTests(unittest.TestCase):
             reason="编译失败",
             summary="构建阶段编译失败",
         )
-        self.assertEqual(res["reasonCode"], "编译失败")
+        self.assertEqual(res["reasonCode"], "headless_cli_failed")
         t1 = self._read_task_row(run_id, "card-1")
         self.assertEqual(t1["status"], "queued")
-        self.assertEqual(t1["reason_code"], "编译失败")
+        self.assertEqual(t1["reason_code"], "headless_cli_failed")
         self.assertEqual(json.loads(str(t1["excluded_roles_json"])), [])
 
     def test_release_normalizes_policy_reason_excludes_role(self) -> None:
@@ -404,13 +406,15 @@ class RemotePolicyRoutingTests(unittest.TestCase):
             "Tests failed: 2 assertions",
             "Earlier hit ambiguous_redaction_denied, then pytest failed",
         )
-        self.assertEqual(rc1, "Tests failed: 2 assertions")
+        self.assertEqual(rc1, "headless_cli_failed")
+        self.assertNotIn(rc1, REMOTE_POLICY_EXCLUDE_ROLE_REASONS)
         rc2 = McpLeaseManager._normalize_submit_failure_reason_code(
             "Verification failed",
             "",
             last_remote_policy_error="sensitive_path_denied",
         )
-        self.assertEqual(rc2, "Verification failed")
+        self.assertEqual(rc2, "headless_cli_failed")
+        self.assertNotIn(rc2, REMOTE_POLICY_EXCLUDE_ROLE_REASONS)
 
     def test_long_reason_269_chars_ending_with_policy_code_excludes_geminiweb(self) -> None:
         suffix = " sensitive_path_denied"

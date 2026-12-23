@@ -66,6 +66,8 @@ REMOTE_POLICY_EXCLUDE_ROLE_REASONS = frozenset((
     "sensitive_path_denied",
     "symlink_path_denied",
     "binary_file_denied",
+    "verify_sandbox_missing_git",
+    "remote_env_blocked",
 ))
 _WORKTREE_RETAINED_REASON_CODES = frozenset(("mcp_verify_mount_restore_failed",))
 MAX_INFRA_RETRIES = 3
@@ -106,6 +108,9 @@ REASON_ZH: dict[str, str] = {
     "sensitive_path_denied": "远程策略拒绝访问敏感文件或目录（已排除该角色）",
     "symlink_path_denied": "远程策略拒绝访问符号链接或重解析点路径（已排除该角色）",
     "binary_file_denied": "远程策略拒绝读取二进制文件（已排除该角色）",
+    "verify_sandbox_missing_git": "远端验证沙箱缺少 git（已排除远端角色）",
+    "remote_env_blocked": "远端运行环境缺少必要工具或受容器限制（已排除远端角色）",
+    "remote_verify_failed": "远端验证未通过",
 }
 
 
@@ -5104,7 +5109,11 @@ class TeamUpStore(StoreTelemetryMixin):
                 conn, pending,
                 kind="approval_decided", project_id=row["project_id"], task_ref=row["task_ref"],
                 text=f"任务 {row['task_ref']} 验收合入完成",
-                meta={"finalRequestId": final_req, "status": "accepted", "outcome": "approved"},
+                meta={
+                    "finalRequestId": final_req, "status": "accepted", "outcome": "approved",
+                    "approvalMode": str(row["approval_mode"] or ""),
+                    "autoAccepted": str(row["approval_mode"] or "") == "turbo",
+                },
             )
             self._settle_unreachable_queued_mentions_conn(
                 conn, pending, row["run_id"], row["task_ref"], now=now, reason_override="task_accepted", force_all=True,
@@ -6591,7 +6600,11 @@ class TeamUpStore(StoreTelemetryMixin):
                         task_ref=row["task_ref"],
                         sender_role="system",
                         text=verdict["reasonZh"],
-                        meta={"artifactType": atype, "code": verdict["code"], "status": "accepted"},
+                        meta={
+                            "artifactType": atype, "code": verdict["code"], "status": "accepted",
+                            "approvalMode": str(row["approval_mode"] or ""),
+                            "autoAccepted": str(row["approval_mode"] or "") == "turbo",
+                        },
                     )
                     self._settle_unreachable_queued_mentions_conn(
                         conn, pending, row["run_id"], row["task_ref"], now=now, reason_override="task_accepted", force_all=True,

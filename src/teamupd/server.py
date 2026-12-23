@@ -39,7 +39,7 @@ from .artifacts import normalize_artifact_type, requires_git_workspace
 from .cli_versions import evaluate_all_cli_versions
 from .context_budget import compact_task_inspect_payload
 from .diagnostics import DiagnosticsTracker
-from .feishu_bot import FeishuBotService
+from .feishu_bot import FeishuBotService, SUBSCRIBED_EVENTS, _normalize_event
 from .kimi_auth import KimiRenewalManager
 from .mcp_bridge import (
     McpLeaseManager,
@@ -432,8 +432,9 @@ class TeamUpApp:
         self.lead_discusser = lead_discusser
         self.lead_synthesizer = lead_synthesizer
         self.lead_request_budget_sec = float(lead_request_budget_sec) if lead_request_budget_sec > 0 else 110.0
-        self._gzip_cache: dict[tuple[str, bool, int, int], bytes] = {}
+        self._gzip_cache: dict[tuple[Any, ...], bytes] = {}
         self._gzip_cache_lock = threading.Lock()
+        self._etag_cache: dict[tuple[str, bool], tuple[bytes, str]] = {}
         self._lead_session_lock = threading.Lock()
         self._lead_session_cache: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
         self._lead_session_gen: dict[tuple[str, str, str, str, str], int] = {}
@@ -986,15 +987,43 @@ class TeamUpApp:
     def _on_store_event(self, ev: dict[str, Any]) -> None:
         self.broadcaster.notify(ev)
         notifier = self.sound_notifier
-        if notifier is not None:
+        feishu = self.feishu_bot
+        enriched_ev: dict[str, Any] | None = None
+        sound_ev = ev
+        meta = ev.get("meta") if isinstance(ev, dict) and isinstance(ev.get("meta"), dict) else {}
+        if (
+            notifier is not None
+            and isinstance(ev, dict)
+            and ev.get("kind") == "workbench_sync"
+            and meta.get("status") == "ready_to_accept"
+        ):
             try:
-                notifier.on_event(ev)
+                enriched = self._enrich_feishu_event_context(dict(ev))
+                enriched_meta = dict(meta)
+                if enriched.get("approvalMode"):
+                    enriched_meta["approvalMode"] = enriched["approvalMode"]
+                if "turboAutoAcceptEligible" in enriched:
+                    enriched_meta["turboAutoAcceptEligible"] = enriched["turboAutoAcceptEligible"]
+                enriched["meta"] = enriched_meta
+                enriched_ev = enriched
+                sound_ev = enriched
             except Exception:
                 pass
-        feishu = self.feishu_bot
+        if notifier is not None:
+            try:
+                notifier.on_event(sound_ev)
+            except Exception:
+                pass
         if feishu is not None:
             try:
-                feishu.handle_teamup_event(ev)
+                feishu_ev = enriched_ev if enriched_ev is not None else (dict(ev) if isinstance(ev, dict) else ev)
+                if isinstance(feishu_ev, dict) and self._should_enrich_feishu_event(feishu, feishu_ev):
+                    if enriched_ev is None:
+                        try:
+                            feishu_ev = self._enrich_feishu_event_context(feishu_ev)
+                        except Exception:
+                            pass
+                feishu.handle_teamup_event(feishu_ev)
             except Exception:
                 pass
         term_notifier = self.terminal_notifier
@@ -1003,6 +1032,167 @@ class TeamUpApp:
                 term_notifier.handle_event(ev)
             except Exception:
                 pass
+
+    def _should_enrich_feishu_event(self, feishu: Any, ev: dict[str, Any]) -> bool:
+        cfg = getattr(feishu, "_config", None)
+        enabled = bool(getattr(cfg, "enabled", True)) if cfg is not None else True
+        state = getattr(feishu, "_state", "running")
+        if not enabled or state != "running":
+            return False
+        try:
+            if _normalize_event(ev).kind in SUBSCRIBED_EVENTS:
+                return True
+        except Exception:
+            pass
+        meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
+        return ev.get("kind") == "workbench_sync" and bool(
+            ev.get("autoAcceptError") or meta.get("autoAcceptError")
+        )
+
+    def _enrich_feishu_event_context(self, ev: dict[str, Any]) -> dict[str, Any]:
+        out = dict(ev)
+        store = self.store
+        if store is None:
+            return out
+        meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
+        task_ref = str(
+            ev.get("taskRef") or ev.get("taskId") or meta.get("taskRef") or meta.get("taskId") or ""
+        ).strip()
+        detail: dict[str, Any] = {}
+        if task_ref and callable(getattr(store, "get_run_detail", None)):
+            try:
+                raw_detail = store.get_run_detail(task_ref)
+                if isinstance(raw_detail, dict):
+                    detail = raw_detail
+            except Exception:
+                detail = {}
+
+        project_id = str(
+            detail.get("projectId") or ev.get("projectId") or meta.get("projectId") or ""
+        ).strip()
+        project_name = str(ev.get("projectName") or "").strip()
+        if project_id and callable(getattr(store, "get_project", None)):
+            try:
+                proj = store.get_project(project_id)
+                if isinstance(proj, dict) and str(proj.get("name") or "").strip():
+                    project_name = str(proj.get("name")).strip()
+            except Exception:
+                pass
+        if project_name:
+            out["projectName"] = project_name
+
+        title = str(detail.get("title") or out.get("title") or "").strip()
+        if title:
+            out["title"] = title
+
+        goal_raw = str(detail.get("scope") or out.get("goalSummary") or meta.get("goalSummary") or "")
+        goal_summary = next((ln.strip() for ln in goal_raw.splitlines() if ln.strip()), "")
+        if goal_summary:
+            out["goalSummary"] = goal_summary[:200]
+
+        approval_mode = str(
+            detail.get("approvalMode") or out.get("approvalMode")
+            or meta.get("approvalMode") or meta.get("approval_mode") or ""
+        ).strip().lower()
+        if approval_mode:
+            out["approvalMode"] = approval_mode
+
+        cards = detail.get("cards") if isinstance(detail.get("cards"), list) else []
+        roles: list[str] = []
+        files_total = 0
+        adds_total = 0
+        dels_total = 0
+        for card in cards:
+            if not isinstance(card, dict):
+                continue
+            role = str(card.get("assignedRole") or "").strip()
+            if role and role not in roles:
+                roles.append(role)
+            delivery = card.get("delivery") if isinstance(card.get("delivery"), dict) else {}
+            diff_stats = delivery.get("diffStats") if isinstance(delivery.get("diffStats"), dict) else {}
+            try:
+                adds_total += int(
+                    diff_stats.get("insertions") or diff_stats.get("additions")
+                    or delivery.get("additions") or 0
+                )
+                dels_total += int(diff_stats.get("deletions") or delivery.get("deletions") or 0)
+            except (TypeError, ValueError):
+                pass
+            files_val = (
+                delivery.get("changedCount") or delivery.get("changedFileCount")
+                or diff_stats.get("files")
+            )
+            if files_val is None:
+                changed = delivery.get("changedFiles") or delivery.get("changedPaths")
+                if isinstance(changed, (list, tuple)):
+                    files_val = len(changed)
+                elif isinstance(changed, int):
+                    files_val = changed
+            try:
+                files_total += max(0, int(files_val or 0))
+            except (TypeError, ValueError):
+                pass
+
+        summary_parts: list[str] = []
+        if roles:
+            summary_parts.append("参与助手：" + "、".join(roles))
+        passed_cnt = detail.get("passedCount")
+        total_cnt = detail.get("totalCards")
+        if type(passed_cnt) is int and type(total_cnt) is int and total_cnt > 0:
+            summary_parts.append(f"完成卡数：{passed_cnt}/{total_cnt}")
+        if files_total > 0 or adds_total > 0 or dels_total > 0:
+            summary_parts.append(f"改动 {files_total} 个文件（+{adds_total}/-{dels_total}）")
+        if summary_parts:
+            out["participantsSummary"] = "；".join(summary_parts)
+
+        artifact_type = str(
+            detail.get("artifactType") or out.get("artifactType") or meta.get("artifactType") or "code"
+        ).strip().lower() or "code"
+        try:
+            failed_zero = int(detail.get("failedCount") or 0) == 0
+        except (TypeError, ValueError):
+            failed_zero = False
+        if cards:
+            cards_all_passed = all(
+                isinstance(c, dict) and c.get("status") == "passed" for c in cards
+            )
+        else:
+            cards_all_passed = (
+                type(passed_cnt) is int and type(total_cnt) is int
+                and total_cnt > 0 and passed_cnt == total_cnt
+            )
+        if isinstance(detail.get("pendingDecisions"), list):
+            has_pending_decisions = bool(detail["pendingDecisions"])
+        elif callable(getattr(store, "_decisions_state_conn", None)) and callable(getattr(store, "_read", None)):
+            has_pending_decisions = True
+            try:
+                with store._read() as conn:
+                    run_row = store._resolve_run_row(conn, task_ref or str(detail.get("taskRef") or ""))
+                    if run_row is not None:
+                        pend_decs, _ = store._decisions_state_conn(conn, run_row)
+                        has_pending_decisions = bool(pend_decs)
+            except Exception:
+                has_pending_decisions = True
+        else:
+            has_pending_decisions = bool(meta.get("pendingDecisions") or out.get("pendingDecisions") or [])
+        salvaged = bool(detail.get("salvaged") or out.get("salvaged") or meta.get("salvaged"))
+        for card in cards:
+            if not isinstance(card, dict):
+                continue
+            delivery_info = card.get("delivery") if isinstance(card.get("delivery"), dict) else {}
+            stats_info = card.get("stats") if isinstance(card.get("stats"), dict) else {}
+            if card.get("salvaged") or delivery_info.get("salvaged") or stats_info.get("salvaged"):
+                salvaged = True
+                break
+        out["turboAutoAcceptEligible"] = bool(
+            approval_mode == "turbo"
+            and cards_all_passed
+            and failed_zero
+            and not has_pending_decisions
+            and artifact_type in ("code", "consult", "research")
+            and not salvaged
+        )
+        return out
 
     def evict_idle_session_gens_locked(self, protected_key: tuple[str, str, str, str, str] | None = None, max_entries: int = 128) -> None:
         """Bound _lead_session_gen while preserving every key with an in-flight discuss turn."""
@@ -1796,6 +1986,19 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             raise StoreError("invalid_json", "请求体必须是 JSON 对象")
         return obj
 
+    def _static_etag(self, cache_key: tuple[str, bool], raw: bytes) -> str:
+        with self.app._gzip_cache_lock:
+            cached = self.app._etag_cache.get(cache_key)
+            if cached is not None and cached[0] == raw:
+                return cached[1]
+        etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+        with self.app._gzip_cache_lock:
+            cache = self.app._etag_cache
+            if cache_key not in cache and len(cache) >= _GZIP_CACHE_MAX_ITEMS * 2:
+                cache.pop(next(iter(cache)), None)
+            cache[cache_key] = (raw, etag)
+        return etag
+
     def _serve_static(self, rel_path: str) -> None:
         clean = rel_path.lstrip("/") or "index.html"
         if ".." in clean.split("/"):
@@ -1826,15 +2029,36 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         elif target.suffix == ".html":
             ctype = "text/html; charset=utf-8"
         compressible = target.suffix.lower() in _GZIP_COMPRESSIBLE_SUFFIXES
+        no_store_cache = target.name.lower() in ("sw.js", "remote-pair.html")
+        etag = "" if no_store_cache else self._static_etag((str(target), target.name.lower() == "index.html"), raw)
+        if etag:
+            inm = ", ".join(self.headers.get_all("If-None-Match") or [])
+            for part in inm.split(","):
+                token = part.strip()
+                if token[:2].upper() == "W/":
+                    token = token[2:].strip()
+                if token and (token == etag or token == "*"):
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Vary", "Accept-Encoding")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    return
         body = raw
         use_gzip = False
         if compressible and len(raw) >= 512 and _accepts_gzip(", ".join(self.headers.get_all("Accept-Encoding") or [])):
-            try:
-                st = target.stat()
-            except OSError:
-                st = None
-            if st is not None:
-                key = (str(target), target.name.lower() == "index.html", st.st_mtime_ns, len(raw))
+            key: tuple[Any, ...] | None = None
+            if etag:
+                key = (str(target), target.name.lower() == "index.html", etag)
+            else:
+                try:
+                    st = target.stat()
+                except OSError:
+                    st = None
+                if st is not None:
+                    key = (str(target), target.name.lower() == "index.html", st.st_mtime_ns, len(raw))
+            if key is not None:
                 with self.app._gzip_cache_lock:
                     gz = self.app._gzip_cache.get(key)
                 if gz is None:
@@ -1850,8 +2074,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype or "application/octet-stream")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        if compressible:
+        self.send_header("Cache-Control", "no-store" if no_store_cache else "no-cache")
+        if etag:
+            self.send_header("ETag", etag)
+        if compressible or not no_store_cache:
             self.send_header("Vary", "Accept-Encoding")
         if use_gzip:
             self.send_header("Content-Encoding", "gzip")
@@ -1930,7 +2156,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 if not write_chunk('event: workbench_sync\ndata: {"kind":"workbench_sync","ephemeral":true}\n\n'):
                     return
             elif new_seq <= cursor:
-                if not write_chunk(": keepalive\n\n"):
+                if not write_chunk("event: keepalive\ndata: {}\n\n"):
                     return
 
     # ── GET routing ────────────────────────────────────────────────────────────
@@ -2111,10 +2337,21 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 f"window.SANYUAN_WINDOW_META = {json.dumps(meta, ensure_ascii=False)};\n"
                 f"window.SANYUAN_SAMPLE = {json.dumps(snap, ensure_ascii=False)};\n"
             ).encode("utf-8")
+            raw_len = len(body)
+            use_gzip = False
+            if raw_len >= 512 and _accepts_gzip(", ".join(self.headers.get_all("Accept-Encoding") or [])):
+                gz = gzip.compress(body, compresslevel=6)
+                if len(gz) < len(body):
+                    body = gz
+                    use_gzip = True
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if raw_len >= 512:
+                self.send_header("Vary", "Accept-Encoding")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             self.end_headers()

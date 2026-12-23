@@ -34,6 +34,7 @@ _CODEBUDDY_NPM_ENTRIES: tuple[str, ...] = (
 )
 
 _ENTRY_JS_SUFFIXES = frozenset((".js", ".mjs", ".cjs"))
+_CODEBUDDY_EFFORTS = frozenset(("minimal", "low", "medium", "high", "xhigh", "max"))
 _NODE_SHEBANG_RE = re.compile(rb"^#!\s*(?:/usr/bin/env\s+(?:-S\s+)?node|[^\r\n]*/node)(?:\s|$)")
 _NEGATIVE_RESULT_VALUES = frozenset((
     "error",
@@ -296,7 +297,7 @@ class CodeBuddyAdapter(CliAdapter):
         streaming_discuss=False,
         resume_session=True,
         model_override=True,
-        effort_override=False,
+        effort_override=True,
         output_limit_bytes=32 * 1024 * 1024,
         priority_rank=36,
     )
@@ -368,6 +369,11 @@ class CodeBuddyAdapter(CliAdapter):
             clean_model = _validate_cli_option_value("model", model)
             if clean_model:
                 argv.extend(["--model", clean_model])
+        if effort is not None:
+            clean_effort = _validate_cli_option_value("effort", effort).lower()
+            if clean_effort not in _CODEBUDDY_EFFORTS:
+                raise ValueError(f"invalid effort: expected one of {sorted(_CODEBUDDY_EFFORTS)}, got {effort!r}")
+            argv.extend(["--effort", clean_effort])
         if resume_session_id:
             clean_sid = _validate_cli_option_value("resume_session_id", resume_session_id)
             if clean_sid:

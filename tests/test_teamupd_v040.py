@@ -969,6 +969,7 @@ class TestV040HttpAndCustomWorkerE2E(unittest.TestCase):
                 "zcode": {"enabled": False},
                 "claude": {"enabled": False},
                 "gemini": {"enabled": False},
+                "codebuddy": {"enabled": False},
                 "mybot": {
                     "label": "MyBot Custom",
                     "badge": "MB",
@@ -1029,6 +1030,7 @@ class TestV040HttpAndCustomWorkerE2E(unittest.TestCase):
                 "zcode": {"enabled": False},
                 "claude": {"enabled": False},
                 "gemini": {"enabled": False},
+                "codebuddy": {"enabled": False},
                 "mybot": {"enabled": False},
             }
         }), encoding="utf-8")
@@ -1651,8 +1653,8 @@ Promise.resolve(win.__ROSTER_PROBE__()).then(() => {
         self.assertIn("V040_ROSTER_VM_OK", proc.stdout)
 
     def test_v040_version_anchor(self) -> None:
-        self.assertEqual(VERSION, "0.8.4")
-        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V084-LOCAL")
+        self.assertEqual(VERSION, "0.8.5")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V085-LOCAL")
 
 
 if __name__ == "__main__":

@@ -20,6 +20,11 @@
   <script defer src="window-status.js"></script>
 </head>
 <body>
+  <div id="v5-boot-loader" role="status" aria-live="polite" data-boot-stage="download">
+    <div class="v5-boot-bar" aria-hidden="true"></div>
+    <div class="v5-boot-pill">正在连接工作台…</div>
+  </div>
+
   <a class="skip-link" href="#main">跳到主要内容</a>
 
   <svg class="svg-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -158,40 +163,59 @@
                 <svg class="icon" aria-hidden="true"><use href="#icon-plus"></use></svg>
               </button>
             </div>
-            <div class="project-tree" id="project-tree" role="tree" aria-label="项目与任务列表"></div>
-            <button class="sidebar-nav-btn sidebar-archive-row" id="nav-archived-btn" type="button" aria-controls="workbench-archive-drawer" aria-expanded="false">
-              <svg class="icon" aria-hidden="true"><use href="#icon-clock"></use></svg>
-              <span>历史与归档</span>
-              <span class="sidebar-pill" id="sidebar-archive-count">0</span>
-            </button>
+            <div class="project-tree" id="project-tree" role="tree" aria-label="项目与任务列表"><div class="rail-active-pill" id="rail-active-pill" aria-hidden="true"></div></div>
+            <div class="v5-legacy-nav-proxies">
+              <button class="sidebar-nav-btn sidebar-archive-row" id="nav-archived-btn" type="button" aria-controls="workbench-archive-drawer" aria-expanded="false">
+                <svg class="icon" aria-hidden="true"><use href="#icon-clock"></use></svg>
+                <span>历史与归档</span>
+                <span class="sidebar-pill" id="sidebar-archive-count">0</span>
+              </button>
+            </div>
           </div>
 
           <nav class="sidebar-nav-row" aria-label="工作台常用入口">
             <div class="sidebar-section-label">工作台</div>
-            <button class="sidebar-nav-btn" id="rail-sessions" type="button" title="成员与连接" aria-controls="workbench-sessions-drawer" aria-expanded="false">
-              <svg class="icon" aria-hidden="true"><use href="#icon-users-round"></use></svg>
-              <span>成员与模型</span>
-              <span class="rail-badge" id="rail-sessions-badge" hidden></span>
-            </button>
-            <button class="sidebar-nav-btn" id="nav-analytics-btn" type="button" aria-controls="workbench-analytics-drawer" aria-expanded="false">
-              <svg class="icon" aria-hidden="true"><use href="#icon-bar-chart"></use></svg>
-              <span>用量与缓存</span>
-            </button>
-            <button class="sidebar-nav-btn" id="nav-quota-btn" type="button" aria-pressed="false">
-              <svg class="icon" aria-hidden="true"><use href="#icon-sliders"></use></svg>
-              <span>额度统计</span>
-              <span class="sidebar-quota-pill" id="sidebar-quota-pill" hidden></span>
-            </button>
-            <button class="sidebar-nav-btn" id="nav-ops-btn" type="button" aria-controls="workbench-ops-drawer" aria-expanded="false">
-              <svg class="icon" aria-hidden="true"><use href="#icon-activity"></use></svg>
-              <span>运行状态</span>
-              <span class="sidebar-ops-pill" id="sidebar-ops-pill" hidden></span>
-            </button>
-            <button class="sidebar-nav-btn" id="nav-approvals-btn" type="button" aria-controls="workbench-approvals-drawer" aria-expanded="false">
-              <svg class="icon" aria-hidden="true"><use href="#icon-shield-check"></use></svg>
-              <span>审批记录</span>
-            </button>
+            <div class="v5-legacy-nav-proxies">
+              <button class="sidebar-nav-btn" id="rail-sessions" type="button" title="成员与连接" aria-controls="workbench-sessions-drawer" aria-expanded="false">
+                <svg class="icon" aria-hidden="true"><use href="#icon-users-round"></use></svg>
+                <span>成员与模型</span>
+                <span class="rail-badge" id="rail-sessions-badge" hidden></span>
+              </button>
+              <button class="sidebar-nav-btn" id="nav-analytics-btn" type="button" aria-controls="workbench-analytics-drawer" aria-expanded="false">
+                <svg class="icon" aria-hidden="true"><use href="#icon-bar-chart"></use></svg>
+                <span>用量与缓存</span>
+              </button>
+              <button class="sidebar-nav-btn" id="nav-quota-btn" type="button" aria-pressed="false">
+                <svg class="icon" aria-hidden="true"><use href="#icon-sliders"></use></svg>
+                <span>额度统计</span>
+                <span class="sidebar-quota-pill" id="sidebar-quota-pill" hidden></span>
+              </button>
+              <button class="sidebar-nav-btn" id="nav-ops-btn" type="button" aria-controls="workbench-ops-drawer" aria-expanded="false">
+                <svg class="icon" aria-hidden="true"><use href="#icon-activity"></use></svg>
+                <span>运行状态</span>
+                <span class="sidebar-ops-pill" id="sidebar-ops-pill" hidden></span>
+              </button>
+              <button class="sidebar-nav-btn" id="nav-approvals-btn" type="button" aria-controls="workbench-approvals-drawer" aria-expanded="false">
+                <svg class="icon" aria-hidden="true"><use href="#icon-shield-check"></use></svg>
+                <span>审批记录</span>
+              </button>
+            </div>
           </nav>
+
+          <div class="v5-rail-hub" aria-label="任务与设置">
+            <button class="sidebar-nav-btn v5-hub-btn" id="v5-tasks-entry" type="button" data-v5-open-tab="tasks" aria-controls="v5-layer2-sheet" aria-expanded="false">
+              <svg class="icon" aria-hidden="true"><use href="#icon-kanban"></use></svg>
+              <span>任务管理</span>
+              <span class="sidebar-pill" id="v5-tasks-count">0</span>
+            </button>
+            <div class="v5-hub-settings-row">
+              <button class="sidebar-nav-btn v5-hub-btn" id="v5-settings-entry" type="button" data-v5-open-tab="team" aria-controls="v5-layer2-sheet" aria-expanded="false">
+                <svg class="icon" aria-hidden="true"><use href="#icon-sliders"></use></svg>
+                <span>工作台设置</span>
+              </button>
+              <span class="v5-hub-status" id="v5-hub-status" hidden></span>
+            </div>
+          </div>
 
           <div class="sidebar-foot">
             <div class="u1-user-chip">
@@ -310,6 +334,15 @@
 
             <section class="chat-decision-strip" id="chat-decision-strip" aria-label="待拍板事项" hidden></section>
 
+            <div class="v5-pulse-wrap" id="v5-pulse-wrap" hidden>
+              <div class="v5-pulse-strip" id="v5-pulse-strip">
+                <span class="v5-pulse-dot" id="v5-pulse-dot" aria-hidden="true"></span>
+                <span class="v5-pulse-file" id="v5-pulse-file"></span>
+                <span class="v5-pulse-diff" id="v5-pulse-diff"></span>
+                <span class="v5-pulse-meta" id="v5-pulse-meta"></span>
+              </div>
+            </div>
+
             <section class="workbench-composer todos-composer" aria-label="发布需求或补充要求">
               <form id="teamup-draft" novalidate>
                 <div class="draft-chat">
@@ -351,7 +384,7 @@
                       <select id="approval-tier" class="approval-tier-select" title="确认方式">
                         <option value="auto">关键确认</option>
                         <option value="strict">每步都问我</option>
-                        <option value="turbo">尽量自动</option>
+                        <option value="turbo" selected>尽量自动</option>
                       </select>
                     </div>
                     <div class="composer-model-wrap" id="composer-model-wrap">
@@ -411,6 +444,7 @@
                   <strong>任务进度</strong>
                 </span>
                 <div class="board-view-switch u1-tab-bar" id="board-view-switch" role="group" aria-label="任务工作区视图">
+                  <span class="u1-seg-thumb" id="board-seg-thumb" aria-hidden="true"></span>
                   <button class="board-view-pill" type="button" data-board-view="result" aria-pressed="false">
                     <span>成果</span>
                   </button>
@@ -712,7 +746,7 @@
 
           <aside class="workbench-panel workbench-drawer" id="workbench-archive-drawer" aria-labelledby="archive-drawer-title" hidden>
             <div class="drawer-head">
-              <h2 id="archive-drawer-title">已归档任务</h2>
+              <h2 id="archive-drawer-title">历史与归档</h2>
               <button class="button button-secondary" id="archive-drawer-close" type="button">关闭</button>
             </div>
             <div class="drawer-body" id="archive-drawer-body"></div>
@@ -819,6 +853,97 @@
             <div class="quota-cards-grid" id="quota-cards-grid"></div>
           </div>
         </section>
+
+        <div class="v5-layer2-backdrop" id="v5-layer2-backdrop" aria-hidden="true" hidden></div>
+        <aside class="v5-layer2-sheet" id="v5-layer2-sheet" role="dialog" aria-modal="true" aria-label="工作台设置与管理" aria-hidden="true" hidden>
+          <div class="v5-layer2-head">
+            <button class="button button-ghost v5-layer2-back" id="v5-layer2-close" type="button" aria-label="返回工作台">
+              <svg class="icon v5-icon-back" aria-hidden="true"><use href="#icon-chevron-right"></use></svg>
+              <span>返回</span>
+            </button>
+            <div class="v5-layer2-seg" id="v5-layer2-tabs" role="tablist" aria-label="管理分段">
+              <span class="u1-seg-thumb" id="v5-layer2-thumb" aria-hidden="true"></span>
+              <button class="v5-seg-btn is-active" id="v5-tab-team" type="button" role="tab" data-v5-tab="team" aria-selected="true" aria-controls="v5-pane-team">成员与额度</button>
+              <button class="v5-seg-btn" id="v5-tab-cache" type="button" role="tab" data-v5-tab="cache" aria-selected="false" aria-controls="v5-pane-cache">用量与缓存</button>
+              <button class="v5-seg-btn" id="v5-tab-tasks" type="button" role="tab" data-v5-tab="tasks" aria-selected="false" aria-controls="v5-pane-tasks">任务管理</button>
+              <button class="v5-seg-btn" id="v5-tab-connect" type="button" role="tab" data-v5-tab="connect" aria-selected="false" aria-controls="v5-pane-connect">手机与飞书</button>
+              <button class="v5-seg-btn" id="v5-tab-system" type="button" role="tab" data-v5-tab="system" aria-selected="false" aria-controls="v5-pane-system">系统</button>
+            </div>
+            <span class="v5-layer2-head-spacer" aria-hidden="true"></span>
+          </div>
+          <div class="v5-sheet-body" id="v5-layer2-body">
+            <section class="v5-sheet-pane" id="v5-pane-team" data-v5-pane="team" role="tabpanel" aria-labelledby="v5-tab-team">
+              <div class="v5-pane-bar">
+                <span class="v5-pane-caption">成员与额度</span>
+                <div class="v5-pane-bar-actions">
+                  <button class="button button-secondary" id="v5-team-refresh-btn" type="button">刷新</button>
+                  <button class="button button-ghost" id="v5-reopen-onboard-btn" type="button">重新引导</button>
+                </div>
+              </div>
+              <div class="v5-panel-slot" id="v5-slot-sessions"></div>
+              <div class="v5-panel-slot" id="v5-slot-quota"></div>
+            </section>
+            <section class="v5-sheet-pane" id="v5-pane-cache" data-v5-pane="cache" role="tabpanel" aria-labelledby="v5-tab-cache" hidden>
+              <div class="v5-panel-slot" id="v5-slot-analytics"></div>
+            </section>
+            <section class="v5-sheet-pane" id="v5-pane-tasks" data-v5-pane="tasks" role="tabpanel" aria-labelledby="v5-tab-tasks" hidden>
+              <div class="v5-card glass-sheen" id="v5-tasks-active-card">
+                <div class="v5-card-head">
+                  <h3 class="v5-card-title">进行中的任务</h3>
+                  <button class="button button-secondary" id="v5-tasks-new-project" type="button">新建项目</button>
+                </div>
+                <div class="v5-tasks-list" id="v5-tasks-active-list"></div>
+              </div>
+              <div class="v5-panel-slot" id="v5-slot-archive"></div>
+              <div class="v5-panel-slot" id="v5-slot-approvals"></div>
+            </section>
+            <section class="v5-sheet-pane" id="v5-pane-connect" data-v5-pane="connect" role="tabpanel" aria-labelledby="v5-tab-connect" hidden>
+              <div class="v5-card glass-sheen" id="v5-lan-card">
+                <div id="v5-slot-lan"></div>
+              </div>
+              <div class="v5-card glass-sheen" id="v5-feishu-card">
+                <div class="v5-card-head">
+                  <h3 class="v5-card-title">飞书通知</h3>
+                  <button class="button button-secondary" id="v5-feishu-refresh-btn" type="button">刷新</button>
+                </div>
+                <div id="v5-feishu-body"></div>
+              </div>
+            </section>
+            <section class="v5-sheet-pane" id="v5-pane-system" data-v5-pane="system" role="tabpanel" aria-labelledby="v5-tab-system" hidden>
+              <div class="v5-card glass-sheen" id="v5-motion-card">
+                <div class="v5-card-head">
+                  <span class="v5-card-title">减弱动效</span>
+                  <button class="v5-switch" id="v5-reduced-motion-toggle" type="button" role="switch" aria-checked="false" aria-label="减弱动效">
+                    <span class="v5-switch-knob" aria-hidden="true"></span>
+                  </button>
+                </div>
+              </div>
+              <div class="v5-panel-slot" id="v5-slot-ops"></div>
+              <details class="v5-card v5-details" id="v5-diag-details">
+                <summary>运行信息与排障</summary>
+                <div class="v5-diag-body" id="v5-diag-body"></div>
+              </details>
+            </section>
+          </div>
+        </aside>
+
+        <div class="v5-modal-backdrop" id="v5-onboard-modal" role="dialog" aria-modal="true" aria-labelledby="v5-onboard-title" hidden>
+          <div class="v5-onboard-card">
+            <div class="v5-card-head v5-onboard-head">
+              <h2 id="v5-onboard-title">选择参与任务的助手</h2>
+              <button class="button button-ghost sidebar-icon-btn" id="v5-onboard-close" type="button" aria-label="关闭引导">
+                <svg class="icon" aria-hidden="true"><use href="#icon-x"></use></svg>
+              </button>
+            </div>
+            <p class="v5-onboard-sub" id="v5-onboard-sub">勾选优先参与新任务的助手，其余交给团队自动推进。</p>
+            <div class="v5-onboard-list" id="v5-onboard-list"></div>
+            <p class="v5-onboard-status" id="v5-onboard-status" role="status"></p>
+            <div class="approval-modal-actions">
+              <button class="button button-ghost" id="v5-onboard-later" type="button">稍后设置</button>
+              <button class="button workbench-primary" id="v5-onboard-confirm" type="button">开始使用</button>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div id="teamup-task-view">
