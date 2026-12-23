@@ -16,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 import urllib.error
 from urllib.parse import urlsplit
 import urllib.request
@@ -285,8 +285,217 @@ def _is_feishu_webhook(url: str) -> bool:
     return is_feishu_host and "/open-apis/bot/v2/hook/" in path
 
 
+_CARD_STATUS_LABELS: dict[str, str] = {
+    "ready_to_accept": "待验收",
+    "accepted": "已完成",
+    "review_blocked": "审查阻断",
+    "failed": "执行失败",
+    "cancelled": "已取消",
+}
+_CARD_STATUS_CONCLUSIONS: dict[str, str] = {
+    "ready_to_accept": "执行与检查已完成，等待确认验收",
+    "accepted": "任务已验收合入完成",
+    "review_blocked": "复核发现阻断项，已暂停自动合入",
+    "failed": "任务执行失败，请查看异常原因",
+    "cancelled": "任务已取消",
+}
+_CARD_DISCORD_COLORS: dict[str, int] = {
+    "accepted": 0x10B981,
+    "ready_to_accept": 0x4F46E5,
+    "review_blocked": 0xF59E0B,
+    "failed": 0xEF4444,
+    "cancelled": 0x64748B,
+}
+_CARD_ENUM_TOKENS = tuple(sorted((
+    "ready_to_accept", "review_blocked", "task_accepted", "task_failed",
+    "approval_required", "pending_approval", "collect_ready", "workbench_sync",
+    "in_progress", "blocked_failed", "accepted", "cancelled", "failed",
+    "running", "queued", "verifying",
+), key=len, reverse=True))
+_CARD_ENUM_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:" + "|".join(_CARD_ENUM_TOKENS) + r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def detect_webhook_provider(webhook_url: str) -> str:
+    try:
+        parsed = urlsplit(str(webhook_url or ""))
+    except ValueError:
+        return "generic"
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    path = parsed.path or ""
+    if host in ("hooks.slack.com", "hooks.gov.slack.com") and path.startswith("/services/"):
+        return "slack"
+    if host in ("discord.com", "discordapp.com") and path.startswith("/api/webhooks/"):
+        return "discord"
+    if host in ("open.feishu.cn", "open.larksuite.com"):
+        return "feishu"
+    return "generic"
+
+
+def _card_text(raw: Any, *, max_len: int, single_line: bool = True) -> str:
+    text = redact_secrets_only(str(raw or "")).replace("\x00", "").strip()
+    if single_line:
+        text = " ".join(text.split())
+    else:
+        text = "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
+    text = _CARD_ENUM_RE.sub(
+        lambda m: _CARD_STATUS_LABELS.get(m.group(0).lower(), "处理中"),
+        text,
+    )
+    if len(text) > max_len:
+        text = text[: max(1, max_len - 1)].rstrip() + "…"
+    return text
+
+
+def _card_is_status_only(text: str) -> bool:
+    stripped = text.strip().strip("`'\"").rstrip("。.!！")
+    for prefix in ("状态已更新为", "状态更新为", "当前状态", "任务状态", "状态", "status"):
+        if stripped.lower().startswith(prefix.lower()):
+            stripped = stripped[len(prefix):].lstrip(" :：=为").strip().strip("`'\"").rstrip("。.!！")
+            break
+    return any(stripped.lower() == tok.lower() for tok in _CARD_ENUM_TOKENS)
+
+
+def _card_context_fields(payload: Mapping[str, Any]) -> dict[str, str]:
+    status_key = str(payload.get("status") or "").strip().lower()
+    status_label = _CARD_STATUS_LABELS.get(status_key, "任务通知")
+    task_ref = _card_text(payload.get("taskRef") or payload.get("taskId") or "", max_len=80)
+    project = _card_text(
+        payload.get("projectName") or payload.get("project_name")
+        or payload.get("projectId") or payload.get("project") or "Team Up",
+        max_len=60,
+    ) or "Team Up"
+    title = _card_text(payload.get("title") or payload.get("runTitle") or "", max_len=100)
+    if not title or title == task_ref:
+        title = "任务状态更新"
+
+    goal = _card_text(
+        payload.get("goalSummary") or payload.get("goal_summary")
+        or payload.get("goal") or payload.get("objective") or "",
+        max_len=600,
+        single_line=False,
+    )
+    raw_conclusion = str(payload.get("conclusion") or payload.get("summary") or payload.get("text") or payload.get("reason") or "").strip()
+    conclusion = _card_text(raw_conclusion, max_len=1000, single_line=False)
+    if not conclusion or _card_is_status_only(raw_conclusion) or conclusion == status_label:
+        conclusion = _CARD_STATUS_CONCLUSIONS.get(status_key, "任务状态已更新，请查看详情")
+
+    summary = f"[{status_label}] {project} · {title}"
+    summary = summary if len(summary) <= 240 else summary[:239].rstrip() + "…"
+
+    assistants_raw = payload.get("participantsSummary") or payload.get("assistants") or payload.get("participants") or payload.get("roles")
+    assistants = ""
+    if isinstance(assistants_raw, str) or type(assistants_raw) is int:
+        assistants = _card_text(assistants_raw, max_len=200)
+    elif isinstance(assistants_raw, Mapping):
+        roles = assistants_raw.get("roles") or assistants_raw.get("participants") or assistants_raw.get("assistants") or []
+        if isinstance(roles, (list, tuple)):
+            assistants = _card_text("、".join(str(r) for r in roles if r), max_len=200)
+    elif isinstance(assistants_raw, (list, tuple)):
+        assistants = _card_text("、".join(str(r) for r in assistants_raw if r), max_len=200)
+    if not assistants:
+        assistants = "—"
+
+    stats: dict[str, Any] = {}
+    for key in ("diffStats", "diff", "changes"):
+        if isinstance(payload.get(key), Mapping):
+            stats.update(payload[key])
+    stats.update({k: v for k, v in payload.items() if k in (
+        "files", "fileCount", "changedFileCount", "filesChanged",
+        "additions", "insertions", "add", "deletions", "del",
+    )})
+    files_val = next((stats[k] for k in ("files", "fileCount", "changedFileCount", "filesChanged") if type(stats.get(k)) is int), None)
+    adds_val = next((stats[k] for k in ("additions", "insertions", "add") if type(stats.get(k)) is int), 0)
+    dels_val = next((stats[k] for k in ("deletions", "del") if type(stats.get(k)) is int), 0)
+    changes = f"{files_val} 个文件（+{adds_val}/-{dels_val}）" if files_val is not None else "—"
+
+    cache_raw = next(
+        (payload[k] for k in ("cacheHitRate", "cacheHitRatio", "cache_hit_rate") if isinstance(payload.get(k), (int, float)) and not isinstance(payload.get(k), bool)),
+        None,
+    )
+    cache_text = ""
+    if cache_raw is not None:
+        rate = float(cache_raw)
+        pct = rate * 100.0 if 0.0 <= rate <= 1.0 else rate
+        cache_text = f"{pct:.1f}".removesuffix(".0") + "%"
+
+    return {
+        "summary": summary,
+        "status_label": status_label,
+        "task_ref": task_ref or "—",
+        "project": project,
+        "title": title,
+        "goal": goal,
+        "conclusion": conclusion,
+        "assistants": assistants,
+        "changes": changes,
+        "cache": cache_text,
+    }
+
+
+def build_slack_card_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    c = _card_context_fields(payload)
+    header_text = c["summary"][:150]
+    body_parts: list[str] = []
+    if c["goal"]:
+        body_parts.append(f"*目标*：{c['goal']}")
+    body_parts.append(f"*结论*：{c['conclusion']}")
+    section_text = "\n".join(body_parts)[:2900]
+    fields = [
+        {"type": "mrkdwn", "text": f"*状态*\n{c['status_label']}"},
+        {"type": "mrkdwn", "text": f"*参与助手*\n{c['assistants'][:1800]}"},
+        {"type": "mrkdwn", "text": f"*改动文件*\n{c['changes']}"},
+    ]
+    if c["cache"]:
+        fields.append({"type": "mrkdwn", "text": f"*缓存命中率*\n{c['cache']}"})
+    return {
+        "text": header_text,
+        "blocks": [
+            {"type": "header", "text": {"type": "plain_text", "text": header_text, "emoji": True}},
+            {"type": "section", "text": {"type": "mrkdwn", "text": section_text}},
+            {"type": "section", "fields": fields},
+            {"type": "context", "elements": [{"type": "mrkdwn", "text": f"任务编号 · {c['task_ref']}"}]},
+        ],
+    }
+
+
+def build_discord_embed_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    c = _card_context_fields(payload)
+    status_key = str(payload.get("status") or "").strip().lower()
+    desc_parts: list[str] = []
+    if c["goal"]:
+        desc_parts.append(f"**目标**：{c['goal']}")
+    desc_parts.append(f"**结论**：{c['conclusion']}")
+    fields = [
+        {"name": "状态", "value": c["status_label"], "inline": True},
+        {"name": "参与助手", "value": c["assistants"][:1000], "inline": True},
+        {"name": "改动文件", "value": c["changes"][:1000], "inline": True},
+    ]
+    if c["cache"]:
+        fields.append({"name": "缓存命中率", "value": c["cache"], "inline": True})
+    return {
+        "content": c["summary"],
+        "embeds": [
+            {
+                "color": _CARD_DISCORD_COLORS.get(status_key, 0x4F46E5),
+                "title": c["summary"][:256],
+                "description": "\n".join(desc_parts)[:4000],
+                "fields": fields,
+                "footer": {"text": f"Team Up · {c['task_ref']}"[:2000]},
+            }
+        ],
+    }
+
+
 def _format_webhook_body(url: str, payload: dict[str, Any]) -> dict[str, Any]:
-    if _is_feishu_webhook(url):
+    provider = detect_webhook_provider(url)
+    if provider == "slack":
+        return build_slack_card_payload(payload)
+    if provider == "discord":
+        return build_discord_embed_payload(payload)
+    if provider == "feishu" or _is_feishu_webhook(url):
         task_ref = str(payload.get("taskRef") or "")
         status = str(payload.get("status") or "")
         title = str(payload.get("title") or "")
