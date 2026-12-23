@@ -47,6 +47,7 @@ try:
 except Exception:
     KeepAwakeController = None  # type: ignore[assignment,misc]
 from .quota_bridge import NoopQuotaProvider, QuotaAndModelBridge
+from .remote_access import RemoteAccessManager
 from .reloader import record_healthy_release, resolve_git_head_sha, spawn_detached_reloader
 from .runtime import LocalWorktreeRuntime, MicroVMRuntime
 from .scheduler import DispatchScheduler
@@ -306,6 +307,17 @@ def _stop_sighup_pipe(
                 pass
 
 
+def _resolve_bind_host(data_root: Path, sandbox_mode: bool) -> str:
+    if sandbox_mode:
+        return "127.0.0.1"
+    try:
+        if RemoteAccessManager(data_root).lan_enabled:
+            return "0.0.0.0"
+    except Exception:
+        pass
+    return "127.0.0.1"
+
+
 def run_daemon(
     *,
     data_root: Path = DEFAULT_DATA_ROOT,
@@ -519,7 +531,9 @@ def run_daemon(
             feishu_bot=feishu_bot,
             terminal_notifier=terminal_notifier,
         )
-        httpd = TeamUpHTTPServer(("127.0.0.1", int(port)), app)
+        bind_host = _resolve_bind_host(data_root, sandbox_mode)
+        app.bind_host = bind_host
+        httpd = TeamUpHTTPServer((bind_host, int(port)), app)
         if feishu_bot is not None and feishu_bot.config.enabled:
             feishu_bot.start()
 
@@ -534,7 +548,7 @@ def run_daemon(
                 name="teamupd-release-snapshot",
                 daemon=True,
             ).start()
-        print(f"teamupd v{VERSION} listening on http://127.0.0.1:{port} (data={data_root}, runtime={runtime.name})", flush=True)
+        print(f"teamupd v{VERSION} listening on http://{bind_host}:{port} (data={data_root}, runtime={runtime.name})", flush=True)
 
         signal.signal(signal.SIGINT, _shutdown)
         signal.signal(signal.SIGTERM, _shutdown)

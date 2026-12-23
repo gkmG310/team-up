@@ -17,12 +17,14 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import stat
 import subprocess
 import sys
@@ -42,6 +44,10 @@ __all__ = [
     "PUBLIC_SHELL_PATHS",
     "RemoteAccessManager",
     "is_remote_request",
+    "is_private_lan_ip",
+    "is_direct_lan_request",
+    "discover_lan_ipv4_addresses",
+    "clear_lan_ip_cache",
     "is_public_shell_path",
     "is_cli_or_mcp_path",
     "build_tailscale_serve_command",
@@ -88,6 +94,7 @@ PUBLIC_SHELL_PATHS: frozenset[str] = frozenset((
     "/index.html",
     "/remote-pair.html",
     "/remote-pair.js",
+    "/qr-svg.js",
     "/styles.css",
     "/mobile.css",
     "/app.js",
@@ -365,6 +372,230 @@ def is_remote_request(client_ip: str, headers: Any = None) -> bool:
     return False
 
 
+_RFC1918_NETWORKS = tuple(
+    ipaddress.IPv4Network(cidr)
+    for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
+_LAN_EXCLUDED_IFACE_KEYWORDS = (
+    "vpn",
+    "anycast",
+    "tailscale",
+    "wireguard",
+    "zerotier",
+    "clash",
+    "mihomo",
+    "tun",
+    "tap",
+    "vethernet",
+    "wsl",
+    "hyper-v",
+    "docker",
+    "vmware",
+    "virtualbox",
+    "vbox",
+    "hamachi",
+    "loopback",
+)
+_LAN_PREFERRED_IFACE_KEYWORDS = ("wlan", "wi-fi", "wifi", "ethernet", "以太网")
+_LAN_IP_CACHE_TTL_SEC = 15.0
+_lan_ip_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+_lan_ip_cache_lock = threading.Lock()
+
+
+def is_private_lan_ip(ip_str: str) -> bool:
+    """Return True only for RFC1918 IPv4 (10/8, 172.16/12, 192.168/16); strip ::ffff: prefix."""
+    text = str(ip_str or "").strip().lower()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip()
+    if text.startswith("::ffff:"):
+        text = text[7:]
+    try:
+        addr = ipaddress.IPv4Address(text)
+    except ValueError:
+        return False
+    return any(addr in net for net in _RFC1918_NETWORKS)
+
+
+def is_direct_lan_request(client_ip: str, headers: Any = None) -> bool:
+    """Return True when TCP peer is RFC1918 IPv4 and no proxy headers are present."""
+    if not is_private_lan_ip(client_ip):
+        return False
+    if headers:
+        for hdr in _PROXY_HEADERS:
+            if len(_header_get_all(headers, hdr)) > 0:
+                return False
+    return True
+
+
+def clear_lan_ip_cache() -> None:
+    with _lan_ip_cache_lock:
+        _lan_ip_cache.clear()
+
+
+def _normalize_lan_host_port(raw: object) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"invalid_lan_host: {raw!r}")
+    text = raw.strip().lower()
+    if not text or any(ch in text for ch in ("*", "/", "\\", " ", "\t", "\r", "\n", "@", "[", "]", "%", "#", "?", "\x00")):
+        raise ValueError(f"invalid_lan_host: malformed RFC1918 host:port required: {raw!r}")
+    if text.count(":") != 1:
+        raise ValueError(f"invalid_lan_host: explicit IPv4 port required: {raw!r}")
+    host_part, port_part = text.split(":", 1)
+    if not is_private_lan_ip(host_part):
+        raise ValueError(f"invalid_lan_host: only RFC1918 private IPv4 is allowed: {raw!r}")
+    if not port_part.isascii() or not port_part.isdigit() or not (1 <= int(port_part) <= 65535):
+        raise ValueError(f"invalid_lan_host: invalid port: {raw!r}")
+    return f"{ipaddress.IPv4Address(host_part)}:{int(port_part)}"
+
+
+def _is_excluded_lan_iface(name: str) -> bool:
+    low = str(name or "").lower()
+    return any(kw in low for kw in _LAN_EXCLUDED_IFACE_KEYWORDS)
+
+
+def _parse_windows_ipconfig(text: str) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    current_iface = ""
+    for raw_line in str(text or "").splitlines():
+        if not raw_line.strip():
+            continue
+        if not raw_line[0].isspace():
+            header = raw_line.strip()
+            if header.endswith((":", "：")) and not header.lower().startswith("windows ip"):
+                current_iface = header[:-1].strip()
+            continue
+        if current_iface and "ipv4" in raw_line.lower():
+            match = re.search(r"(?<!\d)(\d{1,3}(?:\.\d{1,3}){3})(?!\d)", raw_line)
+            if match:
+                pairs.append((current_iface, match.group(1)))
+    return pairs
+
+
+def _parse_linux_ip_addr(text: str) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for line in str(text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 4 or not parts[0].rstrip(":").isdigit():
+            continue
+        iface = parts[1].split("@", 1)[0]
+        for idx, token in enumerate(parts):
+            if token == "inet" and idx + 1 < len(parts):
+                pairs.append((iface, parts[idx + 1].split("/", 1)[0]))
+    return pairs
+
+
+def _parse_unix_ifconfig(text: str) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    current_iface = ""
+    for raw_line in str(text or "").splitlines():
+        if not raw_line.strip():
+            continue
+        if not raw_line[0].isspace():
+            current_iface = raw_line.split(":", 1)[0].split()[0]
+        elif current_iface and "inet " in raw_line:
+            stripped = raw_line.strip()
+            match = re.search(r"\binet(?:\s+addr:|\s+)(\d{1,3}(?:\.\d{1,3}){3})", stripped)
+            if match:
+                pairs.append((current_iface, match.group(1)))
+    return pairs
+
+
+def _run_readonly_command(args: list[str]) -> str:
+    try:
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=4.0,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        return proc.stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _udp_fallback_ipv4() -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(0.5)
+        sock.connect(("192.0.2.1", 9))
+        return str(sock.getsockname()[0] or "")
+    except OSError:
+        return ""
+    finally:
+        sock.close()
+
+
+def _collect_lan_iface_pairs() -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    if os.name == "nt":
+        pairs.extend(_parse_windows_ipconfig(_run_readonly_command(["ipconfig"])))
+        if not pairs:
+            ps_text = _run_readonly_command([
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { \"$($_.InterfaceAlias) $($_.IPAddress)\" }",
+            ])
+            for line in ps_text.splitlines():
+                parts = line.strip().rsplit(" ", 1)
+                if len(parts) == 2:
+                    pairs.append((parts[0].strip(), parts[1].strip()))
+    else:
+        pairs.extend(_parse_linux_ip_addr(_run_readonly_command(["ip", "-o", "-4", "addr", "show"])))
+        if not pairs:
+            pairs.extend(_parse_unix_ifconfig(_run_readonly_command(["ifconfig"])))
+    udp_ip = _udp_fallback_ipv4()
+    if udp_ip:
+        pairs.append(("outbound-default", udp_ip))
+    return pairs
+
+
+def _build_lan_candidates(pairs: Iterable[tuple[str, str]], port: int) -> list[dict[str, Any]]:
+    by_ip: dict[str, tuple[str, bool]] = {}
+    for iface, raw_ip in pairs:
+        iface_name = str(iface or "").strip() or "unknown"
+        if _is_excluded_lan_iface(iface_name) or not is_private_lan_ip(raw_ip):
+            continue
+        ip_norm = str(ipaddress.IPv4Address(str(raw_ip).strip()))
+        preferred = (
+            ip_norm.startswith("192.168.")
+            or any(kw in iface_name.lower() for kw in _LAN_PREFERRED_IFACE_KEYWORDS)
+        )
+        existing = by_ip.get(ip_norm)
+        if existing is None or (preferred and not existing[1]):
+            by_ip[ip_norm] = (iface_name, preferred)
+    ordered = sorted(
+        by_ip.items(),
+        key=lambda kv: (not kv[1][1], not kv[0].startswith("192.168."), ipaddress.IPv4Address(kv[0])),
+    )
+    return [
+        {
+            "ip": ip_val,
+            "interface": iface_pref[0],
+            "preferred": iface_pref[1],
+            "url": f"http://{ip_val}:{port}/",
+        }
+        for ip_val, iface_pref in ordered
+    ]
+
+
+def discover_lan_ipv4_addresses(port: int = 8766) -> list[dict[str, Any]]:
+    """Discover non-VPN local RFC1918 IPv4 interfaces, cached in-process for 15 seconds."""
+    _validate_port(port, label="port")
+    now = time.monotonic()
+    with _lan_ip_cache_lock:
+        cached = _lan_ip_cache.get(port)
+        if cached is not None and (now - cached[0]) < _LAN_IP_CACHE_TTL_SEC:
+            return [dict(item) for item in cached[1]]
+    candidates = _build_lan_candidates(_collect_lan_iface_pairs(), port)
+    with _lan_ip_cache_lock:
+        _lan_ip_cache[port] = (time.monotonic(), [dict(item) for item in candidates])
+    return candidates
+
+
 def is_public_shell_path(path: str) -> bool:
     """Return True for unauthenticated static PWA shell assets and auth endpoints."""
     clean = _normalize_request_path(path)
@@ -636,6 +867,8 @@ class RemoteAccessManager:
         return {
             "enabled": False,
             "allowedHosts": [],
+            "lanEnabled": False,
+            "lanHosts": [],
             "pinHash": "",
             "pinSalt": "",
             "pinIterations": DEFAULT_PIN_ITERATIONS,
@@ -688,6 +921,18 @@ class RemoteAccessManager:
                     if nh not in cleaned_hosts:
                         cleaned_hosts.append(nh)
                 state["allowedHosts"] = cleaned_hosts
+            state["lanEnabled"] = bool(parsed.get("lanEnabled", False))
+            raw_lan_hosts = parsed.get("lanHosts")
+            if isinstance(raw_lan_hosts, list):
+                cleaned_lan: list[str] = []
+                for h in raw_lan_hosts:
+                    try:
+                        nh = _normalize_lan_host_port(h)
+                    except ValueError:
+                        continue
+                    if nh not in cleaned_lan:
+                        cleaned_lan.append(nh)
+                state["lanHosts"] = cleaned_lan
             state["pinHash"] = str(parsed.get("pinHash") or "")
             state["pinSalt"] = str(parsed.get("pinSalt") or "")
             iters = parsed.get("pinIterations", DEFAULT_PIN_ITERATIONS)
@@ -758,6 +1003,18 @@ class RemoteAccessManager:
             return list(self._state["allowedHosts"])
 
     @property
+    def lan_enabled(self) -> bool:
+        with self._lock:
+            self._reload_if_changed_locked()
+            return bool(self._state["lanEnabled"])
+
+    @property
+    def lan_hosts(self) -> list[str]:
+        with self._lock:
+            self._reload_if_changed_locked()
+            return list(self._state["lanHosts"])
+
+    @property
     def device_generation(self) -> int:
         with self._lock:
             self._reload_if_changed_locked()
@@ -768,6 +1025,8 @@ class RemoteAccessManager:
         *,
         enabled: bool | None = None,
         allowed_hosts: Iterable[str] | None = None,
+        lan_enabled: bool | None = None,
+        lan_hosts: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         normalized: list[str] | None = None
         if allowed_hosts is not None:
@@ -776,6 +1035,15 @@ class RemoteAccessManager:
                 nh = _normalize_allowed_host(h)
                 if nh not in normalized:
                     normalized.append(nh)
+        normalized_lan: list[str] | None = None
+        if lan_hosts is not None:
+            if isinstance(lan_hosts, (str, bytes)):
+                raise ValueError("invalid_lan_hosts: must be a list of RFC1918 ip:port strings")
+            normalized_lan = []
+            for h in lan_hosts:
+                nh = _normalize_lan_host_port(h)
+                if nh not in normalized_lan:
+                    normalized_lan.append(nh)
         with self._lock:
             with self._cross_process_lock():
                 self._load()
@@ -783,8 +1051,19 @@ class RemoteAccessManager:
                     self._state["enabled"] = bool(enabled)
                 if normalized is not None:
                     self._state["allowedHosts"] = normalized
+                if lan_enabled is not None:
+                    self._state["lanEnabled"] = bool(lan_enabled)
+                if normalized_lan is not None:
+                    self._state["lanHosts"] = normalized_lan
                 self._save()
+                if lan_enabled is not None or normalized_lan is not None:
+                    clear_lan_ip_cache()
                 return self.redacted_status()
+
+    def generate_pin(self) -> tuple[str, dict[str, Any]]:
+        plain_pin = f"{secrets.randbelow(1_000_000):06d}"
+        status = self.set_pin(plain_pin)
+        return plain_pin, status
 
     def set_pin(self, pin: str) -> dict[str, Any]:
         if not isinstance(pin, str):
@@ -1074,9 +1353,12 @@ class RemoteAccessManager:
         headers: Any = None,
         *,
         now: datetime | None = None,
+        server_port: int = 8766,
     ) -> tuple[bool, int, str]:
         if not is_remote_request(client_ip, headers):
             return True, 200, "loopback"
+        if is_direct_lan_request(client_ip, headers):
+            return self._authorize_direct_lan(path, headers, now=now, server_port=server_port)
 
         with self._lock:
             self._reload_if_changed_locked()
@@ -1138,6 +1420,63 @@ class RemoteAccessManager:
             return True, 200, "authenticated"
         return False, 401, "remote_auth_required"
 
+    def _authorize_direct_lan(
+        self,
+        path: str,
+        headers: Any,
+        *,
+        now: datetime | None,
+        server_port: int,
+    ) -> tuple[bool, int, str]:
+        with self._lock:
+            self._reload_if_changed_locked()
+            lan_enabled = bool(self._state["lanEnabled"])
+            lan_hosts = list(self._state["lanHosts"])
+        if not lan_enabled:
+            return False, 403, "remote_access_disabled"
+
+        if headers:
+            for hdr in _SINGLE_VALUE_HEADERS:
+                if len(_header_get_all(headers, hdr)) > 1:
+                    return False, 403, "remote_origin_denied"
+
+        raw_host = _header_get(headers, "host")
+        host_lower = raw_host.strip().lower()
+        try:
+            canonical_host = _normalize_lan_host_port(raw_host)
+        except ValueError:
+            return False, 403, "remote_origin_denied"
+        canonical_ip, canonical_port_str = canonical_host.rsplit(":", 1)
+        if int(canonical_port_str) != int(server_port):
+            return False, 403, "remote_origin_denied"
+
+        if lan_hosts:
+            if canonical_host not in lan_hosts:
+                return False, 403, "remote_origin_denied"
+        else:
+            try:
+                discovered_ips = {item["ip"] for item in discover_lan_ipv4_addresses(int(server_port))}
+            except ValueError:
+                return False, 403, "remote_origin_denied"
+            if canonical_ip not in discovered_ips:
+                return False, 403, "remote_origin_denied"
+
+        if _header_get_all(headers, "origin"):
+            origin = _header_get(headers, "origin")
+            if origin != f"http://{host_lower}":
+                return False, 403, "remote_origin_denied"
+
+        if is_cli_or_mcp_path(path):
+            return False, 403, "remote_cli_denied"
+
+        if is_public_shell_path(path):
+            return True, 200, "public_shell"
+
+        cookie_header = _header_get(headers, "cookie")
+        if self.validate_session(cookie_header, now=now):
+            return True, 200, "authenticated"
+        return False, 401, "remote_auth_required"
+
     def redacted_status(self, *, now: datetime | None = None) -> dict[str, Any]:
         now_dt = _utc_now(now)
         with self._lock:
@@ -1153,7 +1492,7 @@ class RemoteAccessManager:
                 exp = _parse_utc_iso(entry.get("expiresAt"))
                 if exp is not None and exp > now_dt:
                     active_count += 1
-            return {
+            payload: dict[str, Any] = {
                 "enabled": bool(self._state["enabled"]),
                 "allowedHosts": list(self._state["allowedHosts"]),
                 "hasPin": bool(self._state.get("pinHash") and self._state.get("pinSalt")),
@@ -1161,6 +1500,10 @@ class RemoteAccessManager:
                 "activeSessionCount": active_count,
                 "lockedOut": locked,
             }
+            if bool(self._state["lanEnabled"]) or self._state["lanHosts"]:
+                payload["lanEnabled"] = bool(self._state["lanEnabled"])
+                payload["lanHosts"] = list(self._state["lanHosts"])
+            return payload
 
 
 def _default_data_root() -> Path:
@@ -1184,6 +1527,12 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("revoke", help="Revoke all remote sessions by incrementing deviceGeneration.")
 
+    lan_parser = sub.add_parser("lan", help="Enable, disable, or inspect direct LAN access.")
+    lan_group = lan_parser.add_mutually_exclusive_group()
+    lan_group.add_argument("--enable", action="store_true", help="Enable direct RFC1918 LAN access.")
+    lan_group.add_argument("--disable", action="store_true", help="Disable direct LAN access.")
+    lan_group.add_argument("--status", action="store_true", help="Print direct LAN status and candidates.")
+
     ts_parser = sub.add_parser("tailscale-cmd", help="Print private Tailscale Serve command (never Funnel).")
     ts_parser.add_argument("--port", type=int, default=8766, help="Local teamupd HTTP port (default: 8766).")
     ts_parser.add_argument(
@@ -1205,6 +1554,21 @@ def main(argv: list[str] | None = None) -> int:
         payload = mgr.redacted_status()
         payload["dataRoot"] = str(mgr.data_root)
         payload["configExists"] = mgr.config_path.exists()
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "lan":
+        clear_lan_ip_cache()
+        if args.enable:
+            mgr.configure(lan_enabled=True)
+        elif args.disable:
+            mgr.configure(lan_enabled=False)
+        payload = mgr.redacted_status()
+        payload["lanEnabled"] = mgr.lan_enabled
+        payload["lanHosts"] = mgr.lan_hosts
+        payload["dataRoot"] = str(mgr.data_root)
+        payload["configExists"] = mgr.config_path.exists()
+        payload["lanCandidates"] = discover_lan_ipv4_addresses()
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 

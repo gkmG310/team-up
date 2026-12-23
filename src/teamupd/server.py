@@ -48,7 +48,14 @@ from .mcp_bridge import (
 )
 from .notify_hooks import validate_notify_config
 from .quota_bridge import QuotaAndModelBridge
-from .remote_access import COOKIE_NAME as REMOTE_COOKIE_NAME, RemoteAccessManager, is_remote_request
+from .remote_access import (
+    COOKIE_NAME as REMOTE_COOKIE_NAME,
+    RemoteAccessManager,
+    clear_lan_ip_cache,
+    discover_lan_ipv4_addresses,
+    is_direct_lan_request,
+    is_remote_request,
+)
 from .reloader import read_release_state, validate_snapshot_dir
 from .review_committee import (
     AUTO_REVIEW_MIN_CARDS,
@@ -368,6 +375,7 @@ class TeamUpApp:
         quota_bridge: QuotaAndModelBridge,
         static_dir: Path,
         port: int,
+        bind_host: str = "127.0.0.1",
         cli_token: str | None = None,
         enable_local_lead_cli: bool = True,
         lead_discusser: Any = None,
@@ -408,6 +416,7 @@ class TeamUpApp:
         self.kimi_renewal = kimi_renewal_manager
         self.static_dir = Path(static_dir)
         self.port = int(port)
+        self.bind_host = bind_host
         self.cli_token = cli_token or secrets.token_hex(32)
         self.server_epoch = f"ep-{os.getpid()}-{uuid.uuid4().hex[:12]}"
         self.broadcaster = EventBroadcaster()
@@ -1680,9 +1689,37 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 if ctype != "application/json":
                     return False, False, 403, "remote_origin_denied"
         ok_rem, status_rem, code_rem = self.app.remote_access.authorize_request(
-            self.client_address[0], path, self.headers
+            self.client_address[0], path, self.headers, server_port=self.app.port
         )
         return ok_rem, False, status_rem, code_rem
+
+    def _is_https_request(self) -> bool:
+        if is_direct_lan_request(self.client_address[0], self.headers):
+            return False
+        return bool(self._is_remote())
+
+    def _lan_access_summary(self) -> dict[str, Any]:
+        bind_host = getattr(self.app, "bind_host", "127.0.0.1")
+        listening_on_lan = bind_host == "0.0.0.0"
+        lan_enabled = bool(self.app.remote_access.lan_enabled)
+        lan_hosts = list(self.app.remote_access.lan_hosts)
+        port = int(self.app.port)
+        candidates = discover_lan_ipv4_addresses(port)
+        primary_url = (
+            str(candidates[0]["url"])
+            if candidates
+            else (f"http://{lan_hosts[0]}/" if lan_hosts else "")
+        )
+        return {
+            "lanEnabled": lan_enabled,
+            "listeningOnLan": listening_on_lan,
+            "bindHost": bind_host,
+            "needsReload": lan_enabled != listening_on_lan,
+            "port": port,
+            "lanHosts": lan_hosts,
+            "candidates": candidates,
+            "primaryUrl": primary_url,
+        }
 
     def _send_json(
         self,
@@ -1693,12 +1730,23 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         extra_headers: list[tuple[str, str]] | None = None,
     ) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = raw
+        use_gzip = False
+        if len(raw) >= 512 and _accepts_gzip(", ".join(self.headers.get_all("Accept-Encoding") or [])):
+            gz = gzip.compress(raw, compresslevel=6)
+            if len(gz) < len(raw):
+                body = gz
+                use_gzip = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if len(raw) >= 512:
+            self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
         if extra_headers:
             for h_key, h_val in extra_headers:
                 self.send_header(h_key, h_val)
@@ -1706,7 +1754,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.close_connection = True
         self.end_headers()
-        self.wfile.write(raw)
+        self.wfile.write(body)
         try:
             self.wfile.flush()
         except (AttributeError, OSError):
@@ -2001,6 +2049,24 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "ok": True,
                 **self.app.remote_access.redacted_status(),
+                "lanEnabled": self.app.remote_access.lan_enabled,
+                "lanHosts": self.app.remote_access.lan_hosts,
+            }, close=is_cli)
+            return
+
+        if path == "/api/ops/lan-access":
+            if self._is_remote() or self.client_address[0] not in ("127.0.0.1", "::1"):
+                self._send_json({"ok": False, "code": "remote_admin_denied"}, status=403, close=True)
+                return
+            summary = self._lan_access_summary()
+            st = self.app.remote_access.redacted_status()
+            self._send_json({
+                "ok": True,
+                **summary,
+                "hasPin": bool(st.get("hasPin")),
+                "activeSessionCount": int(st.get("activeSessionCount") or 0),
+                "lockedOut": bool(st.get("lockedOut")),
+                "deviceGeneration": int(st.get("deviceGeneration") or 1),
             }, close=is_cli)
             return
 
@@ -2474,7 +2540,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     close=True,
                 )
                 return
-            is_https = True if self._is_remote() else False
+            is_https = self._is_https_request()
             _tok, cookie_hdr = self.app.remote_access.create_session(
                 self.headers.get("User-Agent") or "",
                 is_https=is_https,
@@ -2494,7 +2560,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self.app.remote_access.revoke_session("; ".join(self.headers.get_all("Cookie") or []))
             self.app.broadcaster.notify_live_progress()
             clear_hdr = f"{REMOTE_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
-            if self._is_remote():
+            if self._is_https_request():
                 clear_hdr += "; Secure"
             self._send_json(
                 {"ok": True, "authenticated": False},
@@ -2513,7 +2579,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     close=is_cli,
                 )
                 return
-            if self._is_remote():
+            if self._is_remote() or self.client_address[0] not in ("127.0.0.1", "::1"):
                 raise StoreError("remote_admin_denied", "配置或重设配对 PIN 仅允许本机操作", status=403)
             if action == "configure":
                 has_enabled = "enabled" in body and body.get("enabled") is not None
@@ -2524,16 +2590,41 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 hosts_arg = body.get("allowedHosts") if has_hosts else None
                 if has_hosts and not isinstance(hosts_arg, list):
                     raise StoreError("invalid_remote_access_config", "allowedHosts 必须为列表", status=400)
+                has_lan_enabled = "lanEnabled" in body and body.get("lanEnabled") is not None
+                lan_enabled_arg = body.get("lanEnabled") if has_lan_enabled else None
+                if has_lan_enabled and not isinstance(lan_enabled_arg, bool):
+                    raise StoreError("invalid_remote_access_config", "lanEnabled 必须为布尔值", status=400)
+                has_lan_hosts = "lanHosts" in body and body.get("lanHosts") is not None
+                lan_hosts_arg = body.get("lanHosts") if has_lan_hosts else None
+                if has_lan_hosts and not isinstance(lan_hosts_arg, list):
+                    raise StoreError("invalid_remote_access_config", "lanHosts 必须为列表", status=400)
                 try:
                     self.app.remote_access.configure(
                         enabled=enabled_arg if has_enabled else None,
                         allowed_hosts=list(hosts_arg) if has_hosts else None,
+                        lan_enabled=lan_enabled_arg if has_lan_enabled else None,
+                        lan_hosts=list(lan_hosts_arg) if has_lan_hosts else None,
                     )
                 except ValueError as exc:
                     raise StoreError("invalid_remote_access_config", str(exc), status=400) from exc
+                clear_lan_ip_cache()
                 if enabled_arg is False:
                     self.app.broadcaster.notify_live_progress()
-                self._send_json({"ok": True, **self.app.remote_access.redacted_status()}, close=is_cli)
+                summary = self._lan_access_summary()
+                self._send_json({
+                    "ok": True,
+                    **self.app.remote_access.redacted_status(),
+                    "lanEnabled": summary["lanEnabled"],
+                    "lanHosts": summary["lanHosts"],
+                    "listeningOnLan": summary["listeningOnLan"],
+                    "needsReload": summary["needsReload"],
+                    "candidates": summary["candidates"],
+                    "primaryUrl": summary["primaryUrl"],
+                }, close=is_cli)
+                return
+            if action == "generate_pin":
+                plain_pin, status = self.app.remote_access.generate_pin()
+                self._send_json({"ok": True, "pin": plain_pin, **status}, close=is_cli)
                 return
             if action == "set_pin":
                 pin_val = str(body.get("pin") or "")
