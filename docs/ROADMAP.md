@@ -2,8 +2,8 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项、**合回 `main` 分支（确保 `main` 始终指向最新已发布稳定版）**、在 `main` 上打 tag 并推送；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.8.6`（`main` / `refs/tags/v0.8.6`，最后同步日期：2026-12-24）
-> **推进总路线（已拍板 · 全球化本地优先主线）**：**`v0.3.0`–`v0.8.6` 已发布；后续唯一顺序：`v0.8.7` 海外交付闭环与重度内核提速（GitHub PR + 证据门禁/审校接主路径 + Slack/Discord + ACP + 单位成本/并发提速）→ `v0.8.8` Tauri v2 100% Rust 原生桌面薄壳与社区模块化 → `v0.9.0` 风险触发异构核验 + 最小已验收记忆 + Web/Desktop 开放规范。**
+> **现网基线**：`v0.8.7`（`main` / `refs/tags/v0.8.7`，最后同步日期：2026-12-24）
+> **推进总路线（已拍板 · 全球化本地优先主线）**：**`v0.3.0`–`v0.8.7` 已发布；后续唯一顺序：`v0.8.8` Tauri v2 100% Rust 原生桌面薄壳与社区模块化 → `v0.9.0` 风险触发异构核验 + 最小已验收记忆 + Web/Desktop 开放规范。**
 
 ---
 
@@ -109,19 +109,19 @@
   - **10 秒一键安装与零依赖打包**：新增 `pyproject.toml`（零运行时外部依赖、`package-data` + `data-files` 完整打包前端/CLI/`SKILL.md`）、`src/teamupd/cli_entry.py`、`resolve_runtime_root()` 与跨平台单行安装脚本 `scripts/install.sh` / `scripts/install.ps1`（防 git 选项注入、兼容默认 PowerShell 执行策略），支持 `uvx` / `pipx` / 单行脚本秒级开箱。
   - **工作台 EN/ZH 双语 i18n 与纯英文视觉资产**：新增严格 CSP 零内联脚本 `window/kimi_vendor/i18n.js`（支持 `?lang=en|zh`、浏览器语言自动探测、系统页分段切换、无损双向还原与代码/用户内容保护，纳入 `remote_access.PUBLIC_SHELL_PATHS`、`sw.js` 与 `reloader.REQUIRED_SNAPSHOT_FILES`）；为 `README.en.md` 配备全套纯英文 2x HiDPI 截图（`docs/assets/en/`）。
   - **Gemini Web 2 分钟一键向导**：新增 `src/teamupd/remote_mcp_setup.py` 并接线至 `teamup remote-mcp setup`（离线免守护进程可用），自动探测 Tailscale Funnel、真实 `remote-mcp-auth.json`、`TEAMUP_DOCKER_VERIFY_IMAGE` 与回环网关，零密钥泄漏输出下一步命令与中英双语粘贴指南。
+- [x] **`v0.8.7`**（`refs/tags/v0.8.7`，海外交付闭环 + 重度内核提速与单位成本账本 · Global Workflow & Power-User Core）
+  - **GitHub PR 原生交付 + SHA 去重审校与 L0–L4 证据主路径接线**：新增 `src/teamupd/github_pr.py`（严格分支防注入、`stdin --body-file -` 脱敏防命令行拼接、新建/更新已有 open PR、`run_deduped_pr_review` 只读去重预检与终态安全回写），接线至 `POST /api/tasks/<ref>/create-pr`、`POST /api/ops/pr-review`（本机/CLI 鉴权护栏）、`teamup task create-pr`、`teamup pr review` 与工作台 `创建 PR` 按钮；`artifacts.summarize_run_evidence` 严格 fail-closed 接入 `build_snapshot()` 与工作台 `.evidence-tier-pill` 徽章。
+  - **Slack Block Kit / Discord Embed 人话卡 + ACP 通用协议适配器**：`notify_hooks.py` 自动识别 Slack/Discord Webhook 输出防注入人话卡片（Slack `mrkdwn` 转义、Discord `allowed_mentions: {"parse": []}`、NUL 先剥离再脱敏、NAT64 `64:ff9b::/96` SSRF 拒绝）；新增 `src/teamupd/adapters/acp.py` 与 `hosts.json` `protocol: "acp"` 声明式加载（JSON-RPC 2.0 帧构造与归一化解析）。
+  - **重度内核提速、MCP 批量读/条件写与单位成本账本**：修复 `runtime.py` `>512 KiB` 新文件行统计假零值（16 MiB 流式分块 + 64 MiB 未跟踪聚合预算 + 符号链接/8 KiB 二进制防线）；`mcp_bridge.py` / `mcp_worker.py` / `mcp_remote.py` 新增 `read_files_batch`（1–16 文件、128 KiB 预算、租约预检与策略错误保留）与条件写 `expected_hash`（含 `absent` 原子排他创建、单读防 TOCTOU）/`operation_id`（SHA-256 请求指纹防重放劫持）；`store_telemetry.py` 新增 `unit_cost_and_cache_summary`（`Decimal` 精度、严格缓存口径、跨币种安全降级、`since_ts` 基线对齐），接入 `GET /api/telemetry/summary` / `/api/telemetry/unit-cost` 与 Layer 2 `用量与缓存` KPI 卡片。
 
 ---
 
 ## 二、下一阶段工程演进路线（全球化本地优先主线，已拍板）
 
-1. **`v0.8.7`（海外交付闭环 + 重度内核提速与成本观测 · Global Workflow & Power-User Core）**：
-   - **GitHub PR 原生交付 + 已有高价值库接主路径**：验收出口新增「一键创建/更新 GitHub PR（`gh pr create`）」模式（与本地合入并列）；将 `v0.8.3` 已完成的 `pr_review_loop.py`（40 位 SHA 去重审校）与 `evidence_gates.py`（L1–L4 分级证据门禁）正式接入调度与工作台主路径。
-   - **Slack / Discord 人话任务卡 + ACP 通用适配器**：复用现有通知与人话摘要体系扩展 Slack / Discord Webhook 卡片；接入 **ACP（Agent Client Protocol）** 通用适配器，自动兼容海外新兴 CLI 生态。
-   - **重度内核提速与单位成本账本（原 `v0.8.6A` 精华）**：修复 `runtime.py` 假零值与 512 KiB 新文件少计、批量只读 `read_files_batch` + 条件写（`expectedHash`/`operationId`）、单卡净值 SSE、并发入场背压与全链路分段计时，以及「缓存命中率 × 每次验收单位成本」透明看板。
-2. **`v0.8.8`（100% Rust 原生桌面薄壳与社区模块化 · Native Packaging & Contributor Ergonomics）**：
+1. **`v0.8.8`（100% Rust 原生桌面薄壳与社区模块化 · Native Packaging & Contributor Ergonomics）**：
    - **Tauri v2 原生桌面薄壳（已拍板锁定架构）**：**壳子 100% Rust（Tauri v2，~10MB 零 Electron，负责原生窗口、系统托盘、单实例锁、开机自启、自动更新与 `Doctor` 自检）+ 100% 复用现有 `v0.8.5` Apple Stack-Glass Web 前端（桌面与手机 PWA 共享一套代码）+ 签名 Python sidecar（Python 独占业务内核，绝不用 Rust 自绘重写 UI，绝不用 Rust 重写 Python 引擎）**；发布 Windows 安装包、macOS `.dmg` 与 Homebrew Cask。
    - **核心巨石文件模块化与三平台 CI**：按模块拆解 `workbench.js`、`store.py`、`server.py`、`mcp_bridge.py`（零行为变更），补齐 Windows / macOS / Linux GitHub Actions 自动测试、仓库卫生门禁与 `CONTRIBUTING.md`。
-3. **`v0.9.0`（自主质量智能与开放算力生态 · Autonomous Intelligence）**：
+2. **`v0.9.0`（自主质量智能与开放算力生态 · Autonomous Intelligence）**：
    - **风险触发异构核验**：复用 `review_committee.py` + `evidence_gates.py`，按改动风险面（安全/并发/跨模块）自动触发异构模型复核并支持限 1 轮自动返工。
    - **最小已验收项目记忆**：从已验收任务中提炼轻量、可验证、可失效的仓库约定与常见坑点，注入后续派单上下文（零黑盒向量库）。
    - **Web / Desktop Worker 开放接入规范**：将 Gemini Web（Remote MCP）与 Kimi Work（Stdio MCP）的接入协议沉淀为开放规范，支持社区扩展更多网页与桌面端 Agent；标准 A2A 独立端互通与声明式配方复用按门槛延后。

@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import sysconfig
 
-VERSION = "0.8.6"
+VERSION = "0.8.7"
 DEPLOYMENT_ID = f"TEAMUP-V{VERSION.replace('.', '')}-LOCAL"
 DEFAULT_PORT = 8766
 

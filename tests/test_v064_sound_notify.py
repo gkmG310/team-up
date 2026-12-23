@@ -908,8 +908,8 @@ class WindowsWinsoundTests(unittest.TestCase):
 
 class VersionAnchorTests(unittest.TestCase):
     def test_version_is_064(self) -> None:
-        self.assertEqual(VERSION, "0.8.6")
-        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V086-LOCAL")
+        self.assertEqual(VERSION, "0.8.7")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V087-LOCAL")
 
 
 if __name__ == "__main__":
