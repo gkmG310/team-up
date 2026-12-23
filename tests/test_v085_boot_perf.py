@@ -98,7 +98,7 @@ class TestV085BootPerf(unittest.TestCase):
             st_304, h_304, b_304 = self._get("/workbench.js", {"If-None-Match": inm, "Accept-Encoding": "gzip"})
             self.assertEqual(st_304, 304, f"expected 304 for If-None-Match={inm!r}")
             self.assertEqual(b_304, b"")
-            self.assertEqual(int(h_304.get("content-length", "0")), 0)
+            self.assertNotIn("content-length", h_304)
             self.assertNotIn("content-encoding", h_304)
             self.assertEqual(h_304.get("etag"), expected_etag)
             self.assertEqual(h_304.get("cache-control"), "no-cache")
@@ -125,6 +125,7 @@ class TestV085BootPerf(unittest.TestCase):
             st_c, h_c, b_c = self._get(path, {"If-None-Match": etag_p})
             self.assertEqual(st_c, 304)
             self.assertEqual(b_c, b"")
+            self.assertNotIn("content-length", h_c)
             self.assertEqual(h_c.get("etag"), etag_p)
             self.assertEqual(h_c.get("cache-control"), "no-cache")
 
@@ -296,6 +297,31 @@ class TestV085BootPerf(unittest.TestCase):
         self.assertIn("finishBootLoader(true)", js[show_idx:show_idx + 500])
         boot_idx = js.index("const startProtectedBootSync =")
         self.assertIn("finishBootLoader(false)", js[boot_idx:boot_idx + 500])
+
+        self.assertIn("5000ms", loader_css)
+        self.assertNotIn("ease 1200ms", loader_css)
+        self.assertIn("body[data-theme=\"dark\"] #v5-boot-loader .v5-boot-pill", loader_css)
+        self.assertIn("html[data-theme=\"dark\"] #v5-boot-loader .v5-boot-pill", loader_css)
+        self.assertIn("#v5-pulse-wrap { margin: 0 12px 6px; padding: 0;", css)
+        self.assertIn('"data-boot-ready", "true"', (VENDOR / "window-status.js").read_text(encoding="utf-8"))
+
+        child_selector = (
+            ".workbench-v3 .v4-shell.has-v5-sheet > .project-sidebar,\n"
+            ".workbench-v3 .v4-shell.has-v5-sheet > .todos-split"
+        )
+        self.assertIn(child_selector, css)
+        self.assertIn("html[data-reduced-motion=\"true\"] .workbench-v3 .v4-shell.has-v5-sheet > .project-sidebar", css)
+        self.assertNotIn(".workbench-v3 .v4-shell.has-v5-sheet {", css)
+        for m in re.finditer(r"[^{}]*\.v4-shell(?:\.has-v5-sheet)?\s*\{([^}]*)\}", css):
+            self.assertNotIn("transform:", m.group(1), m.group(0))
+            self.assertNotIn("filter:", m.group(1), m.group(0))
+
+        body_v3_idx = js.index('document.body.classList.add("workbench-v3")')
+        early_timer_idx = js.index("window.setTimeout(releaseEarlyBootLoader, 6000)")
+        self.assertLess(early_timer_idx, body_v3_idx)
+        early_block = js[js.index("const earlyBootGuard ="):body_v3_idx]
+        self.assertIn('window.addEventListener("error"', early_block)
+        self.assertIn('"data-boot-stage"', early_block)
 
         node_bin = shutil.which("node")
         if node_bin:

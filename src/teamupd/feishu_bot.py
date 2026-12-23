@@ -681,6 +681,8 @@ _RAW_STATUS_ENUMS = (
     "ready_to_accept", "task_accepted", "review_blocked", "task_failed",
     "approval_required", "pending_approval", "accepted", "collect_ready",
     "failed", "cancelled", "running", "workbench_sync",
+    "in_progress", "queued", "verifying", "blocked_failed",
+    "passed", "approved", "rejected", "completed",
 )
 _RAW_STATUS_TEXT_RE = re.compile(
     r"^(?:\*\*)?(?:任务|当前)?(?:状态|status)?\s*(?:已?更新为|已?变更为|已?切换为|变为)?\s*[:：=]?\s*"

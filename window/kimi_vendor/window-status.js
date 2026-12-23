@@ -6,6 +6,12 @@
   var lastSnapshotText = sample ? JSON.stringify(sample) : "";
   var lastSuccessAt = meta.lastSuccessAt || "";
   var badge = null;
+  var bootLoader = document.getElementById("v5-boot-loader");
+  if (bootLoader) {
+    bootLoader.hidden = true;
+    bootLoader.setAttribute("data-boot-ready", "true");
+    if (bootLoader.dataset) bootLoader.dataset.bootReady = "true";
+  }
 
   function formatTime(value) {
     if (!value) return "未记录";

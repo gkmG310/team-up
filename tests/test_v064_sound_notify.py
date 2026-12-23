@@ -730,10 +730,10 @@ class StoreAppWiringTests(unittest.TestCase):
             )
             task_ref = run["taskRef"]
             scheduler.wake()
-            self.assertTrue(ready_started.wait(timeout=5.0), f"ready sound never started; calls={_calls_snapshot()}")
-            t_ready = time.monotonic()
+            # v0.8.5: turbo mode suppresses intermediate ready_to_accept chime so a blocked
+            # review emits ONLY the attention alert (no double chime).
             blocked_ev: dict | None = None
-            for _ in range(100):
+            for _ in range(250):
                 evs, _ = store.list_events(since=0, project_id=project["project_id"])
                 for ev in evs:
                     if (
@@ -745,23 +745,15 @@ class StoreAppWiringTests(unittest.TestCase):
                         break
                 if blocked_ev is not None:
                     break
-                time.sleep(0.01)
-            elapsed = time.monotonic() - t_ready
+                time.sleep(0.02)
             self.assertIsNotNone(blocked_ev, "expected review_blocked with review_no_configured_reviewer")
-            self.assertLess(elapsed, 0.8, f"review_blocked took {elapsed:.3f}s, expected sub-throttle arrival")
-            # Auto-merge is paused and the attention slot is deferred behind the just-played ready cue.
             self.assertEqual(store.get_run_detail(task_ref)["status"], "ready_to_accept")
-            self.assertEqual(_calls_snapshot(), ["ready"])
-            with notifier._cond:
-                self.assertEqual(notifier._pending, "attention")
-                self.assertIsNotNone(notifier._pending_due_at)
-            release_ready.set()
             self.assertTrue(
-                _wait_until(lambda: _calls_snapshot() == ["ready", "attention"], timeout=2.5),
-                f"expected deferred attention after ready, got {_calls_snapshot()}",
+                _wait_until(lambda: _calls_snapshot() == ["attention"], timeout=2.5),
+                f"expected single attention cue in v0.8.5 turbo mode, got {_calls_snapshot()}",
             )
             time.sleep(0.15)
-            self.assertEqual(_calls_snapshot(), ["ready", "attention"])
+            self.assertEqual(_calls_snapshot(), ["attention"])
             self.assertEqual(store.get_run_detail(task_ref)["status"], "ready_to_accept")
         finally:
             release_ready.set()

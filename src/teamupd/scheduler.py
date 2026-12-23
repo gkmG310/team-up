@@ -3992,8 +3992,25 @@ class DispatchScheduler:
         task_ref = str(detail.get("taskRef") or "")
         atype = str(detail.get("artifactType") or "code").strip().lower() or "code"
         if atype in ("consult", "research"):
+            def _emit_readonly_auto_accept_error(reason: str) -> None:
+                if _turbo_dispatch_fenced():
+                    return
+                try:
+                    self.store.emit_event(
+                        kind="workbench_sync",
+                        project_id=detail.get("projectId") or "",
+                        task_ref=task_ref,
+                        text=f"turbo 只读产物自动验收失败，保留在待验收状态: {reason}",
+                        meta={"status": "ready_to_accept", "autoAcceptError": reason},
+                        only_if_status="ready_to_accept",
+                        require_active=True,
+                    )
+                except Exception:
+                    pass
+
             evidence = self._extract_readonly_turbo_evidence(detail)
             if evidence is None:
+                _emit_readonly_auto_accept_error("只读产物不满足 turbo 自动验收条件（返工、占位摘要、待决策或 bakeoff）")
                 return
             expected_dispatches = self._extract_expected_dispatches(detail)
             if expected_dispatches is None:
@@ -4023,8 +4040,9 @@ class DispatchScheduler:
                     declared_capabilities=declared_caps,
                     expected_dispatches=expected_dispatches,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                reason = redact_secrets_only(str(exc))[:300] or exc.__class__.__name__
+                _emit_readonly_auto_accept_error(reason)
             return
         if atype != "code":
             return

@@ -3975,8 +3975,6 @@ html[data-theme="dark"] .workbench-v3 {
     radial-gradient(ellipse 62% 56% at 78% 16%, rgba(179, 146, 255, 0.38), transparent 64%),
     radial-gradient(ellipse 52% 48% at 52% 94%, rgba(186, 230, 253, 0.28), transparent 66%),
     #eef2f9;
-  transform-origin: left center;
-  transition: transform var(--dur-layer) var(--spring-gentle), filter var(--dur-layer) var(--ease-apple), border-radius var(--dur-layer) var(--ease-apple);
 }
 .workbench-v3[data-theme="dark"] .v4-shell,
 html[data-theme="dark"] .workbench-v3 .v4-shell {
@@ -3986,7 +3984,13 @@ html[data-theme="dark"] .workbench-v3 .v4-shell {
     radial-gradient(ellipse 46% 42% at 50% 96%, rgba(30, 64, 175, 0.22), transparent 64%),
     #0a0c12;
 }
-.workbench-v3 .v4-shell.has-v5-sheet {
+.workbench-v3 .v4-shell > .project-sidebar,
+.workbench-v3 .v4-shell > .todos-split {
+  transform-origin: left center;
+  transition: transform var(--dur-layer) var(--spring-gentle), filter var(--dur-layer) var(--ease-apple);
+}
+.workbench-v3 .v4-shell.has-v5-sheet > .project-sidebar,
+.workbench-v3 .v4-shell.has-v5-sheet > .todos-split {
   transform: scale(0.978) translate3d(-8px, 0, 0);
   filter: blur(2px);
 }
@@ -4356,7 +4360,7 @@ html[data-theme="dark"] .v5-sheet-body {
 .v5-diag-body { display: grid; gap: 6px; margin-top: 10px; font-size: 12px; color: var(--ink-secondary); }
 
 /* Live pulse strip */
-#v5-pulse-wrap { margin: 0 12px 6px; padding: 7px 12px; border-radius: 11px; background: var(--surface-subtle, rgba(100, 116, 139, 0.06)); border: 1px solid var(--line); font-size: 12px; color: var(--ink-secondary); }
+#v5-pulse-wrap { margin: 0 12px 6px; padding: 0; border-radius: 11px; background: var(--surface-subtle, rgba(100, 116, 139, 0.06)); border: 1px solid var(--line); font-size: 12px; color: var(--ink-secondary); }
 #v5-pulse-wrap[hidden] { display: none !important; }
 .v5-pulse-wrap { display: grid; grid-template-rows: 0fr; border-top: 1px solid transparent; transition: grid-template-rows 240ms var(--ease-apple, cubic-bezier(0.22, 1, 0.36, 1)), border-color 240ms ease-out; }
 .v5-pulse-wrap.is-visible { grid-template-rows: 1fr; border-top-color: var(--glass-border, rgba(23, 32, 57, 0.10)); }
@@ -4497,7 +4501,7 @@ body.v5-reduced-motion .v5-onboard-card { animation: none !important; }
   .workbench-v3 .gantt-seg.is-unrolling,
   .workbench-v3 .composer-model-popover,
   .workbench-v3 .task-context-menu { animation: none !important; }
-  .workbench-v3 .v4-shell.has-v5-sheet { filter: blur(1px); transform: scale(0.985) translate3d(-4px, 0, 0); }
+  .workbench-v3 .v4-shell.has-v5-sheet > .project-sidebar, .workbench-v3 .v4-shell.has-v5-sheet > .todos-split { filter: blur(1px); transform: scale(0.985) translate3d(-4px, 0, 0); }
 }
 html[data-reduced-motion="true"] *,
 html[data-reduced-motion="true"] *::before,
@@ -4511,7 +4515,7 @@ html[data-reduced-motion="true"] .ribbon-wave-a,
 html[data-reduced-motion="true"] .ribbon-wave-b,
 html[data-reduced-motion="true"] .u1-empty-ribbon svg path,
 html[data-reduced-motion="true"] .gantt-bar { animation: none !important; }
-html[data-reduced-motion="true"] .v4-shell.has-v5-sheet { filter: none; transform: none; }
+html[data-reduced-motion="true"] .workbench-v3 .v4-shell.has-v5-sheet > .project-sidebar, html[data-reduced-motion="true"] .workbench-v3 .v4-shell.has-v5-sheet > .todos-split { filter: none; transform: none; }
 
 /* v0.8.5 boot progress loader */
 #v5-boot-loader {
@@ -4555,6 +4559,13 @@ html[data-reduced-motion="true"] .v4-shell.has-v5-sheet { filter: none; transfor
   -webkit-backdrop-filter: blur(12px);
   white-space: nowrap;
 }
+body[data-theme="dark"] #v5-boot-loader .v5-boot-pill,
+html[data-theme="dark"] #v5-boot-loader .v5-boot-pill {
+  color: #e2e8f0;
+  background: rgba(15, 23, 42, 0.82);
+  border-color: rgba(148, 163, 184, 0.32);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
+}
 #v5-boot-loader[data-boot-stage="scripts"] .v5-boot-bar {
   animation: none;
   transform: scaleX(0.85);
@@ -4573,7 +4584,7 @@ html[data-reduced-motion="true"] .v4-shell.has-v5-sheet { filter: none; transfor
 }
 body:not(.workbench-v3) #v5-boot-loader {
   pointer-events: none;
-  animation: v5-boot-static-release 260ms ease 1200ms forwards;
+  animation: v5-boot-static-release 260ms ease 5000ms forwards;
 }
 body:has(> #remote-auth-overlay:not([hidden])) #v5-boot-loader {
   opacity: 0;

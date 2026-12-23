@@ -176,6 +176,21 @@ class TestFeishuRichCards(unittest.TestCase):
                 self.assertIn("**结论**：全部执行与检查已完成，待确认合并", body)
                 self.assertNotIn("ready_to_accept", body)
 
+    def test_extended_raw_status_enums_replaced_with_human_text(self) -> None:
+        for raw_status in (
+            "in_progress", "queued", "verifying", "blocked_failed",
+            "passed", "approved", "rejected", "completed",
+        ):
+            for conclusion in (f"任务状态更新为 {raw_status}", raw_status):
+                with self.subTest(raw_status=raw_status, conclusion=conclusion):
+                    body = _body_content(build_event_card({
+                        "kind": "ready_to_accept",
+                        "taskRef": "T-ENUM-1",
+                        "conclusion": conclusion,
+                    }))
+                    self.assertIn("**结论**：全部执行与检查已完成，待确认合并", body)
+                    self.assertNotIn(raw_status, body)
+
     def test_sensitive_info_redaction_across_context_fields(self) -> None:
         dirty = (
             "apiKey=sk-live-abcdef123456789 token=tok_secret_123456 "
@@ -366,11 +381,33 @@ class TestAutoAcceptSound(unittest.TestCase):
         self.assertEqual(classify_sound_event({
             "kind": "workbench_sync",
             "meta": {"status": "ready_to_accept", "approvalMode": "turbo", "autoAcceptError": "merge conflict"},
-        }), "ready")
+        }), "attention")
         self.assertEqual(classify_sound_event({
             "kind": "workbench_sync",
             "meta": {"status": "ready_to_accept", "approvalMode": "auto"},
         }), "ready")
+        # Top-level enriched turbo context suppresses intermediate ready_to_accept chime.
+        self.assertIsNone(classify_sound_event({
+            "kind": "workbench_sync",
+            "taskId": "T-TURBO-TOP",
+            "approvalMode": "turbo",
+            "turboAutoAcceptEligible": True,
+            "meta": {"status": "ready_to_accept"},
+        }))
+        self.assertEqual(classify_sound_event({
+            "kind": "workbench_sync",
+            "taskId": "T-TURBO-TOP",
+            "approvalMode": "turbo",
+            "turboAutoAcceptEligible": False,
+            "meta": {"status": "ready_to_accept"},
+        }), "ready")
+        self.assertIsNone(classify_sound_event({
+            "kind": "workbench_sync",
+            "taskId": "T-TURBO-TOP",
+            "approvalMode": "turbo",
+            "turboAutoAcceptEligible": False,
+            "meta": {"status": "ready_to_accept", "turboAutoAcceptEligible": True},
+        }))
 
         # Full turbo auto-accept flow produces exactly one ready chime (at final completion).
         seq = [

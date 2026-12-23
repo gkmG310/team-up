@@ -432,7 +432,7 @@ class TeamUpApp:
         self.lead_discusser = lead_discusser
         self.lead_synthesizer = lead_synthesizer
         self.lead_request_budget_sec = float(lead_request_budget_sec) if lead_request_budget_sec > 0 else 110.0
-        self._gzip_cache: dict[tuple[str, bool, int, int], bytes] = {}
+        self._gzip_cache: dict[tuple[Any, ...], bytes] = {}
         self._gzip_cache_lock = threading.Lock()
         self._etag_cache: dict[tuple[str, bool], tuple[bytes, str]] = {}
         self._lead_session_lock = threading.Lock()
@@ -987,20 +987,42 @@ class TeamUpApp:
     def _on_store_event(self, ev: dict[str, Any]) -> None:
         self.broadcaster.notify(ev)
         notifier = self.sound_notifier
-        if notifier is not None:
+        feishu = self.feishu_bot
+        enriched_ev: dict[str, Any] | None = None
+        sound_ev = ev
+        meta = ev.get("meta") if isinstance(ev, dict) and isinstance(ev.get("meta"), dict) else {}
+        if (
+            notifier is not None
+            and isinstance(ev, dict)
+            and ev.get("kind") == "workbench_sync"
+            and meta.get("status") == "ready_to_accept"
+        ):
             try:
-                notifier.on_event(ev)
+                enriched = self._enrich_feishu_event_context(dict(ev))
+                enriched_meta = dict(meta)
+                if enriched.get("approvalMode"):
+                    enriched_meta["approvalMode"] = enriched["approvalMode"]
+                if "turboAutoAcceptEligible" in enriched:
+                    enriched_meta["turboAutoAcceptEligible"] = enriched["turboAutoAcceptEligible"]
+                enriched["meta"] = enriched_meta
+                enriched_ev = enriched
+                sound_ev = enriched
             except Exception:
                 pass
-        feishu = self.feishu_bot
+        if notifier is not None:
+            try:
+                notifier.on_event(sound_ev)
+            except Exception:
+                pass
         if feishu is not None:
             try:
-                feishu_ev = dict(ev) if isinstance(ev, dict) else ev
+                feishu_ev = enriched_ev if enriched_ev is not None else (dict(ev) if isinstance(ev, dict) else ev)
                 if isinstance(feishu_ev, dict) and self._should_enrich_feishu_event(feishu, feishu_ev):
-                    try:
-                        feishu_ev = self._enrich_feishu_event_context(feishu_ev)
-                    except Exception:
-                        pass
+                    if enriched_ev is None:
+                        try:
+                            feishu_ev = self._enrich_feishu_event_context(feishu_ev)
+                        except Exception:
+                            pass
                 feishu.handle_teamup_event(feishu_ev)
             except Exception:
                 pass
@@ -1125,7 +1147,7 @@ class TeamUpApp:
 
         artifact_type = str(
             detail.get("artifactType") or out.get("artifactType") or meta.get("artifactType") or "code"
-        ).strip()
+        ).strip().lower() or "code"
         try:
             failed_zero = int(detail.get("failedCount") or 0) == 0
         except (TypeError, ValueError):
@@ -2020,19 +2042,23 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     self.send_header("ETag", etag)
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Vary", "Accept-Encoding")
-                    self.send_header("Content-Length", "0")
                     self.send_header("X-Content-Type-Options", "nosniff")
                     self.end_headers()
                     return
         body = raw
         use_gzip = False
         if compressible and len(raw) >= 512 and _accepts_gzip(", ".join(self.headers.get_all("Accept-Encoding") or [])):
-            try:
-                st = target.stat()
-            except OSError:
-                st = None
-            if st is not None:
-                key = (str(target), target.name.lower() == "index.html", st.st_mtime_ns, len(raw))
+            key: tuple[Any, ...] | None = None
+            if etag:
+                key = (str(target), target.name.lower() == "index.html", etag)
+            else:
+                try:
+                    st = target.stat()
+                except OSError:
+                    st = None
+                if st is not None:
+                    key = (str(target), target.name.lower() == "index.html", st.st_mtime_ns, len(raw))
+            if key is not None:
                 with self.app._gzip_cache_lock:
                     gz = self.app._gzip_cache.get(key)
                 if gz is None:

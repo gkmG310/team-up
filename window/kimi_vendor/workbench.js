@@ -223,6 +223,44 @@
   if (!shell || !splitPane) return;
 
   shell.hidden = false;
+  const earlyBootLoader = document.getElementById("v5-boot-loader");
+  const earlyBootGuard = { released: false, timer: null, onError: null };
+  if (earlyBootLoader) {
+    if (earlyBootLoader.dataset) earlyBootLoader.dataset.bootStage = "scripts";
+    else if (typeof earlyBootLoader.setAttribute === "function") earlyBootLoader.setAttribute("data-boot-stage", "scripts");
+  }
+  const releaseEarlyBootLoader = () => {
+    if (earlyBootGuard.released) return;
+    earlyBootGuard.released = true;
+    if (earlyBootGuard.timer !== null) {
+      try { window.clearTimeout(earlyBootGuard.timer); } catch (_) {}
+      earlyBootGuard.timer = null;
+    }
+    if (earlyBootGuard.onError && typeof window.removeEventListener === "function") {
+      try { window.removeEventListener("error", earlyBootGuard.onError); } catch (_) {}
+      earlyBootGuard.onError = null;
+    }
+    if (!earlyBootLoader) return;
+    earlyBootLoader.hidden = true;
+    if (earlyBootLoader.dataset) earlyBootLoader.dataset.bootReady = "true";
+    if (typeof earlyBootLoader.setAttribute === "function") {
+      earlyBootLoader.setAttribute("data-boot-ready", "true");
+      earlyBootLoader.setAttribute("aria-hidden", "true");
+    }
+  };
+  if (typeof window.setTimeout === "function") {
+    earlyBootGuard.timer = window.setTimeout(releaseEarlyBootLoader, 6000);
+  }
+  if (typeof window.addEventListener === "function") {
+    earlyBootGuard.onError = () => {
+      if (!earlyBootGuard.released) releaseEarlyBootLoader();
+    };
+    try {
+      window.addEventListener("error", earlyBootGuard.onError, { once: true });
+    } catch (_) {
+      window.addEventListener("error", earlyBootGuard.onError);
+    }
+  }
   document.body.classList.add("workbench-v3");
 
   const storedTheme = (() => {
@@ -8182,7 +8220,7 @@
     const next = { label, region, ...details };
     if (previous && JSON.stringify(previous) === JSON.stringify(next)) return;
     poolLoginActivity.set(pool.id, next);
-    if (isQuotaPanelVisible()) renderQuotaDashboard();
+    if (typeof isQuotaPanelVisible === "function" ? isQuotaPanelVisible() : activeView === "quota") renderQuotaDashboard();
     if (pool.reauthRole === "kimicode") showToast(label, tone);
   }
 
@@ -17724,6 +17762,19 @@
       if (bootSafetyTimer !== null) {
         try { window.clearTimeout(bootSafetyTimer); } catch (_) {}
         bootSafetyTimer = null;
+      }
+      if (typeof earlyBootGuard !== "undefined" && earlyBootGuard) {
+        earlyBootGuard.released = true;
+        if (earlyBootGuard.timer !== null) {
+          try { window.clearTimeout(earlyBootGuard.timer); } catch (_) {}
+          earlyBootGuard.timer = null;
+        }
+        if (earlyBootGuard.onError) {
+          if (typeof window.removeEventListener === "function") {
+            try { window.removeEventListener("error", earlyBootGuard.onError); } catch (_) {}
+          }
+          earlyBootGuard.onError = null;
+        }
       }
       if (!bootLoader) return;
       setBootStage("ready");

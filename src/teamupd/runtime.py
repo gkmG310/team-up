@@ -1810,9 +1810,9 @@ class LocalWorktreeRuntime:
                 )
             )
 
-        # Stage ONLY the verified in-scope paths
-        _run_git(handle.worktree_dir, "add", "--all", "--", *changed, force_lf=True)
-        diff_check = _run_git(handle.worktree_dir, "diff", "--cached", "--quiet", check=False, force_lf=True)
+        # Stage ONLY the verified in-scope paths (honor repo autocrlf consistently with git hash-object)
+        _run_git(handle.worktree_dir, "add", "--all", "--", *changed)
+        diff_check = _run_git(handle.worktree_dir, "diff", "--cached", "--quiet", check=False)
         if diff_check.returncode == 0:
             return _reset_and_restore_mounts(
                 ScopedDiffResult(ok=False, reason_code="headless_no_project_changes")
