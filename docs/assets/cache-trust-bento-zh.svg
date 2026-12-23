@@ -44,8 +44,8 @@
 </g>
 <rect x="56" y="128" width="128" height="24" rx="12.0" fill="#eef2ff"/><text x="120.0" y="143.96" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#4338ca" text-anchor="middle">真实逐调用缓存账本</text>
 <circle cx="114" cy="220" r="42" fill="none" stroke="#e2e8f0" stroke-width="10"/>
-<circle cx="114" cy="220" r="42" fill="none" stroke="url(#geminiGrad)" stroke-width="10" stroke-linecap="round" stroke-dasharray="217 264" transform="rotate(-90 114 220)"/>
-<text x="114" y="225" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="18" font-weight="700" fill="#0f172a" text-anchor="middle">82.4%</text>
+<circle cx="114" cy="220" r="42" fill="none" stroke="url(#geminiGrad)" stroke-width="10" stroke-linecap="round" stroke-dasharray="256 264" transform="rotate(-90 114 220)"/>
+<text x="114" y="225" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="18" font-weight="700" fill="#0f172a" text-anchor="middle">97.2%</text>
 <text x="114" y="240" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="10" font-weight="500" fill="#64748b" text-anchor="middle">缓存命中</text>
 <text x="176" y="200" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">严格口径 · 绝不凑分母</text>
 <rect x="176" y="212" width="204" height="26" rx="13.0" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/><text x="278.0" y="228.96" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="600" fill="#4338ca" text-anchor="middle">已知缓存读取 / 已知总输入</text>
