@@ -1918,7 +1918,9 @@
   }
 
   function findActiveProject() {
-    return projects.find((p) => p.id === activeProjectId) || projects[0];
+    return projects.find((p) => p.id === activeProjectId)
+      || projects.find((p) => !p.folderDeleted && !p.archived)
+      || projects[0];
   }
 
   function findActiveTask() {
@@ -1976,7 +1978,9 @@
   }
 
   function isReadOnlyTask(task = findActiveTask()) {
-    return Boolean(task?.archived || task?.originDeployment);
+    const proj = (task && projects.find((p) => p.tasks?.includes(task)))
+      || (task?.projectId ? projects.find((p) => p.id === task.projectId) : null);
+    return Boolean(task?.archived || task?.originDeployment || proj?.archived === true);
   }
 
   function isPrimaryLiveSnapshotTask(task = findActiveTask()) {
@@ -4157,7 +4161,7 @@
     });
     menu.append(archBtn);
 
-    const otherProjects = task.originDeployment ? [] : projects.filter((p) => !p.folderDeleted && p.id !== proj.id);
+    const otherProjects = task.originDeployment ? [] : projects.filter((p) => !p.folderDeleted && !p.archived && p.id !== proj.id);
     if (otherProjects.length) {
       menu.append(node("div", "移动到项目", "task-ctx-section"));
       for (const dest of otherProjects) {
@@ -4279,11 +4283,23 @@
   }
 
   const activeProjectArchiveActions = new Set();
+  let projectManageSeq = 0;
 
   function findNextVisibleProject() {
     return (projects || [])
       .filter((p) => p && !p.folderDeleted && !p.archived)
       .sort((a, b) => projectActivityTs(b) - projectActivityTs(a))[0] || null;
+  }
+
+  function resetToEmptyProjectState(nextProj) {
+    saveActiveTaskEphemeralState();
+    activeProjectId = nextProj?.id || "";
+    activeTaskId = "";
+    focusedRole = "";
+    clearDiff();
+    restoreActiveTaskEphemeralState("");
+    syncComposerModeForTask(null);
+    renderReviewResults();
   }
 
   function projectActionErrorCode(res) {
@@ -4295,6 +4311,7 @@
     if (window.confirm?.(`删除文件夹「${proj.name || proj.id}」？其历史会话将移至外层列表保留，不会删除本地目录。`) !== true) {
       return;
     }
+    projectManageSeq += 1;
     activeProjectArchiveActions.add(proj.id);
     renderV5ArchivedProjectsList();
     let res;
@@ -4325,6 +4342,7 @@
 
   async function archiveProjectFolder(proj) {
     if (!proj || proj.folderDeleted || proj.archived || activeProjectArchiveActions.has(proj.id)) return;
+    projectManageSeq += 1;
     activeProjectArchiveActions.add(proj.id);
     let res;
     try {
@@ -4341,17 +4359,16 @@
       proj.collapsed = true;
       if (wasActive) {
         const nextProj = findNextVisibleProject();
-        if (nextProj) {
-          const nextTasks = (nextProj.tasks || [])
-            .filter((t) => !t.archived)
-            .sort((a, b) => taskActivityTs(b) - taskActivityTs(a));
-          const nextTask = nextTasks[0] || (nextProj.tasks || [])[0] || null;
-          if (nextTask) {
-            selectTask(nextProj.id, nextTask.id);
-          } else {
-            activeProjectId = nextProj.id;
-            activeTaskId = "";
-          }
+        const nextTask = nextProj ? ((nextProj.tasks || [])
+          .filter((t) => !t.archived)
+          .sort((a, b) => taskActivityTs(b) - taskActivityTs(a))[0] || (nextProj.tasks || [])[0] || null) : null;
+        if (nextTask && activeView === "task") {
+          selectTask(nextProj.id, nextTask.id);
+        } else if (nextTask) {
+          activeProjectId = nextProj.id;
+          activeTaskId = nextTask.id;
+        } else {
+          resetToEmptyProjectState(nextProj || null);
         }
       }
       renderSidebarTree();
@@ -4369,6 +4386,7 @@
 
   async function unarchiveProjectFolder(proj) {
     if (!proj || proj.folderDeleted || !proj.archived || activeProjectArchiveActions.has(proj.id)) return;
+    projectManageSeq += 1;
     activeProjectArchiveActions.add(proj.id);
     renderV5ArchivedProjectsList();
     let res;
@@ -4407,28 +4425,30 @@
     });
     menu.append(renameBtn);
 
-    const archiveBtn = node("button", "归档文件夹", "task-ctx-item");
-    archiveBtn.type = "button";
-    archiveBtn.addEventListener("click", () => {
-      closeTaskContextMenu();
-      void archiveProjectFolder(proj);
-    });
-    menu.append(archiveBtn);
+    if (proj.id !== "proj-default") {
+      const archiveBtn = node("button", "归档文件夹", "task-ctx-item");
+      archiveBtn.type = "button";
+      archiveBtn.addEventListener("click", () => {
+        closeTaskContextMenu();
+        void archiveProjectFolder(proj);
+      });
+      menu.append(archiveBtn);
 
-    menu.append(node("div", "", "task-ctx-section"));
-    const delBtn = node("button", "删除文件夹", "task-ctx-item is-danger");
-    delBtn.type = "button";
-    delBtn.addEventListener("click", () => {
-      closeTaskContextMenu();
-      void deleteProjectFolder(proj);
-    });
-    menu.append(delBtn);
+      menu.append(node("div", "", "task-ctx-section"));
+      const delBtn = node("button", "删除文件夹", "task-ctx-item is-danger");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", () => {
+        closeTaskContextMenu();
+        void deleteProjectFolder(proj);
+      });
+      menu.append(delBtn);
+    }
 
     const hostRoot = document.querySelector(".workbench-v3") || document.body;
     hostRoot.append(menu);
     const maxW = typeof window.innerWidth === "number" ? window.innerWidth : 1280;
     const maxH = typeof window.innerHeight === "number" ? window.innerHeight : 800;
-    const estH = Math.min(200, menu.offsetHeight || 96);
+    const estH = Math.min(200, menu.offsetHeight || 136);
     const x = Math.max(8, Math.min(Number(clientX) || 24, maxW - 210));
     const y = Math.max(8, Math.min(Number(clientY) || 24, maxH - estH - 8));
     menu.style.left = x + "px";
@@ -4582,7 +4602,7 @@
   const activeArchiveActions = new Set();
 
   function renderArchiveDrawer() {
-    const listed = projects.flatMap((project) => project.tasks.filter((task) => task.archived)
+    const listed = projects.filter((project) => !project.folderDeleted).flatMap((project) => project.tasks.filter((task) => task.archived)
       .map((task) => ({ project, task })));
     if (sidebarArchiveCount) sidebarArchiveCount.textContent = String(listed.length);
     if (!archiveDrawerBody || (activeDrawer !== "archive" && !(v5Layer2Open && v5Layer2Tab === "tasks"))) return;
@@ -4598,7 +4618,9 @@
       for (const [action, text] of [["unarchive", "取消归档"], ["delete", "删除"]]) {
         const button = node("button", text, "button button-secondary");
         button.type = "button";
-        button.disabled = activeArchiveActions.has(task.id) || (action === "delete" && isProtectedActiveLiveTask(task));
+        button.disabled = activeArchiveActions.has(task.id) || (action === "delete" && isProtectedActiveLiveTask(task))
+          || (action === "unarchive" && Boolean(project.archived));
+        if (action === "unarchive" && project.archived) button.title = "所属项目已归档，请先恢复该项目";
         button.setAttribute("aria-label", text + "：" + displayTaskTitle(task));
         button.addEventListener("click", async () => {
           if (button.disabled || activeArchiveActions.has(task.id)) return;
@@ -4612,7 +4634,7 @@
         });
         actions.append(button);
       }
-      card.append(read, node("span", project.name, "chat-msg-meta"), actions);
+      card.append(read, node("span", project.archived ? `${project.name}（项目已归档）` : project.name, "chat-msg-meta"), actions);
       return card;
     });
     archiveDrawerBody.replaceChildren(...(cards.length ? cards : [node("p", "暂无已归档任务", "chat-msg-meta")]));
@@ -5018,7 +5040,19 @@
   }
 
   function createTaskInProject(projectId, { preserveCollapsed = false } = {}) {
-    const proj = projects.find((p) => p.id === projectId) || projects[0];
+    let proj = projects.find((p) => p.id === projectId) || findActiveProject();
+    if (proj?.archived) {
+      const nextProj = findNextVisibleProject();
+      if (!nextProj) {
+        showToast("当前项目已归档，请先恢复或新建项目", "warn");
+        return null;
+      }
+      proj = nextProj;
+    }
+    if (!proj) {
+      showToast("当前项目已归档，请先恢复或新建项目", "warn");
+      return null;
+    }
     if (!proj.folderDeleted && !preserveCollapsed && !sidebarSearchQuery.trim()) proj.collapsed = false;
     const nextTask = buildDraftTask(proj.id);
     proj.tasks.unshift(nextTask);
@@ -5144,6 +5178,7 @@
 
   async function loadProjects() {
     const seqBefore = taskManageSeq;
+    const projSeqBefore = projectManageSeq;
     const readAuthEpoch = () => (typeof remoteAuthEpoch === "number" ? remoteAuthEpoch : 0);
     const authEpochBefore = readAuthEpoch();
     const retryDelaysMs = [1000, 2000, 4000];
@@ -5179,8 +5214,10 @@
         existing.workspacePath = raw.workspace_path ?? existing.workspacePath ?? "";
         existing.repoBranch = raw.repo_branch ?? existing.repoBranch ?? "";
         existing.createdAt = raw.created_at || existing.createdAt || "";
-        existing.folderDeleted = Boolean(raw.deleted);
-        existing.archived = Boolean(raw.archived);
+        if (projSeqBefore === projectManageSeq && !activeProjectArchiveActions.has(existing.id)) {
+          existing.folderDeleted = Boolean(raw.deleted);
+          existing.archived = Boolean(raw.archived);
+        }
       } else {
         projects.push({
           id: pid,
@@ -5197,7 +5234,7 @@
       }
     }
     for (const existing of projects) {
-      if (!activeIds.has(existing.id)) {
+      if (!activeIds.has(existing.id) && projSeqBefore === projectManageSeq && !activeProjectArchiveActions.has(existing.id)) {
         existing.folderDeleted = true;
         existing.archived = false;
         existing.collapsed = true;
@@ -5330,21 +5367,24 @@
       persistLocalTaskStates();
     }
     const activeProj = projects.find((p) => p.id === activeProjectId);
-    if (activeProj && (activeProj.archived || activeProj.folderDeleted)) {
-      const nextProj = (projects || [])
-        .filter((p) => p && !p.folderDeleted && !p.archived)
-        .sort((a, b) => (typeof projectActivityTs === "function" ? projectActivityTs(b) - projectActivityTs(a) : 0))[0];
-      if (nextProj) {
-        const nextTasks = Array.isArray(nextProj.tasks) ? nextProj.tasks : [];
+    if (activeProj && activeProj.archived && !activeProj.folderDeleted) {
+      const curTask = (activeProj.tasks || []).find((t) => t.id === activeTaskId) || null;
+      if (!curTask?.archived) {
+        const nextProj = (projects || [])
+          .filter((p) => p && !p.folderDeleted && !p.archived)
+          .sort((a, b) => (typeof projectActivityTs === "function" ? projectActivityTs(b) - projectActivityTs(a) : 0))[0] || null;
+        const nextTasks = nextProj && Array.isArray(nextProj.tasks) ? nextProj.tasks : [];
         const nextTask = nextTasks
           .filter((t) => !t.archived)
           .sort((a, b) => (typeof taskActivityTs === "function" ? taskActivityTs(b) - taskActivityTs(a) : 0))[0]
           || nextTasks[0] || null;
-        if (nextTask && typeof selectTask === "function") {
+        if (nextTask && activeView === "task" && typeof selectTask === "function") {
           selectTask(nextProj.id, nextTask.id);
-        } else {
+        } else if (nextTask) {
           activeProjectId = nextProj.id;
-          activeTaskId = nextTask ? nextTask.id : "";
+          activeTaskId = nextTask.id;
+        } else {
+          resetToEmptyProjectState(nextProj);
         }
       }
     }
@@ -15112,6 +15152,7 @@
     const targetTask = canReuseEmptySource
       ? sourceTask
       : createTaskInProject(ownerProjectId);
+    if (!targetTask) return;
     targetTask.sourceDiscussionTaskId = sourceTask?.id || targetTask.id;
     targetTask.sourceDiscussionId = cardDiscId === "_default" ? "" : cardDiscId;
     targetTask.sourceDiscussionSeq = cardSeq > 0 ? cardSeq : 0;
@@ -15753,6 +15794,7 @@
       if (!discTask) {
         if (prevStaleId) taskDraftInputs.delete(prevStaleId);
         discTask = createTaskInProject(activeProjectId);
+        if (!discTask) return;
       }
       if (discTask.kind === "draft" && !discTask.liveTaskId) {
         discTask.pendingStrict = false;
@@ -15846,16 +15888,17 @@
       // If /api/tasks/<ref>/messages is not wired yet, start an isolated draft task as before.
       taskDraftInputs.delete(sentTaskId);
       if (message.value.trim() === sentText) message.value = "";
-      createTaskInProject(sentProjectId);
-      targetTask = findActiveTask();
+      const fallbackDraft = createTaskInProject(sentProjectId);
+      if (!fallbackDraft) return;
+      targetTask = fallbackDraft;
     } else if (!targetTask) {
       if (!dynamicLeadRoles().length) {
         status.textContent = "当前无已启用的主控端（Codex / Antigravity 均已禁用），请先启用主控端后再试。";
         showToast("当前无已启用的主控端", "warn");
         return;
       }
-      createTaskInProject(activeProjectId);
-      targetTask = findActiveTask();
+      targetTask = createTaskInProject(activeProjectId);
+      if (!targetTask) return;
     }
 
     const enabledLeadsForBp = dynamicLeadRoles();

@@ -1916,6 +1916,13 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             "primaryUrl": primary_url,
         }
 
+    @staticmethod
+    def _ensure_project_active(proj: dict[str, Any] | None, pid: str) -> None:
+        if not proj or proj.get("deleted"):
+            raise StoreError("project_not_found", f"项目不存在: {pid}", status=404)
+        if proj.get("archived"):
+            raise StoreError("project_archived", "项目已归档，请先在「任务管理」中恢复后再操作", status=409)
+
     def _send_json(
         self,
         payload: dict[str, Any],
@@ -2402,7 +2409,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/projects":
-            inc = q1("include_archived", "0") in ("1", "true", "yes")
+            inc = q1("include_archived", "0").strip().lower() in ("1", "true", "yes")
             raw_del = self.app.store.get_setting("deleted_draft_discussions", []) or []
             deleted_drafts = [str(x) for x in raw_del if isinstance(x, str) and x.strip()]
             self._send_json({
@@ -2416,7 +2423,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/projects/readonly-mounts":
             pid = q1("project_id")
             proj = self.app.store.get_project(pid)
-            if not proj:
+            if not proj or proj.get("deleted"):
                 raise StoreError("project_not_found", f"项目不存在: {pid}", status=404)
             self._send_json({"ok": True, "projectId": pid, "readonlyMounts": proj["readonlyMounts"]}, close=is_cli)
             return
@@ -3033,18 +3040,16 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "project": proj}, close=is_cli)
             return
 
-        if path == "/api/projects/delete":
-            proj = self.app.store.delete_project(str(body.get("project_id") or ""))
-            self._send_json({"ok": True, "project": proj}, close=is_cli)
-            return
-
-        if path == "/api/projects/archive":
-            proj = self.app.store.archive_project(str(body.get("project_id") or ""))
-            self._send_json({"ok": True, "project": proj}, close=is_cli)
-            return
-
-        if path == "/api/projects/unarchive":
-            proj = self.app.store.unarchive_project(str(body.get("project_id") or ""))
+        if path in ("/api/projects/delete", "/api/projects/archive", "/api/projects/unarchive"):
+            raw_pid = body.get("project_id")
+            if not isinstance(raw_pid, str) or not raw_pid.strip():
+                raise StoreError("invalid_project_id", "project_id 必须是非空字符串", status=400)
+            if path == "/api/projects/delete":
+                proj = self.app.store.delete_project(raw_pid)
+            elif path == "/api/projects/archive":
+                proj = self.app.store.archive_project(raw_pid)
+            else:
+                proj = self.app.store.unarchive_project(raw_pid)
             self._send_json({"ok": True, "project": proj}, close=is_cli)
             return
 
@@ -3068,8 +3073,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 raise StoreError("cli_access_denied", "仅允许持有 CLI 会话令牌派单", status=403)
             pid = str(body.get("projectId") or "proj-default").strip() or "proj-default"
             proj = self.app.store.get_project(pid)
-            if not proj:
-                raise StoreError("project_not_found", f"项目不存在: {pid}", status=404)
+            self._ensure_project_active(proj, pid)
             req_id_dispatch = str(body.get("requestId") or "").strip()
             if not body.get("dryRun") and req_id_dispatch:
                 existing_req = self.app.store.get_run_by_request_id(req_id_dispatch)
@@ -3487,8 +3491,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/drafts/propose":
             pid = str(body.get("projectId") or "proj-default").strip() or "proj-default"
             proj = self.app.store.get_project(pid)
-            if not proj:
-                raise StoreError("project_not_found", f"项目不存在: {pid}", status=404)
+            self._ensure_project_active(proj, pid)
 
             disc_ids, has_source_disc = self._extract_discussion_ids(body)
             disc_seq = self._extract_expected_discussion_seq(body, has_source_disc_id=has_source_disc)
@@ -4768,8 +4771,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
         pid = str(body.get("project_id", body.get("projectId", "proj-default")) or "proj-default").strip() or "proj-default"
         proj = self.app.store.get_project(pid)
-        if not proj:
-            raise StoreError("project_not_found", f"项目不存在: {pid}", status=404)
+        self._ensure_project_active(proj, pid)
 
         task_ref = str(
             body.get("task_ref", body.get("taskRef", body.get("task_id", body.get("taskId", "")))) or ""
@@ -5493,8 +5495,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         _, raw_pid = _pick_alias(body, "projectId", "project_id", code="invalid_project_id")
         pid = str(raw_pid or "proj-default").strip() or "proj-default"
         proj = self.app.store.get_project(pid)
-        if not proj:
-            raise StoreError("project_not_found", f"项目不存在: {pid}", status=404)
+        self._ensure_project_active(proj, pid)
 
         allowed_leads = self._allowed_leads()
         has_lead, raw_lead = _pick_alias(body, "leadRole", "lead_role", code="invalid_lead_role")

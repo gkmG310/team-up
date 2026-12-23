@@ -228,11 +228,15 @@ class ProjectArchiveHttpTests(unittest.TestCase):
         self.scheduler.stop()
         self._tmp.cleanup()
 
-    def _req(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+    def _req(self, method: str, path: str, body: dict | None = None, *, cli: bool = False) -> tuple[int, dict]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
             raw = None
-            hdrs = {"Host": f"127.0.0.1:{self.port}", "Origin": f"http://127.0.0.1:{self.port}"}
+            hdrs = {"Host": f"127.0.0.1:{self.port}"}
+            if cli:
+                hdrs["X-TeamUp-CLI-Token"] = self.app.cli_token
+            else:
+                hdrs["Origin"] = f"http://127.0.0.1:{self.port}"
             if body is not None:
                 raw = json.dumps(body).encode("utf-8")
                 hdrs["Content-Type"] = "application/json"
@@ -300,6 +304,228 @@ class ProjectArchiveHttpTests(unittest.TestCase):
         self.assertEqual(res["code"], "project_not_found")
         st, res = self._req("POST", "/api/projects/archive", {"project_id": "nonexistent"})
         self.assertEqual(st, 404, res)
+
+
+class ProjectArchiveFixP1P2StoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.db_path = self.root / "teamup.sqlite3"
+        self.store = TeamUpStore(self.db_path)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _create(self, name: str = "Proj") -> dict:
+        return self.store.create_project(name=name, workspace_path=str(self.root / name))
+
+    def test_default_project_protected(self) -> None:
+        with self.assertRaises(StoreError) as ctx:
+            self.store.archive_project("proj-default")
+        self.assertEqual((ctx.exception.status, ctx.exception.code, ctx.exception.message), (409, "cannot_archive_default_project", "默认项目不可归档"))
+        with self.assertRaises(StoreError) as ctx:
+            self.store.delete_project("proj-default")
+        self.assertEqual((ctx.exception.status, ctx.exception.code, ctx.exception.message), (409, "cannot_delete_default_project", "默认项目不可删除"))
+        default = self.store.get_project("proj-default")
+        self.assertFalse(default["archived"])
+        self.assertFalse(default["deleted"])
+
+    def test_ready_to_accept_blocks_archive_and_delete(self) -> None:
+        proj = self._create("ReadyAccept")
+        pid = proj["project_id"]
+        _insert_run(self.db_path, pid, "TASK-RTA", "ready_to_accept")
+        for fn in (self.store.archive_project, self.store.delete_project):
+            with self.assertRaises(StoreError) as ctx:
+                fn(pid)
+            self.assertEqual(ctx.exception.status, 409)
+            self.assertEqual(ctx.exception.code, "project_has_active_tasks")
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            conn.execute("DELETE FROM runs WHERE task_ref = 'TASK-RTA'")
+            conn.commit()
+        finally:
+            conn.close()
+        _insert_run(self.db_path, pid, "TASK-RTA-DEL", "ready_to_accept", deleted=1)
+        self.assertTrue(self.store.archive_project(pid)["archived"])
+        self.store.unarchive_project(pid)
+        self.assertTrue(self.store.delete_project(pid)["deleted"])
+
+    def test_archive_unarchive_idempotent_no_duplicate_events(self) -> None:
+        proj = self._create("Idem")
+        pid = proj["project_id"]
+        before_unarchive = _project_events(self.db_path, pid)
+        un1 = self.store.unarchive_project(pid)
+        un2 = self.store.unarchive_project(pid)
+        self.assertEqual(un1["updated_at"], un2["updated_at"])
+        self.assertEqual(_project_events(self.db_path, pid), before_unarchive)
+
+        arc1 = self.store.archive_project(pid)
+        ev_after_arc = _project_events(self.db_path, pid)
+        self.assertEqual(ev_after_arc.count("已归档项目文件夹"), 1)
+        arc2 = self.store.archive_project(pid)
+        self.assertEqual(arc1["updated_at"], arc2["updated_at"])
+        self.assertEqual(_project_events(self.db_path, pid), ev_after_arc)
+
+        self.store.unarchive_project(pid)
+        ev_after_un = _project_events(self.db_path, pid)
+        self.assertEqual(ev_after_un.count("已恢复项目文件夹"), 1)
+
+    def test_import_legacy_workbench_deleted_column_and_fallback(self) -> None:
+        legacy_a = self.root / "legacy_a.sqlite3"
+        conn = sqlite3.connect(str(legacy_a))
+        try:
+            conn.execute(
+                "CREATE TABLE projects (project_id TEXT PRIMARY KEY, name TEXT, workspace_path TEXT, "
+                "repo_branch TEXT, archived INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, "
+                "created_at TEXT, updated_at TEXT)"
+            )
+            now = utcnow()
+            rows = [
+                ("proj-src-deleted", "SrcDeleted", "/tmp/a", "main", 0, 1, now, now),
+                ("proj-src-archived", "SrcArchived", "/tmp/b", "main", 1, 0, now, now),
+                ("proj-src-active", "SrcActive", "/tmp/c", "main", 0, 0, now, now),
+            ]
+            conn.executemany("INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            conn.commit()
+        finally:
+            conn.close()
+
+        counts = self.store.import_legacy_workbench(legacy_a)
+        self.assertEqual(counts["projects"], 3)
+        p_del = self.store.get_project("proj-src-deleted")
+        self.assertTrue(p_del["deleted"])
+        self.assertFalse(p_del["archived"])
+        self.assertNotIn("proj-src-deleted", {p["project_id"] for p in self.store.list_projects(include_archived=True)})
+        p_arch = self.store.get_project("proj-src-archived")
+        self.assertTrue(p_arch["archived"])
+        self.assertFalse(p_arch["deleted"])
+        p_act = self.store.get_project("proj-src-active")
+        self.assertFalse(p_act["deleted"])
+        self.assertFalse(p_act["archived"])
+        # Re-import is idempotent and keeps deleted flags
+        self.store.import_legacy_workbench(legacy_a)
+        self.assertTrue(self.store.get_project("proj-src-deleted")["deleted"])
+
+        legacy_b = self.root / "legacy_b.sqlite3"
+        conn = sqlite3.connect(str(legacy_b))
+        try:
+            conn.execute(
+                "CREATE TABLE projects (project_id TEXT PRIMARY KEY, name TEXT, workspace_path TEXT, "
+                "repo_branch TEXT, archived INTEGER NOT NULL DEFAULT 0, created_at TEXT, updated_at TEXT)"
+            )
+            now = utcnow()
+            conn.executemany(
+                "INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    ("proj-old-arch", "OldArch", "/tmp/d", "main", 1, now, now),
+                    ("proj-old-act", "OldAct", "/tmp/e", "main", 0, now, now),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        self.store.import_legacy_workbench(legacy_b)
+        old_arch = self.store.get_project("proj-old-arch")
+        self.assertTrue(old_arch["archived"])
+        self.assertTrue(old_arch["deleted"])
+        self.assertNotIn("proj-old-arch", {p["project_id"] for p in self.store.list_projects(include_archived=True)})
+        self.assertFalse(self.store.get_project("proj-old-act")["deleted"])
+
+    def test_deleted_and_archived_store_write_and_run_guards(self) -> None:
+        proj = self._create("Guarded")
+        pid = proj["project_id"]
+        self.store.archive_project(pid)
+        self.store.rename_project(pid, "NewName")
+        self.store.set_project_readonly_mounts(pid, [])
+        with self.assertRaises(StoreError) as ctx:
+            self.store.create_run(project_id=pid, title="T", cards=[{"cardId": "c1", "title": "C1", "paths": ["a.py"]}])
+        self.assertEqual((ctx.exception.status, ctx.exception.code, ctx.exception.message), (409, "project_archived", "项目已归档，请先在「任务管理」中恢复后再操作"))
+
+        self.store.unarchive_project(pid)
+        _insert_run(self.db_path, pid, "TASK-MOVE-1", "cancelled")
+        self.store.archive_project(pid)
+        with self.assertRaises(StoreError) as ctx:
+            self.store.update_run_meta("TASK-MOVE-1", action="move", target_project_id=pid)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "project_archived"))
+
+        self.store.unarchive_project(pid)
+        self.store.delete_project(pid)
+        for fn in (
+            lambda: self.store.rename_project(pid, "NewName"),
+            lambda: self.store.set_project_readonly_mounts(pid, []),
+        ):
+            with self.assertRaises(StoreError) as ctx:
+                fn()
+            self.assertEqual((ctx.exception.status, ctx.exception.code), (404, "project_not_found"))
+        with self.assertRaises(StoreError) as ctx:
+            self.store.create_run(project_id=pid, title="T", cards=[{"cardId": "c1", "title": "C1", "paths": ["a.py"]}])
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (404, "project_not_found"))
+        with self.assertRaises(StoreError) as ctx:
+            self.store.update_run_meta("TASK-MOVE-1", action="move", target_project_id=pid)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (404, "project_not_found"))
+
+
+class ProjectArchiveFixP1P2HttpTests(ProjectArchiveHttpTests):
+    def test_http_default_project_and_invalid_project_id(self) -> None:
+        for path, code in (
+            ("/api/projects/archive", "cannot_archive_default_project"),
+            ("/api/projects/delete", "cannot_delete_default_project"),
+        ):
+            st, res = self._req("POST", path, {"project_id": "proj-default"})
+            self.assertEqual((st, res.get("code")), (409, code))
+
+        for path in ("/api/projects/archive", "/api/projects/unarchive", "/api/projects/delete"):
+            for bad in (None, "", "   ", 123, 0, True, [], {}, ["proj-default"]):
+                body = {} if bad is None else {"project_id": bad}
+                st, res = self._req("POST", path, body)
+                self.assertEqual((st, res.get("code")), (400, "invalid_project_id"), (path, bad, res))
+            st, res = self._req("POST", path, {"project_id": 123})
+            self.assertEqual((st, res.get("code")), (400, "invalid_project_id"))
+
+    def test_http_include_archived_case_insensitive(self) -> None:
+        _, created = self._req("POST", "/api/projects", {"name": "IncCase", "workspace_path": str(self.root / "inc_case")})
+        pid = created["project"]["project_id"]
+        self.assertEqual(self._req("POST", "/api/projects/archive", {"project_id": pid})[0], 200)
+        for q in ("1", "true", "True", "TRUE", "%20TRUE%20", "yes", "YeS"):
+            _, listed = self._req("GET", f"/api/projects?include_archived={q}")
+            self.assertIn(pid, {p["project_id"] for p in listed["projects"]}, q)
+        for q in ("0", "false", "False", "no", "off"):
+            _, listed = self._req("GET", f"/api/projects?include_archived={q}")
+            self.assertNotIn(pid, {p["project_id"] for p in listed["projects"]}, q)
+
+    def test_http_entry_guards_on_deleted_and_archived_projects(self) -> None:
+        def make_proj(name: str) -> str:
+            _, created = self._req("POST", "/api/projects", {"name": name, "workspace_path": str(self.root / name)})
+            return created["project"]["project_id"]
+
+        def check_guards(pid: str, expected_status: int, expected_code: str) -> None:
+            if expected_status == 404:
+                st, res = self._req("GET", f"/api/projects/readonly-mounts?project_id={pid}")
+                self.assertEqual((st, res.get("code")), (404, "project_not_found"), (pid, st, res))
+                st, res = self._req("POST", "/api/projects/rename", {"project_id": pid, "name": "Renamed"})
+                self.assertEqual((st, res.get("code")), (404, "project_not_found"))
+                st, res = self._req("POST", "/api/projects/readonly-mounts", {"project_id": pid, "readonlyMounts": []})
+                self.assertEqual((st, res.get("code")), (404, "project_not_found"))
+
+            st, res = self._req("POST", "/api/lead/discuss", {"projectId": pid, "prompt": "hello"})
+            self.assertEqual((st, res.get("code")), (expected_status, expected_code), ("discuss", pid, st, res))
+            st, res = self._req("POST", "/api/lead/blueprint", {"projectId": pid, "prompt": "build something"})
+            self.assertEqual((st, res.get("code")), (expected_status, expected_code), ("blueprint", pid, st, res))
+            st, res = self._req("POST", "/api/drafts/propose", {"projectId": pid, "title": "t", "scope": "s", "cards": [{"cardId": "c1", "paths": ["a.py"]}]})
+            self.assertEqual((st, res.get("code")), (expected_status, expected_code), ("propose", pid, st, res))
+            st, res = self._req("POST", "/api/cli/dispatch", {"projectId": pid, "dryRun": True, "title": "t", "cards": [{"cardId": "c1", "paths": ["a.py"]}]}, cli=True)
+            self.assertEqual((st, res.get("code")), (expected_status, expected_code), ("dispatch dryRun", pid, st, res))
+
+        archived_pid = make_proj("HttpArchived")
+        self.assertEqual(self._req("POST", "/api/projects/archive", {"project_id": archived_pid})[0], 200)
+        check_guards(archived_pid, 409, "project_archived")
+        # Archived project remains readable for readonly-mounts metadata
+        st, res = self._req("GET", f"/api/projects/readonly-mounts?project_id={archived_pid}")
+        self.assertEqual(st, 200)
+
+        deleted_pid = make_proj("HttpDeleted")
+        self.assertEqual(self._req("POST", "/api/projects/delete", {"project_id": deleted_pid})[0], 200)
+        check_guards(deleted_pid, 404, "project_not_found")
 
 
 if __name__ == "__main__":

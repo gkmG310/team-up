@@ -520,10 +520,6 @@ class TeamUpStore(StoreTelemetryMixin):
                     conn.execute("ALTER TABLE dispatches ADD COLUMN pgid INTEGER")
                 if "proc_meta_json" not in dispatch_cols:
                     conn.execute("ALTER TABLE dispatches ADD COLUMN proc_meta_json TEXT")
-                proj_cols = {r[1] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
-                if "deleted" not in proj_cols:
-                    conn.execute("ALTER TABLE projects ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
-                    conn.execute("UPDATE projects SET deleted = 1 WHERE archived = 1")
                 # Ensure default settings exist
                 defaults = {
                     "approval_policy": "auto",
@@ -534,6 +530,10 @@ class TeamUpStore(StoreTelemetryMixin):
                 }
                 now = utcnow()
                 conn.execute("BEGIN IMMEDIATE")
+                proj_cols = {r[1] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
+                if "deleted" not in proj_cols:
+                    conn.execute("ALTER TABLE projects ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+                    conn.execute("UPDATE projects SET deleted = 1 WHERE archived = 1")
                 for k, v in defaults.items():
                     conn.execute(
                         "INSERT OR IGNORE INTO settings(key, value_json, updated_at) VALUES (?, ?, ?)",
@@ -1352,7 +1352,7 @@ class TeamUpStore(StoreTelemetryMixin):
             raise StoreError("project_name_required", "项目名称不能为空")
         with self._tx() as (conn, pending):
             row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
-            if not row:
+            if not row or row["deleted"]:
                 raise StoreError("project_not_found", "项目不存在", status=404)
             conn.execute(
                 "UPDATE projects SET name = ?, updated_at = ? WHERE project_id = ?",
@@ -1362,12 +1362,16 @@ class TeamUpStore(StoreTelemetryMixin):
             return self._project_dict(conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone())
 
     def archive_project(self, project_id: str) -> dict[str, Any]:
+        if project_id == "proj-default":
+            raise StoreError("cannot_archive_default_project", "默认项目不可归档", status=409)
         with self._tx() as (conn, pending):
             row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
             if not row or row["deleted"]:
                 raise StoreError("project_not_found", "项目不存在", status=404)
+            if row["archived"]:
+                return self._project_dict(row)
             active = conn.execute(
-                "SELECT task_ref FROM runs WHERE project_id = ? AND status IN ('pending_approval','running') AND deleted = 0",
+                "SELECT task_ref FROM runs WHERE project_id = ? AND status IN ('pending_approval', 'running', 'ready_to_accept') AND deleted = 0",
                 (project_id,),
             ).fetchone()
             if active:
@@ -1388,6 +1392,8 @@ class TeamUpStore(StoreTelemetryMixin):
             row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
             if not row or row["deleted"]:
                 raise StoreError("project_not_found", "项目不存在", status=404)
+            if not row["archived"]:
+                return self._project_dict(row)
             conn.execute(
                 "UPDATE projects SET archived = 0, updated_at = ? WHERE project_id = ?",
                 (utcnow(), project_id),
@@ -1396,12 +1402,14 @@ class TeamUpStore(StoreTelemetryMixin):
             return self._project_dict(conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone())
 
     def delete_project(self, project_id: str) -> dict[str, Any]:
+        if project_id == "proj-default":
+            raise StoreError("cannot_delete_default_project", "默认项目不可删除", status=409)
         with self._tx() as (conn, pending):
             row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
-            if not row:
+            if not row or row["deleted"]:
                 raise StoreError("project_not_found", "项目不存在", status=404)
             active = conn.execute(
-                "SELECT task_ref FROM runs WHERE project_id = ? AND status IN ('pending_approval','running') AND deleted = 0",
+                "SELECT task_ref FROM runs WHERE project_id = ? AND status IN ('pending_approval', 'running', 'ready_to_accept') AND deleted = 0",
                 (project_id,),
             ).fetchone()
             if active:
@@ -1416,8 +1424,8 @@ class TeamUpStore(StoreTelemetryMixin):
     def set_project_readonly_mounts(self, project_id: str, mounts: list[dict[str, str]]) -> list[dict[str, str]]:
         cleaned = self._normalize_mounts(mounts)
         with self._tx() as (conn, pending):
-            row = conn.execute("SELECT project_id FROM projects WHERE project_id = ?", (project_id,)).fetchone()
-            if not row:
+            row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+            if not row or row["deleted"]:
                 raise StoreError("project_not_found", "项目不存在", status=404)
             conn.execute(
                 "UPDATE projects SET readonly_mounts_json = ?, updated_at = ? WHERE project_id = ?",
@@ -1863,9 +1871,11 @@ class TeamUpStore(StoreTelemetryMixin):
         initial_status = "pending_approval" if policy == "strict" else "running"
 
         with self._tx() as (conn, pending):
-            proj = conn.execute("SELECT * FROM projects WHERE project_id = ? AND archived = 0", (project_id,)).fetchone()
-            if not proj:
+            proj = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+            if not proj or proj["deleted"]:
                 raise StoreError("project_not_found", f"项目不存在: {project_id}", status=404)
+            if proj["archived"]:
+                raise StoreError("project_archived", "项目已归档，请先在「任务管理」中恢复后再操作", status=409)
 
             # Idempotent replay on identical request_id (scoped to same project & blueprint version)
             existing = conn.execute(
@@ -5197,9 +5207,11 @@ class TeamUpStore(StoreTelemetryMixin):
                 elif action == "move":
                     if row["status"] in ("pending_approval", "running", "ready_to_accept"):
                         raise StoreError("cannot_move_active_task", "进行中或待验收合入的任务不能移动项目", status=409)
-                    proj = conn.execute("SELECT project_id FROM projects WHERE project_id = ? AND archived = 0", (target_project_id,)).fetchone()
-                    if not proj:
+                    proj = conn.execute("SELECT * FROM projects WHERE project_id = ?", (target_project_id,)).fetchone()
+                    if not proj or proj["deleted"]:
                         raise StoreError("project_not_found", "目标项目不存在", status=404)
+                    if proj["archived"]:
+                        raise StoreError("project_archived", "项目已归档，请先在「任务管理」中恢复后再操作", status=409)
                     if target_project_id != row["project_id"]:
                         conn.execute(
                             "UPDATE runs SET project_id = ?, review_result_json = NULL, updated_at = ? WHERE run_id = ?",
@@ -7300,9 +7312,10 @@ class TeamUpStore(StoreTelemetryMixin):
                 existing = conn.execute("SELECT project_id, readonly_mounts_json FROM projects WHERE project_id = ?", (pid,)).fetchone()
                 created_at = str(pr["created_at"] or now)
                 if not existing:
+                    deleted_val = (1 if pr["deleted"] else 0) if "deleted" in pr.keys() else (1 if pr["archived"] else 0)
                     conn.execute(
-                        "INSERT INTO projects(project_id, name, workspace_path, repo_branch, readonly_mounts_json, archived, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO projects(project_id, name, workspace_path, repo_branch, readonly_mounts_json, archived, deleted, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             pid,
                             str(pr["name"] or pid),
@@ -7310,6 +7323,7 @@ class TeamUpStore(StoreTelemetryMixin):
                             str(pr["repo_branch"] or "main") or "main",
                             _json_dumps(mounts),
                             1 if pr["archived"] else 0,
+                            deleted_val,
                             created_at,
                             created_at,
                         ),
