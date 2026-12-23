@@ -534,8 +534,26 @@ def run_daemon(
         bind_host = _resolve_bind_host(data_root, sandbox_mode)
         app.bind_host = bind_host
         httpd = TeamUpHTTPServer((bind_host, int(port)), app)
+        feishu_shutting_down = threading.Event()
         if feishu_bot is not None and feishu_bot.config.enabled:
-            feishu_bot.start()
+            def _start_feishu_async() -> None:
+                if feishu_shutting_down.is_set():
+                    return
+                try:
+                    feishu_bot.start()
+                except Exception:
+                    pass
+                if feishu_shutting_down.is_set():
+                    try:
+                        feishu_bot.stop()
+                    except Exception:
+                        pass
+
+            threading.Thread(
+                target=_start_feishu_async,
+                name="teamupd-feishu-start",
+                daemon=True,
+            ).start()
 
         if not skip_session_publish:
             _publish_cli_session_and_shim(repo_root=repo_root, port=port, cli_token=cli_token, data_root=data_root)
@@ -583,6 +601,10 @@ def run_daemon(
         if app is not None:
             app.kimi_renewal.stop()
             if getattr(app, "feishu_bot", None) is not None:
+                try:
+                    feishu_shutting_down.set()
+                except NameError:
+                    pass
                 try:
                     app.feishu_bot.stop()
                 except Exception:
