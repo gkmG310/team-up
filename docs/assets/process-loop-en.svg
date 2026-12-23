@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 456" width="1200" height="456" role="img" aria-label="Team Up 5-Stage Process Management Loop">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f8faff"/>
+      <stop offset="52%" stop-color="#f5f7fe"/>
+      <stop offset="100%" stop-color="#f6f9ff"/>
+    </linearGradient>
+    <radialGradient id="auroraCyan" cx="18%" cy="14%" r="48%">
+      <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#06b6d4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="auroraPurple" cx="84%" cy="18%" r="50%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="heroCardGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#eef2ff" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="geminiGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4f46e5"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+    <linearGradient id="kimiGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#4338ca"/>
+    </linearGradient>
+    <linearGradient id="stageLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="50%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+  <rect x="0.5" y="0.5" width="1199" height="455" rx="24" fill="url(#bgGrad)" stroke="#dbe4f3" stroke-width="1"/>
+  <rect x="1" y="1" width="1198" height="454" rx="23" fill="url(#auroraCyan)"/>
+  <rect x="1" y="1" width="1198" height="454" rx="23" fill="url(#auroraPurple)"/>
+<rect x="36" y="26" width="206" height="28" rx="14.0" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/><text x="139.0" y="44.32" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#047857" text-anchor="middle">AUTONOMOUS PROCESS LOOP</text>
+<text x="36" y="82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="23" font-weight="700" fill="#0f172a" text-anchor="start">Complexity in the Engine, Clarity for Humans: 5-Stage Autonomous Delivery</text>
+<text x="36" y="107" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13" font-weight="400" fill="#475569" text-anchor="start">Turbo by default: healthy runs advance automatically and only alert you on blockers or conflicts</text>
+<line x1="120" y1="226" x2="1080" y2="226" stroke="url(#stageLine)" stroke-width="3" stroke-linecap="round" opacity="0.45"/>
+<g filter="url(#cardShadow)">
+<rect x="36" y="134" width="212" height="238" rx="16" fill="#ffffff" fill-opacity="0.96" stroke="#e2e8f0" stroke-width="1.2"/>
+</g>
+<rect x="52" y="150" width="34" height="24" rx="8" fill="#f0f9ff" stroke="#0284c7" stroke-opacity="0.35" stroke-width="1"/>
+<text x="69" y="166" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12" font-weight="700" fill="#0284c7" text-anchor="middle">01</text>
+<text x="96" y="167" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#0f172a" text-anchor="start">Plan &amp; Route</text>
+<text x="96" y="182" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="500" fill="#94a3b8" text-anchor="start">Intake</text>
+<line x1="52" y1="196" x2="232" y2="196" stroke="#f1f5f9" stroke-width="1"/>
+<circle cx="58" cy="220" r="2.8" fill="#0284c7"/>
+<text x="68" y="224" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">L0/L1/L2 auto routing</text>
+<circle cx="58" cy="254" r="2.8" fill="#0284c7"/>
+<text x="68" y="258" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Natural discuss &amp; bake-off</text>
+<circle cx="58" cy="288" r="2.8" fill="#0284c7"/>
+<text x="68" y="292" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Scope &amp; image preflight</text>
+<circle cx="58" cy="322" r="2.8" fill="#0284c7"/>
+<text x="68" y="326" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Folder archive &amp; restore</text>
+<path d="M252 226 L261 226 M257 222 L261 226 L257 230" stroke="#6366f1" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<g filter="url(#cardShadow)">
+<rect x="265" y="134" width="212" height="238" rx="16" fill="#ffffff" fill-opacity="0.96" stroke="#e2e8f0" stroke-width="1.2"/>
+</g>
+<rect x="281" y="150" width="34" height="24" rx="8" fill="#eef2ff" stroke="#4f46e5" stroke-opacity="0.35" stroke-width="1"/>
+<text x="298" y="166" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12" font-weight="700" fill="#4f46e5" text-anchor="middle">02</text>
+<text x="325" y="167" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#0f172a" text-anchor="start">Isolated DAG</text>
+<text x="325" y="182" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="500" fill="#94a3b8" text-anchor="start">Parallel</text>
+<line x1="281" y1="196" x2="461" y2="196" stroke="#f1f5f9" stroke-width="1"/>
+<circle cx="287" cy="220" r="2.8" fill="#4f46e5"/>
+<text x="297" y="224" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Dedicated Git worktree</text>
+<circle cx="287" cy="254" r="2.8" fill="#4f46e5"/>
+<text x="297" y="258" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">4 per role · 12 global</text>
+<circle cx="287" cy="288" r="2.8" fill="#4f46e5"/>
+<text x="297" y="292" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">exclusive_paths write lock</text>
+<circle cx="287" cy="322" r="2.8" fill="#4f46e5"/>
+<text x="297" y="326" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Activity-aware soft cap</text>
+<path d="M481 226 L490 226 M486 222 L490 226 L486 230" stroke="#6366f1" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<g filter="url(#cardShadow)">
+<rect x="494" y="134" width="212" height="238" rx="16" fill="#ffffff" fill-opacity="0.96" stroke="#e2e8f0" stroke-width="1.2"/>
+</g>
+<rect x="510" y="150" width="34" height="24" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-opacity="0.35" stroke-width="1"/>
+<text x="527" y="166" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12" font-weight="700" fill="#7c3aed" text-anchor="middle">03</text>
+<text x="554" y="167" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#0f172a" text-anchor="start">Gate &amp; Funnel</text>
+<text x="554" y="182" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="500" fill="#94a3b8" text-anchor="start">Self-Heal</text>
+<line x1="510" y1="196" x2="690" y2="196" stroke="#f1f5f9" stroke-width="1"/>
+<circle cx="516" cy="220" r="2.8" fill="#7c3aed"/>
+<text x="526" y="224" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Native pytest / tsc gates</text>
+<circle cx="516" cy="254" r="2.8" fill="#7c3aed"/>
+<text x="526" y="258" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">S1 warm-session self-fix</text>
+<circle cx="516" cy="288" r="2.8" fill="#7c3aed"/>
+<text x="526" y="292" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">S2 strong read-only advisor</text>
+<circle cx="516" cy="322" r="2.8" fill="#7c3aed"/>
+<text x="526" y="326" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">S3 benign LF/OOS cleanup</text>
+<path d="M710 226 L719 226 M715 222 L719 226 L715 230" stroke="#6366f1" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<g filter="url(#cardShadow)">
+<rect x="723" y="134" width="212" height="238" rx="16" fill="#ffffff" fill-opacity="0.96" stroke="#e2e8f0" stroke-width="1.2"/>
+</g>
+<rect x="739" y="150" width="34" height="24" rx="8" fill="#fffbeb" stroke="#d97706" stroke-opacity="0.35" stroke-width="1"/>
+<text x="756" y="166" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12" font-weight="700" fill="#d97706" text-anchor="middle">04</text>
+<text x="783" y="167" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#0f172a" text-anchor="start">Review Board</text>
+<text x="783" y="182" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="500" fill="#94a3b8" text-anchor="start">Adversarial</text>
+<line x1="739" y1="196" x2="919" y2="196" stroke="#f1f5f9" stroke-width="1"/>
+<circle cx="745" cy="220" r="2.8" fill="#d97706"/>
+<text x="755" y="224" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Codex: correctness/races</text>
+<circle cx="745" cy="254" r="2.8" fill="#d97706"/>
+<text x="755" y="258" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">AGY: security/regression</text>
+<circle cx="745" cy="288" r="2.8" fill="#d97706"/>
+<text x="755" y="292" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Auto-gate large Turbo PRs</text>
+<circle cx="745" cy="322" r="2.8" fill="#d97706"/>
+<text x="755" y="326" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Fail-closed on blockers</text>
+<path d="M939 226 L948 226 M944 222 L948 226 L944 230" stroke="#6366f1" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<g filter="url(#cardShadow)">
+<rect x="952" y="134" width="212" height="238" rx="16" fill="#ffffff" fill-opacity="0.96" stroke="#e2e8f0" stroke-width="1.2"/>
+</g>
+<rect x="968" y="150" width="34" height="24" rx="8" fill="#ecfdf5" stroke="#059669" stroke-opacity="0.35" stroke-width="1"/>
+<text x="985" y="166" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12" font-weight="700" fill="#059669" text-anchor="middle">05</text>
+<text x="1012" y="167" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#0f172a" text-anchor="start">Merge &amp; Notify</text>
+<text x="1012" y="182" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="500" fill="#94a3b8" text-anchor="start">Ship</text>
+<line x1="968" y1="196" x2="1148" y2="196" stroke="#f1f5f9" stroke-width="1"/>
+<circle cx="974" cy="220" r="2.8" fill="#059669"/>
+<text x="984" y="224" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Atomic merge + chord cue</text>
+<circle cx="974" cy="254" r="2.8" fill="#059669"/>
+<text x="984" y="258" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Human Feishu task cards</text>
+<circle cx="974" cy="288" r="2.8" fill="#059669"/>
+<text x="984" y="292" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Graceful drain &amp; rollback</text>
+<circle cx="974" cy="322" r="2.8" fill="#059669"/>
+<text x="984" y="326" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#334155" text-anchor="start">Keep-awake + wake grace</text>
+<rect x="36" y="390" width="1128" height="44" rx="12" fill="#ffffff" fill-opacity="0.9" stroke="#e2e8f0" stroke-width="1"/>
+<text x="56" y="416" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#334155" text-anchor="start">Multi-Artifact Acceptance:</text>
+<rect x="238" y="400" width="149" height="24" rx="12.0" fill="#eef2ff"/><text x="312.5" y="415.96" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="600" fill="#4338ca" text-anchor="middle">code · Git Merge</text>
+<rect x="397" y="400" width="149" height="24" rx="12.0" fill="#ecfeff"/><text x="471.5" y="415.96" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="600" fill="#0e7490" text-anchor="middle">consult · Advice</text>
+<rect x="556" y="400" width="149" height="24" rx="12.0" fill="#ecfdf5"/><text x="630.5" y="415.96" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="600" fill="#047857" text-anchor="middle">research · Cited</text>
+<rect x="715" y="400" width="142" height="24" rx="12.0" fill="#fffbeb"/><text x="786.0" y="415.96" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="600" fill="#b45309" text-anchor="middle">file · Docs</text>
+<rect x="867" y="400" width="210" height="24" rx="12.0" fill="#f5f3ff"/><text x="972.0" y="415.96" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="600" fill="#6d28d9" text-anchor="middle">controlled_op · Readback</text>
+</svg>
