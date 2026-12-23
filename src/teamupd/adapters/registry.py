@@ -10,6 +10,7 @@ import threading
 from typing import Any
 
 from .. import BUILTIN_PULL_ROLES
+from .acp import AcpCliAdapter
 from .antigravity import AntigravityAdapter
 from .base import CliAdapter, HostCliInfo, is_valid_role_id, sanitize_user_extra
 from .claude_code import ClaudeCodeAdapter
@@ -280,13 +281,43 @@ class AdapterRegistry:
                 if not is_valid_role_id(role):
                     warnings.append(f"忽略非法主机角色名: {raw_role}")
                     continue
+                protocol_val = str(entry.get("protocol") or "").strip().lower()
                 env_exe = _env_exe_override(role)
                 exe_val = env_exe or str(entry.get("exe") or "").strip()
                 args_val = entry.get("args")
+                enabled = (role not in disabled_env) and (entry.get("enabled") is not False)
+                if protocol_val == "acp":
+                    if not exe_val:
+                        warnings.append(f"ACP 主机 {role} 缺少 exe，已跳过")
+                        continue
+                    if args_val is not None and (
+                        not isinstance(args_val, list) or not all(isinstance(a, str) for a in args_val)
+                    ):
+                        warnings.append(f"ACP 主机 {role} 的 args 必须为字符串数组，已跳过")
+                        continue
+                    extra_ov = sanitize_user_extra(entry.get("extra")) if isinstance(entry.get("extra"), dict) else None
+                    try:
+                        adapters[role] = AcpCliAdapter(
+                            role,
+                            exe=exe_val,
+                            args=args_val if isinstance(args_val, list) and args_val else None,
+                            label=str(entry.get("label") or role),
+                            badge=str(entry.get("badge") or role[:2]),
+                            enabled=enabled,
+                            env=entry.get("env") if isinstance(entry.get("env"), dict) else None,
+                            priority_rank=int(entry.get("priorityRank")) if isinstance(entry.get("priorityRank"), int) and not isinstance(entry.get("priorityRank"), bool) else 60,
+                            default_model=str(entry.get("defaultModel") or ""),
+                            default_effort=str(entry.get("defaultEffort") or ""),
+                            supported_models=tuple(m.strip() for m in (entry.get("supportedModels") or []) if isinstance(m, str) and m.strip()) if isinstance(entry.get("supportedModels"), list) else (),
+                            supported_efforts=tuple(e.strip() for e in (entry.get("supportedEfforts") or []) if isinstance(e, str) and e.strip()) if isinstance(entry.get("supportedEfforts"), list) else (),
+                            extra=extra_ov,
+                        )
+                    except ValueError as exc:
+                        warnings.append(f"ACP 主机 {role} 配置无效（{exc}），已跳过")
+                    continue
                 if not exe_val or not isinstance(args_val, list) or not args_val:
                     warnings.append(f"自定义主机 {role} 缺少 exe 或 args 数组，已跳过")
                     continue
-                enabled = (role not in disabled_env) and (entry.get("enabled") is not False)
                 try:
                     adapters[role] = DeclarativeCliAdapter(
                         role,
