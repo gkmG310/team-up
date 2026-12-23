@@ -152,7 +152,7 @@ def _git_exe() -> str:
 def _run_git(cwd: Path, *args: str, check: bool = True, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C.UTF-8"}
     proc = subprocess.run(
-        [_git_exe(), "-c", f"core.hooksPath={os.devnull}", *args],
+        [_git_exe(), "-c", f"core.hooksPath={os.devnull}", "-c", "core.autocrlf=false", "-c", "core.eol=lf", *args],
         cwd=str(cwd),
         env=env,
         capture_output=True,
@@ -170,7 +170,7 @@ def _run_git(cwd: Path, *args: str, check: bool = True, timeout: float = 60.0) -
 def _run_git_bytes(cwd: Path, *args: str, check: bool = True, timeout: float = 60.0) -> subprocess.CompletedProcess[bytes]:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C.UTF-8"}
     proc = subprocess.run(
-        [_git_exe(), "-c", f"core.hooksPath={os.devnull}", *args],
+        [_git_exe(), "-c", f"core.hooksPath={os.devnull}", "-c", "core.autocrlf=false", "-c", "core.eol=lf", *args],
         cwd=str(cwd),
         env=env,
         capture_output=True,
@@ -928,7 +928,18 @@ class LocalWorktreeRuntime:
         add_attempted = False
         try:
             add_attempted = True
-            _run_git(repo_path, "worktree", "add", "-f", "-B", branch_name, str(worktree_dir), base_commit)
+            hooks_dir = str((repo_path / ".git" / "hooks").resolve())
+            gcd_proc = _run_git(repo_path, "rev-parse", "--git-common-dir", check=False, timeout=5.0)
+            if gcd_proc.returncode == 0 and (gcd_proc.stdout or "").strip():
+                common_dir = Path(gcd_proc.stdout.strip())
+                if not common_dir.is_absolute():
+                    common_dir = (repo_path / common_dir).resolve()
+                hooks_dir = str(common_dir / "hooks")
+            _run_git(
+                repo_path,
+                "-c", f"core.hooksPath={hooks_dir}",
+                "worktree", "add", "-f", "-B", branch_name, str(worktree_dir), base_commit,
+            )
             effective_base = base_commit
             # Inherit upstream DAG dependency commits cleanly so downstream cards see upstream changes
             if upstream_commits:
@@ -1606,6 +1617,63 @@ class LocalWorktreeRuntime:
             isolated=isolated,
             **kwargs,
         )
+
+    def cleanup_benign_out_of_scope(
+        self,
+        handle: WorktreeHandle,
+        exclusive_paths: list[str],
+        *,
+        pre_verify_changed: set[str] | frozenset[str] | None = None,
+    ) -> list[str]:
+        """Restore line-ending-only drift and verify-stage side effects outside exclusive_paths."""
+        cleaned: list[str] = []
+        wt = Path(handle.worktree_dir)
+        eff_base = handle.effective_base or handle.base_commit
+        try:
+            changed = self._collect_worktree_changes(handle)
+        except Exception:
+            return cleaned
+
+        for raw_rel in changed:
+            rel = _strip_dot_slash(str(raw_rel or "").replace("\\", "/"))
+            low_rel = rel.casefold()
+            if not rel or _path_within_allowed(rel, exclusive_paths):
+                continue
+            if low_rel == ".git" or low_rel.startswith(".git/"):
+                continue
+            if _has_link_or_reparse_in_tree(wt, rel):
+                continue
+
+            is_verify_side_effect = pre_verify_changed is not None and rel not in pre_verify_changed
+            stage = "verify" if is_verify_side_effect else "worker"
+            det = classify_out_of_scope_path(wt, eff_base, rel, is_symlink=False, stage=stage)
+            change_kind = det.get("changeKind")
+            if change_kind == "symlink":
+                continue
+
+            if change_kind == "line_ending_only" and eff_base:
+                proc = _run_git(wt, "checkout", eff_base, "--", rel, check=False)
+                if proc.returncode == 0:
+                    cleaned.append(rel)
+                continue
+
+            if not is_verify_side_effect or not eff_base:
+                continue
+            if change_kind == "untracked":
+                fp = wt / rel
+                try:
+                    if _is_link_or_reparse_path(fp) or _has_link_or_reparse_in_tree(wt, rel):
+                        continue
+                    if stat.S_ISREG(fp.lstat().st_mode):
+                        fp.unlink()
+                        cleaned.append(rel)
+                except OSError:
+                    continue
+            else:
+                proc = _run_git(wt, "checkout", eff_base, "--", rel, check=False)
+                if proc.returncode == 0:
+                    cleaned.append(rel)
+        return cleaned
 
     def commit_scoped_changes(
         self,

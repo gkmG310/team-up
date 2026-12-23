@@ -3368,6 +3368,12 @@ class DispatchScheduler:
             if bind_isolated and (not verified_commit or not last_verify or not last_verify.ok):
                 self._finish_dispatch(dispatch_id, passed=False, reason_code="isolated_verify_unavailable")
                 return
+            cleanup_oos_fn = getattr(self.runtime, "cleanup_benign_out_of_scope", None)
+            if callable(cleanup_oos_fn):
+                try:
+                    cleanup_oos_fn(handle, job["paths"], pre_verify_changed=pre_verify_changed)
+                except Exception:
+                    pass
             commit_kwargs: dict[str, Any] = dict(verified_commit)
             if pre_verify_changed is not None:
                 try:
