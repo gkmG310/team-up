@@ -2033,7 +2033,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 if not write_chunk('event: workbench_sync\ndata: {"kind":"workbench_sync","ephemeral":true}\n\n'):
                     return
             elif new_seq <= cursor:
-                if not write_chunk(": keepalive\n\n"):
+                if not write_chunk("event: keepalive\ndata: {}\n\n"):
                     return
 
     # ── GET routing ────────────────────────────────────────────────────────────

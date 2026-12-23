@@ -16254,7 +16254,7 @@
       lastEventSeq = ev.seq;
     }
     if (ev.kind === "workbench_sync") {
-      void syncWorkbench();
+      scheduleSyncWorkbench();
       return;
     }
     if (ev.kind === "approval_decided") {
@@ -16479,6 +16479,63 @@
     if (eventReconnectTimer) { window.clearTimeout(eventReconnectTimer); eventReconnectTimer = null; }
   }
 
+  const SSE_RECOVERY_BACKOFF_MS = [3000, 6000, 12000, 20000];
+  let sseRecoveryBackoffIndex = 0;
+  let lastSseActivityAt = Date.now();
+  let sseConnectStartedAt = 0;
+  let sseOpenedAt = 0;
+  let sseFastReconnectUsed = false;
+  let workbenchSyncDebounceTimer = null;
+  let sseWatchdogTimer = null;
+
+  function noteSseActivity() {
+    lastSseActivityAt = Date.now();
+  }
+
+  function nextSseRecoveryBackoffMs() {
+    const delay = SSE_RECOVERY_BACKOFF_MS[Math.min(sseRecoveryBackoffIndex, SSE_RECOVERY_BACKOFF_MS.length - 1)];
+    sseRecoveryBackoffIndex = Math.min(sseRecoveryBackoffIndex + 1, SSE_RECOVERY_BACKOFF_MS.length - 1);
+    return delay;
+  }
+
+  function scheduleSyncWorkbench() {
+    if (workbenchSyncDebounceTimer) window.clearTimeout(workbenchSyncDebounceTimer);
+    workbenchSyncDebounceTimer = window.setTimeout(() => {
+      workbenchSyncDebounceTimer = null;
+      if (remoteSessionActive && !remoteSessionAuthenticated) return;
+      void syncWorkbench();
+    }, 250);
+  }
+
+  function handleSseForegroundResume() {
+    if (remoteSessionActive && !remoteSessionAuthenticated) return;
+    const idleTooLong = Date.now() - lastSseActivityAt > 35000;
+    if (eventsMode !== "sse" || !isEventStreamAlive() || idleTooLong) {
+      connectEventStream();
+      scheduleSyncWorkbench();
+    }
+  }
+
+  if (typeof window.setInterval === "function") {
+    sseWatchdogTimer = window.setInterval(() => {
+      if (remoteSessionActive && !remoteSessionAuthenticated) return;
+      if (eventsMode === "sse" && !document.hidden && Date.now() - lastSseActivityAt > 45000) {
+        connectEventStream();
+      }
+    }, 15000);
+  }
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
+      handleSseForegroundResume();
+    });
+  }
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("online", () => {
+      handleSseForegroundResume();
+    });
+  }
+
   function deliverSseEvent(ev) {
     handleLiveChatEvent(ev, { advanceCursor: true });
   }
@@ -16557,11 +16614,8 @@
           return { ok: false, incompletePagination: false, reachedCursor: historyCursor };
         }
         if (res.unavailable && !res.networkError) {
-          eventsMode = "disabled";
-          eventStreamGen += 1;
-          stopEventTimers();
-          renderConnectionBanner();
-          return { ok: false, incompletePagination: false, reachedCursor: historyCursor };
+          fetchFailed = true;
+          break;
         }
         if (!res.ok || !res.data) {
           fetchFailed = true;
@@ -16659,6 +16713,7 @@
       return { ok: false, incompletePagination: false, reachedCursor: historyCursor };
     }
     const completedCleanly = !fetchFailed && !incompletePagination;
+    if (completedCleanly) sseRecoveryBackoffIndex = 0;
     if (opts?.isOverflowRecovery === true && completedCleanly) {
       sseOverflowResyncInFlight = false;
     }
@@ -16669,21 +16724,30 @@
       return { ok: false, incompletePagination: false, reachedCursor: historyCursor };
     }
     if (eventsMode === "polling") {
+      const retryDelay = incompletePagination ? 50 : (fetchFailed ? nextSseRecoveryBackoffMs() : 3000);
       eventPollTimer = window.setTimeout(
         () => void pollEventsOnce(
           pollGen,
           incompletePagination ? { startCursor: historyCursor, commitWatermarkOnComplete } : {}
         ),
-        incompletePagination ? 50 : 3000
+        retryDelay
       );
-    } else if ((incompletePagination || (commitWatermarkOnComplete && fetchFailed)) && eventsMode !== "disabled") {
+    } else if ((incompletePagination || fetchFailed) && eventsMode !== "disabled") {
+      const retryDelay = incompletePagination ? 50 : nextSseRecoveryBackoffMs();
       eventPollTimer = window.setTimeout(
-        () => void pollEventsOnce(pollGen, {
-          startCursor: historyCursor,
-          commitWatermarkOnComplete,
-          isOverflowRecovery: opts?.isOverflowRecovery === true,
-        }),
-        incompletePagination ? 50 : 1000
+        () => {
+          if ((remoteSessionActive && !remoteSessionAuthenticated) || pollGen !== eventStreamGen) return;
+          if (fetchFailed && !incompletePagination && !isEventStreamAlive() && typeof window.EventSource === "function") {
+            connectEventStream();
+          } else {
+            void pollEventsOnce(pollGen, {
+              startCursor: historyCursor,
+              commitWatermarkOnComplete,
+              isOverflowRecovery: opts?.isOverflowRecovery === true,
+            });
+          }
+        },
+        retryDelay
       );
     }
     return { ok: !fetchFailed, incompletePagination, reachedCursor: historyCursor };
@@ -16716,6 +16780,9 @@
       eventSource = null;
     }
     stopEventTimers();
+    sseConnectStartedAt = Date.now();
+    sseOpenedAt = 0;
+    noteSseActivity();
     if (typeof sseGate !== "undefined" && sseGate && typeof sseGate.beginSync === "function") {
       sseGate.beginSync();
     }
@@ -16726,6 +16793,10 @@
       es.onopen = () => {
         if (eventSource !== es) return;
         eventsMode = "sse";
+        sseOpenedAt = Date.now();
+        sseFastReconnectUsed = false;
+        sseRecoveryBackoffIndex = 0;
+        noteSseActivity();
         if (eventReconnectTimer) { window.clearTimeout(eventReconnectTimer); eventReconnectTimer = null; }
         if (!(typeof sseGate !== "undefined" && sseGate && sseGate.syncing) && eventPollTimer) {
           window.clearTimeout(eventPollTimer);
@@ -16734,6 +16805,7 @@
         renderConnectionBanner();
       };
       const onPayload = (msgEvent) => {
+        noteSseActivity();
         try {
           const parsed = JSON.parse(msgEvent.data);
           const deliver = (ev) => handleLiveChatEvent(ev, { advanceCursor: true });
@@ -16745,13 +16817,18 @@
         } catch (_) {}
       };
       es.onmessage = onPayload;
+      es.addEventListener("keepalive", () => {
+        noteSseActivity();
+      });
       es.addEventListener("server_epoch", (msgEvent) => {
+        noteSseActivity();
         try {
           const parsed = JSON.parse(msgEvent.data);
           if (parsed?.serverEpoch) syncServerEpoch(parsed.serverEpoch);
         } catch (_) {}
       });
       es.addEventListener("discussion_states", (msgEvent) => {
+        noteSseActivity();
         try { applyDiscussionSnapshots(JSON.parse(msgEvent.data)); } catch (_) {}
       });
       for (const kind of sseEventKinds) {
@@ -16759,8 +16836,21 @@
       }
       void pollEventsOnce(syncGen, { startCursor: lastEventSeq, commitWatermarkOnComplete: true }).catch(() => {});
       es.onerror = () => {
+        if (eventSource !== es) return;
         try { es.close(); } catch {}
-        if (eventSource === es) eventSource = null;
+        eventSource = null;
+        const connectedSince = sseOpenedAt || sseConnectStartedAt;
+        if (!sseFastReconnectUsed && connectedSince > 0 && Date.now() - connectedSince > 240000) {
+          sseFastReconnectUsed = true;
+          if (eventReconnectTimer) { window.clearTimeout(eventReconnectTimer); eventReconnectTimer = null; }
+          eventReconnectTimer = window.setTimeout(() => {
+            eventReconnectTimer = null;
+            if (remoteSessionActive && !remoteSessionAuthenticated) return;
+            connectEventStream();
+          }, 500);
+          renderConnectionBanner();
+          return;
+        }
         startPollingFallback();
       };
     } catch (_) {
@@ -16798,6 +16888,22 @@
       if (remoteSessionActive && !remoteSessionAuthenticated) {
         snapshotPollTimer = null;
         return;
+      }
+      if (typeof findActiveTask === "function" && typeof loadTaskMessages === "function") {
+        const activeTaskForSync = findActiveTask();
+        if (activeTaskForSync) {
+          const primaryTaskRef = String(window.SANYUAN_SAMPLE?.task?.id || window.SANYUAN_SAMPLE?.task?.taskRef || "");
+          const activeTaskRef = String(activeTaskForSync.taskRef || activeTaskForSync.liveTaskId || activeTaskForSync.id || "");
+          const activeTaskStatus = String(activeTaskForSync.status || "").toLowerCase();
+          if (activeTaskRef && activeTaskRef !== primaryTaskRef
+              && ["executing", "running", "queued", "pending", "waiting", "approval", "verifying", "retrying"].includes(activeTaskStatus)
+              && !activeTaskForSync.__pollMessagesLoading) {
+            activeTaskForSync.__pollMessagesLoading = true;
+            Promise.resolve(loadTaskMessages(activeTaskForSync)).catch(() => {}).finally(() => {
+              activeTaskForSync.__pollMessagesLoading = false;
+            });
+          }
+        }
       }
       if (snapshotPollTimer) window.clearTimeout(snapshotPollTimer);
       snapshotPollTimer = window.setTimeout(poll, 8000);
