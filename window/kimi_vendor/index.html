@@ -17,6 +17,7 @@
   <script defer src="dsh-adapter.js"></script>
   <script defer src="app.js"></script>
   <script defer src="workbench-sse.js"></script>
+  <script defer src="i18n.js"></script>
   <script defer src="window-status.js"></script>
 </head>
 <body>
@@ -923,6 +924,15 @@
                   <button class="v5-switch" id="v5-reduced-motion-toggle" type="button" role="switch" aria-checked="false" aria-label="减弱动效">
                     <span class="v5-switch-knob" aria-hidden="true"></span>
                   </button>
+                </div>
+              </div>
+              <div class="v5-card glass-sheen" id="v5-locale-card">
+                <div class="v5-card-head">
+                  <span class="v5-card-title">界面语言</span>
+                  <div class="v5-locale-seg" id="v5-locale-seg" role="group" aria-label="界面语言">
+                    <button class="v5-locale-btn is-active" type="button" data-set-locale="zh" aria-pressed="true">中文</button>
+                    <button class="v5-locale-btn" type="button" data-set-locale="en" aria-pressed="false">English</button>
+                  </div>
                 </div>
               </div>
               <div class="v5-panel-slot" id="v5-slot-ops"></div>

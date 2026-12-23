@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "team-up"
+dynamic = ["version"]
+requires-python = ">=3.11"
+dependencies = []
+license = {text = "LicenseRef-MITNC-1.0"}
+readme = "README.en.md"
+authors = [{name = "Team Up contributors"}]
+
+[project.urls]
+Homepage = "https://github.com/tiboman310/team-up"
+Repository = "https://github.com/tiboman310/team-up"
+Issues = "https://github.com/tiboman310/team-up/issues"
+
+[project.scripts]
+teamup = "teamupd.cli_entry:main"
+teamupd = "teamupd.daemon:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.dynamic]
+version = {attr = "teamupd.VERSION"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["teamupd*", "trisession*"]
