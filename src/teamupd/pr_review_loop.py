@@ -12,6 +12,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -72,12 +73,22 @@ def _parse_utc_iso(raw: str) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _is_symlink_or_reparse_point(path: Path) -> bool:
+_DARWIN_OS_ROOT_SYMLINKS = frozenset((Path("/var"), Path("/tmp"), Path("/etc")))
+
+
+def _is_symlink_or_reparse_point(path: Path, *, allow_darwin_os_ancestor: bool = False) -> bool:
     try:
         st = os.lstat(path)
     except OSError:
         return False
     if stat.S_ISLNK(st.st_mode):
+        if (
+            allow_darwin_os_ancestor
+            and sys.platform == "darwin"
+            and getattr(st, "st_uid", -1) == 0
+            and path in _DARWIN_OS_ROOT_SYMLINKS
+        ):
+            return False
         return True
     file_attrs = getattr(st, "st_file_attributes", 0)
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
@@ -99,10 +110,10 @@ def _validate_db_path(db_path: Path | str) -> Path:
     # Check target path and all non-root ancestor components without following symlinks
     # (uses lstat rather than resolve() != absolute() to avoid Windows 8.3 short-path false positives).
     to_check = [path, *path.parents]
-    for candidate in to_check:
+    for idx, candidate in enumerate(to_check):
         if candidate == candidate.parent:
             continue
-        if _is_symlink_or_reparse_point(candidate):
+        if _is_symlink_or_reparse_point(candidate, allow_darwin_os_ancestor=(idx > 0)):
             raise ValueError(f"invalid_db_path: symlink or reparse point not allowed: {candidate}")
 
     try:
