@@ -10,6 +10,8 @@ from pathlib import Path
 import webbrowser
 from typing import Any
 
+from . import resolve_runtime_root
+
 
 def _emit_json(payload: dict[str, Any]) -> None:
     data = (json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
@@ -22,19 +24,31 @@ def _emit_json(payload: dict[str, Any]) -> None:
         sys.stdout.flush()
 
 
+def _handle_system_exit(exc: SystemExit) -> int:
+    code = exc.code
+    if code is None:
+        return 0
+    if isinstance(code, int):
+        return int(code)
+    message = str(code)
+    if message:
+        sys.stderr.write(message + ("\n" if not message.endswith("\n") else ""))
+        sys.stderr.flush()
+    return 1
+
+
 def _call_main(func: Any, argv: list[str] | None = None) -> int:
     try:
         result = func() if argv is None else func(argv)
     except SystemExit as exc:
-        code = exc.code
-        return int(code) if isinstance(code, int) else (0 if code is None else 1)
+        return _handle_system_exit(exc)
     if result is None:
         return 0
     return int(result)
 
 
 def _repo_cli_script() -> Path:
-    return Path(__file__).resolve().parents[2] / "scripts" / "teamup_cli.py"
+    return resolve_runtime_root() / "scripts" / "teamup_cli.py"
 
 
 def _run_repo_cli(args: list[str]) -> int:
@@ -60,14 +74,27 @@ def _run_repo_cli(args: list[str]) -> int:
         finally:
             sys.argv = old_argv
     except SystemExit as exc:
-        code = exc.code
-        return int(code) if isinstance(code, int) else (0 if code is None else 1)
+        return _handle_system_exit(exc)
     except Exception as exc:
         _emit_json({"ok": False, "code": "cli_execution_failed", "error": str(exc)})
         return 1
 
 
 def _run_remote_mcp(args: list[str]) -> int:
+    usage = (
+        "usage: teamup remote-mcp setup [--port PORT] [--public-url URL] "
+        "[--data-dir DIR] [--dry-run] [--json] [--lang {en,zh}]\n\n"
+        "Subcommands:\n"
+        "  setup    Run the read-only Team Up remote MCP setup wizard.\n"
+    )
+    if not args or args[0] in ("-h", "--help"):
+        sys.stdout.write(usage)
+        sys.stdout.flush()
+        return 0
+    if args[0] != "setup":
+        sys.stderr.write(f"Unknown remote-mcp subcommand: {args[0]}\n{usage}")
+        sys.stderr.flush()
+        return 2
     try:
         from teamupd import remote_mcp_setup
     except ImportError as exc:
@@ -77,7 +104,7 @@ def _run_remote_mcp(args: list[str]) -> int:
             "error": f"teamupd.remote_mcp_setup is unavailable: {exc}",
         })
         return 1
-    return _call_main(remote_mcp_setup.main, args)
+    return _call_main(remote_mcp_setup.main, args[1:])
 
 
 def _run_start(args: list[str]) -> int:
@@ -88,7 +115,7 @@ def _run_start(args: list[str]) -> int:
     try:
         ns, extra = parser.parse_known_args(args)
     except SystemExit as exc:
-        return int(exc.code) if isinstance(exc.code, int) else 2
+        return _handle_system_exit(exc)
 
     daemon_argv: list[str] = []
     if ns.data_dir:

@@ -1,7 +1,7 @@
 /* Team Up v0.8.4 Safe Service Worker (static shell only; /api/* & /events are strictly network-only). */
 "use strict";
 
-const CACHE_NAME = "teamup-static-shell-v084-r2";
+const CACHE_NAME = "teamup-static-shell-v086-r1";
 const STATIC_SHELL_PATHS = new Set([
   "/",
   "/index.html",
@@ -12,6 +12,7 @@ const STATIC_SHELL_PATHS = new Set([
   "/dsh-adapter.js",
   "/app.js",
   "/workbench-sse.js",
+  "/i18n.js",
   "/window-status.js",
   "/workbench.js"
 ]);

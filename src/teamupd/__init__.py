@@ -3,10 +3,38 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
+import sysconfig
 
 VERSION = "0.8.5"
 DEPLOYMENT_ID = f"TEAMUP-V{VERSION.replace('.', '')}-LOCAL"
 DEFAULT_PORT = 8766
+
+
+def _has_runtime_assets(root: Path) -> bool:
+    return (
+        (root / "window" / "kimi_vendor").is_dir()
+        or (root / "scripts" / "teamup_cli.py").is_file()
+    )
+
+
+def resolve_runtime_root() -> Path:
+    """Resolve the runtime root containing window/kimi_vendor, scripts/teamup_cli.py, and SKILL.md."""
+    source_root = Path(__file__).resolve().parents[2]
+    if _has_runtime_assets(source_root):
+        return source_root
+
+    candidates: list[Path] = []
+    data_path = sysconfig.get_path("data")
+    if data_path:
+        candidates.append(Path(data_path) / "share" / "team-up")
+    if sys.prefix:
+        candidates.append(Path(sys.prefix) / "share" / "team-up")
+
+    for candidate in candidates:
+        if _has_runtime_assets(candidate) or (candidate / "SKILL.md").is_file():
+            return candidate
+    return source_root
 
 
 def _resolve_default_data_root() -> Path:

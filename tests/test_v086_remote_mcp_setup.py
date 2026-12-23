@@ -79,7 +79,31 @@ def _green_gateway(port: int = 8767) -> dict[str, object]:
 
 
 def _no_verify_image_env() -> mock._patch_dict:
-    return mock.patch.dict(os.environ, {"TEAMUP_MCP_VERIFY_IMAGE": ""}, clear=False)
+    return mock.patch.dict(
+        os.environ,
+        {"TEAMUP_MCP_VERIFY_IMAGE": "", "TEAMUP_DOCKER_VERIFY_IMAGE": ""},
+        clear=False,
+    )
+
+
+def _write_auth_store(data_dir: Path) -> Path:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    path = data_dir / setup.AUTH_STORE_FILENAME
+    path.write_text(
+        json.dumps(
+            {
+                "schema": "teamup.remote_mcp_auth.v1",
+                "staticClient": {
+                    "clientId": "cid-SECRET-abc123",
+                    "secretHash": {"alg": "pbkdf2_sha256", "salt": "salt-SECRET-mno345", "hash": "hash-SECRET-jkl012"},
+                    "redirectUris": ["https://gemini.google.com/oauth/callback"],
+                },
+                "pinHash": {"alg": "pbkdf2_sha256", "salt": "s", "hash": "pin-SECRET-ghi789"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
 
 
 class TestV086RemoteMcpSetupWizard(unittest.TestCase):
@@ -617,23 +641,40 @@ class TestV086RemoteMcpSetupWizard(unittest.TestCase):
         self.assertIs(logged_out["funnelActive"], False)
 
     def test_funnel_text_matcher_requires_root_path_and_exact_port(self) -> None:
+        header = "https://parsed-host.tail12345.ts.net (Funnel on)\n"
         self.assertTrue(
+            setup._funnel_text_targets_loopback(header + "|-- / proxy http://127.0.0.1:8767", 8767)
+        )
+        self.assertTrue(
+            setup._funnel_text_targets_loopback(header + "|-- / proxy http://127.0.0.1:8767\r\n", 8767)
+        )
+        self.assertTrue(
+            setup._funnel_text_targets_loopback(header + "|-- / proxy http://localhost:8767\n", 8767)
+        )
+        self.assertTrue(
+            setup._funnel_text_targets_loopback(header + "|-- / proxy http://[::1]:8767\n", 8767)
+        )
+        self.assertFalse(
             setup._funnel_text_targets_loopback("|-- / proxy http://127.0.0.1:8767", 8767)
         )
-        self.assertTrue(
-            setup._funnel_text_targets_loopback("|-- / proxy http://127.0.0.1:8767\r\n", 8767)
+        self.assertFalse(
+            setup._funnel_text_targets_loopback(
+                "https://parsed-host.tail12345.ts.net (tailnet only)\n"
+                "|-- / proxy http://127.0.0.1:8767\n",
+                8767,
+            )
         )
         self.assertFalse(
-            setup._funnel_text_targets_loopback("|-- / proxy http://127.0.0.1:8768", 8767)
+            setup._funnel_text_targets_loopback(header + "|-- / proxy http://127.0.0.1:8768\n", 8767)
         )
         self.assertFalse(
-            setup._funnel_text_targets_loopback("|-- / proxy http://127.0.0.1:87670", 8767)
+            setup._funnel_text_targets_loopback(header + "|-- / proxy http://127.0.0.1:87670", 8767)
         )
         self.assertFalse(
-            setup._funnel_text_targets_loopback("|-- /mcp proxy http://127.0.0.1:8767", 8767)
+            setup._funnel_text_targets_loopback(header + "|-- /mcp proxy http://127.0.0.1:8767", 8767)
         )
         self.assertFalse(
-            setup._funnel_text_targets_loopback("# |-- / proxy http://127.0.0.1:8767", 8767)
+            setup._funnel_text_targets_loopback(header + "# |-- / proxy http://127.0.0.1:8767", 8767)
         )
         self.assertFalse(setup._funnel_text_targets_loopback("No serve config", 8767))
 
@@ -812,6 +853,193 @@ class TestV086RemoteMcpSetupWizard(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             setup.run_setup_wizard(port=0)
+
+    def test_real_auth_store_only_ready_with_tailscale_dns_or_public_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _no_verify_image_env():
+            data_dir = Path(tmp)
+            _write_auth_store(data_dir)
+            result = setup.run_setup_wizard(
+                data_dir=data_dir,
+                probe_tailscale=_green_tailscale,
+                probe_docker=_green_docker,
+                probe_gateway=_green_gateway,
+            )
+            self.assertIs(result["ready"], True)
+            self.assertIs(result["checks"]["config"]["ok"], True)
+            self.assertIs(result["checks"]["config"]["configExists"], True)
+            self.assertIs(result["checks"]["config"]["hasCredentials"], True)
+            self.assertEqual(result["publicUrl"], "https://demo-machine.tail12345.ts.net")
+            self.assertEqual(result["nextCommands"], [])
+
+            out = io.StringIO()
+            with (
+                mock.patch.object(setup, "_default_probe_tailscale", _green_tailscale),
+                mock.patch.object(setup, "_default_probe_docker", _green_docker),
+                mock.patch.object(setup, "_default_probe_gateway", _green_gateway),
+                redirect_stdout(out),
+            ):
+                rc = setup.main(["--json", "--data-dir", str(data_dir)])
+            self.assertEqual(rc, 0)
+            self.assertIs(json.loads(out.getvalue())["ready"], True)
+
+            offline_ts = {"installed": False, "loggedIn": False, "funnelActive": False}
+            by_flag = setup.run_setup_wizard(
+                public_url="https://custom.example.ts.net",
+                data_dir=data_dir,
+                probe_tailscale=lambda: offline_ts,
+                probe_docker=_green_docker,
+                probe_gateway=_green_gateway,
+            )
+            self.assertIs(by_flag["checks"]["config"]["ok"], True)
+            self.assertEqual(by_flag["publicUrl"], "https://custom.example.ts.net")
+
+            unresolvable = setup.run_setup_wizard(
+                data_dir=data_dir,
+                probe_tailscale=lambda: offline_ts,
+                probe_docker=_green_docker,
+                probe_gateway=_green_gateway,
+            )
+            self.assertIs(unresolvable["checks"]["config"]["ok"], False)
+            self.assertIs(unresolvable["ready"], False)
+
+    def test_strict_public_url_and_dns_validation(self) -> None:
+        bad_urls = (
+            "https://evil.ts.net/$(whoami)",
+            "http://127.0.0.1:8767",
+            "http://localhost:8767",
+            "https://evil.ts.net/\r\nX-Inject: 1",
+            "\r\nhttps://evil.ts.net",
+            "https://evil.ts.net\n",
+            "https://evil.ts.net/path",
+            "https://evil.ts.net?x=1",
+            "https://evil.ts.net#frag",
+            "https://user:pass@evil.ts.net",
+            "https://evil.ts.net/`id`",
+            "https://evil.ts.net:443;whoami",
+        )
+        for bad in bad_urls:
+            self.assertEqual(setup._normalize_public_url(bad), "", bad)
+        self.assertEqual(
+            setup._normalize_public_url("https://Demo.Ts.net.:443/"),
+            "https://demo.ts.net",
+        )
+        for bad_dns in ("evil.ts.net;id", "evil.ts.net$(id)", "evil.ts.net`id`", "bad_host.ts.net", "a b.ts.net"):
+            self.assertEqual(setup._clean_dns_name(bad_dns), "", bad_dns)
+        self.assertEqual(setup._clean_dns_name("Demo-Machine.ts.net."), "demo-machine.ts.net")
+
+        for bad in ("https://evil.ts.net/$(whoami)", "http://127.0.0.1:8767", "https://x.ts.net/\r\n"):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = setup.main(["--public-url", bad])
+            self.assertEqual(rc, 2, bad)
+
+    def test_next_commands_escape_data_root_shell_metacharacters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _no_verify_image_env():
+            base = Path(tmp)
+            weird_dir = base / 'evil"$(whoami)`id`&root'
+            result = setup.run_setup_wizard(
+                public_url="https://safe.example.ts.net",
+                data_dir=weird_dir,
+                probe_tailscale=lambda: {"installed": False, "loggedIn": False, "funnelActive": False},
+                probe_docker=lambda: {"installed": True},
+                probe_gateway=lambda: {"ok": False},
+            )
+            joined = "\n".join(result["nextCommands"])
+            self.assertNotIn('"$(whoami)', joined)
+            self.assertIn('--data-root "', joined)
+            self.assertIn('\\"', joined)
+            for cmd in result["nextCommands"]:
+                if "--public-url" in cmd:
+                    self.assertIn("--public-url https://safe.example.ts.net", cmd)
+
+    def test_docker_verify_image_env_priority_and_fallback(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "TEAMUP_DOCKER_VERIFY_IMAGE": "registry.example/verify:1",
+                "TEAMUP_MCP_VERIFY_IMAGE": "legacy/image:2",
+            },
+            clear=False,
+        ):
+            self.assertEqual(setup._configured_verify_image(), "registry.example/verify:1")
+        with mock.patch.dict(
+            os.environ,
+            {"TEAMUP_DOCKER_VERIFY_IMAGE": "", "TEAMUP_MCP_VERIFY_IMAGE": "legacy/image:2"},
+            clear=False,
+        ):
+            self.assertEqual(setup._configured_verify_image(), "legacy/image:2")
+
+    def test_default_tailscale_probe_funnel_and_backend_state_strictness(self) -> None:
+        status_json = json.dumps(
+            {
+                "BackendState": "Running",
+                "Self": {"DNSName": "parsed-host.tail12345.ts.net."},
+            }
+        )
+        good_funnel = "https://parsed-host.tail12345.ts.net (Funnel on)\n|-- / proxy http://127.0.0.1:8767\n"
+        tailnet_only = "https://parsed-host.tail12345.ts.net (tailnet only)\n|-- / proxy http://127.0.0.1:8767\n"
+
+        for needs_auth in ("NeedsMachineAuth", "NeedsLogin"):
+            needs_json = json.dumps(
+                {"BackendState": needs_auth, "Self": {"DNSName": "parsed-host.tail12345.ts.net."}}
+            )
+            with mock.patch.object(setup, "_find_executable", return_value="tailscale"), mock.patch.object(
+                setup,
+                "_run_command",
+                return_value=subprocess.CompletedProcess(["tailscale"], 0, needs_json, ""),
+            ):
+                probed = setup._default_probe_tailscale(8767)
+            self.assertIs(probed["loggedIn"], False)
+            self.assertIs(probed["funnelActive"], False)
+
+        def make_fake(stdout_text: str, stderr_text: str, rc: int):
+            def fake_run(command: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess[str]:
+                if command[1:] == ["status", "--json"]:
+                    return subprocess.CompletedProcess(command, 0, status_json, "")
+                return subprocess.CompletedProcess(command, rc, stdout_text, stderr_text)
+            return fake_run
+
+        for stdout_text, stderr_text, rc, expected in (
+            (tailnet_only, "", 0, False),
+            ("", good_funnel, 0, False),
+            (good_funnel, "", 1, False),
+            (good_funnel, tailnet_only, 0, True),
+        ):
+            with mock.patch.object(setup, "_find_executable", return_value="tailscale"), mock.patch.object(
+                setup, "_run_command", side_effect=make_fake(stdout_text, stderr_text, rc)
+            ):
+                probed = setup._default_probe_tailscale(8767)
+            self.assertIs(probed["funnelActive"], expected, (stdout_text, stderr_text, rc))
+
+    def test_main_writes_utf8_bytes_without_cp1252_codec_crash(self) -> None:
+        class _FakeStdout:
+            def __init__(self) -> None:
+                self.buffer = io.BytesIO()
+
+            def write(self, s: str) -> int:
+                raise UnicodeEncodeError("cp1252", s, 0, 1, "character maps to <undefined>")
+
+            def flush(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp, _no_verify_image_env():
+            data_dir = Path(tmp)
+            _write_auth_store(data_dir)
+            fake_stdout = _FakeStdout()
+            with (
+                mock.patch.object(setup, "_default_probe_tailscale", _green_tailscale),
+                mock.patch.object(setup, "_default_probe_docker", _green_docker),
+                mock.patch.object(setup, "_default_probe_gateway", _green_gateway),
+                mock.patch.object(setup.sys, "stdout", fake_stdout),
+            ):
+                rc_human = setup.main(["--lang", "zh", "--data-dir", str(data_dir)])
+                rc_json = setup.main(["--json", "--data-dir", str(data_dir)])
+            self.assertEqual(rc_human, 0)
+            self.assertEqual(rc_json, 0)
+            raw = fake_stdout.buffer.getvalue()
+            decoded = raw.decode("utf-8")
+            self.assertIn("配置向导", decoded)
+            self.assertIn("remote-mcp-auth.json", json.dumps(setup.AUTH_STORE_FILENAME))
 
 
 if __name__ == "__main__":

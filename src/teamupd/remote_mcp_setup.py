@@ -5,11 +5,11 @@ Streamable HTTP MCP gateway (`teamupd.mcp_remote`) through Tailscale Funnel:
 
 1. Tailscale status (`tailscale status --json`) and Funnel root mapping
    (`tailscale funnel status`).
-2. `remote-mcp-config.json` presence check with strictly redacted output
-   (`configExists`, `hasCredentials`, `publicUrl`); secrets/tokens/hashes never
-   leave this module.
+2. `remote-mcp-auth.json` (or legacy `remote-mcp-config.json`) presence check
+   with strictly redacted output (`configExists`, `hasCredentials`, `publicUrl`);
+   secrets/tokens/hashes never leave this module.
 3. Docker executable + verification image readiness (`python:3.12-slim` or
-   `TEAMUP_MCP_VERIFY_IMAGE`).
+   `TEAMUP_DOCKER_VERIFY_IMAGE` / `TEAMUP_MCP_VERIFY_IMAGE`).
 4. Loopback gateway OAuth discovery probe
    (`GET http://127.0.0.1:<port>/.well-known/oauth-protected-resource`, 2s).
 
@@ -57,8 +57,9 @@ GATEWAY_TIMEOUT_SEC = 2.0
 MAX_CONFIG_BYTES = 2 * 1024 * 1024
 
 _IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,200}$")
-_UNSAFE_URL_RE = re.compile(r'[\x00-\x1f\x7f\s"\\]')
-_LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
+_SHELL_META_RE = re.compile(r'[$`;|&()<>\'"\\%@]')
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_HOST_CHARS_RE = re.compile(r"^[a-z0-9.-]+$")
 _CONFIG_ALLOWED_KEYS = frozenset(("ok", "configExists", "hasCredentials", "publicUrl"))
 
 
@@ -89,9 +90,10 @@ def _docker_install_command() -> str:
 
 
 def _configured_verify_image() -> str:
-    raw = str(os.environ.get("TEAMUP_MCP_VERIFY_IMAGE") or "").strip()
-    if raw and ".." not in raw and _IMAGE_RE.fullmatch(raw):
-        return raw
+    for env_name in ("TEAMUP_DOCKER_VERIFY_IMAGE", "TEAMUP_MCP_VERIFY_IMAGE"):
+        raw = str(os.environ.get(env_name) or "").strip()
+        if raw and ".." not in raw and _IMAGE_RE.fullmatch(raw):
+            return raw
     return DEFAULT_VERIFY_IMAGE
 
 
@@ -131,15 +133,27 @@ def _run_command(command: list[str], timeout: float = PROBE_TIMEOUT_SEC) -> subp
 
 
 def _funnel_text_targets_loopback(text: str, port: int) -> bool:
-    """Return True when `tailscale funnel status` maps `/` to 127.0.0.1:<port>."""
+    """Return True when a `(Funnel on)` block maps `/` to loopback:<port>."""
     try:
         target_port = int(port)
     except (TypeError, ValueError):
         return False
-    port_re = re.compile(rf"127\.0\.0\.1:{target_port}(?:\D|$)")
+    port_re = re.compile(rf"(?:127\.0\.0\.1|localhost|\[::1\]):{target_port}(?=\s|$)")
+    funnel_on = False
     for raw_line in str(text or "").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
+            continue
+        lowered = line.lower()
+        if "(funnel on)" in lowered:
+            funnel_on = True
+        elif (
+            "(tailnet only)" in lowered
+            or "(funnel off)" in lowered
+            or ("://" in lowered and not line.startswith("|"))
+        ):
+            funnel_on = False
+        if not funnel_on:
             continue
         if not re.search(r"(?:^|[\s|])/(?:\s|$)", line):
             continue
@@ -177,9 +191,9 @@ def _default_probe_tailscale(port: int) -> dict[str, Any]:
         status_data = {}
     self_obj = status_data.get("Self")
     raw_dns = self_obj.get("DNSName") if isinstance(self_obj, dict) else ""
-    dns = str(raw_dns or "").strip().rstrip(".").lower()
+    dns = _clean_dns_name(raw_dns)
     backend = str(status_data.get("BackendState") or "").strip()
-    logged_in = bool(dns) and backend not in ("NeedsLogin", "Stopped", "NoState")
+    logged_in = bool(dns) and backend not in ("NeedsLogin", "NeedsMachineAuth", "Stopped", "NoState")
     if not logged_in:
         return {
             "installed": True,
@@ -191,8 +205,8 @@ def _default_probe_tailscale(port: int) -> dict[str, Any]:
         }
     funnel_proc = _run_command([exe, "funnel", "status"], PROBE_TIMEOUT_SEC)
     funnel_text = ""
-    if funnel_proc is not None:
-        funnel_text = f"{funnel_proc.stdout or ''}\n{funnel_proc.stderr or ''}"
+    if funnel_proc is not None and funnel_proc.returncode == 0:
+        funnel_text = funnel_proc.stdout or ""
     funnel_active = _funnel_text_targets_loopback(funnel_text, port)
     return {
         "installed": True,
@@ -289,35 +303,42 @@ def _default_probe_gateway(port: int) -> dict[str, Any]:
         }
 
 
+def _is_valid_hostname(host: str) -> bool:
+    if not host or len(host) > 253 or not _HOST_CHARS_RE.fullmatch(host):
+        return False
+    labels = host.split(".")
+    if any(not label for label in labels):
+        return False
+    return all(_HOST_LABEL_RE.fullmatch(label) for label in labels)
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
 def _normalize_public_url(raw: Any) -> str:
-    text = str(raw or "").strip().rstrip("/")
-    if not text or len(text) > 2048 or _UNSAFE_URL_RE.search(text):
+    raw_text = str(raw or "")
+    if not raw_text or len(raw_text) > 2048 or _has_control_chars(raw_text):
+        return ""
+    text = raw_text.strip()
+    if _SHELL_META_RE.search(text) or any(ch.isspace() for ch in text):
         return ""
     try:
         parsed = urlsplit(text)
         port = parsed.port
     except ValueError:
         return ""
+    if parsed.scheme.lower() != "https":
+        return ""
     if parsed.fragment or parsed.query or parsed.username or parsed.password:
         return ""
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").strip().lower()
-    if not host or "%" in (parsed.netloc or ""):
+    if parsed.path not in ("", "/"):
         return ""
-    if scheme == "https":
-        pass
-    elif scheme == "http" and host in _LOOPBACK_HOSTS:
-        pass
-    else:
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not _is_valid_hostname(host):
         return ""
-    netloc = f"[{host}]" if ":" in host else host
-    if port is not None and not (
-        (scheme == "https" and port == 443)
-        or (scheme == "http" and port == 80)
-    ):
-        netloc = f"{netloc}:{port}"
-    path = parsed.path.rstrip("/")
-    return urlunsplit((scheme, netloc, path, "", ""))
+    netloc = host if port is None or port == 443 else f"{host}:{port}"
+    return urlunsplit(("https", netloc, "", "", ""))
 
 
 def _read_json_dict(path: Path) -> dict[str, Any] | None:
@@ -396,24 +417,38 @@ def _auth_store_initialized(data_dir: Path) -> bool:
     return bool(has_client and has_pin)
 
 
-def _check_config(data_dir: Path) -> dict[str, Any]:
+def _check_config(data_dir: Path, fallback_public_url: str = "") -> dict[str, Any]:
     config_path = data_dir / CONFIG_FILENAME
+    auth_path = data_dir / AUTH_STORE_FILENAME
     try:
         config_exists = bool(config_path.is_file())
     except OSError:
         config_exists = False
+    try:
+        auth_exists = bool(auth_path.is_file())
+    except OSError:
+        auth_exists = False
     public_url = ""
     has_credentials = False
-    data = _read_json_dict(config_path) if config_exists else None
-    if isinstance(data, dict):
-        has_credentials = _mapping_has_credentials(data)
-        public_url = _normalize_public_url(data.get("publicUrl"))
-    if not has_credentials:
+    config_data = _read_json_dict(config_path) if config_exists else None
+    if isinstance(config_data, dict):
+        has_credentials = _mapping_has_credentials(config_data)
+        public_url = _normalize_public_url(config_data.get("publicUrl"))
+    auth_data = _read_json_dict(auth_path) if auth_exists else None
+    if isinstance(auth_data, dict):
+        if not public_url:
+            public_url = _normalize_public_url(auth_data.get("publicUrl"))
+        if not has_credentials:
+            has_credentials = _auth_store_initialized(data_dir) or _mapping_has_credentials(auth_data)
+    if not has_credentials and not auth_exists:
         has_credentials = _auth_store_initialized(data_dir)
-    ok = bool(config_exists and public_url and has_credentials)
+    any_exists = bool(config_exists or auth_exists)
+    fallback_url = _normalize_public_url(fallback_public_url) if auth_exists else ""
+    effective_url = public_url or fallback_url
+    ok = bool(any_exists and has_credentials and effective_url)
     return {
         "ok": ok,
-        "configExists": config_exists,
+        "configExists": any_exists,
         "hasCredentials": bool(has_credentials),
         "publicUrl": public_url,
     }
@@ -466,13 +501,18 @@ def _call_probe(probe: Callable[..., Any], port: int) -> Any:
 
 
 def _clean_dns_name(raw: Any) -> str:
-    text = str(raw or "").strip().lower()
+    raw_text = str(raw or "")
+    if not raw_text or len(raw_text) > 512 or _has_control_chars(raw_text):
+        return ""
+    text = raw_text.strip().lower()
+    if _SHELL_META_RE.search(text) or any(ch.isspace() for ch in text):
+        return ""
     if text.startswith("https://"):
         text = text[8:]
     elif text.startswith("http://"):
         text = text[7:]
-    text = text.split("/", 1)[0].rstrip(".")
-    if not text or _UNSAFE_URL_RE.search(text):
+    text = text.rstrip(".")
+    if not _is_valid_hostname(text):
         return ""
     return text
 
@@ -523,7 +563,7 @@ def _normalize_tailscale_probe(raw: Any, port: int) -> dict[str, Any]:
         else:
             installed = explicit_installed
         if explicit_logged is None:
-            if backend_state in ("NeedsLogin", "Stopped", "NoState"):
+            if backend_state in ("NeedsLogin", "NeedsMachineAuth", "Stopped", "NoState"):
                 logged_in = False
             else:
                 logged_in = bool(dns_name or base_url) and installed
@@ -547,7 +587,7 @@ def _normalize_tailscale_probe(raw: Any, port: int) -> dict[str, Any]:
                     for k, v in nested_funnel.items()
                     if k in ("target", "proxy", "url", "port", "root", "status")
                 )
-                funnel_raw = bool(target_text and f"127.0.0.1:{int(port)}" in target_text)
+                funnel_raw = _funnel_text_targets_loopback(target_text, int(port))
         else:
             for name in (
                 "funnelActive",
@@ -568,12 +608,9 @@ def _normalize_tailscale_probe(raw: Any, port: int) -> dict[str, Any]:
                         )
                         if not funnel_raw:
                             target_text = " ".join(str(v) for v in value.values())
-                            funnel_raw = bool(f"127.0.0.1:{int(port)}" in target_text)
+                            funnel_raw = _funnel_text_targets_loopback(target_text, int(port))
                     elif isinstance(value, str):
-                        funnel_raw = bool(
-                            _funnel_text_targets_loopback(value, int(port))
-                            or f"127.0.0.1:{int(port)}" in value
-                        )
+                        funnel_raw = _funnel_text_targets_loopback(value, int(port))
                     else:
                         funnel_raw = bool(value)
                     break
@@ -585,10 +622,7 @@ def _normalize_tailscale_probe(raw: Any, port: int) -> dict[str, Any]:
                 if found_target:
                     has_funnel_key = True
                     text = str(target_val or "")
-                    funnel_raw = bool(
-                        _funnel_text_targets_loopback(text, int(port))
-                        or f"127.0.0.1:{int(port)}" in text
-                    )
+                    funnel_raw = _funnel_text_targets_loopback(text, int(port))
         funnel_active = bool(funnel_raw)
     tailscale_ok = bool(installed and logged_in and (base_url or dns_name))
     funnel_ok = bool(tailscale_ok and funnel_active)
@@ -730,10 +764,17 @@ def _normalize_gateway_probe(raw: Any, port: int) -> dict[str, Any]:
     }
 
 
+def _quote_shell_arg(value: Any) -> str:
+    text = "".join(
+        ch for ch in str(value) if not _has_control_chars(ch)
+    ).replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+    return f'"{text}"'
+
+
 def _quote_data_root(data_dir: Path | None) -> str:
     if data_dir is None:
         return ""
-    return f' --data-root "{str(data_dir)}"'
+    return f" --data-root {_quote_shell_arg(str(data_dir))}"
 
 
 def _build_gemini_guide(mcp_url: str) -> dict[str, list[str]]:
@@ -823,7 +864,10 @@ def run_setup_wizard(
     if not (1 <= port_int <= 65535):
         raise ValueError("port must be an integer between 1 and 65535")
 
-    explicit_public = _normalize_public_url(public_url) if public_url else ""
+    raw_public = str(public_url or "")
+    explicit_public = _normalize_public_url(raw_public) if raw_public else ""
+    if raw_public and not explicit_public:
+        raise ValueError("public_url must be a valid https:// base URL")
     resolved_data_dir = Path(data_dir).expanduser() if data_dir is not None else _resolve_default_data_root()
 
     if probe_tailscale is None:
@@ -850,8 +894,10 @@ def run_setup_wizard(
         except Exception:  # noqa: BLE001 - probes must be fail-safe
             raw_gateway = {"ok": False}
 
+    normalized_ts = _normalize_tailscale_probe(raw_tailscale, port_int)
+    fallback_public = explicit_public or str(normalized_ts["tailscale"].get("baseUrl") or "")
     try:
-        config_check = _check_config(resolved_data_dir)
+        config_check = _check_config(resolved_data_dir, fallback_public_url=fallback_public)
     except Exception:  # noqa: BLE001 - probes must be fail-safe
         config_check = {
             "ok": False,
@@ -860,7 +906,6 @@ def run_setup_wizard(
             "publicUrl": "",
         }
 
-    normalized_ts = _normalize_tailscale_probe(raw_tailscale, port_int)
     checks: dict[str, Any] = {
         "tailscale": normalized_ts["tailscale"],
         "funnel": normalized_ts["funnel"],
@@ -1092,8 +1137,9 @@ def main(argv: list[str] | None = None) -> int:
         code = exc.code if isinstance(exc.code, int) else 2
         return int(code)
 
-    explicit_public = str(args.public_url or "").strip()
-    if explicit_public and not _normalize_public_url(explicit_public):
+    raw_public = str(args.public_url or "")
+    explicit_public = _normalize_public_url(raw_public) if raw_public else ""
+    if raw_public and not explicit_public:
         sys.stderr.write("Invalid --public-url: must be an https:// base URL without query/fragment/credentials\n")
         return 2
     data_dir = Path(args.data_dir).expanduser() if str(args.data_dir or "").strip() else None
@@ -1109,10 +1155,19 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        _emit_stdout(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        print(_render_human(result, str(args.lang)))
+        _emit_stdout(_render_human(result, str(args.lang)))
     return 0 if result.get("ready") else 1
+
+
+def _emit_stdout(text: str) -> None:
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None:
+        buffer.write((text + "\n").encode("utf-8"))
+        buffer.flush()
+    else:
+        print(text)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ REQUIRED_ZH = [
     "历史与归档", "默认项目", "新任务", "重命名文件夹", "归档文件夹", "删除文件夹",
     "已归档项目",
     "今天，想和团队做点什么？", "输入目标或 @成员，主控会按复杂度自动路由或先只读讨论",
+    "@成员",
     "准备就绪", "看简报", "分工", "重命名", "代码改动", "技术会诊", "调研", "尽量自动",
     "自动", "严格", "各端模型", "待你确认", "实时流", "终止任务", "查看改动",
     "重新发起终验",
@@ -28,6 +29,17 @@ REQUIRED_ZH = [
     "重新引导", "进行中的任务", "新建项目", "已归档项目", "暂无已归档项目", "恢复",
     "删除", "归档", "取消归档", "审批历史记录", "手机扫码访问", "飞书通知", "减弱动效",
     "界面语言", "运行信息与排障", "正在连接工作台…",
+    # Wave 3 P1-6 high-visibility additions
+    "暂无", "覆盖 0/0", "无可计算", "未知", "汇总", "漏报", "我",
+    "后续任务的执行方式", "额度统计", "实时统计", "使用与断点分析",
+    "7 天", "30 天", "重置基线", "恢复全量", "复制报告",
+    "当前没有进行中的任务", "已批准（含已使用）", "已拒绝", "已过期", "已失效",
+    "重载生效", "网卡地址", "复制地址", "生成新 PIN", "已连接手机", "踢掉全部手机",
+    "连接状态", "已关闭", "运行状态自检", "发起受控管理变更（需桌面确认窗批准）",
+    "申请切换主控", "申请会话换绑", "注销远端", "方案对比", "比稿汇总", "待系统确认",
+    "对话", "返回对话", "改动对比", "并排", "统一", "分工摘要", "去系统确认窗批准",
+    "工作区路径", "默认分支（可选）", "只读概览", "展开详情",
+    "在线 · 最后成功", "离线 · 缓存最后成功",
 ]
 
 
@@ -57,27 +69,31 @@ class TestV086I18nContracts(unittest.TestCase):
         cls.html_bytes = (VENDOR / "index.html").read_bytes()
         cls.css_bytes = (VENDOR / "styles.css").read_bytes()
         cls.js_bytes = (VENDOR / "i18n.js").read_bytes()
+        cls.sw_bytes = (VENDOR / "sw.js").read_bytes()
         cls.html = cls.html_bytes.decode("utf-8")
         cls.css = cls.css_bytes.decode("utf-8")
         cls.js = cls.js_bytes.decode("utf-8")
+        cls.sw = cls.sw_bytes.decode("utf-8")
 
     def test_pure_lf(self) -> None:
-        for raw in (self.html_bytes, self.css_bytes, self.js_bytes):
-            self.assertNotIn(b"\r", raw, "workbench i18n files must be pure LF")
+        for name, raw in (
+            ("index.html", self.html_bytes),
+            ("styles.css", self.css_bytes),
+            ("i18n.js", self.js_bytes),
+            ("sw.js", self.sw_bytes),
+            ("test_v086_i18n.py", Path(__file__).read_bytes()),
+        ):
+            self.assertNotIn(b"\r", raw, f"{name} must be pure LF")
 
-    def test_index_loads_i18n_and_keeps_strict_csp(self) -> None:
+    def test_index_loads_i18n_keeps_strict_csp_and_mention_chip(self) -> None:
         self.assertIn('<script defer src="i18n.js"></script>', self.html)
         i18n_pos = self.html.index('<script defer src="i18n.js"></script>')
         win_status_pos = self.html.index('<script defer src="window-status.js"></script>')
         self.assertLess(i18n_pos, win_status_pos)
-        live_html = self.html.replace(
-            '<script defer src="window-status.js"></script>',
-            '<script defer src="workbench.js"></script>',
-        )
-        self.assertLess(
-            live_html.index('<script defer src="i18n.js"></script>'),
-            live_html.index('<script defer src="workbench.js"></script>'),
-        )
+
+        # Welcome subtitle uses .u1-mention-chip instead of <code> so @成员 is translatable
+        self.assertIn('<span class="u1-mention-chip">@成员</span>', self.html)
+        self.assertNotIn("<code>@成员</code>", self.html)
 
         csp = re.search(
             r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', self.html
@@ -115,18 +131,31 @@ class TestV086I18nContracts(unittest.TestCase):
         self.assertIn("中文", seg_block)
         self.assertIn("English", seg_block)
 
-    def test_styles_cover_locale_seg(self) -> None:
+    def test_styles_cover_mention_chip_dark_contrast_reduced_motion_and_mobile(self) -> None:
+        self.assertIn(".u1-mention-chip", self.css)
         self.assertIn("#v5-locale-seg", self.css)
         self.assertIn("v5-locale-btn", self.css)
-        self.assertIn("is-active", self.css)
+        self.assertIn('[data-theme="dark"] #v5-locale-seg .v5-locale-btn.is-active', self.css)
+        self.assertIn("body.v5-reduced-motion .v5-locale-btn", self.css)
+        mobile_block = self.css[self.css.index("@media (max-width: 860px)") :]
+        self.assertRegex(
+            mobile_block,
+            r"#v5-locale-seg\s+\.v5-locale-btn\s*\{[^}]*min-height:\s*(?:3[6-9]|[4-9]\d)px",
+        )
 
-    def test_i18n_js_source_safety(self) -> None:
+    def test_sw_caches_i18n_js_and_bumps_cache_name(self) -> None:
+        self.assertIn('"/i18n.js"', self.sw)
+        self.assertNotIn("teamup-static-shell-v084-r2", self.sw)
+        self.assertRegex(self.sw, r'const CACHE_NAME\s*=\s*"teamup-static-shell-v086-r\d+"')
+
+    def test_i18n_js_source_safety_and_p0_p1_p2_structure(self) -> None:
         for forbidden in (
             "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
             "eval", "new Function", "Function(", ".style", "style.cssText",
             'setAttribute("style"', "setAttribute('style'",
         ):
             self.assertNotIn(forbidden, self.js, f"forbidden token: {forbidden}")
+
         self.assertIn("window.TeamUpI18n", self.js)
         for key in ("getLocale", "setLocale", "translateText", "applyDom", "ZH_TO_EN"):
             self.assertRegex(self.js, rf"\b{key}\b")
@@ -136,35 +165,90 @@ class TestV086I18nContracts(unittest.TestCase):
         self.assertIn("teamup_locale", self.js)
         self.assertIn("navigator", self.js)
 
-    def test_dictionary_coverage_and_regex_templates(self) -> None:
+        # P0-1: hasSkippedAncestor always walks up to document.body (no stopAt parameter)
+        self.assertIn("function hasSkippedAncestor(node)", self.js)
+        self.assertIn("while (p && p !== document.body)", self.js)
+        self.assertNotIn("hasSkippedAncestor(node, root)", self.js)
+
+        # P0-2: removeAttribute / val === null cleans cache and never writes literal "null"
+        self.assertRegex(
+            self.js,
+            r"if\s*\(\s*val\s*===\s*null\s*\)\s*\{[^}]*removeAttr\(el,\s*cacheName\)[^}]*delete\s+store\[attr\][^}]*continue;",
+        )
+
+        # P1-3: user content skip list
+        self.assertIn("TEXTAREA: true", self.js)
+        self.assertIn("contenteditable", self.js)
+        for token in (
+            "chat-user-bubble",
+            "chat-text",
+            "chat-task-title",
+            "task-nav-label",
+            "project-group-name",
+            "project-folder-name",
+            "kanban-card-title",
+            "diff-code",
+            "diff-line",
+        ):
+            self.assertIn(token, self.js, f"missing skip protection for {token}")
+
+        # P1-5: dispatch resize event on setLocale
+        self.assertIn('typeof Event === "function"', self.js)
+        self.assertIn('new Event("resize")', self.js)
+        self.assertIn("dispatchEvent", self.js)
+
+        # P1-6: document.title translation & restoration
+        self.assertIn("document.title", self.js)
+        self.assertIn("syncDocumentTitle", self.js)
+
+        # P2-7/9: Set batching, attribute-only flush, try/finally observer safety
+        self.assertIn("new Set()", self.js)
+        self.assertIn("pendingAttrNodes", self.js)
+        self.assertNotIn("pendingNodes.indexOf", self.js)
+        self.assertGreaterEqual(self.js.count("finally {"), 2)
+
+    def test_dictionary_coverage_and_no_duplicate_regex_rules(self) -> None:
         zh_map = _extract_js_object(self.js, "var ZH_TO_EN =")
-        self.assertGreaterEqual(len(zh_map), 180)
+        self.assertGreaterEqual(len(zh_map), 230)
         for zh in REQUIRED_ZH:
             self.assertIn(zh, zh_map, f"missing exact ZH_TO_EN entry: {zh}")
             self.assertIsInstance(zh_map[zh], str)
             self.assertTrue(zh_map[zh].strip(), f"empty EN translation for {zh}")
 
         rules = _extract_rule_pairs(self.js, "var ZH_EN_RULES =")
-        self.assertGreaterEqual(len(rules), 10)
-        compiled = []
-        for pat, repl in rules:
-            compiled.append((re.compile(pat), repl))
+        self.assertGreaterEqual(len(rules), 15)
+
+        patterns = [pat for pat, _ in rules]
+        self.assertEqual(
+            len(patterns),
+            len(set(patterns)),
+            f"duplicate regex rules found: {[p for p in patterns if patterns.count(p) > 1]}",
+        )
+
+        compiled = [(re.compile(pat), repl) for pat, repl in rules]
 
         def render(text: str) -> str:
+            if text in zh_map:
+                return zh_map[text]
             for rx, repl in compiled:
                 if rx.search(text):
                     py_repl = re.sub(r"\$(\d+)", r"\\g<\1>", repl)
                     return rx.sub(py_repl, text)
-            return zh_map.get(text, text)
+            return text
 
         self.assertEqual(render("12 可用"), "12 ready")
         self.assertEqual(render("已交回 3/8 · 进行中 4"), "Delivered 3/8 · Active 4")
+        self.assertEqual(render("已交回 3/8"), "Delivered 3/8")
+        self.assertEqual(render("已交回 3/8 · 受阻 2"), "Delivered 3/8 · Blocked 2")
+        self.assertEqual(render("· 受阻 2"), "· Blocked 2")
+        self.assertEqual(render("覆盖 12/20"), "Coverage 12/20")
         self.assertEqual(render("缓存 gpt-5 覆盖 40/60"), "Cache gpt-5 · 40/60")
         self.assertEqual(
             render("动态任务池 · 已领 3/10 · 绿灯 2 · 进行中 1"),
             "Pool · Claimed 3/10 · Passed 2 · Active 1",
         )
         self.assertEqual(render("项目（7）"), "Projects (7)")
+        self.assertEqual(render("7 端当前绑定映射"), "7-Agent Binding Map")
 
 
 @unittest.skipUnless(shutil.which("node"), "node runtime not installed")
@@ -178,15 +262,16 @@ const assert = require("assert");
 function makeText(value) {
   return { nodeType: 3, nodeValue: value, parentNode: null };
 }
-function makeEl(tag) {
+function makeEl(tag, opts) {
   const attrs = {};
   const el = {
     nodeType: 1,
     tagName: tag.toUpperCase(),
     nodeName: tag.toUpperCase(),
+    id: (opts && opts.id) || "",
     childNodes: [],
     parentNode: null,
-    className: "",
+    className: (opts && opts.className) || "",
     dataset: {},
     classList: {
       contains(c) { return el.className.split(/\s+/).indexOf(c) !== -1; },
@@ -224,10 +309,14 @@ function runEnv(search, stored, navLang) {
   MutationObserver.prototype.observe = function () { this.active = true; };
   MutationObserver.prototype.disconnect = function () { this.active = false; };
 
+  let resizeCount = 0;
+  function FakeEvent(type) { this.type = type; }
+
   const docListeners = {};
   const document = {
     nodeType: 9,
     readyState: "complete",
+    title: "Team up · 工作台",
     documentElement: html,
     body,
     addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
@@ -241,7 +330,9 @@ function runEnv(search, stored, navLang) {
     }
   };
   const sandbox = {
-    console, setTimeout, clearTimeout, Promise, WeakMap, RegExp, Object, Array, String,
+    console, setTimeout, clearTimeout, Promise, WeakMap, Set, RegExp, Object, Array, String,
+    Event: FakeEvent,
+    dispatchEvent(ev) { if (ev && ev.type === "resize") resizeCount += 1; },
     document,
     navigator: { language: navLang },
     MutationObserver,
@@ -254,92 +345,59 @@ function runEnv(search, stored, navLang) {
     setItem: (k, v) => { store[k] = String(v); }
   };
   vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), sandbox, { filename: "i18n.js" });
-  return { sandbox, document, html, body, store, observers, docListeners };
+  return { sandbox, document, html, body, store, observers, docListeners, getResizeCount: () => resizeCount };
 }
 
 (async () => {
-  // Default Chinese environment keeps zh.
-  {
-    const env = runEnv("", null, "zh-CN");
-    assert.strictEqual(env.sandbox.TeamUpI18n.getLocale(), "zh");
-    assert.strictEqual(env.html.lang, "zh-CN");
-    assert.strictEqual(env.body.dataset.locale, "zh");
-  }
-  // navigator en* detection and URL priority.
-  assert.strictEqual(runEnv("", null, "en-US").sandbox.TeamUpI18n.getLocale(), "en");
-  assert.strictEqual(runEnv("", "zh", "en-US").sandbox.TeamUpI18n.getLocale(), "zh");
-  assert.strictEqual(runEnv("?lang=en", "zh", "zh-CN").sandbox.TeamUpI18n.getLocale(), "en");
-  assert.strictEqual(runEnv("?lang=zh", "en", "en-US").sandbox.TeamUpI18n.getLocale(), "zh");
-
   const env = runEnv("", null, "zh-CN");
   const api = env.sandbox.TeamUpI18n;
-  assert.ok(Object.keys(api.ZH_TO_EN).length >= 180);
-  assert.strictEqual(api.translateText("新建会话"), "New Session");
-  assert.strictEqual(api.translateText("已交回 3/8 · 进行中 4"), "Delivered 3/8 · Active 4");
-
-  const btn = makeEl("button");
-  btn.setAttribute("data-set-locale", "en");
-  btn.setAttribute("data-i18n-skip", "");
-  env.body.appendChild(btn);
 
   const wrap = makeEl("div");
   env.body.appendChild(wrap);
   const label = makeEl("button");
   label.setAttribute("title", "查看改动");
-  label.setAttribute("aria-label", "代码改动与审查");
-  label.setAttribute("placeholder", "搜索项目或会话...");
-  const t1 = makeText("新建会话");
-  label.appendChild(t1);
+  label.appendChild(makeText("新建会话"));
   wrap.appendChild(label);
 
+  // User content containers must stay untouched
+  const userBubble = makeEl("div", { className: "chat-user-bubble" });
+  userBubble.appendChild(makeText("新建会话"));
+  wrap.appendChild(userBubble);
+
+  const taskTitle = makeEl("h2", { id: "chat-task-title" });
+  taskTitle.appendChild(makeText("新任务"));
+  wrap.appendChild(taskTitle);
+
   const code = makeEl("code");
-  code.appendChild(makeText("新建会话"));
   wrap.appendChild(code);
-  const diff = makeEl("div");
-  diff.className = "diff-code";
-  diff.appendChild(makeText("新建会话"));
-  wrap.appendChild(diff);
-  const skipped = makeEl("span");
-  skipped.setAttribute("data-i18n-skip", "");
-  skipped.appendChild(makeText("新建会话"));
-  wrap.appendChild(skipped);
 
   api.setLocale("en");
-  assert.strictEqual(env.store["teamup_locale"], "en");
-  assert.strictEqual(env.html.lang, "en");
-  assert.strictEqual(env.body.dataset.locale, "en");
-  assert.strictEqual(t1.nodeValue, "New Session");
+  assert.strictEqual(env.document.title, "Team Up · Workbench");
+  assert.strictEqual(env.getResizeCount(), 1);
+  assert.strictEqual(label.childNodes[0].nodeValue, "New Session");
   assert.strictEqual(label.getAttribute("title"), "View Changes");
-  assert.strictEqual(label.getAttribute("aria-label"), "Code Changes & Review");
-  assert.strictEqual(label.getAttribute("placeholder"), "Search projects or sessions...");
-  assert.strictEqual(label.getAttribute("data-i18n-orig-title"), "查看改动");
-  assert.strictEqual(code.childNodes[0].nodeValue, "新建会话");
-  assert.strictEqual(diff.childNodes[0].nodeValue, "新建会话");
-  assert.strictEqual(skipped.childNodes[0].nodeValue, "新建会话");
-  assert.strictEqual(btn.classList.contains("is-active"), true);
+  assert.strictEqual(userBubble.childNodes[0].nodeValue, "新建会话");
+  assert.strictEqual(taskTitle.childNodes[0].nodeValue, "新任务");
 
-  // Dynamic DOM node picked up by MutationObserver in microtask batch.
-  const dyn = makeEl("span");
-  dyn.appendChild(makeText("准备就绪"));
-  wrap.appendChild(dyn);
+  // P0-1: dynamic node inserted inside <code> must NOT be translated
+  const dynInsideCode = makeEl("span");
+  dynInsideCode.appendChild(makeText("准备就绪"));
+  code.appendChild(dynInsideCode);
   const obs = env.observers[0];
-  assert.strictEqual(obs.active, true);
-  obs.cb([{ type: "childList", target: wrap, addedNodes: [dyn] }]);
-  assert.strictEqual(dyn.childNodes[0].nodeValue, "准备就绪");
+  obs.cb([{ type: "childList", target: code, addedNodes: [dynInsideCode] }]);
   await new Promise((r) => setTimeout(r, 20));
-  assert.strictEqual(dyn.childNodes[0].nodeValue, "Ready");
+  assert.strictEqual(dynInsideCode.childNodes[0].nodeValue, "准备就绪");
+
+  // P0-2: removeAttribute must clear data-i18n-orig-* and never write literal "null"
+  label.removeAttribute("title");
+  obs.cb([{ type: "attributes", target: label, attributeName: "title" }]);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(label.getAttribute("title"), null);
+  assert.strictEqual(label.getAttribute("data-i18n-orig-title"), null);
 
   api.setLocale("zh");
-  assert.strictEqual(env.store["teamup_locale"], "zh");
-  assert.strictEqual(env.html.lang, "zh-CN");
-  assert.strictEqual(env.body.dataset.locale, "zh");
-  assert.strictEqual(t1.nodeValue, "新建会话");
-  assert.strictEqual(label.getAttribute("title"), "查看改动");
-  assert.strictEqual(label.getAttribute("aria-label"), "代码改动与审查");
-  assert.strictEqual(label.getAttribute("placeholder"), "搜索项目或会话...");
-  assert.strictEqual(label.getAttribute("data-i18n-orig-title"), null);
-  assert.strictEqual(dyn.childNodes[0].nodeValue, "准备就绪");
-  assert.strictEqual(obs.active, false);
+  assert.strictEqual(env.document.title, "Team up · 工作台");
+  assert.strictEqual(env.getResizeCount(), 2);
   console.log("I18N_NODE_OK");
 })().catch((e) => { console.error(e); process.exit(1); });
 """

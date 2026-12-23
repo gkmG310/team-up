@@ -552,12 +552,86 @@
     "分钟": "min",
     "秒": "sec",
     "小时": "hours",
-    "天": "days"
+    "天": "days",
+    "暂无": "N/A",
+    "覆盖 0/0": "Coverage 0/0",
+    "无可计算": "No data",
+    "未知": "Unknown",
+    "汇总": "Summary",
+    "漏报": "Unreported",
+    "我": "Me",
+    "后续任务的执行方式": "Execution mode for future tasks",
+    "额度统计": "Quota Stats",
+    "实时统计": "Live Stats",
+    "使用与断点分析": "Usage & Breakpoint Analysis",
+    "24 小时": "24 Hours",
+    "7 天": "7 Days",
+    "30 天": "30 Days",
+    "重置基线": "Reset Baseline",
+    "恢复全量": "Restore Full",
+    "复制报告": "Copy Report",
+    "当前没有进行中的任务": "No active tasks right now",
+    "已批准（含已使用）": "Approved (incl. used)",
+    "已拒绝": "Rejected",
+    "已过期": "Expired",
+    "已失效": "Stale",
+    "重载生效": "Reload to Apply",
+    "网卡地址": "Network Interface",
+    "复制地址": "Copy Address",
+    "生成新 PIN": "Generate New PIN",
+    "已连接手机": "Connected Phones",
+    "踢掉全部手机": "Disconnect All Phones",
+    "连接状态": "Connection Status",
+    "已关闭": "Closed",
+    "运行状态自检": "Runtime Self-check",
+    "发起受控管理变更（需桌面确认窗批准）": "Request Controlled Admin Change (Desktop Approval Required)",
+    "申请切换主控": "Request Lead Switch",
+    "申请会话换绑": "Request Session Rebind",
+    "注销远端": "Sign Out Remote",
+    "方案对比": "Compare Plans",
+    "比稿汇总": "Bake-off Summary",
+    "待系统确认": "Pending System Approval",
+    "对话": "Chat",
+    "返回对话": "Back to Chat",
+    "改动对比": "Diff Compare",
+    "并排": "Split",
+    "统一": "Unified",
+    "分工摘要": "Assignment Summary",
+    "去系统确认窗批准": "Approve in System Dialog",
+    "工作区路径": "Workspace Path",
+    "默认分支（可选）": "Default Branch (Optional)",
+    "只读概览": "Read-only Overview",
+    "展开详情": "Expand Details",
+    "在线 · 最后成功": "Online · Last Success",
+    "离线 · 缓存最后成功": "Offline · Cached Last Success",
+    "成员与模型": "Members & Models",
+    "运行状态": "Runtime Status",
+    "审批记录": "Approval Log",
+    "返回任务": "Back to Task",
+    "返回工作台": "Back to Workbench",
+    "待你确认的新安排": "New Plans to Confirm",
+    "方案与分工调整": "Plan & Assignment Adjustments",
+    "提醒记录": "Notification Log",
+    "开启桌面通知": "Enable Desktop Notifications",
+    "模式": "Mode",
+    "目标主控": "Target Lead",
+    "换绑成员": "Member to Rebind",
+    "统计周期": "Time Range",
+    "审批状态筛选": "Filter Approval Status",
+    "多端额度统计": "Multi-Agent Quota Stats",
+    "管理分段": "Settings Sections",
+    "协作模式": "Collaboration Mode",
+    "出于安全保护，最终放行需在桌面的 Team up 确认窗中点击「批准」。": "For safety, final approval must be confirmed in the desktop Team Up dialog."
   };
 
   var ZH_EN_RULES = [
     ["^(\\d+) 可用$", "$1 ready"],
+    ["^已交回 (\\d+)/(\\d+) · 进行中 (\\d+) · 受阻 (\\d+)$", "Delivered $1/$2 · Active $3 · Blocked $4"],
     ["^已交回 (\\d+)/(\\d+) · 进行中 (\\d+)$", "Delivered $1/$2 · Active $3"],
+    ["^已交回 (\\d+)/(\\d+) · 受阻 (\\d+)$", "Delivered $1/$2 · Blocked $3"],
+    ["^已交回 (\\d+)/(\\d+)$", "Delivered $1/$2"],
+    ["· 受阻 (\\d+)", "· Blocked $1"],
+    ["^覆盖 (\\d+)/(\\d+)$", "Coverage $1/$2"],
     ["^缓存 (\\S+) 覆盖 (\\d+)/(\\d+)$", "Cache $1 · $2/$3"],
     ["^缓存 (\\S+) · 覆盖 (\\d+)/(\\d+)$", "Cache $1 · $2/$3"],
     ["^动态任务池 · 已领 (\\d+)/(\\d+) · 绿灯 (\\d+) · 进行中 (\\d+)$", "Pool · Claimed $1/$2 · Passed $3 · Active $4"],
@@ -577,6 +651,7 @@
     ["^(\\d+) 个账号$", "$1 accounts"],
     ["^(\\d+) 个备用账号$", "$1 backup accounts"],
     ["^(\\d+) 个活跃端$", "$1 active agents"],
+    ["^(\\d+) 端当前绑定映射$", "$1-Agent Binding Map"],
     ["^(\\d+) 分钟$", "$1 min"],
     ["^(\\d+) 小时$", "$1 hr"],
     ["^(\\d+) 秒$", "$1s"],
@@ -605,11 +680,12 @@
     ["^由 (.+) 统筹$", "Led by $1"],
     ["^已选 (\\d+) 位成员$", "$1 members selected"],
     ["^(\\d+) 份成员改动可对比$", "$1 member change sets to compare"],
-    ["^(\\d+) 个会话$", "$1 conversations"],
     ["^候补待命 \\((\\d+)卡\\)$", "Standby ($1 cards)"],
     ["^共 (\\d+) 项$", "$1 items total"],
     ["^共 (\\d+) 条$", "$1 records total"],
     ["^(\\d+) 条记录$", "$1 records"],
+    ["^在线 · 最后成功 (.+)$", "Online · Last success $1"],
+    ["^离线 · 缓存最后成功 (.+)$", "Offline · Cached last success $1"],
     ["^已保存 (.+)$", "Saved $1"],
     ["^更新于 (.+)$", "Updated $1"],
     ["^最后更新 (.+)$", "Last updated $1"],
@@ -622,15 +698,36 @@
     return [new RegExp(pair[0]), pair[1]];
   });
 
-  var SKIP_TAGS = { SCRIPT: true, STYLE: true, CODE: true, PRE: true, NOSCRIPT: true };
+  var SKIP_TAGS = {
+    SCRIPT: true,
+    STYLE: true,
+    CODE: true,
+    PRE: true,
+    NOSCRIPT: true,
+    TEXTAREA: true
+  };
+  var SKIP_CLASSES = [
+    "diff-code",
+    "diff-line",
+    "chat-user-bubble",
+    "chat-text",
+    "task-nav-label",
+    "project-group-name",
+    "project-folder-name",
+    "kanban-card-title"
+  ];
+  var SKIP_IDS = { "chat-task-title": true };
   var ATTRS = ["placeholder", "title", "aria-label"];
   var textCache = (typeof WeakMap === "function") ? new WeakMap() : null;
   var attrCache = (typeof WeakMap === "function") ? new WeakMap() : null;
 
   var currentLocale = "zh";
+  var origDocTitle = null;
+  var appliedDocTitle = null;
   var observer = null;
   var observerActive = false;
-  var pendingNodes = [];
+  var pendingNodes = new Set();
+  var pendingAttrNodes = new Set();
   var flushScheduled = false;
   var started = false;
 
@@ -686,27 +783,48 @@
     return value;
   }
 
+  function getAttr(el, name) {
+    return typeof el.getAttribute === "function" ? el.getAttribute(name) : null;
+  }
+
+  function setAttr(el, name, value) {
+    if (typeof el.setAttribute === "function") el.setAttribute(name, value);
+  }
+
+  function removeAttr(el, name) {
+    if (typeof el.removeAttribute === "function") el.removeAttribute(name);
+  }
+
   function isSkippedElement(el) {
     if (!el || el.nodeType !== 1) return false;
     var tag = (el.tagName || el.nodeName || "").toUpperCase();
     if (SKIP_TAGS[tag]) return true;
     if (typeof el.hasAttribute === "function") {
       if (el.hasAttribute("data-i18n-skip")) return true;
-    } else if (typeof el.getAttribute === "function" && el.getAttribute("data-i18n-skip") !== null) {
+    } else if (getAttr(el, "data-i18n-skip") !== null) {
       return true;
     }
-    var cls = typeof el.className === "string" ? el.className : "";
+    var ce = getAttr(el, "contenteditable");
+    if (ce !== null && String(ce).toLowerCase() !== "false") return true;
+    if (el.isContentEditable) return true;
+    var id = el.id || getAttr(el, "id") || "";
+    if (id && SKIP_IDS[id]) return true;
     if (el.classList && typeof el.classList.contains === "function") {
-      if (el.classList.contains("diff-code")) return true;
-    } else if ((" " + cls + " ").indexOf(" diff-code ") !== -1) {
-      return true;
+      for (var i = 0; i < SKIP_CLASSES.length; i++) {
+        if (el.classList.contains(SKIP_CLASSES[i])) return true;
+      }
+    } else {
+      var cls = typeof el.className === "string" ? (" " + el.className + " ") : "";
+      for (var j = 0; j < SKIP_CLASSES.length; j++) {
+        if (cls.indexOf(" " + SKIP_CLASSES[j] + " ") !== -1) return true;
+      }
     }
     return false;
   }
 
-  function hasSkippedAncestor(node, stopAt) {
+  function hasSkippedAncestor(node) {
     var p = node && node.parentNode;
-    while (p && p !== stopAt) {
+    while (p && p !== document.body) {
       if (isSkippedElement(p)) return true;
       p = p.parentNode;
     }
@@ -737,18 +855,6 @@
     }
   }
 
-  function getAttr(el, name) {
-    return typeof el.getAttribute === "function" ? el.getAttribute(name) : null;
-  }
-
-  function setAttr(el, name, value) {
-    if (typeof el.setAttribute === "function") el.setAttribute(name, value);
-  }
-
-  function removeAttr(el, name) {
-    if (typeof el.removeAttribute === "function") el.removeAttribute(name);
-  }
-
   function syncElementAttrs(el) {
     if (currentLocale === "en") {
       var store = attrCache ? attrCache.get(el) : null;
@@ -761,7 +867,11 @@
         var cacheName = "data-i18n-orig-" + attr;
         var val = getAttr(el, attr);
         var orig = getAttr(el, cacheName);
-        if (val === null && orig === null) continue;
+        if (val === null) {
+          if (orig !== null) removeAttr(el, cacheName);
+          delete store[attr];
+          continue;
+        }
         if (orig === null || (store[attr] !== undefined && val !== store[attr] && val !== translateText(orig))) {
           orig = val;
           setAttr(el, cacheName, orig);
@@ -788,18 +898,42 @@
     }
   }
 
-  function walk(node, root) {
+  function syncDocumentTitle() {
+    if (typeof document.title !== "string") return;
+    var cur = document.title;
+    if (origDocTitle === null) {
+      origDocTitle = cur;
+      appliedDocTitle = cur;
+    } else if (cur !== appliedDocTitle) {
+      origDocTitle = cur;
+    }
+    if (currentLocale === "en") {
+      var next = translateText(origDocTitle);
+      if (next !== cur) document.title = next;
+      appliedDocTitle = next;
+    } else {
+      if (cur === appliedDocTitle || cur === translateText(origDocTitle)) {
+        if (cur !== origDocTitle) document.title = origDocTitle;
+      }
+      origDocTitle = null;
+      appliedDocTitle = null;
+    }
+  }
+
+  function walk(node) {
     if (!node) return;
     if (node.nodeType === 3) {
-      if (!hasSkippedAncestor(node, root)) syncTextNode(node);
+      if (!hasSkippedAncestor(node)) syncTextNode(node);
       return;
     }
-    if (node.nodeType === 1 && isSkippedElement(node)) return;
-    if (node.nodeType === 1) syncElementAttrs(node);
+    if (node.nodeType === 1) {
+      if (isSkippedElement(node) || hasSkippedAncestor(node)) return;
+      syncElementAttrs(node);
+    }
     var children = node.childNodes;
     if (!children) return;
     var list = Array.prototype.slice.call(children);
-    for (var i = 0; i < list.length; i++) walk(list[i], root);
+    for (var i = 0; i < list.length; i++) walk(list[i]);
   }
 
   function syncLocaleChrome() {
@@ -844,35 +978,47 @@
 
   function applyDom(root) {
     stopObserver();
-    var target = root || document;
-    if (target === document) {
-      if (document.body) walk(document.body, document.body);
-      if (document.documentElement && document.documentElement !== document.body) {
-        syncElementAttrs(document.documentElement);
+    try {
+      var target = root || document;
+      if (target === document) {
+        if (document.body) walk(document.body);
+        if (document.documentElement && document.documentElement !== document.body) {
+          syncElementAttrs(document.documentElement);
+        }
+        syncDocumentTitle();
+      } else {
+        walk(target);
       }
-    } else {
-      walk(target, target);
+      syncLocaleChrome();
+    } finally {
+      if (currentLocale === "en") startObserver();
     }
-    syncLocaleChrome();
-    if (currentLocale === "en") startObserver();
   }
 
   function flushPending() {
     flushScheduled = false;
-    var batch = pendingNodes;
-    pendingNodes = [];
-    if (currentLocale !== "en" || !batch.length) return;
+    var nodeBatch = pendingNodes;
+    var attrBatch = pendingAttrNodes;
+    pendingNodes = new Set();
+    pendingAttrNodes = new Set();
+    if (currentLocale !== "en" || (!nodeBatch.size && !attrBatch.size)) return;
     stopObserver();
-    for (var i = 0; i < batch.length; i++) {
-      var n = batch[i];
-      if (n && n.nodeType === 1 && !isSkippedElement(n)) walk(n, n);
-      else if (n && n.nodeType === 3) walk(n, n.parentNode || undefined);
+    try {
+      nodeBatch.forEach(function (n) {
+        if (!n || hasSkippedAncestor(n)) return;
+        if (n.nodeType === 1 && !isSkippedElement(n)) walk(n);
+        else if (n.nodeType === 3) syncTextNode(n);
+      });
+      attrBatch.forEach(function (el) {
+        if (!el || el.nodeType !== 1 || isSkippedElement(el) || hasSkippedAncestor(el)) return;
+        syncElementAttrs(el);
+      });
+    } finally {
+      if (currentLocale === "en") startObserver();
     }
-    startObserver();
   }
 
-  function scheduleFlush(node) {
-    if (pendingNodes.indexOf(node) === -1) pendingNodes.push(node);
+  function enqueueFlush() {
     if (!flushScheduled) {
       flushScheduled = true;
       if (typeof window.queueMicrotask === "function") window.queueMicrotask(flushPending);
@@ -880,17 +1026,31 @@
     }
   }
 
+  function scheduleFlush(node) {
+    pendingNodes.add(node);
+    enqueueFlush();
+  }
+
+  function scheduleAttrFlush(el) {
+    pendingAttrNodes.add(el);
+    enqueueFlush();
+  }
+
   function onMutations(mutations) {
     if (currentLocale !== "en") return;
     for (var i = 0; i < mutations.length; i++) {
       var m = mutations[i];
       if (m.type === "attributes") {
-        if (m.target) scheduleFlush(m.target);
+        if (m.target && m.target.nodeType === 1 && !isSkippedElement(m.target) && !hasSkippedAncestor(m.target)) {
+          scheduleAttrFlush(m.target);
+        }
       } else if (m.type === "characterData") {
-        if (m.target && !hasSkippedAncestor(m.target, document.body)) scheduleFlush(m.target);
+        if (m.target && !hasSkippedAncestor(m.target)) scheduleFlush(m.target);
       } else if (m.type === "childList" && m.addedNodes) {
+        if (m.target && (isSkippedElement(m.target) || hasSkippedAncestor(m.target))) continue;
         for (var j = 0; j < m.addedNodes.length; j++) {
-          scheduleFlush(m.addedNodes[j]);
+          var added = m.addedNodes[j];
+          if (added && !hasSkippedAncestor(added)) scheduleFlush(added);
         }
       }
     }
@@ -921,6 +1081,11 @@
     currentLocale = next === "en" ? "en" : "zh";
     writeStorage(STORAGE_KEY, currentLocale);
     applyDom(document);
+    if (typeof window.dispatchEvent === "function" && typeof Event === "function") {
+      try {
+        window.dispatchEvent(new Event("resize"));
+      } catch (err) {}
+    }
   }
 
   function start() {

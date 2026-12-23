@@ -286,7 +286,11 @@ def evaluate_all_cli_versions(clis: Mapping[str, Any]) -> dict[str, dict[str, An
 
 def load_bundled_skill_markdown(repo_root: Path | None = None) -> str:
     """Read the version-bound ``SKILL.md`` from the repository root as UTF-8."""
-    root = Path(repo_root).expanduser() if repo_root is not None else Path(__file__).resolve().parents[2]
+    if repo_root is not None:
+        root = Path(repo_root).expanduser()
+    else:
+        from . import resolve_runtime_root
+        root = resolve_runtime_root()
     skill_path = root / "SKILL.md"
     if not skill_path.is_file():
         raise FileNotFoundError(f"未找到版本绑定派单规范 SKILL.md：{skill_path}")
