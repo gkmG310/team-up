@@ -158,7 +158,7 @@ def configured_docker_verify_image() -> str:
     """Return the validated Docker sandbox image configured via env or default."""
     raw = str(os.environ.get("TEAMUP_DOCKER_VERIFY_IMAGE") or DEFAULT_DOCKER_VERIFY_IMAGE).strip()
     if not _IMAGE_RE.fullmatch(raw) or ".." in raw:
-        raise ValueError(f"invalid TEAMUP_DOCKER_VERIFY_IMAGE: {raw!r}")
+        raise ValueError("invalid TEAMUP_DOCKER_VERIFY_IMAGE: disallowed image reference format")
     return raw
 
 
@@ -166,7 +166,7 @@ def configured_docker_node_verify_image() -> str:
     """Return the validated Docker Node sandbox image configured via env or default."""
     raw = str(os.environ.get("TEAMUP_DOCKER_NODE_VERIFY_IMAGE") or DEFAULT_DOCKER_NODE_VERIFY_IMAGE).strip()
     if not _IMAGE_RE.fullmatch(raw) or ".." in raw:
-        raise ValueError(f"invalid TEAMUP_DOCKER_NODE_VERIFY_IMAGE: {raw!r}")
+        raise ValueError("invalid TEAMUP_DOCKER_NODE_VERIFY_IMAGE: disallowed image reference format")
     return raw
 
 
@@ -177,7 +177,7 @@ def configured_docker_python_git_verify_image() -> str:
         or DEFAULT_DOCKER_PYTHON_GIT_VERIFY_IMAGE
     ).strip()
     if not _IMAGE_RE.fullmatch(raw) or ".." in raw:
-        raise ValueError(f"invalid TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE: {raw!r}")
+        raise ValueError("invalid TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE: disallowed image reference format")
     return raw
 
 
@@ -255,7 +255,7 @@ def select_docker_verify_image(
     if explicit_image is not None:
         raw = str(explicit_image).strip()
         if not _IMAGE_RE.fullmatch(raw) or ".." in raw:
-            raise ValueError(f"invalid docker verify image: {raw!r}")
+            raise ValueError("invalid docker verify image: disallowed image reference format")
         return raw
     if container_exe in _NODE_CONTAINER_EXES:
         raw_node = os.environ.get("TEAMUP_DOCKER_NODE_VERIFY_IMAGE")
@@ -330,11 +330,7 @@ def probe_python_git_verify_image(
     except ValueError as exc:
         return {
             "ok": False,
-            "image": str(
-                os.environ.get("TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE")
-                or os.environ.get("TEAMUP_DOCKER_VERIFY_IMAGE")
-                or ""
-            ).strip(),
+            "image": "",
             "hasGitImage": False,
             "reason": str(exc),
         }
@@ -383,7 +379,7 @@ def probe_docker_verify_for_commands(
         return {
             "ok": False,
             "dockerExe": "",
-            "image": str(explicit_image).strip() if explicit_image is not None else "",
+            "image": "",
             "images": [],
             "osType": "",
             "reason": str(exc),

@@ -455,6 +455,47 @@ class TestV084Integration(unittest.TestCase):
         finally:
             bot2.stop()
 
+    def test_feishu_stale_generation_callbacks_and_repeat_start(self) -> None:
+        bot = self.feishu_bot
+        transport = self.fake_transport
+        old_on_message = transport.on_message
+        old_on_card_action = transport.on_card_action
+        gen = bot._state_gen
+
+        self.assertEqual(bot.start(), (True, "already_running"))
+        self.assertEqual(bot._state_gen, gen)
+
+        bot.stop()
+        self.assertEqual(bot.start(), (True, "started"))
+        self.assertNotEqual(bot._state_gen, gen)
+
+        project = self.store.create_project(name="P12Int", workspace_path=str(self.root / "repo-p12"))
+        approval = self.store.create_run(
+            project_id=project["project_id"], title="集成审批", scope="s",
+            cards=[{"cardId": "c1", "title": "t", "summary": "s", "paths": ["src/int.py"]}],
+            artifact_type="consult", approval_mode="strict", request_id="req-int-p12",
+        )
+        identity = {"open_id": "ou_owner_1", "chat_id": "oc_owner_1"}
+        msg_payload = {**identity, "message_id": "om_int_reuse", "text": "/status"}
+        card_payload = {
+            **identity, "actionId": "act_int_reuse", "action": "approve",
+            "targetId": approval["startRequestId"], "taskRef": approval["taskRef"],
+        }
+        before_runs = len(self.store.list_runs())
+        for stale in (
+            old_on_message(dict(msg_payload)),
+            old_on_card_action(dict(card_payload)),
+        ):
+            self.assertFalse(stale["accepted"], stale)
+            self.assertEqual(stale["reason"], "stale_connection_generation")
+        self.assertEqual(len(self.store.list_runs()), before_runs)
+        self.assertEqual(self.store.get_run_detail(approval["taskRef"])["status"], "pending_approval")
+
+        self.assertTrue(transport.on_message(dict(msg_payload))["accepted"])
+        fresh_card = transport.on_card_action(dict(card_payload))
+        self.assertTrue(fresh_card["ok"], fresh_card)
+        self.assertEqual(self.store.get_run_detail(approval["taskRef"])["status"], "running")
+
     def test_reloader_declares_v084_snapshot_files(self) -> None:
         for rel in (
             "src/teamupd/remote_access.py",

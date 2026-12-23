@@ -859,14 +859,16 @@ class FeishuBotService:
                     self._state = "disabled"
                     self._detail = "missing_credentials"
                     return False, "missing_credentials"
+                if self._state == "running":
+                    return True, "already_running"
                 self._state_gen += 1
                 gen = self._state_gen
                 self._state = "starting"
                 self._detail = ""
 
             start_kwargs: dict[str, Any] = {
-                "on_message": self.handle_inbound_message,
-                "on_card_action": self.handle_card_action,
+                "on_message": lambda evt, _gen=gen: self.handle_inbound_message(evt, _expected_gen=_gen),
+                "on_card_action": lambda evt, _gen=gen: self.handle_card_action(evt, _expected_gen=_gen),
             }
             on_failure = lambda reason, _gen=gen: self._handle_transport_failure(_gen, reason)  # noqa: E731
             if _accepts_kwarg(self._transport.start, "on_failure"):
@@ -1088,12 +1090,16 @@ class FeishuBotService:
             except Exception:
                 pass
 
-    def handle_inbound_message(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def handle_inbound_message(
+        self, payload: Mapping[str, Any], *, _expected_gen: int | None = None
+    ) -> dict[str, Any]:
         """Handle an inbound Feishu text message with whitelist, dedup, rate limit, and command routing."""
         with self._lock:
+            if _expected_gen is not None and _expected_gen != self._state_gen:
+                return {"ok": False, "accepted": False, "reason": "stale_connection_generation"}
             if not self._config.enabled or self._state != "running":
                 return {"ok": False, "accepted": False, "reason": "disabled_or_not_running"}
-            gen = self._state_gen
+            gen = self._state_gen if _expected_gen is None else _expected_gen
         if not isinstance(payload, Mapping):
             return {"ok": False, "accepted": False, "reason": "invalid_payload"}
         open_id = str(payload.get("open_id") or payload.get("openId") or "").strip()
@@ -1175,12 +1181,16 @@ class FeishuBotService:
         self._reply_text(chat_id=chat_id, open_id=open_id, text=reply)
         return {"ok": ok, "accepted": True, "command": cmd, "reply": reply}
 
-    def handle_card_action(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def handle_card_action(
+        self, payload: Mapping[str, Any], *, _expected_gen: int | None = None
+    ) -> dict[str, Any]:
         """Handle an interactive Feishu card button callback (approve/reject) with idempotency."""
         with self._lock:
+            if _expected_gen is not None and _expected_gen != self._state_gen:
+                return {"ok": False, "accepted": False, "reason": "stale_connection_generation"}
             if not self._config.enabled or self._state != "running":
                 return {"ok": False, "accepted": False, "reason": "disabled_or_not_running"}
-            gen = self._state_gen
+            gen = self._state_gen if _expected_gen is None else _expected_gen
         if not isinstance(payload, Mapping):
             return {"ok": False, "accepted": False, "reason": "invalid_payload"}
         open_id = str(payload.get("open_id") or payload.get("openId") or "").strip()

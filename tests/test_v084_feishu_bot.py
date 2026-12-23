@@ -1057,6 +1057,109 @@ class TestFeishuBot(unittest.TestCase):
         self.assertEqual(status["state"], "failed")
         self.assertIn("ws_loop_failed:ValueError", status["detail"])
 
+    def test_p1_2_stale_callbacks_rejected_without_polluting_dedup(self) -> None:
+        class _RecordingTransport(_FakeTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self.messages = []
+                self.cards = []
+
+            def start(self, *, on_message, on_card_action):  # type: ignore[no-untyped-def]
+                self.messages.append(on_message)
+                self.cards.append(on_card_action)
+                return super().start(on_message=on_message, on_card_action=on_card_action)
+
+        with tempfile.TemporaryDirectory() as td:
+            store = TeamUpStore(Path(td) / "teamup.sqlite3")
+            pid_msg = store.create_project(name="P12Msg", workspace_path=str(Path(td) / "repo-msg"))["project_id"]
+            pid_card = store.create_project(name="P12Card", workspace_path=str(Path(td) / "repo-card"))["project_id"]
+            approval_run = store.create_run(
+                project_id=pid_card, title="待审批任务", scope="s",
+                cards=[{"cardId": "c1", "title": "t", "summary": "s", "paths": ["src/a.py"]}],
+                artifact_type="consult", approval_mode="strict", request_id="req-p12-1",
+            )
+            req_id = approval_run["startRequestId"]
+            baseline_runs = len(store.list_runs())
+
+            transport = _RecordingTransport()
+            cfg = FeishuBotConfig(
+                enabled=True, app_id="cli_p12", app_secret="sec",
+                allowed_open_ids=("ou_1",), rate_limit_per_min=60,
+            )
+            svc = FeishuBotService(cfg, transport=transport, callbacks=build_feishu_callbacks(store))
+            self.assertEqual(svc.start(), (True, "started"))
+            old_on_message = transport.messages[-1]
+            old_on_card_action = transport.cards[-1]
+            gen_1 = svc._state_gen
+
+            svc.stop()
+            self.assertEqual(svc.start(), (True, "started"))
+            self.assertGreater(svc._state_gen, gen_1)
+
+            msg_payload = {"open_id": "ou_1", "message_id": "om_p12_reuse", "text": f"/dispatch {pid_msg} 代次隔离消息"}
+            card_payload = {
+                "open_id": "ou_1", "actionId": "act_p12_reuse", "action": "approve",
+                "targetId": req_id, "taskRef": approval_run["taskRef"],
+            }
+            stale_msg = old_on_message(dict(msg_payload))
+            stale_card = old_on_card_action(dict(card_payload))
+            for res in (stale_msg, stale_card):
+                self.assertFalse(res["ok"], res)
+                self.assertFalse(res["accepted"], res)
+                self.assertEqual(res["reason"], "stale_connection_generation")
+            self.assertEqual(len(store.list_runs()), baseline_runs)
+            self.assertEqual(store.get_run_detail(approval_run["taskRef"])["status"], "pending_approval")
+            self.assertNotIn("msg:om_p12_reuse", svc._action_dedup)
+            self.assertNotIn("card:act_p12_reuse", svc._action_dedup)
+
+            new_msg = transport.messages[-1](dict(msg_payload))
+            new_card = transport.cards[-1](dict(card_payload))
+            self.assertTrue(new_msg["ok"] and new_msg["accepted"], new_msg)
+            self.assertTrue(new_card["ok"] and new_card["accepted"], new_card)
+            self.assertEqual(len(store.list_runs()), baseline_runs + 1)
+            self.assertEqual(store.get_run_detail(approval_run["taskRef"])["status"], "running")
+
+    def test_p1_2_repeated_start_idempotent_and_same_gen_failure_marks_failed(self) -> None:
+        cfg = FeishuBotConfig(enabled=True, app_id="cli_p12_b", app_secret="sec", allowed_open_ids=("ou_1",))
+        entered = threading.Event()
+        release = threading.Event()
+        instances: list[object] = []
+
+        class _BoomWS:
+            def __init__(self, *a, **k) -> None:
+                instances.append(self)
+
+            def start(self) -> None:
+                entered.set()
+                release.wait(timeout=3.0)
+                raise RuntimeError("simulated ws crash after repeated start")
+
+            def stop(self) -> None:
+                pass
+
+        transport = LarkOapiTransport(cfg.app_id, cfg.app_secret, importer=lambda name: self._fake_lark_sdk(_BoomWS))
+        svc = FeishuBotService(cfg, transport=transport)
+        self.assertEqual(svc.start(), (True, "started"))
+        self.assertTrue(entered.wait(timeout=2.0))
+        ws_thread = transport._ws_thread
+        gen = svc._state_gen
+
+        self.assertEqual(svc.start(), (True, "already_running"))
+        self.assertEqual(svc._state_gen, gen)
+        self.assertIs(transport._ws_thread, ws_thread)
+        self.assertEqual(len(instances), 1)
+
+        release.set()
+        ws_thread.join(timeout=3.0)
+        self.assertFalse(ws_thread.is_alive())
+        for _ in range(100):
+            if svc.redacted_status()["state"] == "failed":
+                break
+            threading.Event().wait(0.02)
+        self.assertEqual(svc.redacted_status()["state"], "failed")
+        pushed = svc.handle_teamup_event({"kind": "ready_to_accept", "taskRef": "TASK-1"})
+        self.assertFalse(pushed["sent"])
+
     def test_dispatch_prompt_allows_code_identifiers_and_rejects_real_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             store = TeamUpStore(Path(td) / "teamup.sqlite3")

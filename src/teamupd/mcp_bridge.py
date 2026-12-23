@@ -6108,7 +6108,23 @@ def preflight_remote_card(
         try:
             images = required_docker_verify_images(cmds_list)
         except ValueError as exc:
-            image_config_error = str(exc)
+            exc_text = str(exc)
+            matched_env = next(
+                (
+                    name for name in (
+                        "TEAMUP_DOCKER_VERIFY_IMAGE",
+                        "TEAMUP_DOCKER_NODE_VERIFY_IMAGE",
+                        "TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE",
+                    )
+                    if f"invalid {name}" in exc_text
+                ),
+                "",
+            )
+            image_config_error = (
+                f"invalid {matched_env}: disallowed image reference format"
+                if matched_env
+                else "docker verify image configuration is invalid"
+            )
 
     if node_needs_git:
         warnings.append({

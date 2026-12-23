@@ -393,9 +393,15 @@ def _default_http_post(url: str, body: dict[str, Any]) -> None:
             raise RuntimeError("feishu_webhook_invalid_json_response") from exc
         if not isinstance(parsed_resp, dict):
             raise RuntimeError("feishu_webhook_invalid_json_response")
-        for key in ("code", "StatusCode"):
-            if key in parsed_resp and parsed_resp[key] is not None and parsed_resp[key] != 0:
-                raise RuntimeError(f"feishu_webhook_business_error:{key}={parsed_resp[key]}")
+        present_keys = [key for key in ("code", "StatusCode") if key in parsed_resp]
+        if not present_keys:
+            raise RuntimeError("feishu_webhook_missing_code")
+        for key in present_keys:
+            val = parsed_resp[key]
+            if type(val) is not int or val != 0:
+                raise RuntimeError(f"feishu_webhook_business_error:{key}")
+        if len(present_keys) == 2 and parsed_resp["code"] != parsed_resp["StatusCode"]:
+            raise RuntimeError("feishu_webhook_conflicting_codes")
 
 
 def _sanitize_bridge_message(raw: str, *, max_bytes: int = 4096) -> str:
@@ -555,10 +561,10 @@ class TerminalNotifyService:
         if kind == "artifact_accepted":
             return "accepted", detail
         for cand in (
-            (detail or {}).get("status"),
             meta.get("status"),
             meta.get("runStatus"),
             meta.get("terminalState"),
+            (detail or {}).get("status"),
         ):
             st = str(cand or "").strip().lower()
             if st in TERMINAL_NOTIFY_STATUSES:

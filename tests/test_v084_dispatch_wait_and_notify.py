@@ -2515,5 +2515,351 @@ class TestCodexR2ServerNotifyCliFixes(unittest.TestCase):
             self.assertTrue(str(ctx.exception.message).startswith("远程工作卡预检未通过："), ctx.exception.message)
 
 
+class TestCodexR3P2Fixes(unittest.TestCase):
+    """Regression tests for Codex R3 P2-1, P2-2, P2-4 and P2-5."""
+
+    @staticmethod
+    def _create_consult_run(store: TeamUpStore, title: str = "R3 task") -> str:
+        detail = store.create_run(
+            project_id="proj-default",
+            title=title,
+            scope="readonly check",
+            lead_role="codex",
+            base_commit="",
+            cards=[{
+                "cardId": "card-1",
+                "title": title,
+                "summary": "check status",
+                "paths": [],
+                "eligibleRoles": ["codex"],
+            }],
+            artifact_type="consult",
+            approval_mode="auto",
+        )
+        return detail["taskRef"]
+
+    @contextlib.contextmanager
+    def _workbench_serving(self, status: int, payload: dict, token: str = "tok-r3-test-0123456789abcdef"):
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                pass
+
+            def _write_json(self, code: int, body_obj: dict) -> None:
+                raw = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                parsed = urlparse(self.path)
+                if parsed.path == "/api/cli/proof":
+                    challenge = (parse_qs(parsed.query).get("challenge") or [""])[0]
+                    proof = hmac.new(
+                        token.encode("ascii"),
+                        ("teamup.cli_session.v1:" + challenge).encode("ascii"),
+                        hashlib.sha256,
+                    ).hexdigest()
+                    self._write_json(200, {"proof": proof})
+                    return
+                self._write_json(404, {"ok": False, "code": "not_found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                self._write_json(status, payload)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            wb = teamup_cli.Workbench.__new__(teamup_cli.Workbench)
+            wb.port = int(srv.server_address[1])
+            wb.token = token
+            yield wb
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5.0)
+
+    def test_p2_1_delayed_workbench_sync_events_deliver_only_real_cancelled(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = TeamUpStore(Path(td) / "teamup.sqlite3")
+            tref = self._create_consult_run(store, title="Cancel ordering")
+            store.set_run_notify_config(tref, validate_notify_config({
+                "webhookUrl": "https://hooks.example.com/cancel-order",
+                "events": ["ready_to_accept", "cancelled"],
+            }))
+
+            collected: list[dict] = []
+
+            def collect_sync(ev: dict) -> None:
+                st = str((ev.get("meta") or {}).get("status") or "")
+                if (
+                    ev.get("kind") == "workbench_sync"
+                    and ev.get("taskId") == tref
+                    and st in ("ready_to_accept", "cancelled")
+                ):
+                    collected.append(ev)
+
+            store._on_event = collect_sync
+            with store._tx() as (conn, _):
+                conn.execute("UPDATE runs SET status = 'ready_to_accept' WHERE task_ref = ?", (tref,))
+            store.emit_event(
+                kind="workbench_sync",
+                project_id="proj-default",
+                task_ref=tref,
+                text="任务状态更新为 ready_to_accept",
+                meta={"status": "ready_to_accept"},
+            )
+            store.cancel_run(tref, prune=False)
+
+            ready_evs = [e for e in collected if e["meta"]["status"] == "ready_to_accept"]
+            cancel_evs = [e for e in collected if e["meta"]["status"] == "cancelled"]
+            self.assertTrue(ready_evs)
+            self.assertTrue(cancel_evs)
+
+            sent: list[dict] = []
+            svc = TerminalNotifyService(
+                store,
+                http_post=lambda u, b: sent.append(b),
+                bridge_sender=lambda a, p: None,
+                max_retries=0,
+                retry_delay_sec=0.0,
+            )
+            try:
+                # Delayed consumption AFTER run is already cancelled in SQLite.
+                svc.handle_event(ready_evs[0])
+                svc.handle_event(cancel_evs[0])
+                self.assertTrue(svc.flush(timeout=5.0))
+            finally:
+                svc.stop()
+
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["status"], "cancelled")
+            self.assertNotIn("ready_to_accept", json.dumps(sent[0], ensure_ascii=False))
+            with store._read() as conn:
+                stale_rows = conn.execute(
+                    "SELECT COUNT(*) AS c FROM terminal_notify_dedup WHERE task_ref = ? AND status LIKE 'ready_to_accept%'",
+                    (tref,),
+                ).fetchone()["c"]
+            self.assertEqual(stale_rows, 0)
+
+    def test_p2_2_feishu_strict_code_rejects_bad_shapes_and_allows_replay(self) -> None:
+        feishu_url = "https://open.feishu.cn/open-apis/bot/v2/hook/r3-hook"
+        generic_url = "https://hooks.example.com/notify"
+        fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+        class _FakeResp:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n: int = -1) -> bytes:
+                return self._payload[:n]
+
+        def post_with_response(url: str, payload: bytes) -> None:
+            opener = SimpleNamespace(open=lambda req, timeout=None: _FakeResp(payload))
+            with mock.patch("socket.getaddrinfo", return_value=fake_addrinfo), \
+                 mock.patch("urllib.request.build_opener", return_value=opener):
+                _default_http_post(url, {"msg_type": "text"})
+
+        rejected = [
+            {},
+            {"code": None},
+            {"code": False},
+            {"code": True},
+            {"code": "0"},
+            {"code": 0.0},
+            {"code": 0, "StatusCode": 1},
+            {"code": 19024},
+            {"StatusCode": 19024},
+        ]
+        for body in rejected:
+            with self.assertRaises(RuntimeError, msg=f"expected rejection for {body!r}"):
+                post_with_response(feishu_url, json.dumps(body).encode("utf-8"))
+
+        for ok_body in ({"code": 0}, {"StatusCode": 0}, {"code": 0, "StatusCode": 0}):
+            post_with_response(feishu_url, json.dumps(ok_body).encode("utf-8"))
+        post_with_response(generic_url, b"{}")
+
+        with tempfile.TemporaryDirectory() as td:
+            store = TeamUpStore(Path(td) / "teamup.sqlite3")
+            tref = self._create_consult_run(store, "Feishu strict retry")
+            with store._tx() as (conn, _):
+                conn.execute("UPDATE runs SET status = 'ready_to_accept' WHERE task_ref = ?", (tref,))
+            store.set_run_notify_config(tref, validate_notify_config({"webhookUrl": feishu_url}))
+
+            state = {"payload": b"{}", "calls": 0, "delivered": []}
+
+            def http_post(u: str, body: dict) -> None:
+                state["calls"] += 1
+                post_with_response(u, state["payload"])
+                state["delivered"].append(body)
+
+            svc = TerminalNotifyService(
+                store,
+                http_post=http_post,
+                bridge_sender=lambda a, p: None,
+                max_retries=1,
+                retry_delay_sec=0.0,
+            )
+            try:
+                ev = {
+                    "kind": "workbench_sync",
+                    "projectId": "proj-default",
+                    "taskId": tref,
+                    "text": "done",
+                    "meta": {"status": "ready_to_accept"},
+                }
+                for idx, bad_body in enumerate(rejected):
+                    with store._tx() as (conn, _):
+                        conn.execute(
+                            "UPDATE runs SET issue_version = ?, status = 'ready_to_accept' WHERE task_ref = ?",
+                            (idx + 1, tref),
+                        )
+                    state["payload"] = json.dumps(bad_body).encode("utf-8")
+                    before_calls = state["calls"]
+                    before_delivered = len(state["delivered"])
+                    svc.handle_event(ev)
+                    self.assertTrue(svc.flush(timeout=5.0))
+                    self.assertEqual(state["calls"] - before_calls, 2)
+                    self.assertEqual(len(state["delivered"]), before_delivered)
+
+                    ok_payload = {"code": 0} if idx % 2 == 0 else {"StatusCode": 0}
+                    state["payload"] = json.dumps(ok_payload).encode("utf-8")
+                    svc.handle_event(ev)
+                    self.assertTrue(svc.flush(timeout=5.0))
+                    self.assertEqual(len(state["delivered"]), before_delivered + 1)
+                    self.assertIn("ready_to_accept", state["delivered"][-1]["content"]["text"])
+            finally:
+                svc.stop()
+
+    def test_p2_4_over_64_blockers_keeps_first_64_and_reports_omitted(self) -> None:
+        blockers = [
+            {
+                "code": "sensitive_path_denied",
+                "cardId": f"c{i:02d}",
+                "message": f"raw server message {i}",
+            }
+            for i in range(65)
+        ]
+        payload = {
+            "ok": False,
+            "code": "remote_preflight_blocked",
+            "error": "远程工作卡预检未通过：包含敏感路径或脱敏拦截项",
+            "preflightBlockers": blockers,
+        }
+        with self._workbench_serving(400, payload) as wb:
+            with self.assertRaises(teamup_cli.CliError) as ctx:
+                wb.call("/api/cli/dispatch", data={"projectId": "proj-x", "spec": {}})
+
+        details = ctx.exception.details
+        kept = details.get("preflightBlockers") or []
+        self.assertEqual(len(kept), 64)
+        self.assertEqual(details.get("preflightBlockersTotal"), 65)
+        self.assertEqual(details.get("preflightBlockersOmitted"), 1)
+        self.assertEqual(kept[0]["cardId"], "c00")
+        self.assertEqual(kept[-1]["cardId"], "c63")
+        self.assertNotIn("raw server message", json.dumps(kept, ensure_ascii=False))
+        for b in kept:
+            self.assertIn("敏感", b["message"])
+
+    def test_p2_5_invalid_image_config_never_echoes_raw_value_across_layers(self) -> None:
+        from teamupd import docker_verify, mcp_bridge
+
+        secret_marker = "SYNTHETIC_EXAMPLE_NEVER_REAL"
+        bad_val = f"invalid value token={secret_marker}"
+        env_names = (
+            "TEAMUP_DOCKER_VERIFY_IMAGE",
+            "TEAMUP_DOCKER_NODE_VERIFY_IMAGE",
+            "TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE",
+        )
+        clean_env = {k: v for k, v in os.environ.items() if k not in env_names}
+
+        # 1) docker_verify layer: ValueError and probe results must not echo raw config value
+        for env_name, fn, sample_cmd in (
+            ("TEAMUP_DOCKER_VERIFY_IMAGE", docker_verify.configured_docker_verify_image, "python -m pytest tests/test_x.py"),
+            ("TEAMUP_DOCKER_NODE_VERIFY_IMAGE", docker_verify.configured_docker_node_verify_image, "node --check app.js"),
+            ("TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE", docker_verify.configured_docker_python_git_verify_image, "git status"),
+        ):
+            with mock.patch.dict(os.environ, {**clean_env, env_name: bad_val}, clear=True):
+                with self.assertRaises(ValueError) as ctx:
+                    fn()
+                self.assertIn(f"invalid {env_name}", str(ctx.exception))
+                self.assertNotIn(secret_marker, str(ctx.exception))
+                with self.assertRaises(ValueError) as ctx_req:
+                    docker_verify.required_docker_verify_images([sample_cmd])
+                self.assertNotIn(secret_marker, str(ctx_req.exception))
+                probe_res = docker_verify.probe_python_git_verify_image(probe_fn=lambda **kw: {"ok": True})
+                self.assertNotIn(secret_marker, json.dumps(probe_res, ensure_ascii=False))
+
+        # 2) mcp_bridge layer: real ValueError and arbitrary uncontrolled ValueError are both sanitized
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {**clean_env, "TEAMUP_DOCKER_VERIFY_IMAGE": bad_val}, clear=True):
+                res = mcp_bridge.preflight_remote_card(
+                    repo,
+                    role="geminiweb",
+                    paths=["ok.py"],
+                    verify_commands=["python -m pytest tests/test_x.py"],
+                    verify_checker=lambda _cmds: {"ok": True, "reason": ""},
+                )
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["blockers"])
+            self.assertNotIn(secret_marker, json.dumps(res, ensure_ascii=False))
+
+            with mock.patch.object(
+                mcp_bridge,
+                "required_docker_verify_images",
+                side_effect=ValueError(f"uncontrolled failure: {bad_val}"),
+            ):
+                res_uncontrolled = mcp_bridge.preflight_remote_card(
+                    repo,
+                    role="geminiweb",
+                    paths=["ok.py"],
+                    verify_commands=["python -m pytest tests/test_x.py"],
+                    verify_checker=lambda _cmds: {"ok": True, "reason": ""},
+                )
+            self.assertFalse(res_uncontrolled["ok"])
+            self.assertNotIn(secret_marker, json.dumps(res_uncontrolled, ensure_ascii=False))
+
+        # 3) Workbench.call layer: server-provided blocker message never leaks to CLI details
+        err_payload = {
+            "ok": False,
+            "code": "remote_preflight_blocked",
+            "error": "远程工作卡预检未通过：隔离验证镜像不可用或 Docker 隔离验测运行时就绪检查未通过",
+            "preflightBlockers": [
+                {"code": "invalid_verify_image", "message": bad_val},
+                {"code": "git_verify_image_unavailable", "message": f"invalid TEAMUP_DOCKER_VERIFY_IMAGE: {bad_val}"},
+                {"code": "isolated_verify_unavailable", "message": bad_val},
+                {"code": "workspace_missing", "message": bad_val},
+                {"code": "unknown_custom_blocker", "message": bad_val},
+            ],
+        }
+        with self._workbench_serving(400, err_payload) as wb:
+            with self.assertRaises(teamup_cli.CliError) as ctx_cli:
+                wb.call("/api/cli/dispatch", data={"projectId": "proj-x", "spec": {}})
+
+        self.assertNotIn(secret_marker, str(ctx_cli.exception.error))
+        details_dump = json.dumps(ctx_cli.exception.details, ensure_ascii=False)
+        self.assertNotIn(secret_marker, details_dump)
+        out_blockers = ctx_cli.exception.details.get("preflightBlockers") or []
+        self.assertEqual(len(out_blockers), 5)
+        for item in out_blockers:
+            self.assertIn("message", item)
+            self.assertNotEqual(item["message"], bad_val)
+
+
 if __name__ == "__main__":
     unittest.main()

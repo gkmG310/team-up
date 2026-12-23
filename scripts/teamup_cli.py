@@ -414,6 +414,24 @@ def _is_under_tempdir(path: Path) -> bool:
     return False
 
 
+_PREFLIGHT_BLOCKER_SAFE_MESSAGES = {
+    "invalid_verify_image": "隔离验证镜像配置非法，请修正镜像名称后重试。",
+    "git_verify_image_unavailable": "隔离验证镜像不可用（需包含 git），请检查镜像配置与 Docker 运行环境。",
+    "isolated_verify_unavailable": "隔离验证镜像不可用或 Docker 隔离验测运行时就绪检查未通过。",
+    "verify_image_unavailable": "隔离验证镜像不可用，请检查镜像配置与 Docker 运行环境。",
+    "docker_verify_unavailable": "Docker 隔离验测运行时就绪检查未通过。",
+    "sensitive_path_denied": "写入路径涉及敏感文件或目录，已拒绝派发。",
+    "ambiguous_redaction_denied": "文件内容触发模糊脱敏拦截，无法安全提供给远程执行端。",
+    "symlink_path_denied": "写入路径包含符号链接，已拒绝派发。",
+    "binary_file_denied": "写入路径包含二进制文件，已拒绝派发。",
+    "file_too_large": "写入路径包含超大文件，超出远程读取限制。",
+    "workspace_missing": "项目工作区目录不存在，无法执行远程隔离验测。",
+    "node_git_verify_unsupported": "Node 验收命令依赖 git，但默认 Node 隔离镜像不含 git。",
+    "path_outside_workspace": "写入路径超出项目工作区范围，已拒绝派发。",
+    "invalid_workspace_path": "写入路径格式非法，已拒绝派发。",
+}
+
+
 class Workbench:
     def __init__(self):
         self.port = 0
@@ -733,9 +751,9 @@ class Workbench:
                 err_text = hints.get(code)
                 if code in ("remote_preflight_blocked", "workspace_missing"):
                     raw_blockers = parsed.get("preflightBlockers")
-                    if isinstance(raw_blockers, list) and len(raw_blockers) <= 64:
+                    if isinstance(raw_blockers, list):
                         safe_blockers = []
-                        for b_item in raw_blockers:
+                        for b_item in raw_blockers[:64]:
                             if not isinstance(b_item, dict):
                                 continue
                             b_code = b_item.get("code")
@@ -750,14 +768,16 @@ class Workbench:
                                     and all(isinstance(im, str) and re.fullmatch(r"[a-z0-9][a-z0-9._/:@-]{0,200}", im)
                                             for im in b_imgs)):
                                 b_entry["images"] = list(b_imgs)
-                            b_msg = b_item.get("message")
-                            if isinstance(b_msg, str):
-                                b_msg_clean = b_msg[:240]
-                                if not (self.token and self.token in b_msg_clean):
-                                    b_entry["message"] = b_msg_clean
+                            b_entry["message"] = _PREFLIGHT_BLOCKER_SAFE_MESSAGES.get(
+                                b_code,
+                                "预检未通过，请检查任务卡配置与隔离验证环境。",
+                            )
                             safe_blockers.append(b_entry)
                         if safe_blockers:
                             details["preflightBlockers"] = safe_blockers
+                        if len(raw_blockers) > 64:
+                            details["preflightBlockersTotal"] = len(raw_blockers)
+                            details["preflightBlockersOmitted"] = len(raw_blockers) - len(safe_blockers)
                     srv_err = parsed.get("error")
                     if (isinstance(srv_err, str) and 0 < len(srv_err) <= 500
                             and not any(ord(ch) < 32 or ord(ch) == 127 for ch in srv_err)
