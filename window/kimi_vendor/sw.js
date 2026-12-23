@@ -11,6 +11,7 @@ const STATIC_SHELL_PATHS = new Set([
   "/public-projection.js",
   "/dsh-adapter.js",
   "/app.js",
+  "/workbench-catalog.js",
   "/workbench-sse.js",
   "/i18n.js",
   "/window-status.js",

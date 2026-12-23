@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Team Up",
+  "version": "0.8.8",
+  "identifier": "dev.teamup.workbench",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Team Up",
+        "width": 1360,
+        "height": 880,
+        "minWidth": 960,
+        "minHeight": 640,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: http://127.0.0.1:8766 http://localhost:8766; connect-src 'self' http://127.0.0.1:8766 http://localhost:8766; frame-src 'self' http://127.0.0.1:8766 http://localhost:8766; object-src 'none'; base-uri 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "DeveloperTool",
+    "shortDescription": "Team Up multi-agent workbench desktop shell",
+    "longDescription": "Lightweight 100% Rust Tauri v2 desktop wrapper for the Team Up local multi-agent workbench."
+  }
+}

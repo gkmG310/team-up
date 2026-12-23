@@ -1,22 +1,24 @@
 (() => {
   "use strict";
 
-  const roles = [
-    ["codex", "Codex", "C"],
-    ["dsh", "DSH", "D"],
-    ["opencode", "OpenCode", "O"],
-    ["kimiwork", "Kimi Work", "W"],
-    ["geminiweb", "Gemini Web", "G"],
-    ["kimicode", "Kimi Code", "K"],
-    ["antigravity", "Antigravity", "A"],
-  ];
-  const optInRoles = {
-    zcode: ["Z-Code", "Z"],
-    codebuddy: ["CodeBuddy", "CB"],
-  };
-  const PULL_WORKER_ROLES = new Set(["kimiwork", "geminiweb"]);
-  const isPullWorkerRole = (r) => PULL_WORKER_ROLES.has(String(r || "").trim().toLowerCase());
-  const modeRoles = ["codex", "dsh", "opencode", "kimicode", "antigravity", "zcode", "codebuddy"];
+  const workbenchCatalog = (typeof globalThis !== "undefined"
+    && globalThis.TeamUpWorkbenchCatalog
+    && typeof globalThis.TeamUpWorkbenchCatalog === "object")
+    ? globalThis.TeamUpWorkbenchCatalog
+    : {};
+  const roles = Array.isArray(workbenchCatalog.roles) ? workbenchCatalog.roles : [];
+  const optInRoles = (workbenchCatalog.optInRoles && typeof workbenchCatalog.optInRoles === "object")
+    ? workbenchCatalog.optInRoles
+    : {};
+  const PULL_WORKER_ROLES = new Set(
+    Array.isArray(workbenchCatalog.pullWorkerRoles)
+      ? workbenchCatalog.pullWorkerRoles
+      : ["kimiwork", "geminiweb"],
+  );
+  const isPullWorkerRole = typeof workbenchCatalog.isPullWorkerRole === "function"
+    ? workbenchCatalog.isPullWorkerRole
+    : (r) => PULL_WORKER_ROLES.has(String(r || "").trim().toLowerCase());
+  const modeRoles = Array.isArray(workbenchCatalog.modeRoles) ? workbenchCatalog.modeRoles : [];
   let hostsCatalog = null;
   let hostsCatalogById = new Map();
   let hostsCatalogRevision = 0;
@@ -149,74 +151,15 @@
     hostsCatalogInFlight = request;
     return request;
   }
-  const tierLabels = {
-    auto: "常规自动 · 关键确认",
-    strict: "每步都问我",
-    turbo: "尽量自动",
-  };
-  const bindingStates = { verified: "已连接", expired: "需重新连接", unverified: "待连接", unbound: "未连接" };
-  const sleepStates = {
-    sleeping: ["待命中", "waiting-context"],
-    ready: ["就绪", "pending-receipt"],
-    working: ["处理中", "executing"],
-  };
-  const notificationStates = {
-    pending_approval: ["等待你确认", "pending-approval"],
-    blocked: ["需要你协助", "blocked"],
-    completed: ["已全部完成", "codex-accepted"],
-  };
-  const activityLabels = {
-    executing: ["正在处理", "executing"],
-    working: ["正在处理", "executing"],
-    returned: ["已完成改动", "returned"],
-    "needs-verification": ["待核验", "needs-verification"],
-    blocked: ["需要协助", "blocked"],
-    accepted: ["已完成", "accepted"],
-    pending: ["待开始", "pending"],
-    waiting: ["排队中", "pending"],
-    sleeping: ["待命中", "pending"],
-    idle: ["空闲", "pending"],
-  };
-  const reviewVerdictLabels = {
-    pass: ["审查通过", "is-pass"],
-    concern: ["存在关注项", "is-concern"],
-    blocker: ["阻断放行", "is-blocker"],
-  };
-  const opsOverallLabels = {
-    healthy: ["运行正常", "is-healthy"],
-    action_required: ["需处理", "is-action_required"],
-    unverified: ["部分待核验", "is-action_required"],
-    locked: ["存在占用锁", "is-locked"],
-    degraded: ["服务异常", "is-degraded"],
-  };
-  const opsHostLabels = {
-    ready: ["就绪", "ok"],
-    needs_attention: ["待处理", "warn"],
-    missing: ["未配置", "danger"],
-    unverified: ["待核验", "muted"],
-  };
-  const sseEventKinds = [
-    "lead_thinking",
-    "lead_plan",
-    "worker_claimed",
-    "worker_progress",
-    "worker_blocked",
-    "worker_handback",
-    "advisor_consult",
-    "review_committee",
-    "review_blocked",
-    "user_followup",
-    "mention_delivered",
-    "mention_undelivered",
-    "decision_confirmed",
-    "artifact_accepted",
-    "artifact_acceptance_blocked",
-    "readback_recorded",
-    "controlled_op_readback",
-    "lead_summary",
-    "workbench_sync",
-    "approval_decided",
-  ];
+  const tierLabels = workbenchCatalog.tierLabels || {};
+  const bindingStates = workbenchCatalog.bindingStates || {};
+  const sleepStates = workbenchCatalog.sleepStates || {};
+  const notificationStates = workbenchCatalog.notificationStates || {};
+  const activityLabels = workbenchCatalog.activityLabels || {};
+  const reviewVerdictLabels = workbenchCatalog.reviewVerdictLabels || {};
+  const opsOverallLabels = workbenchCatalog.opsOverallLabels || {};
+  const opsHostLabels = workbenchCatalog.opsHostLabels || {};
+  const sseEventKinds = Array.isArray(workbenchCatalog.sseEventKinds) ? workbenchCatalog.sseEventKinds : [];
 
   const shell = document.getElementById("teamup-workbench");
   const splitPane = document.getElementById("todos-split");
