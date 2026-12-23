@@ -8,8 +8,10 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -622,23 +624,56 @@ class TestV084RemoteAccess(unittest.TestCase):
             )
 
     def test_default_data_root_matches_daemon_and_cli_echoes_data_root_and_revoke(self) -> None:
-        orig_cwd = os.getcwd()
-        orig_env = os.environ.get("TEAMUP_DATA_ROOT")
-        try:
-            with tempfile.TemporaryDirectory() as cwd_tmp:
-                os.environ.pop("TEAMUP_DATA_ROOT", None)
-                try:
-                    os.chdir(cwd_tmp)
-                    resolved = _default_data_root()
-                    self.assertEqual(resolved, DEFAULT_DATA_ROOT)
-                    self.assertNotEqual(resolved, Path.cwd() / "data")
-                finally:
-                    os.chdir(orig_cwd)
-        finally:
-            if orig_env is None:
-                os.environ.pop("TEAMUP_DATA_ROOT", None)
+        with tempfile.TemporaryDirectory() as cwd_tmp:
+            base_env = {k: v for k, v in os.environ.items() if k != "TEAMUP_DATA_ROOT"}
+            src_str = str(REPO / "src")
+            if base_env.get("PYTHONPATH"):
+                base_env["PYTHONPATH"] = src_str + os.pathsep + base_env["PYTHONPATH"]
             else:
-                os.environ["TEAMUP_DATA_ROOT"] = orig_env
+                base_env["PYTHONPATH"] = src_str
+
+            code_clear = (
+                "import os\n"
+                "from pathlib import Path\n"
+                "from teamupd import DEFAULT_DATA_ROOT\n"
+                "from teamupd.remote_access import _default_data_root\n"
+                "assert 'TEAMUP_DATA_ROOT' not in os.environ\n"
+                "resolved = _default_data_root()\n"
+                "assert resolved == DEFAULT_DATA_ROOT != Path.cwd() / 'data', (resolved, DEFAULT_DATA_ROOT)\n"
+            )
+            proc1 = subprocess.run(
+                [sys.executable, "-B", "-c", code_clear],
+                cwd=cwd_tmp,
+                env=dict(base_env),
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(proc1.returncode, 0, f"child1 failed:\n{proc1.stdout}\n{proc1.stderr}")
+
+            custom_tmp = str(Path(cwd_tmp) / "custom_data_root")
+            env2 = dict(base_env)
+            env2["TEAMUP_DATA_ROOT"] = custom_tmp
+            code_custom = (
+                "import os\n"
+                "from pathlib import Path\n"
+                "from teamupd import DEFAULT_DATA_ROOT\n"
+                "from teamupd.remote_access import _default_data_root\n"
+                "resolved = _default_data_root()\n"
+                "assert resolved == DEFAULT_DATA_ROOT == Path(os.environ['TEAMUP_DATA_ROOT'])\n"
+                f"assert resolved == Path({custom_tmp!r}), (resolved, DEFAULT_DATA_ROOT)\n"
+            )
+            proc2 = subprocess.run(
+                [sys.executable, "-B", "-c", code_custom],
+                cwd=cwd_tmp,
+                env=env2,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(proc2.returncode, 0, f"child2 failed:\n{proc2.stdout}\n{proc2.stderr}")
 
         # Revoke on an empty directory must report configExists=False and revokedSessions=0 without creating a file.
         with tempfile.TemporaryDirectory() as empty_tmp:
@@ -694,6 +729,165 @@ class TestV084RemoteAccess(unittest.TestCase):
 
             # Running daemon manager must immediately reject the revoked session cookie.
             self.assertFalse(server_mgr.validate_session(f"{COOKIE_NAME}={token}"))
+
+    def test_cross_process_lock_interleaving_never_resurrects_revoked_session(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k != "TEAMUP_DATA_ROOT"}
+        src_str = str(REPO / "src")
+        env["PYTHONPATH"] = src_str + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        popen_kw = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True, "env": env}
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+        def wait_file(proc: subprocess.Popen, path: Path) -> None:
+            deadline = time.monotonic() + 20.0
+            while not path.exists():
+                if proc.poll() is not None:
+                    out, err = proc.communicate(timeout=5)
+                    self.fail(f"child exited early ({proc.returncode}):\n{out}\n{err}")
+                if time.monotonic() > deadline:
+                    self.fail(f"timed out waiting for child signal {path}")
+                time.sleep(0.02)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+
+            # Interleave 1: child1 holds cross-process lock inside revoke_session(B);
+            # CLI `revoke` blocks on the lock and runs after child1 releases it.
+            root1 = base / "case1"
+            mgr1 = RemoteAccessManager(root1)
+            mgr1.configure(enabled=True, allowed_hosts=["my-pc.tail12345.ts.net"])
+            mgr1.set_pin("111111")
+            token_a1, _ = mgr1.create_session("phone-A")
+            token_b1, _ = mgr1.create_session("phone-B")
+            cookie_a1 = f"{COOKIE_NAME}={token_a1}"
+            cookie_b1 = f"{COOKIE_NAME}={token_b1}"
+
+            ready1 = base / "ready1.flag"
+            go1 = base / "go1.flag"
+            child1_script = (
+                "import sys, time\n"
+                "from pathlib import Path\n"
+                "from teamupd.remote_access import RemoteAccessManager\n"
+                "root, cookie_b = Path(sys.argv[1]), sys.argv[2]\n"
+                "ready, go = Path(sys.argv[3]), Path(sys.argv[4])\n"
+                "mgr = RemoteAccessManager(root)\n"
+                "with mgr._cross_process_lock():\n"
+                "    ready.write_text('1', encoding='utf-8')\n"
+                "    deadline = time.monotonic() + 20\n"
+                "    while not go.exists():\n"
+                "        if time.monotonic() > deadline:\n"
+                "            raise SystemExit('timeout waiting for go')\n"
+                "        time.sleep(0.02)\n"
+                "    mgr.revoke_session(cookie_b)\n"
+            )
+            p_child1 = subprocess.Popen(
+                [sys.executable, "-B", "-c", child1_script, str(root1), cookie_b1, str(ready1), str(go1)],
+                **popen_kw,
+                creationflags=no_window,
+            )
+            p_cli = None
+            try:
+                wait_file(p_child1, ready1)
+                p_cli = subprocess.Popen(
+                    [sys.executable, "-B", "-m", "teamupd.remote_access", "--data-root", str(root1), "revoke"],
+                    **popen_kw,
+                    creationflags=no_window,
+                )
+                time.sleep(0.3)
+                self.assertIsNone(p_cli.poll(), "CLI revoke must block while child1 holds cross-process lock")
+                go1.write_text("1", encoding="utf-8")
+                self.assertEqual(p_child1.wait(timeout=20), 0, "child1 failed")
+                cli_out, cli_err = p_cli.communicate(timeout=20)
+                self.assertEqual(p_cli.returncode, 0, f"CLI revoke failed:\n{cli_out}\n{cli_err}")
+            finally:
+                for proc in (p_child1, p_cli):
+                    if proc is not None:
+                        if proc.poll() is None:
+                            proc.kill()
+                        proc.communicate(timeout=5)
+
+            fresh1 = RemoteAccessManager(root1)
+            for obs_mgr in (mgr1, fresh1):
+                self.assertGreaterEqual(obs_mgr.device_generation, 2)
+                self.assertFalse(obs_mgr.validate_session(cookie_a1))
+
+            # Interleave 2: CLI `revoke` runs first; a stale manager in child2 then performs
+            # delayed revoke_session(B), set_pin, and create_session on its old in-memory state.
+            root2 = base / "case2"
+            mgr2 = RemoteAccessManager(root2)
+            mgr2.configure(enabled=True, allowed_hosts=["my-pc.tail12345.ts.net"])
+            mgr2.set_pin("111111")
+            token_a2, _ = mgr2.create_session("phone-A")
+            token_b2, _ = mgr2.create_session("phone-B")
+            cookie_a2 = f"{COOKIE_NAME}={token_a2}"
+            cookie_b2 = f"{COOKIE_NAME}={token_b2}"
+
+            ready2 = base / "ready2.flag"
+            go2 = base / "go2.flag"
+            res2_path = base / "res2.json"
+            child2_script = (
+                "import json, sys, time\n"
+                "from pathlib import Path\n"
+                "from teamupd.remote_access import COOKIE_NAME, RemoteAccessManager\n"
+                "root = Path(sys.argv[1])\n"
+                "cookie_a, cookie_b = sys.argv[2], sys.argv[3]\n"
+                "ready, go, res = Path(sys.argv[4]), Path(sys.argv[5]), Path(sys.argv[6])\n"
+                "stale = RemoteAccessManager(root)\n"
+                "ready.write_text('1', encoding='utf-8')\n"
+                "deadline = time.monotonic() + 20\n"
+                "while not go.exists():\n"
+                "    if time.monotonic() > deadline:\n"
+                "        raise SystemExit('timeout waiting for go')\n"
+                "    time.sleep(0.02)\n"
+                "stale.revoke_session(cookie_b)\n"
+                "stale.set_pin('333333')\n"
+                "late_token, _ = stale.create_session('late-pair')\n"
+                "obs = {\n"
+                "    'gen': stale.device_generation,\n"
+                "    'a_valid': stale.validate_session(cookie_a),\n"
+                "    'pin_ok': stale.verify_pin('333333')['ok'],\n"
+                "    'late_valid': stale.validate_session(f'{COOKIE_NAME}={late_token}'),\n"
+                "}\n"
+                "res.write_text(json.dumps(obs), encoding='utf-8')\n"
+            )
+            p_child2 = subprocess.Popen(
+                [
+                    sys.executable, "-B", "-c", child2_script,
+                    str(root2), cookie_a2, cookie_b2, str(ready2), str(go2), str(res2_path),
+                ],
+                **popen_kw,
+                creationflags=no_window,
+            )
+            try:
+                wait_file(p_child2, ready2)
+                cli2 = subprocess.run(
+                    [sys.executable, "-B", "-m", "teamupd.remote_access", "--data-root", str(root2), "revoke"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=20,
+                    check=False,
+                    creationflags=no_window,
+                )
+                self.assertEqual(cli2.returncode, 0, f"CLI revoke failed:\n{cli2.stdout}\n{cli2.stderr}")
+                go2.write_text("1", encoding="utf-8")
+                self.assertEqual(p_child2.wait(timeout=20), 0, "child2 failed")
+            finally:
+                if p_child2.poll() is None:
+                    p_child2.kill()
+                p_child2.communicate(timeout=5)
+
+            obs2 = json.loads(res2_path.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(obs2["gen"], 2)
+            self.assertFalse(obs2["a_valid"])
+            self.assertTrue(obs2["pin_ok"])
+            self.assertTrue(obs2["late_valid"])
+
+            fresh2 = RemoteAccessManager(root2)
+            for obs_mgr in (mgr2, fresh2):
+                self.assertGreaterEqual(obs_mgr.device_generation, 2)
+                self.assertFalse(obs_mgr.validate_session(cookie_a2))
+            disk_gen = json.loads((root2 / "remote_access.json").read_text(encoding="utf-8"))["deviceGeneration"]
+            self.assertGreaterEqual(disk_gen, 2)
 
 
 if __name__ == "__main__":

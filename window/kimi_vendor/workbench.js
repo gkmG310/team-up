@@ -16300,15 +16300,19 @@
   let snapshotPollTimer = null;
   let remoteSessionActive = false;
   let remoteSessionAuthenticated = true;
+  let remoteAuthEpoch = 0;
 
   function poll() {
+    const pollEpoch = remoteAuthEpoch;
     if (remoteSessionActive && !remoteSessionAuthenticated) {
+      if (snapshotPollTimer) window.clearTimeout(snapshotPollTimer);
       snapshotPollTimer = null;
       return;
     }
     const script = document.createElement("script");
     const finish = (loaded) => {
       script.remove();
+      if (pollEpoch !== remoteAuthEpoch || (remoteSessionActive && !remoteSessionAuthenticated)) return;
       snapshotFetchFailed = !loaded;
       updateSessions(loaded);
       if (loaded) window.dispatchEvent(new Event("teamup:snapshot"));
@@ -16324,6 +16328,7 @@
         snapshotPollTimer = null;
         return;
       }
+      if (snapshotPollTimer) window.clearTimeout(snapshotPollTimer);
       snapshotPollTimer = window.setTimeout(poll, 8000);
     };
     script.onload = () => finish(true);
@@ -16390,7 +16395,6 @@
     const authErr = document.getElementById("remote-auth-error");
     const authSubmit = document.getElementById("remote-auth-submit");
     const logoutBtn = document.getElementById("remote-auth-logout-btn");
-    let remoteAuthEpoch = 0;
     let remoteAuthenticated = false;
     let pinLockoutUntilMs = 0;
     let protectedBootStarted = false;
@@ -16439,9 +16443,10 @@
       if (typeof loadPendingDrafts === "function") void loadPendingDrafts();
       void loadOpsStatus();
       if (typeof refreshStageCacheMeter === "function") void refreshStageCacheMeter();
-      if (!snapshotPollTimer) {
-        snapshotPollTimer = window.setTimeout(poll, 8000);
+      if (snapshotPollTimer) {
+        window.clearTimeout(snapshotPollTimer);
       }
+      snapshotPollTimer = window.setTimeout(poll, 8000);
     };
 
     const showAuthOverlay = (msg) => {
@@ -16595,9 +16600,10 @@
           if (typeof loadHostModes === "function") void loadHostModes();
           if (typeof loadPendingDrafts === "function") void loadPendingDrafts();
           if (typeof refreshStageCacheMeter === "function") void refreshStageCacheMeter();
-          if (!snapshotPollTimer) {
-            snapshotPollTimer = window.setTimeout(poll, 8000);
+          if (snapshotPollTimer) {
+            window.clearTimeout(snapshotPollTimer);
           }
+          snapshotPollTimer = window.setTimeout(poll, 8000);
         } catch (_) {
           if (authErr) authErr.textContent = "网络异常，请稍后重试。";
         } finally {

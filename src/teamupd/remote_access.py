@@ -12,7 +12,8 @@ Pure-stdlib, fail-closed remote access gate:
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -550,6 +552,38 @@ def detect_tailscale_serve_conflicts(
         return result
 
 
+def _lock_fd_blocking(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        deadline = time.monotonic() + 60.0
+        while True:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+def _unlock_fd(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 class RemoteAccessManager:
     """Thread-safe remote access policy, Pairing PIN, and device-generation cookie manager."""
 
@@ -558,10 +592,42 @@ class RemoteAccessManager:
         self.data_root = root
         self.config_path = root / "remote_access.json"
         self._lock = threading.RLock()
+        self._cross_lock_local = threading.local()
         self._pbkdf2_sem = threading.BoundedSemaphore(4)
         self._state: dict[str, Any] = self._default_state()
         self._config_sig: tuple[int, int, int] | None = None
         self._load()
+
+    @contextmanager
+    def _cross_process_lock(self) -> Iterator[None]:
+        """Serialize read-modify-write critical sections across processes via `.remote_access.lock`."""
+        with self._lock:
+            depth = int(getattr(self._cross_lock_local, "depth", 0))
+            if depth > 0:
+                self._cross_lock_local.depth = depth + 1
+                try:
+                    yield
+                finally:
+                    self._cross_lock_local.depth = depth
+                return
+            self.data_root.mkdir(parents=True, exist_ok=True)
+            lock_path = self.data_root / ".remote_access.lock"
+            _validate_safe_path(lock_path)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+            fd = os.open(str(lock_path), flags, 0o600)
+            try:
+                _lock_fd_blocking(fd)
+                self._cross_lock_local.depth = 1
+                try:
+                    yield
+                finally:
+                    self._cross_lock_local.depth = 0
+                    try:
+                        _unlock_fd(fd)
+                    except OSError:
+                        pass
+            finally:
+                os.close(fd)
 
     @staticmethod
     def _default_state() -> dict[str, Any]:
@@ -634,29 +700,48 @@ class RemoteAccessManager:
             self._state = state
             self._config_sig = sig
 
-    def _save(self) -> None:
-        self.data_root.mkdir(parents=True, exist_ok=True)
-        _validate_safe_path(self.config_path)
-        payload = json.dumps(self._state, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-        fd, tmp_name = tempfile.mkstemp(prefix=".remote_access.", suffix=".tmp", dir=str(self.data_root))
-        tmp_path = Path(tmp_name)
+    def _read_disk_generation_locked(self) -> int:
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            try:
-                os.chmod(tmp_path, 0o600)
-            except OSError:
-                pass
-            os.replace(tmp_path, self.config_path)
-            self._config_sig = self._stat_sig()
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+            raw = self.config_path.read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+        except (OSError, ValueError):
+            return 0
+        if isinstance(parsed, dict):
+            gen = parsed.get("deviceGeneration")
+            if isinstance(gen, int) and not isinstance(gen, bool) and gen >= 1:
+                return gen
+        return 0
+
+    def _save(self) -> None:
+        with self._lock:
+            with self._cross_process_lock():
+                disk_gen = self._read_disk_generation_locked()
+                cur_gen = int(self._state.get("deviceGeneration") or 1)
+                if disk_gen > cur_gen:
+                    self._state["deviceGeneration"] = disk_gen
+                self._state["deviceGeneration"] = max(1, int(self._state["deviceGeneration"]))
+                self.data_root.mkdir(parents=True, exist_ok=True)
+                _validate_safe_path(self.config_path)
+                payload = json.dumps(self._state, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+                fd, tmp_name = tempfile.mkstemp(prefix=".remote_access.", suffix=".tmp", dir=str(self.data_root))
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(payload)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    try:
+                        os.chmod(tmp_path, 0o600)
+                    except OSError:
+                        pass
+                    os.replace(tmp_path, self.config_path)
+                    self._config_sig = self._stat_sig()
+                except Exception:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
 
     @property
     def enabled(self) -> bool:
@@ -690,13 +775,14 @@ class RemoteAccessManager:
                 if nh not in normalized:
                     normalized.append(nh)
         with self._lock:
-            self._reload_if_changed_locked()
-            if enabled is not None:
-                self._state["enabled"] = bool(enabled)
-            if normalized is not None:
-                self._state["allowedHosts"] = normalized
-            self._save()
-            return self.redacted_status()
+            with self._cross_process_lock():
+                self._load()
+                if enabled is not None:
+                    self._state["enabled"] = bool(enabled)
+                if normalized is not None:
+                    self._state["allowedHosts"] = normalized
+                self._save()
+                return self.redacted_status()
 
     def set_pin(self, pin: str) -> dict[str, Any]:
         if not isinstance(pin, str):
@@ -708,14 +794,15 @@ class RemoteAccessManager:
         iterations = DEFAULT_PIN_ITERATIONS
         digest = hashlib.pbkdf2_hmac("sha256", clean_pin.encode("utf-8"), salt_bytes, iterations)
         with self._lock:
-            self._reload_if_changed_locked()
-            self._state["pinSalt"] = salt_bytes.hex()
-            self._state["pinHash"] = digest.hex()
-            self._state["pinIterations"] = iterations
-            self._state["failCount"] = 0
-            self._state["lockoutUntil"] = ""
-            self._save()
-            return self.redacted_status()
+            with self._cross_process_lock():
+                self._load()
+                self._state["pinSalt"] = salt_bytes.hex()
+                self._state["pinHash"] = digest.hex()
+                self._state["pinIterations"] = iterations
+                self._state["failCount"] = 0
+                self._state["lockoutUntil"] = ""
+                self._save()
+                return self.redacted_status()
 
     def _is_locked_out(self, now_dt: datetime) -> tuple[bool, int]:
         until_dt = _parse_utc_iso(self._state.get("lockoutUntil"))
@@ -776,56 +863,57 @@ class RemoteAccessManager:
                 matched = False
 
         with self._lock:
-            self._reload_if_changed_locked()
-            locked, retry_after = self._is_locked_out(now_dt)
-            if locked:
-                return {
-                    "ok": False,
-                    "status": 429,
-                    "reason": "pin_locked_out",
-                    "retryAfter": retry_after,
-                }
-            lockout_until = _parse_utc_iso(self._state.get("lockoutUntil"))
-            if lockout_until is not None and lockout_until <= now_dt:
-                self._state["lockoutUntil"] = ""
-                self._state["failCount"] = 0
-            # Guard against concurrent PIN rotation while PBKDF2 was running.
-            if (
-                str(self._state.get("pinHash") or "") != pin_hash
-                or str(self._state.get("pinSalt") or "") != pin_salt
-            ):
-                matched = False
+            with self._cross_process_lock():
+                self._load()
+                locked, retry_after = self._is_locked_out(now_dt)
+                if locked:
+                    return {
+                        "ok": False,
+                        "status": 429,
+                        "reason": "pin_locked_out",
+                        "retryAfter": retry_after,
+                    }
+                lockout_until = _parse_utc_iso(self._state.get("lockoutUntil"))
+                if lockout_until is not None and lockout_until <= now_dt:
+                    self._state["lockoutUntil"] = ""
+                    self._state["failCount"] = 0
+                # Guard against concurrent PIN rotation while PBKDF2 was running.
+                if (
+                    str(self._state.get("pinHash") or "") != pin_hash
+                    or str(self._state.get("pinSalt") or "") != pin_salt
+                ):
+                    matched = False
 
-            if matched:
-                self._state["failCount"] = 0
-                self._state["lockoutUntil"] = ""
+                if matched:
+                    self._state["failCount"] = 0
+                    self._state["lockoutUntil"] = ""
+                    self._save()
+                    return {
+                        "ok": True,
+                        "status": 200,
+                        "reason": "ok",
+                        "retryAfter": 0,
+                    }
+
+                fail_count = int(self._state.get("failCount") or 0) + 1
+                self._state["failCount"] = fail_count
+                if fail_count >= MAX_PIN_FAILURES:
+                    lock_until = now_dt + timedelta(seconds=PIN_LOCKOUT_SECONDS)
+                    self._state["lockoutUntil"] = _format_utc_iso(lock_until)
+                    self._save()
+                    return {
+                        "ok": False,
+                        "status": 429,
+                        "reason": "pin_locked_out",
+                        "retryAfter": PIN_LOCKOUT_SECONDS,
+                    }
                 self._save()
                 return {
-                    "ok": True,
-                    "status": 200,
-                    "reason": "ok",
+                    "ok": False,
+                    "status": 401,
+                    "reason": "invalid_pin",
                     "retryAfter": 0,
                 }
-
-            fail_count = int(self._state.get("failCount") or 0) + 1
-            self._state["failCount"] = fail_count
-            if fail_count >= MAX_PIN_FAILURES:
-                lock_until = now_dt + timedelta(seconds=PIN_LOCKOUT_SECONDS)
-                self._state["lockoutUntil"] = _format_utc_iso(lock_until)
-                self._save()
-                return {
-                    "ok": False,
-                    "status": 429,
-                    "reason": "pin_locked_out",
-                    "retryAfter": PIN_LOCKOUT_SECONDS,
-                }
-            self._save()
-            return {
-                "ok": False,
-                "status": 401,
-                "reason": "invalid_pin",
-                "retryAfter": 0,
-            }
 
     def _prune_sessions_locked(self, now_dt: datetime) -> None:
         current_gen = int(self._state["deviceGeneration"])
@@ -858,17 +946,18 @@ class RemoteAccessManager:
         token_hash = _hash_token(token)
         expires_dt = now_dt + timedelta(seconds=ttl_sec)
         with self._lock:
-            self._reload_if_changed_locked()
-            self._prune_sessions_locked(now_dt)
-            self._state["sessions"].append({
-                "tokenHash": token_hash,
-                "createdAt": _format_utc_iso(now_dt),
-                "expiresAt": _format_utc_iso(expires_dt),
-                "deviceGeneration": int(self._state["deviceGeneration"]),
-                "userAgent": _sanitize_user_agent(user_agent),
-            })
-            self._state["sessions"] = self._state["sessions"][-MAX_ACTIVE_SESSIONS:]
-            self._save()
+            with self._cross_process_lock():
+                self._load()
+                self._prune_sessions_locked(now_dt)
+                self._state["sessions"].append({
+                    "tokenHash": token_hash,
+                    "createdAt": _format_utc_iso(now_dt),
+                    "expiresAt": _format_utc_iso(expires_dt),
+                    "deviceGeneration": int(self._state["deviceGeneration"]),
+                    "userAgent": _sanitize_user_agent(user_agent),
+                })
+                self._state["sessions"] = self._state["sessions"][-MAX_ACTIVE_SESSIONS:]
+                self._save()
 
         attrs = [
             f"{COOKIE_NAME}={token}",
@@ -909,28 +998,30 @@ class RemoteAccessManager:
             return False
         token_hash = _hash_token(token)
         with self._lock:
-            self._reload_if_changed_locked()
-            before = len(self._state.get("sessions", []))
-            self._state["sessions"] = [
-                entry for entry in self._state.get("sessions", [])
-                if not (
-                    isinstance(entry, dict)
-                    and isinstance(entry.get("tokenHash"), str)
-                    and hmac.compare_digest(entry["tokenHash"], token_hash)
-                )
-            ]
-            removed = len(self._state["sessions"]) < before
-            if removed:
-                self._save()
-            return removed
+            with self._cross_process_lock():
+                self._load()
+                before = len(self._state.get("sessions", []))
+                self._state["sessions"] = [
+                    entry for entry in self._state.get("sessions", [])
+                    if not (
+                        isinstance(entry, dict)
+                        and isinstance(entry.get("tokenHash"), str)
+                        and hmac.compare_digest(entry["tokenHash"], token_hash)
+                    )
+                ]
+                removed = len(self._state["sessions"]) < before
+                if removed:
+                    self._save()
+                return removed
 
     def revoke_all_sessions(self) -> int:
         with self._lock:
-            self._reload_if_changed_locked()
-            self._state["deviceGeneration"] = int(self._state.get("deviceGeneration") or 1) + 1
-            self._state["sessions"] = []
-            self._save()
-            return int(self._state["deviceGeneration"])
+            with self._cross_process_lock():
+                self._load()
+                self._state["deviceGeneration"] = int(self._state.get("deviceGeneration") or 1) + 1
+                self._state["sessions"] = []
+                self._save()
+                return int(self._state["deviceGeneration"])
 
     def is_allowed_host(self, host: str, *, allow_loopback: bool = True) -> bool:
         parsed = _extract_host_port(host)

@@ -482,6 +482,7 @@ async function runScenario() {
     "getState", "getView", "calls",
     `
       let snapshotPollTimer = null;
+      let remoteAuthEpoch = 0;
       let quotaAutoRefreshTimer = 99;
       let remoteSessionActive = false;
       let remoteSessionAuthenticated = true;
@@ -945,6 +946,275 @@ runScenario().catch((err) => {
             f"Node polling-no-resurrection harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
         self.assertIn("POLLING_NO_RESURRECTION_PASSED", proc.stdout)
+
+    def test_v084_p2_3_repair_stale_snapshot_onload_no_second_poll_timer(self) -> None:
+        js = WORKBENCH_JS_PATH.read_text(encoding="utf-8")
+
+        poll_idx = js.index("function poll() {")
+        poll_end = js.index("function initMobilePwaAndRemoteAuth()", poll_idx)
+        poll_block = js[poll_idx:poll_end]
+        self.assertIn("const pollEpoch = remoteAuthEpoch;", poll_block)
+        self.assertIn("if (pollEpoch !== remoteAuthEpoch || (remoteSessionActive && !remoteSessionAuthenticated)) return;", poll_block)
+        self.assertIn("window.clearTimeout(snapshotPollTimer)", poll_block)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        runtime_slice = js[js.index("function stopEventTimers()") : js.index("\n  initMobilePwaAndRemoteAuth();")]
+        harness = r"""
+const runtimeSrc = process.env.RUNTIME_SRC;
+
+function makeEl(id) {
+  const listeners = new Map();
+  return {
+    id,
+    hidden: true,
+    disabled: false,
+    value: "",
+    textContent: "",
+    attrs: {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    async dispatch(type, ev = {}) {
+      for (const fn of (listeners.get(type) || [])) { await fn(ev); }
+    },
+    querySelectorAll() { return []; },
+    focus() {},
+  };
+}
+
+function makeResp(status, bodyObj) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    clone() { return makeResp(status, bodyObj); },
+    async json() { return bodyObj; },
+  };
+}
+
+async function runScenario() {
+  const overlay = makeEl("remote-auth-overlay");
+  const authForm = makeEl("remote-auth-form");
+  const pinInput = makeEl("remote-auth-pin");
+  const authErr = makeEl("remote-auth-error");
+  const authSubmit = makeEl("remote-auth-submit");
+  const logoutBtn = makeEl("remote-auth-logout-btn");
+  const byId = new Map([
+    ["remote-auth-overlay", overlay],
+    ["remote-auth-form", authForm],
+    ["remote-auth-pin", pinInput],
+    ["remote-auth-error", authErr],
+    ["remote-auth-submit", authSubmit],
+    ["remote-auth-logout-btn", logoutBtn],
+  ]);
+
+  let nextTimerId = 100;
+  const timers = new Map();
+  const scripts = [];
+  const window = {
+    location: { hostname: "demo.tail000000.ts.net", protocol: "https:", search: "" },
+    setTimeout(cb, delay) {
+      const id = ++nextTimerId;
+      timers.set(id, { id, cb, delay, cleared: false, fired: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const t = timers.get(id);
+      if (t) t.cleared = true;
+    },
+    setInterval() { return 999; },
+    clearInterval() {},
+    dispatchEvent() {},
+    async fetch(url) {
+      if (url === "/api/auth/status") {
+        return makeResp(200, { remote: true, authenticated: true });
+      }
+      if (url === "/api/auth/pair") {
+        return makeResp(200, { ok: true });
+      }
+      if (url === "/api/protected-revoked") {
+        return makeResp(401, { code: "remote_auth_required" });
+      }
+      return makeResp(200, { ok: true });
+    },
+  };
+
+  const document = {
+    head: { append(el) { scripts.push(el); } },
+    createElement() {
+      return { removed: false, remove() { this.removed = true; }, onload: null, onerror: null, src: "" };
+    },
+    getElementById(id) { return byId.get(id) || null; },
+  };
+  const navigator = {};
+  const EventCtor = function(name) { this.type = name; };
+
+  const fn = new Function(
+    "window", "document", "navigator", "Event",
+    `
+      let eventSource = null;
+      let eventPollTimer = null;
+      let eventReconnectTimer = null;
+      let quotaAutoRefreshTimer = 55;
+      let eventStreamGen = 0;
+      let eventsMode = "idle";
+      let lastEventSeq = 0;
+      let sseOverflowResyncInFlight = false;
+      let pendingOpsStatusRefresh = false;
+      let snapshotFetchFailed = false;
+      let activeView = "task";
+      let activeProjectId = "proj-1";
+      const projects = [];
+      const sseEventKinds = [];
+      const seenPostEventIds = new Set();
+      const sseGate = {
+        syncing: false,
+        beginSync() { this.syncing = true; },
+        commitHistoryWatermark(seq) { this.syncing = false; return { watermark: seq, overflow: false }; },
+        onSseEvent(ev, deliver) { deliver(ev); },
+        resetForEpochChange() {},
+      };
+      let updateSessionsCalls = 0;
+      let applyFilterCalls = 0;
+      function handleLiveChatEvent() {}
+      function renderConnectionBanner() {}
+      function syncWorkbench() { return Promise.resolve(); }
+      function syncServerEpoch() { return false; }
+      function isEventStreamAlive() { return false; }
+      function findTaskByRef() { return null; }
+      function findActiveTask() { return null; }
+      function applyDiscussionStateToTask() {}
+      function renderActiveWorkspace() {}
+      function loadTaskMessages() { return Promise.resolve(); }
+      function loadOpsStatus() { return Promise.resolve(); }
+      function loadProjects() { return Promise.resolve(true); }
+      function refreshQuotasApi() { return Promise.resolve(); }
+      function loadHostsCatalog() { return Promise.resolve(); }
+      function loadModelsCatalog() { return Promise.resolve(); }
+      function loadHostModes() { return Promise.resolve(); }
+      function loadPendingDrafts() { return Promise.resolve(); }
+      function refreshStageCacheMeter() { return Promise.resolve(); }
+      function updateSessions() { updateSessionsCalls += 1; }
+      function applyFilter() { applyFilterCalls += 1; }
+      function readDraftStatus() { return Promise.resolve(); }
+      function setDrawer() {}
+      function setActiveView(v) { activeView = v; }
+      async function apiJson(url) {
+        const res = await window.fetch(url);
+        const data = await res.json().catch(() => null);
+        return { ok: res.ok, status: res.status, data, unavailable: false, networkError: false };
+      }
+      ${runtimeSrc}
+      initMobilePwaAndRemoteAuth();
+      return {
+        getState: () => ({
+          snapshotPollTimer,
+          remoteAuthEpoch,
+          remoteSessionActive,
+          remoteSessionAuthenticated,
+          updateSessionsCalls,
+          applyFilterCalls,
+        }),
+      };
+    `
+  );
+
+  function pending8000() {
+    return [...timers.values()].filter((t) => t.delay === 8000 && !t.cleared && !t.fired);
+  }
+  function fireTimer(id) {
+    const t = timers.get(id);
+    if (!t || t.cleared || t.fired) throw new Error("Timer is not pending: " + id);
+    t.fired = true;
+    t.cb();
+  }
+
+  const ctrl = fn(window, document, navigator, EventCtor);
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 1) Authenticated boot starts exactly one snapshot timer; fire it to start a hung snapshot.js load.
+  if (pending8000().length !== 1) {
+    throw new Error("Expected 1 snapshot timer after boot, got " + pending8000().length);
+  }
+  fireTimer(pending8000()[0].id);
+  if (scripts.length !== 1) {
+    throw new Error("Expected hung snapshot script");
+  }
+  const oldScript = scripts[0];
+
+  // 2) 401 revoke tears down session; user re-pairs successfully.
+  await window.fetch("/api/protected-revoked");
+  await new Promise((r) => setTimeout(r, 10));
+  if (ctrl.getState().remoteSessionAuthenticated !== false || overlay.hidden !== false) {
+    throw new Error("401 did not lock remote session");
+  }
+  pinInput.value = "123456";
+  await authForm.dispatch("submit", { preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  if (overlay.hidden !== true || ctrl.getState().remoteSessionAuthenticated !== true) {
+    throw new Error("Re-pair did not restore authenticated state");
+  }
+  const pendingAfterPair = pending8000();
+  if (pendingAfterPair.length !== 1) {
+    throw new Error("Expected 1 snapshot timer after re-pair, got " + pendingAfterPair.length);
+  }
+  const pairTimerId = pendingAfterPair[0].id;
+  const stateBeforeOldOnload = ctrl.getState();
+
+  // 3) Old hung snapshot.js finally loads: must neither update old UI nor create a 2nd poll timer.
+  oldScript.onload();
+  await new Promise((r) => setTimeout(r, 10));
+  const afterOld = ctrl.getState();
+  if (afterOld.updateSessionsCalls !== stateBeforeOldOnload.updateSessionsCalls ||
+      afterOld.applyFilterCalls !== stateBeforeOldOnload.applyFilterCalls) {
+    throw new Error("Stale snapshot onload updated UI after re-pair");
+  }
+  const pendingAfterOld = pending8000();
+  if (pendingAfterOld.length !== 1 || pendingAfterOld[0].id !== pairTimerId) {
+    throw new Error("Expected exactly the re-pair 8000ms timer to remain active, got " + JSON.stringify(pendingAfterOld));
+  }
+  if (afterOld.snapshotPollTimer !== pairTimerId) {
+    throw new Error("snapshotPollTimer handle overwritten by stale onload");
+  }
+
+  // 4) Positive control: the surviving timer polls normally and reschedules exactly one timer.
+  fireTimer(pairTimerId);
+  if (scripts.length !== 2) throw new Error("Expected new poll() to load a fresh snapshot script");
+  scripts[1].onload();
+  if (ctrl.getState().updateSessionsCalls <= stateBeforeOldOnload.updateSessionsCalls) {
+    throw new Error("Current-epoch snapshot onload failed to update UI");
+  }
+  if (pending8000().length !== 1) {
+    throw new Error("Expected 1 snapshot timer after current poll finish, got " + pending8000().length);
+  }
+
+  console.log("SNAPSHOT_EPOCH_NO_DOUBLE_POLL_PASSED");
+}
+
+runScenario().catch((err) => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            env={**os.environ, "RUNTIME_SRC": runtime_slice},
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Node snapshot epoch harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("SNAPSHOT_EPOCH_NO_DOUBLE_POLL_PASSED", proc.stdout)
 
 
 if __name__ == "__main__":
