@@ -434,6 +434,7 @@ class TeamUpApp:
         self.lead_request_budget_sec = float(lead_request_budget_sec) if lead_request_budget_sec > 0 else 110.0
         self._gzip_cache: dict[tuple[str, bool, int, int], bytes] = {}
         self._gzip_cache_lock = threading.Lock()
+        self._etag_cache: dict[tuple[str, bool], tuple[bytes, str]] = {}
         self._lead_session_lock = threading.Lock()
         self._lead_session_cache: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
         self._lead_session_gen: dict[tuple[str, str, str, str, str], int] = {}
@@ -1963,6 +1964,19 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             raise StoreError("invalid_json", "请求体必须是 JSON 对象")
         return obj
 
+    def _static_etag(self, cache_key: tuple[str, bool], raw: bytes) -> str:
+        with self.app._gzip_cache_lock:
+            cached = self.app._etag_cache.get(cache_key)
+            if cached is not None and cached[0] == raw:
+                return cached[1]
+        etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+        with self.app._gzip_cache_lock:
+            cache = self.app._etag_cache
+            if cache_key not in cache and len(cache) >= _GZIP_CACHE_MAX_ITEMS * 2:
+                cache.pop(next(iter(cache)), None)
+            cache[cache_key] = (raw, etag)
+        return etag
+
     def _serve_static(self, rel_path: str) -> None:
         clean = rel_path.lstrip("/") or "index.html"
         if ".." in clean.split("/"):
@@ -1993,6 +2007,23 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         elif target.suffix == ".html":
             ctype = "text/html; charset=utf-8"
         compressible = target.suffix.lower() in _GZIP_COMPRESSIBLE_SUFFIXES
+        no_store_cache = target.name.lower() in ("sw.js", "remote-pair.html")
+        etag = "" if no_store_cache else self._static_etag((str(target), target.name.lower() == "index.html"), raw)
+        if etag:
+            inm = ", ".join(self.headers.get_all("If-None-Match") or [])
+            for part in inm.split(","):
+                token = part.strip()
+                if token[:2].upper() == "W/":
+                    token = token[2:].strip()
+                if token and (token == etag or token == "*"):
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Vary", "Accept-Encoding")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    return
         body = raw
         use_gzip = False
         if compressible and len(raw) >= 512 and _accepts_gzip(", ".join(self.headers.get_all("Accept-Encoding") or [])):
@@ -2017,8 +2048,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype or "application/octet-stream")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        if compressible:
+        self.send_header("Cache-Control", "no-store" if no_store_cache else "no-cache")
+        if etag:
+            self.send_header("ETag", etag)
+        if compressible or not no_store_cache:
             self.send_header("Vary", "Accept-Encoding")
         if use_gzip:
             self.send_header("Content-Encoding", "gzip")
@@ -2278,10 +2311,21 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 f"window.SANYUAN_WINDOW_META = {json.dumps(meta, ensure_ascii=False)};\n"
                 f"window.SANYUAN_SAMPLE = {json.dumps(snap, ensure_ascii=False)};\n"
             ).encode("utf-8")
+            raw_len = len(body)
+            use_gzip = False
+            if raw_len >= 512 and _accepts_gzip(", ".join(self.headers.get_all("Accept-Encoding") or [])):
+                gz = gzip.compress(body, compresslevel=6)
+                if len(gz) < len(body):
+                    body = gz
+                    use_gzip = True
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if raw_len >= 512:
+                self.send_header("Vary", "Accept-Encoding")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             self.end_headers()

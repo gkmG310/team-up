@@ -17705,6 +17705,44 @@
   }
 
   function initMobilePwaAndRemoteAuth() {
+    const bootLoader = document.getElementById("v5-boot-loader");
+    let bootReleased = false;
+    let bootSafetyTimer = null;
+    const setBootStage = (stage) => {
+      if (!bootLoader) return;
+      if (bootLoader.dataset) bootLoader.dataset.bootStage = stage;
+      else if (typeof bootLoader.setAttribute === "function") bootLoader.setAttribute("data-boot-stage", stage);
+    };
+    const hideBootLoaderNow = () => {
+      if (!bootLoader) return;
+      bootLoader.hidden = true;
+      if (typeof bootLoader.setAttribute === "function") bootLoader.setAttribute("aria-hidden", "true");
+    };
+    const finishBootLoader = (immediate = false) => {
+      if (bootReleased) return;
+      bootReleased = true;
+      if (bootSafetyTimer !== null) {
+        try { window.clearTimeout(bootSafetyTimer); } catch (_) {}
+        bootSafetyTimer = null;
+      }
+      if (!bootLoader) return;
+      setBootStage("ready");
+      if (bootLoader.dataset) bootLoader.dataset.bootReady = "true";
+      if (typeof bootLoader.setAttribute === "function") bootLoader.setAttribute("data-boot-ready", "true");
+      if (immediate || typeof window.setTimeout !== "function") {
+        hideBootLoaderNow();
+      } else {
+        window.setTimeout(hideBootLoaderNow, 200);
+      }
+    };
+    if (bootLoader) {
+      bootLoader.hidden = false;
+      setBootStage("scripts");
+      if (typeof window.setTimeout === "function") {
+        bootSafetyTimer = window.setTimeout(() => finishBootLoader(true), 6000);
+      }
+    }
+
     // 1) Safe Service Worker registration (HTTPS or loopback only), deferred until primary boot load finishes.
     const registerServiceWorkerSafely = () => {
       try {
@@ -17801,6 +17839,7 @@
       bootAuthVerified = true;
       const bootEpoch = remoteAuthEpoch;
       void loadProjects().finally(() => {
+        finishBootLoader(false);
         trySelectDeepLinkTask();
         if (bootEpoch === remoteAuthEpoch && (!overlay || overlay.hidden)) {
           connectEventStream();
@@ -17826,6 +17865,7 @@
         lockoutActive || (!msg && overlay && !overlay.hidden && authErr && String(authErr.textContent || "").trim())
       );
       if (overlay) overlay.hidden = false;
+      finishBootLoader(true);
       if (logoutBtn) logoutBtn.hidden = true;
       if (authErr && !keepExistingMsg) authErr.textContent = msg ? String(msg) : "";
       if (pinInput && typeof pinInput.focus === "function") {
@@ -17962,6 +18002,7 @@
           protectedBootStarted = true;
           const pairEpoch = ++remoteAuthEpoch;
           void loadProjects().finally(() => {
+            finishBootLoader(false);
             trySelectDeepLinkTask();
             if (pairEpoch === remoteAuthEpoch && (!overlay || overlay.hidden)) {
               connectEventStream();

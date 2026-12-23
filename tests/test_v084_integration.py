@@ -284,7 +284,8 @@ class TestV084Integration(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(hdrs.get("content-encoding"), "gzip")
         self.assertIn("Accept-Encoding", hdrs.get("vary", ""))
-        self.assertEqual(hdrs.get("cache-control"), "no-store")
+        self.assertEqual(hdrs.get("cache-control"), "no-cache")
+        self.assertRegex(hdrs.get("etag", ""), r'^"[0-9a-f]{16}"$')
         self.assertEqual(int(hdrs["content-length"]), len(gz_body))
         self.assertEqual(gzip.decompress(gz_body), raw_js)
         self.assertLess(len(gz_body) / len(raw_js), 0.35)
@@ -300,7 +301,17 @@ class TestV084Integration(unittest.TestCase):
         self.assertEqual(st_no, 200)
         self.assertNotIn("content-encoding", h_no)
         self.assertIn("Accept-Encoding", h_no.get("vary", ""))
+        self.assertEqual(hdrs.get("etag"), h_no.get("etag"))
         self.assertEqual(body_no, raw_js)
+
+        etag = h_no["etag"]
+        for inm in (etag, f"W/{etag}", f'"0000000000000000", W/{etag}, "ffffffffffffffff"'):
+            st_304, h_304, body_304 = self._raw_get("/workbench.js", {"If-None-Match": inm})
+            self.assertEqual(st_304, 304)
+            self.assertEqual(body_304, b"")
+            self.assertEqual(h_304.get("etag"), etag)
+            self.assertEqual(h_304.get("cache-control"), "no-cache")
+            self.assertIn("Accept-Encoding", h_304.get("vary", ""))
 
         from teamupd.server import _accepts_gzip
         self.assertTrue(_accepts_gzip("br, gzip;q=1.0"))
@@ -370,7 +381,8 @@ class TestV084Integration(unittest.TestCase):
 
         def latest_card(label: str, task_ref: str) -> list[dict]:
             card = self.fake_transport.cards[-1]["card"]
-            self.assertIn(f"[{label}] {task_ref}", card["header"]["title"]["content"])
+            self.assertTrue(card["header"]["title"]["content"].startswith(f"[{label}] "))
+            self.assertIn(f"任务编号：{task_ref}", json.dumps(card, ensure_ascii=False))
             return card["elements"][-1]["actions"]
 
         def finish(ref: str, *, passed: bool) -> None:
