@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import http.client
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -74,6 +75,7 @@ _ADMIN_WORKBENCH_ACTIONS = frozenset((
     "move",
 ))
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
 _NUMERIC_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
 _HANDOFF_MAX_CHARS = 4000
 
@@ -92,6 +94,8 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _is_global_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _NAT64_NET:
+        return False
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         ip_obj = ip_obj.ipv4_mapped
     if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
@@ -282,7 +286,7 @@ def _is_feishu_webhook(url: str) -> bool:
         or host == "larksuite.com"
         or host.endswith(".larksuite.com")
     )
-    return is_feishu_host and "/open-apis/bot/v2/hook/" in path
+    return is_feishu_host and path.startswith("/open-apis/bot/v2/hook/")
 
 
 _CARD_STATUS_LABELS: dict[str, str] = {
@@ -329,13 +333,17 @@ def detect_webhook_provider(webhook_url: str) -> str:
         return "slack"
     if host in ("discord.com", "discordapp.com") and path.startswith("/api/webhooks/"):
         return "discord"
-    if host in ("open.feishu.cn", "open.larksuite.com"):
+    if (
+        host in ("feishu.cn", "larksuite.com")
+        or host.endswith(".feishu.cn")
+        or host.endswith(".larksuite.com")
+    ) and path.startswith("/open-apis/bot/v2/hook/"):
         return "feishu"
     return "generic"
 
 
 def _card_text(raw: Any, *, max_len: int, single_line: bool = True) -> str:
-    text = redact_secrets_only(str(raw or "")).replace("\x00", "").strip()
+    text = redact_secrets_only(str(raw or "").replace("\x00", "")).strip()
     if single_line:
         text = " ".join(text.split())
     else:
@@ -417,9 +425,13 @@ def _card_context_fields(payload: Mapping[str, Any]) -> dict[str, str]:
     )
     cache_text = ""
     if cache_raw is not None:
-        rate = float(cache_raw)
-        pct = rate * 100.0 if 0.0 <= rate <= 1.0 else rate
-        cache_text = f"{pct:.1f}".removesuffix(".0") + "%"
+        try:
+            rate = float(cache_raw)
+        except (TypeError, ValueError, OverflowError):
+            rate = float("nan")
+        if math.isfinite(rate):
+            pct = rate * 100.0 if 0.0 <= rate <= 1.0 else rate
+            cache_text = f"{pct:.1f}".removesuffix(".0") + "%"
 
     return {
         "summary": summary,
@@ -435,28 +447,32 @@ def _card_context_fields(payload: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
+def _slack_mrkdwn_escape(text: Any) -> str:
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def build_slack_card_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     c = _card_context_fields(payload)
     header_text = c["summary"][:150]
     body_parts: list[str] = []
     if c["goal"]:
-        body_parts.append(f"*目标*：{c['goal']}")
-    body_parts.append(f"*结论*：{c['conclusion']}")
+        body_parts.append(f"*目标*：{_slack_mrkdwn_escape(c['goal'])}")
+    body_parts.append(f"*结论*：{_slack_mrkdwn_escape(c['conclusion'])}")
     section_text = "\n".join(body_parts)[:2900]
     fields = [
-        {"type": "mrkdwn", "text": f"*状态*\n{c['status_label']}"},
-        {"type": "mrkdwn", "text": f"*参与助手*\n{c['assistants'][:1800]}"},
-        {"type": "mrkdwn", "text": f"*改动文件*\n{c['changes']}"},
+        {"type": "mrkdwn", "text": f"*状态*\n{_slack_mrkdwn_escape(c['status_label'])}"},
+        {"type": "mrkdwn", "text": f"*参与助手*\n{_slack_mrkdwn_escape(c['assistants'][:1800])}"},
+        {"type": "mrkdwn", "text": f"*改动文件*\n{_slack_mrkdwn_escape(c['changes'])}"},
     ]
     if c["cache"]:
-        fields.append({"type": "mrkdwn", "text": f"*缓存命中率*\n{c['cache']}"})
+        fields.append({"type": "mrkdwn", "text": f"*缓存命中率*\n{_slack_mrkdwn_escape(c['cache'])}"})
     return {
-        "text": header_text,
+        "text": _slack_mrkdwn_escape(header_text),
         "blocks": [
             {"type": "header", "text": {"type": "plain_text", "text": header_text, "emoji": True}},
             {"type": "section", "text": {"type": "mrkdwn", "text": section_text}},
             {"type": "section", "fields": fields},
-            {"type": "context", "elements": [{"type": "mrkdwn", "text": f"任务编号 · {c['task_ref']}"}]},
+            {"type": "context", "elements": [{"type": "mrkdwn", "text": f"任务编号 · {_slack_mrkdwn_escape(c['task_ref'])}"}]},
         ],
     }
 
@@ -477,6 +493,7 @@ def build_discord_embed_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
         fields.append({"name": "缓存命中率", "value": c["cache"], "inline": True})
     return {
         "content": c["summary"],
+        "allowed_mentions": {"parse": []},
         "embeds": [
             {
                 "color": _CARD_DISCORD_COLORS.get(status_key, 0x4F46E5),

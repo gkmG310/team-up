@@ -424,6 +424,7 @@ def remote_tool_definitions(role: str) -> list[dict[str, Any]]:
                                 "end_line": {"type": "integer", "minimum": 1, "default": 400},
                             },
                             "required": ["path"],
+                            "additionalProperties": False,
                         },
                         "description": "待读取文件列表（1..16 项）。",
                     },
@@ -1252,15 +1253,21 @@ class RemoteMcpDispatcher:
         if name == "teamup_read_files_batch":
             _check_arguments(args, {"dispatch_id", "items"})
             items = args.get("items")
-            if (
-                not isinstance(items, list)
-                or not (1 <= len(items) <= 16)
-                or any(not isinstance(it, dict) or not isinstance(it.get("path"), str) or not it.get("path") for it in items)
-            ):
+            if not isinstance(items, list) or not (1 <= len(items) <= 16):
                 raise InvalidParams("items must be a list of 1..16 objects with a non-empty string path")
+            clean_items: list[dict[str, Any]] = []
+            for it in items:
+                if not isinstance(it, dict):
+                    raise InvalidParams("each item in items must be an object")
+                _check_arguments(it, {"path", "start_line", "end_line"})
+                clean_items.append({
+                    "path": _string_argument(it, "path", max_length=512),
+                    "start_line": _integer_argument(it, "start_line", default=1, minimum=1, maximum=_SQLITE_INT64_MAX),
+                    "end_line": _integer_argument(it, "end_line", default=400, minimum=1, maximum=_SQLITE_INT64_MAX),
+                })
             return self.client.read_files_batch(
                 dispatch_id=_string_argument(args, "dispatch_id", max_length=256),
-                items=items,
+                items=clean_items,
             )
         if name == "teamup_edit_file":
             mode = _string_argument(args, "mode", required=False, default="replace", max_length=16)

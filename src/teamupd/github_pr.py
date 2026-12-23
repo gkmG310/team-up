@@ -120,11 +120,57 @@ def _classify_gh_error(stderr: str, stdout: str, default_code: str) -> str:
             "authentication",
             "http 401",
             "bad credentials",
-            "token",
+            "invalid token",
+            "token expired",
         )
     ):
         return "gh_auth_error"
     return default_code
+
+
+def _redact_findings_value(val: Any) -> Any:
+    if isinstance(val, str):
+        return redact_secrets_only(val)
+    if isinstance(val, list):
+        return [_redact_findings_value(item) for item in val]
+    if isinstance(val, tuple):
+        return [_redact_findings_value(item) for item in val]
+    if isinstance(val, dict):
+        return {
+            (redact_secrets_only(k) if isinstance(k, str) else k): _redact_findings_value(v)
+            for k, v in val.items()
+        }
+    return val
+
+
+def _safe_record_review(
+    ledger: PrReviewLedger,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    *,
+    verdict: str,
+    summary: str = "",
+    reviewer_role: str = "",
+    findings_count: int = 0,
+    review_id: str = "",
+    claim_gen: int | None = None,
+) -> tuple[bool, str]:
+    try:
+        ledger.record_review(
+            repo,
+            pr_number,
+            head_sha,
+            verdict=verdict,
+            reviewer_role=reviewer_role,
+            summary=summary,
+            findings_count=findings_count,
+            review_id=review_id,
+            claim_gen=claim_gen,
+        )
+        return True, ""
+    except Exception as exc:
+        return False, _sanitize_error(exc)
 
 
 def _extract_pr_url_and_number(stdout: str) -> tuple[str, int | None]:
@@ -246,13 +292,15 @@ def create_or_update_github_pr(
         "create",
         "--base",
         clean_base,
-        "--head",
-        clean_head,
+    ]
+    if clean_head:
+        create_preview.extend(["--head", clean_head])
+    create_preview.extend([
         "--title",
         clean_title,
         "--body-file",
         "-",
-    ]
+    ])
     if draft:
         create_preview.append("--draft")
 
@@ -471,6 +519,43 @@ def run_deduped_pr_review(
             "error": _sanitize_error(f"需要 40 位完整 head_sha，实际收到: {resolved_sha!r}"),
         }
 
+    def _lookup_prev_summary(target_sha: str) -> str:
+        try:
+            history = ledger.list_pr_history(repo, pr_number, limit=20)
+            for item in history:
+                if item.get("headSha") == target_sha and item.get("verdict") in _TERMINAL_VERDICTS:
+                    return str(item.get("summary") or "")
+        except Exception:
+            return ""
+        return ""
+
+    if reviewer_fn is None:
+        try:
+            check = ledger.should_review(repo, pr_number, resolved_sha)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "deduplicated": False,
+                "code": "should_review_failed",
+                "sha": resolved_sha,
+                "error": _sanitize_error(exc),
+            }
+        if not check.get("shouldReview") and check.get("reason") == "already_reviewed_sha":
+            return {
+                "ok": True,
+                "deduplicated": True,
+                "sha": resolved_sha,
+                "verdict": str(check.get("previousVerdict") or ""),
+                "summary": _lookup_prev_summary(resolved_sha),
+            }
+        return {
+            "ok": False,
+            "deduplicated": False,
+            "code": "missing_reviewer",
+            "sha": resolved_sha,
+            "error": "reviewer_fn 未提供",
+        }
+
     review_id = f"rev-{uuid.uuid4().hex[:12]}"
     try:
         claim = ledger.claim_review(
@@ -491,21 +576,12 @@ def run_deduped_pr_review(
         prev_verdict = str(claim.get("previousVerdict") or "")
         reason = str(claim.get("reason") or "")
         if reason == "already_reviewed_sha":
-            prev_summary = ""
-            try:
-                history = ledger.list_pr_history(repo, pr_number, limit=20)
-                for item in history:
-                    if item.get("headSha") == claimed_sha and item.get("verdict") in _TERMINAL_VERDICTS:
-                        prev_summary = str(item.get("summary") or "")
-                        break
-            except Exception:
-                prev_summary = ""
             return {
                 "ok": True,
                 "deduplicated": True,
                 "sha": claimed_sha,
                 "verdict": prev_verdict,
-                "summary": prev_summary,
+                "summary": _lookup_prev_summary(claimed_sha),
             }
         return {
             "ok": False,
@@ -518,29 +594,12 @@ def run_deduped_pr_review(
     claim_gen = claim.get("claimGen")
     claimed_sha = str(claim.get("headSha") or resolved_sha)
 
-    if reviewer_fn is None:
-        ledger.record_review(
-            repo,
-            pr_number,
-            claimed_sha,
-            verdict="error",
-            summary="reviewer_fn 未提供",
-            review_id=review_id,
-            claim_gen=claim_gen,
-        )
-        return {
-            "ok": False,
-            "deduplicated": False,
-            "code": "missing_reviewer",
-            "sha": claimed_sha,
-            "error": "reviewer_fn 未提供",
-        }
-
     try:
         review_result = reviewer_fn(metadata)
     except Exception as exc:
         err_msg = _sanitize_error(exc)
-        ledger.record_review(
+        _safe_record_review(
+            ledger,
             repo,
             pr_number,
             claimed_sha,
@@ -558,7 +617,8 @@ def run_deduped_pr_review(
         }
 
     if not isinstance(review_result, dict):
-        ledger.record_review(
+        _safe_record_review(
+            ledger,
             repo,
             pr_number,
             claimed_sha,
@@ -576,9 +636,31 @@ def run_deduped_pr_review(
         }
 
     verdict = str(review_result.get("verdict") or "commented").strip()
-    if verdict not in VALID_VERDICTS:
+    if verdict == "error":
+        err_msg = _sanitize_error(
+            review_result.get("summary") or review_result.get("error") or "reviewer_fn 返回 error"
+        )
+        _safe_record_review(
+            ledger,
+            repo,
+            pr_number,
+            claimed_sha,
+            verdict="error",
+            summary=err_msg,
+            review_id=review_id,
+            claim_gen=claim_gen,
+        )
+        return {
+            "ok": False,
+            "deduplicated": False,
+            "code": "reviewer_error",
+            "sha": claimed_sha,
+            "error": err_msg,
+        }
+    if verdict not in _TERMINAL_VERDICTS:
         err_msg = _sanitize_error(f"非法审校结论: {verdict!r}")
-        ledger.record_review(
+        _safe_record_review(
+            ledger,
             repo,
             pr_number,
             claimed_sha,
@@ -597,12 +679,13 @@ def run_deduped_pr_review(
 
     summary = redact_secrets_only(str(review_result.get("summary") or ""))
     raw_findings = review_result.get("findings")
-    findings = list(raw_findings) if isinstance(raw_findings, list) else []
+    findings = _redact_findings_value(raw_findings) if isinstance(raw_findings, list) else []
     reviewer_role = str(
         review_result.get("reviewer_role") or review_result.get("reviewerRole") or ""
     )
 
-    ledger.record_review(
+    recorded, rec_err = _safe_record_review(
+        ledger,
         repo,
         pr_number,
         claimed_sha,
@@ -613,6 +696,14 @@ def run_deduped_pr_review(
         review_id=review_id,
         claim_gen=claim_gen,
     )
+    if not recorded:
+        return {
+            "ok": False,
+            "deduplicated": False,
+            "code": "record_review_failed",
+            "sha": claimed_sha,
+            "error": rec_err or "record_review 失败",
+        }
     return {
         "ok": True,
         "deduplicated": False,

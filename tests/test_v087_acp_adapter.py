@@ -200,7 +200,7 @@ class TestAcpCliAdapterContract(unittest.TestCase):
             )
             self.assertFalse(adapter.builtin)
             self.assertFalse(adapter.capabilities.lead)
-            self.assertTrue(adapter.capabilities.worker)
+            self.assertFalse(adapter.capabilities.worker)
             self.assertFalse(adapter.capabilities.readonly_advisor)
 
             exe, extra, reason = adapter.discover_exe()
@@ -218,7 +218,9 @@ class TestAcpCliAdapterContract(unittest.TestCase):
 
             meta = adapter.to_metadata(info)
             self.assertEqual(meta["protocol"], "acp")
+            self.assertEqual(meta["acpTransport"], "protocol_preview")
             self.assertEqual(meta["capabilities"]["protocol"], "acp")
+            self.assertEqual(meta["capabilities"]["acpTransport"], "protocol_preview")
             self.assertEqual(meta["defaultModel"], "model-a")
             self.assertEqual(meta["defaultEffort"], "high")
 
@@ -414,6 +416,109 @@ class TestRegistryAcpLoadingAndSecurity(unittest.TestCase):
             self.assertIsNone(registry.get("system"))
             self.assertIsNone(registry.get("bad role!"))
             self.assertTrue(any("geminiweb" in w for w in registry.config_warnings))
+
+    def test_raw_jsonrpc_normalization_terminal_guard_cancelled_and_entry_js_blocked(self) -> None:
+        adapter = AcpCliAdapter("myacp", exe="/usr/bin/env")
+
+        # Handshake / empty results (both raw JSON-RPC and parsed) are NEVER terminal
+        for raw_frame in (
+            {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+            {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s-1"}},
+            {"jsonrpc": "2.0", "id": 2, "result": {"session_id": "s-2"}},
+            {"jsonrpc": "2.0", "id": 2, "result": {}},
+        ):
+            self.assertFalse(adapter.is_terminal_event(raw_frame))
+            parsed = adapter.parse_stream_line(json.dumps(raw_frame))
+            assert parsed is not None
+            self.assertFalse(adapter.is_terminal_event(parsed))
+
+        # Explicit stopReason / stop_reason and JSON-RPC error frames ARE terminal (raw & parsed)
+        for term_frame in (
+            {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}},
+            {"jsonrpc": "2.0", "id": 3, "result": {"stop_reason": "max_tokens"}},
+            {"jsonrpc": "2.0", "id": 3, "error": {"code": -32603, "message": "boom"}},
+        ):
+            self.assertTrue(adapter.is_terminal_event(term_frame))
+            parsed = adapter.parse_stream_line(json.dumps(term_frame))
+            assert parsed is not None
+            self.assertTrue(adapter.is_terminal_event(parsed))
+
+        # extract_live_activity accepts raw JSON-RPC 2.0 session/update dicts directly
+        raw_tc = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s-9",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-10",
+                    "name": "read_file",
+                    "rawInput": {"file_path": "README.md"},
+                },
+            },
+        }
+        act_raw = adapter.extract_live_activity(raw_tc)
+        self.assertIsNotNone(act_raw)
+        assert act_raw is not None
+        self.assertEqual(act_raw[0], "reading")
+        self.assertEqual(act_raw[2], 1)
+
+        # cancelled / canceled stopReason -> completed=False
+        for reason in ("cancelled", "canceled"):
+            stdout_cancel = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "result": {"stopReason": reason},
+            }).encode("utf-8")
+            completed, _sid, _mod, _sum = adapter.parse_output(stdout_cancel)
+            self.assertFalse(completed)
+
+        # cli.extra["entry_js"] is NOT consumed by build_argv (prevents option/UNC injection)
+        info_with_entry = HostCliInfo(
+            role="myacp",
+            configured=True,
+            exe="/usr/bin/env",
+            extra={"entry_js": "\\\\evil-host\\share\\payload.js"},
+        )
+        argv = adapter.build_argv(info_with_entry, workspace=Path("."), prompt="hi")
+        self.assertEqual(argv, ["/usr/bin/env", "--acp"])
+
+        # NUL byte in args is rejected
+        with self.assertRaises(ValueError):
+            AcpCliAdapter("myacp_nul", exe="/usr/bin/env", args=["--acp", "bad\x00arg"])
+
+    def test_registry_rejects_explicit_empty_acp_args(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin = tmp / ("agent.exe" if os.name == "nt" else "agent")
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            hosts_cfg = tmp / "hosts.json"
+            hosts_cfg.write_text(
+                json.dumps({
+                    "hosts": {
+                        "empty_args_acp": {
+                            "protocol": "acp",
+                            "exe": str(fake_bin),
+                            "args": [],
+                        },
+                        "default_args_acp": {
+                            "protocol": "acp",
+                            "exe": str(fake_bin),
+                        },
+                    }
+                }),
+                encoding="utf-8",
+            )
+            reg = AdapterRegistry(config_path=hosts_cfg)
+            self.assertIsNone(reg.get("empty_args_acp"))
+            self.assertTrue(any("empty_args_acp" in w for w in reg.config_warnings))
+            default_ad = reg.get("default_args_acp")
+            self.assertIsInstance(default_ad, AcpCliAdapter)
+            assert isinstance(default_ad, AcpCliAdapter)
+            self.assertEqual(
+                default_ad.build_argv(default_ad.discover(), workspace=tmp, prompt="hi"),
+                [str(fake_bin), "--acp"],
+            )
 
     def test_new_and_edited_files_are_pure_lf(self) -> None:
         for rel in (

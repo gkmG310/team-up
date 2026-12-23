@@ -95,25 +95,8 @@ def _extract_content_text(content: Any) -> str:
     return ""
 
 
-def parse_acp_stream_line(line: str) -> dict[str, Any] | None:
-    """Parse one JSON-RPC 2.0 NDJSON line from an ACP agent into a normalized event dict.
-
-    Recognizes:
-    - `session/update` notifications (`agent_message_chunk`, `tool_call`, `tool_call_update`, `plan`)
-    - `result` responses (including `stopReason` and `usage`)
-    - `error` responses
-
-    Returns `None` safely for empty, malformed, non-JSON, or unrecognized lines.
-    """
-    if not isinstance(line, str):
-        return None
-    s = line.strip()
-    if not s or not s.startswith("{"):
-        return None
-    try:
-        obj = json.loads(s)
-    except ValueError:
-        return None
+def _normalize_acp_object(obj: Any) -> dict[str, Any] | None:
+    """Normalize a decoded JSON-RPC 2.0 ACP frame dict into an internal ACP event dict."""
     if not isinstance(obj, dict):
         return None
     if "jsonrpc" in obj and obj.get("jsonrpc") != "2.0":
@@ -230,6 +213,28 @@ def parse_acp_stream_line(line: str) -> dict[str, Any] | None:
     return None
 
 
+def parse_acp_stream_line(line: str) -> dict[str, Any] | None:
+    """Parse one JSON-RPC 2.0 NDJSON line from an ACP agent into a normalized event dict.
+
+    Recognizes:
+    - `session/update` notifications (`agent_message_chunk`, `tool_call`, `tool_call_update`, `plan`)
+    - `result` responses (including `stopReason` and `usage`)
+    - `error` responses
+
+    Returns `None` safely for empty, malformed, non-JSON, or unrecognized lines.
+    """
+    if not isinstance(line, str):
+        return None
+    s = line.strip()
+    if not s or not s.startswith("{"):
+        return None
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return None
+    return _normalize_acp_object(obj)
+
+
 def _sanitize_option_value(raw: str | None) -> str:
     s = str(raw or "").strip()
     if not s or s.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
@@ -274,7 +279,11 @@ class AcpCliAdapter(CliAdapter):
         if args is None:
             norm_args = list(_DEFAULT_ACP_ARGS)
         else:
-            if not isinstance(args, (list, tuple)) or not args or not all(isinstance(a, str) for a in args):
+            if (
+                not isinstance(args, (list, tuple))
+                or not args
+                or not all(isinstance(a, str) and "\x00" not in a for a in args)
+            ):
                 raise ValueError(f"acp_adapter_args_invalid: {norm_role}")
             norm_args = list(args)
 
@@ -298,7 +307,7 @@ class AcpCliAdapter(CliAdapter):
         sanitized_extra = sanitize_user_extra(extra)
         self.capabilities = AdapterCapabilities(
             lead=False,
-            worker=True,
+            worker=False,
             readonly_advisor=False,
             streaming_discuss=False,
             resume_session=True,
@@ -365,8 +374,7 @@ class AcpCliAdapter(CliAdapter):
         timeout_seconds: int = 1200,
         read_only: bool = False,
     ) -> list[str]:
-        entry_js = str(cli.extra.get("entry_js") or "").strip()
-        prefix = [cli.exe, entry_js] if entry_js else [cli.exe]
+        prefix = [cli.exe]
 
         opt_args: list[str] = []
         safe_model = _sanitize_option_value(model)
@@ -381,25 +389,42 @@ class AcpCliAdapter(CliAdapter):
             return [*prefix, *self._args[:delim_idx], *opt_args, *self._args[delim_idx:]]
         return [*prefix, *self._args, *opt_args]
 
+    @staticmethod
+    def _normalize_acp_event(obj: Any) -> dict[str, Any] | None:
+        if not isinstance(obj, dict):
+            return None
+        if obj.get("protocol") == "acp" and obj.get("type"):
+            return obj
+        if (
+            "jsonrpc" in obj
+            or obj.get("method") == "session/update"
+            or ("result" in obj and "type" not in obj)
+            or ("error" in obj and "type" not in obj)
+        ):
+            return _normalize_acp_object(obj)
+        return obj
+
     def parse_stream_line(self, line: str) -> dict[str, Any] | None:
         return parse_acp_stream_line(line)
 
     def is_terminal_event(self, event: dict[str, Any]) -> bool:
-        if not isinstance(event, dict):
+        norm = self._normalize_acp_event(event)
+        if not isinstance(norm, dict):
             return False
-        if event.get("type") != "result":
+        ev_type = str(norm.get("type") or "").strip().lower()
+        if ev_type == "error":
+            return True
+        if ev_type != "result":
             return False
-        stop_reason = str(event.get("stop_reason") or event.get("stopReason") or "")
+        stop_reason = str(norm.get("stop_reason") or norm.get("stopReason") or "").strip()
         if stop_reason:
             return True
-        res = event.get("result")
+        res = norm.get("result")
         if isinstance(res, dict):
-            if res.get("stopReason") or res.get("stop_reason"):
+            res_stop = str(res.get("stopReason") or res.get("stop_reason") or "").strip()
+            if res_stop:
                 return True
-            # Handshake responses (`initialize` / `session/new`) are not prompt terminal frames
-            if "protocolVersion" in res or ("sessionId" in res and "stopReason" not in res):
-                return False
-        return True
+        return False
 
     def parse_output(self, raw_stdout: bytes) -> tuple[bool, str, str, str]:
         text = raw_stdout.decode("utf-8", errors="replace")
@@ -430,8 +455,8 @@ class AcpCliAdapter(CliAdapter):
                 saw_error = True
                 completed = False
             elif ev_type == "result" and self.is_terminal_event(ev):
-                stop_reason = str(ev.get("stop_reason") or "").lower()
-                if stop_reason in ("error", "failed"):
+                stop_reason = str(ev.get("stop_reason") or ev.get("stopReason") or "").strip().lower()
+                if stop_reason in ("error", "failed", "cancelled", "canceled"):
                     saw_error = True
                     completed = False
                 else:
@@ -457,12 +482,13 @@ class AcpCliAdapter(CliAdapter):
         event: dict[str, Any],
         workspace: Path | None = None,
     ) -> tuple[str, str, int] | None:
-        if not isinstance(event, dict):
+        norm = self._normalize_acp_event(event)
+        if not isinstance(norm, dict):
             return None
-        ev_type = str(event.get("type") or "").strip().lower()
+        ev_type = str(norm.get("type") or "").strip().lower()
         if ev_type in ("tool_call", "tool_call_update"):
-            tname = str(event.get("name") or event.get("title") or event.get("kind") or "tool")
-            phase, action = classify_tool_activity(tname, event.get("input"), workspace)
+            tname = str(norm.get("name") or norm.get("title") or norm.get("kind") or "tool")
+            phase, action = classify_tool_activity(tname, norm.get("input"), workspace)
             return phase, action, 1 if ev_type == "tool_call" else 0
         if ev_type == "plan":
             return "thinking", "规划执行步骤", 0
@@ -473,6 +499,8 @@ class AcpCliAdapter(CliAdapter):
     def to_metadata(self, cli: HostCliInfo | None = None) -> dict[str, Any]:
         meta = super().to_metadata(cli)
         meta["protocol"] = self.protocol
+        meta["acpTransport"] = "protocol_preview"
         if isinstance(meta.get("capabilities"), dict):
             meta["capabilities"]["protocol"] = self.protocol
+            meta["capabilities"]["acpTransport"] = "protocol_preview"
         return meta

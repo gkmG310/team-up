@@ -810,6 +810,7 @@
   let latestOpsCard = null;
   let reviewTimeoutSec = 180;
   let latestAnalyticsSummary = null;
+  let latestAnalyticsUnitCost = null;
   let analyticsRequestSeq = 0;
   let cacheMeterSeq = 0;
   let reviewRequestSeq = 0;
@@ -11624,7 +11625,7 @@
         try {
           const res = await apiJson(
             `/api/tasks/${encodeURIComponent(taskRef)}/create-pr`,
-            { method: "POST", body: { dryRun: false } },
+            { method: "POST", body: { dryRun: false }, timeoutMs: 60000 },
           );
           if (res.ok && res.data?.ok !== false) {
             const prUrl = String(res.data?.url || res.data?.pr?.url || "").trim();
@@ -11641,21 +11642,23 @@
           showToast(`创建 PR 失败：${String(err?.message || err || "网络异常")}`, "warn");
         } finally {
           creatingPrTaskRef = "";
-          const activeNow = findActiveTask();
-          prBtn.disabled = Boolean(creatingPrTaskRef && creatingPrTaskRef === resolveTaskRef(activeNow));
+          prBtn.disabled = Boolean(creatingPrTaskRef);
         }
       });
     }
     const taskRef = resolveTaskRef(task);
     const taskStatus = String(task?.status || effSnap?.task?.status || "").trim().toLowerCase();
+    const taskArtifactType = String(task?.artifactType || effSnap?.task?.artifactType || "code").trim().toLowerCase();
+    const isCodeTask = taskArtifactType === "code";
     const prEligible = Boolean(
       task
       && !task.archived
       && taskRef
+      && isCodeTask
       && (taskStatus === "accepted" || taskStatus === "ready_to_accept" || effSnap?.task?.collectReady === true),
     );
     prBtn.hidden = !prEligible;
-    prBtn.disabled = Boolean(creatingPrTaskRef && creatingPrTaskRef === taskRef);
+    prBtn.disabled = Boolean(creatingPrTaskRef);
   }
 
   function renderActiveWorkspace() {
@@ -14491,7 +14494,7 @@
     opsAdminFeedback.textContent = `未受理：${res.data?.code || "请核对目标会话与停写状态"}`;
   }
 
-  function renderAnalyticsSummary(summary) {
+  function renderAnalyticsSummary(summary, unitCostArg) {
     if (!analyticsContent || !summary || typeof summary !== "object") return;
     const k = summary.kpis || {};
     const fmtPct = (v) => (v === null || v === undefined ? "暂无样本" : `${Math.round(Number(v) * 100)}%`);
@@ -14554,7 +14557,9 @@
         ledgerBox.append(node("div", `单件合格交付成本：${cc.costPerQualifiedDeliveryCurrency} ${cc.costPerQualifiedDelivery}（${Number(cc.qualifiedDeliveries || 0)} 件合格交付）`, "analytics-kpi-label"));
       }
     }
-    const unitCost = summary.unitCost && typeof summary.unitCost === "object" ? summary.unitCost : null;
+    const unitCost = (unitCostArg && typeof unitCostArg === "object")
+      ? unitCostArg
+      : (summary && summary.unitCost && typeof summary.unitCost === "object" ? summary.unitCost : null);
     if (unitCost) {
       const ucRow = node("div", "", "unit-cost-kpi-row");
       const rawPerAccepted = unitCost.unitCostPerAccepted;
@@ -14747,6 +14752,9 @@
     const summary = res.data?.summary;
     if (res.ok && summary && typeof summary === "object") {
       latestAnalyticsSummary = summary;
+      latestAnalyticsUnitCost = res.data?.unitCost && typeof res.data.unitCost === "object"
+        ? res.data.unitCost
+        : (summary.unitCost && typeof summary.unitCost === "object" ? summary.unitCost : null);
       const hasBaseline = Boolean(summary.baselineAt);
       if (analyticsBaselineClearBtn) analyticsBaselineClearBtn.hidden = !hasBaseline;
       if (analyticsStatusMsg) {
@@ -14758,7 +14766,7 @@
           analyticsStatusMsg.textContent = `已加载近 ${windowHours} 小时真实使用数据（本地 SQLite）`;
         }
       }
-      renderAnalyticsSummary(latestAnalyticsSummary);
+      renderAnalyticsSummary(latestAnalyticsSummary, latestAnalyticsUnitCost);
       if (meterSeq === cacheMeterSeq) {
         updateStageCacheMeter(latestAnalyticsSummary?.cacheLedger || null);
       }

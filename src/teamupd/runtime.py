@@ -54,20 +54,35 @@ def _count_text_file_lines_bounded(
     max_bytes: int = 16 * 1024 * 1024,
     chunk_size: int = 65536,
 ) -> tuple[int, bool]:
-    """Stream-count lines of a text file up to max_bytes.
+    """Stream-count lines of a text file up to max_bytes without following symlinks.
 
-    Returns (line_count, truncated). Treats files whose first chunk contains
-    NUL bytes as binary and returns (0, False).
+    Returns (line_count, truncated). Always inspects up to the first 8192 bytes
+    (independent of chunk_size) for NUL bytes and treats binary/non-regular/symlink
+    paths as (0, False).
     """
     limit = max(0, int(max_bytes))
     step = max(1, int(chunk_size))
     total_bytes = 0
     lines = 0
     last_byte = b""
-    first_chunk = True
+    nul_check_remaining = 8192
     truncated = False
     try:
-        with fp.open("rb") as fh:
+        st_path = fp.lstat()
+        if stat.S_ISLNK(st_path.st_mode) or bool(getattr(st_path, "st_file_attributes", 0) & 0x400):
+            return 0, False
+        if not stat.S_ISREG(st_path.st_mode):
+            return 0, False
+        open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(fp), open_flags)
+    except OSError:
+        return 0, False
+    try:
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            return 0, False
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
             while True:
                 remaining = limit - total_bytes
                 if remaining <= 0:
@@ -77,15 +92,21 @@ def _count_text_file_lines_bounded(
                 chunk = fh.read(min(step, remaining))
                 if not chunk:
                     break
-                if first_chunk:
-                    first_chunk = False
-                    if b"\x00" in chunk:
+                if nul_check_remaining > 0:
+                    if b"\x00" in chunk[:nul_check_remaining]:
                         return 0, False
+                    nul_check_remaining -= len(chunk)
                 lines += chunk.count(b"\n")
                 last_byte = chunk[-1:]
                 total_bytes += len(chunk)
     except OSError:
         return 0, False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if total_bytes > 0 and last_byte != b"\n":
         lines += 1
     return lines, truncated
@@ -1492,6 +1513,8 @@ class LocalWorktreeRuntime:
         except Exception:
             return False
 
+    LIVE_DIFF_UNTRACKED_CAP_BYTES = 64 * 1024 * 1024
+
     @staticmethod
     def live_diff_metrics(worktree_dir: Path | str, linked_mounts: list[str] | None = None) -> dict[str, Any]:
         """Fast read-only snapshot of live worktree code change volume: {files, insertions, deletions, changedPaths}."""
@@ -1539,20 +1562,35 @@ class LocalWorktreeRuntime:
             pass
 
         try:
+            untracked_budget = max(0, int(LocalWorktreeRuntime.LIVE_DIFF_UNTRACKED_CAP_BYTES))
+            untracked_bytes_used = 0
             untracked = _run_git(wt, "ls-files", "--others", "--exclude-standard", check=False, timeout=2.5)
             for raw in (untracked.stdout or "").splitlines():
                 rel = _strip_dot_slash(raw.strip())
                 if _excluded(rel) or rel.casefold() in seen_set:
                     continue
-                seen_set.add(rel.casefold())
-                files_seen.append(rel)
+                if _has_link_or_reparse_in_tree(wt, rel):
+                    continue
                 fp = wt / rel
                 try:
-                    if fp.is_file():
-                        cnt, is_trunc = _count_text_file_lines_bounded(fp)
-                        ins_total += cnt
-                        if is_trunc:
-                            any_truncated = True
+                    st = fp.lstat()
+                except OSError:
+                    continue
+                if LocalWorktreeRuntime._is_link_or_reparse(st) or not stat.S_ISREG(st.st_mode):
+                    continue
+                seen_set.add(rel.casefold())
+                files_seen.append(rel)
+                remaining_budget = untracked_budget - untracked_bytes_used
+                if remaining_budget <= 0:
+                    any_truncated = True
+                    continue
+                file_cap = min(16 * 1024 * 1024, remaining_budget)
+                try:
+                    cnt, is_trunc = _count_text_file_lines_bounded(fp, max_bytes=file_cap)
+                    ins_total += cnt
+                    untracked_bytes_used += min(max(0, int(st.st_size)), file_cap)
+                    if is_trunc:
+                        any_truncated = True
                 except OSError:
                     pass
         except Exception:

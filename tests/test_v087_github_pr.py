@@ -209,6 +209,57 @@ class TestCreateOrUpdateGithubPr(unittest.TestCase):
         self.assertNotIn(secret_tok, res_err["error"])
 
 
+    def test_dry_run_empty_head_branch_omits_head_flag_and_bare_token_not_auth_error(self) -> None:
+        res_dry = create_or_update_github_pr(
+            REPO_ROOT,
+            task_ref="TASK-007",
+            title="feat: dry run without head",
+            body="preview",
+            base_branch="main",
+            head_branch="",
+            dry_run=True,
+        )
+        self.assertTrue(res_dry["ok"])
+        self.assertEqual(res_dry["action"], "dry_run")
+        self.assertNotIn("--head", res_dry["commandPreview"])
+
+        def syntax_token_err_runner(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr="GraphQL error: syntax error near unexpected token '}'",
+            )
+
+        res_non_auth = create_or_update_github_pr(
+            REPO_ROOT,
+            task_ref="TASK-008",
+            title="test non auth error",
+            base_branch="main",
+            head_branch="feat/non-auth",
+            runner=syntax_token_err_runner,
+        )
+        self.assertFalse(res_non_auth["ok"])
+        self.assertEqual(res_non_auth["code"], "gh_list_failed")
+
+        def expired_token_runner(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr="HTTP 401: token expired for host github.com",
+            )
+
+        res_expired = create_or_update_github_pr(
+            REPO_ROOT,
+            task_ref="TASK-009",
+            title="test expired token",
+            base_branch="main",
+            head_branch="feat/expired",
+            runner=expired_token_runner,
+        )
+        self.assertFalse(res_expired["ok"])
+        self.assertEqual(res_expired["code"], "gh_auth_error")
+
+
 class TestRunDedupedPrReview(unittest.TestCase):
     def test_first_review_same_sha_dedup_and_new_sha_rereview(self) -> None:
         sha1 = "a" * 40
@@ -287,6 +338,144 @@ class TestRunDedupedPrReview(unittest.TestCase):
             self.assertEqual(r3["verdict"], "changes_requested")
             self.assertEqual(len(r3["findings"]), 1)
             self.assertEqual(len(review_calls), 2)
+
+    def test_missing_reviewer_does_not_pollute_db_and_dedupes_reviewed_sha(self) -> None:
+        from teamupd.pr_review_loop import PrReviewLedger
+
+        sha_new = "c" * 40
+        sha_done = "d" * 40
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "pr_reviews.sqlite3"
+            # Unreviewed SHA with reviewer_fn=None -> missing_reviewer without DB write
+            r_miss = run_deduped_pr_review(
+                db_path,
+                repo="acme/teamup",
+                pr_number=99,
+                head_sha=sha_new,
+                reviewer_fn=None,
+            )
+            self.assertFalse(r_miss["ok"])
+            self.assertEqual(r_miss["code"], "missing_reviewer")
+            ledger = PrReviewLedger(db_path)
+            self.assertEqual(ledger.list_pr_history("acme/teamup", 99), [])
+
+            # Seed a completed review, then call with reviewer_fn=None -> deduplicated
+            r_seed = run_deduped_pr_review(
+                db_path,
+                repo="acme/teamup",
+                pr_number=99,
+                head_sha=sha_done,
+                reviewer_fn=lambda _m: {"verdict": "approved", "summary": "all good"},
+            )
+            self.assertTrue(r_seed["ok"])
+            r_dedup = run_deduped_pr_review(
+                db_path,
+                repo="acme/teamup",
+                pr_number=99,
+                head_sha=sha_done,
+                reviewer_fn=None,
+            )
+            self.assertTrue(r_dedup["ok"])
+            self.assertTrue(r_dedup["deduplicated"])
+            self.assertEqual(r_dedup["verdict"], "approved")
+            self.assertEqual(r_dedup["summary"], "all good")
+
+    def test_verdict_state_machine_findings_redaction_and_safe_record_review(self) -> None:
+        from teamupd.pr_review_loop import PrReviewLedger
+
+        sha_inprog = "1" * 40
+        sha_err = "2" * 40
+        sha_redact = "3" * 40
+        sha_stale = "4" * 40
+        sha_exc_mask = "5" * 40
+        secret_tok = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "pr_reviews.sqlite3"
+
+            # 1) verdict="in_progress" rejected and recorded as error
+            r_ip = run_deduped_pr_review(
+                db_path,
+                repo="acme/teamup",
+                pr_number=50,
+                head_sha=sha_inprog,
+                reviewer_fn=lambda _m: {"verdict": "in_progress", "summary": "still running"},
+            )
+            self.assertFalse(r_ip["ok"])
+            self.assertEqual(r_ip["code"], "invalid_verdict")
+            ledger = PrReviewLedger(db_path)
+            chk_ip = ledger.should_review("acme/teamup", 50, sha_inprog)
+            self.assertTrue(chk_ip["shouldReview"])
+            self.assertEqual(chk_ip["previousVerdict"], "error")
+
+            # 2) verdict="error" returns ok=False, code="reviewer_error"
+            r_err = run_deduped_pr_review(
+                db_path,
+                repo="acme/teamup",
+                pr_number=50,
+                head_sha=sha_err,
+                reviewer_fn=lambda _m: {"verdict": "error", "summary": "upstream timeout"},
+            )
+            self.assertFalse(r_err["ok"])
+            self.assertEqual(r_err["code"], "reviewer_error")
+
+            # 3) Recursive secret redaction inside findings
+            r_red = run_deduped_pr_review(
+                db_path,
+                repo="acme/teamup",
+                pr_number=50,
+                head_sha=sha_redact,
+                reviewer_fn=lambda _m: {
+                    "verdict": "commented",
+                    "summary": f"saw {secret_tok}",
+                    "findings": [
+                        {
+                            "file": "src/a.py",
+                            "message": f"leaked {secret_tok}",
+                            "nested": [f"inner {secret_tok}", {"detail": f"deep {secret_tok}"}],
+                        }
+                    ],
+                },
+            )
+            self.assertTrue(r_red["ok"])
+            self.assertNotIn(secret_tok, r_red["summary"])
+            self.assertNotIn(secret_tok, json.dumps(r_red["findings"]))
+
+            # 4) record_review failure on success path returns structured record_review_failed
+            with mock.patch.object(
+                PrReviewLedger,
+                "record_review",
+                side_effect=ValueError("stale_claim_gen: claim superseded"),
+            ):
+                r_stale = run_deduped_pr_review(
+                    db_path,
+                    repo="acme/teamup",
+                    pr_number=50,
+                    head_sha=sha_stale,
+                    reviewer_fn=lambda _m: {"verdict": "approved", "summary": "ok"},
+                )
+            self.assertFalse(r_stale["ok"])
+            self.assertEqual(r_stale["code"], "record_review_failed")
+
+            # 5) record_review failure on error path does NOT mask original reviewer_fn exception
+            def crashing_reviewer(_m: dict[str, object]) -> dict[str, object]:
+                raise RuntimeError("original reviewer crash")
+
+            with mock.patch.object(
+                PrReviewLedger,
+                "record_review",
+                side_effect=ValueError("stale_claim_gen: secondary error"),
+            ):
+                r_exc = run_deduped_pr_review(
+                    db_path,
+                    repo="acme/teamup",
+                    pr_number=50,
+                    head_sha=sha_exc_mask,
+                    reviewer_fn=crashing_reviewer,
+                )
+            self.assertFalse(r_exc["ok"])
+            self.assertEqual(r_exc["code"], "reviewer_failed")
+            self.assertIn("original reviewer crash", r_exc["error"])
 
     def test_files_are_pure_lf(self) -> None:
         for rel in ("src/teamupd/github_pr.py", "tests/test_v087_github_pr.py"):

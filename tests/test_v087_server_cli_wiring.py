@@ -5,10 +5,12 @@ import http.client
 import importlib.util
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src"
@@ -24,8 +26,8 @@ from teamupd.diagnostics import DiagnosticsTracker  # noqa: E402
 from teamupd.evidence_gates import format_evidence_badge, run_python_test_check  # noqa: E402
 from teamupd.pr_review_loop import PrReviewLedger  # noqa: E402
 from teamupd.scheduler import DispatchScheduler  # noqa: E402
-from teamupd.server import TeamUpApp, TeamUpHTTPServer  # noqa: E402
-from teamupd.store import TeamUpStore  # noqa: E402
+from teamupd.server import TeamUpApp, TeamUpHTTPServer, TeamUpRequestHandler  # noqa: E402
+from teamupd.store import StoreError, TeamUpStore  # noqa: E402
 
 
 def _load_teamup_cli():
@@ -123,6 +125,89 @@ class V087EvidenceSummaryTests(unittest.TestCase):
         self.assertEqual(l4["level"], "L4")
         self.assertEqual(l4["badge"], format_evidence_badge("L4"))
         self.assertTrue(l4["tiers"]["L4"])
+
+    def test_malformed_verify_containers_and_incomplete_cards_fail_closed(self) -> None:
+        l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "passed": True}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "test_tiny_pass.py").write_text(
+                "import unittest\n"
+                "class TestTiny(unittest.TestCase):\n"
+                "    def test_ok(self): pass\n",
+                encoding="utf-8",
+            )
+            framework_check = run_python_test_check("unittest", ["test_tiny_pass"], cwd=Path(tmpdir))
+
+        for bad_container in ("not-a-list", {"bad": True}, 123):
+            detail_cases = [
+                {"checks": [l1], "verifyChecks": bad_container},
+                {"cards": [{"status": "passed", "checks": [l1], "verifyChecks": bad_container}]},
+                {"cards": [{"status": "passed", "checks": [l1], "runs": [{"verifyChecks": bad_container}]}]},
+                {"cards": [{"status": "passed", "checks": [l1], "delivery": {"checks": bad_container}}]},
+            ]
+            for case in detail_cases:
+                out = summarize_run_evidence({
+                    **case,
+                    "isolatedVerified": True,
+                    "finalApproval": {"state": "approved"},
+                })
+                self.assertEqual(out["level"], "L0", msg=repr(case))
+                self.assertFalse(any(out["tiers"].values()))
+
+        partial = summarize_run_evidence({
+            "cards": [
+                {"status": "passed", "checks": [l1, framework_check], "isolatedVerified": True},
+                {"status": "executing", "checks": [l1]},
+            ],
+            "finalApproval": {"state": "approved"},
+        })
+        self.assertEqual(partial["level"], "L0")
+        self.assertEqual(partial["passedCards"], 1)
+        self.assertEqual(partial["totalCards"], 2)
+        self.assertFalse(any(partial["tiers"].values()))
+
+        vf_card = summarize_run_evidence({
+            "cards": [{
+                "status": "passed",
+                "checks": [l1, framework_check],
+                "isolatedVerified": True,
+                "verifyFailure": {"exitCode": 1, "summary": "boom"},
+            }],
+            "finalApproval": {"state": "approved"},
+        })
+        self.assertEqual(vf_card["level"], "L0")
+        self.assertFalse(any(vf_card["tiers"].values()))
+
+    def test_card_flag_false_sources_and_latest_run_semantics(self) -> None:
+        l1 = {"name": "py_compile", "argv": ["python", "-m", "py_compile", "a.py"], "passed": True}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "test_tiny_pass.py").write_text(
+                "import unittest\n"
+                "class TestTiny(unittest.TestCase):\n"
+                "    def test_ok(self): pass\n",
+                encoding="utf-8",
+            )
+            framework_check = run_python_test_check("unittest", ["test_tiny_pass"], cwd=Path(tmpdir))
+
+        def level_for(card_extra):
+            card = {
+                "status": "passed",
+                "checks": [l1, framework_check],
+                "isolatedVerified": True,
+                **card_extra,
+            }
+            return summarize_run_evidence({"cards": [card]})
+
+        self.assertEqual(level_for({})["level"], "L3")
+        self.assertEqual(level_for({"delivery": {"isolatedVerified": False}})["level"], "L2")
+        self.assertEqual(level_for({"isolatedVerified": True, "runs": [
+            {"isolatedVerified": True}, {}
+        ]})["level"], "L2")
+        self.assertEqual(level_for({"runs": [
+            {"isolatedVerified": False}, {"isolatedVerified": True}
+        ]})["level"], "L2")
+        self.assertEqual(level_for({"runs": [
+            {}, {"isolatedVerified": True}
+        ]})["level"], "L3")
 
 
 class _FakeWorkbench:
@@ -450,6 +535,239 @@ class V087ServerWiringTests(unittest.TestCase):
         })
         self.assertEqual(status_bad, 400)
         self.assertFalse(body_bad["ok"])
+
+    def test_snapshot_and_cli_single_active_task_include_evidence_summary(self) -> None:
+        run = self.harness.create_run()
+        ref = run["taskRef"]
+
+        snap = self.harness.app.build_snapshot(ref)
+        self.assertIsNotNone(snap["task"])
+        self.assertIn("evidenceSummary", snap["task"])
+        self.assertEqual(snap["task"]["evidenceSummary"]["level"], "L0")
+
+        status, body = self.harness.request("GET", "/api/cli/tasks", cli_auth=True)
+        self.assertEqual(status, 200)
+        self.assertIn("task", body)
+        self.assertEqual(body["task"]["taskRef"], ref)
+        self.assertIn("evidenceSummary", body["task"])
+        self.assertEqual(body["task"]["evidenceSummary"]["level"], "L0")
+
+    def test_pr_review_remote_guard_and_strict_validation(self) -> None:
+        ledger_db = self.harness.store.db_path.parent / "pr-reviews.sqlite3"
+        bad_repos = ("", "acme", "a/b/c", "../x", "acme/..", " acme/teamup", 123, None)
+        for repo in bad_repos:
+            status, body = self.harness.request("POST", "/api/ops/pr-review", {
+                "repo": repo, "prNumber": 1, "dryRun": True,
+            })
+            self.assertEqual(status, 400, msg=repr(repo))
+            self.assertFalse(body["ok"])
+        for bad_pr in (True, False, 0, -1, 1.5, "42", None):
+            status, body = self.harness.request("POST", "/api/ops/pr-review", {
+                "repo": "acme/teamup", "prNumber": bad_pr, "dryRun": True,
+            })
+            self.assertEqual(status, 400, msg=repr(bad_pr))
+            self.assertFalse(body["ok"])
+        status_sha, _ = self.harness.request("POST", "/api/ops/pr-review", {
+            "repo": "acme/teamup", "prNumber": 1, "headSha": "not-hex", "dryRun": True,
+        })
+        self.assertEqual(status_sha, 400)
+        self.assertFalse(ledger_db.exists(), "invalid requests must not create an empty ledger DB")
+
+        sha = "b" * 40
+        sent: list[tuple[int, dict]] = []
+
+        class _StubHandler:
+            app = self.harness.app
+            _send_json = lambda _self, payload, status=200, close=False: sent.append((status, payload))
+
+        for remote_flag, client_ip in ((True, "127.0.0.1"), (False, "10.1.2.3")):
+            stub = _StubHandler()
+            stub._is_remote = lambda rf=remote_flag: rf
+            stub.client_address = (client_ip, 50000)
+            with self.assertRaises(StoreError) as ctx:
+                TeamUpRequestHandler._dispatch_post(
+                    stub, "/api/ops/pr-review",
+                    {"repo": "acme/teamup", "prNumber": 1, "headSha": sha, "dryRun": True},
+                    is_cli=False,
+                )
+            self.assertEqual(ctx.exception.code, "remote_admin_denied")
+            self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(sent, [])
+
+        stub_local_cli = _StubHandler()
+        stub_local_cli._is_remote = lambda: False
+        stub_local_cli.client_address = ("127.0.0.1", 50000)
+        TeamUpRequestHandler._dispatch_post(
+            stub_local_cli, "/api/ops/pr-review",
+            {"repo": "acme/teamup", "prNumber": 1, "headSha": sha, "dryRun": True},
+            is_cli=True,
+        )
+        self.assertEqual(sent[-1][0], 200)
+
+    def test_pr_review_dry_run_fetches_sha_before_creating_ledger(self) -> None:
+        sha = "c" * 40
+        ledger_db = self.harness.store.db_path.parent / "pr-reviews.sqlite3"
+        with mock.patch("teamupd.server.fetch_pr_metadata", return_value={"headRefOid": sha}) as m_fetch:
+            status, body = self.harness.request("POST", "/api/ops/pr-review", {
+                "repo": "acme/teamup", "prNumber": 7, "dryRun": True,
+            })
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["shouldReview"])
+        self.assertEqual(m_fetch.call_count, 1)
+        self.assertEqual(m_fetch.call_args.args, ("acme/teamup", 7))
+        self.assertTrue(ledger_db.is_file())
+
+        ledger_db.unlink()
+        with mock.patch("teamupd.server.fetch_pr_metadata", side_effect=RuntimeError("gh unavailable")):
+            status_fail, body_fail = self.harness.request("POST", "/api/ops/pr-review", {
+                "repo": "acme/teamup", "prNumber": 8, "dryRun": True,
+            })
+        self.assertEqual(status_fail, 400)
+        self.assertFalse(body_fail["ok"])
+        self.assertFalse(ledger_db.exists(), "failed sha fetch must not create an empty ledger DB")
+
+        with mock.patch("teamupd.server.fetch_pr_metadata", return_value={"headRefOid": "bad"}):
+            status_bad, _ = self.harness.request("POST", "/api/ops/pr-review", {
+                "repo": "acme/teamup", "prNumber": 8, "dryRun": True,
+            })
+        self.assertEqual(status_bad, 400)
+        self.assertFalse(ledger_db.exists())
+
+    def test_pr_review_non_dry_run_501_and_dedup_do_not_write_bogus_rows(self) -> None:
+        sha = "d" * 40
+        ledger_db = self.harness.store.db_path.parent / "pr-reviews.sqlite3"
+        status, body = self.harness.request("POST", "/api/ops/pr-review", {
+            "repo": "acme/teamup", "prNumber": 9, "headSha": sha, "dryRun": False,
+        })
+        self.assertEqual(status, 501)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["code"], "pr_reviewer_not_configured")
+
+        conn = sqlite3.connect(str(ledger_db))
+        try:
+            rows = conn.execute("SELECT verdict FROM pr_reviews").fetchall()
+            events = conn.execute("SELECT verdict FROM pr_review_events").fetchall()
+        finally:
+            conn.close()
+        self.assertEqual(rows, [])
+        self.assertEqual(events, [])
+
+        PrReviewLedger(ledger_db).record_review(
+            "acme/teamup", 9, sha, verdict="approved", summary="reviewed already"
+        )
+        status2, body2 = self.harness.request("POST", "/api/ops/pr-review", {
+            "repo": "Acme/TeamUp", "prNumber": 9, "headSha": sha, "dryRun": False,
+        })
+        self.assertEqual(status2, 200)
+        self.assertTrue(body2["ok"])
+        self.assertTrue(body2["deduplicated"])
+        conn2 = sqlite3.connect(str(ledger_db))
+        try:
+            rows2 = conn2.execute("SELECT verdict FROM pr_reviews").fetchall()
+        finally:
+            conn2.close()
+        self.assertEqual(rows2, [("approved",)])
+
+    def test_create_pr_archive_type_guards_and_branch_inference(self) -> None:
+        run = self.harness.create_run()
+        ref = run["taskRef"]
+        pid = self.harness.project["project_id"]
+        store = self.harness.store
+
+        with store._tx() as (conn, _):
+            conn.execute(
+                "UPDATE tasks SET status = 'passed', branch_name = 'feat/inferred-pr' "
+                "WHERE run_id = (SELECT run_id FROM runs WHERE task_ref = ?)",
+                (ref,),
+            )
+        status, body = self.harness.request("POST", f"/api/tasks/{ref}/create-pr", {
+            "baseBranch": "main", "dryRun": True,
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(body["pr"]["headBranch"], "feat/inferred-pr")
+        self.assertEqual(body["pr"]["baseBranch"], "main")
+
+        with store._tx() as (conn, _):
+            conn.execute(
+                "UPDATE tasks SET branch_name = 'main' "
+                "WHERE run_id = (SELECT run_id FROM runs WHERE task_ref = ?)",
+                (ref,),
+            )
+        status_same, body_same = self.harness.request("POST", f"/api/tasks/{ref}/create-pr", {
+            "baseBranch": "main", "dryRun": True,
+        })
+        self.assertEqual(status_same, 200)
+        self.assertNotEqual(body_same["pr"]["headBranch"], "main")
+
+        with store._tx() as (conn, _):
+            conn.execute(
+                "UPDATE runs SET artifact_type = 'consult' WHERE task_ref = ?", (ref,)
+            )
+        status_type, body_type = self.harness.request("POST", f"/api/tasks/{ref}/create-pr", {
+            "headBranch": "feat/x", "dryRun": True,
+        })
+        self.assertEqual(status_type, 400)
+        self.assertEqual(body_type["code"], "task_not_code_artifact")
+        with store._tx() as (conn, _):
+            conn.execute(
+                "UPDATE runs SET artifact_type = 'code' WHERE task_ref = ?", (ref,)
+            )
+
+        store.update_run_meta(ref, action="archive")
+        status_arch, body_arch = self.harness.request("POST", f"/api/tasks/{ref}/create-pr", {
+            "headBranch": "feat/x", "dryRun": True,
+        })
+        self.assertEqual(status_arch, 409)
+        self.assertEqual(body_arch["code"], "task_archived")
+        store.update_run_meta(ref, action="unarchive")
+
+        with store._tx() as (conn, _):
+            conn.execute("UPDATE projects SET archived = 1 WHERE project_id = ?", (pid,))
+        status_p, body_p = self.harness.request("POST", f"/api/tasks/{ref}/create-pr", {
+            "headBranch": "feat/x", "dryRun": True,
+        })
+        self.assertEqual(status_p, 409)
+        self.assertEqual(body_p["code"], "project_archived")
+
+    def test_telemetry_unit_cost_passes_since_ts_compatibly(self) -> None:
+        store = self.harness.store
+        orig_fn = store.unit_cost_and_cache_summary
+        baseline = "2026-12-20T00:00:00Z"
+        store.set_setting("telemetry_baseline_at", baseline)
+        seen: list[dict] = []
+
+        def fake_with_since(*, window_hours=168, since_ts=None):
+            seen.append({"window_hours": window_hours, "since_ts": since_ts})
+            return {"windowHours": window_hours, "sinceTs": since_ts}
+
+        def fake_without_since(*, window_hours=168):
+            seen.append({"window_hours": window_hours})
+            return {"windowHours": window_hours}
+
+        try:
+            store.unit_cost_and_cache_summary = fake_with_since
+            status1, body1 = self.harness.request("GET", "/api/telemetry/summary?window_hours=24")
+            self.assertEqual(status1, 200)
+            self.assertEqual(body1["unitCost"]["sinceTs"], baseline)
+            status2, body2 = self.harness.request("GET", "/api/telemetry/unit-cost?window_hours=12")
+            self.assertEqual(status2, 200)
+            self.assertEqual(body2["unitCost"]["sinceTs"], baseline)
+            status3, body3 = self.harness.request(
+                "GET", "/api/telemetry/unit-cost?window_hours=12&ignore_baseline=1"
+            )
+            self.assertEqual(status3, 200)
+            self.assertIsNone(body3["unitCost"]["sinceTs"])
+            self.assertEqual([s["since_ts"] for s in seen], [baseline, baseline, None])
+
+            seen.clear()
+            store.unit_cost_and_cache_summary = fake_without_since
+            status4, _ = self.harness.request("GET", "/api/telemetry/summary")
+            status5, _ = self.harness.request("GET", "/api/telemetry/unit-cost")
+            self.assertEqual((status4, status5), (200, 200))
+            self.assertEqual(seen, [{"window_hours": 168}, {"window_hours": 168}])
+        finally:
+            store.unit_cost_and_cache_summary = orig_fn
 
     def test_worker_read_batch_and_conditional_edit_kwargs(self) -> None:
         orig_batch = getattr(self.harness.app.mcp_leases, "read_workspace_files_batch", None)

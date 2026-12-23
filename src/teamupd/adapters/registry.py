@@ -300,7 +300,7 @@ class AdapterRegistry:
                         adapters[role] = AcpCliAdapter(
                             role,
                             exe=exe_val,
-                            args=args_val if isinstance(args_val, list) and args_val else None,
+                            args=args_val if args_val is not None else None,
                             label=str(entry.get("label") or role),
                             badge=str(entry.get("badge") or role[:2]),
                             enabled=enabled,

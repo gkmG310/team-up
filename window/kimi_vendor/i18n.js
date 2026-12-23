@@ -719,7 +719,16 @@
     ["^已加载改动预览$", "Diff preview loaded"],
     ["^修改\\s*·\\s*(.+)$", "Modified · $1"],
     ["^新增\\s*·\\s*(.+)$", "Added · $1"],
-    ["^删除\\s*·\\s*(.+)$", "Deleted · $1"]
+    ["^删除\\s*·\\s*(.+)$", "Deleted · $1"],
+    ["^PR 创建成功[:：]\\s*(.+)$", "PR Created: $1"],
+    ["^PR 已更新[:：]\\s*(.+)$", "PR Updated: $1"],
+    ["^创建 PR 失败[:：]\\s*(.+)$", "PR creation failed: $1"],
+    ["^证据等级\\s+(L[0-4].*)$", "Evidence $1"],
+    ["^(L[0-4])\\s*·\\s*无有效证据$", "$1 · No Valid Evidence"],
+    ["^(L[0-4])\\s*·\\s*静态/编译$", "$1 · Static / Build"],
+    ["^(L[0-4])\\s*·\\s*单测通过$", "$1 · Unit Tests Passed"],
+    ["^(L[0-4])\\s*·\\s*隔离/实机验证$", "$1 · Isolated / Live Verified"],
+    ["^(L[0-4])\\s*·\\s*终审放行$", "$1 · Final Review Approved"]
   ];
 
   var COMPILED_RULES = ZH_EN_RULES.map(function (pair) {

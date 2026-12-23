@@ -1,6 +1,7 @@
 """Tests for v0.8.7 Slack Block Kit and Discord Embed webhook task cards."""
 from __future__ import annotations
 
+import ipaddress
 import json
 from pathlib import Path
 import sys
@@ -12,6 +13,9 @@ if str(SRC_DIR) not in sys.path:
 
 from teamupd.notify_hooks import (
     _format_webhook_body,
+    _is_feishu_webhook,
+    _is_global_public_ip,
+    _validate_webhook_url,
     build_discord_embed_payload,
     build_slack_card_payload,
     detect_webhook_provider,
@@ -53,6 +57,13 @@ class DetectWebhookProviderTests(unittest.TestCase):
             "https://canary.discord.com/api/webhooks/1/t": "generic",
             "https://open.feishu.cn/open-apis/bot/v2/hook/abc": "feishu",
             "https://open.larksuite.com/open-apis/bot/v2/hook/abc": "feishu",
+            "https://feishu.cn/open-apis/bot/v2/hook/abc": "feishu",
+            "https://tenant-123.feishu.cn/open-apis/bot/v2/hook/abc": "feishu",
+            "https://sub.larksuite.com/open-apis/bot/v2/hook/abc": "feishu",
+            "https://open.feishu.cn/other/open-apis/bot/v2/hook/abc": "generic",
+            "https://open.feishu.cn/open-apis/bot/v2/hook": "generic",
+            "https://open.feishu.cn/": "generic",
+            "https://evilfeishu.cn/open-apis/bot/v2/hook/abc": "generic",
             "https://open.feishu.cn.evil.com/open-apis/bot/v2/hook/abc": "generic",
             "https://hooks.example.com/notify": "generic",
             "": "generic",
@@ -60,6 +71,14 @@ class DetectWebhookProviderTests(unittest.TestCase):
         for url, expected in cases.items():
             with self.subTest(url=url):
                 self.assertEqual(detect_webhook_provider(url), expected)
+                self.assertEqual(_is_feishu_webhook(url), expected == "feishu")
+
+    def test_nat64_prefix_rejected_as_non_public(self):
+        self.assertFalse(_is_global_public_ip(ipaddress.ip_address("64:ff9b::7f00:1")))
+        self.assertFalse(_is_global_public_ip(ipaddress.ip_address("64:ff9b::808:808")))
+        self.assertTrue(_is_global_public_ip(ipaddress.ip_address("2001:4860:4860::8888")))
+        with self.assertRaises(ValueError):
+            _validate_webhook_url("https://[64:ff9b::7f00:1]/hook")
 
 
 class SlackCardPayloadTests(unittest.TestCase):
@@ -128,6 +147,47 @@ class SlackCardPayloadTests(unittest.TestCase):
             for field in block.get("fields", []):
                 self.assertLessEqual(len(field["text"]), 2000)
 
+    def test_mrkdwn_and_top_text_escape_injection(self):
+        body = build_slack_card_payload(_sample_payload(
+            title="标题 <https://evil.example|伪造链接> & <!here>",
+            goalSummary="目标 <!channel> & <http://a.b>",
+            summary="结论 <b>加粗</b> & <!everyone> <https://phish.example|点我>",
+            assistants=["助手A", "<!channel> & <tag>"],
+            taskRef="TASK-<&>",
+        ))
+        mrkdwn_texts = [body["text"]]
+        for block in body["blocks"]:
+            if block.get("text", {}).get("type") == "mrkdwn":
+                mrkdwn_texts.append(block["text"]["text"])
+            for field in block.get("fields", []):
+                self.assertEqual(field["type"], "mrkdwn")
+                mrkdwn_texts.append(field["text"])
+            for el in block.get("elements", []):
+                if el.get("type") == "mrkdwn":
+                    mrkdwn_texts.append(el["text"])
+        joined = "\n".join(mrkdwn_texts)
+        for raw_payload in ("<!channel>", "<!here>", "<!everyone>", "<https://", "<http://", "<b>", "<tag>"):
+            self.assertNotIn(raw_payload, joined)
+        self.assertIn("&lt;!channel&gt;", joined)
+        self.assertIn("&lt;https://evil.example|伪造链接&gt;", joined)
+        self.assertIn("&amp;", joined)
+
+    def test_cache_rate_non_finite_omitted_and_nul_redaction(self):
+        for bad_rate in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(rate=bad_rate):
+                body = build_slack_card_payload(_sample_payload(cacheHitRate=bad_rate))
+                raw = json.dumps(body, ensure_ascii=False)
+                self.assertNotIn("缓存命中率", raw)
+                self.assertNotIn("nan%", raw)
+                self.assertNotIn("inf%", raw)
+        # NUL byte embedded inside token must not bypass secret redaction.
+        body = build_slack_card_payload(_sample_payload(
+            summary="密钥 sk-\x001234567890abcdefghijklmnopqrstuv 已泄漏",
+        ))
+        raw = json.dumps(body, ensure_ascii=False)
+        self.assertNotIn("1234567890abcdefghijklmnopqrstuv", raw)
+        self.assertIn("[SECRET_REDACTED]", raw)
+
 
 class DiscordEmbedPayloadTests(unittest.TestCase):
     def test_embed_colors_and_fields(self):
@@ -150,6 +210,7 @@ class DiscordEmbedPayloadTests(unittest.TestCase):
                 self.assertTrue(embed["description"])
                 self.assertTrue(embed["fields"])
                 self.assertEqual(embed["footer"]["text"], "Team Up · TASK-5DC77C45")
+                self.assertEqual(body["allowed_mentions"], {"parse": []})
 
     def test_enum_filtering_and_secret_redaction(self):
         secret = "sk-abcdef1234567890abcdef1234567890"
@@ -179,6 +240,7 @@ class WebhookDispatchRoutingTests(unittest.TestCase):
 
         discord = _format_webhook_body("https://discord.com/api/webhooks/1/tok", payload)
         self.assertIn("embeds", discord)
+        self.assertEqual(discord["allowed_mentions"], {"parse": []})
 
         generic = _format_webhook_body("https://hooks.example.com/notify", payload)
         self.assertEqual(generic, payload)

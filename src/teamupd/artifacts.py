@@ -629,25 +629,23 @@ def _evidence_bool_flag(source: Any, keys: tuple[str, ...]) -> bool | None:
 
 def _evidence_card_flag(card: Mapping[str, Any], keys: tuple[str, ...]) -> bool | None:
     direct = _evidence_bool_flag(card, keys)
-    if direct is not None:
-        return direct
-    delivery = card.get("delivery")
-    nested = _evidence_bool_flag(delivery, keys)
-    if nested is not None:
-        return nested
+    nested = _evidence_bool_flag(card.get("delivery"), keys)
+    if direct is False or nested is False:
+        return False
     runs = card.get("runs")
-    if isinstance(runs, list):
-        values: list[bool] = []
-        for run in runs:
-            if not isinstance(run, Mapping):
-                continue
+    if isinstance(runs, list) and runs:
+        latest_val: bool | None = None
+        for idx, run in enumerate(runs):
             value = _evidence_bool_flag(run, keys)
-            if value is None:
+            if value is None and isinstance(run, Mapping):
                 value = _evidence_bool_flag(run.get("delivery"), keys)
-            if value is not None:
-                values.append(value)
-        if values:
-            return all(values)
+            if value is False:
+                return False
+            if idx == len(runs) - 1:
+                latest_val = value
+        return True if latest_val is True else None
+    if direct is True or nested is True:
+        return True
     return None
 
 
@@ -703,14 +701,20 @@ def _evidence_collect_checks(detail: Mapping[str, Any], cards: list[Any]) -> lis
     checks: list[Any] = []
 
     def extend(raw: Any) -> None:
+        if raw is None:
+            return
         if isinstance(raw, (list, tuple)):
             checks.extend(raw)
+        else:
+            checks.append("malformed_checks_container")
 
     extend(detail.get("checks"))
+    extend(detail.get("verifyChecks"))
     for card in cards:
         if not isinstance(card, Mapping):
             continue
         extend(card.get("checks"))
+        extend(card.get("verifyChecks"))
         runs = card.get("runs")
         if isinstance(runs, list):
             for run in runs:
@@ -750,7 +754,20 @@ def summarize_run_evidence(task_detail: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(card, Mapping) and _evidence_card_passed(card)
     )
     empty_tiers = {"L1": False, "L2": False, "L3": False, "L4": False}
+    has_verify_failure = any(
+        isinstance(card, Mapping) and bool(card.get("verifyFailure") or card.get("verify_failure"))
+        for card in cards
+    )
+    cards_incomplete = total_cards > 0 and passed_cards < total_cards
     try:
+        if cards_incomplete or has_verify_failure:
+            return {
+                "level": "L0",
+                "badge": format_evidence_badge("L0"),
+                "passedCards": passed_cards,
+                "totalCards": total_cards,
+                "tiers": dict(empty_tiers),
+            }
         checks = _evidence_collect_checks(detail, cards)
         isolated_verified = _evidence_task_flag(detail, cards, _ISOLATED_EVIDENCE_KEYS) is True
         live_smoke_passed = _evidence_task_flag(detail, cards, _LIVE_SMOKE_EVIDENCE_KEYS) is True

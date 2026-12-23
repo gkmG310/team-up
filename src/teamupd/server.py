@@ -49,7 +49,7 @@ from .mcp_bridge import (
     sanitize_mcp_model,
 )
 from .notify_hooks import validate_notify_config
-from .pr_review_loop import PrReviewLedger
+from .pr_review_loop import PrReviewLedger, fetch_pr_metadata
 from .quota_bridge import QuotaAndModelBridge
 from .remote_access import (
     COOKIE_NAME as REMOTE_COOKIE_NAME,
@@ -1658,6 +1658,10 @@ class TeamUpApp:
                 "id": detail["taskRef"],
                 "stage": {"code": detail["phase"], "label": stage_labels.get(st, st)},
             }
+            try:
+                task_view["evidenceSummary"] = summarize_run_evidence(detail)
+            except Exception:
+                pass
             activity_priority = {
                 "executing": 0,
                 "needs-verification": 1,
@@ -1830,6 +1834,20 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             raise StoreError("invalid_query_param", f"无效的整数参数: {s}", status=400) from exc
         return max(min_val, min(max_val, val))
+
+    def _unit_cost_summary(self, window_hours: int, since_ts: str | None) -> dict[str, Any]:
+        fn = self.app.store.unit_cost_and_cache_summary
+        kwargs: dict[str, Any] = {"window_hours": window_hours}
+        params: dict[str, Any] = {}
+        try:
+            params = dict(inspect.signature(fn).parameters)
+        except (TypeError, ValueError):
+            params = {}
+        if "since_ts" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            kwargs["since_ts"] = since_ts
+        return fn(**kwargs)
 
     def _authorize(self, *, write: bool) -> tuple[bool, bool]:
         """Return (authorized, is_cli)."""
@@ -2503,6 +2521,11 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 active, _ = self.app.store.get_active_summary()
                 if len(active) == 1:
                     detail = self.app.store.get_run_detail(active[0]["taskRef"])
+                    if detail is not None:
+                        try:
+                            detail["evidenceSummary"] = summarize_run_evidence(detail)
+                        except Exception:
+                            pass
                     self._send_json({"ok": True, "task": detail, "messages": self.app.store.list_messages(active[0]["taskRef"])}, close=is_cli)
                     return
                 self._send_json({"ok": True, "activeTasks": active}, close=is_cli)
@@ -2661,13 +2684,15 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 "summary": summary,
                 "breakpoints": summary["breakpoints"],
                 "hostReliability": summary["hostReliability"],
-                "unitCost": self.app.store.unit_cost_and_cache_summary(window_hours=window_hours),
+                "unitCost": self._unit_cost_summary(window_hours, baseline_at or None),
             }, close=is_cli)
             return
 
         if path == "/api/telemetry/unit-cost":
             window_hours = self._parse_int_param(q1("window_hours", "168"), 168, min_val=1, max_val=2160)
-            unit_cost = self.app.store.unit_cost_and_cache_summary(window_hours=window_hours)
+            ignore_baseline = q1("ignore_baseline", "0") in ("1", "true", "yes")
+            baseline_at = "" if ignore_baseline else str(self.app.store.get_setting("telemetry_baseline_at", "") or "")
+            unit_cost = self._unit_cost_summary(window_hours, baseline_at or None)
             self._send_json({
                 "ok": True,
                 "windowHours": window_hours,
@@ -4347,8 +4372,11 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if not detail:
                 raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
             proj = self.app.store.get_project(str(detail.get("projectId") or ""))
-            if not proj or proj.get("deleted"):
-                raise StoreError("project_not_found", f"未找到项目: {detail.get('projectId')}", status=404)
+            self._ensure_project_active(proj, str(detail.get("projectId") or ""))
+            if detail.get("archived"):
+                raise StoreError("task_archived", "任务已归档，请先恢复后再创建 PR", status=409)
+            if not requires_git_workspace(detail.get("artifactType")):
+                raise StoreError("task_not_code_artifact", "仅代码类任务支持创建 PR", status=400)
             repo_path_raw = str(
                 proj.get("repoPath") or proj.get("workspace_path") or ""
             ).strip()
@@ -4360,6 +4388,19 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if base_val is None:
                 base_val = str(proj.get("repo_branch") or "main").strip() or "main"
             head_val = body.get("headBranch") if "headBranch" in body else body.get("head_branch")
+            if head_val is None or (isinstance(head_val, str) and not head_val.strip()):
+                base_cmp = base_val.strip() if isinstance(base_val, str) else str(base_val or "").strip()
+                passed_branches = {
+                    str(c.get("branchName") or "").strip()
+                    for c in (detail.get("cards") or [])
+                    if isinstance(c, dict)
+                    and c.get("status") == "passed"
+                    and str(c.get("branchName") or "").strip()
+                }
+                if len(passed_branches) == 1:
+                    only_branch = next(iter(passed_branches))
+                    if only_branch != base_cmp:
+                        head_val = only_branch
             if head_val is None:
                 head_val = ""
             title_val = body.get("title")
@@ -4423,17 +4464,68 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/ops/pr-review":
+            if (self._is_remote() or self.client_address[0] not in ("127.0.0.1", "::1")) and not is_cli:
+                raise StoreError("remote_admin_denied", "PR 审校仅允许本机或 CLI 调用", status=403)
             dry_run = _parse_optional_bool(body, ("dryRun", "dry_run"), default=False, field_name="dryRun")
             raw_repo = body.get("repo")
-            repo_val = raw_repo if isinstance(raw_repo, str) else ""
+            if (
+                not isinstance(raw_repo, str)
+                or raw_repo != raw_repo.strip()
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+", raw_repo)
+                or ".." in raw_repo
+            ):
+                raise StoreError("invalid_repo", "repo 必须为合法的 owner/name", status=400)
+            repo_val = raw_repo
             raw_pr = body.get("prNumber") if "prNumber" in body else body.get("pr_number")
-            if isinstance(raw_pr, str) and raw_pr.strip().isdigit():
-                pr_val: Any = int(raw_pr.strip())
-            else:
-                pr_val = raw_pr
+            if isinstance(raw_pr, bool) or not isinstance(raw_pr, int) or raw_pr <= 0:
+                raise StoreError("invalid_pr_number", "prNumber 必须为正整数", status=400)
+            pr_val = raw_pr
             raw_sha = body.get("headSha") if "headSha" in body else body.get("head_sha")
-            sha_val = raw_sha if isinstance(raw_sha, str) else ("" if raw_sha is None else str(raw_sha))
+            if raw_sha is not None and not isinstance(raw_sha, str):
+                raise StoreError("invalid_head_sha", "headSha 必须为十六进制字符串", status=400)
+            sha_val = raw_sha.strip() if isinstance(raw_sha, str) else ""
+            if sha_val and not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha_val):
+                self._send_json({
+                    "ok": False,
+                    "code": "invalid_pr_review_request",
+                    "error": f"非法 headSha: {sha_val!r}",
+                }, status=400, close=is_cli)
+                return
+
             ledger_db = self.app.store.db_path.parent / "pr-reviews.sqlite3"
+            reviewer_fn = getattr(self.app, "pr_reviewer_fn", None) or getattr(self.app, "reviewer_fn", None)
+            if not callable(reviewer_fn):
+                reviewer_fn = None
+
+            if not sha_val and (dry_run or reviewer_fn is None):
+                fetched_meta: dict[str, Any] | None = None
+                fetch_err = ""
+                try:
+                    raw_meta = fetch_pr_metadata(repo_val, pr_val)
+                    if isinstance(raw_meta, dict):
+                        fetched_meta = raw_meta
+                    else:
+                        fetch_err = "PR 元数据返回格式异常"
+                except Exception as exc:
+                    fetch_err = redact_secrets_only(str(exc))[:300]
+                candidate = ""
+                if fetched_meta is not None:
+                    candidate = str(
+                        fetched_meta.get("headSha")
+                        or fetched_meta.get("headRefOid")
+                        or fetched_meta.get("head_sha")
+                        or ""
+                    ).strip()
+                if candidate and re.fullmatch(r"[0-9a-fA-F]{7,40}", candidate):
+                    sha_val = candidate
+                elif dry_run:
+                    self._send_json({
+                        "ok": False,
+                        "code": "invalid_pr_review_request",
+                        "error": f"未能解析 PR head SHA: {fetch_err or candidate or 'empty'}",
+                    }, status=400, close=is_cli)
+                    return
+
             if dry_run:
                 try:
                     precheck = PrReviewLedger(ledger_db).should_review(repo_val, pr_val, sha_val)
@@ -4452,12 +4544,45 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     "precheck": precheck_obj,
                 }, close=is_cli)
                 return
+
+            if reviewer_fn is None:
+                if sha_val:
+                    try:
+                        precheck = PrReviewLedger(ledger_db).should_review(repo_val, pr_val, sha_val)
+                    except Exception as exc:
+                        self._send_json({
+                            "ok": False,
+                            "dryRun": False,
+                            "code": "invalid_pr_review_request",
+                            "error": redact_secrets_only(str(exc))[:400],
+                        }, status=400, close=is_cli)
+                        return
+                    precheck_obj = dict(precheck) if isinstance(precheck, dict) else {}
+                    if precheck_obj.get("shouldReview") is False:
+                        self._send_json({
+                            "ok": True,
+                            "dryRun": False,
+                            "deduplicated": True,
+                            "sha": sha_val,
+                            "verdict": precheck_obj.get("previousVerdict"),
+                            **precheck_obj,
+                        }, close=is_cli)
+                        return
+                self._send_json({
+                    "ok": False,
+                    "dryRun": False,
+                    "code": "pr_reviewer_not_configured",
+                    "error": "服务端未配置内置 PR reviewer_fn，已拒绝执行审校且未写入审校账本",
+                }, status=501, close=is_cli)
+                return
+
             try:
                 review_result = run_deduped_pr_review(
                     ledger_db,
                     repo=repo_val,
-                    pr_number=pr_val if isinstance(pr_val, int) and not isinstance(pr_val, bool) else 0,
+                    pr_number=pr_val,
                     head_sha=sha_val,
+                    reviewer_fn=reviewer_fn,
                 )
             except Exception as exc:
                 self._send_json({

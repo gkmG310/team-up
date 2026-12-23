@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
@@ -247,31 +249,93 @@ class TestBatchReadAndConditionalWrite(unittest.TestCase):
                 self._edit(mode="write", content="x", expected_hash=bad_hash)
             self.assertEqual(ctx.exception.code, "invalid_expected_hash")
             self.assertEqual(ctx.exception.status, 400)
-        for bad_op in ("", "   ", "x" * 129, 123):
-            with self.assertRaises(StoreError) as ctx:
-                self._edit(mode="write", content="x", operation_id=bad_op)
-            self.assertEqual(ctx.exception.code, "invalid_operation_id")
-            self.assertEqual(ctx.exception.status, 400)
+        for bad_op in ("", "   ", "x" * 129, " " + "x" * 129 + " ", 123):
+            with self.subTest(bad_op=bad_op):
+                with self.assertRaises(StoreError) as ctx:
+                    self._edit(mode="write", content="x", operation_id=bad_op)
+                self.assertEqual(ctx.exception.code, "invalid_operation_id")
+                self.assertEqual(ctx.exception.status, 400)
 
     def test_operation_id_idempotent_replay_no_disk_rewrite(self):
-        first = self._edit(mode="replace", target="alpha", replacement="first", operation_id="op-001")
+        first = self._edit(mode="replace", target="alpha", replacement="first", operation_id=" op-001 ")
         self.assertTrue(first["ok"])
         self.assertNotIn("idempotentReplay", first)
+        self.assertIn("op-001", self.lease.completed_edit_ops)
         path_a = self.root / "a.txt"
         self.assertEqual(path_a.read_text(encoding="utf-8"), "hello first\n")
 
-        # Mutate on disk directly; replay with the same operation_id must NOT touch disk.
+        # Mutate on disk directly; identical replay with same operation_id must NOT touch disk.
         path_a.write_bytes(b"externally changed\n")
-        replay = self._edit(mode="replace", target="first", replacement="second", operation_id="op-001")
+        replay = self._edit(mode="replace", target="alpha", replacement="first", operation_id="op-001")
         self.assertTrue(replay["idempotentReplay"])
         self.assertEqual(replay["contentSha256"], first["contentSha256"])
         self.assertEqual(path_a.read_text(encoding="utf-8"), "externally changed\n")
 
         # Cached result copy is returned without mutating cached entry on caller mutation.
         replay["path"] = "tampered"
-        replay2 = self._edit(mode="replace", target="first", replacement="third", operation_id="op-001")
+        replay2 = self._edit(mode="replace", target="alpha", replacement="first", operation_id="op-001")
         self.assertEqual(replay2["path"], "a.txt")
         self.assertTrue(replay2["idempotentReplay"])
+
+    def test_operation_id_conflict_on_different_fingerprint(self):
+        sha_orig = hashlib.sha256((self.root / "a.txt").read_bytes()).hexdigest()
+        self._edit(
+            mode="replace", target="alpha", replacement="one",
+            expected_hash=sha_orig, operation_id="op-fixed",
+        )
+        # Different target/replacement/content/path/expected_hash all conflict.
+        for kwargs in (
+            {"mode": "replace", "target": "one", "replacement": "two"},
+            {"mode": "replace", "target": "alpha", "replacement": "two"},
+            {"mode": "write", "content": "hello one\n"},
+            {"mode": "replace", "target": "alpha", "replacement": "one", "expected_hash": "0" * 64},
+        ):
+            with self.subTest(kwargs=kwargs):
+                args = {"path": "a.txt", **kwargs}
+                with self.assertRaises(StoreError) as ctx:
+                    self._edit(**args, operation_id="op-fixed")
+                self.assertEqual(ctx.exception.code, "operation_id_conflict")
+                self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "hello one\n")
+
+        # Same request canonicalized (rel ./, expected_hash upper/lower) replays cleanly.
+        replay = self._edit(
+            path="./a.txt", mode="replace", target="alpha", replacement="one",
+            expected_hash=sha_orig.upper(), operation_id=" op-fixed ",
+        )
+        self.assertTrue(replay["idempotentReplay"])
+        self.assertEqual(replay["contentSha256"], hashlib.sha256(b"hello one\n").hexdigest())
+
+        # Stripped length boundary: 128 chars after strip accepted.
+        self._edit(mode="write", content="ok\n", operation_id=" " + "k" * 128 + " ")
+        self.assertIn("k" * 128, self.lease.completed_edit_ops)
+
+    def test_operation_id_replay_after_lease_cancel_or_drain_checks(self):
+        self._edit(mode="write", content="v1\n", operation_id="op-guard")
+
+        # First query (pre-lock lease check) reports active; second query (under submit_lock) reports cancelled.
+        cancel_seq = iter((False, True))
+        with mock.patch.object(self.mgr, "_query_dispatch_cancelled", side_effect=lambda _did: next(cancel_seq, True)):
+            with self.assertRaises(StoreError) as ctx_cancel:
+                self._edit(mode="write", content="v1\n", operation_id="op-guard")
+        self.assertEqual(ctx_cancel.exception.code, "dispatch_cancelled")
+        self.assertEqual(ctx_cancel.exception.status, 409)
+
+        with mock.patch.object(self.mgr, "_guard_not_drain_held", side_effect=StoreError(
+            "orphan_process_drain_unverified", "drain held", status=409,
+        )):
+            with self.assertRaises(StoreError) as ctx_drain:
+                self._edit(mode="write", content="v1\n", operation_id="op-guard")
+        self.assertEqual(ctx_drain.exception.code, "orphan_process_drain_unverified")
+        self.assertEqual(ctx_drain.exception.status, 409)
+
+        self.lease.lease_expires_at = time.time() - 5
+        with mock.patch.object(self.mgr, "_settle_expired", return_value=None):
+            with self.assertRaises(StoreError) as ctx_exp:
+                self._edit(mode="write", content="v1\n", operation_id="op-guard")
+        self.assertEqual(ctx_exp.exception.code, "mcp_lease_expired")
+        self.assertEqual(ctx_exp.exception.status, 409)
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "v1\n")
 
     def test_completed_edit_ops_bounded_256(self):
         for i in range(260):
@@ -282,12 +346,156 @@ class TestBatchReadAndConditionalWrite(unittest.TestCase):
         self.assertIn("op-0004", self.lease.completed_edit_ops)
         self.assertIn("op-0259", self.lease.completed_edit_ops)
 
+    def test_expected_hash_size_limit_before_hash_read(self):
+        huge = self.root / "huge.txt"
+        with open(huge, "wb") as fh:
+            fh.truncate(2 * 1024 * 1024 + 1)
+        for mode, extra in (
+            ("write", {"content": "small\n"}),
+            ("replace", {"target": "a", "replacement": "b"}),
+        ):
+            with self.subTest(mode=mode):
+                real_read = Path.read_bytes
+                read_targets = []
+
+                def tracking_read(p):
+                    if p == huge:
+                        read_targets.append(p)
+                    return real_read(p)
+
+                with mock.patch.object(Path, "read_bytes", tracking_read):
+                    with self.assertRaises(StoreError) as ctx:
+                        self._edit(path="huge.txt", mode=mode, expected_hash="0" * 64, **extra)
+                self.assertEqual(ctx.exception.code, "file_too_large")
+                self.assertEqual(ctx.exception.status, 413)
+                self.assertEqual(read_targets, [])
+
+    def test_replace_uses_single_read_for_hash_and_edit(self):
+        orig = (self.root / "a.txt").read_bytes()
+        orig_sha = hashlib.sha256(orig).hexdigest()
+        real_read = Path.read_bytes
+        calls = []
+
+        def mutating_read(p):
+            data = real_read(p)
+            if Path(p) == self.root / "a.txt":
+                calls.append(p)
+                Path(p).write_bytes(b"external writer won race\n")
+            return data
+
+        with mock.patch.object(Path, "read_bytes", mutating_read):
+            res = self._edit(mode="replace", target="alpha", replacement="ONE_SHOT", expected_hash=orig_sha)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((self.root / "a.txt").read_bytes(), b"hello ONE_SHOT\n")
+
+    def test_absent_atomic_exclusive_create_race_and_cleanup(self):
+        target = self.root / "race" / "new.txt"
+        real_link = os.link
+        linked = []
+
+        def racing_link(src, dst, *args, **kwargs):
+            linked.append(dst)
+            Path(dst).parent.mkdir(parents=True, exist_ok=True)
+            Path(dst).write_bytes(b"racer won\n")
+            return real_link(src, dst, *args, **kwargs)
+
+        with mock.patch("teamupd.mcp_bridge.os.link", side_effect=racing_link):
+            with self.assertRaises(StoreError) as ctx:
+                self._edit(path="race/new.txt", mode="write", content="mine\n", expected_hash="absent")
+        self.assertEqual(ctx.exception.code, "file_hash_mismatch")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertTrue(linked)
+        self.assertEqual(target.read_bytes(), b"racer won\n")
+        leftover = list((self.root / "race").glob(".teamup-edit-*"))
+        self.assertEqual(leftover, [])
+
+    def test_batch_read_validates_lease_upfront(self):
+        with self.assertRaises(StoreError) as ctx_missing:
+            self.mgr.read_workspace_files_batch("no-such-dispatch", role="kimiwork", items=[{"path": ".env"}])
+        self.assertEqual(ctx_missing.exception.status, 404)
+
+        with self.assertRaises(StoreError) as ctx_role:
+            self.mgr.read_workspace_files_batch(self.did, role="geminiweb", items=[{"path": ".env"}])
+        self.assertEqual(ctx_role.exception.status, 403)
+        self.assertEqual(ctx_role.exception.code, "mcp_role_mismatch")
+
+        self.lease.submitting = True
+        try:
+            with self.assertRaises(StoreError) as ctx_busy:
+                self.mgr.read_workspace_files_batch(self.did, role="kimiwork", items=[{"path": "a.txt"}])
+            self.assertEqual(ctx_busy.exception.status, 409)
+        finally:
+            self.lease.submitting = False
+
+        self.lease.lease_expires_at = time.time() - 1
+        with mock.patch.object(self.mgr, "_settle_expired", return_value=None):
+            with self.assertRaises(StoreError) as ctx_exp:
+                self.mgr.read_workspace_files_batch(self.did, role="kimiwork", items=[{"path": "a.txt"}])
+        self.assertEqual(ctx_exp.exception.status, 409)
+
+    def test_batch_read_preserves_first_policy_error(self):
+        res = self.mgr.read_workspace_files_batch(
+            self.did,
+            role="kimiwork",
+            items=[
+                {"path": "a.txt"},
+                {"path": "bin.dat"},
+                {"path": "b.txt"},
+                {"path": ".env"},
+            ],
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["items"][0]["ok"])
+        self.assertTrue(res["items"][2]["ok"])
+        self.assertEqual(res["items"][1]["error"], "binary_file_denied")
+        self.assertEqual(res["items"][3]["error"], "sensitive_path_denied")
+        self.assertEqual(self.lease.last_remote_policy_error, "binary_file_denied")
+
+    def test_remote_batch_items_strict_validation(self):
+        fake = _FakeRemoteClient()
+        dispatcher = RemoteMcpDispatcher(role="geminiweb", client=fake)
+        before = len(fake.batch_calls)
+        bad_batches = [
+            [{"path": "a.txt", "extra": 1}],
+            [{"path": "a.txt", "startLine": 2}],
+            [{"path": ""}],
+            [{"path": "   "}],
+            [{"path": 123}],
+            [{"path": "a" * 513}],
+            [{"path": "a.txt", "start_line": 0}],
+            [{"path": "a.txt", "start_line": True}],
+            [{"path": "a.txt", "start_line": "1"}],
+            [{"path": "a.txt", "end_line": 0}],
+            [{"path": "a.txt", "end_line": 1.5}],
+            [{"path": "a.txt", "end_line": (1 << 63)}],
+            [{"path": "a.txt", "start_line": (1 << 63)}],
+        ]
+        for items in bad_batches:
+            with self.subTest(items=items):
+                with self.assertRaises(InvalidParams):
+                    dispatcher._invoke_tool("teamup_read_files_batch", {
+                        "dispatch_id": "d-1",
+                        "items": items,
+                    })
+        self.assertEqual(len(fake.batch_calls), before)
+
+        out = dispatcher._invoke_tool("teamup_read_files_batch", {
+            "dispatch_id": "d-1",
+            "items": [{"path": "  a.txt  "}, {"path": "b.txt", "start_line": 3, "end_line": (1 << 63) - 1}],
+        })
+        self.assertTrue(out["ok"])
+        sent = fake.batch_calls[-1]["items"]
+        self.assertEqual(sent[0], {"path": "a.txt", "start_line": 1, "end_line": 400})
+        self.assertEqual(sent[1], {"path": "b.txt", "start_line": 3, "end_line": (1 << 63) - 1})
+
     def test_remote_tool_definitions_and_dispatcher_contract(self):
         tools = {t["name"]: t for t in remote_tool_definitions("geminiweb")}
         self.assertIn("teamup_read_files_batch", tools)
         batch_schema = tools["teamup_read_files_batch"]["inputSchema"]
         self.assertEqual(batch_schema["properties"]["items"]["minItems"], 1)
         self.assertEqual(batch_schema["properties"]["items"]["maxItems"], 16)
+        self.assertFalse(batch_schema["properties"]["items"]["items"]["additionalProperties"])
         self.assertIn("dispatch_id", batch_schema["required"])
         self.assertIn("items", batch_schema["required"])
         edit_schema = tools["teamup_edit_file"]["inputSchema"]

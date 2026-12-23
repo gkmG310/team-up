@@ -183,19 +183,25 @@ class StoreTelemetryMixin:
         self,
         *,
         window_hours: int = 168,
+        since_ts: str | None = None,
     ) -> dict[str, Any]:
         """Aggregate exact Decimal known cost, strict cache hit rate, and unit cost per accepted run.
 
         - Never coerces None cost/token values to 0.
         - Cache hit rate strictly uses rows where both input_tokens and cache_read_tokens
-          are known and total input > 0, respecting input_includes_cache.
+          are known, input_tokens > 0, 0 <= cache_read_tokens <= input_tokens, and
+          cache_write_tokens >= 0 (never re-adds cache_read/cache_write onto input_tokens).
+        - Only explicit USD rows contribute to knownCostUsd; non-USD currencies are tracked in
+          costByCurrency with hasNonUsdCosts=True (disabling unitCostPerAccepted to avoid
+          cross-currency mixing). Negative costs and empty currencies are rejected.
         - Deduplicates cumulative/session_summary turns per (project_id, task_ref, dispatch_id,
-          attempt, role, model, purpose) so repeated snapshots are not double-counted.
-        - unitCostPerAccepted is None unless acceptedRunCount > 0 and at least one known cost exists.
+          attempt, role, model, purpose) so repeated snapshots are not double-counted, while
+          keeping empty dispatch_id rows distinct and preserving summary cost fallback when
+          per-call rows omit cost.
+        - unitCostPerAccepted is None unless acceptedRunCount > 0, at least one known USD cost
+          exists, and hasNonUsdCosts is False.
         """
         hours = max(1, int(window_hours))
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
-        sql_floor = (cutoff - timedelta(days=1)).isoformat()
         q6 = Decimal("0.000001")
 
         def _parse_ts(raw: Any) -> datetime | None:
@@ -209,6 +215,12 @@ class StoreTelemetryMixin:
                 return ts
             except ValueError:
                 return None
+
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        since_dt = _parse_ts(since_ts) if since_ts is not None else None
+        if since_dt is not None and since_dt > cutoff:
+            cutoff = since_dt
+        sql_floor = (cutoff - timedelta(days=1)).isoformat()
 
         def _to_decimal(val: Any) -> Decimal | None:
             if val is None:
@@ -252,10 +264,12 @@ class StoreTelemetryMixin:
             ts = _parse_ts(row["created_at"])
             if ts is None or ts < cutoff:
                 continue
+            raw_dispatch_id = str(row["dispatch_id"] or "").strip()
+            dispatch_key = raw_dispatch_id if raw_dispatch_id else f"__empty_dispatch__:{row['id']}"
             key = (
                 str(row["project_id"] or ""),
                 str(row["task_ref"] or ""),
-                str(row["dispatch_id"] or ""),
+                dispatch_key,
                 int(row["attempt"] or 0),
                 str(row["role"] or "").strip().lower(),
                 str(row["model"] or ""),
@@ -277,18 +291,21 @@ class StoreTelemetryMixin:
                     latest_cum_by_key[key] = row
             else:
                 call_keys.add(key)
-                call_rows.append(row)
+                call_rows.append((key, row))
 
-        effective_rows: list[Any] = list(call_rows)
+        effective_rows: list[tuple[tuple[Any, ...], Any]] = list(call_rows)
         for key, row in latest_cum_by_key.items():
             if key not in call_keys:
-                effective_rows.append(row)
+                effective_rows.append((key, row))
         for key, row in latest_summary_by_key.items():
             if key not in call_keys and key not in latest_cum_by_key:
-                effective_rows.append(row)
+                effective_rows.append((key, row))
 
         total_known_cost = Decimal("0")
         has_known_cost = False
+        has_non_usd_costs = False
+        cost_by_currency: dict[str, Decimal] = {}
+        keys_with_cost: set[tuple[Any, ...]] = set()
         total_cache_read = 0
         total_input_known = 0
         total_calls = 0
@@ -297,11 +314,10 @@ class StoreTelemetryMixin:
 
         role_acc: dict[str, dict[str, Any]] = {}
 
-        for row in effective_rows:
-            role = str(row["role"] or "").strip().lower() or "unknown"
-            bucket = role_acc.get(role)
-            if bucket is None:
-                bucket = {
+        def _get_role_bucket(role_name: str) -> dict[str, Any]:
+            bkt = role_acc.get(role_name)
+            if bkt is None:
+                bkt = {
                     "cost": Decimal("0"),
                     "hasCost": False,
                     "cacheRead": 0,
@@ -309,25 +325,34 @@ class StoreTelemetryMixin:
                     "calls": 0,
                     "unknownCalls": 0,
                 }
-                role_acc[role] = bucket
+                role_acc[role_name] = bkt
+            return bkt
+
+        for key, row in effective_rows:
+            role = str(row["role"] or "").strip().lower() or "unknown"
+            bucket = _get_role_bucket(role)
 
             total_calls += 1
             bucket["calls"] += 1
 
             cost_cur = str(row["cost_currency"] or "").strip().upper()
-            cost_dec = _to_decimal(row["cost_amount"]) if cost_cur in ("", "USD") else None
-            if cost_dec is not None:
-                total_known_cost += cost_dec
-                has_known_cost = True
-                bucket["cost"] += cost_dec
-                bucket["hasCost"] = True
+            cost_dec = _to_decimal(row["cost_amount"])
+            if cost_dec is not None and cost_dec >= 0 and cost_cur:
+                keys_with_cost.add(key)
+                cost_by_currency[cost_cur] = cost_by_currency.get(cost_cur, Decimal("0")) + cost_dec
+                if cost_cur == "USD":
+                    total_known_cost += cost_dec
+                    has_known_cost = True
+                    bucket["cost"] += cost_dec
+                    bucket["hasCost"] = True
+                else:
+                    has_non_usd_costs = True
             else:
                 total_unknown_cost_calls += 1
 
             inp_raw = row["input_tokens"]
             cr_raw = row["cache_read_tokens"]
             cw_raw = row["cache_write_tokens"]
-            inc_raw = row["input_includes_cache"]
 
             if inp_raw is None or cr_raw is None:
                 total_unknown_calls += 1
@@ -337,14 +362,9 @@ class StoreTelemetryMixin:
             inp = int(inp_raw)
             cr = int(cr_raw)
             cw = int(cw_raw) if cw_raw is not None else 0
-            if inc_raw == 1:
-                tot_in = inp
-            elif inc_raw == 0:
-                tot_in = inp + cr + cw
-            else:
-                tot_in = inp if inp >= cr else (inp + cr)
+            tot_in = inp
 
-            if tot_in <= 0:
+            if tot_in <= 0 or cr < 0 or cr > tot_in or cw < 0:
                 total_unknown_calls += 1
                 bucket["unknownCalls"] += 1
                 continue
@@ -353,6 +373,25 @@ class StoreTelemetryMixin:
             total_input_known += tot_in
             bucket["cacheRead"] += cr
             bucket["totalInput"] += tot_in
+
+        # Preserve summary-level cost supplement when per-call/cumulative rows for the same group lacked cost.
+        for key, srow in latest_summary_by_key.items():
+            if (key not in call_keys and key not in latest_cum_by_key) or key in keys_with_cost:
+                continue
+            scur = str(srow["cost_currency"] or "").strip().upper()
+            sdec = _to_decimal(srow["cost_amount"])
+            if sdec is not None and sdec >= 0 and scur:
+                keys_with_cost.add(key)
+                cost_by_currency[scur] = cost_by_currency.get(scur, Decimal("0")) + sdec
+                if scur == "USD":
+                    total_known_cost += sdec
+                    has_known_cost = True
+                    srole = str(srow["role"] or "").strip().lower() or "unknown"
+                    sbucket = _get_role_bucket(srole)
+                    sbucket["cost"] += sdec
+                    sbucket["hasCost"] = True
+                else:
+                    has_non_usd_costs = True
 
         cache_hit_rate = (
             float((Decimal(total_cache_read) / Decimal(total_input_known)).quantize(q6, rounding=ROUND_HALF_UP))
@@ -364,9 +403,13 @@ class StoreTelemetryMixin:
             if has_known_cost
             else None
         )
+        cost_by_currency_out = {
+            cur: float(amt.quantize(q6, rounding=ROUND_HALF_UP))
+            for cur, amt in sorted(cost_by_currency.items())
+        }
         unit_cost_per_accepted = (
             float((total_known_cost / Decimal(accepted_run_count)).quantize(q6, rounding=ROUND_HALF_UP))
-            if (accepted_run_count > 0 and has_known_cost)
+            if (accepted_run_count > 0 and has_known_cost and not has_non_usd_costs)
             else None
         )
 
@@ -396,6 +439,8 @@ class StoreTelemetryMixin:
             "windowHours": hours,
             "acceptedRunCount": accepted_run_count,
             "knownCostUsd": known_cost_usd,
+            "costByCurrency": cost_by_currency_out,
+            "hasNonUsdCosts": bool(has_non_usd_costs),
             "unitCostPerAccepted": unit_cost_per_accepted,
             "cacheHitRate": cache_hit_rate,
             "knownCacheReadTokens": total_cache_read,

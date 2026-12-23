@@ -5635,6 +5635,7 @@ class McpLeaseManager:
         role: str,
         items: list[dict[str, Any]],
     ) -> dict[str, Any]:
+        lease, _, _ = self._require_active_lease_for_workspace(dispatch_id, role)
         if (
             not isinstance(items, list)
             or not (1 <= len(items) <= 16)
@@ -5644,6 +5645,7 @@ class McpLeaseManager:
         budget_limit = 128 * 1024
         used_bytes = 0
         any_budget_exceeded = False
+        first_policy_error = ""
         results: list[dict[str, Any]] = []
         for item in items:
             raw_path = item.get("path")
@@ -5665,6 +5667,8 @@ class McpLeaseManager:
                     end_line=item.get("end_line", item.get("endLine", 400)),
                 )
             except StoreError as exc:
+                if not first_policy_error and exc.code in _REMOTE_POLICY_EXCLUDE_CODES:
+                    first_policy_error = exc.code
                 results.append({
                     "ok": False,
                     "path": raw_path,
@@ -5684,6 +5688,8 @@ class McpLeaseManager:
                 continue
             used_bytes += content_bytes
             results.append(res)
+        if first_policy_error:
+            self._record_remote_policy_error(lease, first_policy_error)
         return {
             "ok": True,
             "count": len(results),
@@ -5705,8 +5711,12 @@ class McpLeaseManager:
         expected_hash: str | None = None,
         operation_id: str | None = None,
     ) -> dict[str, Any]:
+        op_key: str | None = None
         if operation_id is not None:
-            if not isinstance(operation_id, str) or not operation_id.strip() or len(operation_id) > 128:
+            if not isinstance(operation_id, str):
+                raise StoreError("invalid_operation_id", "operation_id 必须为长度 1..128 的非空字符串", status=400)
+            op_key = operation_id.strip()
+            if not op_key or len(op_key) > 128:
                 raise StoreError("invalid_operation_id", "operation_id 必须为长度 1..128 的非空字符串", status=400)
         if expected_hash is not None:
             if not isinstance(expected_hash, str) or not (
@@ -5751,13 +5761,24 @@ class McpLeaseManager:
                 payload_bytes = _encode_utf8_strict(payload_text, "replacement")
             if len(payload_bytes) > _WS_MAX_EDIT_BYTES:
                 raise StoreError("edit_payload_too_large", "写入内容超过大小上限 (512 KiB)", status=413)
+            req_fp = hashlib.sha256(
+                json.dumps(
+                    [
+                        rel,
+                        clean_mode,
+                        target,
+                        replacement,
+                        content,
+                        expected_count,
+                        expected_hash.lower() if expected_hash else None,
+                    ],
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
             if not lease.submit_lock.acquire(blocking=False):
                 raise StoreError("mcp_lease_busy", "当前租约正忙（提交或验证中），请稍后重试", status=409)
             try:
-                if operation_id is not None and operation_id in lease.completed_edit_ops:
-                    replay = dict(lease.completed_edit_ops[operation_id])
-                    replay["idempotentReplay"] = True
-                    return replay
                 # Re-verify lease still live and uncancelled under submit_lock.
                 with self._lock:
                     if self._leases.get(lease.dispatch_id) is not lease:
@@ -5776,23 +5797,55 @@ class McpLeaseManager:
                 if cancel_state is None:
                     raise StoreError("mcp_state_unavailable", "暂无法读取派发状态，已拒绝写入", status=503)
                 self._guard_not_drain_held(lease, settle_if_held=False)
+                if op_key is not None and op_key in lease.completed_edit_ops:
+                    cached = lease.completed_edit_ops[op_key]
+                    if cached.get("fingerprint") != req_fp:
+                        raise StoreError(
+                            "operation_id_conflict",
+                            f"operation_id 已被不同编辑请求使用: {op_key}",
+                            status=409,
+                            details={"operationId": op_key},
+                        )
+                    replay = dict(cached.get("response") or {})
+                    replay["idempotentReplay"] = True
+                    return replay
                 if _has_link_or_reparse_in_tree(root_dir, rel):
                     raise StoreError("symlink_path_denied", f"禁止写入符号链接或重解析点路径: {rel}", status=403)
-                if expected_hash is not None:
-                    exists_now = full_path.exists() or full_path.is_symlink()
-                    actual_hash: str | None = None
-                    if exists_now:
+                existing_mode: int | None = None
+                orig_bytes: bytes | None = None
+                exists_now = full_path.exists() or full_path.is_symlink()
+                if clean_mode == "replace":
+                    try:
+                        st = full_path.lstat()
+                    except OSError as exc:
+                        raise StoreError("file_not_found", f"无法读取文件: {rel}", status=404) from exc
+                    if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400) or not stat.S_ISREG(st.st_mode):
+                        raise StoreError("invalid_workspace_file", f"仅允许编辑普通文件: {rel}", status=400)
+                    if st.st_size > _WS_MAX_EDIT_FILE_BYTES:
+                        raise StoreError("file_too_large", f"目标文件超过编辑上限 (2 MiB): {rel}", status=413)
+                    existing_mode = stat.S_IMODE(st.st_mode)
+                    orig_bytes = full_path.read_bytes()
+                elif expected_hash is not None and exists_now:
+                    try:
                         st_cur = full_path.lstat()
-                        if (
-                            stat.S_ISLNK(st_cur.st_mode)
-                            or bool(getattr(st_cur, "st_file_attributes", 0) & 0x400)
-                            or not stat.S_ISREG(st_cur.st_mode)
-                        ):
-                            raise StoreError("invalid_workspace_file", f"目标路径不是普通文件: {rel}", status=400)
-                        actual_hash = hashlib.sha256(full_path.read_bytes()).hexdigest()
+                    except OSError as exc:
+                        raise StoreError("file_not_found", f"无法读取文件: {rel}", status=404) from exc
+                    if (
+                        stat.S_ISLNK(st_cur.st_mode)
+                        or bool(getattr(st_cur, "st_file_attributes", 0) & 0x400)
+                        or not stat.S_ISREG(st_cur.st_mode)
+                    ):
+                        raise StoreError("invalid_workspace_file", f"目标路径不是普通文件: {rel}", status=400)
+                    if st_cur.st_size > _WS_MAX_EDIT_FILE_BYTES:
+                        raise StoreError("file_too_large", f"目标文件超过编辑上限 (2 MiB): {rel}", status=413)
+                    orig_bytes = full_path.read_bytes()
+                if expected_hash is not None:
+                    actual_hash: str | None = (
+                        hashlib.sha256(orig_bytes).hexdigest() if orig_bytes is not None else None
+                    )
                     if expected_hash == "absent":
-                        hash_matched = not exists_now
                         expected_label = "absent"
+                        hash_matched = actual_hash is None
                     else:
                         expected_label = expected_hash.lower()
                         hash_matched = actual_hash is not None and actual_hash == expected_label
@@ -5803,17 +5856,11 @@ class McpLeaseManager:
                             status=409,
                             details={"expectedHash": expected_label, "actualHash": actual_hash},
                         )
-                existing_mode: int | None = None
                 if clean_mode == "replace":
                     assert isinstance(target, str) and isinstance(replacement, str)
-                    st = full_path.lstat()
-                    if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400) or not stat.S_ISREG(st.st_mode):
-                        raise StoreError("invalid_workspace_file", f"仅允许编辑普通文件: {rel}", status=400)
-                    if st.st_size > _WS_MAX_EDIT_FILE_BYTES:
-                        raise StoreError("file_too_large", f"目标文件超过编辑上限 (2 MiB): {rel}", status=413)
-                    existing_mode = stat.S_IMODE(st.st_mode)
+                    assert orig_bytes is not None
                     try:
-                        orig = full_path.read_bytes().decode("utf-8")
+                        orig = orig_bytes.decode("utf-8")
                     except UnicodeDecodeError as exc:
                         raise StoreError("non_utf8_file_denied", f"目标文件不是有效 UTF-8 文本: {rel}", status=415) from exc
                     count = orig.count(target)
@@ -5831,14 +5878,14 @@ class McpLeaseManager:
                     delta_bytes = (len(payload_bytes) - len(_encode_utf8_strict(target, "target"))) * replace_n
                     if delta_bytes > _WS_MAX_EDIT_BYTES:
                         raise StoreError("edit_payload_too_large", "单次编辑净增长超过上限 (512 KiB)", status=413)
-                    projected_bytes = len(orig.encode("utf-8")) + delta_bytes
+                    projected_bytes = len(orig_bytes) + delta_bytes
                     if projected_bytes > _WS_MAX_EDIT_FILE_BYTES:
                         raise StoreError("edit_payload_too_large", "修改后文件超过上限 (2 MiB)", status=413)
                     new_text = orig.replace(target, replacement, replace_n)
                 else:
                     assert isinstance(content, str)
                     new_text = content
-                    if full_path.exists() or full_path.is_symlink():
+                    if exists_now:
                         st_ex = full_path.lstat()
                         if stat.S_ISLNK(st_ex.st_mode) or bool(getattr(st_ex, "st_file_attributes", 0) & 0x400):
                             raise StoreError("symlink_path_denied", f"禁止覆盖符号链接或重解析点: {rel}", status=403)
@@ -5866,18 +5913,28 @@ class McpLeaseManager:
                     with os.fdopen(fd, "wb") as handle:
                         handle.write(new_bytes)
                         handle.flush()
-                    if existing_mode is not None:
+                    if clean_mode == "write" and expected_hash == "absent":
                         try:
-                            os.chmod(tmp_name, existing_mode)
-                        except OSError:
-                            pass
-                    os.replace(tmp_name, full_path)
-                except BaseException:
+                            os.link(tmp_name, full_path)
+                        except FileExistsError as exc:
+                            raise StoreError(
+                                "file_hash_mismatch",
+                                f"目标文件在写入前已被创建，不满足 absent 条件: {rel}",
+                                status=409,
+                                details={"expectedHash": "absent", "actualHash": None},
+                            ) from exc
+                    else:
+                        if existing_mode is not None:
+                            try:
+                                os.chmod(tmp_name, existing_mode)
+                            except OSError:
+                                pass
+                        os.replace(tmp_name, full_path)
+                finally:
                     try:
                         os.unlink(tmp_name)
                     except OSError:
                         pass
-                    raise
                 now = time.time()
                 with self._lock:
                     lease.last_fs_progress_at = now
@@ -5892,8 +5949,11 @@ class McpLeaseManager:
                     "lineCount": len(new_text.splitlines()),
                     "contentSha256": hashlib.sha256(new_bytes).hexdigest(),
                 }
-                if operation_id is not None:
-                    lease.completed_edit_ops[operation_id] = dict(result)
+                if op_key is not None:
+                    lease.completed_edit_ops[op_key] = {
+                        "fingerprint": req_fp,
+                        "response": dict(result),
+                    }
                     while len(lease.completed_edit_ops) > 256:
                         oldest_key = next(iter(lease.completed_edit_ops))
                         lease.completed_edit_ops.pop(oldest_key, None)
