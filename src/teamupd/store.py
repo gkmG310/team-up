@@ -209,6 +209,7 @@ CREATE TABLE IF NOT EXISTS projects (
     repo_branch TEXT NOT NULL DEFAULT 'main',
     readonly_mounts_json TEXT NOT NULL DEFAULT '[]',
     archived INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -519,6 +520,10 @@ class TeamUpStore(StoreTelemetryMixin):
                     conn.execute("ALTER TABLE dispatches ADD COLUMN pgid INTEGER")
                 if "proc_meta_json" not in dispatch_cols:
                     conn.execute("ALTER TABLE dispatches ADD COLUMN proc_meta_json TEXT")
+                proj_cols = {r[1] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
+                if "deleted" not in proj_cols:
+                    conn.execute("ALTER TABLE projects ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+                    conn.execute("UPDATE projects SET deleted = 1 WHERE archived = 1")
                 # Ensure default settings exist
                 defaults = {
                     "approval_policy": "auto",
@@ -1290,6 +1295,7 @@ class TeamUpStore(StoreTelemetryMixin):
             "repo_branch": row["repo_branch"],
             "readonlyMounts": mounts,
             "archived": bool(row["archived"]),
+            "deleted": bool(row["deleted"]) if "deleted" in row.keys() else False,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -1298,7 +1304,9 @@ class TeamUpStore(StoreTelemetryMixin):
         with self._read() as conn:
             sql = "SELECT * FROM projects"
             if not include_archived:
-                sql += " WHERE archived = 0"
+                sql += " WHERE deleted = 0 AND archived = 0"
+            else:
+                sql += " WHERE deleted = 0"
             sql += " ORDER BY updated_at DESC, created_at DESC"
             return [self._project_dict(r) for r in conn.execute(sql).fetchall()]
 
@@ -1353,6 +1361,40 @@ class TeamUpStore(StoreTelemetryMixin):
             self._append_event(conn, pending, kind="workbench_sync", project_id=project_id, text=f"重命名项目 {clean_name}")
             return self._project_dict(conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone())
 
+    def archive_project(self, project_id: str) -> dict[str, Any]:
+        with self._tx() as (conn, pending):
+            row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+            if not row or row["deleted"]:
+                raise StoreError("project_not_found", "项目不存在", status=404)
+            active = conn.execute(
+                "SELECT task_ref FROM runs WHERE project_id = ? AND status IN ('pending_approval','running') AND deleted = 0",
+                (project_id,),
+            ).fetchone()
+            if active:
+                raise StoreError(
+                    "project_has_active_tasks",
+                    f"项目仍有进行中任务，暂不可归档: {active['task_ref']}",
+                    status=409,
+                )
+            conn.execute(
+                "UPDATE projects SET archived = 1, updated_at = ? WHERE project_id = ?",
+                (utcnow(), project_id),
+            )
+            self._append_event(conn, pending, kind="workbench_sync", project_id=project_id, text="已归档项目文件夹")
+            return self._project_dict(conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone())
+
+    def unarchive_project(self, project_id: str) -> dict[str, Any]:
+        with self._tx() as (conn, pending):
+            row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+            if not row or row["deleted"]:
+                raise StoreError("project_not_found", "项目不存在", status=404)
+            conn.execute(
+                "UPDATE projects SET archived = 0, updated_at = ? WHERE project_id = ?",
+                (utcnow(), project_id),
+            )
+            self._append_event(conn, pending, kind="workbench_sync", project_id=project_id, text="已恢复项目文件夹")
+            return self._project_dict(conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone())
+
     def delete_project(self, project_id: str) -> dict[str, Any]:
         with self._tx() as (conn, pending):
             row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
@@ -1365,7 +1407,7 @@ class TeamUpStore(StoreTelemetryMixin):
             if active:
                 raise StoreError("project_has_active_tasks", f"项目仍有进行中任务: {active['task_ref']}", status=409)
             conn.execute(
-                "UPDATE projects SET archived = 1, updated_at = ? WHERE project_id = ?",
+                "UPDATE projects SET deleted = 1, archived = 1, updated_at = ? WHERE project_id = ?",
                 (utcnow(), project_id),
             )
             self._append_event(conn, pending, kind="workbench_sync", project_id=project_id, text="已删除项目文件夹")

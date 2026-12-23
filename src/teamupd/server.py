@@ -3038,6 +3038,16 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "project": proj}, close=is_cli)
             return
 
+        if path == "/api/projects/archive":
+            proj = self.app.store.archive_project(str(body.get("project_id") or ""))
+            self._send_json({"ok": True, "project": proj}, close=is_cli)
+            return
+
+        if path == "/api/projects/unarchive":
+            proj = self.app.store.unarchive_project(str(body.get("project_id") or ""))
+            self._send_json({"ok": True, "project": proj}, close=is_cli)
+            return
+
         if path == "/api/projects/readonly-mounts":
             pid = str(body.get("project_id") or "")
             mounts = self.app.store.set_project_readonly_mounts(pid, body.get("readonlyMounts") or [])
