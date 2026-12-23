@@ -4937,16 +4937,21 @@
 
   async function loadProjects() {
     const seqBefore = taskManageSeq;
+    const readAuthEpoch = () => (typeof remoteAuthEpoch === "number" ? remoteAuthEpoch : 0);
+    const authEpochBefore = readAuthEpoch();
     const retryDelaysMs = [1000, 2000, 4000];
     let res = await apiJson("/api/projects", { timeoutMs: 20000 });
+    if (authEpochBefore !== readAuthEpoch()) return false;
     for (let retry = 0; retry < retryDelaysMs.length; retry++) {
       if (!(res.networkError || res.status === 0)) break;
-      if (remoteSessionActive && !remoteSessionAuthenticated) return false;
+      if (authEpochBefore !== readAuthEpoch() || (remoteSessionActive && !remoteSessionAuthenticated)) return false;
       await new Promise((resolve) => window.setTimeout(resolve, retryDelaysMs[retry]));
-      if (remoteSessionActive && !remoteSessionAuthenticated) return false;
+      if (authEpochBefore !== readAuthEpoch() || (remoteSessionActive && !remoteSessionAuthenticated)) return false;
       res = await apiJson("/api/projects", { timeoutMs: 20000 });
+      if (authEpochBefore !== readAuthEpoch()) return false;
     }
     if (res.networkError || res.status === 0) {
+      if (authEpochBefore !== readAuthEpoch()) return false;
       showToast("拉取项目与会话超时，请稍后刷新重试", "error");
       return false;
     }
@@ -13717,8 +13722,19 @@
     if (opsLanStatusMsg) {
       if (typeof opts.status === "string") {
         opsLanStatusMsg.textContent = opts.status;
-      } else if (!opsLanStatusMsg.textContent) {
-        opsLanStatusMsg.textContent = enabled ? "已开启" : "未开启";
+      } else {
+        const curMsg = String(opsLanStatusMsg.textContent || "").trim();
+        const isTransient = !curMsg
+          || curMsg === "正在重载，等待新进程就绪…"
+          || curMsg === "正在发起重载…"
+          || curMsg === "读取局域网访问状态失败"
+          || curMsg === "当前环境不支持局域网访问"
+          || curMsg === "已保存，需重载生效"
+          || curMsg === "已开启"
+          || curMsg === "未开启";
+        if (isTransient) {
+          opsLanStatusMsg.textContent = needsReload ? "已保存，需重载生效" : (enabled ? "已开启" : "未开启");
+        }
       }
     }
   }
@@ -13852,7 +13868,7 @@
       if (opsLanStatusMsg) opsLanStatusMsg.textContent = "断开手机连接失败";
     } finally {
       if (opsLanRevokeBtn) {
-        opsLanRevokeBtn.disabled = Boolean(lanAccessState && Number(lanAccessState.activeSessionCount) > 0);
+        opsLanRevokeBtn.disabled = !(lanAccessState && Number(lanAccessState.activeSessionCount) > 0);
       }
     }
   }

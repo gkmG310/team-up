@@ -22,6 +22,7 @@ if str(REPO / "src") not in sys.path:
 
 from teamupd import daemon as daemon_mod
 from teamupd import remote_access as ra
+from teamupd import server as server_mod
 from teamupd.quota_bridge import NoopQuotaProvider, QuotaAndModelBridge
 from teamupd.remote_access import (
     COOKIE_NAME,
@@ -579,12 +580,19 @@ class TestLanHTTPServerAndGzip(unittest.TestCase):
         self.app.remote_access.configure(enabled=True, allowed_hosts=["box.tail99.ts.net"])
         ts_hdrs = {
             "Host": "box.tail99.ts.net",
+            "X-Forwarded-For": "100.64.1.20",
             "X-Forwarded-Host": "box.tail99.ts.net",
             "X-Forwarded-Proto": "https",
             "Origin": "https://box.tail99.ts.net",
         }
-        st, _, hdrs, _ = self._req(
+        # Direct non-loopback peer spoofing Tailscale Serve headers on 0.0.0.0 must be rejected 403
+        st_spoof, _, _, _ = self._req(
             "POST", "/api/auth/pair", body={"pin": "135790"}, headers=ts_hdrs, client_ip="100.64.1.20"
+        )
+        self.assertEqual(st_spoof, 403)
+        # Real Tailscale Serve proxies from loopback 127.0.0.1 with X-Forwarded-* headers
+        st, _, hdrs, _ = self._req(
+            "POST", "/api/auth/pair", body={"pin": "135790"}, headers=ts_hdrs, client_ip="127.0.0.1"
         )
         self.assertEqual(st, 200)
         cookie = hdrs["set-cookie"]
@@ -596,7 +604,7 @@ class TestLanHTTPServerAndGzip(unittest.TestCase):
             "/api/auth/logout",
             body={},
             headers={**ts_hdrs, "Cookie": cookie_kv},
-            client_ip="100.64.1.20",
+            client_ip="127.0.0.1",
         )
         self.assertEqual(st_lo, 200)
         self.assertIn("Secure", h_lo["set-cookie"])
@@ -784,6 +792,57 @@ class TestDaemonBindHost(unittest.TestCase):
                     self.assertEqual(captured, [(expected_bind, 18977)])
                     self.assertEqual(app_instance.bind_host, expected_bind)
                     self.assertIn(f"listening on http://{expected_bind}:18977", buf.getvalue())
+
+
+class TestLanAdversarialReviewHardening(unittest.TestCase):
+    def test_excluded_vpn_ip_never_leaks_via_outbound_default(self) -> None:
+        cands = ra._build_lan_candidates(
+            [
+                ("以太网适配器 Anycast VPN", "10.255.254.2"),
+                ("无线局域网适配器 WLAN", "192.168.1.23"),
+                ("outbound-default", "10.255.254.2"),
+            ],
+            8766,
+        )
+        ips = [c["ip"] for c in cands]
+        self.assertEqual(ips, ["192.168.1.23"])
+
+    def test_non_loopback_cannot_spoof_tailscale_proxy_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = RemoteAccessManager(Path(tmpdir))
+            mgr.configure(enabled=True, allowed_hosts=["box.tail99.ts.net:8443"], lan_enabled=False)
+            # RFC1918 LAN peer spoofing Tailscale proxy headers must be rejected
+            ok, st, code = mgr.authorize_request(
+                "192.168.31.50",
+                "/api/auth/pair",
+                {
+                    "Host": "box.tail99.ts.net:8443",
+                    "Origin": "https://box.tail99.ts.net:8443",
+                    "X-Forwarded-Proto": "https",
+                    "X-Forwarded-For": "100.64.0.1",
+                },
+                server_port=8766,
+            )
+            self.assertFalse(ok)
+            self.assertEqual(st, 403)
+            self.assertEqual(code, "remote_origin_denied")
+
+    def test_accepts_gzip_rejects_nan_inf_and_out_of_range_q(self) -> None:
+        self.assertFalse(server_mod._accepts_gzip("gzip;q=nan"))
+        self.assertFalse(server_mod._accepts_gzip("gzip;q=inf"))
+        self.assertFalse(server_mod._accepts_gzip("gzip;q=-inf"))
+        self.assertFalse(server_mod._accepts_gzip("gzip;q=1.5"))
+        self.assertFalse(server_mod._accepts_gzip("gzip;q=0"))
+        self.assertTrue(server_mod._accepts_gzip("gzip;q=0.5"))
+        self.assertTrue(server_mod._accepts_gzip("deflate, gzip"))
+
+    def test_sse_session_ok_uses_lan_enabled_for_direct_lan_and_wakes_broadcaster(self) -> None:
+        src = Path(__file__).resolve().parents[1] / "src" / "teamupd" / "server.py"
+        txt = src.read_text(encoding="utf-8")
+        self.assertIn("is_direct_lan_sse = is_direct_lan_request(self.client_address[0], self.headers)", txt)
+        self.assertIn('if not bool(st.get("lanEnabled")):', txt)
+        self.assertIn("if enabled_arg is False or lan_enabled_arg is False:", txt)
+        self.assertIn('if peer_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1") and not is_direct_lan_request(peer_ip, self.headers):', txt)
 
 
 if __name__ == "__main__":

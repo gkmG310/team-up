@@ -505,13 +505,18 @@ def _run_readonly_command(args: list[str]) -> str:
         proc = subprocess.run(
             args,
             capture_output=True,
-            text=True,
-            errors="replace",
+            text=False,
             timeout=4.0,
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
-        return proc.stdout or ""
+        raw_out = proc.stdout or b""
+        if os.name == "nt":
+            try:
+                return raw_out.decode("utf-8")
+            except UnicodeDecodeError:
+                return raw_out.decode("oem", errors="replace")
+        return raw_out.decode("utf-8", errors="replace")
     except (OSError, subprocess.SubprocessError):
         return ""
 
@@ -547,19 +552,30 @@ def _collect_lan_iface_pairs() -> list[tuple[str, str]]:
         pairs.extend(_parse_linux_ip_addr(_run_readonly_command(["ip", "-o", "-4", "addr", "show"])))
         if not pairs:
             pairs.extend(_parse_unix_ifconfig(_run_readonly_command(["ifconfig"])))
-    udp_ip = _udp_fallback_ipv4()
-    if udp_ip:
-        pairs.append(("outbound-default", udp_ip))
+    if not pairs:
+        udp_ip = _udp_fallback_ipv4()
+        if udp_ip:
+            pairs.append(("outbound-default", udp_ip))
     return pairs
 
 
 def _build_lan_candidates(pairs: Iterable[tuple[str, str]], port: int) -> list[dict[str, Any]]:
-    by_ip: dict[str, tuple[str, bool]] = {}
+    excluded_ips: set[str] = set()
+    normalized_pairs: list[tuple[str, str]] = []
     for iface, raw_ip in pairs:
         iface_name = str(iface or "").strip() or "unknown"
-        if _is_excluded_lan_iface(iface_name) or not is_private_lan_ip(raw_ip):
+        if not is_private_lan_ip(raw_ip):
             continue
         ip_norm = str(ipaddress.IPv4Address(str(raw_ip).strip()))
+        if _is_excluded_lan_iface(iface_name):
+            excluded_ips.add(ip_norm)
+            continue
+        normalized_pairs.append((iface_name, ip_norm))
+
+    by_ip: dict[str, tuple[str, bool]] = {}
+    for iface_name, ip_norm in normalized_pairs:
+        if ip_norm in excluded_ips:
+            continue
         preferred = (
             ip_norm.startswith("192.168.")
             or any(kw in iface_name.lower() for kw in _LAN_PREFERRED_IFACE_KEYWORDS)
@@ -1359,6 +1375,8 @@ class RemoteAccessManager:
             return True, 200, "loopback"
         if is_direct_lan_request(client_ip, headers):
             return self._authorize_direct_lan(path, headers, now=now, server_port=server_port)
+        if is_private_lan_ip(client_ip):
+            return False, 403, "remote_origin_denied"
 
         with self._lock:
             self._reload_if_changed_locked()

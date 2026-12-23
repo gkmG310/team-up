@@ -15,6 +15,7 @@ import inspect
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import mimetypes
 import os
 from pathlib import Path
@@ -354,7 +355,8 @@ def _accepts_gzip(header_value: str) -> bool:
                 key, eq, val = param.strip().partition("=")
                 if eq and key.strip().lower() == "q":
                     try:
-                        if float(val.strip()) <= 0:
+                        q_val = float(val.strip())
+                        if not math.isfinite(q_val) or q_val <= 0.0 or q_val > 1.0:
                             allowed = False
                     except ValueError:
                         allowed = False
@@ -1679,6 +1681,9 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         if not self._is_remote():
             ok_local, is_cli = self._authorize(write=write)
             return ok_local, is_cli, (200 if ok_local else 403), ("ok" if ok_local else "unauthorized")
+        peer_ip = str(self.client_address[0] or "").strip().lower()
+        if peer_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1") and not is_direct_lan_request(peer_ip, self.headers):
+            return False, False, 403, "remote_origin_denied"
         if write:
             sec_sites = self.headers.get_all("Sec-Fetch-Site") or []
             if sec_sites and any(s.strip().lower() != "same-origin" for s in sec_sites):
@@ -1730,20 +1735,23 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         extra_headers: list[tuple[str, str]] | None = None,
     ) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        body = raw
+        no_body = (100 <= status < 200) or status in (204, 304)
+        is_head = str(getattr(self, "command", "") or "").upper() == "HEAD"
+        body = b"" if no_body else raw
         use_gzip = False
-        if len(raw) >= 512 and _accepts_gzip(", ".join(self.headers.get_all("Accept-Encoding") or [])):
+        if not no_body and len(raw) >= 512 and _accepts_gzip(", ".join(self.headers.get_all("Accept-Encoding") or [])):
             gz = gzip.compress(raw, compresslevel=6)
             if len(gz) < len(raw):
                 body = gz
                 use_gzip = True
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        if not no_body:
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        if len(raw) >= 512:
+        if not no_body and len(raw) >= 512:
             self.send_header("Vary", "Accept-Encoding")
         if use_gzip:
             self.send_header("Content-Encoding", "gzip")
@@ -1754,7 +1762,8 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.close_connection = True
         self.end_headers()
-        self.wfile.write(body)
+        if not no_body and not is_head:
+            self.wfile.write(body)
         try:
             self.wfile.flush()
         except (AttributeError, OSError):
@@ -1879,11 +1888,16 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         _, initial_latest = self.app.store.list_events(since=0, limit=1, project_id=project_id)
         live_tick = self.app.broadcaster._live_tick
         is_remote_sse = self._is_remote()
-        sse_cookie = self.headers.get("Cookie") or ""
+        is_direct_lan_sse = is_direct_lan_request(self.client_address[0], self.headers)
+        sse_cookie = "; ".join(self.headers.get_all("Cookie") or [])
         def _sse_session_ok() -> bool:
             if not is_remote_sse:
                 return True
-            if not bool(self.app.remote_access.redacted_status().get("enabled")):
+            st = self.app.remote_access.redacted_status()
+            if is_direct_lan_sse:
+                if not bool(st.get("lanEnabled")):
+                    return False
+            elif not bool(st.get("enabled")):
                 return False
             return bool(self.app.remote_access.validate_session(sse_cookie))
         deadline = time.monotonic() + 300.0
@@ -2608,7 +2622,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     raise StoreError("invalid_remote_access_config", str(exc), status=400) from exc
                 clear_lan_ip_cache()
-                if enabled_arg is False:
+                if enabled_arg is False or lan_enabled_arg is False:
                     self.app.broadcaster.notify_live_progress()
                 summary = self._lan_access_summary()
                 self._send_json({
