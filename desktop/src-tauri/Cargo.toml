@@ -3,7 +3,7 @@ name = "team-up-desktop"
 version = "0.8.8"
 description = "Team Up Tauri v2 100% Rust native desktop thin shell"
 authors = ["Team Up contributors"]
-license = "LicenseRef-MITNC-1.0"
+license-file = "../../LICENSE"
 edition = "2021"
 
 [lib]

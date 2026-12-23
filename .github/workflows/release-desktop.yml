@@ -66,12 +66,21 @@ jobs:
             libgtk-3-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
+            libxdo-dev \
+            libssl-dev \
+            pkg-config \
+            file \
+            xdg-utils \
             patchelf
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Install desktop npm dependencies
+        working-directory: desktop
+        run: npm install
 
       - name: Set up Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -85,7 +94,7 @@ jobs:
           projectPath: desktop
           tagName: ${{ github.ref_name }}
           releaseName: "Team Up ${{ github.ref_name }}"
-          releaseBody: "See CHANGELOG / docs/ROADMAP.md for details."
+          releaseBody: "See docs/ROADMAP.md for details."
           releaseDraft: true
           prerelease: false
 
@@ -104,3 +113,25 @@ jobs:
           name: desktop-bundle-${{ matrix.os }}
           if-no-files-found: ignore
           path: desktop/src-tauri/target/release/bundle/**
+
+  publish-python-assets:
+    name: Attach Python Wheel, Sdist & Checksums to Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-python-wheel, build-tauri-desktop]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Python distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+
+      - name: Upload Python assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt --clobber

@@ -2,7 +2,6 @@
   "use strict";
 
   const WORKBENCH_URL = "http://127.0.0.1:8766/";
-  const SNAPSHOT_URL = "http://127.0.0.1:8766/api/snapshot";
   const MAX_POLL_ATTEMPTS = 24;
   const POLL_INTERVAL_MS = 650;
 
@@ -17,6 +16,7 @@
 
   let pollTimer = null;
   let attempts = 0;
+  let pollGeneration = 0;
 
   function setStatus(title, detail, spinning) {
     if (statusTextEl) {
@@ -28,6 +28,15 @@
     if (spinnerEl) {
       spinnerEl.classList.toggle("hidden", !spinning);
     }
+  }
+
+  function cancelActivePoll() {
+    pollGeneration += 1;
+    if (pollTimer) {
+      window.clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    return pollGeneration;
   }
 
   function invokeTauri(command) {
@@ -84,21 +93,28 @@
   }
 
   function runDoctor() {
+    const gen = cancelActivePoll();
     setStatus("Running Doctor self-check...", "Inspecting Python, Git, local port 8766, and agent CLIs.", true);
     return invokeTauri("run_doctor")
       .then(function (report) {
+        if (gen !== pollGeneration) {
+          return;
+        }
         renderDoctorReport(report);
         const summary = report && report.summary ? report.summary : "Self-check complete.";
         setStatus("Doctor self-check finished", summary, false);
       })
       .catch(function (err) {
+        if (gen !== pollGeneration) {
+          return;
+        }
         renderDoctorReport({
           checks: [
             {
               name: "Engine Endpoint",
               ok: false,
               status: "error",
-              detail: SNAPSHOT_URL + " is unreachable (" + String(err && err.message ? err.message : err) + ")"
+              detail: WORKBENCH_URL + " could not be verified (" + String(err && err.message ? err.message : err) + ")"
             }
           ]
         });
@@ -106,57 +122,57 @@
       });
   }
 
-  function probeOnce() {
+  function probeOnce(gen) {
+    if (gen !== pollGeneration) {
+      return;
+    }
     attempts += 1;
     setStatus(
       "Starting local Team Up workbench...",
-      "Checking " + SNAPSHOT_URL + " (attempt " + attempts + "/" + MAX_POLL_ATTEMPTS + ")",
+      "Checking local engine via Tauri IPC (attempt " + attempts + "/" + MAX_POLL_ATTEMPTS + ")",
       true
     );
 
-    const controller = typeof AbortController === "function" ? new AbortController() : null;
-    const timeoutId = controller ? window.setTimeout(function () { controller.abort(); }, 1500) : null;
-
-    fetch(SNAPSHOT_URL, {
-      method: "GET",
-      cache: "no-store",
-      signal: controller ? controller.signal : undefined
-    })
-      .then(function (resp) {
-        if (timeoutId) {
-          window.clearTimeout(timeoutId);
-        }
-        if (resp && resp.ok) {
-          setStatus("Team Up engine is ready", "Opening workbench at " + WORKBENCH_URL, false);
-          window.location.replace(WORKBENCH_URL);
+    invokeTauri("sidecar_status")
+      .then(function (status) {
+        if (gen !== pollGeneration) {
           return;
         }
-        scheduleNextPoll("HTTP " + (resp ? resp.status : "error"));
+        if (status && status.healthy) {
+          const targetUrl = status.url || WORKBENCH_URL;
+          setStatus("Team Up engine is ready", "Opening workbench at " + targetUrl, false);
+          window.location.replace(targetUrl);
+          return;
+        }
+        const reason = status && status.last_error ? status.last_error : "waiting for local teamupd on port 8766";
+        scheduleNextPoll(gen, reason);
       })
       .catch(function (err) {
-        if (timeoutId) {
-          window.clearTimeout(timeoutId);
+        if (gen !== pollGeneration) {
+          return;
         }
-        scheduleNextPoll(err && err.message ? err.message : "connection refused");
+        scheduleNextPoll(gen, err && err.message ? err.message : "IPC probe failed");
       });
   }
 
-  function scheduleNextPoll(reason) {
+  function scheduleNextPoll(gen, reason) {
+    if (gen !== pollGeneration) {
+      return;
+    }
     if (attempts >= MAX_POLL_ATTEMPTS) {
-      setStatus("Could not reach local Team Up engine", "Last error: " + reason, false);
+      setStatus("Could not reach local Team Up engine", "Last status: " + reason, false);
       runDoctor();
       return;
     }
-    pollTimer = window.setTimeout(probeOnce, POLL_INTERVAL_MS);
+    pollTimer = window.setTimeout(function () {
+      probeOnce(gen);
+    }, POLL_INTERVAL_MS);
   }
 
   function startPolling() {
-    if (pollTimer) {
-      window.clearTimeout(pollTimer);
-      pollTimer = null;
-    }
+    const gen = cancelActivePoll();
     attempts = 0;
-    probeOnce();
+    probeOnce(gen);
   }
 
   if (retryBtn) {
@@ -167,31 +183,42 @@
 
   if (doctorBtn) {
     doctorBtn.addEventListener("click", function () {
-      if (pollTimer) {
-        window.clearTimeout(pollTimer);
-        pollTimer = null;
-      }
       runDoctor();
     });
   }
 
   if (restartBtn) {
     restartBtn.addEventListener("click", function () {
-      if (pollTimer) {
-        window.clearTimeout(pollTimer);
-        pollTimer = null;
-      }
+      const gen = cancelActivePoll();
       setStatus("Restarting local Team Up engine...", "Requesting sidecar restart via Rust host.", true);
       invokeTauri("restart_sidecar")
-        .then(function () {
+        .then(function (status) {
+          if (gen !== pollGeneration) {
+            return;
+          }
+          if (status && status.healthy) {
+            const targetUrl = status.url || WORKBENCH_URL;
+            setStatus("Team Up engine restarted", "Opening workbench at " + targetUrl, false);
+            window.location.replace(targetUrl);
+            return;
+          }
           startPolling();
         })
         .catch(function (err) {
+          if (gen !== pollGeneration) {
+            return;
+          }
           setStatus("Restart failed", String(err && err.message ? err.message : err), false);
           runDoctor();
         });
     });
   }
+
+  window.addEventListener("hashchange", function () {
+    if (window.location.hash === "#doctor") {
+      runDoctor();
+    }
+  });
 
   if (window.location.hash === "#doctor") {
     runDoctor();

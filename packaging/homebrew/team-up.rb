@@ -1,11 +1,11 @@
 cask "team-up" do
-  arch arm: "aarch64", intel: "x64"
-
   version "0.8.8"
+  # Release pipeline (release-desktop.yml) replaces :no_check with the published DMG SHA-256.
   sha256 :no_check
 
-  url "https://github.com/tiboman310/team-up/releases/download/v#{version}/Team-Up_#{version}_#{arch}.dmg",
-      verified: "github.com/tiboman310/team-up/"
+  depends_on arch: :arm64
+
+  url "https://github.com/tiboman310/team-up/releases/download/v#{version}/Team.Up_#{version}_aarch64.dmg"
   name "Team Up"
   desc "Local multi-agent orchestration workbench powered by a Tauri v2 Rust shell"
   homepage "https://github.com/tiboman310/team-up"

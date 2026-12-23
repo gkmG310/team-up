@@ -306,7 +306,7 @@ class TestV085WorkbenchStructure(unittest.TestCase):
     def test_v085_review_p0_p1_p2_contracts(self) -> None:
         # P0-1: hosts catalog concurrent calls wait on the latest in-flight request.
         self.assertIn("let hostsCatalogInFlight = null;", self.js)
-        load_hosts = self.js[self.js.index("function loadHostsCatalog("): self.js.index("\n  const tierLabels = {")]
+        load_hosts = self.js[self.js.index("function loadHostsCatalog("): self.js.index("\n  const tierLabels = ")]
         self.assertIn("if (!reload && reloadingHostsCatalog)", load_hosts)
         self.assertIn("return hostsCatalogInFlight || null;", load_hosts)
         self.assertIn("if (hostsCatalogInFlight && hostsCatalogInFlight !== request)", load_hosts)

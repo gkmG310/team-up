@@ -240,7 +240,7 @@ class TestV084MobilePwa(unittest.TestCase):
 
         # 4) sw.js cache version bump and redirect guard before cache.put.
         sw = SW_PATH.read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "teamup-static-shell-v087-r1";', sw)
+        self.assertIn('const CACHE_NAME = "teamup-static-shell-v088-r1";', sw)
         self.assertIn("!res.redirected", sw)
         self.assertLess(sw.index("!res.redirected"), sw.index("cache.put(cacheKey"))
 

@@ -1,9 +1,13 @@
 """Offline stdlib tests for v0.8.8 backend core modularization."""
 from __future__ import annotations
 
+import gzip
+import http.client
 from pathlib import Path
 import sys
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -48,6 +52,9 @@ class ReExportIdentityTests(unittest.TestCase):
             "_normalize_exclusive_paths",
             "_pick_alias",
             "_accepts_gzip",
+            "_GZIP_COMPRESSIBLE_SUFFIXES",
+            "_GZIP_CACHE_MAX_ITEMS",
+            "_SERVER_REPO_ROOT",
             "EventBroadcaster",
         ):
             with self.subTest(name=name):
@@ -245,6 +252,70 @@ class McpFsStandaloneTests(unittest.TestCase):
             (root / "src" / "a.py").write_text("x = 2\n", encoding="utf-8")
             fp2 = mcp_fs._fingerprint_scoped_worktree(str(root), ["src/a.py"])
             self.assertNotEqual(fp1, fp2)
+
+
+class ServerStaticGzipRegressionTests(unittest.TestCase):
+    def test_gzip_constants_values_and_reexports(self) -> None:
+        expected = frozenset((".js", ".css", ".html", ".json", ".svg"))
+        self.assertEqual(server_helpers._GZIP_COMPRESSIBLE_SUFFIXES, expected)
+        self.assertEqual(server._GZIP_COMPRESSIBLE_SUFFIXES, expected)
+        self.assertEqual(server_helpers._GZIP_CACHE_MAX_ITEMS, 32)
+        self.assertEqual(server._GZIP_CACHE_MAX_ITEMS, 32)
+        self.assertIs(server._SERVER_REPO_ROOT, server_helpers._SERVER_REPO_ROOT)
+
+    def test_static_routes_and_gzip_end_to_end(self) -> None:
+        static_dir = REPO_ROOT / "window" / "kimi_vendor"
+        app = SimpleNamespace(
+            port=0,
+            static_dir=static_dir,
+            _gzip_cache={},
+            _etag_cache={},
+            _gzip_cache_lock=threading.Lock(),
+            diagnostics=server.DiagnosticsTracker(),
+        )
+        httpd = server.TeamUpHTTPServer(("127.0.0.1", 0), app)
+        port = httpd.server_address[1]
+        app.port = port
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+
+        def fetch(path: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", path, headers=headers or {})
+                resp = conn.getresponse()
+                body = resp.read()
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+            finally:
+                conn.close()
+
+        try:
+            for path in ("/", "/workbench-catalog.js", "/workbench.js"):
+                status, headers, body = fetch(path, {"Accept-Encoding": "gzip"})
+                self.assertEqual(status, 200, path)
+                self.assertTrue(headers.get("etag"), path)
+                if headers.get("content-encoding") == "gzip":
+                    body = gzip.decompress(body)
+                self.assertTrue(body, path)
+
+            status, headers, body = fetch("/workbench-catalog.js", {"Accept-Encoding": "gzip"})
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("content-encoding"), "gzip")
+            self.assertIn(b"TeamUpWorkbenchCatalog", gzip.decompress(body))
+            self.assertTrue(app._gzip_cache)
+            self.assertTrue(app._etag_cache)
+
+            etag = headers["etag"]
+            status, _, body = fetch(
+                "/workbench-catalog.js",
+                {"Accept-Encoding": "gzip", "If-None-Match": etag},
+            )
+            self.assertEqual(status, 304)
+            self.assertEqual(body, b"")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
 
 
 class RegistrationAndLineEndingTests(unittest.TestCase):

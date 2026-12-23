@@ -543,8 +543,10 @@ class TestCodeBuddyAdapter(unittest.TestCase):
             self.assertNotEqual(captured_calls[0]["cwd"], Path.cwd())
 
     def test_workbench_js_contains_codebuddy_metadata(self) -> None:
-        js_path = REPO_ROOT / "window" / "kimi_vendor" / "workbench.js"
-        content = js_path.read_text(encoding="utf-8")
+        vendor = REPO_ROOT / "window" / "kimi_vendor"
+        content = (vendor / "workbench-catalog.js").read_text(encoding="utf-8") + "\n" + (
+            vendor / "workbench.js"
+        ).read_text(encoding="utf-8")
         self.assertIn("codebuddy", content)
         self.assertIn("CodeBuddy", content)
         self.assertIn('codebuddy: ["CodeBuddy", "CB"]', content)

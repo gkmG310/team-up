@@ -15,6 +15,8 @@ from trisession.readable_diff import redact_secrets_only
 from .store import StoreError
 
 _SERVER_REPO_ROOT = Path(__file__).resolve().parents[2]
+_GZIP_COMPRESSIBLE_SUFFIXES = frozenset((".js", ".css", ".html", ".json", ".svg"))
+_GZIP_CACHE_MAX_ITEMS = 32
 
 
 def _extract_compact_exception_frames(exc: BaseException | None, *, limit: int = 8) -> list[str]:

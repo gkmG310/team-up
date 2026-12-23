@@ -68,6 +68,9 @@ from .review_committee import (
 from .runtime import RuntimeAdapter, _path_within_allowed
 from .server_helpers import (
     EventBroadcaster,
+    _GZIP_CACHE_MAX_ITEMS,
+    _GZIP_COMPRESSIBLE_SUFFIXES,
+    _SERVER_REPO_ROOT,
     _accepts_gzip,
     _canonical_idempotency_fingerprint,
     _extract_compact_exception_frames,
@@ -146,7 +149,6 @@ def _detect_readonly_code_mismatch_warnings(
 
 
 _HEX64 = re.compile(r"^[a-f0-9]{64}$", re.I)
-_SERVER_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _COMMIT_SHA_RE = re.compile(r"^[a-f0-9]{7,64}$", re.I)
 _CLI_PROOF_PREFIX = "teamup.cli_session.v1:"

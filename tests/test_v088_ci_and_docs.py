@@ -1,4 +1,4 @@
-"""Pure-stdlib contract tests for v0.8.8 GitHub Actions CI, desktop release workflow, and CONTRIBUTING.md."""
+"""Pure-stdlib contract tests for v0.8.8 GitHub Actions CI, desktop release workflow, .gitattributes, and CONTRIBUTING.md."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -6,6 +6,7 @@ import re
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+GITATTRIBUTES = REPO_ROOT / ".gitattributes"
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release-desktop.yml"
 CONTRIBUTING_MD = REPO_ROOT / "CONTRIBUTING.md"
@@ -13,10 +14,16 @@ CONTRIBUTING_MD = REPO_ROOT / "CONTRIBUTING.md"
 
 class TestV088CiAndDocs(unittest.TestCase):
     def test_all_files_exist_and_are_pure_lf(self) -> None:
-        for path in (CI_YML, RELEASE_YML, CONTRIBUTING_MD, Path(__file__)):
+        for path in (GITATTRIBUTES, CI_YML, RELEASE_YML, CONTRIBUTING_MD, Path(__file__)):
             self.assertTrue(path.is_file(), f"Missing expected file: {path}")
             raw = path.read_bytes()
             self.assertNotIn(b"\r", raw, f"CR byte found in {path.name}")
+
+    def test_gitattributes_enforces_cross_platform_lf(self) -> None:
+        text = GITATTRIBUTES.read_text(encoding="utf-8")
+        self.assertIn("* text=auto eol=lf", text)
+        self.assertIn("scripts/*.ps1 text eol=lf", text)
+        self.assertNotIn("eol=crlf", text)
 
     def test_workflows_least_privilege_and_no_untrusted_event_interpolation(self) -> None:
         for path in (CI_YML, RELEASE_YML):
@@ -55,6 +62,10 @@ class TestV088CiAndDocs(unittest.TestCase):
             "window/kimi_vendor/*.js",
             "desktop/ui/*.js",
             "desktop-rust-check:",
+            "libxdo-dev",
+            "libssl-dev",
+            "pkg-config",
+            "file",
             "desktop/src-tauri",
             "cargo check",
             "cargo test --lib",
@@ -73,12 +84,25 @@ class TestV088CiAndDocs(unittest.TestCase):
             "windows-latest",
             "macos-latest",
             "ubuntu-22.04",
+            "libxdo-dev",
+            "libssl-dev",
+            "pkg-config",
+            "file",
+            "xdg-utils",
+            "working-directory: desktop",
+            "npm install",
             "tauri-apps/tauri-action@v0",
             "projectPath: desktop",
             "releaseDraft: true",
+            'releaseBody: "See docs/ROADMAP.md for details."',
             "contents: write",
+            "publish-python-assets:",
+            "needs: [build-python-wheel, build-tauri-desktop]",
+            "actions/download-artifact@v4",
+            "gh release upload",
         ):
             self.assertIn(required, text, f"Missing expected release workflow clause: {required}")
+        self.assertNotIn("CHANGELOG", text, "Dead CHANGELOG reference must be removed")
 
     def test_contributing_md_has_required_sections_and_no_dead_local_links(self) -> None:
         text = CONTRIBUTING_MD.read_text(encoding="utf-8")
@@ -89,6 +113,10 @@ class TestV088CiAndDocs(unittest.TestCase):
             "repo_hygiene_check.py",
             "pytest -p no:xonsh",
             "node --check",
+            "desktop/ui/*.js",
+            '$env:PYTHONPATH="src"; python',
+            "MITNC-1.0",
+            "LicenseRef-MITNC-1.0",
             "LF",
             "Security Red Lines",
             "Pull Request Workflow",

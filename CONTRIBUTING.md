@@ -9,6 +9,7 @@ Thank you for your interest in contributing to **Team Up**!
 - [Local Development & Verification / 本机开发与验收命令](#local-development--verification--本机开发与验收命令)
 - [Pull Request Workflow / PR 提交流程](#pull-request-workflow--pr-提交流程)
 - [Security Red Lines / 安全红线](#security-red-lines--安全红线)
+- [License / 贡献协议](#license--贡献协议)
 - [Reference Docs / 参考文档](#reference-docs--参考文档)
 
 ## Architecture & Directory Map / 模块化目录地图
@@ -48,10 +49,17 @@ PYTHONPATH=src pytest -p no:xonsh
 PYTHONPATH=src python3 -B -m unittest discover -s tests -p "test_*.py"
 
 # 3. Frontend JavaScript syntax check (前端语法校验)
-for f in window/kimi_vendor/*.js; do node --check "$f"; done
+for f in window/kimi_vendor/*.js desktop/ui/*.js; do node --check "$f"; done
 
 # 4. Tauri v2 Rust desktop shell check (修改 desktop/src-tauri 时运行)
 cd desktop/src-tauri && cargo check && cargo test --lib
+```
+
+On Windows PowerShell:
+
+```powershell
+$env:PYTHONPATH="src"; python -B -m unittest discover -s tests -p "test_*.py"
+$env:PYTHONPATH="src"; python -m pytest -p no:xonsh
 ```
 
 ## Pull Request Workflow / PR 提交流程
@@ -68,9 +76,13 @@ Please treat the following boundaries as non-negotiable:
 
 - **Loopback-first & authenticated remote access**: Local daemon APIs bind to loopback (`127.0.0.1`) by default; any LAN/remote access must go through pairing PIN / OAuth authentication and redaction layers.
 - **Strict Content Security Policy (CSP)**: `window/kimi_vendor/index.html` enforces `script-src 'self'` with **zero inline `<script>` tags** and zero external CDN scripts.
-- **Zero secret leakage**: Never commit tokens, API keys, `.env` files, or raw user credentials; always preserve cross-frame secret redaction.
+- **Zero secret leakage**: Never commit tokens, API keys, credentials, or `.env` files to the repository.
 - **GitHub Actions injection safety**: Never interpolate untrusted `${{ github.event.* }}` values directly inside workflow `run:` shell commands, and default workflow `permissions` to `contents: read`.
 - **Fail-closed verification**: Verification gates and write-scope allowlists must fail closed rather than silently bypassing errors.
+
+## License / 贡献协议
+
+By submitting a pull request or contribution to this repository, you agree that your contribution will be licensed under the repository's root [LICENSE](LICENSE) terms: **`MITNC-1.0` (`LicenseRef-MITNC-1.0`)**.
 
 ## Reference Docs / 参考文档
 
@@ -80,4 +92,4 @@ Please treat the following boundaries as non-negotiable:
 - [docs/START-STOP.md](docs/START-STOP.md) — Cross-platform start/stop and troubleshooting
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Version history and roadmap
 - [HOST-MATRIX.md](HOST-MATRIX.md) — Supported CLI and agent adapters
-- [LICENSE](LICENSE) — License terms
+- [LICENSE](LICENSE) — License terms (`MITNC-1.0` / `LicenseRef-MITNC-1.0`)

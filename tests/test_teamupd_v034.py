@@ -1323,6 +1323,7 @@ const fs = require('fs');
 const vm = require('vm');
 const jsPath = process.argv[1];
 const code = fs.readFileSync(jsPath, 'utf8');
+const catalogCode = fs.readFileSync(require('path').join(require('path').dirname(jsPath), 'workbench-catalog.js'), 'utf8');
 
 function mkEl(tag, id) {
   const el = {
@@ -1718,6 +1719,7 @@ const probe = `
   };
 `;
 const ctx = vm.createContext(win);
+vm.runInContext(catalogCode, ctx);
 vm.runInContext(code.slice(0, idx) + probe + code.slice(idx), ctx);
 Promise.resolve(win.__V034_PROBE__()).then((out) => {
   if (out.fgFired !== false) throw new Error('foreground must not fire OS notification');
