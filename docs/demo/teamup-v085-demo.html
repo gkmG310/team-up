@@ -478,16 +478,24 @@
       font-size: 12.5px;
     }
     .proj-group { margin-bottom: 8px; position: relative; z-index: 1; }
+    .proj-head-row {
+      position: relative;
+      display: flex;
+      align-items: center;
+      border-radius: var(--r-sm);
+    }
     .proj-head {
-      width: 100%;
+      flex: 1;
+      min-width: 0;
       display: flex;
       align-items: center;
       gap: 6px;
-      padding: 5px 8px;
+      padding: 5px 26px 5px 8px;
       border-radius: var(--r-sm);
       color: var(--ink-3);
       font-size: 12px;
       font-weight: 600;
+      text-align: left;
     }
     .proj-head .chev { transform: rotate(90deg); transition: transform var(--dur-base) var(--spring-snappy); }
     .proj-group.is-closed .proj-head .chev { transform: rotate(0deg); }
@@ -510,6 +518,13 @@
     }
     .accordion.is-closed > .accordion-inner { opacity: 0; transition-duration: var(--dur-exit); }
 
+    .task-row {
+      position: relative;
+      display: flex;
+      align-items: center;
+      border-radius: 10px;
+      z-index: 1;
+    }
     .task-item {
       width: 100%;
       display: flex;
@@ -526,6 +541,7 @@
       color: var(--ink-1);
       font-weight: 600;
     }
+    .task-item.is-archived { opacity: 0.72; }
     .task-item.is-active:hover { background: transparent; }
     .task-title {
       flex: 1;
@@ -535,11 +551,114 @@
       white-space: nowrap;
       font-size: 12.8px;
     }
-    .task-meta { font-size: 11px; font-weight: 600; flex: none; }
+    .task-meta {
+      font-size: 11px;
+      font-weight: 600;
+      flex: none;
+      transition: opacity var(--dur-fast) var(--ease-out);
+    }
     .task-meta.is-ok { color: var(--ok); }
     .task-meta.is-warn { color: var(--warn); }
     .task-meta.is-danger { color: var(--danger); }
     .task-meta.is-muted { color: var(--ink-3); }
+
+    /* Left-Rail Hover Ellipsis (⋯) Button + Apple Frosted Context Menu */
+    .row-more-btn {
+      position: absolute;
+      right: 4px;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      display: grid;
+      place-items: center;
+      color: var(--ink-2);
+      z-index: 2;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+    }
+    .task-row:hover .row-more-btn,
+    .task-row:focus-within .row-more-btn,
+    .task-row.is-menu-open .row-more-btn,
+    .proj-head-row:hover .row-more-btn,
+    .proj-head-row:focus-within .row-more-btn,
+    .proj-head-row.is-menu-open .row-more-btn {
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .task-row:hover .task-meta,
+    .task-row.is-menu-open .task-meta {
+      opacity: 0;
+    }
+    @media (hover: none) {
+      .row-more-btn { opacity: 0.78; pointer-events: auto; }
+      .task-item { padding-right: 30px; }
+    }
+    .row-more-btn:hover { background: var(--bg-press); color: var(--ink-1); }
+
+    .rail-arch-toggle {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 10px;
+      margin-top: 2px;
+      border-radius: 8px;
+      font-size: 11.5px;
+      color: var(--ink-3);
+      text-align: left;
+    }
+    .rail-arch-toggle:hover { background: var(--bg-hover); color: var(--ink-2); }
+
+    .ctx-menu {
+      position: fixed;
+      z-index: 90;
+      min-width: 186px;
+      max-width: 240px;
+      padding: 6px;
+      border-radius: 13px;
+      background: var(--glass-popover);
+      backdrop-filter: blur(28px) saturate(195%);
+      -webkit-backdrop-filter: blur(28px) saturate(195%);
+      border: 1px solid var(--line-strong);
+      box-shadow: inset 0 1px 0 var(--specular-top), var(--shadow-float);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      transform-origin: top left;
+      animation: popIn 170ms var(--spring-snappy);
+    }
+    .ctx-sec {
+      padding: 6px 9px 3px;
+      margin-top: 3px;
+      border-top: 1px solid var(--line);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-3);
+    }
+    .ctx-sep {
+      height: 1px;
+      margin: 4px 6px;
+      background: var(--line);
+    }
+    .ctx-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 9px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      color: var(--ink-1);
+      text-align: left;
+    }
+    .ctx-item:hover:not(:disabled) { background: var(--bg-hover); }
+    .ctx-item.is-danger { color: var(--danger); }
+    .ctx-item.is-danger:hover:not(:disabled) { background: var(--danger-tint); }
+    .ctx-item:disabled { opacity: 0.42; cursor: not-allowed; }
 
     .dot {
       width: 7px;
@@ -2246,6 +2365,7 @@
         briefOpen: false,
         search: "",
         closedProjects: new Set(),
+        openArchProjects: new Set(),
         lanEnabled: true,
         lanNic: "http://192.168.1.23:8766/",
         feishuEnabled: true,
@@ -2384,8 +2504,183 @@
         return String(Math.floor(sec / 60)).padStart(2, "0") + ":" + String(sec % 60).padStart(2, "0");
       }
 
-      /* Left Rail + Shared-Element Gliding Active Pill */
+      /* Left Rail + Shared-Element Gliding Active Pill + Hover ⋯ & Right-Click Context Menus */
       let railPillEl = null;
+      let ctxMenuEl = null;
+      let ctxMenuAnchorRow = null;
+
+      function closeCtxMenu() {
+        if (ctxMenuEl) { ctxMenuEl.remove(); ctxMenuEl = null; }
+        if (ctxMenuAnchorRow) { ctxMenuAnchorRow.classList.remove("is-menu-open"); ctxMenuAnchorRow = null; }
+      }
+
+      function positionCtxMenu(menu, clientX, clientY) {
+        document.body.appendChild(menu);
+        const rect = menu.getBoundingClientRect();
+        const x = Math.max(8, Math.min(Number(clientX) || 24, window.innerWidth - rect.width - 10));
+        const y = Math.max(8, Math.min(Number(clientY) || 24, window.innerHeight - rect.height - 10));
+        menu.style.left = x + "px";
+        menu.style.top = y + "px";
+      }
+
+      function deleteTaskById(tid, isArchived) {
+        if (isArchived) {
+          const idx = archivedTasks.findIndex((a) => a.id === tid);
+          if (idx >= 0) {
+            const [rm] = archivedTasks.splice(idx, 1);
+            syncOnlineCount(); renderRail();
+            if (state.layer2Open) renderSheet(false);
+            showToast("已删除归档会话「" + rm.title + "」");
+          }
+          return;
+        }
+        const idx = tasks.findIndex((x) => x.id === tid);
+        if (idx < 0) return;
+        if (tasks[idx].stage === "running" && !tasks[idx].paused) {
+          showToast("运行中的主任务不可删除");
+          return;
+        }
+        const [rm] = tasks.splice(idx, 1);
+        if (!tasks.length) {
+          tasks.push({
+            id: "t-empty-" + Date.now(), project: rm.project, title: "新任务", stage: "align", stepIndex: 0, hasGoal: false,
+            badge: "对齐中", badgeTone: "is-brand", meta: "待开始", metaTone: "is-muted", avatars: ["G", "K"],
+            plan: [{ owner: "自动安排", scope: "输入目标后自动生成分工" }], messages: [], diffs: [],
+          });
+        }
+        if (state.activeTaskId === tid) state.activeTaskId = tasks[0].id;
+        syncOnlineCount(); renderRail(); renderChat(); renderRightStage(false);
+        if (state.layer2Open) renderSheet(false);
+        showToast("已删除会话「" + rm.title + "」");
+      }
+
+      function unarchiveTaskById(aid) {
+        const idx = archivedTasks.findIndex((a) => a.id === aid);
+        if (idx < 0) return;
+        const [item] = archivedTasks.splice(idx, 1);
+        tasks.push({
+          id: item.id, project: item.project, title: item.title, stage: "release", stepIndex: 3, published: true,
+          badge: "已发布", badgeTone: "is-muted", meta: "已发布", metaTone: "is-muted", avatars: ["G"],
+          checks: [{ label: "历史已完成任务", ok: true }], messages: [{ role: "team", text: "已从归档恢复。" }], diffs: [],
+        });
+        syncOnlineCount(); renderRail();
+        if (state.layer2Open) renderSheet(false);
+        showToast("已取消归档「" + item.title + "」");
+      }
+
+      function openTaskCtxMenu(taskId, isArchived, clientX, clientY, anchorRow) {
+        closeCtxMenu();
+        closePopovers();
+        const t = isArchived ? archivedTasks.find((a) => a.id === taskId) : tasks.find((x) => x.id === taskId);
+        if (!t) return;
+        const protectedRun = !isArchived && t.stage === "running" && !t.paused;
+
+        const menu = document.createElement("div");
+        menu.className = "ctx-menu";
+        menu.setAttribute("role", "menu");
+
+        const addBtn = (label, onClick, opts) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "ctx-item" + (opts && opts.danger ? " is-danger" : "");
+          b.textContent = label;
+          if (opts && opts.disabled) { b.disabled = true; if (opts.title) b.title = opts.title; }
+          b.addEventListener("click", (ev) => { ev.stopPropagation(); closeCtxMenu(); onClick(); });
+          menu.appendChild(b);
+          return b;
+        };
+
+        if (!isArchived) {
+          addBtn("重命名任务", () => openRenameModal("task", t.id, t.title));
+          addBtn("再跑一次", () => rerunTaskById(t.id));
+          addBtn("归档会话", () => archiveTaskById(t.id), { disabled: protectedRun, title: "运行中主任务不可归档" });
+          const others = allProjects().filter((p) => p !== t.project);
+          if (others.length) {
+            const sec = document.createElement("div");
+            sec.className = "ctx-sec";
+            sec.textContent = "移动到项目";
+            menu.appendChild(sec);
+            for (const dest of others) {
+              addBtn(dest, () => {
+                t.project = dest;
+                state.closedProjects.delete(dest);
+                renderRail(); renderChat();
+                if (state.layer2Open) renderSheet(false);
+                showToast("已移动到「" + dest + "」");
+              });
+            }
+          }
+        } else {
+          addBtn("取消归档", () => unarchiveTaskById(t.id));
+        }
+
+        const sep = document.createElement("div");
+        sep.className = "ctx-sep";
+        menu.appendChild(sep);
+        addBtn("删除会话", () => deleteTaskById(t.id, isArchived), { danger: true, disabled: protectedRun, title: "运行中主任务不可删除" });
+
+        if (anchorRow) { anchorRow.classList.add("is-menu-open"); ctxMenuAnchorRow = anchorRow; }
+        positionCtxMenu(menu, clientX, clientY);
+        ctxMenuEl = menu;
+      }
+
+      function openProjectCtxMenu(projName, clientX, clientY, anchorRow) {
+        closeCtxMenu();
+        closePopovers();
+        const menu = document.createElement("div");
+        menu.className = "ctx-menu";
+        menu.setAttribute("role", "menu");
+
+        const addBtn = (label, onClick, danger) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "ctx-item" + (danger ? " is-danger" : "");
+          b.textContent = label;
+          b.addEventListener("click", (ev) => { ev.stopPropagation(); closeCtxMenu(); onClick(); });
+          menu.appendChild(b);
+        };
+
+        addBtn("在此新建任务", () => {
+          const id = "t-" + Date.now();
+          tasks.unshift({
+            id, project: projName, title: "新任务", stage: "align", stepIndex: 0, hasGoal: false,
+            badge: "对齐中", badgeTone: "is-brand", meta: "待开始", metaTone: "is-muted", avatars: ["G", "K"],
+            plan: [{ owner: "自动安排", scope: "输入目标后自动生成分工" }], messages: [], diffs: [],
+          });
+          state.closedProjects.delete(projName);
+          state.activeTaskId = id;
+          state.rightView = "result";
+          syncOnlineCount(); syncRightSeg(); renderRail(); renderChat(); renderRightStage(true);
+          $("composer-input").focus();
+        });
+        addBtn("重命名文件夹", () => openRenameModal("project", projName, projName));
+        const sep = document.createElement("div");
+        sep.className = "ctx-sep";
+        menu.appendChild(sep);
+        addBtn("删除文件夹", () => {
+          const remaining = tasks.filter((x) => x.project !== projName);
+          if (!remaining.length) {
+            showToast("至少保留一个项目文件夹");
+            return;
+          }
+          for (const t of tasks) if (t.project === projName) t.project = remaining[0].project;
+          for (const a of archivedTasks) if (a.project === projName) a.project = remaining[0].project;
+          syncOnlineCount(); renderRail(); renderChat();
+          if (state.layer2Open) renderSheet(false);
+          showToast("已删除文件夹「" + projName + "」，历史任务已保留");
+        }, true);
+
+        if (anchorRow) { anchorRow.classList.add("is-menu-open"); ctxMenuAnchorRow = anchorRow; }
+        positionCtxMenu(menu, clientX, clientY);
+        ctxMenuEl = menu;
+      }
+
+      document.addEventListener("pointerdown", (ev) => {
+        if (ctxMenuEl && !ctxMenuEl.contains(ev.target)) closeCtxMenu();
+      });
+      window.addEventListener("resize", closeCtxMenu);
+      railTree.addEventListener("scroll", closeCtxMenu, { passive: true });
+
       function ensureRailPill() {
         if (!railPillEl) {
           railPillEl = document.createElement("div");
@@ -2435,6 +2730,10 @@
           groupEl.className = "proj-group" + (closed ? " is-closed" : "");
           groupEl.dataset.project = proj;
 
+          const headRow = document.createElement("div");
+          headRow.className = "proj-head-row";
+          headRow.dataset.project = proj;
+
           const head = document.createElement("button");
           head.className = "proj-head";
           head.type = "button";
@@ -2443,12 +2742,27 @@
           head.innerHTML = '<svg class="icon icon-sm chev"><use href="#ic-chevron-right"/></svg><span></span>';
           head.querySelector("span").textContent = proj;
 
+          const projMore = document.createElement("button");
+          projMore.className = "row-more-btn";
+          projMore.type = "button";
+          projMore.dataset.action = "proj-menu";
+          projMore.dataset.project = proj;
+          projMore.title = "文件夹操作（新建/重命名/删除）";
+          projMore.setAttribute("aria-label", "文件夹操作");
+          projMore.innerHTML = '<svg class="icon icon-sm"><use href="#ic-more"/></svg>';
+
+          headRow.append(head, projMore);
+
           const acc = document.createElement("div");
           acc.className = "accordion" + (closed ? " is-closed" : "");
           const inner = document.createElement("div");
           inner.className = "accordion-inner";
 
           for (const t of list) {
+            const row = document.createElement("div");
+            row.className = "task-row";
+            row.dataset.taskId = t.id;
+
             const btn = document.createElement("button");
             btn.type = "button";
             btn.className = "task-item" + (t.id === state.activeTaskId ? " is-active" : "");
@@ -2461,20 +2775,111 @@
             btn.innerHTML = '<span class="dot ' + dotCls + '"></span><span class="task-title"></span><span class="task-meta num ' + t.metaTone + '"></span>';
             btn.querySelector(".task-title").textContent = t.title;
             btn.querySelector(".task-meta").textContent = t.meta;
-            inner.appendChild(btn);
+
+            const more = document.createElement("button");
+            more.type = "button";
+            more.className = "row-more-btn";
+            more.dataset.action = "task-menu";
+            more.dataset.taskId = t.id;
+            more.title = "会话操作（重命名/归档/移动/删除）";
+            more.setAttribute("aria-label", "会话操作");
+            more.innerHTML = '<svg class="icon icon-sm"><use href="#ic-more"/></svg>';
+
+            row.append(btn, more);
+            inner.appendChild(row);
           }
+
+          /* Inline per-project archived fold (matching live v0.8.4.4) */
+          const projArch = archivedTasks.filter((a) => a.project === proj);
+          if (projArch.length) {
+            const archOpen = state.openArchProjects.has(proj);
+            const archBtn = document.createElement("button");
+            archBtn.type = "button";
+            archBtn.className = "rail-arch-toggle";
+            archBtn.dataset.action = "toggle-proj-arch";
+            archBtn.dataset.project = proj;
+            archBtn.textContent = (archOpen ? "▾" : "▸") + " 已归档 (" + projArch.length + ")";
+            inner.appendChild(archBtn);
+            if (archOpen) {
+              for (const a of projArch) {
+                const aRow = document.createElement("div");
+                aRow.className = "task-row";
+                aRow.dataset.archId = a.id;
+                const aBtn = document.createElement("button");
+                aBtn.type = "button";
+                aBtn.className = "task-item is-archived";
+                aBtn.dataset.action = "arch-menu";
+                aBtn.dataset.archId = a.id;
+                aBtn.innerHTML = '<span class="dot"></span><span class="task-title"></span>';
+                aBtn.querySelector(".task-title").textContent = a.title;
+
+                const aMore = document.createElement("button");
+                aMore.type = "button";
+                aMore.className = "row-more-btn";
+                aMore.dataset.action = "arch-menu";
+                aMore.dataset.archId = a.id;
+                aMore.title = "已归档会话操作（取消归档/删除）";
+                aMore.setAttribute("aria-label", "已归档会话操作");
+                aMore.innerHTML = '<svg class="icon icon-sm"><use href="#ic-more"/></svg>';
+
+                aRow.append(aBtn, aMore);
+                inner.appendChild(aRow);
+              }
+            }
+          }
+
           acc.appendChild(inner);
-          groupEl.append(head, acc);
+          groupEl.append(headRow, acc);
           railTree.appendChild(groupEl);
         }
         requestAnimationFrame(positionRailPill);
       }
+
+      railTree.addEventListener("contextmenu", (ev) => {
+        const tRow = ev.target.closest(".task-row");
+        if (tRow) {
+          ev.preventDefault();
+          if (tRow.dataset.archId) openTaskCtxMenu(tRow.dataset.archId, true, ev.clientX, ev.clientY, tRow);
+          else if (tRow.dataset.taskId) openTaskCtxMenu(tRow.dataset.taskId, false, ev.clientX, ev.clientY, tRow);
+          return;
+        }
+        const pRow = ev.target.closest(".proj-head-row");
+        if (pRow) {
+          ev.preventDefault();
+          openProjectCtxMenu(pRow.dataset.project, ev.clientX, ev.clientY, pRow);
+        }
+      });
 
       railTree.addEventListener("click", (ev) => {
         const target = ev.target.closest("[data-action]");
         if (!target) return;
         const act = target.dataset.action;
         if (act === "clear-search") { state.search = ""; $("search-input").value = ""; renderRail(); return; }
+        if (act === "proj-menu") {
+          ev.stopPropagation();
+          const r = target.getBoundingClientRect();
+          openProjectCtxMenu(target.dataset.project, r.right + 4, r.top, target.closest(".proj-head-row"));
+          return;
+        }
+        if (act === "task-menu") {
+          ev.stopPropagation();
+          const r = target.getBoundingClientRect();
+          openTaskCtxMenu(target.dataset.taskId, false, r.right + 4, r.top, target.closest(".task-row"));
+          return;
+        }
+        if (act === "arch-menu") {
+          ev.stopPropagation();
+          const r = target.getBoundingClientRect();
+          openTaskCtxMenu(target.dataset.archId, true, r.right + 4, r.top, target.closest(".task-row"));
+          return;
+        }
+        if (act === "toggle-proj-arch") {
+          const proj = target.dataset.project;
+          if (state.openArchProjects.has(proj)) state.openArchProjects.delete(proj);
+          else state.openArchProjects.add(proj);
+          renderRail();
+          return;
+        }
         if (act === "toggle-proj") {
           const proj = target.dataset.project;
           const groupEl = target.closest(".proj-group");
@@ -3965,6 +4370,7 @@
 
       window.addEventListener("keydown", (ev) => {
         if (ev.key === "Escape") {
+          closeCtxMenu();
           closePopovers();
           if (state.renameModalOpen) closeRenameModal();
           else if (state.blueprintModalOpen) closeBlueprintModal();
