@@ -48,6 +48,49 @@ _EMBEDDED_SHELL_CHARS = ("&&", "||", "&", "|", ";", ">", "<", "`", "\n", "\r", "
 _CMD_WRAPPER_FORBIDDEN = ("&", "|", ";", ">", "<", "%", "^", "`", "\n", "\r", "\x00")
 
 
+def _count_text_file_lines_bounded(
+    fp: Path,
+    *,
+    max_bytes: int = 16 * 1024 * 1024,
+    chunk_size: int = 65536,
+) -> tuple[int, bool]:
+    """Stream-count lines of a text file up to max_bytes.
+
+    Returns (line_count, truncated). Treats files whose first chunk contains
+    NUL bytes as binary and returns (0, False).
+    """
+    limit = max(0, int(max_bytes))
+    step = max(1, int(chunk_size))
+    total_bytes = 0
+    lines = 0
+    last_byte = b""
+    first_chunk = True
+    truncated = False
+    try:
+        with fp.open("rb") as fh:
+            while True:
+                remaining = limit - total_bytes
+                if remaining <= 0:
+                    if fh.read(1):
+                        truncated = True
+                    break
+                chunk = fh.read(min(step, remaining))
+                if not chunk:
+                    break
+                if first_chunk:
+                    first_chunk = False
+                    if b"\x00" in chunk:
+                        return 0, False
+                lines += chunk.count(b"\n")
+                last_byte = chunk[-1:]
+                total_bytes += len(chunk)
+    except OSError:
+        return 0, False
+    if total_bytes > 0 and last_byte != b"\n":
+        lines += 1
+    return lines, truncated
+
+
 def _split_command_str(raw_cmd: str) -> list[str]:
     text = raw_cmd.strip()
     if not text or "\n" in text or "\r" in text or "\x00" in text:
@@ -1454,7 +1497,7 @@ class LocalWorktreeRuntime:
         """Fast read-only snapshot of live worktree code change volume: {files, insertions, deletions, changedPaths}."""
         wt = Path(worktree_dir)
         if not wt.is_dir():
-            return {"files": 0, "insertions": 0, "deletions": 0, "changedPaths": []}
+            return {"files": 0, "insertions": 0, "deletions": 0, "changedPaths": [], "truncated": False}
         mount_exact = {m.rstrip("/").casefold() for m in (linked_mounts or [])}
         mount_prefixes = tuple(m.rstrip("/").casefold() + "/" for m in (linked_mounts or []))
         ignore_parts = (".pytest_cache/", "__pycache__/", ".mypy_cache/", ".ruff_cache/")
@@ -1473,6 +1516,7 @@ class LocalWorktreeRuntime:
         seen_set: set[str] = set()
         ins_total = 0
         del_total = 0
+        any_truncated = False
 
         try:
             proc = _run_git(wt, "diff", "--numstat", "HEAD", check=False, timeout=2.5)
@@ -1504,10 +1548,11 @@ class LocalWorktreeRuntime:
                 files_seen.append(rel)
                 fp = wt / rel
                 try:
-                    if fp.is_file() and fp.stat().st_size <= 512 * 1024:
-                        raw_b = fp.read_bytes()
-                        if b"\x00" not in raw_b[:4096]:
-                            ins_total += raw_b.count(b"\n") + (1 if raw_b and not raw_b.endswith(b"\n") else 0)
+                    if fp.is_file():
+                        cnt, is_trunc = _count_text_file_lines_bounded(fp)
+                        ins_total += cnt
+                        if is_trunc:
+                            any_truncated = True
                 except OSError:
                     pass
         except Exception:
@@ -1518,6 +1563,7 @@ class LocalWorktreeRuntime:
             "insertions": ins_total,
             "deletions": del_total,
             "changedPaths": files_seen[:6],
+            "truncated": bool(any_truncated),
         }
 
     @staticmethod

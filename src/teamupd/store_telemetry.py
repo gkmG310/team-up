@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import time
 from typing import Any
 
@@ -176,4 +177,231 @@ class StoreTelemetryMixin:
             "precision": str(precision or "unknown"),
             "unknownReason": str(unknown_reason or ""),
             "forwardBytes": forward_bytes,
+        }
+
+    def unit_cost_and_cache_summary(
+        self,
+        *,
+        window_hours: int = 168,
+    ) -> dict[str, Any]:
+        """Aggregate exact Decimal known cost, strict cache hit rate, and unit cost per accepted run.
+
+        - Never coerces None cost/token values to 0.
+        - Cache hit rate strictly uses rows where both input_tokens and cache_read_tokens
+          are known and total input > 0, respecting input_includes_cache.
+        - Deduplicates cumulative/session_summary turns per (project_id, task_ref, dispatch_id,
+          attempt, role, model, purpose) so repeated snapshots are not double-counted.
+        - unitCostPerAccepted is None unless acceptedRunCount > 0 and at least one known cost exists.
+        """
+        hours = max(1, int(window_hours))
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        sql_floor = (cutoff - timedelta(days=1)).isoformat()
+        q6 = Decimal("0.000001")
+
+        def _parse_ts(raw: Any) -> datetime | None:
+            ts_raw = str(raw or "").strip()
+            if not ts_raw:
+                return None
+            try:
+                ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                return ts
+            except ValueError:
+                return None
+
+        def _to_decimal(val: Any) -> Decimal | None:
+            if val is None:
+                return None
+            try:
+                dec = Decimal(str(val))
+            except (InvalidOperation, ValueError, TypeError):
+                return None
+            if not dec.is_finite():
+                return None
+            return dec
+
+        with self._read() as conn:
+            usage_rows = conn.execute(
+                "SELECT id, project_id, task_ref, dispatch_id, attempt, turn, call_id, "
+                "role, model, purpose, input_tokens, cache_read_tokens, cache_write_tokens, "
+                "input_includes_cache, is_cumulative, granularity, cost_amount, cost_currency, created_at "
+                "FROM usage_records WHERE created_at >= ? ORDER BY turn ASC, id ASC",
+                (sql_floor,),
+            ).fetchall()
+            run_rows = conn.execute(
+                "SELECT updated_at, created_at FROM runs "
+                "WHERE status = 'accepted' AND deleted = 0 AND COALESCE(updated_at, created_at) >= ?",
+                (sql_floor,),
+            ).fetchall()
+
+        accepted_run_count = 0
+        for rrow in run_rows:
+            ts = _parse_ts(rrow["updated_at"] or rrow["created_at"])
+            if ts is not None and ts >= cutoff:
+                accepted_run_count += 1
+
+        # Filter to exact window and deduplicate cumulative/session_summary snapshots.
+        # Group key separates distinct call streams while collapsing repeated summaries/cumulative turns.
+        call_rows: list[Any] = []
+        call_keys: set[tuple[Any, ...]] = set()
+        latest_summary_by_key: dict[tuple[Any, ...], Any] = {}
+        latest_cum_by_key: dict[tuple[Any, ...], Any] = {}
+
+        for row in usage_rows:
+            ts = _parse_ts(row["created_at"])
+            if ts is None or ts < cutoff:
+                continue
+            key = (
+                str(row["project_id"] or ""),
+                str(row["task_ref"] or ""),
+                str(row["dispatch_id"] or ""),
+                int(row["attempt"] or 0),
+                str(row["role"] or "").strip().lower(),
+                str(row["model"] or ""),
+                str(row["purpose"] or "").strip().lower(),
+            )
+            gran = str(row["granularity"] or "call").strip().lower()
+            is_cum = bool(row["is_cumulative"])
+            if gran == "session_summary":
+                prev = latest_summary_by_key.get(key)
+                if prev is None or (int(row["turn"] or 0), int(row["id"] or 0)) >= (
+                    int(prev["turn"] or 0), int(prev["id"] or 0)
+                ):
+                    latest_summary_by_key[key] = row
+            elif is_cum:
+                prev = latest_cum_by_key.get(key)
+                if prev is None or (int(row["turn"] or 0), int(row["id"] or 0)) >= (
+                    int(prev["turn"] or 0), int(prev["id"] or 0)
+                ):
+                    latest_cum_by_key[key] = row
+            else:
+                call_keys.add(key)
+                call_rows.append(row)
+
+        effective_rows: list[Any] = list(call_rows)
+        for key, row in latest_cum_by_key.items():
+            if key not in call_keys:
+                effective_rows.append(row)
+        for key, row in latest_summary_by_key.items():
+            if key not in call_keys and key not in latest_cum_by_key:
+                effective_rows.append(row)
+
+        total_known_cost = Decimal("0")
+        has_known_cost = False
+        total_cache_read = 0
+        total_input_known = 0
+        total_calls = 0
+        total_unknown_calls = 0
+        total_unknown_cost_calls = 0
+
+        role_acc: dict[str, dict[str, Any]] = {}
+
+        for row in effective_rows:
+            role = str(row["role"] or "").strip().lower() or "unknown"
+            bucket = role_acc.get(role)
+            if bucket is None:
+                bucket = {
+                    "cost": Decimal("0"),
+                    "hasCost": False,
+                    "cacheRead": 0,
+                    "totalInput": 0,
+                    "calls": 0,
+                    "unknownCalls": 0,
+                }
+                role_acc[role] = bucket
+
+            total_calls += 1
+            bucket["calls"] += 1
+
+            cost_cur = str(row["cost_currency"] or "").strip().upper()
+            cost_dec = _to_decimal(row["cost_amount"]) if cost_cur in ("", "USD") else None
+            if cost_dec is not None:
+                total_known_cost += cost_dec
+                has_known_cost = True
+                bucket["cost"] += cost_dec
+                bucket["hasCost"] = True
+            else:
+                total_unknown_cost_calls += 1
+
+            inp_raw = row["input_tokens"]
+            cr_raw = row["cache_read_tokens"]
+            cw_raw = row["cache_write_tokens"]
+            inc_raw = row["input_includes_cache"]
+
+            if inp_raw is None or cr_raw is None:
+                total_unknown_calls += 1
+                bucket["unknownCalls"] += 1
+                continue
+
+            inp = int(inp_raw)
+            cr = int(cr_raw)
+            cw = int(cw_raw) if cw_raw is not None else 0
+            if inc_raw == 1:
+                tot_in = inp
+            elif inc_raw == 0:
+                tot_in = inp + cr + cw
+            else:
+                tot_in = inp if inp >= cr else (inp + cr)
+
+            if tot_in <= 0:
+                total_unknown_calls += 1
+                bucket["unknownCalls"] += 1
+                continue
+
+            total_cache_read += cr
+            total_input_known += tot_in
+            bucket["cacheRead"] += cr
+            bucket["totalInput"] += tot_in
+
+        cache_hit_rate = (
+            float((Decimal(total_cache_read) / Decimal(total_input_known)).quantize(q6, rounding=ROUND_HALF_UP))
+            if total_input_known > 0
+            else None
+        )
+        known_cost_usd = (
+            float(total_known_cost.quantize(q6, rounding=ROUND_HALF_UP))
+            if has_known_cost
+            else None
+        )
+        unit_cost_per_accepted = (
+            float((total_known_cost / Decimal(accepted_run_count)).quantize(q6, rounding=ROUND_HALF_UP))
+            if (accepted_run_count > 0 and has_known_cost)
+            else None
+        )
+
+        by_role: dict[str, dict[str, Any]] = {}
+        for role in sorted(role_acc.keys()):
+            b = role_acc[role]
+            r_rate = (
+                float((Decimal(b["cacheRead"]) / Decimal(b["totalInput"])).quantize(q6, rounding=ROUND_HALF_UP))
+                if b["totalInput"] > 0
+                else None
+            )
+            r_cost = (
+                float(b["cost"].quantize(q6, rounding=ROUND_HALF_UP))
+                if b["hasCost"]
+                else None
+            )
+            by_role[role] = {
+                "cacheHitRate": r_rate,
+                "knownCostUsd": r_cost,
+                "knownCacheReadTokens": b["cacheRead"],
+                "knownTotalInputTokens": b["totalInput"],
+                "calls": b["calls"],
+                "unknownCalls": b["unknownCalls"],
+            }
+
+        return {
+            "windowHours": hours,
+            "acceptedRunCount": accepted_run_count,
+            "knownCostUsd": known_cost_usd,
+            "unitCostPerAccepted": unit_cost_per_accepted,
+            "cacheHitRate": cache_hit_rate,
+            "knownCacheReadTokens": total_cache_read,
+            "knownTotalInputTokens": total_input_known,
+            "calls": total_calls,
+            "unknownCalls": total_unknown_calls,
+            "unknownCostCalls": total_unknown_cost_calls,
+            "byRole": by_role,
         }
