@@ -1,19 +1,24 @@
 (function () {
   "use strict";
   const $ = (id) => document.getElementById(id);
-  const form = $("remote-auth-form"), pinInput = $("remote-auth-pin");
-  const authErr = $("remote-auth-error"), btn = $("remote-auth-submit");
+  const form = $("remote-auth-form"), pinEl = $("remote-auth-pin");
+  const errEl = $("remote-auth-error"), btn = $("remote-auth-submit");
   const req = typeof window.fetch === "function" ? window.fetch.bind(window) : fetch.bind(null);
-  const setErr = (t) => { if (authErr) authErr.textContent = t; };
+  const setErr = (t) => { if (errEl) errEl.textContent = t; };
+  const go = () => {
+    const l = window.location;
+    if (l && l.pathname === "/remote-pair.html" && typeof l.replace === "function") l.replace("/" + (l.search || ""));
+    else if (l && typeof l.reload === "function") l.reload();
+  };
   let busy = false;
 
   const check = async () => {
     try {
-      const res = await req("/api/auth/status", { method: "GET", credentials: "same-origin" });
-      if (!res.ok) return;
-      const d = await res.json().catch(() => null);
+      const r = await req("/api/auth/status", { method: "GET", credentials: "same-origin" });
+      if (!r.ok) return;
+      const d = await r.json().catch(() => null);
       if (!d || typeof d !== "object") return;
-      if (d.authenticated === true || (!d.isRemote && !d.remote)) window.location.reload();
+      if (d.authenticated === true || (!d.isRemote && !d.remote)) go();
       else if (d.lockedOut === true) setErr("PIN 已锁定，请稍后重试。");
     } catch (_) {}
   };
@@ -22,31 +27,27 @@
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       if (busy) return;
-      const pin = pinInput ? String(pinInput.value || "").trim() : "";
+      const pin = pinEl ? String(pinEl.value || "").trim() : "";
       if (!pin) { setErr("请输入配对 PIN。"); return; }
       busy = true;
       if (btn) btn.disabled = true;
       setErr("");
       try {
-        const res = await req("/api/auth/pair", {
+        const r = await req("/api/auth/pair", {
           method: "POST",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ pin }),
         });
-        const d = await res.json().catch(() => ({}));
-        if (res.status === 200 || res.ok) { window.location.reload(); return; }
-        const code = String((d && (d.code || d.reason || d.error)) || "");
-        if (code === "pin_locked_out") {
-          const sec = Number(d.retryAfter);
-          setErr(Number.isFinite(sec) && sec > 0 ? "PIN 已锁定，请在 " + Math.ceil(sec) + " 秒后重试。" : "PIN 已暂时锁定。");
-        } else if (code === "pin_not_configured") {
-          setErr("服务端未配置配对 PIN，请先在本机初始化。");
-        } else if (res.status === 401 || code === "invalid_pin") {
-          setErr("配对 PIN 错误，请重新输入。");
-        } else {
-          setErr("配对失败（" + (res.status || 0) + "），请重试。");
-        }
+        const d = await r.json().catch(() => ({}));
+        if (r.status === 200 || r.ok) { go(); return; }
+        const c = String((d && (d.code || d.reason || d.error)) || "");
+        if (c === "pin_locked_out") {
+          const s = Number(d.retryAfter);
+          setErr(Number.isFinite(s) && s > 0 ? "PIN 已锁定，请 " + Math.ceil(s) + " 秒后重试。" : "PIN 已暂时锁定。");
+        } else if (c === "pin_not_configured") setErr("服务端未配置配对 PIN。");
+        else if (r.status === 401 || c === "invalid_pin") setErr("配对 PIN 错误，请重试。");
+        else setErr("配对失败（" + (r.status || 0) + "），请重试。");
       } catch (_) {
         setErr("网络异常，请重试。");
       } finally {

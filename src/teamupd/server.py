@@ -1771,7 +1771,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         compressible = target.suffix.lower() in _GZIP_COMPRESSIBLE_SUFFIXES
         body = raw
         use_gzip = False
-        if compressible and len(raw) >= 512 and _accepts_gzip(self.headers.get("Accept-Encoding") or ""):
+        if compressible and len(raw) >= 512 and _accepts_gzip(", ".join(self.headers.get_all("Accept-Encoding") or [])):
             try:
                 st = target.stat()
             except OSError:
@@ -1915,7 +1915,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "code": "forbidden"}, status=403, close=True)
                 return
             if is_remote and path in ("/", "/index.html") and ok_rem:
-                if not self.app.remote_access.validate_session(self.headers.get("Cookie") or ""):
+                if not self.app.remote_access.validate_session("; ".join(self.headers.get_all("Cookie") or [])):
                     self._serve_static("remote-pair.html")
                     return
             self._serve_static("index.html" if path == "/" else path)
@@ -2491,7 +2491,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/auth/logout":
-            self.app.remote_access.revoke_session(self.headers.get("Cookie") or "")
+            self.app.remote_access.revoke_session("; ".join(self.headers.get_all("Cookie") or []))
             self.app.broadcaster.notify_live_progress()
             clear_hdr = f"{REMOTE_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
             if self._is_remote():
