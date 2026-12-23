@@ -1,11 +1,11 @@
 # Team Up 派单与协作规范（SKILL）
 
-- **对齐版本**：`v0.8.7`
+- **对齐版本**：`v0.8.8`
 - **单一真相源**：仓库根目录 `SKILL.md`（随版本发布；`teamup --skill` 直接输出本文原文）
 - **适用角色**：外部主控 Agent（通过 `teamup` CLI 调度 Team Up 多端并发执行）
 - **配套门禁**：`src/teamupd/cli_versions.py`（`CLI_MIN_VERSIONS` 最低兼容版本基线 / `CLI_UPGRADE_HINTS` 升级提示）
 
-> 本文只描述当前版本 `v0.8.7` 的稳定派单与协作契约。项目、任务、额度、diff 与审批状态一律以 CLI 返回的 JSON 为准，禁止凭记忆猜测。
+> 本文只描述当前版本 `v0.8.8` 的稳定派单与协作契约。项目、任务、额度、diff 与审批状态一律以 CLI 返回的 JSON 为准，禁止凭记忆猜测。
 
 ## 1. 一行拉取规范（`teamup --skill`）
 

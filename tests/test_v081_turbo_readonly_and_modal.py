@@ -24,8 +24,8 @@ from teamupd.workers import HostCliInfo, WorkerRunOutcome
 
 class TurboReadonlyAutoAcceptTests(unittest.TestCase):
     def test_version_bumped_to_081(self) -> None:
-        self.assertEqual(VERSION, "0.8.7")
-        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V087-LOCAL")
+        self.assertEqual(VERSION, "0.8.8")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V088-LOCAL")
 
     def _run_cards(
         self,

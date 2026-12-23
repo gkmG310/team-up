@@ -1082,8 +1082,8 @@ class KimiRenewalAdversarialRegressionTests(unittest.TestCase):
     def test_v066_version_anchors(self) -> None:
         from teamupd import DEPLOYMENT_ID, VERSION
 
-        self.assertEqual(VERSION, "0.8.7")
-        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V087-LOCAL")
+        self.assertEqual(VERSION, "0.8.8")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V088-LOCAL")
 
     def test_safe_url_rejects_control_prefix(self) -> None:
         self.assertIsNone(LoginCapture._safe_url("\x00https://kimi.com/device"))

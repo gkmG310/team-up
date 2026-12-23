@@ -4,7 +4,7 @@
 
 **把网页端、桌面端与本机全部 AI CLI，编排成一支并行、可验证、可观测的本地工程团队**
 
-[![Version](https://img.shields.io/badge/version-v0.8.7-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.8.8-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
 [![License](https://img.shields.io/badge/License-MITNC--1.0-ef4444?style=flat-square)](LICENSE)
@@ -167,7 +167,7 @@ teamup remote-mcp setup
 | [docs/START-STOP.md](docs/START-STOP.md) | Windows / macOS / Linux 启停脚本、热重载与排障指南 |
 | [docs/DESIGN.md](docs/DESIGN.md) | 单进程引擎、SQLite 状态机、DAG 并发与对抗评审会架构设计 |
 | [docs/SECURITY.md](docs/SECURITY.md) | 本机安全边界、跨帧脱敏与威胁模型 |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | 版本演进记录与路线图单一真相页（当前基线 `v0.8.7`） |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 版本演进记录与路线图单一真相页（当前基线 `v0.8.8`） |
 
 ## 测试与许可
 

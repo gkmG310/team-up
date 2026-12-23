@@ -2,8 +2,8 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项、**合回 `main` 分支（确保 `main` 始终指向最新已发布稳定版）**、在 `main` 上打 tag 并推送；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.8.7`（`main` / `refs/tags/v0.8.7`，最后同步日期：2026-12-24）
-> **推进总路线（已拍板 · 全球化本地优先主线）**：**`v0.3.0`–`v0.8.7` 已发布；后续唯一顺序：`v0.8.8` Tauri v2 100% Rust 原生桌面薄壳与社区模块化 → `v0.9.0` 风险触发异构核验 + 最小已验收记忆 + Web/Desktop 开放规范。**
+> **现网基线**：`v0.8.8`（`main` / `refs/tags/v0.8.8`，最后同步日期：2026-12-24）
+> **推进总路线（已拍板 · 全球化本地优先主线）**：**`v0.3.0`–`v0.8.8` 已发布；后续唯一顺序：`v0.9.0` 风险触发异构核验 + 最小已验收记忆 + Web/Desktop 开放规范。**
 
 ---
 
@@ -113,15 +113,16 @@
   - **GitHub PR 原生交付 + SHA 去重审校与 L0–L4 证据主路径接线**：新增 `src/teamupd/github_pr.py`（严格分支防注入、`stdin --body-file -` 脱敏防命令行拼接、新建/更新已有 open PR、`run_deduped_pr_review` 只读去重预检与终态安全回写），接线至 `POST /api/tasks/<ref>/create-pr`、`POST /api/ops/pr-review`（本机/CLI 鉴权护栏）、`teamup task create-pr`、`teamup pr review` 与工作台 `创建 PR` 按钮；`artifacts.summarize_run_evidence` 严格 fail-closed 接入 `build_snapshot()` 与工作台 `.evidence-tier-pill` 徽章。
   - **Slack Block Kit / Discord Embed 人话卡 + ACP 通用协议适配器**：`notify_hooks.py` 自动识别 Slack/Discord Webhook 输出防注入人话卡片（Slack `mrkdwn` 转义、Discord `allowed_mentions: {"parse": []}`、NUL 先剥离再脱敏、NAT64 `64:ff9b::/96` SSRF 拒绝）；新增 `src/teamupd/adapters/acp.py` 与 `hosts.json` `protocol: "acp"` 声明式加载（JSON-RPC 2.0 帧构造与归一化解析）。
   - **重度内核提速、MCP 批量读/条件写与单位成本账本**：修复 `runtime.py` `>512 KiB` 新文件行统计假零值（16 MiB 流式分块 + 64 MiB 未跟踪聚合预算 + 符号链接/8 KiB 二进制防线）；`mcp_bridge.py` / `mcp_worker.py` / `mcp_remote.py` 新增 `read_files_batch`（1–16 文件、128 KiB 预算、租约预检与策略错误保留）与条件写 `expected_hash`（含 `absent` 原子排他创建、单读防 TOCTOU）/`operation_id`（SHA-256 请求指纹防重放劫持）；`store_telemetry.py` 新增 `unit_cost_and_cache_summary`（`Decimal` 精度、严格缓存口径、跨币种安全降级、`since_ts` 基线对齐），接入 `GET /api/telemetry/summary` / `/api/telemetry/unit-cost` 与 Layer 2 `用量与缓存` KPI 卡片。
+- [x] **`v0.8.8`**（`refs/tags/v0.8.8`，100% Rust 原生 Tauri v2 桌面薄壳 + 核心巨石模块化 + 三平台 CI/发版流水线）
+  - **Tauri v2 100% Rust 原生桌面薄壳（`desktop/` + `packaging/homebrew/team-up.rb`）**：严格遵守零 Electron、复用现有 Web 前端、Python 独占业务内核的锁定架构；新增纯 Rust `sidecar.rs`（`--port` 显式传参、Python >=3.11 + `import teamupd` 有界预检、Windows `CREATE_NO_WINDOW`、`SIGTERM` 优雅停机、严格回环探测）、`doctor.rs`（3s 有界超时 + Windows `.exe`/`.cmd`/`.bat` CLI 探测）、`lib.rs`（异步 `spawn_blocking` 零主线程阻塞、单实例锁、原生系统托盘、开机自启与独立 Doctor 窗口）、严格 CSP 零跨域 CORS 启动页（`desktop/ui/boot.js` 走 Rust IPC `sidecar_status` + `hashchange` + `pollGeneration`）、全套多分辨率图标（`32x32`/`128x128`/`128x128@2x`/`icon.ico`/`icon.icns`）与 Apple Silicon Homebrew Cask 模板。
+  - **核心巨石零行为变更模块化拆解**：从 `store.py`、`server.py`、`mcp_bridge.py` 与 `workbench.js` 分别拆出 `src/teamupd/store_projects.py`（`StoreProjectsMixin`）、`src/teamupd/server_helpers.py`（含静态 gzip 常量与 `EventBroadcaster`）、`src/teamupd/mcp_fs.py`（工作区沙箱路径/指纹）与 `window/kimi_vendor/workbench-catalog.js`（只读角色/状态词表），完整保留兼容重导出并登记至 `reloader.py`、`remote_access.PUBLIC_SHELL_PATHS` 与 `sw.js`（`teamup-static-shell-v088-r1`）。
+  - **三平台 GitHub Actions CI / Tauri v2 发版流水线与贡献者指南**：新增 `.github/workflows/ci.yml`（Windows/macOS/Linux × Python 3.11/3.12、Node 语法检查与 Rust `cargo check`/`cargo test --lib`）、`.github/workflows/release-desktop.yml`（三平台 Tauri v2 原生打包 + Python wheel/sdist/`SHA256SUMS.txt` 自动挂接 Release）、`.gitattributes`（`* text=auto eol=lf` 跨平台纯 LF 保障）与 `CONTRIBUTING.md`。
 
 ---
 
 ## 二、下一阶段工程演进路线（全球化本地优先主线，已拍板）
 
-1. **`v0.8.8`（100% Rust 原生桌面薄壳与社区模块化 · Native Packaging & Contributor Ergonomics）**：
-   - **Tauri v2 原生桌面薄壳（已拍板锁定架构）**：**壳子 100% Rust（Tauri v2，~10MB 零 Electron，负责原生窗口、系统托盘、单实例锁、开机自启、自动更新与 `Doctor` 自检）+ 100% 复用现有 `v0.8.5` Apple Stack-Glass Web 前端（桌面与手机 PWA 共享一套代码）+ 签名 Python sidecar（Python 独占业务内核，绝不用 Rust 自绘重写 UI，绝不用 Rust 重写 Python 引擎）**；发布 Windows 安装包、macOS `.dmg` 与 Homebrew Cask。
-   - **核心巨石文件模块化与三平台 CI**：按模块拆解 `workbench.js`、`store.py`、`server.py`、`mcp_bridge.py`（零行为变更），补齐 Windows / macOS / Linux GitHub Actions 自动测试、仓库卫生门禁与 `CONTRIBUTING.md`。
-2. **`v0.9.0`（自主质量智能与开放算力生态 · Autonomous Intelligence）**：
+1. **`v0.9.0`（自主质量智能与开放算力生态 · Autonomous Intelligence）**：
    - **风险触发异构核验**：复用 `review_committee.py` + `evidence_gates.py`，按改动风险面（安全/并发/跨模块）自动触发异构模型复核并支持限 1 轮自动返工。
    - **最小已验收项目记忆**：从已验收任务中提炼轻量、可验证、可失效的仓库约定与常见坑点，注入后续派单上下文（零黑盒向量库）。
    - **Web / Desktop Worker 开放接入规范**：将 Gemini Web（Remote MCP）与 Kimi Work（Stdio MCP）的接入协议沉淀为开放规范，支持社区扩展更多网页与桌面端 Agent；标准 A2A 独立端互通与声明式配方复用按门槛延后。
