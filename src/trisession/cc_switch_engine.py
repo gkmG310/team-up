@@ -24,6 +24,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat as _stat
+import sys
 import tempfile
 import threading
 
@@ -226,6 +227,9 @@ def _win32_is_reparse(probe: Path) -> bool:
     return attrs != 0xFFFFFFFF and bool(attrs & 0x400)
 
 
+_DARWIN_OS_ROOT_SYMLINKS = frozenset((Path("/var"), Path("/tmp"), Path("/etc")))
+
+
 def _assert_no_reparse_ancestors(path: Path) -> None:
     resolved = Path(os.path.abspath(str(path)))
     anchor = Path(resolved.anchor)
@@ -241,6 +245,15 @@ def _assert_no_reparse_ancestors(path: Path) -> None:
         if os.path.lexists(str(probe)) or probe.is_symlink():
             st = probe.lstat()
             if _stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400):
+                if (
+                    idx > 0
+                    and probe != resolved
+                    and sys.platform == "darwin"
+                    and _stat.S_ISLNK(st.st_mode)
+                    and getattr(st, "st_uid", -1) == 0
+                    and probe in _DARWIN_OS_ROOT_SYMLINKS
+                ):
+                    continue
                 kind = "reparse_point_forbidden" if idx == 0 else "reparse_point_ancestor_forbidden"
                 raise PermissionError(f"{kind}:{probe}")
 
