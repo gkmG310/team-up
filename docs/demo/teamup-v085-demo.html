@@ -672,6 +672,39 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 999px;
+      background: var(--ok-tint);
+      color: var(--ok);
+      font-size: 11px;
+      font-weight: 600;
+      flex: none;
+    }
+    .head-menu-wrap { position: relative; }
+    .head-menu-pop {
+      position: absolute;
+      top: calc(100% + 6px);
+      right: 0;
+      width: 172px;
+      padding: 6px;
+      z-index: 35;
+      background: var(--glass-popover);
+      backdrop-filter: blur(28px) saturate(190%);
+      -webkit-backdrop-filter: blur(28px) saturate(190%);
+      border: 1px solid var(--line-strong);
+      border-radius: 13px;
+      box-shadow: inset 0 1px 0 var(--specular-top), var(--shadow-float);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      transform-origin: top right;
+      animation: popIn 200ms var(--spring-snappy);
+    }
     .avatars { display: flex; align-items: center; }
     .avatar {
       width: 23px;
@@ -1396,7 +1429,7 @@
       top: 10px;
       right: 10px;
       bottom: 10px;
-      width: min(720px, calc(100vw - 24px));
+      width: min(780px, calc(100vw - 24px));
       z-index: 50;
       background: var(--glass-sheet);
       backdrop-filter: blur(32px) saturate(195%);
@@ -1628,6 +1661,9 @@
       <symbol id="ic-max" viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/></symbol>
       <symbol id="ic-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></symbol>
       <symbol id="ic-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.7 9a1 1 0 0 1-.6 0C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.2-2.7a1.2 1.2 0 0 1 1.6 0C14.5 3.8 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
+      <symbol id="ic-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="ic-edit" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+      <symbol id="ic-layers" viewBox="0 0 24 24"><path d="m12.8 2.2-9 4.5a1 1 0 0 0 0 1.8l9 4.5a2 2 0 0 0 1.8 0l9-4.5a1 1 0 0 0 0-1.8l-9-4.5a2 2 0 0 0-1.8 0Z"/><path d="m2 12 10 5 10-5"/><path d="m2 17 10 5 10-5"/></symbol>
       <linearGradient id="tu-bg" x1="4" y1="6" x2="60" y2="58" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color="#1d4ed8"/>
         <stop offset="52%" stop-color="#5b46f5"/>
@@ -1707,15 +1743,15 @@
         <div class="rail-tree" id="rail-tree"></div>
 
         <div class="rail-foot">
-          <button class="hub-btn" id="open-archive-btn" type="button">
-            <svg class="icon icon-sm"><use href="#ic-clock"/></svg>
-            <span>已完成与归档</span>
-            <span class="hub-status num" id="archive-cnt">2</span>
+          <button class="hub-btn" id="open-tasks-mgr-btn" type="button">
+            <svg class="icon icon-sm"><use href="#ic-layers"/></svg>
+            <span>任务管理</span>
+            <span class="hub-status num" id="tasks-mgr-cnt">7</span>
           </button>
           <div class="rail-foot-row">
             <button class="hub-btn" id="open-layer2-btn" type="button">
               <svg class="icon icon-sm"><use href="#ic-sliders"/></svg>
-              <span>团队与设置</span>
+              <span>工作台设置</span>
               <span class="hub-status" id="hub-status"></span>
             </button>
             <button class="btn-icon" id="theme-btn" type="button" title="切换深浅色" aria-label="切换深浅色">
@@ -1737,12 +1773,26 @@
               <span class="crumb" id="crumb-proj"></span>
               <span class="crumb">/</span>
               <span class="head-title" id="head-title"></span>
+              <button class="btn-icon" id="head-rename-btn" type="button" style="width:24px;height:24px" title="重命名任务" aria-label="重命名任务"><svg class="icon icon-sm"><use href="#ic-edit"/></svg></button>
             </div>
             <div class="pane-head-right">
+              <span class="live-pill" title="实时连接正常"><span class="dot is-live" style="width:6px;height:6px"></span>实时流</span>
               <button class="chip" id="brief-toggle-btn" type="button" aria-expanded="false">简报</button>
-              <button class="chip" id="roster-jump-btn" type="button" title="查看团队与分工">
+              <button class="chip" id="compare-btn" type="button">方案对比</button>
+              <button class="chip" id="roster-jump-btn" type="button" title="查看成员分工与模型">
                 <span class="avatars" id="head-avatars"></span>
               </button>
+              <div class="head-menu-wrap">
+                <button class="btn-icon" id="task-more-btn" type="button" title="更多任务操作" aria-label="更多任务操作" aria-expanded="false"><svg class="icon"><use href="#ic-more"/></svg></button>
+                <div class="head-menu-pop" id="task-more-pop" hidden>
+                  <button class="popover-row" type="button" data-task-op="rename"><span>重命名任务</span></button>
+                  <button class="popover-row" type="button" data-task-op="rerun"><span>再跑一次</span></button>
+                  <button class="popover-row" type="button" data-task-op="bakeoff"><span>比稿汇总</span></button>
+                  <button class="popover-row" type="button" data-task-op="reaccept"><span>重新发起终验</span></button>
+                  <button class="popover-row" type="button" data-task-op="archive"><span>归档当前任务</span></button>
+                  <button class="popover-row" type="button" data-task-op="cancel" style="color:var(--danger)"><span>终止任务</span></button>
+                </div>
+              </div>
             </div>
           </header>
 
@@ -1793,11 +1843,12 @@
                     <option value="Antigravity">Antigravity 统筹</option>
                     <option value="Codex">Codex 统筹</option>
                   </select>
-                  <select class="chip-select" id="type-select" aria-label="任务类型" title="任务类型">
-                    <option value="code">写代码</option>
-                    <option value="research">做调研</option>
-                    <option value="consult">出方案</option>
-                    <option value="file">改文件</option>
+                  <select class="chip-select" id="type-select" aria-label="交付物类型" title="交付物类型">
+                    <option value="code">代码改动</option>
+                    <option value="research">资料调研</option>
+                    <option value="consult">只读咨询</option>
+                    <option value="file">文件交付</option>
+                    <option value="controlled_op">受控操作</option>
                   </select>
                   <select class="chip-select" id="pace-select" aria-label="确认方式" title="确认方式">
                     <option value="auto">关键确认</option>
@@ -1837,12 +1888,12 @@
 
           <footer class="stage-foot" id="stage-foot">
             <div class="stepper" id="stepper" aria-label="当前阶段"></div>
-            <button class="cache-ring-btn" id="cache-ring-btn" type="button" title="查看用量与节省明细">
+            <button class="cache-ring-btn" id="cache-ring-btn" type="button" title="查看真实逐调用缓存账本与用量">
               <svg class="ring-mini" viewBox="0 0 18 18" aria-hidden="true">
                 <circle cx="9" cy="9" r="7" fill="none" stroke="var(--line-strong)" stroke-width="2.2"/>
                 <circle cx="9" cy="9" r="7" fill="none" stroke="var(--ok)" stroke-width="2.2" stroke-dasharray="44" stroke-dashoffset="12" stroke-linecap="round"/>
               </svg>
-              <span class="num">省 72%</span>
+              <span class="num">缓存 72% · 18/25</span>
             </button>
             <div class="stage-foot-actions" id="stage-foot-actions"></div>
           </footer>
@@ -1850,22 +1901,47 @@
       </div>
     </div>
 
-    <!-- Layer 2: Full-Capability Spatial Sheet (团队与额度 / 手机与飞书 / 用量与复盘 / 系统) -->
+    <!-- Layer 2: Full-Capability Spatial Sheet (成员与额度 / 用量与缓存 / 任务管理 / 手机与飞书 / 系统) -->
     <div class="sheet-backdrop" id="sheet-backdrop" aria-hidden="true"></div>
-    <aside class="sheet" id="layer2-sheet" role="dialog" aria-modal="true" aria-label="团队与设置">
+    <aside class="sheet" id="layer2-sheet" role="dialog" aria-modal="true" aria-label="工作台设置与管理">
       <header class="sheet-head">
         <button class="btn btn-ghost" id="close-layer2-btn" type="button"><svg class="icon icon-sm"><use href="#ic-arrow-left"/></svg><span>返回</span></button>
         <div class="seg" id="sheet-seg" role="tablist">
           <div class="seg-thumb" id="sheet-seg-thumb"></div>
-          <button class="seg-btn is-active" type="button" role="tab" data-tab="team" aria-selected="true">团队与额度</button>
+          <button class="seg-btn is-active" type="button" role="tab" data-tab="team" aria-selected="true">成员与额度</button>
+          <button class="seg-btn" type="button" role="tab" data-tab="cache" aria-selected="false">用量与缓存</button>
+          <button class="seg-btn" type="button" role="tab" data-tab="tasks" aria-selected="false">任务管理</button>
           <button class="seg-btn" type="button" role="tab" data-tab="connect" aria-selected="false">手机与飞书</button>
-          <button class="seg-btn" type="button" role="tab" data-tab="analytics" aria-selected="false">用量与记录</button>
           <button class="seg-btn" type="button" role="tab" data-tab="system" aria-selected="false">系统</button>
         </div>
         <span></span>
       </header>
       <div class="sheet-body" id="sheet-body"></div>
     </aside>
+
+    <!-- Rename Task / Project Modal -->
+    <div class="modal-wrap" id="rename-modal" role="dialog" aria-modal="true" aria-label="重命名">
+      <div class="modal-card">
+        <div class="card-row"><span class="card-title" id="rename-modal-title" style="font-size:16px">重命名任务</span></div>
+        <label class="field"><span>新名称</span><input id="rename-input" type="text" maxlength="120"></label>
+        <div class="card-row" style="justify-content:flex-end">
+          <button class="btn btn-ghost" id="rename-cancel-btn" type="button">取消</button>
+          <button class="btn btn-primary" id="rename-save-btn" type="button">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Scheme / Blueprint Compare & Bakeoff Modal -->
+    <div class="modal-wrap" id="blueprint-modal" role="dialog" aria-modal="true" aria-label="方案对比与分工调整">
+      <div class="modal-card" style="width:min(560px,100%)">
+        <div class="card-row"><span class="card-title" id="blueprint-modal-title" style="font-size:16px">方案对比与分工调整</span></div>
+        <div id="blueprint-modal-body" class="kv-list"></div>
+        <div class="card-row" style="justify-content:flex-end">
+          <button class="btn btn-ghost" id="blueprint-close-btn" type="button">关闭</button>
+          <button class="btn btn-primary" id="blueprint-apply-btn" type="button">采用并同步分工</button>
+        </div>
+      </div>
+    </div>
 
     <!-- Layer 0: Interactive First-Run Onboarding -->
     <div class="modal-wrap" id="layer0-onboard" role="dialog" aria-modal="true" aria-label="选择 AI 助手">
@@ -1908,14 +1984,14 @@
       "use strict";
 
       const members = [
-        { id: "geminiweb", name: "Gemini Web", short: "G", state: "在线", kind: "云端", rate: "96%", quota: 88, tone: "is-ok", enabled: true, model: "Gemini 2.5 Pro", models: ["Gemini 2.5 Pro", "Gemini 2.5 Flash"] },
-        { id: "kimicode", name: "Kimi Code", short: "K", state: "在线", kind: "命令行", rate: "85%", quota: 71, tone: "is-ok", enabled: true, model: "Kimi K2.5", models: ["Kimi K2.5", "Kimi K2 Turbo"], renewable: true },
-        { id: "opencode", name: "OpenCode", short: "O", state: "在线", kind: "命令行", rate: "84%", quota: 92, tone: "is-ok", enabled: true, model: "DeepSeek V4", models: ["DeepSeek V4", "GLM-5", "Qwen 3 Coder"] },
-        { id: "codex", name: "Codex", short: "C", state: "用量偏低", kind: "命令行", rate: "92%", quota: 14, tone: "is-warn", enabled: true, model: "GPT-5.3 Codex", models: ["GPT-5.3 Codex", "GPT-5.2 Mini"] },
-        { id: "antigravity", name: "Antigravity", short: "A", state: "在线", kind: "桌面", rate: "100%", quota: 80, tone: "is-ok", enabled: true, model: "Gemini Neon", models: ["Gemini Neon", "Gemini Helium"] },
-        { id: "kimiwork", name: "Kimi Work", short: "W", state: "待机", kind: "桌面", rate: "90%", quota: 71, tone: "is-ok", enabled: true, model: "Kimi 桌面版", models: ["Kimi 桌面版"] },
-        { id: "dsh", name: "DSH", short: "D", state: "在线", kind: "命令行", rate: "80%", quota: 76, tone: "is-ok", enabled: false, model: "DeepSeek R2", models: ["DeepSeek R2", "DeepSeek V4"] },
-        { id: "zcode", name: "Z-Code", short: "Z", state: "在线", kind: "命令行", rate: "81%", quota: 65, tone: "is-ok", enabled: false, model: "GLM-5", models: ["GLM-5"] },
+        { id: "geminiweb", name: "Gemini Web", short: "G", state: "在线", kind: "云端", hostMode: "云端", binding: "远程连接 · 10 并发", rate: "96%", quota: 88, tone: "is-ok", enabled: true, model: "Gemini 2.5 Pro", models: ["Gemini 2.5 Pro", "Gemini 2.5 Flash"] },
+        { id: "kimicode", name: "Kimi Code", short: "K", state: "在线", kind: "命令行", hostMode: "自动", binding: "本地终端 · 自动恢复", rate: "85%", quota: 71, tone: "is-ok", enabled: true, model: "Kimi K2.5", models: ["Kimi K2.5", "Kimi K2 Turbo"], renewable: true },
+        { id: "opencode", name: "OpenCode", short: "O", state: "在线", kind: "命令行", hostMode: "命令行", binding: "本地终端 · 隔离执行", rate: "84%", quota: 92, tone: "is-ok", enabled: true, model: "DeepSeek V4", models: ["DeepSeek V4", "GLM-5", "Qwen 3 Coder"] },
+        { id: "codex", name: "Codex", short: "C", state: "用量偏低", kind: "命令行", hostMode: "自动", binding: "桌面会话 · 已绑定", rate: "92%", quota: 14, tone: "is-warn", enabled: true, model: "GPT-5.3 Codex", models: ["GPT-5.3 Codex", "GPT-5.2 Mini"] },
+        { id: "antigravity", name: "Antigravity", short: "A", state: "在线", kind: "桌面", hostMode: "桌面", binding: "当前主控会话", rate: "100%", quota: 80, tone: "is-ok", enabled: true, model: "Gemini Neon", models: ["Gemini Neon", "Gemini Helium"] },
+        { id: "kimiwork", name: "Kimi Work", short: "W", state: "待机", kind: "桌面", hostMode: "桌面", binding: "桌面端 · 已连接", rate: "90%", quota: 71, tone: "is-ok", enabled: true, model: "Kimi 桌面版", models: ["Kimi 桌面版"] },
+        { id: "dsh", name: "DSH", short: "D", state: "在线", kind: "命令行", hostMode: "命令行", binding: "本地终端 · 隔离执行", rate: "80%", quota: 76, tone: "is-ok", enabled: false, model: "DeepSeek R2", models: ["DeepSeek R2", "DeepSeek V4"] },
+        { id: "zcode", name: "Z-Code", short: "Z", state: "在线", kind: "命令行", hostMode: "命令行", binding: "本地终端 · 按需启用", rate: "81%", quota: 65, tone: "is-ok", enabled: false, model: "GLM-5", models: ["GLM-5"] },
       ];
 
       const tasks = [
@@ -2129,13 +2205,21 @@
       ];
 
       const approvalHistory = [
-        { title: "手机扫码连接 · 开始执行", status: "已通过", tone: "is-ok", time: "15:40" },
-        { title: "飞书完成提醒 · 确认采用", status: "已通过", tone: "is-ok", time: "21:18" },
-        { title: "登录超时重试 · 越界拦截", status: "已退回", tone: "is-danger", time: "22:05" },
+        { title: "手机扫码连接 · 开始执行", status: "已批准", tone: "is-ok", time: "15:40" },
+        { title: "飞书完成提醒 · 确认采用", status: "已批准", tone: "is-ok", time: "21:18" },
+        { title: "登录超时重试 · 越界拦截", status: "已拒绝", tone: "is-danger", time: "22:05" },
+        { title: "切换总负责主控 · 超时未确认", status: "已过期", tone: "is-muted", time: "昨天 19:12" },
+        { title: "旧版分工草案 · 已被新方案替换", status: "已失效", tone: "is-muted", time: "昨天 14:30" },
+      ];
+
+      const cacheLedger = [
+        { name: "Gemini Web", hit: "78%", cover: "11 / 14 次", saved: "约省 42%" },
+        { name: "Kimi Code", hit: "69%", cover: "5 / 7 次", saved: "约省 31%" },
+        { name: "OpenCode", hit: "64%", cover: "2 / 4 次", saved: "约省 24%" },
       ];
 
       const rightViewOrder = ["result", "kanban", "gantt", "diff"];
-      const sheetTabOrder = ["team", "connect", "analytics", "system"];
+      const sheetTabOrder = ["team", "cache", "tasks", "connect", "system"];
 
       const state = {
         activeTaskId: "t-run",
@@ -2148,25 +2232,32 @@
         sheetTab: "team",
         sheetDir: 0,
         analyticsWindow: "7 天",
+        baselineReset: false,
         approvalFilter: "全部",
         modelPopRole: "geminiweb",
         layer2Open: false,
         layer0Open: false,
         projectModalOpen: false,
+        renameModalOpen: false,
+        renameTarget: null,
+        blueprintModalOpen: false,
         mobileRailOpen: false,
         rightFull: false,
         briefOpen: false,
         search: "",
         closedProjects: new Set(),
         lanEnabled: true,
+        lanNic: "http://192.168.1.23:8766/",
         feishuEnabled: true,
         feishuNodes: { approve: true, ready: true, blocked: true, failed: true, done: true },
         desktopNotify: true,
         soundNotify: true,
+        leadController: "Antigravity",
         pin: "964092",
         connectedPhones: 1,
         reducedMotion: false,
         diagOpen: false,
+        bindingsOpen: false,
         undoFn: null,
       };
 
@@ -2191,7 +2282,7 @@
         $("hub-status").innerHTML = '<span class="dot ' + (low ? "is-warn" : list.length ? "is-done" : "is-danger") + '"></span>' + list.length + " 在线";
         const top = list[0] || members[0];
         $("model-btn-label").textContent = top.model + " · 剩余 " + top.quota + "%";
-        $("archive-cnt").textContent = String(archivedTasks.length);
+        $("tasks-mgr-cnt").textContent = String(tasks.length + archivedTasks.length);
         const pendingCnt = tasks.filter((t) => t.stage === "review" || t.stage === "blocked").length;
         $("rail-pending-bar").hidden = pendingCnt === 0;
         $("rail-pending-cnt").textContent = String(pendingCnt);
@@ -2727,14 +2818,20 @@
           const owners = ["all", ...Array.from(new Set(diffs.map((d) => d.owner)))];
           const tools = document.createElement("div");
           tools.className = "card-row";
-          tools.innerHTML = '<div style="display:flex;gap:6px;align-items:center">'
+          tools.innerHTML = '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">'
             + '<select class="chip-select" data-action="diff-role" aria-label="按助手筛选">'
             + owners.map((o) => '<option value="' + o + '"' + (state.diffRole === o ? " selected" : "") + '>' + (o === "all" ? "全部助手" : o) + '</option>').join("")
             + '</select>'
             + '<button class="chip" type="button" data-action="diff-mode" data-mode="unified" style="' + (state.diffMode === "unified" ? "background:var(--brand-tint);color:var(--brand)" : "") + '">统一</button>'
             + '<button class="chip" type="button" data-action="diff-mode" data-mode="split" style="' + (state.diffMode === "split" ? "background:var(--brand-tint);color:var(--brand)" : "") + '">并排</button>'
             + '</div>'
-            + '<button class="btn btn-secondary" type="button" data-action="run-review"><svg class="icon icon-sm"><use href="#ic-shield"/></svg><span>发起独立复核</span></button>';
+            + '<div style="display:flex;gap:6px;align-items:center">'
+            + '<select class="chip-select" data-action="review-mode" aria-label="独立复核模式">'
+            + '<option value="committee"' + (state.reviewMode === "committee" ? " selected" : "") + '>多视角委员会</option>'
+            + '<option value="advisor"' + (state.reviewMode === "advisor" ? " selected" : "") + '>单端顾问</option>'
+            + '</select>'
+            + '<button class="btn btn-secondary" type="button" data-action="run-review"><svg class="icon icon-sm"><use href="#ic-shield"/></svg><span>发起独立复核</span></button>'
+            + '</div>';
           panel.appendChild(tools);
 
           const shown = state.diffRole === "all" ? diffs : diffs.filter((d) => d.owner === state.diffRole);
@@ -2760,7 +2857,7 @@
           if (t.reviewFindings && t.reviewFindings.length) {
             const rc = document.createElement("div");
             rc.className = "card is-danger";
-            rc.innerHTML = '<div class="card-row"><span class="card-title" style="color:var(--danger)">独立复核发现</span></div>'
+            rc.innerHTML = '<div class="card-row"><span class="card-title" style="color:var(--danger)">独立复核发现</span><button class="btn btn-danger" type="button" data-action="rework-finding" style="height:26px;padding:0 10px">打回返工</button></div>'
               + t.reviewFindings.map((f) => '<div class="kv-item"><span class="badge is-danger">' + f.sev + '</span><div class="kv-item-main"><div class="kv-item-title mono">' + f.loc + '</div><div class="kv-item-sub">' + f.text + '</div></div></div>').join("");
             panel.appendChild(rc);
           }
@@ -2827,14 +2924,20 @@
           state.diffMode = el.dataset.mode;
           renderRightStage(false);
         } else if (act === "run-review") {
-          showToast("已启动多视角独立复核，无风险项");
+          showToast(state.reviewMode === "committee" ? "已启动多视角委员会复核，无风险项" : "已启动单端顾问复核，无风险项");
+        } else if (act === "rework-finding") {
+          showToast("已按复核意见打回原助手返工");
         }
       });
       stageBody.addEventListener("change", (ev) => {
-        const el = ev.target.closest('[data-action="diff-role"]');
+        const el = ev.target.closest("[data-action]");
         if (!el) return;
-        state.diffRole = el.value;
-        renderRightStage(false);
+        if (el.dataset.action === "diff-role") {
+          state.diffRole = el.value;
+          renderRightStage(false);
+        } else if (el.dataset.action === "review-mode") {
+          state.reviewMode = el.value;
+        }
       });
 
       /* Cross-Column Kanban FLIP Move */
@@ -3046,6 +3149,9 @@
       function closePopovers() {
         $("mention-pop").hidden = true;
         $("model-pop").hidden = true;
+        const tm = $("task-more-pop");
+        if (tm) tm.hidden = true;
+        $("task-more-btn")?.setAttribute("aria-expanded", "false");
       }
       $("mention-btn").addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -3132,6 +3238,45 @@
         return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 25 25" width="106" height="106" shape-rendering="crispEdges">' + rects + "</g></svg>";
       }
 
+      function allProjects() {
+        return Array.from(new Set(tasks.map((t) => t.project)));
+      }
+
+      function archiveTaskById(tid) {
+        const idx = tasks.findIndex((x) => x.id === tid);
+        if (idx < 0) return;
+        const [item] = tasks.splice(idx, 1);
+        archivedTasks.unshift({ id: item.id, project: item.project, title: item.title, doneAt: "刚刚归档" });
+        if (!tasks.length) {
+          tasks.push({
+            id: "t-empty-" + Date.now(), project: item.project, title: "新任务", stage: "align", stepIndex: 0, hasGoal: false,
+            badge: "对齐中", badgeTone: "is-brand", meta: "待开始", metaTone: "is-muted", avatars: ["G", "K"],
+            plan: [{ owner: "自动安排", scope: "输入目标后自动生成分工" }], messages: [], diffs: [],
+          });
+        }
+        if (state.activeTaskId === tid) state.activeTaskId = tasks[0].id;
+        syncOnlineCount(); renderRail(); renderChat(); renderRightStage(false);
+        if (state.layer2Open) renderSheet(false);
+        showToast("已归档「" + item.title + "」");
+      }
+
+      function rerunTaskById(tid) {
+        const orig = tasks.find((x) => x.id === tid);
+        if (!orig) return;
+        const id = "t-" + Date.now();
+        tasks.unshift({
+          id, project: orig.project, title: orig.title + "（重跑）", stage: "align", stepIndex: 0, hasGoal: true,
+          badge: "对齐中", badgeTone: "is-brand", meta: "待开始", metaTone: "is-muted", avatars: [...orig.avatars],
+          plan: [{ owner: "Gemini Web", scope: "复核上轮结论并优化" }, { owner: "Kimi Code", scope: "按新要求落盘验证" }],
+          messages: [{ role: "team", text: "已基于「" + orig.title + "」新建一轮任务，可直接确认开始。" }], diffs: [],
+        });
+        state.activeTaskId = id;
+        state.rightView = "result";
+        syncOnlineCount(); syncRightSeg(); renderRail(); renderChat(); renderRightStage(true);
+        if (state.layer2Open) closeLayer2();
+        showToast("已创建重跑任务");
+      }
+
       function renderSheet(animateEnter) {
         sheetBody.replaceChildren();
         const panel = document.createElement("div");
@@ -3142,7 +3287,7 @@
         if (state.sheetTab === "team") {
           const topBar = document.createElement("div");
           topBar.className = "card-row";
-          topBar.innerHTML = '<span class="crumb">已接入 ' + members.length + ' 位助手，支持随时开关与切换模型</span>'
+          topBar.innerHTML = '<span class="crumb">已接入 ' + members.length + ' 位助手，可调模型、执行方式与额度</span>'
             + '<div style="display:flex;gap:6px"><button class="btn btn-secondary" type="button" data-action="refresh-quota"><svg class="icon icon-sm"><use href="#ic-refresh"/></svg><span>刷新额度</span></button>'
             + '<button class="btn btn-ghost" type="button" data-action="open-onboard">重新引导</button></div>';
           panel.appendChild(topBar);
@@ -3153,8 +3298,11 @@
             const row = document.createElement("div");
             row.className = "kv-item";
             row.innerHTML = '<span class="dot ' + (m.enabled ? m.tone : "") + '"></span>'
-              + '<div class="kv-item-main"><div class="kv-item-title">' + m.name + ' <span class="crumb">· ' + m.kind + ' · 成功率 ' + m.rate + '</span></div>'
+              + '<div class="kv-item-main"><div class="kv-item-title">' + m.name + ' <span class="crumb">· 成功率 ' + m.rate + '</span></div>'
               + '<div class="kv-item-sub">' + (m.enabled ? m.model + " · " + m.state : "已停用") + '</div></div>'
+              + '<select class="chip-select" data-action="host-mode" data-member-id="' + m.id + '" aria-label="执行方式">'
+              + ["自动", "桌面", "命令行", "云端"].map((hm) => '<option value="' + hm + '"' + (m.hostMode === hm ? " selected" : "") + '>' + hm + '</option>').join("")
+              + '</select>'
               + (m.renewable ? '<button class="btn btn-ghost" type="button" data-action="renew-kimi" style="height:26px;padding:0 8px">续期</button>' : "")
               + '<div class="meter"><div class="meter-fill ' + m.tone + '" style="transform:scaleX(' + (m.quota / 100) + ')"></div></div>'
               + '<span class="crumb num" style="width:58px;text-align:right">剩余 ' + m.quota + '%</span>'
@@ -3162,6 +3310,97 @@
             list.appendChild(row);
           }
           panel.appendChild(list);
+
+          const bindFold = document.createElement("div");
+          bindFold.className = "fold-pill" + (state.bindingsOpen ? " is-open" : "");
+          bindFold.innerHTML = '<button class="fold-trigger" type="button" data-action="toggle-bindings"><span>各端当前绑定映射（' + members.length + ' 端）</span><svg class="icon icon-sm chev"><use href="#ic-chevron-right"/></svg></button>'
+            + '<div class="accordion' + (state.bindingsOpen ? "" : " is-closed") + '"><div class="accordion-inner"><div class="fold-body">'
+            + members.map((m) => '<div>' + m.name + ' — ' + m.binding + '</div>').join("")
+            + '</div></div></div>';
+          panel.appendChild(bindFold);
+        } else if (state.sheetTab === "cache") {
+          const top = document.createElement("div");
+          top.className = "card-row";
+          top.innerHTML = '<span class="card-title">用量与缓存账本</span>'
+            + '<div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">'
+            + ["24 小时", "7 天", "30 天"].map((w) => '<button class="chip" type="button" data-action="set-win" data-win="' + w + '" style="' + (state.analyticsWindow === w ? "background:var(--brand-tint);color:var(--brand)" : "") + '">' + w + '</button>').join("")
+            + '<button class="btn btn-secondary" type="button" data-action="toggle-baseline" style="height:26px;padding:0 9px">' + (state.baselineReset ? "恢复全量" : "重置基线") + '</button>'
+            + '<button class="btn btn-secondary" type="button" data-action="copy-report" style="height:26px;padding:0 9px">复制报告</button>'
+            + '</div>';
+          panel.appendChild(top);
+
+          const mgrid = document.createElement("div");
+          mgrid.className = "metrics-grid";
+          const factor = state.baselineReset ? 1 : (state.analyticsWindow === "24 小时" ? 1 : state.analyticsWindow === "7 天" ? 7 : 28);
+          mgrid.innerHTML = '<div class="metric-box glass-sheen"><span class="crumb">已完成</span><strong class="num">' + (2 * factor) + ' 项</strong></div>'
+            + '<div class="metric-box glass-sheen"><span class="crumb">一次通过率</span><strong class="num" style="color:var(--ok)">88%</strong></div>'
+            + '<div class="metric-box glass-sheen"><span class="crumb">缓存命中率</span><strong class="num" style="color:var(--brand)">72%</strong></div>'
+            + '<div class="metric-box glass-sheen"><span class="crumb">平均耗时</span><strong class="num">2.4 分</strong></div>';
+          panel.appendChild(mgrid);
+
+          const cacheCard = document.createElement("div");
+          cacheCard.className = "card";
+          cacheCard.innerHTML = '<div class="card-row"><span class="card-title">逐调用缓存明细</span><span class="badge is-ok num">覆盖 18 / 25 次</span></div>'
+            + '<div class="kv-list">'
+            + cacheLedger.map((c) => '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">' + c.name + '</div><div class="kv-item-sub">覆盖 ' + c.cover + '</div></div><span class="crumb">' + c.saved + '</span><span class="badge is-brand num">命中 ' + c.hit + '</span></div>').join("")
+            + '</div>';
+          panel.appendChild(cacheCard);
+
+          const bpCard = document.createElement("div");
+          bpCard.className = "card";
+          bpCard.innerHTML = '<div class="card-row"><span class="card-title">流程断点分析</span><span class="crumb">定位最容易卡住的环节</span></div>'
+            + '<div class="kv-list">'
+            + '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">改动超出约定范围</div><div class="kv-item-sub">近 7 天触发 2 次 · 已自动拦截保护</div></div><span class="badge is-warn">最常见</span></div>'
+            + '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">等待确认超时</div><div class="kv-item-sub">近 7 天触发 1 次 · 建议开启飞书推送</div></div><span class="badge is-muted">低频</span></div>'
+            + '</div>';
+          panel.appendChild(bpCard);
+        } else if (state.sheetTab === "tasks") {
+          const projCard = document.createElement("div");
+          projCard.className = "card";
+          const projs = allProjects();
+          projCard.innerHTML = '<div class="card-row"><span class="card-title">项目管理</span><button class="btn btn-secondary" type="button" data-action="open-new-proj" style="height:26px;padding:0 10px"><svg class="icon icon-sm"><use href="#ic-plus"/></svg><span>新建项目</span></button></div>'
+            + '<div class="kv-list">'
+            + projs.map((pr) => {
+              const cnt = tasks.filter((x) => x.project === pr).length;
+              return '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">' + escapeHtml(pr) + '</div><div class="kv-item-sub">' + cnt + ' 个活跃任务</div></div>'
+                + '<button class="btn btn-ghost" type="button" data-action="rename-proj" data-proj="' + escapeHtml(pr) + '" style="height:26px;padding:0 8px">重命名</button>'
+                + '<button class="btn btn-danger" type="button" data-action="delete-proj" data-proj="' + escapeHtml(pr) + '" style="height:26px;padding:0 8px">删除</button></div>';
+            }).join("")
+            + '</div>';
+          panel.appendChild(projCard);
+
+          const activeCard = document.createElement("div");
+          activeCard.className = "card";
+          activeCard.innerHTML = '<div class="card-row"><span class="card-title">活跃任务管理</span><span class="crumb num">' + tasks.length + ' 项</span></div>'
+            + '<div class="kv-list">'
+            + tasks.map((t) => '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">' + escapeHtml(t.title) + ' <span class="crumb">· ' + escapeHtml(t.project) + '</span></div><div class="kv-item-sub">' + t.badge + ' · ' + t.meta + '</div></div>'
+              + '<button class="btn btn-ghost" type="button" data-action="jump-task" data-tid="' + t.id + '" style="height:26px;padding:0 8px">进入</button>'
+              + '<button class="btn btn-ghost" type="button" data-action="rename-task" data-tid="' + t.id + '" style="height:26px;padding:0 8px">重命名</button>'
+              + '<button class="btn btn-ghost" type="button" data-action="rerun-task" data-tid="' + t.id + '" style="height:26px;padding:0 8px">再跑一次</button>'
+              + '<button class="btn btn-secondary" type="button" data-action="archive-task" data-tid="' + t.id + '" style="height:26px;padding:0 8px">归档</button></div>').join("")
+            + '</div>';
+          panel.appendChild(activeCard);
+
+          const arcCard = document.createElement("div");
+          arcCard.className = "card";
+          arcCard.innerHTML = '<div class="card-row"><span class="card-title">历史与归档</span><span class="crumb num">' + archivedTasks.length + ' 项</span></div>'
+            + '<div class="kv-list">'
+            + (archivedTasks.length
+              ? archivedTasks.map((a) => '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">' + escapeHtml(a.title) + '</div><div class="kv-item-sub">' + escapeHtml(a.project) + ' · ' + a.doneAt + '</div></div><button class="btn btn-secondary" type="button" data-action="restore-arc" data-arc-id="' + a.id + '">恢复</button></div>').join("")
+              : '<span class="crumb" style="padding:8px 0">暂无归档任务</span>')
+            + '</div>';
+          panel.appendChild(arcCard);
+
+          const appCard = document.createElement("div");
+          appCard.className = "card";
+          appCard.innerHTML = '<div class="card-row"><span class="card-title">审批记录</span><div style="display:flex;gap:4px;flex-wrap:wrap">'
+            + ["全部", "已批准", "已拒绝", "已过期", "已失效"].map((f) => '<button class="chip" type="button" data-action="set-apf" data-apf="' + f + '" style="' + (state.approvalFilter === f ? "background:var(--brand-tint);color:var(--brand)" : "") + '">' + f + '</button>').join("")
+            + '</div></div>'
+            + '<div class="kv-list">'
+            + approvalHistory.filter((x) => state.approvalFilter === "全部" || x.status === state.approvalFilter)
+              .map((x) => '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">' + x.title + '</div><div class="kv-item-sub">' + x.time + '</div></div><span class="badge ' + x.tone + '">' + x.status + '</span></div>').join("")
+            + '</div>';
+          panel.appendChild(appCard);
         } else if (state.sheetTab === "connect") {
           const lanCard = document.createElement("div");
           lanCard.className = "card";
@@ -3169,7 +3408,11 @@
             + '<div class="accordion' + (state.lanEnabled ? "" : " is-closed") + '" id="lan-qr-acc"><div class="accordion-inner"><div class="qr-grid">'
             + '<div class="qr-frame">' + renderDemoQrSvg() + '</div>'
             + '<div style="display:flex;flex-direction:column;gap:10px;flex:1;min-width:190px">'
-            + '<div class="card-row"><span class="mono" id="lan-url-val" style="font-size:13px">http://192.168.1.23:8766/</span><button class="btn btn-secondary" data-action="copy-lan" type="button"><svg class="icon icon-sm"><use href="#ic-copy"/></svg><span>复制</span></button></div>'
+            + '<div class="card-row"><span class="crumb">网卡地址</span><select class="chip-select" data-action="lan-nic" aria-label="局域网网卡地址">'
+            + '<option value="http://192.168.1.23:8766/"' + (state.lanNic.includes("192.168") ? " selected" : "") + '>WLAN · 192.168.1.23</option>'
+            + '<option value="http://127.0.0.1:8766/"' + (state.lanNic.includes("127.0.0.1") ? " selected" : "") + '>仅本机 · 127.0.0.1</option>'
+            + '</select></div>'
+            + '<div class="card-row"><span class="mono" id="lan-url-val" style="font-size:13px">' + state.lanNic + '</span><button class="btn btn-secondary" data-action="copy-lan" type="button"><svg class="icon icon-sm"><use href="#ic-copy"/></svg><span>复制</span></button></div>'
             + '<div class="card-row"><span class="pin-code mono" id="demo-pin">' + state.pin + '</span><button class="btn btn-secondary" data-action="gen-pin" type="button">换一个</button></div>'
             + '<div class="card-row"><span class="crumb" id="phone-count-txt">已连 ' + state.connectedPhones + ' 台手机</span><button class="btn btn-danger" data-action="kick-phones" type="button"' + (state.connectedPhones ? "" : " disabled") + '>全部断开</button></div>'
             + '</div></div></div></div>';
@@ -3177,8 +3420,13 @@
 
           const fsCard = document.createElement("div");
           fsCard.className = "card";
+          const fsItems = [
+            ["approve", "待批准"], ["ready", "待拍板"], ["blocked", "需处理"], ["failed", "失败"], ["done", "已完成"],
+          ];
           fsCard.innerHTML = '<div class="card-row"><span class="card-title">飞书通知</span><div style="display:flex;align-items:center;gap:8px"><span class="badge ' + (state.feishuEnabled ? "is-ok" : "is-muted") + '" id="fs-badge">' + (state.feishuEnabled ? "已连接" : "已关闭") + '</span><button class="switch" data-action="toggle-feishu" type="button" role="switch" aria-checked="' + state.feishuEnabled + '"></button></div></div>'
-            + '<div class="card-row"><span class="crumb">推送时机：待批准 · 待拍板 · 需处理 · 失败 · 已完成</span></div>';
+            + '<div style="display:flex;gap:6px;flex-wrap:wrap">'
+            + fsItems.map(([k, lbl]) => '<button class="chip" type="button" data-action="toggle-fs-node" data-node="' + k + '" style="' + (state.feishuNodes[k] ? "background:var(--brand-tint);color:var(--brand)" : "") + '">' + (state.feishuNodes[k] ? "✓ " : "") + lbl + '</button>').join("")
+            + '</div>';
           panel.appendChild(fsCard);
 
           const nCard = document.createElement("div");
@@ -3186,48 +3434,24 @@
           nCard.innerHTML = '<div class="card-row"><span class="card-title">本机桌面弹窗提醒</span><button class="switch" data-action="toggle-dnotify" type="button" role="switch" aria-checked="' + state.desktopNotify + '"></button></div>'
             + '<div class="card-row"><span class="card-title">完成与提醒提示音</span><button class="switch" data-action="toggle-sound" type="button" role="switch" aria-checked="' + state.soundNotify + '"></button></div>';
           panel.appendChild(nCard);
-        } else if (state.sheetTab === "analytics") {
-          const top = document.createElement("div");
-          top.className = "card-row";
-          top.innerHTML = '<span class="card-title">用量与效率</span><div style="display:flex;gap:4px">'
-            + ["24 小时", "7 天", "30 天"].map((w) => '<button class="chip" type="button" data-action="set-win" data-win="' + w + '" style="' + (state.analyticsWindow === w ? "background:var(--brand-tint);color:var(--brand)" : "") + '">' + w + '</button>').join("")
-            + '</div>';
-          panel.appendChild(top);
-
-          const mgrid = document.createElement("div");
-          mgrid.className = "metrics-grid";
-          const factor = state.analyticsWindow === "24 小时" ? 1 : state.analyticsWindow === "7 天" ? 7 : 28;
-          mgrid.innerHTML = '<div class="metric-box glass-sheen"><span class="crumb">已完成</span><strong class="num">' + (2 * factor) + ' 项</strong></div>'
-            + '<div class="metric-box glass-sheen"><span class="crumb">一次通过率</span><strong class="num" style="color:var(--ok)">88%</strong></div>'
-            + '<div class="metric-box glass-sheen"><span class="crumb">节省重复用量</span><strong class="num" style="color:var(--brand)">72%</strong></div>'
-            + '<div class="metric-box glass-sheen"><span class="crumb">平均耗时</span><strong class="num">2.4 分</strong></div>';
-          panel.appendChild(mgrid);
-
-          const appCard = document.createElement("div");
-          appCard.className = "card";
-          appCard.innerHTML = '<div class="card-row"><span class="card-title">确认记录</span><div style="display:flex;gap:4px">'
-            + ["全部", "已通过", "已退回"].map((f) => '<button class="chip" type="button" data-action="set-apf" data-apf="' + f + '" style="' + (state.approvalFilter === f ? "background:var(--brand-tint);color:var(--brand)" : "") + '">' + f + '</button>').join("")
-            + '</div></div>'
-            + '<div class="kv-list">'
-            + approvalHistory.filter((x) => state.approvalFilter === "全部" || x.status === state.approvalFilter)
-              .map((x) => '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">' + x.title + '</div><div class="kv-item-sub">' + x.time + '</div></div><span class="badge ' + x.tone + '">' + x.status + '</span></div>').join("")
-            + '</div>';
-          panel.appendChild(appCard);
-
-          const arcCard = document.createElement("div");
-          arcCard.className = "card";
-          arcCard.innerHTML = '<div class="card-row"><span class="card-title">已归档任务</span><span class="crumb num">' + archivedTasks.length + ' 项</span></div>'
-            + '<div class="kv-list">'
-            + (archivedTasks.length
-              ? archivedTasks.map((a) => '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">' + a.title + '</div><div class="kv-item-sub">' + a.project + ' · ' + a.doneAt + '</div></div><button class="btn btn-secondary" type="button" data-action="restore-arc" data-arc-id="' + a.id + '">恢复</button></div>').join("")
-              : '<span class="crumb" style="padding:8px 0">暂无归档任务</span>')
-            + '</div>';
-          panel.appendChild(arcCard);
         } else {
           const sysCard = document.createElement("div");
           sysCard.className = "card";
-          sysCard.innerHTML = '<div class="card-row"><div><div class="card-title">Team Up v0.8.5</div><div class="crumb">本机服务运行正常 · 已准备安全回退备份</div></div><button class="btn btn-secondary" type="button" data-action="safe-reload"><svg class="icon icon-sm"><use href="#ic-refresh"/></svg><span>重启生效</span></button></div>';
+          sysCard.innerHTML = '<div class="card-row"><div><div class="card-title">Team Up v0.8.5</div><div class="crumb">本机服务运行正常 · 已准备安全回退备份</div></div>'
+            + '<div style="display:flex;gap:6px"><button class="btn btn-ghost" type="button" data-action="ops-check">自检</button>'
+            + '<button class="btn btn-secondary" type="button" data-action="safe-reload"><svg class="icon icon-sm"><use href="#ic-refresh"/></svg><span>重启生效</span></button></div></div>';
           panel.appendChild(sysCard);
+
+          const ctrlCard = document.createElement("div");
+          ctrlCard.className = "card";
+          ctrlCard.innerHTML = '<div class="card-row"><span class="card-title">主控与会话换绑</span><span class="crumb">需桌面确认窗批准</span></div>'
+            + '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">当前总负责主控</div><div class="kv-item-sub">当前由 ' + state.leadController + ' 统筹任务</div></div>'
+            + '<select class="chip-select" id="sys-lead-sel"><option value="Antigravity"' + (state.leadController === "Antigravity" ? " selected" : "") + '>Antigravity</option><option value="Codex"' + (state.leadController === "Codex" ? " selected" : "") + '>Codex</option></select>'
+            + '<button class="btn btn-secondary" type="button" data-action="switch-lead" style="height:28px">申请切换</button></div>'
+            + '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">成员会话换绑</div><div class="kv-item-sub">更换桌面或云端成员绑定的会话</div></div>'
+            + '<select class="chip-select" id="sys-rebind-role">' + members.map((m) => '<option value="' + m.name + '">' + m.name + '</option>').join("") + '</select>'
+            + '<button class="btn btn-secondary" type="button" data-action="rebind-role" style="height:28px">申请换绑</button></div>';
+          panel.appendChild(ctrlCard);
 
           const prefCard = document.createElement("div");
           prefCard.className = "card";
@@ -3245,6 +3469,20 @@
         sheetBody.appendChild(panel);
       }
 
+      sheetBody.addEventListener("change", (ev) => {
+        const el = ev.target.closest("[data-action]");
+        if (!el) return;
+        if (el.dataset.action === "host-mode") {
+          const m = members.find((x) => x.id === el.dataset.memberId);
+          if (m) { m.hostMode = el.value; showToast(m.name + " 执行方式已切为「" + m.hostMode + "」"); }
+        } else if (el.dataset.action === "lan-nic") {
+          state.lanNic = el.value;
+          const u = $("lan-url-val");
+          if (u) u.textContent = state.lanNic;
+          showToast("已切换局域网地址");
+        }
+      });
+
       sheetBody.addEventListener("click", (ev) => {
         const el = ev.target.closest("[data-action]");
         if (!el || el.disabled) return;
@@ -3261,6 +3499,11 @@
             row.querySelector(".kv-item-sub").textContent = m.enabled ? m.model + " · " + m.state : "已停用";
           }
           syncOnlineCount();
+        } else if (act === "toggle-bindings") {
+          state.bindingsOpen = !state.bindingsOpen;
+          const pill = el.closest(".fold-pill");
+          pill?.classList.toggle("is-open", state.bindingsOpen);
+          pill?.querySelector(".accordion")?.classList.toggle("is-closed", !state.bindingsOpen);
         } else if (act === "refresh-quota") {
           const ic = el.querySelector("svg");
           if (ic) { ic.classList.remove("is-spin-once"); requestAnimationFrame(() => ic.classList.add("is-spin-once")); }
@@ -3269,6 +3512,39 @@
           showToast("Kimi 登录凭证已续期");
         } else if (act === "open-onboard") {
           closeLayer2(); openLayer0();
+        } else if (act === "toggle-baseline") {
+          state.baselineReset = !state.baselineReset;
+          renderSheet(false);
+          showToast(state.baselineReset ? "已重置统计基线" : "已恢复全量统计");
+        } else if (act === "copy-report") {
+          showToast("用量与缓存报告已复制");
+        } else if (act === "open-new-proj") {
+          closeLayer2(); openProjectModal();
+        } else if (act === "rename-proj") {
+          openRenameModal("project", el.dataset.proj, el.dataset.proj);
+        } else if (act === "delete-proj") {
+          const pr = el.dataset.proj;
+          armTwoStepConfirm(el, "删除", "确认删除？", () => {
+            for (let i = tasks.length - 1; i >= 0; i--) {
+              if (tasks[i].project === pr) tasks.splice(i, 1);
+            }
+            if (!tasks.length) {
+              tasks.push({ id: "t-def", project: "默认项目", title: "新任务", stage: "align", stepIndex: 0, hasGoal: false, badge: "对齐中", badgeTone: "is-brand", meta: "待开始", metaTone: "is-muted", avatars: ["G"], plan: [], messages: [], diffs: [] });
+            }
+            state.activeTaskId = tasks[0].id;
+            syncOnlineCount(); renderRail(); renderChat(); renderRightStage(false); renderSheet(false);
+            showToast("已删除项目「" + pr + "」");
+          });
+        } else if (act === "jump-task") {
+          state.activeTaskId = el.dataset.tid;
+          closeLayer2(); renderRail(); renderChat(); renderRightStage(true);
+        } else if (act === "rename-task") {
+          const t = tasks.find((x) => x.id === el.dataset.tid);
+          if (t) openRenameModal("task", t.id, t.title);
+        } else if (act === "rerun-task") {
+          rerunTaskById(el.dataset.tid);
+        } else if (act === "archive-task") {
+          archiveTaskById(el.dataset.tid);
         } else if (act === "toggle-lan") {
           state.lanEnabled = !state.lanEnabled;
           el.setAttribute("aria-checked", String(state.lanEnabled));
@@ -3278,6 +3554,10 @@
           el.setAttribute("aria-checked", String(state.feishuEnabled));
           const b = $("fs-badge");
           if (b) { b.className = "badge " + (state.feishuEnabled ? "is-ok" : "is-muted"); b.textContent = state.feishuEnabled ? "已连接" : "已关闭"; }
+        } else if (act === "toggle-fs-node") {
+          const k = el.dataset.node;
+          state.feishuNodes[k] = !state.feishuNodes[k];
+          renderSheet(false);
         } else if (act === "toggle-dnotify") {
           state.desktopNotify = !state.desktopNotify;
           el.setAttribute("aria-checked", String(state.desktopNotify));
@@ -3285,7 +3565,7 @@
           state.soundNotify = !state.soundNotify;
           el.setAttribute("aria-checked", String(state.soundNotify));
         } else if (act === "copy-lan") {
-          const url = $("lan-url-val")?.textContent || "http://192.168.1.23:8766/";
+          const url = $("lan-url-val")?.textContent || state.lanNic;
           const done = () => {
             const orig = el.innerHTML;
             el.innerHTML = inlineCheckSvg(true) + "<span>已复制</span>";
@@ -3323,6 +3603,16 @@
             syncOnlineCount(); renderRail(); renderSheet(false);
             showToast("已恢复到任务列表");
           }
+        } else if (act === "ops-check") {
+          showToast("自检通过：服务、网络与飞书连接均正常");
+        } else if (act === "switch-lead") {
+          const sel = $("sys-lead-sel");
+          if (sel) state.leadController = sel.value;
+          renderSheet(false);
+          showToast("已发起切换主控为 " + state.leadController + "（请在确认窗批准）");
+        } else if (act === "rebind-role") {
+          const sel = $("sys-rebind-role");
+          showToast("已发起 " + (sel ? sel.value : "") + " 会话换绑请求");
         } else if (act === "safe-reload") {
           const ic = el.querySelector("svg");
           if (ic) { ic.classList.remove("is-spin-once"); requestAnimationFrame(() => ic.classList.add("is-spin-once")); }
@@ -3336,6 +3626,98 @@
           const pill = el.closest(".fold-pill");
           pill?.classList.toggle("is-open", state.diagOpen);
           pill?.querySelector(".accordion")?.classList.toggle("is-closed", !state.diagOpen);
+        }
+      });
+
+      /* Rename Modal & Scheme Compare / Bakeoff Modal & Header Task Ops */
+      function openRenameModal(kind, id, currentName) {
+        state.renameTarget = { kind, id };
+        state.renameModalOpen = true;
+        $("rename-modal-title").textContent = kind === "project" ? "重命名项目" : "重命名任务";
+        $("rename-input").value = currentName || "";
+        stageRoot.classList.add("has-modal");
+        $("rename-modal").classList.add("is-open");
+        $("rename-input").focus();
+      }
+      function closeRenameModal() {
+        state.renameModalOpen = false;
+        $("rename-modal").classList.remove("is-open");
+        if (!state.projectModalOpen && !state.blueprintModalOpen) stageRoot.classList.remove("has-modal");
+      }
+      $("head-rename-btn").addEventListener("click", () => { const t = activeTask(); openRenameModal("task", t.id, t.title); });
+      $("rename-cancel-btn").addEventListener("click", closeRenameModal);
+      $("rename-save-btn").addEventListener("click", () => {
+        const val = $("rename-input").value.trim();
+        if (!val) { shakeElement($("rename-input")); return; }
+        const tgt = state.renameTarget;
+        if (tgt && tgt.kind === "task") {
+          const t = tasks.find((x) => x.id === tgt.id);
+          if (t) t.title = val;
+        } else if (tgt && tgt.kind === "project") {
+          for (const t of tasks) if (t.project === tgt.id) t.project = val;
+          for (const a of archivedTasks) if (a.project === tgt.id) a.project = val;
+        }
+        closeRenameModal();
+        renderRail(); renderChat();
+        if (state.layer2Open) renderSheet(false);
+        showToast("已更新名称");
+      });
+
+      function openBlueprintModal(mode) {
+        const t = activeTask();
+        state.blueprintModalOpen = true;
+        $("blueprint-modal-title").textContent = mode === "bakeoff" ? "多端比稿汇总" : "方案对比与分工调整";
+        const body = $("blueprint-modal-body");
+        if (mode === "bakeoff") {
+          body.innerHTML = '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">方案 A · Gemini Web</div><div class="kv-item-sub">Apple Stack-Glass 磨砂玻璃 + 保留极光底，零功能删减</div></div><span class="badge is-ok">推荐</span></div>'
+            + '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">方案 B · Kimi Code</div><div class="kv-item-sub">纯平轻灰卡片风格，切换速度最快但层次感偏弱</div></div><span class="badge is-muted">备选</span></div>';
+        } else {
+          const list = (t.cards && t.cards.length ? t.cards.map((c) => ({ owner: c.owner, scope: c.role + "（" + c.file + "）" })) : (t.plan || []));
+          body.innerHTML = (list.length ? list : [{ owner: "自动统筹", scope: "输入需求后自动拆解并分配给空闲助手" }])
+            .map((p) => '<div class="kv-item"><div class="kv-item-main"><div class="kv-item-title">' + escapeHtml(p.owner) + '</div><div class="kv-item-sub">' + escapeHtml(p.scope) + '</div></div><span class="badge is-brand">已分配</span></div>').join("");
+        }
+        stageRoot.classList.add("has-modal");
+        $("blueprint-modal").classList.add("is-open");
+      }
+      function closeBlueprintModal() {
+        state.blueprintModalOpen = false;
+        $("blueprint-modal").classList.remove("is-open");
+        if (!state.projectModalOpen && !state.renameModalOpen) stageRoot.classList.remove("has-modal");
+      }
+      $("compare-btn").addEventListener("click", () => openBlueprintModal("compare"));
+      $("blueprint-close-btn").addEventListener("click", closeBlueprintModal);
+      $("blueprint-apply-btn").addEventListener("click", () => { closeBlueprintModal(); showToast("已同步最新分工方案"); });
+
+      $("task-more-btn").addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const pop = $("task-more-pop");
+        const wasHidden = pop.hidden;
+        closePopovers();
+        if (!wasHidden) return;
+        pop.hidden = false;
+        $("task-more-btn").setAttribute("aria-expanded", "true");
+      });
+      $("task-more-pop").addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const btn = ev.target.closest("[data-task-op]");
+        if (!btn) return;
+        const op = btn.dataset.taskOp;
+        const t = activeTask();
+        closePopovers();
+        if (op === "rename") openRenameModal("task", t.id, t.title);
+        else if (op === "rerun") rerunTaskById(t.id);
+        else if (op === "bakeoff") openBlueprintModal("bakeoff");
+        else if (op === "reaccept") {
+          t.stage = "review"; t.stepIndex = 2; t.badge = "待拍板"; t.badgeTone = "is-warn"; t.meta = "待拍板"; t.metaTone = "is-warn";
+          t.decisionTitle = "已重新发起终验，确认采用本次改动？";
+          t.review = t.review || { notes: [{ title: "重新发起终验核对完成", detail: "请确认最新改动后合并。" }] };
+          state.rightView = "result"; syncRightSeg(); syncOnlineCount(); renderRail(); renderChat(); renderRightStage(true);
+          showToast("已重新发起终验");
+        } else if (op === "archive") archiveTaskById(t.id);
+        else if (op === "cancel") {
+          t.paused = true; t.badge = "已终止"; t.badgeTone = "is-muted"; t.meta = "已终止"; t.metaTone = "is-muted";
+          renderRail(); syncPulseStrip(t); renderRightStage(false);
+          showToast("已终止当前任务");
         }
       });
 
@@ -3433,7 +3815,7 @@
         stageRoot.classList.toggle("is-right-full", state.rightFull);
         requestAnimationFrame(() => positionSegThumb("right-seg", "right-seg-thumb"));
       });
-      $("cache-ring-btn").addEventListener("click", () => openLayer2("analytics"));
+      $("cache-ring-btn").addEventListener("click", () => openLayer2("cache"));
 
       function syncSheetSeg() {
         for (const btn of $("sheet-seg").querySelectorAll(".seg-btn")) {
@@ -3577,14 +3959,16 @@
 
       $("search-input").addEventListener("input", (ev) => { state.search = ev.target.value; renderRail(); });
       $("open-layer2-btn").addEventListener("click", () => openLayer2("team"));
-      $("open-archive-btn").addEventListener("click", () => openLayer2("analytics"));
+      $("open-tasks-mgr-btn").addEventListener("click", () => openLayer2("tasks"));
       $("close-layer2-btn").addEventListener("click", closeLayer2);
       $("sheet-backdrop").addEventListener("click", closeLayer2);
 
       window.addEventListener("keydown", (ev) => {
         if (ev.key === "Escape") {
           closePopovers();
-          if (state.projectModalOpen) closeProjectModal();
+          if (state.renameModalOpen) closeRenameModal();
+          else if (state.blueprintModalOpen) closeBlueprintModal();
+          else if (state.projectModalOpen) closeProjectModal();
           else if (state.layer0Open) closeLayer0();
           else if (state.layer2Open) closeLayer2();
           else if (state.mobileRailOpen) closeMobileRail();
