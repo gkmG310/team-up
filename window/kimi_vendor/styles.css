@@ -4348,10 +4348,25 @@ html[data-theme="dark"] .v5-sheet-body {
 #v5-layer2-sheet #approvals-drawer-close,
 #v5-layer2-sheet #archive-drawer-close { display: none !important; }
 #v5-slot-lan #ops-lan-access-box { margin: 0; background: transparent; border: 0; padding: 0; box-shadow: none; }
-.v5-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.v5-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; min-width: 0; }
 .v5-card-title { font-size: 14px; font-weight: 600; color: var(--ink); margin: 0; }
-.v5-tasks-list { display: grid; gap: 6px; }
+.v5-card-count { display: inline-flex; align-items: center; justify-content: center; min-width: 22px; height: 22px; padding: 0 7px; border-radius: 999px; background: var(--surface-subtle, rgba(100, 116, 139, 0.10)); font-size: 11px; font-weight: 600; color: var(--ink-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
+.v5-tasks-list { display: grid; gap: 6px; min-width: 0; }
 .v5-task-main { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; flex: 1 1 auto; min-width: 0; border: 0; background: transparent; text-align: left; cursor: pointer; padding: 2px 0; color: var(--ink); }
+#v5-tasks-active-card .v5-task-row,
+#v5-archived-projects-card .v5-task-row { min-width: 0; }
+#v5-tasks-active-card .v5-task-main,
+#v5-archived-projects-card .v5-task-main { max-width: 100%; }
+#v5-tasks-active-card .v5-task-main strong,
+#v5-archived-projects-card .v5-task-main strong,
+#v5-tasks-active-card .v5-task-main .chat-msg-meta,
+#v5-archived-projects-card .v5-task-main .chat-msg-meta { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#v5-archived-projects-card .v5-task-main { cursor: default; }
+#v5-archived-projects-card .v5-card-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#v5-tasks-active-card .drawer-row-controls,
+#v5-archived-projects-card .drawer-row-controls { flex-wrap: nowrap; }
+#v5-tasks-active-card .drawer-row-controls .button,
+#v5-archived-projects-card .drawer-row-controls .button { flex: none; white-space: nowrap; }
 .v5-switch { position: relative; width: 38px; height: 22px; flex: none; padding: 0; border: 0; border-radius: 999px; background: var(--line-strong, #c6d1dc); cursor: pointer; transition: background-color 180ms ease-out; }
 .v5-switch-knob { position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #ffffff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2); transform: translate3d(0, 0, 0); transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1); }
 .v5-switch[aria-checked="true"] { background: var(--accent); }

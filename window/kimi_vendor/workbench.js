@@ -577,7 +577,7 @@
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
   const projects = [
-    { id: "proj-default", name: "当前工作区", workspacePath: "", repoBranch: "", createdAt: "", collapsed: true, folderDeleted: false, showAllTasks: false, tasks: [] },
+    { id: "proj-default", name: "当前工作区", workspacePath: "", repoBranch: "", createdAt: "", collapsed: true, folderDeleted: false, archived: false, showAllTasks: false, tasks: [] },
   ];
   let activeProjectId = "proj-default";
   let activeTaskId = "live-task";
@@ -1918,7 +1918,9 @@
   }
 
   function findActiveProject() {
-    return projects.find((p) => p.id === activeProjectId) || projects[0];
+    return projects.find((p) => p.id === activeProjectId)
+      || projects.find((p) => !p.folderDeleted && !p.archived)
+      || projects[0];
   }
 
   function findActiveTask() {
@@ -1976,7 +1978,9 @@
   }
 
   function isReadOnlyTask(task = findActiveTask()) {
-    return Boolean(task?.archived || task?.originDeployment);
+    const proj = (task && projects.find((p) => p.tasks?.includes(task)))
+      || (task?.projectId ? projects.find((p) => p.id === task.projectId) : null);
+    return Boolean(task?.archived || task?.originDeployment || proj?.archived === true);
   }
 
   function isPrimaryLiveSnapshotTask(task = findActiveTask()) {
@@ -4157,7 +4161,7 @@
     });
     menu.append(archBtn);
 
-    const otherProjects = task.originDeployment ? [] : projects.filter((p) => !p.folderDeleted && p.id !== proj.id);
+    const otherProjects = task.originDeployment ? [] : projects.filter((p) => !p.folderDeleted && !p.archived && p.id !== proj.id);
     if (otherProjects.length) {
       menu.append(node("div", "移动到项目", "task-ctx-section"));
       for (const dest of otherProjects) {
@@ -4278,23 +4282,132 @@
     return latest;
   }
 
+  const activeProjectArchiveActions = new Set();
+  let projectManageSeq = 0;
+
+  function findNextVisibleProject() {
+    return (projects || [])
+      .filter((p) => p && !p.folderDeleted && !p.archived)
+      .sort((a, b) => projectActivityTs(b) - projectActivityTs(a))[0] || null;
+  }
+
+  function resetToEmptyProjectState(nextProj) {
+    saveActiveTaskEphemeralState();
+    activeProjectId = nextProj?.id || "";
+    activeTaskId = "";
+    focusedRole = "";
+    clearDiff();
+    restoreActiveTaskEphemeralState("");
+    syncComposerModeForTask(null);
+    renderReviewResults();
+  }
+
+  function projectActionErrorCode(res) {
+    return String(res?.data?.code || res?.data?.error_code || "");
+  }
+
   async function deleteProjectFolder(proj) {
-    if (!proj || proj.folderDeleted) return;
+    if (!proj || proj.folderDeleted || activeProjectArchiveActions.has(proj.id)) return;
     if (window.confirm?.(`删除文件夹「${proj.name || proj.id}」？其历史会话将移至外层列表保留，不会删除本地目录。`) !== true) {
       return;
     }
-    const res = await apiJson("/api/projects/delete", {
-      method: "POST",
-      body: { project_id: proj.id },
-    });
+    projectManageSeq += 1;
+    activeProjectArchiveActions.add(proj.id);
+    renderV5ArchivedProjectsList();
+    let res;
+    try {
+      res = await apiJson("/api/projects/delete", {
+        method: "POST",
+        body: { project_id: proj.id },
+      });
+    } finally {
+      activeProjectArchiveActions.delete(proj.id);
+    }
+    renderV5ArchivedProjectsList();
     if ((res.ok && res.data?.ok !== false) || res.unavailable) {
       proj.folderDeleted = true;
+      proj.archived = false;
       proj.collapsed = true;
       renderSidebarTree();
+      renderV5TasksActiveList();
+      renderV5ArchivedProjectsList();
       if (activeView === "task") renderActiveWorkspace();
       showToast("已删除文件夹，历史会话保留在外层列表", "ok");
+    } else if (projectActionErrorCode(res) === "project_has_active_tasks") {
+      showToast("该项目仍有进行中任务，暂不可删除", "warn");
     } else {
       showToast("删除文件夹失败", "warn");
+    }
+  }
+
+  async function archiveProjectFolder(proj) {
+    if (!proj || proj.folderDeleted || proj.archived || activeProjectArchiveActions.has(proj.id)) return;
+    projectManageSeq += 1;
+    activeProjectArchiveActions.add(proj.id);
+    let res;
+    try {
+      res = await apiJson("/api/projects/archive", {
+        method: "POST",
+        body: { project_id: proj.id },
+      });
+    } finally {
+      activeProjectArchiveActions.delete(proj.id);
+    }
+    if (res.ok && res.data?.ok !== false) {
+      const wasActive = activeProjectId === proj.id;
+      proj.archived = true;
+      proj.collapsed = true;
+      if (wasActive) {
+        const nextProj = findNextVisibleProject();
+        const nextTask = nextProj ? ((nextProj.tasks || [])
+          .filter((t) => !t.archived)
+          .sort((a, b) => taskActivityTs(b) - taskActivityTs(a))[0] || (nextProj.tasks || [])[0] || null) : null;
+        if (nextTask && activeView === "task") {
+          selectTask(nextProj.id, nextTask.id);
+        } else if (nextTask) {
+          activeProjectId = nextProj.id;
+          activeTaskId = nextTask.id;
+        } else {
+          resetToEmptyProjectState(nextProj || null);
+        }
+      }
+      renderSidebarTree();
+      renderV5TasksActiveList();
+      renderV5ArchivedProjectsList();
+      syncV5RailCounts();
+      if (wasActive) renderActiveWorkspace();
+      showToast("已归档文件夹，可在「任务管理」中恢复", "ok");
+    } else if (projectActionErrorCode(res) === "project_has_active_tasks") {
+      showToast("该项目仍有进行中任务，暂不可归档", "warn");
+    } else {
+      showToast("归档文件夹失败", "warn");
+    }
+  }
+
+  async function unarchiveProjectFolder(proj) {
+    if (!proj || proj.folderDeleted || !proj.archived || activeProjectArchiveActions.has(proj.id)) return;
+    projectManageSeq += 1;
+    activeProjectArchiveActions.add(proj.id);
+    renderV5ArchivedProjectsList();
+    let res;
+    try {
+      res = await apiJson("/api/projects/unarchive", {
+        method: "POST",
+        body: { project_id: proj.id },
+      });
+    } finally {
+      activeProjectArchiveActions.delete(proj.id);
+    }
+    renderV5ArchivedProjectsList();
+    if (res.ok && res.data?.ok !== false) {
+      proj.archived = false;
+      renderSidebarTree();
+      renderV5TasksActiveList();
+      renderV5ArchivedProjectsList();
+      syncV5RailCounts();
+      showToast("已恢复项目文件夹", "ok");
+    } else {
+      showToast("恢复项目文件夹失败", "warn");
     }
   }
 
@@ -4312,20 +4425,30 @@
     });
     menu.append(renameBtn);
 
-    menu.append(node("div", "", "task-ctx-section"));
-    const delBtn = node("button", "删除文件夹", "task-ctx-item is-danger");
-    delBtn.type = "button";
-    delBtn.addEventListener("click", () => {
-      closeTaskContextMenu();
-      void deleteProjectFolder(proj);
-    });
-    menu.append(delBtn);
+    if (proj.id !== "proj-default") {
+      const archiveBtn = node("button", "归档文件夹", "task-ctx-item");
+      archiveBtn.type = "button";
+      archiveBtn.addEventListener("click", () => {
+        closeTaskContextMenu();
+        void archiveProjectFolder(proj);
+      });
+      menu.append(archiveBtn);
+
+      menu.append(node("div", "", "task-ctx-section"));
+      const delBtn = node("button", "删除文件夹", "task-ctx-item is-danger");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", () => {
+        closeTaskContextMenu();
+        void deleteProjectFolder(proj);
+      });
+      menu.append(delBtn);
+    }
 
     const hostRoot = document.querySelector(".workbench-v3") || document.body;
     hostRoot.append(menu);
     const maxW = typeof window.innerWidth === "number" ? window.innerWidth : 1280;
     const maxH = typeof window.innerHeight === "number" ? window.innerHeight : 800;
-    const estH = Math.min(200, menu.offsetHeight || 96);
+    const estH = Math.min(200, menu.offsetHeight || 136);
     const x = Math.max(8, Math.min(Number(clientX) || 24, maxW - 210));
     const y = Math.max(8, Math.min(Number(clientY) || 24, maxH - estH - 8));
     menu.style.left = x + "px";
@@ -4355,7 +4478,7 @@
       return hay.includes(q);
     };
     const visibleProjects = projects
-      .filter((p) => !p.folderDeleted)
+      .filter((p) => !p.folderDeleted && !p.archived)
       .sort((a, b) => projectActivityTs(b) - projectActivityTs(a));
     for (const proj of visibleProjects) {
       const projHit = projectMatchesQuery(proj);
@@ -4447,7 +4570,7 @@
 
     const ungroupedEntries = [];
     for (const proj of projects) {
-      if (!proj.folderDeleted) continue;
+      if (!proj.folderDeleted || proj.archived) continue;
       for (const task of proj.tasks) {
         if (task.archived) continue;
         if (q && !taskMatchesQuery(proj, task)) continue;
@@ -4471,6 +4594,7 @@
     projectTree.replaceChildren(...nodes);
     positionV5RailActivePill();
     renderArchiveDrawer();
+    renderV5ArchivedProjectsList();
     if (v5Layer2Open && v5Layer2Tab === "tasks") renderV5TasksActiveList();
     syncV5RailCounts();
   }
@@ -4478,7 +4602,7 @@
   const activeArchiveActions = new Set();
 
   function renderArchiveDrawer() {
-    const listed = projects.flatMap((project) => project.tasks.filter((task) => task.archived)
+    const listed = projects.filter((project) => !project.folderDeleted).flatMap((project) => project.tasks.filter((task) => task.archived)
       .map((task) => ({ project, task })));
     if (sidebarArchiveCount) sidebarArchiveCount.textContent = String(listed.length);
     if (!archiveDrawerBody || (activeDrawer !== "archive" && !(v5Layer2Open && v5Layer2Tab === "tasks"))) return;
@@ -4494,7 +4618,9 @@
       for (const [action, text] of [["unarchive", "取消归档"], ["delete", "删除"]]) {
         const button = node("button", text, "button button-secondary");
         button.type = "button";
-        button.disabled = activeArchiveActions.has(task.id) || (action === "delete" && isProtectedActiveLiveTask(task));
+        button.disabled = activeArchiveActions.has(task.id) || (action === "delete" && isProtectedActiveLiveTask(task))
+          || (action === "unarchive" && Boolean(project.archived));
+        if (action === "unarchive" && project.archived) button.title = "所属项目已归档，请先恢复该项目";
         button.setAttribute("aria-label", text + "：" + displayTaskTitle(task));
         button.addEventListener("click", async () => {
           if (button.disabled || activeArchiveActions.has(task.id)) return;
@@ -4508,7 +4634,7 @@
         });
         actions.append(button);
       }
-      card.append(read, node("span", project.name, "chat-msg-meta"), actions);
+      card.append(read, node("span", project.archived ? `${project.name}（项目已归档）` : project.name, "chat-msg-meta"), actions);
       return card;
     });
     archiveDrawerBody.replaceChildren(...(cards.length ? cards : [node("p", "暂无已归档任务", "chat-msg-meta")]));
@@ -4914,7 +5040,19 @@
   }
 
   function createTaskInProject(projectId, { preserveCollapsed = false } = {}) {
-    const proj = projects.find((p) => p.id === projectId) || projects[0];
+    let proj = projects.find((p) => p.id === projectId) || findActiveProject();
+    if (proj?.archived) {
+      const nextProj = findNextVisibleProject();
+      if (!nextProj) {
+        showToast("当前项目已归档，请先恢复或新建项目", "warn");
+        return null;
+      }
+      proj = nextProj;
+    }
+    if (!proj) {
+      showToast("当前项目已归档，请先恢复或新建项目", "warn");
+      return null;
+    }
     if (!proj.folderDeleted && !preserveCollapsed && !sidebarSearchQuery.trim()) proj.collapsed = false;
     const nextTask = buildDraftTask(proj.id);
     proj.tasks.unshift(nextTask);
@@ -4996,6 +5134,7 @@
           createdAt: p.created_at || new Date().toISOString(),
           collapsed: false,
           folderDeleted: false,
+          archived: false,
           showAllTasks: false,
           tasks: [buildDraftTask(pid)],
         };
@@ -5019,6 +5158,7 @@
         createdAt: new Date().toISOString(),
         collapsed: false,
         folderDeleted: false,
+        archived: false,
         showAllTasks: false,
         tasks: [firstTask],
       };
@@ -5038,17 +5178,18 @@
 
   async function loadProjects() {
     const seqBefore = taskManageSeq;
+    const projSeqBefore = projectManageSeq;
     const readAuthEpoch = () => (typeof remoteAuthEpoch === "number" ? remoteAuthEpoch : 0);
     const authEpochBefore = readAuthEpoch();
     const retryDelaysMs = [1000, 2000, 4000];
-    let res = await apiJson("/api/projects", { timeoutMs: 20000 });
+    let res = await apiJson("/api/projects?include_archived=1", { timeoutMs: 20000 });
     if (authEpochBefore !== readAuthEpoch()) return false;
     for (let retry = 0; retry < retryDelaysMs.length; retry++) {
       if (!(res.networkError || res.status === 0)) break;
       if (authEpochBefore !== readAuthEpoch() || (remoteSessionActive && !remoteSessionAuthenticated)) return false;
       await new Promise((resolve) => window.setTimeout(resolve, retryDelaysMs[retry]));
       if (authEpochBefore !== readAuthEpoch() || (remoteSessionActive && !remoteSessionAuthenticated)) return false;
-      res = await apiJson("/api/projects", { timeoutMs: 20000 });
+      res = await apiJson("/api/projects?include_archived=1", { timeoutMs: 20000 });
       if (authEpochBefore !== readAuthEpoch()) return false;
     }
     if (res.networkError || res.status === 0) {
@@ -5073,7 +5214,10 @@
         existing.workspacePath = raw.workspace_path ?? existing.workspacePath ?? "";
         existing.repoBranch = raw.repo_branch ?? existing.repoBranch ?? "";
         existing.createdAt = raw.created_at || existing.createdAt || "";
-        existing.folderDeleted = false;
+        if (projSeqBefore === projectManageSeq && !activeProjectArchiveActions.has(existing.id)) {
+          existing.folderDeleted = Boolean(raw.deleted);
+          existing.archived = Boolean(raw.archived);
+        }
       } else {
         projects.push({
           id: pid,
@@ -5082,15 +5226,17 @@
           repoBranch: raw.repo_branch || "",
           createdAt: raw.created_at || "",
           collapsed: true,
-          folderDeleted: false,
+          folderDeleted: Boolean(raw.deleted),
+          archived: Boolean(raw.archived),
           showAllTasks: false,
           tasks: [],
         });
       }
     }
     for (const existing of projects) {
-      if (!activeIds.has(existing.id)) {
+      if (!activeIds.has(existing.id) && projSeqBefore === projectManageSeq && !activeProjectArchiveActions.has(existing.id)) {
         existing.folderDeleted = true;
+        existing.archived = false;
         existing.collapsed = true;
       }
     }
@@ -5139,6 +5285,7 @@
               createdAt: "",
               collapsed: true,
               folderDeleted: true,
+              archived: false,
               showAllTasks: false,
               tasks: [],
             };
@@ -5218,6 +5365,28 @@
         }
       }
       persistLocalTaskStates();
+    }
+    const activeProj = projects.find((p) => p.id === activeProjectId);
+    if (activeProj && activeProj.archived && !activeProj.folderDeleted) {
+      const curTask = (activeProj.tasks || []).find((t) => t.id === activeTaskId) || null;
+      if (!curTask?.archived) {
+        const nextProj = (projects || [])
+          .filter((p) => p && !p.folderDeleted && !p.archived)
+          .sort((a, b) => (typeof projectActivityTs === "function" ? projectActivityTs(b) - projectActivityTs(a) : 0))[0] || null;
+        const nextTasks = nextProj && Array.isArray(nextProj.tasks) ? nextProj.tasks : [];
+        const nextTask = nextTasks
+          .filter((t) => !t.archived)
+          .sort((a, b) => (typeof taskActivityTs === "function" ? taskActivityTs(b) - taskActivityTs(a) : 0))[0]
+          || nextTasks[0] || null;
+        if (nextTask && activeView === "task" && typeof selectTask === "function") {
+          selectTask(nextProj.id, nextTask.id);
+        } else if (nextTask) {
+          activeProjectId = nextProj.id;
+          activeTaskId = nextTask.id;
+        } else {
+          resetToEmptyProjectState(nextProj);
+        }
+      }
     }
     renderSidebarTree();
     if (activeView === "task") {
@@ -14983,6 +15152,7 @@
     const targetTask = canReuseEmptySource
       ? sourceTask
       : createTaskInProject(ownerProjectId);
+    if (!targetTask) return;
     targetTask.sourceDiscussionTaskId = sourceTask?.id || targetTask.id;
     targetTask.sourceDiscussionId = cardDiscId === "_default" ? "" : cardDiscId;
     targetTask.sourceDiscussionSeq = cardSeq > 0 ? cardSeq : 0;
@@ -15624,6 +15794,7 @@
       if (!discTask) {
         if (prevStaleId) taskDraftInputs.delete(prevStaleId);
         discTask = createTaskInProject(activeProjectId);
+        if (!discTask) return;
       }
       if (discTask.kind === "draft" && !discTask.liveTaskId) {
         discTask.pendingStrict = false;
@@ -15717,16 +15888,17 @@
       // If /api/tasks/<ref>/messages is not wired yet, start an isolated draft task as before.
       taskDraftInputs.delete(sentTaskId);
       if (message.value.trim() === sentText) message.value = "";
-      createTaskInProject(sentProjectId);
-      targetTask = findActiveTask();
+      const fallbackDraft = createTaskInProject(sentProjectId);
+      if (!fallbackDraft) return;
+      targetTask = fallbackDraft;
     } else if (!targetTask) {
       if (!dynamicLeadRoles().length) {
         status.textContent = "当前无已启用的主控端（Codex / Antigravity 均已禁用），请先启用主控端后再试。";
         showToast("当前无已启用的主控端", "warn");
         return;
       }
-      createTaskInProject(activeProjectId);
-      targetTask = findActiveTask();
+      targetTask = createTaskInProject(activeProjectId);
+      if (!targetTask) return;
     }
 
     const enabledLeadsForBp = dynamicLeadRoles();
@@ -17227,6 +17399,7 @@
       void loadAnalyticsSummary();
     } else if (nextTab === "tasks") {
       renderV5TasksActiveList();
+      renderV5ArchivedProjectsList();
       renderArchiveDrawer();
       void loadApprovalHistory();
       void loadProjects();
@@ -17292,7 +17465,7 @@
       if (proj.folderDeleted) continue;
       for (const t of proj.tasks || []) {
         if (t.archived) archivedCount += 1;
-        else activeCount += 1;
+        else if (!proj.archived) activeCount += 1;
       }
     }
     if (countEl && countEl.textContent !== String(activeCount)) countEl.textContent = String(activeCount);
@@ -17300,12 +17473,53 @@
     syncV5HubStatus();
   }
 
+  function renderV5ArchivedProjectsList() {
+    const listEl = document.getElementById("v5-archived-projects-list");
+    const countEl = document.getElementById("v5-archived-projects-count");
+    const archived = (projects || [])
+      .filter((proj) => proj.archived && !proj.folderDeleted)
+      .sort((a, b) => projectActivityTs(b) - projectActivityTs(a));
+    if (countEl) countEl.textContent = String(archived.length);
+    if (!listEl) return;
+    if (!archived.length) {
+      listEl.replaceChildren(node("p", "暂无已归档项目", "chat-msg-meta"));
+      return;
+    }
+    const rows = archived.map((proj) => {
+      const row = node("div", "", "drawer-row-card v5-task-row");
+      const main = node("div", "", "v5-task-main");
+      const sessionCount = (proj.tasks || []).length;
+      main.append(
+        node("strong", proj.name || proj.id),
+        node("span", `${proj.workspacePath || "未设置工作区"} · ${sessionCount} 个会话`, "chat-msg-meta"),
+      );
+      const actions = node("div", "", "drawer-row-controls");
+      const busy = activeProjectArchiveActions.has(proj.id);
+      const restoreBtn = node("button", "恢复", "button button-secondary");
+      restoreBtn.type = "button";
+      restoreBtn.disabled = busy;
+      restoreBtn.addEventListener("click", () => {
+        void unarchiveProjectFolder(proj);
+      });
+      const deleteBtn = node("button", "删除", "button button-secondary");
+      deleteBtn.type = "button";
+      deleteBtn.disabled = busy;
+      deleteBtn.addEventListener("click", () => {
+        void deleteProjectFolder(proj);
+      });
+      actions.append(restoreBtn, deleteBtn);
+      row.append(main, actions);
+      return row;
+    });
+    listEl.replaceChildren(...rows);
+  }
+
   function renderV5TasksActiveList() {
     const listEl = document.getElementById("v5-tasks-active-list");
     if (!listEl) return;
     const rows = [];
     for (const proj of projects || []) {
-      if (proj.folderDeleted) continue;
+      if (proj.folderDeleted || proj.archived) continue;
       for (const task of proj.tasks || []) {
         if (!task.archived) rows.push({ project: proj, task });
       }
@@ -17574,8 +17788,8 @@
     const runningStatuses = new Set(["executing", "running", "verifying", "retrying", "rescuing"]);
     const runningCards = poolCards.filter((c) => runningStatuses.has(String(c?.status || "").toLowerCase()));
     const taskRunning = runningCards.length > 0 || ["running", "executing", "queued"].includes(st);
-    const isAccepted = st === "accepted" || task?.confirmedTerminal === "done" || task?.status === "done";
-    const isFailed = st === "failed" || task?.confirmedTerminal === "failed" || task?.status === "failed";
+    const isAccepted = Boolean(hasSnapshotView) && (st === "accepted" || task?.confirmedTerminal === "done" || task?.status === "done");
+    const isFailed = Boolean(hasSnapshotView) && (st === "failed" || task?.confirmedTerminal === "failed" || task?.status === "failed");
 
     wrap.classList.remove("is-live", "is-done", "is-warn");
     if (taskRunning) {
