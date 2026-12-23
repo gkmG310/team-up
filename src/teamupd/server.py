@@ -994,9 +994,112 @@ class TeamUpApp:
         feishu = self.feishu_bot
         if feishu is not None:
             try:
-                feishu.handle_teamup_event(ev)
+                feishu_ev = dict(ev) if isinstance(ev, dict) else ev
+                if isinstance(feishu_ev, dict):
+                    try:
+                        feishu_ev = self._enrich_feishu_event_context(feishu_ev)
+                    except Exception:
+                        pass
+                feishu.handle_teamup_event(feishu_ev)
             except Exception:
                 pass
+
+    def _enrich_feishu_event_context(self, ev: dict[str, Any]) -> dict[str, Any]:
+        out = dict(ev)
+        store = self.store
+        if store is None:
+            return out
+        meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
+        task_ref = str(
+            ev.get("taskRef") or ev.get("taskId") or meta.get("taskRef") or meta.get("taskId") or ""
+        ).strip()
+        detail: dict[str, Any] = {}
+        if task_ref and callable(getattr(store, "get_run_detail", None)):
+            try:
+                raw_detail = store.get_run_detail(task_ref)
+                if isinstance(raw_detail, dict):
+                    detail = raw_detail
+            except Exception:
+                detail = {}
+
+        project_id = str(
+            detail.get("projectId") or ev.get("projectId") or meta.get("projectId") or ""
+        ).strip()
+        project_name = str(ev.get("projectName") or "").strip()
+        if project_id and callable(getattr(store, "get_project", None)):
+            try:
+                proj = store.get_project(project_id)
+                if isinstance(proj, dict) and str(proj.get("name") or "").strip():
+                    project_name = str(proj.get("name")).strip()
+            except Exception:
+                pass
+        if project_name:
+            out["projectName"] = project_name
+
+        title = str(detail.get("title") or out.get("title") or "").strip()
+        if title:
+            out["title"] = title
+
+        goal_raw = str(detail.get("scope") or out.get("goalSummary") or meta.get("goalSummary") or "")
+        goal_summary = next((ln.strip() for ln in goal_raw.splitlines() if ln.strip()), "")
+        if goal_summary:
+            out["goalSummary"] = goal_summary[:200]
+
+        approval_mode = str(
+            detail.get("approvalMode") or out.get("approvalMode")
+            or meta.get("approvalMode") or meta.get("approval_mode") or ""
+        ).strip().lower()
+        if approval_mode:
+            out["approvalMode"] = approval_mode
+
+        cards = detail.get("cards") if isinstance(detail.get("cards"), list) else []
+        roles: list[str] = []
+        files_total = 0
+        adds_total = 0
+        dels_total = 0
+        for card in cards:
+            if not isinstance(card, dict):
+                continue
+            role = str(card.get("assignedRole") or "").strip()
+            if role and role not in roles:
+                roles.append(role)
+            delivery = card.get("delivery") if isinstance(card.get("delivery"), dict) else {}
+            diff_stats = delivery.get("diffStats") if isinstance(delivery.get("diffStats"), dict) else {}
+            try:
+                adds_total += int(
+                    diff_stats.get("insertions") or diff_stats.get("additions")
+                    or delivery.get("additions") or 0
+                )
+                dels_total += int(diff_stats.get("deletions") or delivery.get("deletions") or 0)
+            except (TypeError, ValueError):
+                pass
+            files_val = (
+                delivery.get("changedCount") or delivery.get("changedFileCount")
+                or diff_stats.get("files")
+            )
+            if files_val is None:
+                changed = delivery.get("changedFiles") or delivery.get("changedPaths")
+                if isinstance(changed, (list, tuple)):
+                    files_val = len(changed)
+                elif isinstance(changed, int):
+                    files_val = changed
+            try:
+                files_total += max(0, int(files_val or 0))
+            except (TypeError, ValueError):
+                pass
+
+        summary_parts: list[str] = []
+        if roles:
+            summary_parts.append("参与助手：" + "、".join(roles))
+        passed_cnt = detail.get("passedCount")
+        total_cnt = detail.get("totalCards")
+        if type(passed_cnt) is int and type(total_cnt) is int and total_cnt > 0:
+            summary_parts.append(f"完成卡数：{passed_cnt}/{total_cnt}")
+        if files_total > 0 or adds_total > 0 or dels_total > 0:
+            summary_parts.append(f"改动 {files_total} 个文件（+{adds_total}/-{dels_total}）")
+        if summary_parts:
+            out["participantsSummary"] = "；".join(summary_parts)
+        return out
         term_notifier = self.terminal_notifier
         if term_notifier is not None:
             try:

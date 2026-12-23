@@ -669,6 +669,26 @@ def parse_command(raw_text: str) -> dict[str, Any] | None:
     return {"command": "unknown", "raw": cmd}
 
 
+_HUMAN_CONCLUSION: dict[str, str] = {
+    "ready_to_accept": "全部执行与检查已完成，待确认合并",
+    "task_accepted": "已自动验收合入完成，无需手动操作",
+    "review_blocked": "复核发现阻断项，已暂停自动合入",
+    "task_failed": "任务执行失败，请查看异常原因",
+    "approval_required": "等待你确认后继续执行",
+}
+
+_RAW_STATUS_ENUMS = (
+    "ready_to_accept", "task_accepted", "review_blocked", "task_failed",
+    "approval_required", "pending_approval", "accepted", "collect_ready",
+    "failed", "cancelled", "running", "workbench_sync",
+)
+_RAW_STATUS_TEXT_RE = re.compile(
+    r"^(?:\*\*)?(?:任务|当前)?(?:状态)?\s*(?:更新为|变更为|变为|切换为)?\s*[:：=]?\s*"
+    r"[`'\"]?(" + "|".join(_RAW_STATUS_ENUMS) + r")[`'\"]?\s*(?:\*\*)?\s*[。.!！]?$",
+    re.IGNORECASE,
+)
+
+
 @dataclass(frozen=True)
 class _FeishuEvent:
     kind: str
@@ -678,6 +698,37 @@ class _FeishuEvent:
     round_key: str
     title: str
     conclusion: str
+    project_name: str = ""
+    goal_summary: str = ""
+    approval_mode: str = ""
+    participants_summary: str = ""
+
+
+def _format_participants_summary(raw: Any) -> str:
+    if type(raw) in (str, int):
+        return str(raw).strip()
+    if not isinstance(raw, Mapping):
+        return ""
+    roles_raw = raw.get("roles") or raw.get("participants") or raw.get("assistants") or []
+    roles: list[str] = []
+    if isinstance(roles_raw, (list, tuple)):
+        for item in roles_raw:
+            name = str(item or "").strip()
+            if name and name not in roles:
+                roles.append(name)
+    parts: list[str] = []
+    if roles:
+        parts.append("参与助手：" + "、".join(roles))
+    passed = raw.get("passed", raw.get("passedCount"))
+    total = raw.get("total", raw.get("totalCards"))
+    if type(passed) is int and type(total) is int and total > 0:
+        parts.append(f"完成卡数：{passed}/{total}")
+    files = raw.get("files", raw.get("fileCount", raw.get("changedFileCount")))
+    adds = raw.get("additions", raw.get("add", 0))
+    dels = raw.get("deletions", raw.get("del", 0))
+    if type(files) is int and files > 0:
+        parts.append(f"改动 {files} 个文件（+{int(adds or 0)}/-{int(dels or 0)}）")
+    return "；".join(parts)
 
 
 def _normalize_event(event: Mapping[str, Any]) -> _FeishuEvent:
@@ -691,6 +742,12 @@ def _normalize_event(event: Mapping[str, Any]) -> _FeishuEvent:
                 if type(value) in (str, int) and str(value).strip():
                     return str(value).strip()
         return ""
+
+    raw_participants: Any = None
+    for source in sources:
+        if source.get("participantsSummary") is not None:
+            raw_participants = source.get("participantsSummary")
+            break
 
     raw_kind = field("kind", "event", "type").lower()
     status = field("status").lower()
@@ -716,6 +773,10 @@ def _normalize_event(event: Mapping[str, Any]) -> _FeishuEvent:
     return _FeishuEvent(
         kind, task_ref, status, request_id, round_key, field("title", "runTitle"),
         field("conclusion", "summary", "reason", "message", "text"),
+        project_name=field("projectName", "project_name", "projectTitle"),
+        goal_summary=field("goalSummary", "goal_summary"),
+        approval_mode=field("approvalMode", "approval_mode").lower(),
+        participants_summary=_format_participants_summary(raw_participants),
     )
 
 
@@ -724,22 +785,73 @@ def build_event_card(event: Mapping[str, Any], *, base_url: str = "") -> dict[st
     return _build_event_card(_normalize_event(event), base_url=base_url)
 
 
+def _human_conclusion(event: _FeishuEvent) -> str:
+    label = _EVENT_META.get(event.kind, ("通知", "blue"))[0]
+    fallback = _HUMAN_CONCLUSION.get(event.kind, f"{label}，请查看任务详情")
+    raw = str(event.conclusion or "").strip()
+    if not raw or _RAW_STATUS_TEXT_RE.match(raw):
+        return fallback
+    first_line = sanitize_feishu_text(raw, max_len=240, first_line_only=True)
+    if not first_line or _RAW_STATUS_TEXT_RE.match(first_line):
+        return fallback
+    return first_line
+
+
 def _build_event_card(event: _FeishuEvent, *, base_url: str) -> dict[str, Any]:
     label, template_color = _EVENT_META.get(event.kind, ("通知", "blue"))
     task_ref = sanitize_feishu_text(event.task_ref, max_len=80, first_line_only=True)
+    project_name = sanitize_feishu_text(event.project_name, max_len=80, first_line_only=True)
     title = sanitize_feishu_text(event.title, max_len=120, first_line_only=True)
-    first_line = sanitize_feishu_text(event.conclusion, max_len=240, first_line_only=True)
-    if not first_line:
-        first_line = f"{label}：{task_ref}"
+    goal_summary = sanitize_feishu_text(event.goal_summary, max_len=200, first_line_only=True)
+    participants_summary = sanitize_feishu_text(event.participants_summary, max_len=240, first_line_only=True)
+    if title == task_ref:
+        title = ""
+    conclusion_text = _human_conclusion(event)
+
+    heading_label = label
+    if project_name and title:
+        heading = f"[{heading_label}] {project_name} · {title}"
+    elif title:
+        heading = f"[{heading_label}] {title}"
+    elif project_name:
+        heading = f"[{heading_label}] {project_name}"
+    else:
+        heading = f"[{heading_label}] {task_ref}".rstrip()
+    if len(heading) > 120:
+        heading = heading[:119].rstrip() + "…"
+
+    did_parts: list[str] = []
+    if title:
+        did_parts.append(title)
+    if goal_summary and goal_summary != title:
+        did_parts.append(goal_summary)
+    did_text = "；".join(did_parts) or conclusion_text
+
+    body_lines = [
+        f"**项目**：{project_name or '—'}",
+        f"**做了什么**：{did_text}",
+    ]
+    if participants_summary:
+        body_lines.append(f"**改动与检查**：{participants_summary}")
+    body_lines.append(f"**结论**：{conclusion_text}")
 
     elements: list[dict[str, Any]] = [
         {
             "tag": "div",
             "text": {
                 "tag": "lark_md",
-                "content": f"**任务**：`{task_ref}`\n**结论**：{first_line}",
+                "content": "\n".join(body_lines),
             },
-        }
+        },
+        {
+            "tag": "note",
+            "elements": [
+                {
+                    "tag": "plain_text",
+                    "content": f"任务编号：{task_ref}" if task_ref else "任务编号：-",
+                }
+            ],
+        },
     ]
 
     actions: list[dict[str, Any]] = []
@@ -779,10 +891,6 @@ def _build_event_card(event: _FeishuEvent, *, base_url: str) -> dict[str, Any]:
 
     if actions:
         elements.append({"tag": "action", "actions": actions})
-
-    heading = f"[{label}] {task_ref}".rstrip()
-    if title and title != task_ref:
-        heading = f"{heading} · {title}"
 
     return {
         "config": {"wide_screen_mode": True},
@@ -1022,6 +1130,20 @@ class FeishuBotService:
         targets = self._outbound_targets()
         if not targets:
             return {"ok": False, "sent": False, "reason": "whitelist_empty"}
+
+        if normalized.kind == "ready_to_accept":
+            meta = event.get("meta") if isinstance(event.get("meta"), Mapping) else {}
+            approval_mode = str(
+                event.get("approvalMode") or event.get("approval_mode")
+                or meta.get("approvalMode") or meta.get("approval_mode") or ""
+            ).strip().lower()
+            auto_accept_err = event.get("autoAcceptError") or meta.get("autoAcceptError")
+            review_blocked = bool(
+                event.get("reviewBlocked") or meta.get("reviewBlocked")
+                or str(meta.get("status") or "").strip().lower() == "review_blocked"
+            )
+            if approval_mode == "turbo" and not auto_accept_err and not review_blocked:
+                return {"ok": True, "sent": False, "reason": "turbo_auto_accept_pending"}
 
         dedup_key = (normalized.kind, normalized.task_ref, normalized.round_key)
         with self._lock:
