@@ -446,6 +446,19 @@
   const opsRefreshBtn = document.getElementById("ops-refresh-btn");
   const opsStatusMsg = document.getElementById("ops-status-msg");
   const opsStatusCard = document.getElementById("ops-status-card");
+  const opsLanAccessBox = document.getElementById("ops-lan-access-box");
+  const opsLanToggleBtn = document.getElementById("ops-lan-toggle-btn");
+  const opsLanReloadBtn = document.getElementById("ops-lan-reload-btn");
+  const opsLanAddressWrap = document.getElementById("ops-lan-address-wrap");
+  const opsLanAddressSelect = document.getElementById("ops-lan-address-select");
+  const opsLanQrBox = document.getElementById("ops-lan-qr-box");
+  const opsLanUrlText = document.getElementById("ops-lan-url-text");
+  const opsLanCopyBtn = document.getElementById("ops-lan-copy-btn");
+  const opsLanPin = document.getElementById("ops-lan-pin");
+  const opsLanGenPinBtn = document.getElementById("ops-lan-gen-pin-btn");
+  const opsLanSessionCount = document.getElementById("ops-lan-session-count");
+  const opsLanRevokeBtn = document.getElementById("ops-lan-revoke-btn");
+  const opsLanStatusMsg = document.getElementById("ops-lan-status-msg");
   const analyticsDrawer = document.getElementById("workbench-analytics-drawer");
   const analyticsDrawerClose = document.getElementById("analytics-drawer-close");
   const analyticsRefreshBtn = document.getElementById("analytics-refresh-btn");
@@ -940,6 +953,7 @@
         headers,
         body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
         cache: "no-store",
+        credentials: "same-origin",
         signal: reqSignal,
       });
       const data = await response.json().catch(() => null);
@@ -4923,7 +4937,19 @@
 
   async function loadProjects() {
     const seqBefore = taskManageSeq;
-    const res = await apiJson("/api/projects");
+    const retryDelaysMs = [1000, 2000, 4000];
+    let res = await apiJson("/api/projects", { timeoutMs: 20000 });
+    for (let retry = 0; retry < retryDelaysMs.length; retry++) {
+      if (!(res.networkError || res.status === 0)) break;
+      if (remoteSessionActive && !remoteSessionAuthenticated) return false;
+      await new Promise((resolve) => window.setTimeout(resolve, retryDelaysMs[retry]));
+      if (remoteSessionActive && !remoteSessionAuthenticated) return false;
+      res = await apiJson("/api/projects", { timeoutMs: 20000 });
+    }
+    if (res.networkError || res.status === 0) {
+      showToast("拉取项目与会话超时，请稍后刷新重试", "error");
+      return false;
+    }
     if (!res.ok || !res.data) return false;
     const list = Array.isArray(res.data.projects) ? res.data.projects
       : Array.isArray(res.data.items) ? res.data.items
@@ -6450,6 +6476,15 @@
   navOpsBtn?.addEventListener("click", () => setDrawer("ops"));
   opsDrawerClose?.addEventListener("click", () => setDrawer(""));
   opsRefreshBtn?.addEventListener("click", () => void loadOpsStatus());
+  opsLanToggleBtn?.addEventListener("click", () => void toggleLanAccess());
+  opsLanReloadBtn?.addEventListener("click", () => void reloadForLanBindChange());
+  opsLanGenPinBtn?.addEventListener("click", () => void generateLanPin());
+  opsLanRevokeBtn?.addEventListener("click", () => void revokeLanSessions());
+  opsLanCopyBtn?.addEventListener("click", () => void copyLanAccessUrl());
+  opsLanAddressSelect?.addEventListener("change", () => {
+    lanSelectedUrl = String(opsLanAddressSelect.value || "");
+    if (lanAccessState) renderLanAccessState(lanAccessState);
+  });
   navAnalyticsBtn?.addEventListener("click", () => setDrawer("analytics"));
   analyticsDrawerClose?.addEventListener("click", () => setDrawer(""));
   analyticsRefreshBtn?.addEventListener("click", () => void loadAnalyticsSummary());
@@ -13487,6 +13522,7 @@
 
   async function loadOpsStatus() {
     const seq = ++opsStatusRead;
+    if (typeof loadLanAccess === "function") void loadLanAccess();
     if (opsStatusMsg) opsStatusMsg.textContent = "正在读取七端只读自检状态…";
     if (opsRefreshBtn) opsRefreshBtn.disabled = true;
     const [res, rewireRes, upgRes] = await Promise.all([
@@ -13536,6 +13572,353 @@
       return;
     }
     if (opsStatusMsg) opsStatusMsg.textContent = "暂无法获取运行状态。";
+  }
+
+  let lanAccessState = null;
+  let lanSelectedUrl = "";
+  let lanAccessReadSeq = 0;
+  let lanPinHighlightTimer = null;
+
+  function lanAccessIsLocal() {
+    return typeof remoteSessionActive === "undefined" || !remoteSessionActive;
+  }
+
+  function syncLanAccessVisibility() {
+    if (!opsLanAccessBox) return;
+    opsLanAccessBox.hidden = !lanAccessIsLocal();
+  }
+
+  function extractLanUrls(data) {
+    const urls = [];
+    const addUrl = (value) => {
+      let text = "";
+      if (typeof value === "string") {
+        text = value.trim();
+      } else if (value && typeof value === "object") {
+        text = String(value.url || value.href || value.primaryUrl || value.address || value.host || "").trim();
+      }
+      if (!text) return;
+      if (!/^https?:\/\//i.test(text)) {
+        if (/^(?:\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::\d+)?(?:\/.*)?$/i.test(text)) {
+          text = "http://" + text;
+        } else {
+          return;
+        }
+      }
+      if (!urls.includes(text)) urls.push(text);
+    };
+    if (!data || typeof data !== "object") return urls;
+    addUrl(data.primaryUrl);
+    addUrl(data.primary_url);
+    for (const key of ["urls", "addresses", "lanUrls", "lan_urls", "interfaces", "candidates"]) {
+      const list = data[key];
+      if (Array.isArray(list)) {
+        for (const item of list) addUrl(item);
+      }
+    }
+    return urls;
+  }
+
+  function renderLanAccessState(rawState, opts = {}) {
+    const box = opsLanAccessBox;
+    if (!box) return;
+    if (!lanAccessIsLocal()) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const state = rawState && typeof rawState === "object" ? rawState : {};
+    const enabled = Boolean(state.lanEnabled ?? state.lan_enabled);
+    const primaryUrl = String(state.primaryUrl ?? state.primary_url ?? "").trim();
+    const urls = extractLanUrls(state);
+    if (primaryUrl && !urls.includes(primaryUrl)) urls.unshift(primaryUrl);
+    const rawCount = Number(
+      state.activeSessionCount ?? state.active_session_count ?? state.connectedCount ?? state.connected_count ?? 0
+    );
+    const sessionCount = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
+    const needsReload = opts.needsReload === true
+      || state.needsReload === true
+      || state.needs_reload === true;
+
+    if (opsLanToggleBtn) {
+      opsLanToggleBtn.textContent = enabled ? "关闭局域网访问" : "开启局域网访问";
+      opsLanToggleBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
+      opsLanToggleBtn.classList.toggle("is-active", enabled);
+    }
+    if (opsLanReloadBtn) {
+      opsLanReloadBtn.hidden = !needsReload;
+      opsLanReloadBtn.disabled = false;
+    }
+
+    if (opsLanAddressWrap && opsLanAddressSelect) {
+      const multiple = urls.length > 1;
+      opsLanAddressWrap.hidden = !multiple;
+      if (multiple) {
+        if (!lanSelectedUrl || !urls.includes(lanSelectedUrl)) {
+          lanSelectedUrl = primaryUrl && urls.includes(primaryUrl) ? primaryUrl : urls[0];
+        }
+        const existing = Array.from(opsLanAddressSelect.options || []).map((opt) => String(opt.value || ""));
+        const same = existing.length === urls.length && existing.every((value, index) => value === urls[index]);
+        if (!same) {
+          const options = [];
+          for (const url of urls) {
+            const option = document.createElement("option");
+            option.value = url;
+            option.textContent = url;
+            options.push(option);
+          }
+          opsLanAddressSelect.replaceChildren(...options);
+        }
+        opsLanAddressSelect.value = lanSelectedUrl;
+      } else {
+        lanSelectedUrl = urls[0] || "";
+      }
+    } else {
+      lanSelectedUrl = primaryUrl || urls[0] || "";
+    }
+    const activeUrl = lanSelectedUrl || primaryUrl || urls[0] || "";
+
+    lanAccessState = {
+      ...state,
+      lanEnabled: enabled,
+      primaryUrl,
+      urls,
+      needsReload,
+      activeSessionCount: sessionCount,
+    };
+
+    if (opsLanUrlText) opsLanUrlText.textContent = activeUrl || (enabled ? "未检测到局域网地址" : "未开启");
+    if (opsLanCopyBtn) opsLanCopyBtn.disabled = !activeUrl;
+
+    if (opsLanQrBox) {
+      if (enabled && activeUrl) {
+        const qrApi = typeof window !== "undefined" ? window.TeamUpQrSvg : null;
+        if (qrApi && typeof qrApi.renderSvg === "function") {
+          try {
+            const svg = window.TeamUpQrSvg.renderSvg(activeUrl, { size: 188, label: "手机扫码访问 Team Up" });
+            opsLanQrBox.replaceChildren(svg);
+            opsLanQrBox.hidden = false;
+          } catch (_) {
+            opsLanQrBox.replaceChildren();
+            opsLanQrBox.hidden = true;
+          }
+        } else {
+          opsLanQrBox.replaceChildren();
+          opsLanQrBox.hidden = true;
+        }
+      } else {
+        opsLanQrBox.replaceChildren();
+        opsLanQrBox.hidden = true;
+      }
+    }
+
+    if (opsLanSessionCount) opsLanSessionCount.textContent = String(sessionCount);
+    if (opsLanRevokeBtn) opsLanRevokeBtn.disabled = sessionCount <= 0;
+    if (opsLanStatusMsg) {
+      if (typeof opts.status === "string") {
+        opsLanStatusMsg.textContent = opts.status;
+      } else if (!opsLanStatusMsg.textContent) {
+        opsLanStatusMsg.textContent = enabled ? "已开启" : "未开启";
+      }
+    }
+  }
+
+  async function loadLanAccess() {
+    if (!opsLanAccessBox) return;
+    if (!lanAccessIsLocal()) {
+      opsLanAccessBox.hidden = true;
+      return;
+    }
+    const seq = ++lanAccessReadSeq;
+    const res = await apiJson("/api/ops/lan-access");
+    if (seq !== lanAccessReadSeq) return;
+    if (!lanAccessIsLocal()) {
+      opsLanAccessBox.hidden = true;
+      return;
+    }
+    if (!res.ok || !res.data || typeof res.data !== "object") {
+      if (opsLanStatusMsg && !String(opsLanStatusMsg.textContent || "").trim()) {
+        opsLanStatusMsg.textContent = res.unavailable ? "当前环境不支持局域网访问" : "读取局域网访问状态失败";
+      }
+      return;
+    }
+    renderLanAccessState(res.data, {});
+  }
+
+  async function toggleLanAccess() {
+    if (!opsLanAccessBox || !lanAccessIsLocal()) return;
+    const current = Boolean(lanAccessState && lanAccessState.lanEnabled);
+    const nextEnabled = !current;
+    if (opsLanToggleBtn) opsLanToggleBtn.disabled = true;
+    if (opsLanStatusMsg) opsLanStatusMsg.textContent = nextEnabled ? "正在开启局域网访问…" : "正在关闭局域网访问…";
+    try {
+      const res = await apiJson("/api/ops/remote-access", {
+        method: "POST",
+        body: { action: "configure", lanEnabled: !current },
+      });
+      if (!res.ok || !res.data || res.data.ok === false) {
+        if (opsLanStatusMsg) {
+          opsLanStatusMsg.textContent = String(res.data?.error || res.data?.message || "更新局域网访问失败");
+        }
+        return;
+      }
+      const data = res.data;
+      const needsReload = data.needsReload === true || data.needs_reload === true;
+      const enabled = typeof data.lanEnabled === "boolean"
+        ? data.lanEnabled
+        : (typeof data.lan_enabled === "boolean" ? data.lan_enabled : nextEnabled);
+      const merged = {
+        ...(lanAccessState && typeof lanAccessState === "object" ? lanAccessState : {}),
+        ...data,
+        lanEnabled: enabled,
+      };
+      renderLanAccessState(merged, {
+        needsReload,
+        status: needsReload ? "已保存，需重载生效" : (enabled ? "已开启局域网访问" : "已关闭局域网访问"),
+      });
+      if (!needsReload) void loadLanAccess();
+    } catch (_) {
+      if (opsLanStatusMsg) opsLanStatusMsg.textContent = "更新局域网访问失败";
+    } finally {
+      if (opsLanToggleBtn) opsLanToggleBtn.disabled = false;
+    }
+  }
+
+  async function generateLanPin() {
+    if (!opsLanAccessBox || !lanAccessIsLocal()) return;
+    if (opsLanGenPinBtn) opsLanGenPinBtn.disabled = true;
+    if (opsLanStatusMsg) opsLanStatusMsg.textContent = "正在生成新 PIN…";
+    try {
+      const res = await apiJson("/api/ops/remote-access", {
+        method: "POST",
+        body: { action: "generate_pin" },
+      });
+      if (!res.ok || !res.data || res.data.ok === false) {
+        if (opsLanStatusMsg) {
+          opsLanStatusMsg.textContent = String(res.data?.error || res.data?.message || "生成新 PIN 失败");
+        }
+        return;
+      }
+      const data = res.data;
+      const pin = String(data.pin || data.generatedPin || data.pinValue || data.pairingPin || "").trim();
+      if (pin && opsLanPin) {
+        opsLanPin.textContent = pin;
+        opsLanPin.classList.remove("is-placeholder");
+        opsLanPin.classList.add("is-fresh", "is-highlight");
+        if (lanPinHighlightTimer !== null) window.clearTimeout(lanPinHighlightTimer);
+        lanPinHighlightTimer = window.setTimeout(() => {
+          lanPinHighlightTimer = null;
+          if (opsLanPin) opsLanPin.classList.remove("is-fresh", "is-highlight");
+        }, 8000);
+      }
+      const merged = {
+        ...(lanAccessState && typeof lanAccessState === "object" ? lanAccessState : {}),
+        ...data,
+        hasPin: true,
+      };
+      renderLanAccessState(merged, {
+        status: pin ? "已生成新 PIN，仅显示一次" : "已生成新 PIN",
+      });
+    } catch (_) {
+      if (opsLanStatusMsg) opsLanStatusMsg.textContent = "生成新 PIN 失败";
+    } finally {
+      if (opsLanGenPinBtn) opsLanGenPinBtn.disabled = false;
+    }
+  }
+
+  async function revokeLanSessions() {
+    if (!opsLanAccessBox || !lanAccessIsLocal()) return;
+    if (opsLanRevokeBtn) opsLanRevokeBtn.disabled = true;
+    if (opsLanStatusMsg) opsLanStatusMsg.textContent = "正在断开全部手机…";
+    try {
+      const res = await apiJson("/api/ops/remote-access", {
+        method: "POST",
+        body: { action: "revoke_all" },
+      });
+      if (!res.ok || !res.data || res.data.ok === false) {
+        if (opsLanStatusMsg) {
+          opsLanStatusMsg.textContent = String(res.data?.error || res.data?.message || "断开手机连接失败");
+        }
+        return;
+      }
+      const merged = {
+        ...(lanAccessState && typeof lanAccessState === "object" ? lanAccessState : {}),
+        ...res.data,
+        activeSessionCount: 0,
+      };
+      renderLanAccessState(merged, { status: "已断开全部手机连接" });
+      void loadLanAccess();
+    } catch (_) {
+      if (opsLanStatusMsg) opsLanStatusMsg.textContent = "断开手机连接失败";
+    } finally {
+      if (opsLanRevokeBtn) {
+        opsLanRevokeBtn.disabled = Boolean(lanAccessState && Number(lanAccessState.activeSessionCount) > 0);
+      }
+    }
+  }
+
+  async function reloadForLanBindChange() {
+    if (!opsLanAccessBox || !lanAccessIsLocal()) return;
+    if (opsLanReloadBtn) opsLanReloadBtn.disabled = true;
+    if (opsLanStatusMsg) opsLanStatusMsg.textContent = "正在发起重载…";
+    try {
+      const out = await apiJson("/api/ops/drain", {
+        method: "POST",
+        body: { action: "start", reload: true, reason: "lan_bind_change" },
+      });
+      if (!out.ok || !out.data || out.data.ok === false) {
+        if (opsLanReloadBtn) opsLanReloadBtn.hidden = false;
+        if (opsLanStatusMsg) {
+          opsLanStatusMsg.textContent = String(out.data?.error || out.data?.message || "发起重载失败");
+        }
+        return;
+      }
+      const nextStatus = out.data && typeof out.data === "object" ? out.data : {};
+      const mergedUs = {
+        ...(latestUpgradeStatus || {}),
+        ...nextStatus,
+        state: nextStatus.state || "reloading",
+      };
+      latestUpgradeStatus = mergedUs;
+      if (latestOpsCard && typeof latestOpsCard === "object") {
+        latestOpsCard = {
+          ...latestOpsCard,
+          upgradeStatus: { ...(latestOpsCard.upgradeStatus || {}), ...mergedUs },
+        };
+        renderOpsCard(latestOpsCard);
+      }
+      if (opsLanReloadBtn) opsLanReloadBtn.hidden = true;
+      if (opsLanStatusMsg) opsLanStatusMsg.textContent = "正在重载，等待新进程就绪…";
+      if (typeof scheduleOpsUpgradePoll === "function") scheduleOpsUpgradePoll();
+    } catch (_) {
+      if (opsLanReloadBtn) opsLanReloadBtn.hidden = false;
+      if (opsLanStatusMsg) opsLanStatusMsg.textContent = "发起重载失败";
+    } finally {
+      if (opsLanReloadBtn) opsLanReloadBtn.disabled = false;
+    }
+  }
+
+  async function copyLanAccessUrl() {
+    const url = String(lanSelectedUrl || (lanAccessState && lanAccessState.primaryUrl) || "").trim();
+    if (!url) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(url);
+      } else {
+        const proxy = document.createElement("textarea");
+        proxy.value = url;
+        proxy.setAttribute("readonly", "true");
+        proxy.className = "ops-lan-copy-proxy";
+        document.body.appendChild(proxy);
+        proxy.select();
+        const copied = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
+        proxy.remove();
+        if (!copied) throw new Error("copy_failed");
+      }
+      if (opsLanStatusMsg) opsLanStatusMsg.textContent = "已复制访问地址";
+    } catch (_) {
+      if (opsLanStatusMsg) opsLanStatusMsg.textContent = "复制失败，请手动复制";
+    }
   }
 
   async function loadApprovalHistory() {
@@ -16338,15 +16721,17 @@
   }
 
   function initMobilePwaAndRemoteAuth() {
-    // 1) Safe Service Worker registration (HTTPS or loopback only).
-    try {
-      const host = String(window.location && window.location.hostname || "");
-      const proto = String(window.location && window.location.protocol || "");
-      const safeOrigin = proto === "https:" || host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
-      if (safeOrigin && "serviceWorker" in navigator && typeof navigator.serviceWorker.register === "function") {
-        navigator.serviceWorker.register("/sw.js").catch(() => {});
-      }
-    } catch (_) {}
+    // 1) Safe Service Worker registration (HTTPS or loopback only), deferred until primary boot load finishes.
+    const registerServiceWorkerSafely = () => {
+      try {
+        const host = String(window.location && window.location.hostname || "");
+        const proto = String(window.location && window.location.protocol || "");
+        const safeOrigin = proto === "https:" || host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+        if (safeOrigin && "serviceWorker" in navigator && typeof navigator.serviceWorker.register === "function") {
+          navigator.serviceWorker.register("/sw.js").catch(() => {});
+        }
+      } catch (_) {}
+    };
 
     // 2) Mobile bottom 4-tab navigation (chat / board / approvals / ops).
     const workbenchRoot = document.getElementById("teamup-workbench");
@@ -16434,19 +16819,20 @@
         trySelectDeepLinkTask();
         if (bootEpoch === remoteAuthEpoch && (!overlay || overlay.hidden)) {
           connectEventStream();
+          registerServiceWorkerSafely();
+          void refreshQuotasApi();
+          void loadHostsCatalog();
+          if (typeof loadModelsCatalog === "function") void loadModelsCatalog();
+          if (typeof loadHostModes === "function") void loadHostModes();
+          if (typeof loadPendingDrafts === "function") void loadPendingDrafts();
+          void loadOpsStatus();
+          if (typeof refreshStageCacheMeter === "function") void refreshStageCacheMeter();
+          if (snapshotPollTimer) {
+            window.clearTimeout(snapshotPollTimer);
+          }
+          snapshotPollTimer = window.setTimeout(poll, 8000);
         }
       });
-      void refreshQuotasApi();
-      void loadHostsCatalog();
-      if (typeof loadModelsCatalog === "function") void loadModelsCatalog();
-      if (typeof loadHostModes === "function") void loadHostModes();
-      if (typeof loadPendingDrafts === "function") void loadPendingDrafts();
-      void loadOpsStatus();
-      if (typeof refreshStageCacheMeter === "function") void refreshStageCacheMeter();
-      if (snapshotPollTimer) {
-        window.clearTimeout(snapshotPollTimer);
-      }
-      snapshotPollTimer = window.setTimeout(poll, 8000);
     };
 
     const showAuthOverlay = (msg) => {
@@ -16481,6 +16867,7 @@
         const isRemote = Boolean(data.remote || data.isRemote);
         const authed = Boolean(data.authenticated);
         remoteSessionActive = isRemote;
+        if (typeof syncLanAccessVisibility === "function") syncLanAccessVisibility();
         if (isRemote && !authed) {
           remoteAuthenticated = false;
           remoteSessionAuthenticated = false;
@@ -16591,19 +16978,20 @@
             trySelectDeepLinkTask();
             if (pairEpoch === remoteAuthEpoch && (!overlay || overlay.hidden)) {
               connectEventStream();
+              registerServiceWorkerSafely();
+              void loadOpsStatus();
+              void refreshQuotasApi();
+              void loadHostsCatalog();
+              if (typeof loadModelsCatalog === "function") void loadModelsCatalog();
+              if (typeof loadHostModes === "function") void loadHostModes();
+              if (typeof loadPendingDrafts === "function") void loadPendingDrafts();
+              if (typeof refreshStageCacheMeter === "function") void refreshStageCacheMeter();
+              if (snapshotPollTimer) {
+                window.clearTimeout(snapshotPollTimer);
+              }
+              snapshotPollTimer = window.setTimeout(poll, 8000);
             }
           });
-          void loadOpsStatus();
-          void refreshQuotasApi();
-          void loadHostsCatalog();
-          if (typeof loadModelsCatalog === "function") void loadModelsCatalog();
-          if (typeof loadHostModes === "function") void loadHostModes();
-          if (typeof loadPendingDrafts === "function") void loadPendingDrafts();
-          if (typeof refreshStageCacheMeter === "function") void refreshStageCacheMeter();
-          if (snapshotPollTimer) {
-            window.clearTimeout(snapshotPollTimer);
-          }
-          snapshotPollTimer = window.setTimeout(poll, 8000);
         } catch (_) {
           if (authErr) authErr.textContent = "网络异常，请稍后重试。";
         } finally {

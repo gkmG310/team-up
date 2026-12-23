@@ -127,6 +127,170 @@
   display: none !important;
 }
 
+/* Desktop local LAN scan-to-connect card (hidden for remote sessions via JS) */
+#ops-lan-access-box {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--line, #dce3ea);
+  border-radius: var(--radius-medium, 12px);
+  background: var(--surface-subtle, #f6f8fb);
+  color: var(--ink, #20262e);
+}
+
+#ops-lan-access-box[hidden] {
+  display: none !important;
+}
+
+.ops-lan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ops-lan-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink, #20262e);
+}
+
+.ops-lan-actions,
+.ops-lan-row,
+.ops-lan-pin-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+#ops-lan-address-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-secondary, #55626f);
+}
+
+#ops-lan-address-wrap[hidden] {
+  display: none !important;
+}
+
+#ops-lan-address-select {
+  min-height: 32px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid var(--line-strong, #c6d1dc);
+  border-radius: var(--radius-small, 8px);
+  background: var(--surface, #ffffff);
+  color: var(--ink, #20262e);
+  font: inherit;
+}
+
+#ops-lan-qr-box.ops-lan-qr-card {
+  display: grid;
+  place-items: center;
+  width: 212px;
+  height: 212px;
+  padding: 12px;
+  box-sizing: border-box;
+  border: 1px solid var(--line, #dce3ea);
+  border-radius: var(--radius-small, 8px);
+  background: #ffffff;
+}
+
+#ops-lan-qr-box[hidden] {
+  display: none !important;
+}
+
+#ops-lan-qr-box svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.ops-lan-url {
+  flex: 1 1 180px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 6px 8px;
+  box-sizing: border-box;
+  border: 1px solid var(--line, #dce3ea);
+  border-radius: var(--radius-small, 8px);
+  background: var(--surface, #ffffff);
+  color: var(--ink, #20262e);
+  font: 12px/1.4 var(--mono, ui-monospace, "SFMono-Regular", Consolas, monospace);
+  overflow-wrap: anywhere;
+}
+
+#ops-lan-pin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 148px;
+  min-height: 44px;
+  padding: 6px 12px;
+  box-sizing: border-box;
+  border: 1px solid var(--line-strong, #c6d1dc);
+  border-radius: var(--radius-small, 8px);
+  background: var(--surface, #ffffff);
+  color: var(--ink, #20262e);
+  font: 700 24px/1.2 var(--mono, ui-monospace, "SFMono-Regular", Consolas, monospace);
+  letter-spacing: 0.24em;
+  font-variant-numeric: tabular-nums;
+}
+
+#ops-lan-pin.is-placeholder {
+  color: var(--ink-tertiary, #606d7a);
+  font-weight: 500;
+  letter-spacing: 0.16em;
+}
+
+#ops-lan-pin.is-fresh,
+#ops-lan-pin.is-highlight {
+  border-color: var(--accent, #365f86);
+  background: var(--accent-soft, #e8eff6);
+  color: var(--accent, #365f86);
+  box-shadow: 0 0 0 2px var(--accent-soft, #e8eff6);
+}
+
+.ops-lan-session-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-secondary, #55626f);
+}
+
+.ops-lan-session-row strong {
+  color: var(--ink, #20262e);
+  font-variant-numeric: tabular-nums;
+}
+
+#ops-lan-status-msg {
+  margin: 0;
+  min-height: 16px;
+  font-size: 12px;
+  color: var(--ink-secondary, #55626f);
+}
+
+#ops-lan-reload-btn[hidden] {
+  display: none !important;
+}
+
+.ops-lan-copy-proxy {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  opacity: 0;
+}
+
 @media (max-width: 768px) {
   /* Hide the two 7px desktop drag splitters and legacy mobile pane toggle */
   .sidebar-splitter,
