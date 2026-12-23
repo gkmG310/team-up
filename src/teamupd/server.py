@@ -39,7 +39,7 @@ from .artifacts import normalize_artifact_type, requires_git_workspace
 from .cli_versions import evaluate_all_cli_versions
 from .context_budget import compact_task_inspect_payload
 from .diagnostics import DiagnosticsTracker
-from .feishu_bot import FeishuBotService
+from .feishu_bot import FeishuBotService, SUBSCRIBED_EVENTS, _normalize_event
 from .kimi_auth import KimiRenewalManager
 from .mcp_bridge import (
     McpLeaseManager,
@@ -995,7 +995,7 @@ class TeamUpApp:
         if feishu is not None:
             try:
                 feishu_ev = dict(ev) if isinstance(ev, dict) else ev
-                if isinstance(feishu_ev, dict):
+                if isinstance(feishu_ev, dict) and self._should_enrich_feishu_event(feishu, feishu_ev):
                     try:
                         feishu_ev = self._enrich_feishu_event_context(feishu_ev)
                     except Exception:
@@ -1003,6 +1003,28 @@ class TeamUpApp:
                 feishu.handle_teamup_event(feishu_ev)
             except Exception:
                 pass
+        term_notifier = self.terminal_notifier
+        if term_notifier is not None:
+            try:
+                term_notifier.handle_event(ev)
+            except Exception:
+                pass
+
+    def _should_enrich_feishu_event(self, feishu: Any, ev: dict[str, Any]) -> bool:
+        cfg = getattr(feishu, "_config", None)
+        enabled = bool(getattr(cfg, "enabled", True)) if cfg is not None else True
+        state = getattr(feishu, "_state", "running")
+        if not enabled or state != "running":
+            return False
+        try:
+            if _normalize_event(ev).kind in SUBSCRIBED_EVENTS:
+                return True
+        except Exception:
+            pass
+        meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
+        return ev.get("kind") == "workbench_sync" and bool(
+            ev.get("autoAcceptError") or meta.get("autoAcceptError")
+        )
 
     def _enrich_feishu_event_context(self, ev: dict[str, Any]) -> dict[str, Any]:
         out = dict(ev)
@@ -1099,13 +1121,55 @@ class TeamUpApp:
             summary_parts.append(f"改动 {files_total} 个文件（+{adds_total}/-{dels_total}）")
         if summary_parts:
             out["participantsSummary"] = "；".join(summary_parts)
-        return out
-        term_notifier = self.terminal_notifier
-        if term_notifier is not None:
+
+        artifact_type = str(
+            detail.get("artifactType") or out.get("artifactType") or meta.get("artifactType") or "code"
+        ).strip()
+        try:
+            failed_zero = int(detail.get("failedCount") or 0) == 0
+        except (TypeError, ValueError):
+            failed_zero = False
+        if cards:
+            cards_all_passed = all(
+                isinstance(c, dict) and c.get("status") == "passed" for c in cards
+            )
+        else:
+            cards_all_passed = (
+                type(passed_cnt) is int and type(total_cnt) is int
+                and total_cnt > 0 and passed_cnt == total_cnt
+            )
+        if isinstance(detail.get("pendingDecisions"), list):
+            has_pending_decisions = bool(detail["pendingDecisions"])
+        elif callable(getattr(store, "_decisions_state_conn", None)) and callable(getattr(store, "_read", None)):
+            has_pending_decisions = True
             try:
-                term_notifier.handle_event(ev)
+                with store._read() as conn:
+                    run_row = store._resolve_run_row(conn, task_ref or str(detail.get("taskRef") or ""))
+                    if run_row is not None:
+                        pend_decs, _ = store._decisions_state_conn(conn, run_row)
+                        has_pending_decisions = bool(pend_decs)
             except Exception:
-                pass
+                has_pending_decisions = True
+        else:
+            has_pending_decisions = bool(meta.get("pendingDecisions") or out.get("pendingDecisions") or [])
+        salvaged = bool(detail.get("salvaged") or out.get("salvaged") or meta.get("salvaged"))
+        for card in cards:
+            if not isinstance(card, dict):
+                continue
+            delivery_info = card.get("delivery") if isinstance(card.get("delivery"), dict) else {}
+            stats_info = card.get("stats") if isinstance(card.get("stats"), dict) else {}
+            if card.get("salvaged") or delivery_info.get("salvaged") or stats_info.get("salvaged"):
+                salvaged = True
+                break
+        out["turboAutoAcceptEligible"] = bool(
+            approval_mode == "turbo"
+            and cards_all_passed
+            and failed_zero
+            and not has_pending_decisions
+            and artifact_type in ("code", "consult", "research")
+            and not salvaged
+        )
+        return out
 
     def evict_idle_session_gens_locked(self, protected_key: tuple[str, str, str, str, str] | None = None, max_entries: int = 128) -> None:
         """Bound _lead_session_gen while preserving every key with an in-flight discuss turn."""

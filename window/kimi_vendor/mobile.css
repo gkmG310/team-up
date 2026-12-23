@@ -312,6 +312,10 @@
     padding-bottom: calc(68px + env(safe-area-inset-bottom, 0px));
   }
 
+  #v5-layer2-body {
+    padding-bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+  }
+
   /* Fixed bottom 4-tab navigation */
   .mobile-bottom-nav {
     position: fixed;

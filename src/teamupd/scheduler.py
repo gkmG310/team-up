@@ -2658,6 +2658,9 @@ class DispatchScheduler:
                             from .runtime import VerifyResult
 
                             verified_commit.clear()
+                            cleanup_oos_fn = getattr(self.runtime, "cleanup_benign_out_of_scope", None)
+                            if cleanup_oos_fn is not None:
+                                cleanup_oos_fn(handle, job["paths"], pre_verify_changed=None)
                             scope = self.runtime.check_scoped_changes(handle, job["paths"])
                             if not scope.ok:
                                 return VerifyResult(ok=False, reason_code=scope.reason_code)
@@ -4147,7 +4150,7 @@ class DispatchScheduler:
                     project_id=detail.get("projectId") or "",
                     task_ref=task_ref,
                     text=f"turbo 自动合入冲突，保留在待验收状态: {redact_secrets_only(str(exc))[:240]}",
-                    meta={"autoAcceptError": redact_secrets_only(str(exc))[:300]},
+                    meta={"autoAcceptError": redact_secrets_only(str(exc))[:300], "status": "ready_to_accept"},
                     only_if_status="ready_to_accept",
                     require_active=True,
                     expected_fingerprint=expected_fp,

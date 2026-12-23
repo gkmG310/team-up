@@ -183,16 +183,78 @@ class RemoteReasonEnumNormalizeTests(unittest.TestCase):
         )
         self.assertNotEqual(self.norm(generic), generic)
 
-    def test_legacy_short_reasons_and_policy_priority_preserved(self) -> None:
-        self.assertEqual(self.norm("编译失败", "构建阶段编译失败"), "编译失败")
-        self.assertEqual(
-            self.norm("Tests failed: 2 assertions", "Earlier hit ambiguous_redaction_denied, then pytest failed"),
+    def test_short_free_text_never_returned_raw_and_policy_priority_preserved(self) -> None:
+        for text in (
+            "编译失败",
             "Tests failed: 2 assertions",
-        )
+            "Verification failed",
+            "build broke on step 3",
+            "worker oom-killed: exit 137!",
+            "x" * 20 + " failed",
+        ):
+            with self.subTest(text=text):
+                rc = self.norm(text, "构建阶段编译失败")
+                self.assertEqual(rc, "headless_cli_failed")
+                self.assertTrue(_STRUCTURED_REASON_CODE_RE.fullmatch(rc))
         self.assertEqual(
             self.norm("Verification failed", "", last_remote_policy_error="sensitive_path_denied"),
-            "Verification failed",
+            "headless_cli_failed",
         )
+        self.assertEqual(
+            self.norm("Tests failed", "", default_code="mcp_worker_released"),
+            "mcp_worker_released",
+        )
+        self.assertEqual(
+            self.norm("Tests failed", "", default_code="invalid default with spaces"),
+            "headless_cli_failed",
+        )
+        # Policy token and env/verify classification still take precedence over default fallback.
+        self.assertEqual(
+            self.norm("hit ambiguous_redaction_denied once"),
+            "ambiguous_redaction_denied",
+        )
+        self.assertEqual(
+            self.norm("lacks 'git' in sandbox"),
+            "remote_env_blocked",
+        )
+        self.assertEqual(
+            self.norm("verifyCommands failed"),
+            "remote_verify_failed",
+        )
+        # Short free text must NOT pick summary policy tokens or stale policy state (false-exclusion guard).
+        self.assertEqual(
+            self.norm("compile broke", "earlier saw sensitive_path_denied"),
+            "headless_cli_failed",
+        )
+
+    def test_store_policy_constants_include_env_reasons_without_import_side_effects(self) -> None:
+        for code in ("verify_sandbox_missing_git", "remote_env_blocked"):
+            self.assertIn(code, store_mod.REMOTE_POLICY_EXCLUDE_ROLE_REASONS)
+            self.assertIn(code, store_mod.REASON_ZH)
+            self.assertTrue(store_mod.REASON_ZH[code].strip())
+        self.assertIn("remote_verify_failed", store_mod.REASON_ZH)
+        self.assertNotIn("remote_verify_failed", store_mod.REMOTE_POLICY_EXCLUDE_ROLE_REASONS)
+
+
+class FinishDispatchNoMonkeyPatchTests(unittest.TestCase):
+    def test_call_finish_dispatch_direct_and_preserves_global_constant_identity(self) -> None:
+        seen: list[tuple[str, dict[str, object], frozenset]] = []
+
+        class _Sched:
+            def _finish_dispatch(self, dispatch_id: str, **kwargs: object) -> dict[str, object]:
+                seen.append((dispatch_id, dict(kwargs), store_mod.REMOTE_POLICY_EXCLUDE_ROLE_REASONS))
+                return {"ok": True, "dispatchId": dispatch_id}
+
+        original = store_mod.REMOTE_POLICY_EXCLUDE_ROLE_REASONS
+        mgr = McpLeaseManager.__new__(McpLeaseManager)
+        mgr.scheduler = _Sched()
+        out = mgr._call_finish_dispatch("disp-1", {"passed": False, "reason_code": "remote_env_blocked"})
+        self.assertEqual(out, {"ok": True, "dispatchId": "disp-1"})
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], "disp-1")
+        self.assertEqual(seen[0][1], {"passed": False, "reason_code": "remote_env_blocked"})
+        self.assertIs(seen[0][2], original)
+        self.assertIs(store_mod.REMOTE_POLICY_EXCLUDE_ROLE_REASONS, original)
 
 
 class RemoteReasonEnumSubmitTests(unittest.TestCase):

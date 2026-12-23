@@ -21,6 +21,7 @@
   let hostsCatalogById = new Map();
   let hostsCatalogRevision = 0;
   let reloadingHostsCatalog = false;
+  let hostsCatalogInFlight = null;
   let hostModes = null;
   let hostModeRevision = 0;
   let changingHostMode = "";
@@ -94,47 +95,59 @@
   }
 
   async function loadHostsCatalog({ reload = false } = {}) {
-    if (reloadingHostsCatalog) {
+    if (!reload && reloadingHostsCatalog) {
       // Do not let concurrent SSE workbench_sync clobber an in-flight explicit reload
-      return null;
+      return hostsCatalogInFlight || null;
     }
+    if (reload && reloadingHostsCatalog) return null;
     if (reload) reloadingHostsCatalog = true;
     const revision = ++hostsCatalogRevision;
-    try {
-      const result = reload
-        ? await apiJson("/api/hosts/reload", { method: "POST", body: {} })
-        : await apiJson("/api/hosts");
-      if (revision !== hostsCatalogRevision) return null;
-      if (!result.ok || !Array.isArray(result.data?.hosts)) return null;
-      hostsCatalog = result.data;
-      const nextMap = new Map();
-      for (const h of result.data.hosts) {
-        if (!h || typeof h !== "object") continue;
-        const id = String(h.id || "").trim().toLowerCase();
-        if (id) nextMap.set(id, h);
-      }
-      hostsCatalogById = nextMap;
-      if (hostModes && typeof hostModes === "object" && Array.isArray(result.data.roles)) {
-        const allowedSet = new Set(result.data.roles.map((r) => String(r || "").trim().toLowerCase()));
-        const pruned = {};
-        for (const [k, v] of Object.entries(hostModes)) {
-          if (allowedSet.has(k)) pruned[k] = v;
+    let request = null;
+    request = (async () => {
+      try {
+        const result = reload
+          ? await apiJson("/api/hosts/reload", { method: "POST", body: {} })
+          : await apiJson("/api/hosts");
+        if (revision !== hostsCatalogRevision) {
+          if (hostsCatalogInFlight && hostsCatalogInFlight !== request) {
+            return hostsCatalogInFlight;
+          }
+          return null;
         }
-        hostModes = pruned;
+        if (!result.ok || !Array.isArray(result.data?.hosts)) return null;
+        hostsCatalog = result.data;
+        const nextMap = new Map();
+        for (const h of result.data.hosts) {
+          if (!h || typeof h !== "object") continue;
+          const id = String(h.id || "").trim().toLowerCase();
+          if (id) nextMap.set(id, h);
+        }
+        hostsCatalogById = nextMap;
+        if (hostModes && typeof hostModes === "object" && Array.isArray(result.data.roles)) {
+          const allowedSet = new Set(result.data.roles.map((r) => String(r || "").trim().toLowerCase()));
+          const pruned = {};
+          for (const [k, v] of Object.entries(hostModes)) {
+            if (allowedSet.has(k)) pruned[k] = v;
+          }
+          hostModes = pruned;
+        }
+        syncLeadSelectors();
+        renderHostModeSettings();
+        updateComposerModelUi();
+        updateSessions();
+        if (latestOpsCard) renderOpsCard(latestOpsCard);
+        if (isQuotaPanelVisible()) renderQuotaDashboard();
+        if (activeView === "task") renderActiveWorkspace();
+        syncV5HubStatus();
+        maybeAutoOpenV5Onboarding();
+        return result.data;
+      } finally {
+        if (reload) reloadingHostsCatalog = false;
+        if (hostsCatalogInFlight === request) hostsCatalogInFlight = null;
       }
-      syncLeadSelectors();
-      renderHostModeSettings();
-      updateComposerModelUi();
-      updateSessions();
-      if (latestOpsCard) renderOpsCard(latestOpsCard);
-      if (activeView === "quota") renderQuotaDashboard();
-      if (activeView === "task") renderActiveWorkspace();
-      syncV5HubStatus();
-      maybeAutoOpenV5Onboarding();
-      return result.data;
-    } finally {
-      if (reload) reloadingHostsCatalog = false;
-    }
+    })();
+    hostsCatalogInFlight = request;
+    return request;
   }
   const tierLabels = {
     auto: "常规自动 · 关键确认",
@@ -693,6 +706,10 @@
   let v5Layer2Open = false;
   let v5Layer2Tab = "team";
   let v5Layer2SuppressSync = false;
+
+  function isQuotaPanelVisible() {
+    return activeView === "quota" || (v5Layer2Open && v5Layer2Tab === "team");
+  }
   let v5OnboardOpen = false;
   let v5OnboardAutoShown = false;
   let v5OnboardSelected = new Set();
@@ -2891,9 +2908,11 @@
       if (active && active.kind === "live") {
         void loadTaskMessages(active);
       }
+      const v5Layer2OpsVisible = typeof v5Layer2Open !== "undefined" && v5Layer2Open
+        && (v5Layer2Tab === "system" || v5Layer2Tab === "connect");
       const opsVisible = typeof activeDrawer !== "undefined" && activeDrawer === "ops";
       const opsLoaded = typeof latestOpsCard !== "undefined" && Boolean(latestOpsCard);
-      if (opsVisible || opsLoaded) {
+      if (opsVisible || opsLoaded || v5Layer2OpsVisible) {
         void loadOpsStatus();
       }
       return true;
@@ -4308,7 +4327,7 @@
       const matchedArchived = proj.tasks
         .filter((t) => t.archived && (projHit || taskMatchesQuery(proj, t)))
         .sort((a, b) => taskActivityTs(b) - taskActivityTs(a));
-      if (q && !projHit && !matchedActive.length && !matchedArchived.length) continue;
+      if (q && !projHit && !matchedActive.length) continue;
 
       const isCollapsed = q ? false : Boolean(proj.collapsed);
       const group = node("div", "", "project-group" + (isCollapsed ? " is-collapsed" : ""));
@@ -4608,13 +4627,24 @@
   }
 
   navQuotaBtn?.addEventListener("click", () => {
-    setActiveView(activeView === "quota" ? "task" : "quota");
+    const hostedInLayer2 = Boolean(
+      quotaView
+      && (quotaView.parentNode || (typeof quotaView.closest === "function" && quotaView.closest("#v5-slot-quota")))
+    );
+    if (hostedInLayer2) openV5Layer2("team");
+    else setActiveView("quota");
     if (window.innerWidth <= U1_MOBILE_BREAKPOINT) {
       setMobileSidebarOpen(false);
-      (activeView === "quota" ? quotaSidebarExpand : sidebarExpandBtn)?.focus({ preventScroll: true });
+      navQuotaBtn?.focus?.({ preventScroll: true });
     }
   });
-  quotaBackBtn?.addEventListener("click", () => setActiveView("task"));
+  quotaBackBtn?.addEventListener("click", () => {
+    if (v5Layer2Open) {
+      closeV5Layer2();
+      return;
+    }
+    setActiveView("task");
+  });
 
   function _setBoundedMap(map, key, value, maxEntries = 64) {
     if (map.has(key)) map.delete(key);
@@ -4866,8 +4896,7 @@
       projectModalFeedback.className = "approval-modal-feedback";
     }
     projectModal.hidden = false;
-    if (reducedMotion.matches) projectModal.classList.add("is-open");
-    else { void projectModal.offsetWidth; projectModal.classList.add("is-open"); }
+    projectModal.classList.add("is-open");
     projectNameInput?.focus({ preventScroll: true });
   }
 
@@ -5364,8 +5393,7 @@
     if (prevTimer) { window.clearTimeout(prevTimer); drawerTimers.delete(el); }
     if (open) {
       el.hidden = false;
-      if (reducedMotion.matches) el.classList.add("is-open");
-      else { void el.offsetWidth; el.classList.add("is-open"); }
+      el.classList.add("is-open");
       return;
     }
     el.classList.remove("is-open");
@@ -5681,7 +5709,7 @@
       }
       updateComposerModelUi();
       renderComposerModelPopover();
-      if (activeView === "quota" || liveQuotaPoolsData) renderQuotaDashboard();
+      if (isQuotaPanelVisible() || liveQuotaPoolsData) renderQuotaDashboard();
       if (activeDrawer === "blueprint") renderBlueprintDrawer();
       if (opsDrawer && !opsDrawer.hidden) void loadOpsStatus();
       const label = modelId ? shortModelLabel(roleId) : "端默认";
@@ -6028,7 +6056,7 @@
       modelsCatalog = res.data.roles;
       modelCatalogReadFailed = false;
       updateComposerModelUi();
-      if (activeView === "quota" || liveQuotaPoolsData) renderQuotaDashboard();
+      if (isQuotaPanelVisible() || liveQuotaPoolsData) renderQuotaDashboard();
       if (activeDrawer === "blueprint") renderBlueprintDrawer();
     } else if (!modelsCatalog) {
       modelCatalogReadFailed = true;
@@ -6552,7 +6580,7 @@
   });
   composerModelQuotaLink?.addEventListener("click", () => {
     setComposerModelPopoverOpen(false);
-    setActiveView("quota");
+    openV5Layer2("team");
   });
   document.addEventListener("click", (e) => {
     if (!composerModelPopover || composerModelPopover.hidden || !composerModelWrap) return;
@@ -6836,6 +6864,8 @@
       const baseTier = confirmedPolicy || approvalTier || "auto";
       approvalTierSelect.value = baseTier;
       if (confirmedPolicy && nextTier === confirmedPolicy) {
+        approvalTier = nextTier;
+        try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
         syncPolicyUI();
         return;
       }
@@ -7985,10 +8015,10 @@
       window.clearInterval(quotaAutoRefreshTimer);
       quotaAutoRefreshTimer = null;
     }
-    if (activeView === "quota" && typeof window.setInterval === "function") {
+    if (isQuotaPanelVisible() && typeof window.setInterval === "function") {
       quotaAutoRefreshTimer = window.setInterval(() => {
         if (remoteSessionActive && !remoteSessionAuthenticated) return;
-        if (activeView === "quota" && !document.hidden) {
+        if (isQuotaPanelVisible() && !document.hidden) {
           void triggerAutoQuotaRefresh({ minIntervalMs: 55000 });
         }
       }, QUOTA_AUTO_REFRESH_INTERVAL_MS);
@@ -7998,7 +8028,7 @@
   if (typeof document.addEventListener === "function") {
     document.addEventListener("visibilitychange", () => {
       if (remoteSessionActive && !remoteSessionAuthenticated) return;
-      if (!document.hidden && activeView === "quota") {
+      if (!document.hidden && isQuotaPanelVisible()) {
         void triggerAutoQuotaRefresh({ minIntervalMs: QUOTA_AUTO_REFRESH_INTERVAL_MS });
       }
     });
@@ -8067,7 +8097,7 @@
     }
     if (changed) {
       updateComposerModelUi();
-      if (activeView === "quota" || liveQuotaPoolsData) renderQuotaDashboard();
+      if (isQuotaPanelVisible() || liveQuotaPoolsData) renderQuotaDashboard();
       else if (activeView === "task") {
         const activeTask = findActiveTask();
         if (activeTask) renderTaskChatHistory(activeTask);
@@ -8152,7 +8182,7 @@
     const next = { label, region, ...details };
     if (previous && JSON.stringify(previous) === JSON.stringify(next)) return;
     poolLoginActivity.set(pool.id, next);
-    if (activeView === "quota") renderQuotaDashboard();
+    if (isQuotaPanelVisible()) renderQuotaDashboard();
     if (pool.reauthRole === "kimicode") showToast(label, tone);
   }
 
@@ -9957,9 +9987,12 @@
       el.style.transition = "none";
       el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(1.015)`;
       el.style.zIndex = "3";
-      void el.offsetWidth;
-      el.style.transition = "transform 320ms cubic-bezier(0.22, 1, 0.36, 1)";
-      el.style.transform = "";
+      const replayCardFlight = () => {
+        el.style.transition = "transform 320ms cubic-bezier(0.22, 1, 0.36, 1)";
+        el.style.transform = "";
+      };
+      if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(replayCardFlight);
+      else replayCardFlight();
       window.setTimeout(() => { el.style.transition = ""; el.style.zIndex = ""; }, 340);
     }
   }
@@ -11829,8 +11862,7 @@
     }
 
     approvalModal.hidden = false;
-    if (reducedMotion.matches) approvalModal.classList.add("is-open");
-    else { void approvalModal.offsetWidth; approvalModal.classList.add("is-open"); }
+    approvalModal.classList.add("is-open");
     approvalModalConfirm.focus({ preventScroll: true });
   }
 
@@ -12153,6 +12185,9 @@
         showToast("确认方式已生效：" + (tierLabels[snapPolicy] || snapPolicy), "ok");
       } else if (approvalTierTouched || !approvalTier) {
         approvalTier = snapPolicy;
+        try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
+      } else if (snapPolicy === "strict") {
+        approvalTier = "strict";
         try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
       }
     } else if (!approvalTier) {
@@ -13330,7 +13365,7 @@
             try {
               reloaded = await loadHostsCatalog({ reload: true });
               await Promise.all([loadHostModes(), loadModelsCatalog(), loadOpsStatus()]);
-              if (activeView === "quota") renderQuotaDashboard();
+              if (isQuotaPanelVisible()) renderQuotaDashboard();
               if (activeView === "task") renderActiveWorkspace();
             } finally {
               reloadBtn.disabled = false;
@@ -13634,6 +13669,7 @@
       renderOpsCard(latestOpsCard);
       afterV5OpsStatusLoaded();
       if (activeView === "quota") renderQuotaDashboard();
+      else if (v5Layer2Open && v5Layer2Tab === "team") renderQuotaDashboard();
       return;
     }
 
@@ -13641,6 +13677,7 @@
       latestOpsCard = { ...latestOpsCard, cliHealth: null };
       renderOpsCard(latestOpsCard);
       if (activeView === "quota") renderQuotaDashboard();
+      else if (v5Layer2Open && v5Layer2Tab === "team") renderQuotaDashboard();
     }
     if (res.unavailable) {
       if (opsStatusMsg) opsStatusMsg.textContent = "当前模式未连接运维自检接口（仅在线联调/生产环境可用）。";
@@ -13659,8 +13696,10 @@
   }
 
   function syncLanAccessVisibility() {
-    if (!opsLanAccessBox) return;
-    opsLanAccessBox.hidden = !lanAccessIsLocal();
+    const local = lanAccessIsLocal();
+    if (opsLanAccessBox) opsLanAccessBox.hidden = !local;
+    const lanCard = document.getElementById("v5-lan-card");
+    if (lanCard) lanCard.hidden = !local;
   }
 
   function extractLanUrls(data) {
@@ -13699,8 +13738,12 @@
     if (!box) return;
     if (!lanAccessIsLocal()) {
       box.hidden = true;
+      const lanCard = document.getElementById("v5-lan-card");
+      if (lanCard) lanCard.hidden = true;
       return;
     }
+    const lanCard = document.getElementById("v5-lan-card");
+    if (lanCard) lanCard.hidden = false;
     box.hidden = false;
     const state = rawState && typeof rawState === "object" ? rawState : {};
     const enabled = Boolean(state.lanEnabled ?? state.lan_enabled);
@@ -16241,7 +16284,7 @@
         await loadProjects();
         const active = findActiveTask();
         await Promise.all([active ? loadTaskMessages(active) : null, loadHostsCatalog(), loadModelsCatalog(), loadHostModes()]);
-        if (activeView === "quota") void refreshQuotasApi();
+        if (isQuotaPanelVisible()) void refreshQuotasApi();
       }
     } finally {
       workbenchSyncRunning = false;
@@ -16477,6 +16520,7 @@
   function stopEventTimers() {
     if (eventPollTimer) { window.clearTimeout(eventPollTimer); eventPollTimer = null; }
     if (eventReconnectTimer) { window.clearTimeout(eventReconnectTimer); eventReconnectTimer = null; }
+    if (workbenchSyncDebounceTimer) { window.clearTimeout(workbenchSyncDebounceTimer); workbenchSyncDebounceTimer = null; }
   }
 
   const SSE_RECOVERY_BACKOFF_MS = [3000, 6000, 12000, 20000];
@@ -16508,6 +16552,7 @@
   }
 
   function handleSseForegroundResume() {
+    if (eventsMode === "disabled" || !bootAuthVerified) return;
     if (remoteSessionActive && !remoteSessionAuthenticated) return;
     const idleTooLong = Date.now() - lastSseActivityAt > 35000;
     if (eventsMode !== "sse" || !isEventStreamAlive() || idleTooLong) {
@@ -16518,6 +16563,7 @@
 
   if (typeof window.setInterval === "function") {
     sseWatchdogTimer = window.setInterval(() => {
+      if (eventsMode === "disabled" || !bootAuthVerified) return;
       if (remoteSessionActive && !remoteSessionAuthenticated) return;
       if (eventsMode === "sse" && !document.hidden && Date.now() - lastSseActivityAt > 45000) {
         connectEventStream();
@@ -16761,10 +16807,11 @@
     renderConnectionBanner();
     stopEventTimers();
     void pollEventsOnce(eventStreamGen);
+    const reconnectDelay = 15000 * Math.max(1, sseRecoveryBackoffIndex);
     eventReconnectTimer = window.setTimeout(() => {
       if (remoteSessionActive && !remoteSessionAuthenticated) return;
       if (eventsMode === "polling") connectEventStream();
-    }, 15000);
+    }, reconnectDelay);
   }
 
   function connectEventStream() {
@@ -16862,6 +16909,7 @@
   let remoteSessionActive = false;
   let remoteSessionAuthenticated = true;
   let remoteAuthEpoch = 0;
+  let bootAuthVerified = false;
 
   function poll() {
     const pollEpoch = remoteAuthEpoch;
@@ -16884,7 +16932,9 @@
       }
       void readDraftStatus();
       void loadPendingDrafts();
-      if (activeView === "quota") void refreshQuotasApi();
+      if (typeof isQuotaPanelVisible === "function" ? isQuotaPanelVisible() : activeView === "quota") {
+        void refreshQuotasApi();
+      }
       if (remoteSessionActive && !remoteSessionAuthenticated) {
         snapshotPollTimer = null;
         return;
@@ -16935,122 +16985,6 @@
     } catch (_) {}
   }
 
-  function injectV5Styles() {
-    const rules = [
-      ".sidebar-nav-row { display: none !important; }",
-      ".v5-legacy-nav-proxies { display: none !important; }",
-      ".workbench-v3 .sidebar-body { position: relative; }",
-      ".workbench-v3 .project-tree { position: relative; }",
-      ".workbench-v3 .project-tree > *:not(.rail-active-pill) { position: relative; z-index: 1; }",
-      ".workbench-v3 .project-tree .rail-active-pill { position: absolute; left: 0; right: 0; top: 0; width: auto; height: 30px; margin: 0; padding: 0; border-radius: 9px; background: var(--accent-soft, rgba(81, 69, 217, 0.12)); opacity: 0; pointer-events: none; z-index: 0; transform: translate3d(0, 0, 0); transition: transform 250ms cubic-bezier(0.22, 1, 0.36, 1), height 180ms ease-out, opacity 160ms ease-out; will-change: transform; }",
-      ".workbench-v3 .project-tree .rail-active-pill.is-visible { opacity: 1; }",
-      ".workbench-v3 .project-tree .task-nav-item.is-active { background: transparent; color: var(--accent); font-weight: 600; }",
-      ".v5-proj-head-row { position: relative; display: flex; align-items: center; min-width: 0; border-radius: 9px; }",
-      ".v5-proj-head-row .project-group-head { flex: 1 1 auto; min-width: 0; padding-right: 30px; }",
-      ".proj-nav-more { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); z-index: 2; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--ink-secondary); font-size: 14px; line-height: 1; cursor: pointer; display: inline-grid; place-items: center; opacity: 0; transition: opacity 140ms ease-out, background-color 120ms ease-out, color 120ms ease-out; }",
-      ".v5-proj-head-row:hover .proj-nav-more, .v5-proj-head-row:focus-within .proj-nav-more, .proj-nav-more:focus-visible { opacity: 1; }",
-      ".proj-nav-more:hover { opacity: 1; background: var(--surface-subtle); color: var(--ink); }",
-      "@media (hover: none) { .proj-nav-more { opacity: 1; } }",
-      ".v5-rail-hub { flex: none; display: grid; gap: 4px; padding: 8px 0 6px; border-top: 1px solid var(--u1-line, var(--line)); }",
-      ".workbench-v3 .v5-hub-btn { width: 100%; display: flex; align-items: center; justify-content: flex-start; gap: 8px; min-height: 34px; padding: 6px 10px; border-radius: 9px; font-size: 13px; font-weight: 500; color: var(--ink-secondary); }",
-      ".workbench-v3 .v5-hub-btn > span:first-of-type { flex: 1 1 auto; text-align: left; }",
-      ".workbench-v3 .v5-hub-btn:hover, .workbench-v3 .v5-hub-btn.is-active { background: var(--accent-soft); color: var(--accent); }",
-      ".v5-hub-settings-row { display: flex; align-items: center; gap: 6px; min-width: 0; }",
-      ".v5-hub-settings-row .v5-hub-btn { flex: 1 1 auto; }",
-      ".v5-hub-status { flex: none; padding: 0 8px; font-size: 11px; color: var(--ink-tertiary); white-space: nowrap; }",
-      "#board-view-switch { position: relative; background: var(--surface-subtle, rgba(100, 116, 139, 0.08)); padding: 2px; border-radius: 11px; }",
-      "#board-view-switch .board-view-pill { position: relative; z-index: 1; transition: color 180ms ease-out; }",
-      "#board-view-switch .board-view-pill.is-active, #board-view-switch .board-view-pill.is-active:hover { background: transparent !important; box-shadow: none !important; color: var(--accent); }",
-      ".u1-seg-thumb { position: absolute; left: 0; top: 0; width: 100px; height: 32px; border-radius: 9px; background: var(--surface, #ffffff); box-shadow: 0 1px 4px rgba(15, 23, 42, 0.10), 0 0 0 1px rgba(15, 23, 42, 0.04); transform-origin: 0 0; opacity: 0; pointer-events: none; z-index: 0; transition: transform 250ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease-out; will-change: transform; }",
-      "body[data-theme=\"dark\"] .u1-seg-thumb { background: var(--surface-hi, #262a35); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.32); }",
-      ".u1-seg-thumb.is-ready { opacity: 1; }",
-      "#v5-layer2-backdrop { position: fixed; inset: 0; z-index: 27; background: rgba(15, 23, 42, 0.22); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); opacity: 0; transition: opacity 240ms ease-out; }",
-      "#v5-layer2-backdrop.is-open { opacity: 1; }",
-      "#v5-layer2-sheet { position: fixed; top: 12px; right: 12px; bottom: 12px; left: auto; z-index: 28; width: min(780px, calc(100vw - 24px)); margin: 0; display: flex; flex-direction: column; overflow: hidden; border-radius: 20px; border: 1px solid var(--line); background: var(--surface); background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: saturate(180%) blur(24px); -webkit-backdrop-filter: saturate(180%) blur(24px); box-shadow: -24px 24px 64px rgba(15, 23, 42, 0.20); opacity: 0; transform: translate3d(56px, 0, 0) scale(0.985); transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease-out; }",
-      "#v5-layer2-sheet.is-open { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }",
-      "#v5-layer2-sheet[hidden], #v5-layer2-backdrop[hidden] { display: none !important; }",
-      ".v5-layer2-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--line); }",
-      ".v5-layer2-back { width: 64px; flex: none; }",
-      ".v5-icon-back { transform: rotate(180deg); }",
-      ".v5-layer2-head-spacer { width: 64px; flex: none; }",
-      ".v5-layer2-seg { position: relative; display: flex; align-items: center; gap: 2px; padding: 3px; border-radius: 11px; background: var(--surface-subtle, rgba(100, 116, 139, 0.10)); }",
-      ".v5-seg-btn { position: relative; z-index: 1; border: 0; background: transparent; min-height: 32px; padding: 6px 12px; border-radius: 8px; font-size: 13px; font-weight: 500; color: var(--ink-secondary); cursor: pointer; white-space: nowrap; transition: color 160ms ease-out; }",
-      ".v5-seg-btn:hover { color: var(--ink); }",
-      ".v5-seg-btn.is-active, .v5-seg-btn.is-active:hover { color: var(--accent); font-weight: 600; background: transparent; }",
-      "#v5-layer2-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 16px 20px 24px; }",
-      ".v5-sheet-pane { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-content: start; }",
-      ".v5-sheet-pane[hidden] { display: none !important; }",
-      ".v5-pane-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }",
-      ".v5-pane-caption { font-size: 13px; font-weight: 600; color: var(--ink); }",
-      ".v5-pane-bar-actions { display: flex; align-items: center; gap: 6px; }",
-      ".v5-card { position: relative; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; box-shadow: var(--shadow-card, 0 1px 2px rgba(0, 0, 0, 0.04)); }",
-      "#v5-layer2-sheet .workbench-drawer { position: relative; inset: auto; width: 100%; max-height: none; overflow: visible; opacity: 1; transform: none; pointer-events: auto; transition: none; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: none; padding: 14px 16px; }",
-      "#v5-layer2-sheet .workbench-drawer[hidden] { display: none !important; }",
-      "#v5-layer2-sheet .workbench-review-header { margin-bottom: 10px; }",
-      "#v5-layer2-sheet #quota-view { position: static; width: 100%; min-height: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; overflow: visible; }",
-      "#v5-layer2-sheet #quota-view .pane-header { position: static; padding: 12px 16px 0; border: 0; background: transparent; }",
-      "#v5-layer2-sheet #quota-view .quota-scroll { overflow: visible; padding: 12px 16px 16px; }",
-      "#v5-slot-lan #ops-lan-access-box { margin: 0; background: transparent; border: 0; padding: 0; box-shadow: none; }",
-      ".v5-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }",
-      ".v5-card-title { font-size: 14px; font-weight: 600; color: var(--ink); margin: 0; }",
-      ".v5-tasks-list { display: grid; gap: 6px; }",
-      ".v5-task-main { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; flex: 1 1 auto; min-width: 0; border: 0; background: transparent; text-align: left; cursor: pointer; padding: 2px 0; color: var(--ink); }",
-      ".v5-switch { position: relative; width: 38px; height: 22px; flex: none; padding: 0; border: 0; border-radius: 999px; background: var(--line-strong, #c6d1dc); cursor: pointer; transition: background-color 180ms ease-out; }",
-      ".v5-switch-knob { position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #ffffff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2); transform: translate3d(0, 0, 0); transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1); }",
-      ".v5-switch[aria-checked=\"true\"] { background: var(--accent); }",
-      ".v5-switch[aria-checked=\"true\"] .v5-switch-knob { transform: translate3d(16px, 0, 0); }",
-      ".v5-details summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--ink); }",
-      ".v5-diag-body { display: grid; gap: 6px; margin-top: 10px; font-size: 12px; color: var(--ink-secondary); }",
-      "#v5-pulse-wrap { margin: 0 12px 6px; padding: 7px 12px; border-radius: 11px; background: var(--surface-subtle, rgba(100, 116, 139, 0.06)); border: 1px solid var(--line); font-size: 12px; color: var(--ink-secondary); }",
-      "#v5-pulse-wrap[hidden] { display: none !important; }",
-      ".v5-pulse-strip { display: flex; align-items: center; gap: 8px; min-width: 0; }",
-      ".v5-pulse-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--accent); animation: v5-pulse-breathe 2s ease-out infinite; }",
-      "#v5-pulse-wrap.is-done .v5-pulse-dot { background: var(--ok, #2f8f6b); animation: none; }",
-      "#v5-pulse-wrap.is-warn .v5-pulse-dot { background: var(--warn, #b7791f); animation: none; }",
-      ".v5-pulse-file { font-family: \"Cascadia Code\", \"SFMono-Regular\", Consolas, monospace; color: var(--ink); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
-      ".v5-pulse-diff { flex: none; font-family: \"Cascadia Code\", \"SFMono-Regular\", Consolas, monospace; color: var(--ok, #237a57); font-size: 11px; }",
-      ".v5-pulse-meta { margin-left: auto; flex: none; max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-tertiary); font-size: 11px; }",
-      "@keyframes v5-pulse-breathe { 0% { box-shadow: 0 0 0 0 rgba(81, 69, 217, 0.32); } 70% { box-shadow: 0 0 0 7px rgba(81, 69, 217, 0); } 100% { box-shadow: 0 0 0 0 rgba(81, 69, 217, 0); } }",
-      "#stage-stepper .u1-step { transition: color 200ms ease-out; }",
-      "#stage-stepper.is-v5-all-done .u1-step { color: var(--ok, #237a57); }",
-      "#stage-stepper.is-v5-attention .u1-step.is-now { color: var(--danger, #b91c1c); }",
-      ".glass-sheen { position: relative; }",
-      ".glass-sheen::before { content: \"\"; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; background: radial-gradient(220px circle at var(--mx, -200px) var(--my, -200px), rgba(255, 255, 255, 0.26), rgba(255, 255, 255, 0.05) 45%, transparent 75%); opacity: 0; transition: opacity 200ms ease-out; }",
-      "body[data-theme=\"dark\"] .glass-sheen::before { background: radial-gradient(220px circle at var(--mx, -200px) var(--my, -200px), rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.03) 45%, transparent 75%); }",
-      ".glass-sheen:hover::before { opacity: 1; }",
-      "#v5-onboard-modal { position: fixed; inset: 0; z-index: 32; display: grid; place-items: center; padding: 16px; background: rgba(15, 23, 42, 0.28); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }",
-      "#v5-onboard-modal[hidden] { display: none !important; }",
-      ".v5-onboard-card { width: min(520px, 100%); max-height: min(680px, calc(100dvh - 32px)); overflow-y: auto; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 20px; padding: 20px; box-shadow: 0 24px 64px rgba(15, 23, 42, 0.24); }",
-      ".v5-onboard-sub { margin: -4px 0 12px; font-size: 13px; color: var(--ink-secondary); }",
-      ".v5-onboard-list { display: grid; gap: 8px; margin-bottom: 12px; }",
-      ".v5-onboard-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-subtle, transparent); }",
-      ".v5-onboard-row-main { flex: 1 1 auto; min-width: 0; display: grid; gap: 2px; }",
-      ".v5-onboard-row-title { font-size: 14px; font-weight: 600; }",
-      ".v5-onboard-row-meta { font-size: 12px; color: var(--ink-tertiary); }",
-      ".v5-onboard-status { min-height: 18px; margin-bottom: 12px; font-size: 12px; color: var(--ink-secondary); }",
-      "body.v5-reduced-motion .rail-active-pill, body.v5-reduced-motion .u1-seg-thumb, body.v5-reduced-motion #v5-layer2-sheet, body.v5-reduced-motion #v5-layer2-backdrop, body.v5-reduced-motion .v5-switch, body.v5-reduced-motion .v5-switch-knob, body.v5-reduced-motion .glass-sheen::before { transition: none !important; }",
-      "body.v5-reduced-motion .v5-pulse-dot { animation: none !important; }",
-      "@media (prefers-reduced-motion: reduce) { .rail-active-pill, .u1-seg-thumb, #v5-layer2-sheet, .v5-pulse-dot { transition: none !important; animation: none !important; } }",
-      "@media (max-width: 860px) { #v5-layer2-sheet { top: 0; right: 0; bottom: 0; width: 100vw; max-width: 100vw; border-radius: 0; border: 0; } .v5-layer2-head { flex-wrap: wrap; } .v5-layer2-seg { order: 3; width: 100%; overflow-x: auto; } .v5-layer2-back, .v5-layer2-head-spacer { width: auto; } #v5-layer2-body { padding: 12px; } .v5-pulse-meta { max-width: 36%; } }",
-    ];
-    try {
-      const sheets = Array.from(document.styleSheets || []);
-      const sheet = sheets.find((s) => {
-        try { return String(s.href || "").includes("styles.css"); } catch { return false; }
-      }) || sheets[0];
-      if (!sheet || typeof sheet.insertRule !== "function") return false;
-      for (const rule of rules) {
-        try {
-          const end = sheet.cssRules ? sheet.cssRules.length : 0;
-          sheet.insertRule(rule, end);
-        } catch (_) {}
-      }
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
   function ensureV5RailActivePill() {
     if (!railActivePillEl) railActivePillEl = document.getElementById("rail-active-pill");
     if (!railActivePillEl && typeof document.createElement === "function") {
@@ -17094,8 +17028,10 @@
     }
     const x = rect ? rect.left - Number(swRect?.left || 0) : Number(activeBtn.offsetLeft || 0);
     const y = rect ? rect.top - Number(swRect?.top || 0) : Number(activeBtn.offsetTop || 0);
-    thumbEl.style.setProperty("height", h.toFixed(1) + "px");
-    thumbEl.style.setProperty("transform", `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) scaleX(${(w / 100).toFixed(4)})`);
+    thumbEl.style.setProperty("--u1-seg-x", x.toFixed(1) + "px");
+    thumbEl.style.setProperty("--u1-seg-y", y.toFixed(1) + "px");
+    thumbEl.style.setProperty("--u1-seg-w", w.toFixed(1) + "px");
+    thumbEl.style.setProperty("--u1-seg-h", h.toFixed(1) + "px");
     thumbEl.classList.add("is-ready");
   }
 
@@ -17145,6 +17081,23 @@
     el.hidden = Boolean(hide);
   }
 
+  function syncV5Layer2HostedControls() {
+    const hosted = Boolean(v5Layer2Open);
+    const controls = [
+      quotaBackBtn,
+      quotaSidebarExpand,
+      sessionsDrawerClose,
+      opsDrawerClose,
+      analyticsDrawerClose,
+      approvalsDrawerClose,
+      archiveDrawerClose,
+    ];
+    for (const el of controls) {
+      if (el) el.hidden = hosted;
+    }
+    if (!hosted && typeof syncSidebarExpandVisibility === "function") syncSidebarExpandVisibility();
+  }
+
   function syncV5Layer2PanelsVisibility() {
     const ownership = [
       [sessionsDrawer, "team"],
@@ -17158,6 +17111,7 @@
       setV5PanelHidden(el, !(v5Layer2Open && v5Layer2Tab === ownerTab));
     }
     stageCacheMeter?.setAttribute("aria-expanded", String(v5Layer2Open && v5Layer2Tab === "cache"));
+    syncV5Layer2HostedControls();
   }
 
   function setV5TriggerExpanded(el, expanded, active = expanded) {
@@ -17195,14 +17149,13 @@
     if (sheet) {
       sheet.hidden = false;
       sheet.setAttribute("aria-hidden", "false");
-      if (isMotionReduced()) sheet.classList.add("is-open");
-      else { void sheet.offsetWidth; sheet.classList.add("is-open"); }
+      sheet.classList.add("is-open");
     }
     if (backdrop) {
       backdrop.hidden = false;
       backdrop.classList.add("is-open");
     }
-    shell?.classList?.add("v5-layer2-open");
+    shell?.classList?.add("has-v5-sheet");
 
     for (const t of V5_LAYER2_TABS) {
       const btn = document.getElementById("v5-tab-" + t);
@@ -17231,6 +17184,7 @@
       void loadHostsCatalog();
       renderQuotaDashboard();
       void triggerAutoQuotaRefresh({ minIntervalMs: 3000 });
+      if (typeof syncQuotaAutoRefreshTimer === "function") syncQuotaAutoRefreshTimer();
     } else if (nextTab === "cache") {
       void loadAnalyticsSummary();
     } else if (nextTab === "tasks") {
@@ -17251,6 +17205,7 @@
   function closeV5Layer2(opts = {}) {
     if (!v5Layer2Open) return;
     v5Layer2Open = false;
+    if (typeof stopOpsUpgradePoll === "function") stopOpsUpgradePoll();
     for (const el of [sessionsDrawer, analyticsDrawer, archiveDrawer, approvalsDrawer, opsDrawer]) {
       setV5PanelHidden(el, true);
     }
@@ -17269,12 +17224,26 @@
       backdrop.classList.remove("is-open");
       backdrop.hidden = true;
     }
-    shell?.classList?.remove("v5-layer2-open");
+    shell?.classList?.remove("has-v5-sheet");
+    syncV5Layer2HostedControls();
     syncV5Layer2TriggerStates();
+    const mobileTab = shell?.getAttribute?.("data-mobile-tab") || "";
+    if (mobileTab === "approvals" || mobileTab === "ops") {
+      shell?.setAttribute?.("data-mobile-tab", "chat");
+      const mobileNav = document.getElementById("mobile-bottom-nav");
+      if (mobileNav && typeof mobileNav.querySelectorAll === "function") {
+        for (const btn of mobileNav.querySelectorAll("[data-mobile-tab]")) {
+          const isActive = btn.getAttribute("data-mobile-tab") === "chat";
+          btn.classList?.toggle("is-active", isActive);
+          btn.setAttribute("aria-selected", isActive ? "true" : "false");
+        }
+      }
+    }
     if (activeView === "quota" && !opts.keepQuotaView) {
       v5Layer2SuppressSync = true;
       try { setActiveView("task"); } finally { v5Layer2SuppressSync = false; }
     }
+    if (typeof syncQuotaAutoRefreshTimer === "function") syncQuotaAutoRefreshTimer();
   }
 
   function syncV5RailCounts() {
@@ -17498,8 +17467,7 @@
     if (manual) v5OnboardAutoShown = true;
     renderV5OnboardingList();
     modal.hidden = false;
-    if (isMotionReduced()) modal.classList.add("is-open");
-    else { void modal.offsetWidth; modal.classList.add("is-open"); }
+    modal.classList.add("is-open");
     v5OnboardOpen = true;
   }
 
@@ -17594,6 +17562,7 @@
       const metaParts = [roleLabel, phaseLabel, elapsed ? `已运行 ${elapsed}` : "", runningCards.length > 1 ? `${runningCards.length} 项并行` : ""].filter(Boolean);
       wrap.hidden = false;
       wrap.classList.add("is-live");
+      wrap.classList.toggle("is-visible", !wrap.hidden);
       setV5TextSmooth(fileEl, fileText);
       if (fileEl) fileEl.title = fileText;
       setV5TextSmooth(diffEl, diffText);
@@ -17610,6 +17579,7 @@
       const diffText = delivery ? formatDeliveryDiffStats(delivery) : "";
       wrap.hidden = false;
       wrap.classList.add("is-done");
+      wrap.classList.toggle("is-visible", !wrap.hidden);
       setV5TextSmooth(fileEl, fileText);
       if (fileEl) fileEl.title = fileText;
       setV5TextSmooth(diffEl, diffText);
@@ -17619,17 +17589,25 @@
     if (isFailed || task?.status === "approval" || task?.pendingStrict) {
       wrap.hidden = false;
       wrap.classList.add("is-warn");
+      wrap.classList.toggle("is-visible", !wrap.hidden);
       setV5TextSmooth(fileEl, isFailed ? "执行受阻，需要处理" : "等待你确认后继续");
       setV5TextSmooth(diffEl, "");
       setV5TextSmooth(metaEl, String(task?.statusNote || (isFailed ? "点击查看详情" : "待拍板")).slice(0, 60));
       return;
     }
     wrap.hidden = true;
+    wrap.classList.toggle("is-visible", !wrap.hidden);
+  }
+
+  function syncV5ReducedMotionUi() {
+    document.body?.classList?.toggle("v5-reduced-motion", v5ReducedMotion);
+    if (document.documentElement && typeof document.documentElement.setAttribute === "function") {
+      document.documentElement.setAttribute("data-reduced-motion", v5ReducedMotion ? "true" : "false");
+    }
   }
 
   function initV5WorkbenchShell() {
-    injectV5Styles();
-    document.body?.classList?.toggle("v5-reduced-motion", v5ReducedMotion);
+    syncV5ReducedMotionUi();
     mountV5RealPanels();
     ensureV5RailActivePill();
     positionV5RailActivePill();
@@ -17644,7 +17622,7 @@
         v5ReducedMotion = !v5ReducedMotion;
         try { window.localStorage.setItem("teamup_v5_reduced_motion", v5ReducedMotion ? "1" : "0"); } catch {}
         rmSwitch.setAttribute("aria-checked", String(v5ReducedMotion));
-        document.body?.classList?.toggle("v5-reduced-motion", v5ReducedMotion);
+        syncV5ReducedMotionUi();
       });
     }
 
@@ -17695,17 +17673,31 @@
       positionV5Layer2Thumb();
       positionV5RailActivePill();
     });
-    const sidebarBody = typeof document.querySelector === "function" ? document.querySelector(".sidebar-body") : null;
-    sidebarBody?.addEventListener?.("scroll", positionV5RailActivePill, { passive: true });
 
     if (window.matchMedia && window.matchMedia("(hover: hover) and (pointer: fine)").matches) {
-      document.addEventListener("pointermove", (ev) => {
-        const target = ev.target && typeof ev.target.closest === "function" ? ev.target.closest(".glass-sheen") : null;
+      let sheenRaf = 0;
+      let pendingSheenMove = null;
+      const flushSheenMove = () => {
+        sheenRaf = 0;
+        const pending = pendingSheenMove;
+        pendingSheenMove = null;
+        const target = pending?.target || null;
         if (!target || isMotionReduced()) return;
         const r = target.getBoundingClientRect();
         if (!r.width) return;
-        target.style.setProperty("--mx", (ev.clientX - r.left).toFixed(1) + "px");
-        target.style.setProperty("--my", (ev.clientY - r.top).toFixed(1) + "px");
+        target.style.setProperty("--mx", (pending.clientX - r.left).toFixed(1) + "px");
+        target.style.setProperty("--my", (pending.clientY - r.top).toFixed(1) + "px");
+      };
+      document.addEventListener("pointermove", (ev) => {
+        const target = ev.target && typeof ev.target.closest === "function" ? ev.target.closest(".glass-sheen") : null;
+        if (!target || isMotionReduced()) return;
+        pendingSheenMove = { target, clientX: ev.clientX, clientY: ev.clientY };
+        if (sheenRaf) return;
+        if (typeof window.requestAnimationFrame === "function") {
+          sheenRaf = window.requestAnimationFrame(flushSheenMove);
+        } else {
+          flushSheenMove();
+        }
       }, { passive: true });
     }
 
@@ -17806,6 +17798,7 @@
     const startProtectedBootSync = () => {
       if (protectedBootStarted) return;
       protectedBootStarted = true;
+      bootAuthVerified = true;
       const bootEpoch = remoteAuthEpoch;
       void loadProjects().finally(() => {
         trySelectDeepLinkTask();
@@ -17843,6 +17836,7 @@
       pinLockoutUntilMs = 0;
       remoteAuthenticated = Boolean(isRemoteAuthenticated);
       remoteSessionAuthenticated = true;
+      bootAuthVerified = true;
       if (overlay) overlay.hidden = true;
       if (authErr) authErr.textContent = "";
       if (pinInput) pinInput.value = "";
@@ -17883,6 +17877,7 @@
     const teardownRemoteSessionSync = () => {
       remoteAuthenticated = false;
       remoteSessionAuthenticated = false;
+      bootAuthVerified = false;
       remoteAuthEpoch += 1;
       if (typeof eventStreamGen === "number") {
         eventStreamGen += 1;

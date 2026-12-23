@@ -14,10 +14,25 @@ Covers:
 """
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
+
+# Headless/CI determinism: when a developer host has the optional CodeBuddy CLI
+# installed globally, the shared adapter registry exposes it as a visible host.
+# Keep host-adapter visibility tests environment-independent across the suite.
+if shutil.which("codebuddy") or shutil.which("codebuddy.cmd"):
+    _disabled_hosts = [
+        part.strip().lower()
+        for part in os.environ.get("TEAMUP_DISABLED_HOSTS", "").split(",")
+        if part.strip()
+    ]
+    if "codebuddy" not in _disabled_hosts:
+        _disabled_hosts.append("codebuddy")
+        os.environ["TEAMUP_DISABLED_HOSTS"] = ",".join(_disabled_hosts)
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "window" / "kimi_vendor"
@@ -96,12 +111,18 @@ class TestV085WorkbenchStructure(unittest.TestCase):
     def setUp(self) -> None:
         self.html_bytes = (VENDOR / "index.html").read_bytes()
         self.js_bytes = (VENDOR / "workbench.js").read_bytes()
+        self.css_bytes = (VENDOR / "styles.css").read_bytes()
+        self.mobile_css_bytes = (VENDOR / "mobile.css").read_bytes()
         self.html = self.html_bytes.decode("utf-8")
         self.js = self.js_bytes.decode("utf-8")
+        self.css = self.css_bytes.decode("utf-8")
+        self.mobile_css = self.mobile_css_bytes.decode("utf-8")
 
     def test_pure_lf_syntax_and_strict_csp_no_inline(self) -> None:
         self.assertNotIn(b"\r", self.html_bytes, "index.html must use pure LF")
         self.assertNotIn(b"\r", self.js_bytes, "workbench.js must use pure LF")
+        self.assertNotIn(b"\r", self.css_bytes, "styles.css must use pure LF")
+        self.assertNotIn(b"\r", self.mobile_css_bytes, "mobile.css must use pure LF")
         csp = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', self.html)
         self.assertIsNotNone(csp)
         policy = csp.group(1)
@@ -122,8 +143,9 @@ class TestV085WorkbenchStructure(unittest.TestCase):
         self.assertNotIn("innerHTML", self.js)
         self.assertNotIn("insertAdjacentHTML", self.js)
         self.assertNotIn("document.write", self.js)
-        self.assertIn("styles.css", self.js)  # CSSOM injection target
-        self.assertIn("insertRule", self.js)
+        self.assertNotIn("injectV5Styles", self.js, "V5 styles must live in styles.css, not JS injection")
+        self.assertNotIn("insertRule", self.js, "No CSSOM rule injection at runtime")
+        self.assertNotIn("document.styleSheets", self.js)
 
         proc = subprocess.run(
             ["node", "--check", str(VENDOR / "workbench.js")],
@@ -254,8 +276,11 @@ class TestV085WorkbenchStructure(unittest.TestCase):
         board_switch = re.search(r'<div class="board-view-switch[^"]*" id="board-view-switch".*?</div>', self.html, re.S)
         self.assertIsNotNone(board_switch)
         self.assertIn('class="u1-seg-thumb" id="board-seg-thumb"', board_switch.group(0))
-        self.assertIn("scaleX(", self.js)
-        self.assertIn("translate3d(", self.js)
+        self.assertNotIn("scaleX(", self.js, "Segment thumb must not squash radius via scaleX")
+        for prop in ("--u1-seg-x", "--u1-seg-y", "--u1-seg-w", "--u1-seg-h"):
+            self.assertIn(prop, self.js)
+            self.assertIn(f"var({prop}", self.css)
+        self.assertIn("translate3d(", self.css)
         self.assertIn("animateV5Directional", self.js)
 
         self.assertIn('id="v5-pulse-wrap"', self.html)
@@ -271,9 +296,95 @@ class TestV085WorkbenchStructure(unittest.TestCase):
         self.assertIn('id="v5-reduced-motion-toggle"', self.html)
         self.assertIn('role="switch"', self.html)
         self.assertIn("teamup_v5_reduced_motion", self.js)
+        self.assertIn('data-reduced-motion', self.js)
+        self.assertIn('document.documentElement.setAttribute("data-reduced-motion"', self.js)
+        self.assertIn("html[data-reduced-motion=\"true\"]", self.css)
 
         self.assertIn("if (event.isComposing || event.keyCode === 229) return;", self.js)
         self.assertIn('!event.isComposing && event.keyCode !== 229', self.js)
+
+    def test_v085_review_p0_p1_p2_contracts(self) -> None:
+        # P0-1: hosts catalog concurrent calls wait on the latest in-flight request.
+        self.assertIn("let hostsCatalogInFlight = null;", self.js)
+        load_hosts = self.js[self.js.index("function loadHostsCatalog("): self.js.index("\n  const tierLabels = {")]
+        self.assertIn("if (!reload && reloadingHostsCatalog)", load_hosts)
+        self.assertIn("return hostsCatalogInFlight || null;", load_hosts)
+        self.assertIn("if (hostsCatalogInFlight && hostsCatalogInFlight !== request)", load_hosts)
+        self.assertIn("return hostsCatalogInFlight;", load_hosts)
+
+        # P0-2: switching back to confirmed policy updates tier/localStore; strict backend respected.
+        self.assertIn('approvalTier = nextTier;\n        try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}\n        syncPolicyUI();', self.js)
+        update_sessions = _extract_js_function(self.js, "function updateSessions(")
+        self.assertIn('} else if (snapPolicy === "strict") {', update_sessions)
+        self.assertIn('approvalTier = "strict";', update_sessions)
+
+        # P0-3: pulse wrap visibility class toggled in sync with hidden.
+        self.assertIn('wrap.classList.toggle("is-visible", !wrap.hidden);', self.js)
+
+        # P1-4: cold-start auth gate + stopEventTimers clears debounce timer.
+        self.assertIn("let bootAuthVerified = false;", self.js)
+        self.assertIn("bootAuthVerified = true;", self.js)
+        self.assertIn("bootAuthVerified = false;", self.js)
+        resume = _extract_js_function(self.js, "function handleSseForegroundResume() {")
+        self.assertIn('if (eventsMode === "disabled" || !bootAuthVerified) return;', resume)
+        stop_timers = _extract_js_function(self.js, "function stopEventTimers() {")
+        self.assertIn("workbenchSyncDebounceTimer", stop_timers)
+        self.assertIn("window.clearTimeout(workbenchSyncDebounceTimer)", stop_timers)
+
+        # P1-5: onboarding modal above mobile bottom nav; layer2 mobile safe-area padding + tab restore.
+        onboard_css = self.css[self.css.index("#v5-onboard-modal {"):]
+        self.assertIn("z-index: 106;", onboard_css[: onboard_css.index("}") + 1])
+        self.assertIn(".remote-auth-overlay", self.mobile_css)
+        self.assertIn("z-index: 120;", self.mobile_css)
+        self.assertIn(".mobile-bottom-nav", self.mobile_css)
+        self.assertIn("z-index: 95;", self.mobile_css)
+        self.assertIn("#v5-layer2-body", self.mobile_css)
+        self.assertIn("padding-bottom: calc(68px + env(safe-area-inset-bottom, 0px));", self.mobile_css)
+        close_layer2 = self.js[self.js.index("function closeV5Layer2("): self.js.index("\n  function syncV5RailCounts() {")]
+        self.assertIn('data-mobile-tab', close_layer2)
+        self.assertIn('mobileTab === "approvals" || mobileTab === "ops"', close_layer2)
+        self.assertIn('shell?.setAttribute?.("data-mobile-tab", "chat")', close_layer2)
+
+        # P1-6: unified CSS, has-v5-sheet depth class, no dead legacy Layer2 classes/animations.
+        self.assertIn("has-v5-sheet", self.js)
+        self.assertNotIn("v5-layer2-open", self.js)
+        self.assertNotIn(".v5-sheet-backdrop", self.css)
+        self.assertNotIn(".v5-sheet-head", self.css)
+        self.assertNotIn(".v5-sheet-seg-btn", self.css)
+        self.assertNotIn(".v5-onboard-backdrop", self.css)
+        self.assertNotIn("v5SheetSlideIn", self.css)
+        sheet_css = self.css[self.css.index("#v5-layer2-sheet {"):]
+        sheet_rule = sheet_css[: sheet_css.index("}") + 1]
+        self.assertNotIn("animation:", sheet_rule, "Sheet opening must not race keyframes against transition")
+        for selector in (".v5-seg-btn", ".v5-switch", "#v5-pulse-wrap", "#v5-layer2-body", ".v5-onboard-card"):
+            self.assertIn(selector, self.css)
+
+        # P1-7: quota panel visibility helper + direct Layer2 team routing + hosted control hiding.
+        self.assertIn("function isQuotaPanelVisible() {", self.js)
+        quota_vis = _extract_js_function(self.js, "function isQuotaPanelVisible() {")
+        self.assertIn('activeView === "quota" || (v5Layer2Open && v5Layer2Tab === "team")', quota_vis)
+        self.assertIn('composerModelQuotaLink?.addEventListener("click", () => {\n    setComposerModelPopoverOpen(false);\n    openV5Layer2("team");', self.js)
+        nav_quota = self.js[self.js.index('navQuotaBtn?.addEventListener("click"'):]
+        self.assertIn('openV5Layer2("team");', nav_quota[:420])
+        self.assertNotIn('setActiveView(activeView === "quota"', nav_quota[:420])
+        self.assertIn("#v5-layer2-sheet #quota-back-btn", self.css)
+        self.assertIn("#v5-layer2-sheet #quota-sidebar-expand", self.css)
+
+        # P2-8..12 contracts.
+        self.assertIsNone(re.search(r"void\s+[\w$.?]+\s*\.offsetWidth", self.js), "No forced offsetWidth reflow")
+        self.assertNotIn("sidebarBody", self.js, "Redundant sidebar-body scroll listener removed")
+        self.assertIn("requestAnimationFrame(flushSheenMove)", self.js)
+        self.assertIn("if (sheenRaf) return;", self.js)
+        sync_lan = _extract_js_function(self.js, "function syncLanAccessVisibility() {")
+        self.assertIn("v5-lan-card", sync_lan)
+        self.assertIn('if (q && !projHit && !matchedActive.length) continue;', self.js)
+        self.assertNotIn("!matchedArchived.length", self.js)
+        polling = _extract_js_function(self.js, "function startPollingFallback() {")
+        self.assertIn("const reconnectDelay = 15000 * Math.max(1, sseRecoveryBackoffIndex);", polling)
+        self.assertIn('stopOpsUpgradePoll();', close_layer2)
+        epoch_fn = _extract_js_function(self.js, "function syncServerEpoch(")
+        self.assertIn('v5Layer2Tab === "system" || v5Layer2Tab === "connect"', epoch_fn)
+        self.assertIn("void loadOpsStatus();", epoch_fn)
 
 
 class TestV085WorkbenchVM(unittest.TestCase):
@@ -540,6 +651,16 @@ function boot(config) {
   const splitPane = getEl("todos-split");
   bodyEl.append(shell, splitPane);
 
+  const mobileNav = getEl("mobile-bottom-nav", "nav");
+  mobileNav.className = "mobile-bottom-nav";
+  for (const [tab, active] of [["chat", true], ["board", false], ["approvals", false], ["ops", false]]) {
+    const tabBtn = makeEl("mobile-tab-" + tab, "button");
+    tabBtn.setAttribute("data-mobile-tab", tab);
+    tabBtn.setAttribute("aria-selected", String(active));
+    if (active) tabBtn.classList.add("is-active");
+    mobileNav.append(tabBtn);
+  }
+
   const pill = getEl("rail-active-pill");
   pill.className = "rail-active-pill";
   projectTree.append(pill);
@@ -693,7 +814,15 @@ function boot(config) {
           },
         });
       }
+      if (u.includes("/api/auth/status")) {
+        return wrap(config.authStatus || { remote: false, authenticated: true });
+      }
       if (u.includes("/api/hosts") && !u.includes("reload")) {
+        if (Array.isArray(config.hostsCalls) && config.hostsCalls.length) {
+          const call = config.hostsCalls.shift();
+          if (call.delayMs) await new Promise((resolve) => setTimeout(resolve, call.delayMs));
+          return wrap({ ok: true, hosts: call.hosts, roles: call.roles || ["codex", "kimicode"], leadRoles: ["codex", "antigravity"] });
+        }
         return wrap({ ok: true, hosts: config.catalogHosts, roles: ["codex", "kimicode"], leadRoles: ["codex", "antigravity"] });
       }
       if (u.includes("/api/ops/status")) {
@@ -765,6 +894,22 @@ function boot(config) {
   });
   ctx.window.localStorage = win.localStorage;
 
+  const instrumentedSrc = (() => {
+    const closure = "\n})();";
+    const at = src.lastIndexOf(closure);
+    return src.slice(0, at) + `
+  window.__v085Test = {
+    loadHostsCatalog,
+    isQuotaPanelVisible,
+    syncServerEpoch,
+    syncLanAccessVisibility,
+    getHostsCatalog: () => hostsCatalog,
+    getApprovalTier: () => approvalTier,
+    getConfirmedPolicy: () => confirmedPolicy,
+    getBootAuthVerified: () => bootAuthVerified,
+  };
+` + src.slice(at);
+  })();
   const settle = async (n = 10) => {
     for (let i = 0; i < n; i += 1) {
       await new Promise((r) => setImmediate(r));
@@ -786,10 +931,11 @@ function boot(config) {
   }
 
   return {
-    byId, getEl, projectTree, boardBtns, formEl, bodyEl, lsData, insertedRules, animLog, fetchUrls,
+    byId, getEl, projectTree, boardBtns, formEl, bodyEl, lsData, insertedRules, animLog, fetchUrls, rafQueue,
     get styleTagCount() { return styleTagCount; },
     get submitRequests() { return submitRequests; },
-    ctx, src, settle, collectText, fireDoc, snapshot,
+    get api() { return win.__v085Test; },
+    ctx, src: instrumentedSrc, settle, collectText, fireDoc, snapshot,
   };
 }
 
@@ -830,8 +976,16 @@ async function run() {
   const get = (id) => s1.getEl(id);
   // 1. Default turbo despite snapshot approvalPolicy="auto"
   assert.strictEqual(get("approval-tier").value, "turbo", "Default approval tier must be turbo and not clobbered by snapshot auto");
-  assert.ok(s1.insertedRules.length > 30, "CSSOM rules should be injected into same-origin stylesheet");
+  assert.strictEqual(s1.insertedRules.length, 0, "V5 styles live in styles.css, no runtime CSSOM injection");
   assert.strictEqual(s1.styleTagCount, 0, "Must never create <style> elements under strict CSP");
+
+  // 1b. P0-2: user can switch back to confirmed auto policy and persist it
+  const tierSelect = get("approval-tier");
+  tierSelect.value = "auto";
+  tierSelect.dispatch("change");
+  assert.strictEqual(tierSelect.value, "auto", "Switching back to confirmed auto policy keeps selection");
+  assert.strictEqual(s1.lsData.get("teamup_v4_tier"), "auto", "Confirmed policy switch persists to localStorage");
+  assert.strictEqual(s1.api.getApprovalTier(), "auto", "Approval tier state follows confirmed policy");
 
   // 2. Left rail: no inline archived rows, proj-nav-more present, rail pill visible & sliding
   assert.strictEqual(s1.projectTree.querySelectorAll(".task-archive-toggle").length, 0, "Sidebar tree must not render inline archive toggle");
@@ -861,6 +1015,7 @@ async function run() {
   // 3. Pulse strip shows real executing file and line deltas
   const pulse = get("v5-pulse-wrap");
   assert.strictEqual(pulse.hidden, false, "Pulse strip visible while task is running");
+  assert.ok(pulse.classList.contains("is-visible"), "Pulse wrap gets is-visible when shown (not collapsed 0fr)");
   assert.ok(s1.collectText(pulse).includes("window/kimi_vendor/index.html"), "Pulse shows executing file path");
   assert.ok(s1.collectText(pulse).includes("+42") && s1.collectText(pulse).includes("3"), "Pulse shows line insertions/deletions");
 
@@ -870,13 +1025,18 @@ async function run() {
   diffTab.click();
   assert.strictEqual(get("todos-diff-view").hidden, false, "Diff view shown after clicking 改动 tab");
   assert.strictEqual(get("todos-columns").hidden, true, "Kanban columns hidden after switching to 改动");
-  assert.ok(get("board-seg-thumb").classList.contains("is-ready"), "Board seg thumb positioned and visible");
-  assert.ok(get("board-seg-thumb").style.getPropertyValue("transform").includes("scaleX("), "Board seg thumb uses GPU transform");
+  const segThumb = get("board-seg-thumb");
+  assert.ok(segThumb.classList.contains("is-ready"), "Board seg thumb positioned and visible");
+  for (const prop of ["--u1-seg-x", "--u1-seg-y", "--u1-seg-w", "--u1-seg-h"]) {
+    assert.ok(segThumb.style.getPropertyValue(prop).endsWith("px"), `Board seg thumb sets ${prop} without scaleX`);
+  }
+  assert.strictEqual(segThumb.style.getPropertyValue("transform"), "", "Board seg thumb avoids scaleX transform");
   assert.ok(s1.animLog.length > animsBefore, "Directional WAAPI fade played on board view switch");
 
   // 5. Layer 2 tasks segment via bottom entry
   get("v5-tasks-entry").click();
   assert.strictEqual(get("v5-layer2-sheet").hidden, false, "Layer 2 sheet opens");
+  assert.ok(get("teamup-workbench").classList.contains("has-v5-sheet"), "Layer 1 uses unified has-v5-sheet depth class");
   assert.strictEqual(get("v5-tab-tasks").getAttribute("aria-selected"), "true", "任务管理 tab selected");
   for (const p of ["team", "cache", "connect", "system"]) assert.strictEqual(get("v5-pane-" + p).hidden, true, p + " pane hidden");
   assert.strictEqual(get("v5-pane-tasks").hidden, false, "tasks pane visible");
@@ -920,14 +1080,18 @@ async function run() {
   get("v5-onboard-later").click();
   assert.strictEqual(get("v5-onboard-modal").hidden, true, "稍后设置 closes manually opened onboarding");
 
-  // 9. Reduced motion switch toggles aria-checked and body class
+  // 9. Reduced motion switch toggles aria-checked, body class and html data attribute
   const rmBtn = get("v5-reduced-motion-toggle");
+  const htmlEl = s1.ctx.document.documentElement;
+  assert.strictEqual(htmlEl.getAttribute("data-reduced-motion"), "false", "Reduced-motion html attr starts false");
   rmBtn.click();
   assert.strictEqual(rmBtn.getAttribute("aria-checked"), "true", "减弱动效 switch turns on");
   assert.ok(s1.bodyEl.classList.contains("v5-reduced-motion"), "Body reduced-motion class applied");
+  assert.strictEqual(htmlEl.getAttribute("data-reduced-motion"), "true", "html data-reduced-motion synced on");
   rmBtn.click();
   assert.strictEqual(rmBtn.getAttribute("aria-checked"), "false", "减弱动效 switch turns back off");
   assert.ok(!s1.bodyEl.classList.contains("v5-reduced-motion"), "Body reduced-motion class removed");
+  assert.strictEqual(htmlEl.getAttribute("data-reduced-motion"), "false", "html data-reduced-motion synced off");
 
   // 10. IME isComposing / keyCode===229 protection
   const draftMsg = get("draft-message");
@@ -942,14 +1106,22 @@ async function run() {
   // 11. Legacy sidebar buttons route through Layer 2; glass-sheen pointermove micro-glow
   get("v5-layer2-close").click();
   assert.strictEqual(get("v5-layer2-sheet").hidden, true, "Close button closes Layer 2");
+  assert.ok(!get("teamup-workbench").classList.contains("has-v5-sheet"), "has-v5-sheet removed when Layer 2 closes");
   get("rail-sessions").click();
   assert.strictEqual(get("v5-layer2-sheet").hidden, false, "Legacy rail-sessions opens Layer 2");
   assert.strictEqual(get("v5-tab-team").getAttribute("aria-selected"), "true", "Legacy rail-sessions proxies to team tab");
   get("v5-layer2-close").click();
 
-  s1.fireDoc("pointermove", { target: s1.byId.get("v5-tasks-active-card") || get("v5-tasks-active-card"), clientX: 50, clientY: 45 });
+  await s1.settle(2);
   const sheen = get("v5-tasks-active-card");
-  assert.ok(sheen.style.getPropertyValue("--mx").endsWith("px"), "glass-sheen pointermove sets --mx");
+  const queuedBefore = s1.rafQueue.length;
+  s1.fireDoc("pointermove", { target: sheen, clientX: 50, clientY: 45 });
+  s1.fireDoc("pointermove", { target: sheen, clientX: 70, clientY: 55 });
+  assert.strictEqual(s1.rafQueue.length, queuedBefore + 1, "glass-sheen pointermove is throttled to one rAF");
+  assert.strictEqual(sheen.style.getPropertyValue("--mx"), "", "glass-sheen defers glow to rAF");
+  await s1.settle(2);
+  assert.strictEqual(sheen.style.getPropertyValue("--mx"), "50.0px", "glass-sheen applies latest --mx after rAF");
+  assert.strictEqual(sheen.style.getPropertyValue("--my"), "15.0px", "glass-sheen applies latest --my after rAF");
 
   // connect segment: real LAN box hosted in connect slot + real feishu status from ops capabilities
   get("v5-tab-connect").click();
@@ -964,16 +1136,57 @@ async function run() {
   assert.strictEqual(get("workbench-ops-drawer").hidden, false, "Real ops drawer (自检与受控换绑) visible in system segment");
   assert.ok(!get("workbench-ops-drawer").querySelector("#ops-lan-access-box") || !get("workbench-ops-drawer").children.includes(get("ops-lan-access-box")), "LAN box not duplicated inside system pane");
   assert.ok(s1.collectText(get("v5-diag-body")).includes("dep-v085-test"), "Layer 3 diagnostics populated from real deployment data");
+  s1.fetchUrls.length = 0;
+  assert.strictEqual(s1.api.syncServerEpoch("ep-v085"), false, "Initial server epoch recorded");
+  s1.fetchUrls.length = 0;
+  assert.strictEqual(s1.api.syncServerEpoch("ep-v085-next"), true, "Server epoch change detected");
+  assert.ok(s1.fetchUrls.some((u) => u.includes("/api/ops/status")), "Epoch change refreshes Layer2 system/connect ops status");
   get("v5-layer2-close").click();
 
-  // Legacy quota button opens Layer 2 team segment and keeps splitPane hidden while active
+  // Legacy quota button and composer quota link open Layer 2 team without hiding splitPane
+  assert.strictEqual(get("todos-split").hidden, false, "splitPane stays visible before quota routing");
   get("nav-quota-btn").click();
   assert.strictEqual(get("v5-layer2-sheet").hidden, false, "Legacy nav-quota-btn routes into Layer 2");
   assert.strictEqual(get("v5-tab-team").getAttribute("aria-selected"), "true", "Legacy quota routes to team tab with 额度统计");
   assert.strictEqual(get("quota-view").hidden, false, "quota-view visible in team segment");
+  assert.strictEqual(get("todos-split").hidden, false, "Quota Layer2 keeps main splitPane visible on the left");
+  assert.strictEqual(get("quota-back-btn").hidden, true, "Hosted quota hide redundant back button");
+  assert.strictEqual(get("quota-sidebar-expand").hidden, true, "Hosted quota hide redundant sidebar expand");
+  assert.strictEqual(s1.api.isQuotaPanelVisible(), true, "isQuotaPanelVisible true for Layer2 team tab");
+  s1.fetchUrls.length = 0;
+  assert.strictEqual(s1.api.syncServerEpoch("ep-v085-quota"), true, "Epoch change while Layer2 team open");
+  assert.ok(s1.fetchUrls.some((u) => u.includes("/api/ops/status")) || s1.fetchUrls.some((u) => u.includes("/api/quotas")), "Layer2 team state refresh on epoch");
   get("quota-back-btn").click();
-  assert.strictEqual(get("v5-layer2-sheet").hidden, true, "quota-back-btn returns from Layer 2 to task workspace");
-  assert.strictEqual(get("todos-split").hidden, false, "Main split workspace restored after leaving quota view");
+  assert.strictEqual(get("v5-layer2-sheet").hidden, true, "quota-back-btn closes Layer 2 when invoked");
+  assert.strictEqual(get("todos-split").hidden, false, "Main split workspace remains visible after leaving quota view");
+  assert.strictEqual(s1.api.isQuotaPanelVisible(), false, "isQuotaPanelVisible false after closing Layer2 team");
+
+  get("composer-model-quota-link").click();
+  assert.strictEqual(get("v5-layer2-sheet").hidden, false, "composer quota link opens Layer 2 team");
+  assert.strictEqual(get("v5-tab-team").getAttribute("aria-selected"), "true", "composer quota link selects team tab");
+  assert.strictEqual(get("todos-split").hidden, false, "composer quota link keeps splitPane visible");
+  get("v5-layer2-close").click();
+
+  // P1-5: closing Layer2 restores mobile bottom nav from approvals/ops back to chat
+  const mobileNav = get("mobile-bottom-nav");
+  const mobileTabBtns = mobileNav.querySelectorAll("[data-mobile-tab]");
+  get("teamup-workbench").setAttribute("data-mobile-tab", "approvals");
+  get("v5-tasks-entry").click();
+  get("v5-layer2-close").click();
+  assert.strictEqual(get("teamup-workbench").getAttribute("data-mobile-tab"), "chat", "Layer2 close restores mobile tab to chat");
+  const chatTabBtn = mobileTabBtns.find((b) => b.getAttribute("data-mobile-tab") === "chat");
+  const approvalsTabBtn = mobileTabBtns.find((b) => b.getAttribute("data-mobile-tab") === "approvals");
+  assert.ok(chatTabBtn.classList.contains("is-active") && chatTabBtn.getAttribute("aria-selected") === "true", "chat bottom nav active after restore");
+  assert.ok(!approvalsTabBtn.classList.contains("is-active") && approvalsTabBtn.getAttribute("aria-selected") === "false", "approvals bottom nav deactivated");
+
+  // P2-10: sidebar search skips projects whose only matching task is archived (no empty folder)
+  const searchInput = get("sidebar-search-input");
+  searchInput.value = "旧版归档";
+  searchInput.dispatch("input");
+  assert.strictEqual(s1.projectTree.querySelectorAll(".project-group").length, 0, "No empty project folder when only archived task matches");
+  assert.ok(s1.collectText(s1.projectTree).includes("未找到匹配"), "Search shows no-match empty hint instead of empty folder");
+  searchInput.value = "";
+  searchInput.dispatch("input");
 
   // 12. Scenario 2: manual choice memory preserved + ready hosts skip auto onboarding
   const s2 = boot({
@@ -991,6 +1204,52 @@ async function run() {
   assert.strictEqual(s2.getEl("v5-onboard-modal").hidden, true, "Onboarding must NOT auto-open when at least one host is ready");
   assert.strictEqual(s2.getEl("v5-hub-status").hidden, false, "Hub readiness status visible when known");
   assert.strictEqual(s2.getEl("v5-hub-status").textContent, "1 可用", "Hub readiness count computed dynamically from real hosts");
+  assert.strictEqual(s2.getEl("v5-pulse-wrap").hidden, true, "Pulse hidden when no running task");
+  assert.ok(!s2.getEl("v5-pulse-wrap").classList.contains("is-visible"), "Pulse wrap drops is-visible when hidden");
+
+  // 13. Scenario 3: P0-2 server strict policy respected when user has not touched tier
+  const s3 = boot({
+    snapshot: { ok: true, online: true, approvalPolicy: "strict", task: null, agents: [] },
+    opsHosts: { codex: { status: "ready" } },
+    catalogHosts: [{ id: "codex", label: "Codex", status: "ready", enabled: true, configured: true }],
+  });
+  vm.runInContext(s3.src, s3.ctx, { filename: "workbench.js" });
+  await s3.settle(12);
+  assert.strictEqual(s3.getEl("approval-tier").value, "strict", "Server strict policy syncs for untouched user");
+  assert.strictEqual(s3.lsData.get("teamup_v4_tier"), "strict", "Strict policy persisted rather than downgraded to turbo");
+
+  // 14. Scenario 4: P0-1 concurrent loadHostsCatalog waits for latest in-flight result
+  const hostsCalls = [];
+  const s4 = boot({
+    snapshot: { ok: true, online: true, approvalPolicy: "auto", task: null, agents: [] },
+    opsHosts: { codex: { status: "ready" } },
+    catalogHosts: [{ id: "codex", label: "Codex", status: "ready", enabled: true, configured: true }],
+    hostsCalls,
+  });
+  vm.runInContext(s4.src, s4.ctx, { filename: "workbench.js" });
+  await s4.settle(12);
+  hostsCalls.push(
+    { delayMs: 5, hosts: [{ id: "stale", label: "Stale", status: "missing", enabled: true, configured: false }] },
+    { delayMs: 25, hosts: [{ id: "fresh", label: "Fresh", status: "ready", enabled: true, configured: true }] },
+  );
+  const firstLoad = s4.api.loadHostsCatalog();
+  const secondLoad = s4.api.loadHostsCatalog();
+  const [firstResult, secondResult] = await Promise.all([firstLoad, secondLoad]);
+  assert.strictEqual(firstResult?.hosts?.[0]?.id, "fresh", "Superseded caller resolves with latest data instead of null");
+  assert.strictEqual(secondResult?.hosts?.[0]?.id, "fresh", "Latest caller resolves with freshest hosts data");
+  assert.strictEqual(s4.api.getHostsCatalog()?.hosts?.[0]?.id, "fresh", "Latest hosts catalog landed");
+
+  // 15. Scenario 5: P2 remote session hides both LAN box and outer v5-lan-card
+  const s5 = boot({
+    authStatus: { remote: true, authenticated: true },
+    snapshot: { ok: true, online: true, approvalPolicy: "auto", task: null, agents: [] },
+    opsHosts: { codex: { status: "ready" } },
+    catalogHosts: [{ id: "codex", label: "Codex", status: "ready", enabled: true, configured: true }],
+  });
+  vm.runInContext(s5.src, s5.ctx, { filename: "workbench.js" });
+  await s5.settle(14);
+  assert.strictEqual(s5.getEl("ops-lan-access-box").hidden, true, "Remote session hides LAN access box");
+  assert.strictEqual(s5.getEl("v5-lan-card").hidden, true, "Remote session also hides outer v5-lan-card");
 
   console.log("V085_VM_ALL_OK");
 }

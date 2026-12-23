@@ -289,6 +289,43 @@ class TestCodeBuddyAdapter(unittest.TestCase):
             self.assertIsNone(res3["defaultEffort"])
             self.assertFalse(res3["supportsEffortOverride"])
 
+    def test_probe_codebuddy_supported_efforts_filters_unsupported_levels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            cb_dir = home / ".codebuddy"
+            cb_dir.mkdir(parents=True, exist_ok=True)
+            (cb_dir / "settings.json").write_text(
+                json.dumps({"model": "cb-model-x", "effort": "none"}),
+                encoding="utf-8",
+            )
+            (cb_dir / "models.json").write_text(
+                json.dumps({
+                    "models": [
+                        {
+                            "id": "cb-model-x",
+                            "reasoning": {
+                                "supportedEfforts": ["none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max"]
+                            },
+                        },
+                        {
+                            "id": "cb-model-none-only",
+                            "reasoning": {"supportedEfforts": ["none", "ultra"]},
+                        },
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            res = _probe_codebuddy(home, help_text="", run_subprocess=False)
+            models = {m["id"]: m for m in res["availableModels"]}
+            self.assertEqual(
+                models["cb-model-x"]["supportedEfforts"],
+                ["minimal", "low", "medium", "high", "xhigh", "max"],
+            )
+            self.assertEqual(models["cb-model-x"]["efforts"], ["minimal", "low", "medium", "high", "xhigh", "max"])
+            self.assertIsNone(res["defaultEffort"])
+            self.assertNotIn("supportedEfforts", models["cb-model-none-only"])
+            self.assertEqual(models["cb-model-none-only"]["efforts"], [])
+
     def test_build_argv_effort_override(self) -> None:
         adapter = CodeBuddyAdapter()
         cli = HostCliInfo(role="codebuddy", configured=True, exe="/usr/local/bin/codebuddy", status="ready")

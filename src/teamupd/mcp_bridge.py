@@ -49,7 +49,6 @@ from .runtime import (
     classify_out_of_scope_path,
     format_scope_mismatch_summary,
 )
-from . import store as _store
 from .store import StoreError
 
 
@@ -116,12 +115,6 @@ _REMOTE_VERIFY_FAIL_RE = re.compile(
     r"(?:verifyCommands|verify_hook|pytest|unittest|CR\s+byte)",
     re.IGNORECASE,
 )
-
-_FINISH_DISPATCH_POLICY_LOCK = threading.Lock()
-_store.REASON_ZH.setdefault("verify_sandbox_missing_git", "远端验证沙箱缺少 git（已排除远端角色）")
-_store.REASON_ZH.setdefault("remote_env_blocked", "远端运行环境缺少必要工具或受容器限制（已排除远端角色）")
-_store.REASON_ZH.setdefault("remote_verify_failed", "远端验证未通过")
-
 
 def _is_sensitive_workspace_path(rel: str) -> bool:
     clean = _strip_dot_slash(str(rel or "")).replace("\\", "/")
@@ -2838,13 +2831,7 @@ class McpLeaseManager:
             return False
 
     def _call_finish_dispatch(self, dispatch_id: str, fin_kw: dict[str, Any]) -> dict[str, Any]:
-        with _FINISH_DISPATCH_POLICY_LOCK:
-            orig_codes = _store.REMOTE_POLICY_EXCLUDE_ROLE_REASONS
-            _store.REMOTE_POLICY_EXCLUDE_ROLE_REASONS = orig_codes | _REMOTE_POLICY_EXCLUDE_CODES
-            try:
-                return self.scheduler._finish_dispatch(dispatch_id, **fin_kw)
-            finally:
-                _store.REMOTE_POLICY_EXCLUDE_ROLE_REASONS = orig_codes
+        return self.scheduler._finish_dispatch(dispatch_id, **fin_kw)
 
     def _persist_settlement(
         self,
@@ -4970,6 +4957,7 @@ class McpLeaseManager:
         last_remote_policy_error: str = "",
         default_code: str = "headless_cli_failed",
     ) -> str:
+        fallback_code = default_code if _STRUCTURED_REASON_CODE_RE.fullmatch(str(default_code or "")) else "headless_cli_failed"
         if reason_text:
             if _STRUCTURED_REASON_CODE_RE.fullmatch(reason_text):
                 return reason_text
@@ -4989,11 +4977,9 @@ class McpLeaseManager:
                 return "remote_env_blocked"
             if _REMOTE_VERIFY_FAIL_RE.search(reason_text):
                 return "remote_verify_failed"
-            if long_free_text:
-                if last_remote_policy_error in _REMOTE_POLICY_EXCLUDE_CODES:
-                    return last_remote_policy_error
-                return default_code
-            return _redact_bounded(reason_text, 120) or default_code
+            if long_free_text and last_remote_policy_error in _REMOTE_POLICY_EXCLUDE_CODES:
+                return last_remote_policy_error
+            return fallback_code
         if summary_clean:
             m = _REMOTE_POLICY_CODE_TOKEN_RE.search(summary_clean)
             if m:
@@ -5004,7 +4990,7 @@ class McpLeaseManager:
                 return "remote_verify_failed"
         if last_remote_policy_error in _REMOTE_POLICY_EXCLUDE_CODES:
             return last_remote_policy_error
-        return default_code
+        return fallback_code
 
     def submit(
         self,

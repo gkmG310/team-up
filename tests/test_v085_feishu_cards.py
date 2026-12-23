@@ -11,7 +11,15 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
-from teamupd.feishu_bot import FeishuBotConfig, FeishuBotService, build_event_card
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from teamupd.feishu_bot import (
+    FeishuBotConfig,
+    FeishuBotService,
+    _normalize_event,
+    build_event_card,
+)
 from teamupd.server import TeamUpApp
 from teamupd.sound_notify import classify_sound_event
 from teamupd.store import TeamUpStore
@@ -115,7 +123,7 @@ class TestFeishuRichCards(unittest.TestCase):
     def test_raw_enum_conclusions_replaced_with_human_text(self) -> None:
         expected = {
             "ready_to_accept": "全部执行与检查已完成，待确认合并",
-            "task_accepted": "已自动验收合入完成，无需手动操作",
+            "task_accepted": "已验收合入完成",
             "review_blocked": "复核发现阻断项，已暂停自动合入",
             "task_failed": "任务执行失败，请查看异常原因",
             "approval_required": "等待你确认后继续执行",
@@ -136,6 +144,37 @@ class TestFeishuRichCards(unittest.TestCase):
                     self.assertNotIn("任务状态更新为", body)
                     if conclusion:
                         self.assertNotIn(conclusion, body)
+
+        for mode in ("turbo", "auto", "strict", ""):
+            ev = {
+                "kind": "approval_decided",
+                "taskRef": "T-TURBO-CONCL",
+                "conclusion": "任务状态更新为 accepted",
+                "meta": {"status": "accepted"},
+            }
+            if mode:
+                ev["approvalMode"] = mode
+            body = _body_content(build_event_card(ev))
+            want = "已自动验收合入完成，无需手动操作" if mode == "turbo" else "已验收合入完成"
+            self.assertIn(f"**结论**：{want}", body)
+
+    def test_raw_status_text_extended_patterns_replaced(self) -> None:
+        for conclusion in (
+            "状态已更新为 ready_to_accept",
+            "status: ready_to_accept",
+            "Status: ready_to_accept",
+            "status=ready_to_accept",
+            "**状态已更新为 ready_to_accept**",
+            "任务状态已更新为 ready_to_accept。",
+        ):
+            with self.subTest(conclusion=conclusion):
+                body = _body_content(build_event_card({
+                    "kind": "ready_to_accept",
+                    "taskRef": "T-RAW-1",
+                    "conclusion": conclusion,
+                }))
+                self.assertIn("**结论**：全部执行与检查已完成，待确认合并", body)
+                self.assertNotIn("ready_to_accept", body)
 
     def test_sensitive_info_redaction_across_context_fields(self) -> None:
         dirty = (
@@ -234,6 +273,47 @@ class TestFeishuRichCards(unittest.TestCase):
                 self.assertTrue(r["sent"], r)
                 self.assertIn("[待验收]", r["card"]["header"]["title"]["content"])
 
+    def test_turbo_suppression_respects_turbo_auto_accept_eligible(self) -> None:
+        svc, _ = _make_running_bot()
+        for idx, ev in enumerate((
+            {
+                "kind": "workbench_sync", "taskRef": "TASK-ELIG-NEVER-0", "approvalMode": "turbo",
+                "turboAutoAcceptEligible": False, "meta": {"status": "ready_to_accept"},
+            },
+            {
+                "kind": "workbench_sync", "taskRef": "TASK-ELIG-NEVER-1", "approvalMode": "turbo",
+                "meta": {"status": "ready_to_accept", "turboAutoAcceptEligible": False},
+            },
+        )):
+            res = svc.handle_teamup_event(ev)
+            self.assertTrue(res["sent"], res)
+            self.assertIn("[待验收]", res["card"]["header"]["title"]["content"])
+
+        # Missing flag keeps legacy True default; explicit True also suppresses.
+        for idx, flag in enumerate((None, True)):
+            ev = {
+                "kind": "ready_to_accept",
+                "taskRef": f"TASK-ELIG-YES-{idx}",
+                "approvalMode": "turbo",
+            }
+            if flag is not None:
+                ev["turboAutoAcceptEligible"] = flag
+            res = svc.handle_teamup_event(ev)
+            self.assertEqual(res, {"ok": True, "sent": False, "reason": "turbo_auto_accept_pending"})
+
+    def test_workbench_sync_auto_accept_error_without_status_maps_ready_and_sends(self) -> None:
+        svc, _ = _make_running_bot()
+        ev = {
+            "kind": "workbench_sync",
+            "taskRef": "TASK-ERR-NOSTATUS",
+            "approvalMode": "turbo",
+            "meta": {"autoAcceptError": "merge conflict on src/a.py"},
+        }
+        self.assertEqual(_normalize_event(ev).kind, "ready_to_accept")
+        res = svc.handle_teamup_event(ev)
+        self.assertTrue(res["sent"], res)
+        self.assertIn("[待验收]", res["card"]["header"]["title"]["content"])
+
 
 class TestAutoAcceptSound(unittest.TestCase):
     def test_auto_accepted_events_play_ready_chime(self) -> None:
@@ -266,6 +346,99 @@ class TestAutoAcceptSound(unittest.TestCase):
         self.assertEqual(classify_sound_event({
             "kind": "review_blocked", "meta": {},
         }), "attention")
+
+    def test_turbo_ready_to_accept_silent_until_auto_accept_completes(self) -> None:
+        turbo_ready = {
+            "kind": "workbench_sync",
+            "taskId": "T-TURBO-SND",
+            "meta": {"status": "ready_to_accept", "approvalMode": "turbo"},
+        }
+        self.assertIsNone(classify_sound_event(turbo_ready))
+        self.assertIsNone(classify_sound_event({
+            "kind": "workbench_sync",
+            "meta": {"status": "ready_to_accept", "approvalMode": "turbo", "turboAutoAcceptEligible": True},
+        }))
+        # Non-eligible or error turbo ready_to_accept is NOT silenced by the turbo-pending rule.
+        self.assertEqual(classify_sound_event({
+            "kind": "workbench_sync",
+            "meta": {"status": "ready_to_accept", "approvalMode": "turbo", "turboAutoAcceptEligible": False},
+        }), "ready")
+        self.assertEqual(classify_sound_event({
+            "kind": "workbench_sync",
+            "meta": {"status": "ready_to_accept", "approvalMode": "turbo", "autoAcceptError": "merge conflict"},
+        }), "ready")
+        self.assertEqual(classify_sound_event({
+            "kind": "workbench_sync",
+            "meta": {"status": "ready_to_accept", "approvalMode": "auto"},
+        }), "ready")
+
+        # Full turbo auto-accept flow produces exactly one ready chime (at final completion).
+        seq = [
+            turbo_ready,
+            {
+                "kind": "approval_decided",
+                "taskId": "T-TURBO-SND",
+                "meta": {"status": "accepted", "approvalMode": "turbo", "autoAccepted": True},
+            },
+        ]
+        self.assertEqual([classify_sound_event(ev) for ev in seq], [None, "ready"])
+
+    def test_store_accept_events_carry_approval_mode_and_auto_accepted_meta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TeamUpStore(Path(tmp) / "teamup.sqlite3")
+            pid = store.create_project(name="音效项目", workspace_path=str(Path(tmp) / "repo"))["project_id"]
+            for mode, want_auto in (("turbo", True), ("strict", False)):
+                run = store.create_run(
+                    project_id=pid,
+                    title=f"{mode} 任务",
+                    scope="demo",
+                    approval_mode=mode,
+                    cards=[{"cardId": "c1", "title": "c1", "summary": "s", "paths": ["a.py"], "eligibleRoles": ["opencode"]}],
+                )
+                tref = run["taskRef"]
+                with store._tx() as (conn, _):
+                    conn.execute("UPDATE runs SET status = 'ready_to_accept' WHERE task_ref = ?", (tref,))
+                events: list[dict] = []
+                prev_hook = store._on_event
+                store._on_event = lambda ev: (events.append(ev), prev_hook(ev) if prev_hook else None)
+                try:
+                    store.mark_run_accepted(tref, merge_result={"mergedCards": []})
+                finally:
+                    store._on_event = prev_hook
+                dec = next(
+                    e for e in events
+                    if e.get("kind") == "approval_decided" and (e.get("meta") or {}).get("status") == "accepted"
+                )
+                self.assertEqual(dec["meta"]["approvalMode"], mode)
+                self.assertIs(dec["meta"]["autoAccepted"], want_auto)
+                self.assertEqual(classify_sound_event(dec), "ready" if want_auto else None)
+
+            for mode, want_auto in (("turbo", True), ("auto", False)):
+                run = store.create_run(
+                    project_id=pid,
+                    title=f"{mode} 产物",
+                    scope="demo",
+                    approval_mode=mode,
+                    artifact_type="research",
+                    cards=[{"cardId": "c1", "title": "c1", "summary": "s", "paths": ["a.md"], "eligibleRoles": ["opencode"]}],
+                )
+                tref = run["taskRef"]
+                with store._tx() as (conn, _):
+                    conn.execute("UPDATE runs SET status = 'ready_to_accept' WHERE task_ref = ?", (tref,))
+                events = []
+                prev_hook = store._on_event
+                store._on_event = lambda ev: (events.append(ev), prev_hook(ev) if prev_hook else None)
+                try:
+                    with patch("teamupd.store.evaluate_artifact_acceptance", return_value={
+                        "passed": True, "code": "accepted", "reasonZh": "产物验收通过",
+                    }):
+                        store.record_artifact_acceptance(tref, evidence={"summary": "report"})
+                finally:
+                    store._on_event = prev_hook
+                acc = next(e for e in events if e.get("kind") == "artifact_accepted")
+                self.assertEqual(acc["meta"]["approvalMode"], mode)
+                self.assertIs(acc["meta"]["autoAccepted"], want_auto)
+                self.assertEqual(classify_sound_event(acc), "ready" if want_auto else None)
 
 
 class TestServerEventContextEnrichment(unittest.TestCase):
@@ -332,6 +505,189 @@ class TestServerEventContextEnrichment(unittest.TestCase):
             app._on_store_event(original)
             self.assertEqual(len(received), 2)
             self.assertIsNot(received[1], original)
+
+
+class TestServerEventRoutingAndEligibility(unittest.TestCase):
+    def _bare_app(self, *, store, feishu=None, term=None) -> TeamUpApp:
+        from teamupd.server import EventBroadcaster
+
+        app = TeamUpApp.__new__(TeamUpApp)
+        app.store = store
+        app.broadcaster = EventBroadcaster()
+        app.sound_notifier = None
+        app.feishu_bot = feishu
+        app.terminal_notifier = term
+        return app
+
+    def test_terminal_notifier_called_with_original_ev_and_isolated_from_errors(self) -> None:
+        class _Term:
+            def __init__(self) -> None:
+                self.seen: list[dict] = []
+
+            def handle_event(self, ev: dict) -> None:
+                self.seen.append(ev)
+
+        term = _Term()
+        app = self._bare_app(store=None, feishu=None, term=term)
+        ev1 = {"kind": "workbench_sync", "taskId": "T-N1", "meta": {"status": "running"}}
+        ev2 = {"kind": "custom_heartbeat", "meta": {}}
+        app._on_store_event(ev1)
+        app._on_store_event(ev2)
+        self.assertEqual(len(term.seen), 2)
+        self.assertIs(term.seen[0], ev1)
+        self.assertIs(term.seen[1], ev2)
+
+        class _BoomFeishu:
+            _config = SimpleNamespace(enabled=True)
+            _state = "running"
+
+            def handle_teamup_event(self, ev: dict) -> dict:
+                raise RuntimeError("feishu transport down")
+
+        app.feishu_bot = _BoomFeishu()
+        app._on_store_event(ev1)
+        self.assertIs(term.seen[-1], ev1)
+
+        class _BoomTerm:
+            def handle_event(self, ev: dict) -> None:
+                raise RuntimeError("webhook down")
+
+        app.terminal_notifier = _BoomTerm()
+        app._on_store_event(ev2)  # must not raise
+
+    def test_feishu_enrichment_gated_by_running_state_and_subscribed_kind(self) -> None:
+        class _CountingStore:
+            def __init__(self) -> None:
+                self.detail_calls = 0
+
+            def get_run_detail(self, ref: str) -> dict:
+                self.detail_calls += 1
+                return {
+                    "projectId": "p1", "title": "标题", "scope": "目标摘要",
+                    "approvalMode": "turbo", "artifactType": "code",
+                    "passedCount": 1, "totalCards": 1, "failedCount": 0,
+                    "cards": [{"status": "passed"}],
+                }
+
+            def get_project(self, pid: str) -> dict:
+                return {"name": "项目A"}
+
+        class _RecFeishu:
+            def __init__(self) -> None:
+                self._config = SimpleNamespace(enabled=True)
+                self._state = "running"
+                self.evs: list[dict] = []
+
+            def handle_teamup_event(self, ev: dict) -> dict:
+                self.evs.append(ev)
+                return {"ok": True, "sent": False}
+
+        store = _CountingStore()
+        feishu = _RecFeishu()
+        app = self._bare_app(store=store, feishu=feishu, term=None)
+
+        # Non-subscribed workbench_sync does not hit SQLite enrichment.
+        app._on_store_event({"kind": "workbench_sync", "taskId": "T-G1", "meta": {"status": "running"}})
+        self.assertEqual(store.detail_calls, 0)
+        self.assertNotIn("turboAutoAcceptEligible", feishu.evs[-1])
+        self.assertEqual(feishu.evs[-1]["meta"], {"status": "running"})
+
+        # Subscribed event is enriched and computes turboAutoAcceptEligible.
+        app._on_store_event({"kind": "ready_to_accept", "taskId": "T-G1", "meta": {"status": "ready_to_accept"}})
+        self.assertEqual(store.detail_calls, 1)
+        self.assertTrue(feishu.evs[-1]["turboAutoAcceptEligible"])
+        self.assertEqual(feishu.evs[-1]["projectName"], "项目A")
+
+        # workbench_sync with autoAcceptError (no status) is enriched too.
+        app._on_store_event({
+            "kind": "workbench_sync", "taskId": "T-G1", "meta": {"autoAcceptError": "merge conflict"},
+        })
+        self.assertEqual(store.detail_calls, 2)
+        self.assertEqual(_normalize_event(feishu.evs[-1]).kind, "ready_to_accept")
+        self.assertTrue(feishu.evs[-1]["turboAutoAcceptEligible"])
+
+        # Stopped or disabled feishu skips enrichment but still forwards and never blocks terminal notify.
+        term_calls: list[dict] = []
+        app.terminal_notifier = SimpleNamespace(handle_event=lambda ev: term_calls.append(ev))
+        feishu._state = "stopped"
+        ev_stopped = {"kind": "ready_to_accept", "taskId": "T-G2", "meta": {"status": "ready_to_accept"}}
+        app._on_store_event(ev_stopped)
+        self.assertEqual(store.detail_calls, 2)
+        self.assertEqual(feishu.evs[-1], ev_stopped)
+        self.assertNotIn("turboAutoAcceptEligible", feishu.evs[-1])
+        self.assertEqual(len(term_calls), 1)
+
+        feishu._state = "running"
+        feishu._config.enabled = False
+        ev_disabled = {"kind": "ready_to_accept", "taskId": "T-G3", "meta": {"status": "ready_to_accept"}}
+        app._on_store_event(ev_disabled)
+        self.assertEqual(store.detail_calls, 2)
+        self.assertEqual(feishu.evs[-1], ev_disabled)
+        self.assertNotIn("turboAutoAcceptEligible", feishu.evs[-1])
+        self.assertEqual(len(term_calls), 2)
+
+    def test_turbo_auto_accept_eligible_matrix_and_real_store_pending_decisions(self) -> None:
+        base_detail = {
+            "projectId": "p1", "title": "t", "approvalMode": "turbo", "artifactType": "code",
+            "passedCount": 2, "totalCards": 2, "failedCount": 0,
+            "cards": [{"status": "passed"}, {"status": "passed"}],
+        }
+
+        class _StubStore:
+            def __init__(self, detail: dict) -> None:
+                self.detail = detail
+
+            def get_run_detail(self, ref: str) -> dict:
+                return self.detail
+
+            def get_project(self, pid: str) -> dict:
+                return {"name": "P"}
+
+        app = self._bare_app(store=_StubStore(base_detail), feishu=None, term=None)
+        self.assertTrue(app._enrich_feishu_event_context({"kind": "ready_to_accept", "taskId": "T1"})["turboAutoAcceptEligible"])
+        for at in ("consult", "research"):
+            app.store = _StubStore({**base_detail, "artifactType": at})
+            self.assertTrue(app._enrich_feishu_event_context({"kind": "ready_to_accept", "taskId": "T1"})["turboAutoAcceptEligible"])
+
+        import copy
+
+        bad_variants = [
+            {**base_detail, "approvalMode": "auto"},
+            {**base_detail, "failedCount": 1},
+            {**base_detail, "cards": [{"status": "passed"}, {"status": "failed_exhausted"}]},
+            {**base_detail, "pendingDecisions": [{"decisionId": "d1"}]},
+            {**base_detail, "artifactType": "controlled_op"},
+            {**base_detail, "artifactType": "other"},
+            {**base_detail, "salvaged": True},
+            {
+                **base_detail,
+                "cards": [{"status": "passed", "delivery": {"salvaged": True}}, {"status": "passed"}],
+            },
+        ]
+        for idx, detail in enumerate(bad_variants):
+            with self.subTest(idx=idx):
+                app.store = _StubStore(copy.deepcopy(detail))
+                out = app._enrich_feishu_event_context({"kind": "ready_to_accept", "taskId": "T1"})
+                self.assertIs(out["turboAutoAcceptEligible"], False)
+
+        # Real store: all cards passed + turbo -> True unless _decisions_state_conn reports pending decisions.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TeamUpStore(Path(tmp) / "teamup.sqlite3")
+            pid = store.create_project(name="P", workspace_path=str(Path(tmp) / "repo"))["project_id"]
+            run = store.create_run(
+                project_id=pid, title="turbo run", approval_mode="turbo",
+                cards=[{"cardId": "c1", "title": "c1", "summary": "s", "paths": ["a.py"], "eligibleRoles": ["opencode"]}],
+            )
+            tref = run["taskRef"]
+            with store._tx() as (conn, _):
+                conn.execute("UPDATE tasks SET status = 'passed' WHERE run_id = ?", (run["runId"],))
+                conn.execute("UPDATE runs SET status = 'ready_to_accept' WHERE run_id = ?", (run["runId"],))
+            app.store = store
+            out_true = app._enrich_feishu_event_context({"kind": "workbench_sync", "taskId": tref, "meta": {"status": "ready_to_accept"}})
+            self.assertIs(out_true["turboAutoAcceptEligible"], True)
+            with patch.object(store, "_decisions_state_conn", return_value=([{"decisionId": "d1"}], [])):
+                out_pend = app._enrich_feishu_event_context({"kind": "workbench_sync", "taskId": tref, "meta": {"status": "ready_to_accept"}})
+            self.assertIs(out_pend["turboAutoAcceptEligible"], False)
 
 
 if __name__ == "__main__":

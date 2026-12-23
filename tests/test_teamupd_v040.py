@@ -969,6 +969,7 @@ class TestV040HttpAndCustomWorkerE2E(unittest.TestCase):
                 "zcode": {"enabled": False},
                 "claude": {"enabled": False},
                 "gemini": {"enabled": False},
+                "codebuddy": {"enabled": False},
                 "mybot": {
                     "label": "MyBot Custom",
                     "badge": "MB",
@@ -1029,6 +1030,7 @@ class TestV040HttpAndCustomWorkerE2E(unittest.TestCase):
                 "zcode": {"enabled": False},
                 "claude": {"enabled": False},
                 "gemini": {"enabled": False},
+                "codebuddy": {"enabled": False},
                 "mybot": {"enabled": False},
             }
         }), encoding="utf-8")

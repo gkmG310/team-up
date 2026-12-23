@@ -2013,22 +2013,30 @@ class DispatchErrorTests(unittest.TestCase):
         sib_handle = self.runtime.prepare_worktree(git_repo, base_sha, sib_dir, "sib-branch")
         self.assertTrue(sib_handle.worktree_dir.is_dir())
 
-        # Install failing post-checkout hook
+        # Install failing post-checkout hook; prepare_worktree must never execute repo hooks.
         hook = git_repo / ".git" / "hooks" / "post-checkout"
-        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook_marker = self.root / "hook-executed.marker"
+        hook.write_text(f"#!/bin/sh\ntouch '{hook_marker.as_posix()}'\nexit 1\n", encoding="utf-8")
         try:
             hook.chmod(0o755)
         except OSError:
             pass
 
-        bad_dir = self.root / "wt-bad-hook"
+        post_hook_sib_dir = self.root / "wt-sibling-with-hook"
+        self.runtime.prepare_worktree(git_repo, base_sha, post_hook_sib_dir, "sib-branch-with-hook")
+        self.assertTrue(post_hook_sib_dir.is_dir())
+        self.assertFalse(hook_marker.exists(), "prepare_worktree must disable repository hooks")
+
+        # Nonexistent commit ref triggers `git worktree add` failure without relying on repo hooks.
+        bad_dir = self.root / "wt-bad-ref"
         with self.assertRaises(RuntimeError):
-            self.runtime.prepare_worktree(git_repo, base_sha, bad_dir, "bad-branch")
+            self.runtime.prepare_worktree(git_repo, "0" * 40, bad_dir, "bad-branch")
         self.assertFalse(bad_dir.exists(), "failed git worktree add must clean up target dir")
         wt_list = subprocess.run(["git", "-C", str(git_repo), "worktree", "list", "--porcelain"], check=True, capture_output=True, text=True).stdout
-        self.assertNotIn("wt-bad-hook", wt_list)
+        self.assertNotIn("wt-bad-ref", wt_list)
         self.assertIn("wt-sibling", wt_list)
         self.assertTrue(sib_dir.is_dir(), "sibling worktree must stay untouched")
+        self.assertFalse(hook_marker.exists(), "failing repo hook must never run")
 
         # P0-1 end-to-end: worker_blocked.meta.errorDetail, cards[0].errorDetail, and runs[0].errorDetail must redact '&' / ':' header secrets
         job_red = self.claim("consult", attempts=1)

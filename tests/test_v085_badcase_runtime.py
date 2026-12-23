@@ -1,6 +1,7 @@
 """Offline unit tests for v0.8.5 worktree LF enforcement and benign OOS cleanup."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -22,7 +23,7 @@ from teamupd.runtime import (
 
 
 class TestGitLfConfigInjection(unittest.TestCase):
-    def test_run_git_injects_autocrlf_and_eol(self) -> None:
+    def test_run_git_default_respects_repo_autocrlf_and_disables_hooks(self) -> None:
         fake = subprocess.CompletedProcess(args=[], returncode=0, stdout="ok", stderr="")
         with (
             patch("teamupd.runtime._git_exe", return_value="git"),
@@ -31,28 +32,47 @@ class TestGitLfConfigInjection(unittest.TestCase):
             _run_git(Path.cwd(), "status", "--short")
         argv = run_mock.call_args.args[0]
         self.assertEqual(argv[0], "git")
+        self.assertNotIn("core.autocrlf=false", argv)
+        self.assertNotIn("core.eol=lf", argv)
+        self.assertIn(f"core.hooksPath={os.devnull}", argv)
+        self.assertEqual(argv[-2:], ["status", "--short"])
+
+    def test_run_git_force_lf_injects_autocrlf_and_eol(self) -> None:
+        fake = subprocess.CompletedProcess(args=[], returncode=0, stdout="ok", stderr="")
+        with (
+            patch("teamupd.runtime._git_exe", return_value="git"),
+            patch("teamupd.runtime.subprocess.run", return_value=fake) as run_mock,
+        ):
+            _run_git(Path.cwd(), "status", "--short", force_lf=True)
+        argv = run_mock.call_args.args[0]
+        self.assertEqual(argv[0], "git")
         for kv in ("core.autocrlf=false", "core.eol=lf"):
             self.assertIn(kv, argv)
             idx = argv.index(kv)
             self.assertEqual(argv[idx - 1], "-c")
             self.assertLess(idx, argv.index("status"))
-        self.assertIn("core.hooksPath=", " ".join(argv))
+        self.assertIn(f"core.hooksPath={os.devnull}", argv)
         self.assertEqual(argv[-2:], ["status", "--short"])
 
-    def test_run_git_bytes_injects_autocrlf_and_eol(self) -> None:
+    def test_run_git_bytes_force_lf_and_default(self) -> None:
         fake = subprocess.CompletedProcess(args=[], returncode=0, stdout=b"ok", stderr=b"")
         with (
             patch("teamupd.runtime._git_exe", return_value="git"),
             patch("teamupd.runtime.subprocess.run", return_value=fake) as run_mock,
         ):
             _run_git_bytes(Path.cwd(), "show", "HEAD:src/a.py")
-        argv = run_mock.call_args.args[0]
+            default_argv = run_mock.call_args.args[0]
+            _run_git_bytes(Path.cwd(), "show", "HEAD:src/a.py", force_lf=True)
+            force_argv = run_mock.call_args.args[0]
+        self.assertNotIn("core.autocrlf=false", default_argv)
+        self.assertNotIn("core.eol=lf", default_argv)
+        self.assertIn(f"core.hooksPath={os.devnull}", default_argv)
         for kv in ("core.autocrlf=false", "core.eol=lf"):
-            self.assertIn(kv, argv)
-            idx = argv.index(kv)
-            self.assertEqual(argv[idx - 1], "-c")
-            self.assertLess(idx, argv.index("show"))
-        self.assertIn("core.hooksPath=", " ".join(argv))
+            self.assertIn(kv, force_argv)
+            idx = force_argv.index(kv)
+            self.assertEqual(force_argv[idx - 1], "-c")
+            self.assertLess(idx, force_argv.index("show"))
+        self.assertIn(f"core.hooksPath={os.devnull}", force_argv)
 
 
 class TestCleanupBenignOutOfScope(unittest.TestCase):
@@ -177,6 +197,89 @@ class TestCleanupBenignOutOfScope(unittest.TestCase):
             self.assertEqual(cleaned, [])
             self.assertTrue(link.is_symlink())
             self.assertEqual(outside.read_bytes(), b"secret\n")
+
+
+class TestWorktreeHooksAndMergeCrlf(unittest.TestCase):
+    def _init_repo(self, root: Path, *, autocrlf: str = "false") -> tuple[str, LocalWorktreeRuntime]:
+        _run_git(root, "init", "-b", "main")
+        _run_git(root, "config", "user.name", "Test")
+        _run_git(root, "config", "user.email", "test@local")
+        _run_git(root, "config", "core.autocrlf", autocrlf)
+        (root / "a.txt").write_bytes(b"line1\nline2\n")
+        _run_git(root, "add", "a.txt")
+        _run_git(root, "commit", "-m", "init")
+        head = _run_git(root, "rev-parse", "HEAD").stdout.strip()
+        return head, LocalWorktreeRuntime()
+
+    def test_hooks_path_devnull_cannot_be_overridden_by_repo_config_or_hooks_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            base, rt = self._init_repo(root)
+            marker = Path(td) / "hook-ran.marker"
+
+            custom_hooks = root / ".githooks"
+            custom_hooks.mkdir()
+            script = f"#!/bin/sh\ntouch '{marker.as_posix()}'\nexit 1\n"
+            for hooks_dir in (root / ".git" / "hooks", custom_hooks):
+                hook = hooks_dir / "post-checkout"
+                hook.write_text(script, encoding="utf-8")
+                try:
+                    hook.chmod(0o755)
+                except OSError:
+                    pass
+            _run_git(root, "config", "core.hooksPath", ".githooks")
+
+            wt_dir = Path(td) / "wt"
+            handle = rt.prepare_worktree(root, base, wt_dir, "task-branch")
+            self.assertTrue(handle.worktree_dir.is_dir())
+            self.assertFalse(marker.exists(), "prepare_worktree must not execute repository hooks")
+
+            _run_git(wt_dir, "checkout", "-b", "second-branch", force_lf=True)
+            self.assertFalse(marker.exists(), "_run_git core.hooksPath=os.devnull must win over repo config")
+
+    def test_merge_commits_uses_repo_autocrlf_on_main_repo_and_force_lf_on_stage_wt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            base, rt = self._init_repo(root, autocrlf="true")
+
+            # Ensure main working tree holds CRLF bytes produced by core.autocrlf=true.
+            (root / "a.txt").unlink()
+            _run_git(root, "-c", "core.autocrlf=true", "-c", "core.eol=crlf", "checkout", "--", "a.txt", force_lf=True)
+            self.assertIn(b"\r\n", (root / "a.txt").read_bytes())
+
+            # Worker commit stores LF blobs (isolated worktree force_lf semantics).
+            (root / "a.txt").write_bytes(b"line1\nline2\nline3\n")
+            _run_git(root, "add", "a.txt", force_lf=True)
+            _run_git(root, "commit", "-m", "card-c1", force_lf=True)
+            sha = _run_git(root, "rev-parse", "HEAD").stdout.strip()
+
+            _run_git(root, "checkout", "-f", "-B", "main", base, force_lf=True)
+            (root / "a.txt").unlink()
+            _run_git(root, "-c", "core.autocrlf=true", "-c", "core.eol=crlf", "checkout", "--", "a.txt", force_lf=True)
+            self.assertIn(b"\r\n", (root / "a.txt").read_bytes())
+
+            import teamupd.runtime as rt_mod
+
+            orig_run_git = rt_mod._run_git
+            apply_calls: list[tuple[bool, bool]] = []
+
+            def _spy(cwd: Path, *args: str, **kwargs: object):
+                if args and args[0] == "apply":
+                    apply_calls.append((Path(cwd).resolve() == root.resolve(), bool(kwargs.get("force_lf", False))))
+                return orig_run_git(cwd, *args, **kwargs)
+
+            with patch("teamupd.runtime._run_git", side_effect=_spy):
+                res = rt.merge_commits(root, base, [{"card_id": "c1", "commit_sha": sha}])
+
+            self.assertTrue(res["appliedToWorkingTree"])
+            self.assertEqual(res["mergedCards"], [{"cardId": "c1", "commitSha": sha}])
+            self.assertTrue(any(is_main and not fl for is_main, fl in apply_calls), apply_calls)
+            self.assertTrue(any((not is_main) and fl for is_main, fl in apply_calls), apply_calls)
+            merged_raw = (root / "a.txt").read_bytes()
+            self.assertIn(b"line3", merged_raw)
+            self.assertIn(b"\r\n", merged_raw)
 
 
 if __name__ == "__main__":

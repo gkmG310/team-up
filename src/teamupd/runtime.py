@@ -149,10 +149,23 @@ def _git_exe() -> str:
     raise RuntimeError("git_not_found")
 
 
-def _run_git(cwd: Path, *args: str, check: bool = True, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+def _git_config_args(force_lf: bool) -> list[str]:
+    cfg = ["-c", f"core.hooksPath={os.devnull}"]
+    if force_lf:
+        cfg += ["-c", "core.autocrlf=false", "-c", "core.eol=lf"]
+    return cfg
+
+
+def _run_git(
+    cwd: Path,
+    *args: str,
+    check: bool = True,
+    timeout: float = 60.0,
+    force_lf: bool = False,
+) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C.UTF-8"}
     proc = subprocess.run(
-        [_git_exe(), "-c", f"core.hooksPath={os.devnull}", "-c", "core.autocrlf=false", "-c", "core.eol=lf", *args],
+        [_git_exe(), *_git_config_args(force_lf), *args],
         cwd=str(cwd),
         env=env,
         capture_output=True,
@@ -167,10 +180,16 @@ def _run_git(cwd: Path, *args: str, check: bool = True, timeout: float = 60.0) -
     return proc
 
 
-def _run_git_bytes(cwd: Path, *args: str, check: bool = True, timeout: float = 60.0) -> subprocess.CompletedProcess[bytes]:
+def _run_git_bytes(
+    cwd: Path,
+    *args: str,
+    check: bool = True,
+    timeout: float = 60.0,
+    force_lf: bool = False,
+) -> subprocess.CompletedProcess[bytes]:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C.UTF-8"}
     proc = subprocess.run(
-        [_git_exe(), "-c", f"core.hooksPath={os.devnull}", "-c", "core.autocrlf=false", "-c", "core.eol=lf", *args],
+        [_git_exe(), *_git_config_args(force_lf), *args],
         cwd=str(cwd),
         env=env,
         capture_output=True,
@@ -922,23 +941,16 @@ class LocalWorktreeRuntime:
         if worktree_dir.exists():
             self._remove_dir(worktree_dir)
         worktree_dir.parent.mkdir(parents=True, exist_ok=True)
-        _run_git(repo_path, "worktree", "prune", check=False)
+        _run_git(repo_path, "worktree", "prune", check=False, force_lf=True)
 
         linked: list[str] = []
         add_attempted = False
         try:
             add_attempted = True
-            hooks_dir = str((repo_path / ".git" / "hooks").resolve())
-            gcd_proc = _run_git(repo_path, "rev-parse", "--git-common-dir", check=False, timeout=5.0)
-            if gcd_proc.returncode == 0 and (gcd_proc.stdout or "").strip():
-                common_dir = Path(gcd_proc.stdout.strip())
-                if not common_dir.is_absolute():
-                    common_dir = (repo_path / common_dir).resolve()
-                hooks_dir = str(common_dir / "hooks")
             _run_git(
                 repo_path,
-                "-c", f"core.hooksPath={hooks_dir}",
                 "worktree", "add", "-f", "-B", branch_name, str(worktree_dir), base_commit,
+                force_lf=True,
             )
             effective_base = base_commit
             # Inherit upstream DAG dependency commits cleanly so downstream cards see upstream changes
@@ -946,27 +958,28 @@ class LocalWorktreeRuntime:
                 for up_sha in upstream_commits:
                     if not up_sha:
                         continue
-                    parent_chk = _run_git(repo_path, "rev-parse", "--verify", f"{up_sha}^", check=False)
+                    parent_chk = _run_git(repo_path, "rev-parse", "--verify", f"{up_sha}^", check=False, force_lf=True)
                     diff_from = f"{up_sha}^" if parent_chk.returncode == 0 else base_commit
-                    patch_bytes = _run_git_bytes(repo_path, "diff", "--binary", diff_from, up_sha).stdout
+                    patch_bytes = _run_git_bytes(repo_path, "diff", "--binary", diff_from, up_sha, force_lf=True).stdout
                     if not patch_bytes.strip():
                         continue
                     with tempfile.NamedTemporaryFile("wb", suffix=".patch", delete=False) as tf:
                         tf.write(patch_bytes)
                         p_file = Path(tf.name)
                     try:
-                        _run_git(worktree_dir, "apply", "--3way", "--index", str(p_file))
+                        _run_git(worktree_dir, "apply", "--3way", "--index", str(p_file), force_lf=True)
                     finally:
                         p_file.unlink(missing_ok=True)
-                diff_cached = _run_git(worktree_dir, "diff", "--cached", "--quiet", check=False)
+                diff_cached = _run_git(worktree_dir, "diff", "--cached", "--quiet", check=False, force_lf=True)
                 if diff_cached.returncode != 0:
                     _run_git(
                         worktree_dir,
                         "-c", "user.name=Team Up Base",
                         "-c", "user.email=teamup-base@localhost",
                         "commit", "--no-verify", "-m", "teamup: inherit upstream DAG commits",
+                        force_lf=True,
                     )
-                    effective_base = _run_git(worktree_dir, "rev-parse", "HEAD").stdout.strip()
+                    effective_base = _run_git(worktree_dir, "rev-parse", "HEAD", force_lf=True).stdout.strip()
 
             for item in shared_dirs or []:
                 target_rel = normalize_exclusive_path(str(item.get("target") or ""))
@@ -1627,6 +1640,7 @@ class LocalWorktreeRuntime:
     ) -> list[str]:
         """Restore line-ending-only drift and verify-stage side effects outside exclusive_paths."""
         cleaned: list[str] = []
+        self._clear_stale_worktree_index_lock(handle.worktree_dir)
         wt = Path(handle.worktree_dir)
         eff_base = handle.effective_base or handle.base_commit
         try:
@@ -1652,7 +1666,7 @@ class LocalWorktreeRuntime:
                 continue
 
             if change_kind == "line_ending_only" and eff_base:
-                proc = _run_git(wt, "checkout", eff_base, "--", rel, check=False)
+                proc = _run_git(wt, "checkout", eff_base, "--", rel, check=False, force_lf=True)
                 if proc.returncode == 0:
                     cleaned.append(rel)
                 continue
@@ -1670,7 +1684,7 @@ class LocalWorktreeRuntime:
                 except OSError:
                     continue
             else:
-                proc = _run_git(wt, "checkout", eff_base, "--", rel, check=False)
+                proc = _run_git(wt, "checkout", eff_base, "--", rel, check=False, force_lf=True)
                 if proc.returncode == 0:
                     cleaned.append(rel)
         return cleaned
@@ -1723,7 +1737,7 @@ class LocalWorktreeRuntime:
                 return False
 
         def _reset_and_restore_mounts(res: ScopedDiffResult) -> ScopedDiffResult:
-            _run_git(handle.worktree_dir, "reset", "--quiet", check=False)
+            _run_git(handle.worktree_dir, "reset", "--quiet", check=False, force_lf=True)
             restore_failed = pre_mount_corrupt
             for rel_m, target in saved_mounts:
                 dst = handle.worktree_dir / rel_m
@@ -1758,9 +1772,9 @@ class LocalWorktreeRuntime:
         eff_base = handle.effective_base or handle.base_commit
         cur_head = _run_git(handle.worktree_dir, "rev-parse", "HEAD").stdout.strip()
         if cur_head != eff_base:
-            _run_git(handle.worktree_dir, "reset", "--mixed", eff_base)
+            _run_git(handle.worktree_dir, "reset", "--mixed", eff_base, force_lf=True)
         else:
-            _run_git(handle.worktree_dir, "reset", "--quiet", check=False)
+            _run_git(handle.worktree_dir, "reset", "--quiet", check=False, force_lf=True)
 
         changed = self._collect_worktree_changes(handle)
         if not changed:
@@ -1797,20 +1811,21 @@ class LocalWorktreeRuntime:
             )
 
         # Stage ONLY the verified in-scope paths
-        _run_git(handle.worktree_dir, "add", "--all", "--", *changed)
-        diff_check = _run_git(handle.worktree_dir, "diff", "--cached", "--quiet", check=False)
+        _run_git(handle.worktree_dir, "add", "--all", "--", *changed, force_lf=True)
+        diff_check = _run_git(handle.worktree_dir, "diff", "--cached", "--quiet", check=False, force_lf=True)
         if diff_check.returncode == 0:
             return _reset_and_restore_mounts(
                 ScopedDiffResult(ok=False, reason_code="headless_no_project_changes")
             )
 
         # Freeze an immutable tree object so verification and commit operate on the exact same bytes.
-        tree_sha = _run_git(handle.worktree_dir, "write-tree").stdout.strip()
+        tree_sha = _run_git(handle.worktree_dir, "write-tree", force_lf=True).stdout.strip()
         if expected_blob_hashes is not None or expected_modes is not None:
             raw_proc = _run_git(
                 handle.worktree_dir,
                 "diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-abbrev",
                 eff_base, tree_sha,
+                force_lf=True,
             )
             staged_map: dict[str, str] = {}
             staged_modes: dict[str, str] = {}
@@ -1890,9 +1905,10 @@ class LocalWorktreeRuntime:
             "-c", "user.name=Team Up Worker",
             "-c", "user.email=teamup-worker@localhost",
             "commit-tree", tree_sha, "-p", eff_base, "-m", message,
+            force_lf=True,
         ).stdout.strip()
-        _run_git(handle.worktree_dir, "update-ref", "HEAD", sha, eff_base)
-        numstat = _run_git(handle.worktree_dir, "diff", "--numstat", eff_base, sha).stdout
+        _run_git(handle.worktree_dir, "update-ref", "HEAD", sha, eff_base, force_lf=True)
+        numstat = _run_git(handle.worktree_dir, "diff", "--numstat", eff_base, sha, force_lf=True).stdout
         adds = dels = 0
         for line in numstat.splitlines():
             parts = line.split("\t")
@@ -2001,7 +2017,7 @@ class LocalWorktreeRuntime:
             final_patch = b""
             with tempfile.TemporaryDirectory(prefix="teamup-merge-") as tmp_dir:
                 stage_wt = Path(tmp_dir) / "stage"
-                _run_git(repo_path, "worktree", "add", "--detach", str(stage_wt), base_commit)
+                _run_git(repo_path, "worktree", "add", "--detach", str(stage_wt), base_commit, force_lf=True)
                 try:
                     for cid, card in ordered:
                         sha = str(card.get("commit_sha") or card.get("commitSha") or "").strip()
@@ -2012,12 +2028,12 @@ class LocalWorktreeRuntime:
                             continue
                         p_file = Path(tmp_dir) / f"{cid}.patch"
                         p_file.write_bytes(patch_bytes)
-                        ap = _run_git(stage_wt, "apply", "--3way", "--index", str(p_file), check=False)
+                        ap = _run_git(stage_wt, "apply", "--3way", "--index", str(p_file), check=False, force_lf=True)
                         if ap.returncode != 0:
                             raise RuntimeError(f"merge_conflict({cid}): {(ap.stderr or ap.stdout).strip()[:300]}")
                         merged.append({"cardId": cid, "commitSha": sha})
                     if merged:
-                        final_patch = _run_git_bytes(stage_wt, "diff", "--binary", "--cached", base_commit).stdout
+                        final_patch = _run_git_bytes(stage_wt, "diff", "--binary", "--cached", base_commit, force_lf=True).stdout
                 finally:
                     _run_git(repo_path, "worktree", "remove", "--force", str(stage_wt), check=False)
                     self._remove_dir(stage_wt)
@@ -2029,10 +2045,10 @@ class LocalWorktreeRuntime:
                 tf.write(final_patch)
                 combined_path = Path(tf.name)
             try:
-                chk = _run_git(repo_path, "apply", "--check", "--3way", str(combined_path), check=False)
+                chk = _run_git(repo_path, "apply", "--check", "--3way", str(combined_path), check=False, force_lf=False)
                 if chk.returncode != 0:
                     raise RuntimeError(f"merge_conflict: {(chk.stderr or chk.stdout).strip()[:300]}")
-                apply_proc = _run_git(repo_path, "apply", "--3way", "--index", str(combined_path), check=False)
+                apply_proc = _run_git(repo_path, "apply", "--3way", "--index", str(combined_path), check=False, force_lf=False)
                 if apply_proc.returncode != 0:
                     raise RuntimeError(f"merge_conflict: {(apply_proc.stderr or apply_proc.stdout).strip()[:300]}")
             finally:

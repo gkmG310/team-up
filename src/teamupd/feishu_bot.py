@@ -671,7 +671,7 @@ def parse_command(raw_text: str) -> dict[str, Any] | None:
 
 _HUMAN_CONCLUSION: dict[str, str] = {
     "ready_to_accept": "全部执行与检查已完成，待确认合并",
-    "task_accepted": "已自动验收合入完成，无需手动操作",
+    "task_accepted": "已验收合入完成",
     "review_blocked": "复核发现阻断项，已暂停自动合入",
     "task_failed": "任务执行失败，请查看异常原因",
     "approval_required": "等待你确认后继续执行",
@@ -683,7 +683,7 @@ _RAW_STATUS_ENUMS = (
     "failed", "cancelled", "running", "workbench_sync",
 )
 _RAW_STATUS_TEXT_RE = re.compile(
-    r"^(?:\*\*)?(?:任务|当前)?(?:状态)?\s*(?:更新为|变更为|变为|切换为)?\s*[:：=]?\s*"
+    r"^(?:\*\*)?(?:任务|当前)?(?:状态|status)?\s*(?:已?更新为|已?变更为|已?切换为|变为)?\s*[:：=]?\s*"
     r"[`'\"]?(" + "|".join(_RAW_STATUS_ENUMS) + r")[`'\"]?\s*(?:\*\*)?\s*[。.!！]?$",
     re.IGNORECASE,
 )
@@ -754,6 +754,8 @@ def _normalize_event(event: Mapping[str, Any]) -> _FeishuEvent:
     kind = raw_kind
     if raw_kind == "workbench_sync" or (raw_kind == "lead_plan" and status == "pending_approval"):
         kind = _WORKBENCH_EVENTS.get(status, "")
+    if raw_kind == "workbench_sync" and field("autoAcceptError"):
+        kind = "ready_to_accept"
     elif raw_kind == "artifact_accepted" or (raw_kind == "approval_decided" and status == "accepted") or raw_kind == "accepted":
         kind = "task_accepted"
     task_ref = field("taskRef", "task_ref", "taskId", "task_id", "runId")
@@ -788,6 +790,8 @@ def build_event_card(event: Mapping[str, Any], *, base_url: str = "") -> dict[st
 def _human_conclusion(event: _FeishuEvent) -> str:
     label = _EVENT_META.get(event.kind, ("通知", "blue"))[0]
     fallback = _HUMAN_CONCLUSION.get(event.kind, f"{label}，请查看任务详情")
+    if event.kind == "task_accepted" and event.approval_mode == "turbo":
+        fallback = "已自动验收合入完成，无需手动操作"
     raw = str(event.conclusion or "").strip()
     if not raw or _RAW_STATUS_TEXT_RE.match(raw):
         return fallback
@@ -1142,7 +1146,13 @@ class FeishuBotService:
                 event.get("reviewBlocked") or meta.get("reviewBlocked")
                 or str(meta.get("status") or "").strip().lower() == "review_blocked"
             )
-            if approval_mode == "turbo" and not auto_accept_err and not review_blocked:
+            turbo_eligible = event.get("turboAutoAcceptEligible", meta.get("turboAutoAcceptEligible", True))
+            if (
+                approval_mode == "turbo"
+                and not auto_accept_err
+                and not review_blocked
+                and turbo_eligible is not False
+            ):
                 return {"ok": True, "sent": False, "reason": "turbo_auto_accept_pending"}
 
         dedup_key = (normalized.kind, normalized.task_ref, normalized.round_key)

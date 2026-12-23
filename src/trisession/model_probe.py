@@ -2002,7 +2002,7 @@ def _probe_codebuddy(
                             info["vendor"] = clean_vendor
                         reasoning = item.get("reasoning")
                         if isinstance(reasoning, Mapping):
-                            efforts = _supported_efforts(reasoning.get("supportedEfforts"))
+                            efforts = _supported_efforts(reasoning.get("supportedEfforts"), allowed=_CODEBUDDY_EFFORTS)
                             if efforts:
                                 info["efforts"] = efforts
                         meta_by_id[mid] = info

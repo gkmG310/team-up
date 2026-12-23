@@ -302,6 +302,8 @@ async function bootWorkbench({ fetchImpl } = {}) {
     getLastEventSeq: () => lastEventSeq,
     getEventSource: () => eventSource,
     setRemoteUnauth: () => { remoteSessionActive = true; remoteSessionAuthenticated = false; },
+    getBootAuthVerified: () => bootAuthVerified,
+    stopEventTimers,
     sseGate,
   };
 `;
@@ -738,6 +740,113 @@ class SmoothSseNodeBehaviorTests(unittest.TestCase):
 })().then(() => console.log("DONE"), (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
 """,
             "VISIBILITY_ONLINE_DEBOUNCE_OK",
+        )
+
+
+    def test_cold_start_auth_gate_and_stop_timers_clear_debounce(self) -> None:
+        _run_node(
+            self,
+            r"""
+(async () => {
+  let resolveAuth;
+  const authPending = new Promise((resolve) => { resolveAuth = resolve; });
+  const fetchImpl = async (url) => {
+    const target = String(url || "");
+    if (target.includes("/api/auth/status")) return authPending;
+    if (target.startsWith("/api/events?since=")) {
+      const since = Number(new URLSearchParams(target.slice(target.indexOf("?") + 1)).get("since") || "0");
+      return makeResp({ ok: true, serverEpoch: "ep-a", events: [], cursor: since, latestSeq: since, hasMore: false, discussionStates: [], fellBehind: false });
+    }
+    if (target.includes("/api/projects")) return makeResp({ ok: true, projects: [], taskStates: {} });
+    return makeResp({ ok: true, messages: [], events: [], hosts: [], models: {}, drafts: [] });
+  };
+  const { win, doc, api, timers, advance, runIntervals, fireDoc, fireWin } = await bootWorkbench({ fetchImpl });
+  assert.strictEqual(api.getBootAuthVerified(), false, "cold start is not auth-verified before /api/auth/status");
+  const FakeEventSource = makeFakeEventSource();
+  win.EventSource = FakeEventSource;
+  win.__v085SyncCalls = 0;
+  fireDoc("visibilitychange");
+  fireWin("online");
+  runIntervals();
+  await advance(500);
+  assert.strictEqual(FakeEventSource.instances.length, 0, "no EventSource opened before auth verified");
+  assert.strictEqual(win.__v085SyncCalls, 0, "no foreground catch-up sync before auth verified");
+
+  resolveAuth(makeResp({ remote: false, authenticated: true }));
+  await flushTicks(40);
+  assert.strictEqual(api.getBootAuthVerified(), true, "boot auth marked verified after auth status resolves");
+  assert.strictEqual(FakeEventSource.instances.length, 1, "EventSource opens after auth verified");
+  const es0 = FakeEventSource.instances[0];
+  es0.emit("open");
+  await flushTicks(20);
+  assert.strictEqual(api.getEventsMode(), "sse");
+
+  win.__v085SyncCalls = 0;
+  es0.emit("workbench_sync", { kind: "workbench_sync", id: "sync-stop-timer" });
+  assert.ok([...timers.timeouts.values()].some((t) => t.delay === 250), "debounced workbench sync scheduled");
+  api.stopEventTimers();
+  await advance(300);
+  assert.strictEqual(win.__v085SyncCalls, 0, "stopEventTimers clears pending workbenchSyncDebounceTimer");
+
+  const countBeforeDisabled = FakeEventSource.instances.length;
+  api.setEventsMode("disabled");
+  win.__v085SyncCalls = 0;
+  fireDoc("visibilitychange");
+  fireWin("online");
+  runIntervals();
+  await advance(500);
+  assert.strictEqual(FakeEventSource.instances.length, countBeforeDisabled, "eventsMode disabled never reconnects EventSource");
+  assert.strictEqual(win.__v085SyncCalls, 0, "eventsMode disabled never schedules catch-up sync");
+  console.log("AUTH_GATE_AND_STOP_TIMERS_OK");
+})().then(() => console.log("DONE"), (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+""",
+            "AUTH_GATE_AND_STOP_TIMERS_OK",
+        )
+
+    def test_start_polling_fallback_reconnect_delay_grows_with_backoff(self) -> None:
+        _run_node(
+            self,
+            r"""
+(async () => {
+  let failPolls = false;
+  const fetchImpl = async (url) => {
+    const target = String(url || "");
+    if (target.startsWith("/api/events?since=")) {
+      if (failPolls) return makeResp({ ok: false, error: "bad gateway" }, 503);
+      const since = Number(new URLSearchParams(target.slice(target.indexOf("?") + 1)).get("since") || "0");
+      return makeResp({ ok: true, serverEpoch: "ep-a", events: [], cursor: since, latestSeq: since, hasMore: false, discussionStates: [], fellBehind: false });
+    }
+    if (target.includes("/api/projects")) return makeResp({ ok: true, projects: [], taskStates: {} });
+    return makeResp({ ok: true, messages: [], events: [], hosts: [], models: {}, drafts: [] });
+  };
+  const { win, api, timers } = await bootWorkbench({ fetchImpl });
+  const FakeEventSource = makeFakeEventSource();
+  win.EventSource = FakeEventSource;
+  api.connectEventStream();
+  const es0 = FakeEventSource.instances[0];
+  es0.emit("open");
+  await flushTicks(20);
+  assert.strictEqual(api.getEventsMode(), "sse");
+
+  failPolls = true;
+  es0.onerror();
+  await flushTicks(20);
+  assert.ok([...timers.timeouts.values()].some((t) => t.delay === 15000), "initial polling reconnect probe is 15000ms");
+
+  for (const expected of [3000, 6000, 12000]) {
+    const pending = [...timers.timeouts.values()].find((t) => t.delay === expected);
+    assert.ok(pending, `expected backoff timer ${expected}ms`);
+    timers.timeouts.delete(pending.id);
+    pending.fn();
+    await flushTicks(20);
+  }
+  api.startPollingFallback();
+  assert.ok([...timers.timeouts.values()].some((t) => t.delay === 45000), "reconnect probe scales to 45000ms after backoff ladder climbs");
+  assert.ok(![...timers.timeouts.values()].some((t) => t.delay === 15000), "stale 15000ms reconnect probe cleared by stopEventTimers");
+  console.log("RECONNECT_BACKOFF_SCALE_OK");
+})().then(() => console.log("DONE"), (err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+""",
+            "RECONNECT_BACKOFF_SCALE_OK",
         )
 
 
