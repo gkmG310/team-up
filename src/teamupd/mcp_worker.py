@@ -57,6 +57,7 @@ ROUTE_SUBMIT = "/api/mcp/worker/submit"
 ROUTE_RELEASE = "/api/mcp/worker/release"
 ROUTE_FS_LIST = "/api/mcp/worker/fs/list"
 ROUTE_FS_READ = "/api/mcp/worker/fs/read"
+ROUTE_FS_READ_BATCH = "/api/mcp/worker/fs/read-batch"
 ROUTE_FS_EDIT = "/api/mcp/worker/fs/edit"
 ROUTE_VERIFY = "/api/mcp/worker/verify"
 
@@ -511,6 +512,15 @@ class TeamUpSessionClient:
         }
         return self.call("POST", ROUTE_FS_READ, data=payload)
 
+    def read_files_batch(self, *, dispatch_id: str, items: list[dict]) -> dict:
+        payload = {
+            "role": self.role,
+            "dispatchId": dispatch_id,
+            "dispatch_id": dispatch_id,
+            "items": items,
+        }
+        return self.call("POST", ROUTE_FS_READ_BATCH, data=payload)
+
     def edit_file(
         self,
         *,
@@ -521,6 +531,8 @@ class TeamUpSessionClient:
         replacement: str | None = None,
         content: str | None = None,
         expected_count: int = 1,
+        expected_hash: str | None = None,
+        operation_id: str | None = None,
     ) -> dict:
         payload: dict = {
             "role": self.role,
@@ -536,6 +548,10 @@ class TeamUpSessionClient:
             payload["replacement"] = replacement
         if content is not None:
             payload["content"] = content
+        if expected_hash is not None:
+            payload["expectedHash"] = expected_hash
+        if operation_id is not None:
+            payload["operationId"] = operation_id
         return self.call("POST", ROUTE_FS_EDIT, data=payload)
 
     def run_verify(self, *, dispatch_id: str) -> dict:

@@ -187,6 +187,14 @@ def parser():
     retry.add_argument("--task", required=True)
     retry.add_argument("--out", help="将 spec 写入尚不存在的 JSON 文件")
     retry.add_argument("--dry-run", action="store_true", help="同时执行只读派工预检")
+    create_pr = tasks.add_parser("create-pr", help="为任务一键创建或更新 GitHub PR")
+    create_pr.add_argument("--task", required=True)
+    create_pr.add_argument("--base", default="main")
+    create_pr.add_argument("--head")
+    create_pr.add_argument("--title")
+    create_pr.add_argument("--body")
+    create_pr.add_argument("--draft", action="store_true")
+    create_pr.add_argument("--dry-run", action="store_true")
     wait = cmd.add_parser(
         "wait", description="只读等待任务或策略/主控审批单状态变化，适合在后台运行。命中即输出一行 JSON 并退出。",
         epilog=("在 Agent 的后台命令工具中运行，或在 PowerShell 使用："
@@ -217,6 +225,13 @@ def parser():
     selection.add_argument("--role", help="仅导出指定端，省略则导出全部已验收写入端")
     selection.add_argument("--card", help="仅导出已签终验且通过的指定批次工单")
     export.add_argument("--out", required=True, help="本机 Git bundle 输出路径")
+    pr = cmd.add_parser("pr", help="GitHub PR 审校去重与预检")
+    pr_sub = pr.add_subparsers(dest="action", required=True)
+    pr_review = pr_sub.add_parser("review", help="预检或执行 SHA 去重 PR 审校")
+    pr_review.add_argument("--repo", required=True, help="GitHub 仓库 owner/name")
+    pr_review.add_argument("--pr", required=True, type=int, help="PR 编号")
+    pr_review.add_argument("--sha", default="", help="可选 40 位 head SHA")
+    pr_review.add_argument("--dry-run", action="store_true", help="仅只读预检是否应审校，不写入账本")
     cmd.add_parser("quota").add_subparsers(dest="action", required=True).add_parser("refresh")
     pol = cmd.add_parser("policy", help="申请切换审批策略（须经桌面人工确认窗批准）").add_subparsers(dest="action", required=True)
     pol_set = pol.add_parser("set", help="提交审批策略切换申请至桌面确认窗")
@@ -1519,6 +1534,24 @@ def run(args, wb):
             if args.project:
                 query["project_id"] = args.project
             return wb.call("/api/cli/tasks", query=query)
+        if args.action == "create-pr":
+            if not re.fullmatch(r"(?:TASK-[A-F0-9]{8}|start-[0-9a-fA-F]{32})", args.task):
+                raise CliError("bad_task_query")
+            payload = {
+                "baseBranch": args.base,
+                "draft": bool(args.draft),
+                "dryRun": bool(args.dry_run),
+            }
+            if args.head is not None:
+                payload["headBranch"] = args.head
+            if args.title is not None:
+                payload["title"] = args.title
+            if args.body is not None:
+                payload["body"] = args.body
+            return wb.call(
+                "/api/tasks/" + quote(args.task, safe="") + "/create-pr",
+                data=payload,
+            )
         if args.action == "inspect":
             if not re.fullmatch(r"(?:TASK-[A-F0-9]{8}|start-[0-9a-fA-F]{32})", args.task):
                 raise CliError("bad_task_query")
@@ -1716,6 +1749,21 @@ def run(args, wb):
             raise CliError("invalid_export_bundle") from None
         write_new_file(path, bundle, kind="export")
         return {"ok": True, "out": str(path), "sha256": sha, "bytes": len(bundle), "refs": result.get("refs", {})}
+    if args.command == "pr":
+        if args.action != "review":
+            raise CliError("invalid_arguments")
+        repo = str(args.repo or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or ".." in repo:
+            raise CliError("invalid_repo")
+        if type(args.pr) is not int or args.pr <= 0:
+            raise CliError("invalid_pr_number")
+        payload = {
+            "repo": repo,
+            "prNumber": args.pr,
+            "headSha": str(getattr(args, "sha", "") or "").strip(),
+            "dryRun": bool(args.dry_run),
+        }
+        return wb.call("/api/ops/pr-review", data=payload)
     if args.command == "diff":
         selector = {"card": args.card} if args.card is not None else {"role": args.role}
         if args.file is not None:

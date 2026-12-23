@@ -621,6 +621,13 @@
     "多端额度统计": "Multi-Agent Quota Stats",
     "管理分段": "Settings Sections",
     "协作模式": "Collaboration Mode",
+    "单次验收成本": "Cost / Accepted",
+    "已验收任务": "Accepted Runs",
+    "严格缓存命中率": "Strict Cache Hit",
+    "创建 PR": "Create PR",
+    "PR 创建成功": "PR Created",
+    "PR 已更新": "PR Updated",
+    "证据等级": "Evidence",
     "出于安全保护，最终放行需在桌面的 Team up 确认窗中点击「批准」。": "For safety, final approval must be confirmed in the desktop Team Up dialog."
   };
 

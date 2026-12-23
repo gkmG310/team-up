@@ -11561,6 +11561,103 @@
     noticeAudit?.replaceChildren(...(content.length ? content : [node("span", "暂无提醒")]));
   }
 
+  let creatingPrTaskRef = "";
+
+  function syncEvidenceTierPill(task, effSnap) {
+    const titleRow = chatTaskTitle?.parentElement;
+    if (!titleRow || typeof document.createElement !== "function") return;
+    let pill = document.getElementById("chat-evidence-tier-pill");
+    if (!pill) {
+      pill = document.createElement("span");
+      pill.id = "chat-evidence-tier-pill";
+      pill.className = "evidence-tier-pill";
+      pill.hidden = true;
+      if (chatArchivedBadge && chatArchivedBadge.parentElement === titleRow) {
+        titleRow.insertBefore(pill, chatArchivedBadge);
+      } else {
+        titleRow.append(pill);
+      }
+    }
+    const ev = (task?.evidenceSummary && typeof task.evidenceSummary === "object")
+      ? task.evidenceSummary
+      : (effSnap?.task?.evidenceSummary && typeof effSnap.task.evidenceSummary === "object"
+        ? effSnap.task.evidenceSummary
+        : null);
+    const level = ev?.level ? String(ev.level).trim().toUpperCase() : "";
+    if (!level) {
+      pill.hidden = true;
+      pill.textContent = "";
+      delete pill.dataset.level;
+      pill.removeAttribute("title");
+      return;
+    }
+    pill.dataset.level = level;
+    pill.textContent = level;
+    pill.title = String(ev.badge || `证据等级 ${level}`);
+    pill.setAttribute("aria-label", `证据等级 ${level}`);
+    pill.hidden = false;
+  }
+
+  function syncCreatePrButton(task, effSnap) {
+    const actionsBar = chatDiffBtn?.parentElement || chatReacceptBtn?.parentElement;
+    if (!actionsBar || typeof document.createElement !== "function") return;
+    let prBtn = document.getElementById("chat-create-pr-btn");
+    if (!prBtn) {
+      prBtn = document.createElement("button");
+      prBtn.id = "chat-create-pr-btn";
+      prBtn.type = "button";
+      prBtn.className = "button button-secondary";
+      prBtn.dataset.action = "create-pr";
+      prBtn.textContent = "创建 PR";
+      prBtn.hidden = true;
+      actionsBar.append(prBtn);
+    }
+    if (prBtn.dataset.bound !== "1") {
+      prBtn.dataset.bound = "1";
+      prBtn.addEventListener("click", async () => {
+        if (creatingPrTaskRef) return;
+        const curTask = findActiveTask();
+        const taskRef = resolveTaskRef(curTask);
+        if (!taskRef) return;
+        creatingPrTaskRef = taskRef;
+        prBtn.disabled = true;
+        try {
+          const res = await apiJson(
+            `/api/tasks/${encodeURIComponent(taskRef)}/create-pr`,
+            { method: "POST", body: { dryRun: false } },
+          );
+          if (res.ok && res.data?.ok !== false) {
+            const prUrl = String(res.data?.url || res.data?.pr?.url || "").trim();
+            const action = String(res.data?.action || res.data?.pr?.action || "").trim();
+            const label = action === "updated" ? "PR 已更新" : "PR 创建成功";
+            showToast(prUrl ? `${label}：${prUrl}` : label, "ok");
+          } else {
+            const errMsg = String(
+              res.data?.error || res.data?.message || res.data?.code || "请检查 gh CLI 与分支状态",
+            ).trim();
+            showToast(`创建 PR 失败：${errMsg}`, "warn");
+          }
+        } catch (err) {
+          showToast(`创建 PR 失败：${String(err?.message || err || "网络异常")}`, "warn");
+        } finally {
+          creatingPrTaskRef = "";
+          const activeNow = findActiveTask();
+          prBtn.disabled = Boolean(creatingPrTaskRef && creatingPrTaskRef === resolveTaskRef(activeNow));
+        }
+      });
+    }
+    const taskRef = resolveTaskRef(task);
+    const taskStatus = String(task?.status || effSnap?.task?.status || "").trim().toLowerCase();
+    const prEligible = Boolean(
+      task
+      && !task.archived
+      && taskRef
+      && (taskStatus === "accepted" || taskStatus === "ready_to_accept" || effSnap?.task?.collectReady === true),
+    );
+    prBtn.hidden = !prEligible;
+    prBtn.disabled = Boolean(creatingPrTaskRef && creatingPrTaskRef === taskRef);
+  }
+
   function renderActiveWorkspace() {
     const proj = findActiveProject();
     const task = findActiveTask();
@@ -11582,6 +11679,8 @@
     syncReviewRunButtonState();
     if (draftModeHelp) draftModeHelp.hidden = !task?.hostModeError || Boolean(task.archived);
     const { snapshot: effSnap, isViewingLive: effIsViewingLive } = getEffectiveSnapshot(task);
+    syncEvidenceTierPill(task, effSnap);
+    syncCreatePrButton(task, effSnap);
     const effHasSnapshot = effIsViewingLive || Boolean(resolveTaskRef(task) && historicalSnapshots.has(resolveTaskRef(task)));
     const activePool = isActiveLiveSnapshotTask(task) ? effSnap?.task?.dispatchPool : null;
     const poolIsLiveRunning = Boolean(activePool?.mode === "dynamic_pool" && activePool.counts && !activePool.terminal && !isTerminalTaskStatus(task));
@@ -14454,6 +14553,36 @@
       if (cc.costPerQualifiedDelivery !== null && cc.costPerQualifiedDelivery !== undefined) {
         ledgerBox.append(node("div", `单件合格交付成本：${cc.costPerQualifiedDeliveryCurrency} ${cc.costPerQualifiedDelivery}（${Number(cc.qualifiedDeliveries || 0)} 件合格交付）`, "analytics-kpi-label"));
       }
+    }
+    const unitCost = summary.unitCost && typeof summary.unitCost === "object" ? summary.unitCost : null;
+    if (unitCost) {
+      const ucRow = node("div", "", "unit-cost-kpi-row");
+      const rawPerAccepted = unitCost.unitCostPerAccepted;
+      const perAcceptedText = rawPerAccepted === null || rawPerAccepted === undefined || !Number.isFinite(Number(rawPerAccepted))
+        ? "—"
+        : `${unitCost.currency ? `${unitCost.currency} ` : "$"}${Number(rawPerAccepted) >= 0.01 ? Number(rawPerAccepted).toFixed(2) : Number(rawPerAccepted).toFixed(4)}`;
+      const rawAcceptedCount = unitCost.acceptedRunCount;
+      const acceptedCountText = rawAcceptedCount === null || rawAcceptedCount === undefined || !Number.isFinite(Number(rawAcceptedCount))
+        ? "—"
+        : String(Number(rawAcceptedCount));
+      const rawStrictHit = unitCost.cacheHitRate;
+      const strictHitText = rawStrictHit === null || rawStrictHit === undefined || !Number.isFinite(Number(rawStrictHit))
+        ? "—"
+        : `${Math.round(Number(rawStrictHit) * 100)}%`;
+      const ucItems = [
+        ["单次验收成本", perAcceptedText],
+        ["已验收任务", acceptedCountText],
+        ["严格缓存命中率", strictHitText],
+      ];
+      for (const [ucLabel, ucVal] of ucItems) {
+        const item = node("div", "", "unit-cost-kpi-item");
+        item.append(
+          node("span", ucLabel, "unit-cost-kpi-label"),
+          node("strong", ucVal, "unit-cost-kpi-value"),
+        );
+        ucRow.append(item);
+      }
+      ledgerBox.append(ucRow);
     }
     ledgerSec.append(ledgerBox);
 

@@ -790,6 +790,7 @@ class McpLease:
     pending_commit_result: dict[str, Any] | None = None
     submitting: bool = False
     submit_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    completed_edit_ops: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class McpLeaseManager:
@@ -5621,10 +5622,74 @@ class McpLeaseManager:
                 "totalLines": total,
                 "truncated": truncated,
                 "content": content,
+                "contentSha256": hashlib.sha256(raw).hexdigest(),
             }
         except StoreError as exc:
             self._record_remote_policy_error(lease, exc.code)
             raise
+
+    def read_workspace_files_batch(
+        self,
+        dispatch_id: str,
+        *,
+        role: str,
+        items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        if (
+            not isinstance(items, list)
+            or not (1 <= len(items) <= 16)
+            or any(not isinstance(item, dict) for item in items)
+        ):
+            raise StoreError("invalid_batch_items", "items 必须为 1..16 条字典组成的列表", status=400)
+        budget_limit = 128 * 1024
+        used_bytes = 0
+        any_budget_exceeded = False
+        results: list[dict[str, Any]] = []
+        for item in items:
+            raw_path = item.get("path")
+            if any_budget_exceeded or used_bytes >= budget_limit:
+                any_budget_exceeded = True
+                results.append({
+                    "ok": False,
+                    "path": raw_path,
+                    "error": "batch_budget_exceeded",
+                    "message": "批量读取累计内容已达到 128 KiB 预算上限，后续条目已跳过",
+                })
+                continue
+            try:
+                res = self.read_workspace_file(
+                    dispatch_id,
+                    role=role,
+                    path=raw_path,  # type: ignore[arg-type]
+                    start_line=item.get("start_line", item.get("startLine", 1)),
+                    end_line=item.get("end_line", item.get("endLine", 400)),
+                )
+            except StoreError as exc:
+                results.append({
+                    "ok": False,
+                    "path": raw_path,
+                    "error": exc.code,
+                    "message": exc.message,
+                })
+                continue
+            content_bytes = len(str(res.get("content") or "").encode("utf-8"))
+            if used_bytes + content_bytes > budget_limit:
+                any_budget_exceeded = True
+                results.append({
+                    "ok": False,
+                    "path": raw_path,
+                    "error": "batch_budget_exceeded",
+                    "message": "读取该文件将超出批量 128 KiB 内容预算上限",
+                })
+                continue
+            used_bytes += content_bytes
+            results.append(res)
+        return {
+            "ok": True,
+            "count": len(results),
+            "truncated": any_budget_exceeded,
+            "items": results,
+        }
 
     def edit_workspace_file(
         self,
@@ -5637,7 +5702,17 @@ class McpLeaseManager:
         replacement: str | None = None,
         content: str | None = None,
         expected_count: int = 1,
+        expected_hash: str | None = None,
+        operation_id: str | None = None,
     ) -> dict[str, Any]:
+        if operation_id is not None:
+            if not isinstance(operation_id, str) or not operation_id.strip() or len(operation_id) > 128:
+                raise StoreError("invalid_operation_id", "operation_id 必须为长度 1..128 的非空字符串", status=400)
+        if expected_hash is not None:
+            if not isinstance(expected_hash, str) or not (
+                expected_hash == "absent" or re.fullmatch(r"[0-9a-fA-F]{64}", expected_hash)
+            ):
+                raise StoreError("invalid_expected_hash", 'expected_hash 必须为 64 位 hex 或字面量 "absent"', status=400)
         lease, root_dir, allowed_paths = self._require_active_lease_for_workspace(dispatch_id, role)
         try:
             if lease.artifact_type != "code" or not lease.worktree_path:
@@ -5679,6 +5754,10 @@ class McpLeaseManager:
             if not lease.submit_lock.acquire(blocking=False):
                 raise StoreError("mcp_lease_busy", "当前租约正忙（提交或验证中），请稍后重试", status=409)
             try:
+                if operation_id is not None and operation_id in lease.completed_edit_ops:
+                    replay = dict(lease.completed_edit_ops[operation_id])
+                    replay["idempotentReplay"] = True
+                    return replay
                 # Re-verify lease still live and uncancelled under submit_lock.
                 with self._lock:
                     if self._leases.get(lease.dispatch_id) is not lease:
@@ -5699,6 +5778,31 @@ class McpLeaseManager:
                 self._guard_not_drain_held(lease, settle_if_held=False)
                 if _has_link_or_reparse_in_tree(root_dir, rel):
                     raise StoreError("symlink_path_denied", f"禁止写入符号链接或重解析点路径: {rel}", status=403)
+                if expected_hash is not None:
+                    exists_now = full_path.exists() or full_path.is_symlink()
+                    actual_hash: str | None = None
+                    if exists_now:
+                        st_cur = full_path.lstat()
+                        if (
+                            stat.S_ISLNK(st_cur.st_mode)
+                            or bool(getattr(st_cur, "st_file_attributes", 0) & 0x400)
+                            or not stat.S_ISREG(st_cur.st_mode)
+                        ):
+                            raise StoreError("invalid_workspace_file", f"目标路径不是普通文件: {rel}", status=400)
+                        actual_hash = hashlib.sha256(full_path.read_bytes()).hexdigest()
+                    if expected_hash == "absent":
+                        hash_matched = not exists_now
+                        expected_label = "absent"
+                    else:
+                        expected_label = expected_hash.lower()
+                        hash_matched = actual_hash is not None and actual_hash == expected_label
+                    if not hash_matched:
+                        raise StoreError(
+                            "file_hash_mismatch",
+                            f"文件当前哈希与预期不一致，已拒绝写入: {rel}",
+                            status=409,
+                            details={"expectedHash": expected_label, "actualHash": actual_hash},
+                        )
                 existing_mode: int | None = None
                 if clean_mode == "replace":
                     assert isinstance(target, str) and isinstance(replacement, str)
@@ -5780,13 +5884,20 @@ class McpLeaseManager:
                     lease.last_heartbeat_at = now
                     lease.last_remote_policy_error = ""
                     lease.phase = "editing"
-                return {
+                result = {
                     "ok": True,
                     "path": rel,
                     "mode": clean_mode,
                     "bytesWritten": len(new_bytes),
                     "lineCount": len(new_text.splitlines()),
+                    "contentSha256": hashlib.sha256(new_bytes).hexdigest(),
                 }
+                if operation_id is not None:
+                    lease.completed_edit_ops[operation_id] = dict(result)
+                    while len(lease.completed_edit_ops) > 256:
+                        oldest_key = next(iter(lease.completed_edit_ops))
+                        lease.completed_edit_ops.pop(oldest_key, None)
+                return result
             finally:
                 lease.submit_lock.release()
         except StoreError as exc:

@@ -105,6 +105,7 @@ REMOTE_TOOL_NAMES = (
     "teamup_release_card",
     "teamup_list_files",
     "teamup_read_file",
+    "teamup_read_files_batch",
     "teamup_edit_file",
     "teamup_run_verify",
 )
@@ -401,6 +402,37 @@ def remote_tool_definitions(role: str) -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "teamup_read_files_batch",
+            "description": (
+                "批量只读读取当前租约工作区内的多个文本文件（1..16 个，整批内容预算 128 KiB，单条失败隔离，拒绝敏感文件与越界路径）。"
+                "Read 1..16 workspace files in one batch with a 128 KiB total content budget and per-item error isolation. "
+                + bound
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dispatch_id": {"type": "string", "description": "当前持有租约的 dispatch_id。"},
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 16,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "相对工作区的文件路径。"},
+                                "start_line": {"type": "integer", "minimum": 1, "default": 1},
+                                "end_line": {"type": "integer", "minimum": 1, "default": 400},
+                            },
+                            "required": ["path"],
+                        },
+                        "description": "待读取文件列表（1..16 项）。",
+                    },
+                },
+                "required": ["dispatch_id", "items"],
+                "additionalProperties": False,
+            },
+        },
+        {
             "name": "teamup_edit_file",
             "description": (
                 "仅限 code 工作树租约且位于批准写域 paths 内的文件编辑工具（replace 精确替换或 write 覆盖写入，拒绝越界/符号链接/敏感文件）。"
@@ -417,6 +449,8 @@ def remote_tool_definitions(role: str) -> list[dict[str, Any]]:
                     "replacement": {"type": "string", "description": "replace 模式必需：替换后的新文本（可为空串，不裁剪空白）。"},
                     "content": {"type": "string", "description": "write 模式必需：完整 UTF-8 文件内容（可为空串，不裁剪空白）。"},
                     "expected_count": {"type": "integer", "minimum": 0, "default": 1, "description": "replace 模式预期命中次数（默认 1，0 表示全部替换）。"},
+                    "expected_hash": {"type": "string", "description": "可选：乐观并发条件哈希（64 位 hex 或字面量 absent 表示要求文件不存在）。"},
+                    "operation_id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "可选：幂等操作 ID（1..128 字符），重复提交相同 ID 不重复写盘。"},
                 },
                 "required": ["dispatch_id", "path"],
                 "additionalProperties": False,
@@ -1215,20 +1249,43 @@ class RemoteMcpDispatcher:
                 start_line=_integer_argument(args, "start_line", default=1, minimum=1, maximum=_SQLITE_INT64_MAX),
                 end_line=_integer_argument(args, "end_line", default=400, minimum=1, maximum=_SQLITE_INT64_MAX),
             )
+        if name == "teamup_read_files_batch":
+            _check_arguments(args, {"dispatch_id", "items"})
+            items = args.get("items")
+            if (
+                not isinstance(items, list)
+                or not (1 <= len(items) <= 16)
+                or any(not isinstance(it, dict) or not isinstance(it.get("path"), str) or not it.get("path") for it in items)
+            ):
+                raise InvalidParams("items must be a list of 1..16 objects with a non-empty string path")
+            return self.client.read_files_batch(
+                dispatch_id=_string_argument(args, "dispatch_id", max_length=256),
+                items=items,
+            )
         if name == "teamup_edit_file":
             mode = _string_argument(args, "mode", required=False, default="replace", max_length=16)
             if mode not in ("replace", "write"):
                 raise InvalidParams("mode must be 'replace' or 'write'")
+            expected_hash_val = args.get("expected_hash")
+            if expected_hash_val is not None:
+                if not isinstance(expected_hash_val, str) or not (
+                    expected_hash_val == "absent" or re.fullmatch(r"[0-9a-fA-F]{64}", expected_hash_val)
+                ):
+                    raise InvalidParams('expected_hash must be a 64-char hex string or literal "absent"')
+            operation_id_val = args.get("operation_id")
+            if operation_id_val is not None:
+                if not isinstance(operation_id_val, str) or not operation_id_val.strip() or len(operation_id_val) > 128:
+                    raise InvalidParams("operation_id must be a non-empty string of at most 128 characters")
             target_val: str | None = None
             replacement_val: str | None = None
             content_val: str | None = None
             if mode == "write":
-                _check_arguments(args, {"dispatch_id", "path", "mode", "content"})
+                _check_arguments(args, {"dispatch_id", "path", "mode", "content", "expected_hash", "operation_id"})
                 if "content" not in args:
                     raise InvalidParams("missing required argument: content")
                 content_val = _string_argument(args, "content", required=True, max_length=524288, allow_empty=True, strip=False)
             else:
-                _check_arguments(args, {"dispatch_id", "path", "mode", "target", "replacement", "expected_count"})
+                _check_arguments(args, {"dispatch_id", "path", "mode", "target", "replacement", "expected_count", "expected_hash", "operation_id"})
                 if "target" not in args:
                     raise InvalidParams("missing required argument: target")
                 if "replacement" not in args:
@@ -1243,6 +1300,8 @@ class RemoteMcpDispatcher:
                 replacement=replacement_val,
                 content=content_val,
                 expected_count=_integer_argument(args, "expected_count", default=1, minimum=0, maximum=10000),
+                expected_hash=expected_hash_val,
+                operation_id=operation_id_val,
             )
         if name == "teamup_run_verify":
             _check_arguments(args, {"dispatch_id"})

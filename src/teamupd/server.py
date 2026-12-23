@@ -35,11 +35,12 @@ import uuid
 from . import ALL_ROLES, DEPLOYMENT_ID, SUPPORTED_ROLES, VERSION
 from .adapters import get_registry, reload_registry
 from .advisor import get_cached_advisor_readiness
-from .artifacts import normalize_artifact_type, requires_git_workspace
+from .artifacts import normalize_artifact_type, requires_git_workspace, summarize_run_evidence
 from .cli_versions import evaluate_all_cli_versions
 from .context_budget import compact_task_inspect_payload
 from .diagnostics import DiagnosticsTracker
 from .feishu_bot import FeishuBotService, SUBSCRIBED_EVENTS, _normalize_event
+from .github_pr import create_or_update_github_pr, run_deduped_pr_review
 from .kimi_auth import KimiRenewalManager
 from .mcp_bridge import (
     McpLeaseManager,
@@ -48,6 +49,7 @@ from .mcp_bridge import (
     sanitize_mcp_model,
 )
 from .notify_hooks import validate_notify_config
+from .pr_review_loop import PrReviewLedger
 from .quota_bridge import QuotaAndModelBridge
 from .remote_access import (
     COOKIE_NAME as REMOTE_COOKIE_NAME,
@@ -2263,6 +2265,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 card["worktreeDiffStat"] = self.app.runtime.worktree_diff_stat(worktree, mounts)
             else:
                 card["worktreeDiffStat"] = ""
+        try:
+            detail["evidenceSummary"] = summarize_run_evidence(detail)
+        except Exception:
+            pass
         return detail
 
     def _dispatch_get(self, path: str, qs: dict[str, list[str]], *, is_cli: bool) -> None:
@@ -2504,6 +2510,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             detail = self.app.store.get_run_detail(ref)
             if not detail:
                 raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+            try:
+                detail["evidenceSummary"] = summarize_run_evidence(detail)
+            except Exception:
+                pass
             _, latest_seq = self.app.store.list_events(since=0, limit=1)
             payload: dict[str, Any] = {
                 "ok": True,
@@ -2651,6 +2661,18 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 "summary": summary,
                 "breakpoints": summary["breakpoints"],
                 "hostReliability": summary["hostReliability"],
+                "unitCost": self.app.store.unit_cost_and_cache_summary(window_hours=window_hours),
+            }, close=is_cli)
+            return
+
+        if path == "/api/telemetry/unit-cost":
+            window_hours = self._parse_int_param(q1("window_hours", "168"), 168, min_val=1, max_val=2160)
+            unit_cost = self.app.store.unit_cost_and_cache_summary(window_hours=window_hours)
+            self._send_json({
+                "ok": True,
+                "windowHours": window_hours,
+                "unitCost": unit_cost,
+                "serverEpoch": self.app.server_epoch,
             }, close=is_cli)
             return
 
@@ -2902,6 +2924,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             "/api/mcp/worker/release",
             "/api/mcp/worker/fs/list",
             "/api/mcp/worker/fs/read",
+            "/api/mcp/worker/fs/read-batch",
             "/api/mcp/worker/fs/edit",
             "/api/mcp/worker/verify",
         ):
@@ -2946,6 +2969,18 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(payload, close=is_cli)
                 return
+            if path == "/api/mcp/worker/fs/read-batch":
+                batch_reader = getattr(self.app.mcp_leases, "read_workspace_files_batch", None)
+                if not callable(batch_reader):
+                    self._send_json({
+                        "ok": False,
+                        "code": "read_batch_not_implemented",
+                        "error": "批量只读接口尚未启用",
+                    }, status=501, close=is_cli)
+                    return
+                payload = batch_reader(dispatch_id, role=role, items=body.get("items"))
+                self._send_json(payload, close=is_cli)
+                return
             if path == "/api/mcp/worker/fs/edit":
                 raw_path = body.get("path") if "path" in body else None
                 raw_mode = body.get("mode") if "mode" in body else "replace"
@@ -2958,6 +2993,15 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     raw_exp = body.get("expected_count")
                 else:
                     raw_exp = 1
+                extra_edit_kwargs: dict[str, Any] = {}
+                if "expectedHash" in body or "expected_hash" in body:
+                    extra_edit_kwargs["expected_hash"] = (
+                        body.get("expectedHash") if "expectedHash" in body else body.get("expected_hash")
+                    )
+                if "operationId" in body or "operation_id" in body:
+                    extra_edit_kwargs["operation_id"] = (
+                        body.get("operationId") if "operationId" in body else body.get("operation_id")
+                    )
                 payload = self.app.mcp_leases.edit_workspace_file(
                     dispatch_id,
                     role=role,
@@ -2967,6 +3011,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     replacement=raw_replacement,
                     content=raw_content,
                     expected_count=raw_exp,  # type: ignore[arg-type]
+                    **extra_edit_kwargs,
                 )
                 self._send_json(payload, close=is_cli)
                 return
@@ -4293,6 +4338,152 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             self._send_json({"ok": True, "accepted": True, **res, "serverEpoch": self.app.server_epoch}, close=is_cli)
+            return
+
+        m_create_pr = re.fullmatch(r"/api/tasks/([^/]+)/create-pr", path)
+        if m_create_pr:
+            ref = m_create_pr.group(1)
+            detail = self.app.store.get_run_detail(ref)
+            if not detail:
+                raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+            proj = self.app.store.get_project(str(detail.get("projectId") or ""))
+            if not proj or proj.get("deleted"):
+                raise StoreError("project_not_found", f"未找到项目: {detail.get('projectId')}", status=404)
+            repo_path_raw = str(
+                proj.get("repoPath") or proj.get("workspace_path") or ""
+            ).strip()
+            if not repo_path_raw:
+                raise StoreError("repo_path_missing", "项目缺少有效仓库路径", status=400)
+            dry_run = _parse_optional_bool(body, ("dryRun", "dry_run"), default=False, field_name="dryRun")
+            draft = _parse_optional_bool(body, ("draft",), default=False, field_name="draft")
+            base_val = body.get("baseBranch") if "baseBranch" in body else body.get("base_branch")
+            if base_val is None:
+                base_val = str(proj.get("repo_branch") or "main").strip() or "main"
+            head_val = body.get("headBranch") if "headBranch" in body else body.get("head_branch")
+            if head_val is None:
+                head_val = ""
+            title_val = body.get("title")
+            if title_val is None or (isinstance(title_val, str) and not title_val.strip()):
+                title_val = str(detail.get("title") or f"Task {ref}").strip() or f"Task {ref}"
+            body_val = body.get("body")
+            if body_val is None:
+                body_parts = [f"Task: {detail.get('taskRef') or ref}"]
+                task_title = str(detail.get("title") or "").strip()
+                if task_title:
+                    body_parts.append(task_title)
+                scope_text = str(detail.get("scope") or "").strip()
+                if scope_text:
+                    body_parts.append(scope_text)
+                body_val = "\n\n".join(body_parts)
+            elif not isinstance(body_val, str):
+                body_val = str(body_val)
+            try:
+                pr_result = create_or_update_github_pr(
+                    Path(repo_path_raw),
+                    task_ref=str(detail.get("taskRef") or ref),
+                    title=title_val if isinstance(title_val, str) else str(title_val),
+                    body=str(body_val or ""),
+                    base_branch=base_val if isinstance(base_val, str) else str(base_val),
+                    head_branch=head_val if isinstance(head_val, str) else str(head_val),
+                    draft=draft,
+                    dry_run=dry_run,
+                )
+            except Exception as exc:
+                self._send_json({
+                    "ok": False,
+                    "code": "pr_create_failed",
+                    "error": redact_secrets_only(str(exc))[:400],
+                }, status=502, close=is_cli)
+                return
+            if not isinstance(pr_result, dict) or pr_result.get("ok") is not True:
+                raw_code = pr_result.get("code") if isinstance(pr_result, dict) else "pr_create_failed"
+                code = str(raw_code or "pr_create_failed")
+                raw_error = pr_result.get("error") if isinstance(pr_result, dict) else "创建 PR 失败"
+                client_codes = {
+                    "invalid_base_branch",
+                    "invalid_head_branch",
+                    "invalid_title",
+                    "detached_head",
+                    "same_branch",
+                }
+                self._send_json({
+                    "ok": False,
+                    "code": code,
+                    "error": redact_secrets_only(str(raw_error or "创建 PR 失败"))[:400],
+                    "taskRef": str(detail.get("taskRef") or ref),
+                }, status=400 if code in client_codes else 502, close=is_cli)
+                return
+            self._send_json({
+                "ok": True,
+                "taskRef": str(detail.get("taskRef") or ref),
+                "dryRun": dry_run,
+                "pr": pr_result,
+                **pr_result,
+            }, close=is_cli)
+            return
+
+        if path == "/api/ops/pr-review":
+            dry_run = _parse_optional_bool(body, ("dryRun", "dry_run"), default=False, field_name="dryRun")
+            raw_repo = body.get("repo")
+            repo_val = raw_repo if isinstance(raw_repo, str) else ""
+            raw_pr = body.get("prNumber") if "prNumber" in body else body.get("pr_number")
+            if isinstance(raw_pr, str) and raw_pr.strip().isdigit():
+                pr_val: Any = int(raw_pr.strip())
+            else:
+                pr_val = raw_pr
+            raw_sha = body.get("headSha") if "headSha" in body else body.get("head_sha")
+            sha_val = raw_sha if isinstance(raw_sha, str) else ("" if raw_sha is None else str(raw_sha))
+            ledger_db = self.app.store.db_path.parent / "pr-reviews.sqlite3"
+            if dry_run:
+                try:
+                    precheck = PrReviewLedger(ledger_db).should_review(repo_val, pr_val, sha_val)
+                except Exception as exc:
+                    self._send_json({
+                        "ok": False,
+                        "code": "invalid_pr_review_request",
+                        "error": redact_secrets_only(str(exc))[:400],
+                    }, status=400, close=is_cli)
+                    return
+                precheck_obj = dict(precheck) if isinstance(precheck, dict) else {}
+                self._send_json({
+                    "ok": True,
+                    "dryRun": True,
+                    **precheck_obj,
+                    "precheck": precheck_obj,
+                }, close=is_cli)
+                return
+            try:
+                review_result = run_deduped_pr_review(
+                    ledger_db,
+                    repo=repo_val,
+                    pr_number=pr_val if isinstance(pr_val, int) and not isinstance(pr_val, bool) else 0,
+                    head_sha=sha_val,
+                )
+            except Exception as exc:
+                self._send_json({
+                    "ok": False,
+                    "dryRun": False,
+                    "code": "pr_review_failed",
+                    "error": redact_secrets_only(str(exc))[:400],
+                }, status=502, close=is_cli)
+                return
+            if not isinstance(review_result, dict):
+                self._send_json({
+                    "ok": False,
+                    "dryRun": False,
+                    "code": "pr_review_invalid_result",
+                    "error": "PR 审校返回结果异常",
+                }, status=502, close=is_cli)
+                return
+            out_payload = {"dryRun": False, **review_result}
+            if not out_payload.get("ok"):
+                if "error" in out_payload:
+                    out_payload["error"] = redact_secrets_only(str(out_payload.get("error") or ""))[:400]
+                err_code = str(out_payload.get("code") or "")
+                status_code = 400 if err_code.startswith("invalid_") else 502
+                self._send_json(out_payload, status=status_code, close=is_cli)
+                return
+            self._send_json(out_payload, close=is_cli)
             return
 
         self._send_json({"ok": False, "code": "not_found"}, status=404, close=is_cli)

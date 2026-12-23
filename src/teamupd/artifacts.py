@@ -580,3 +580,219 @@ def evaluate_artifact_evidence(
     )
     gate = check_evidence_gate(result["level"], required_level)
     return {**result, "gate": gate}
+
+
+_ISOLATED_EVIDENCE_KEYS = (
+    "isolatedVerified",
+    "isolated_verified",
+    "isolatedVerifyPassed",
+    "isolated_verify_passed",
+    "isolatedVerifyVerified",
+)
+_LIVE_SMOKE_EVIDENCE_KEYS = ("liveSmokePassed", "live_smoke_passed")
+_ADVERSARIAL_EVIDENCE_KEYS = (
+    "adversarialApproved",
+    "adversarial_approved",
+    "adversarialReviewApproved",
+    "adversarial_review_approved",
+    "reviewApproved",
+    "review_approved",
+)
+_HUMAN_EVIDENCE_KEYS = (
+    "humanApproved",
+    "human_approved",
+    "finalApproved",
+    "final_approved",
+    "finalAccepted",
+    "final_accepted",
+)
+_PASSED_CARD_STATUSES = frozenset({
+    "passed", "accepted", "approved", "completed", "done", "success", "succeeded",
+})
+
+
+def _evidence_bool_flag(source: Any, keys: tuple[str, ...]) -> bool | None:
+    if not isinstance(source, Mapping):
+        return None
+    found: bool | None = None
+    for key in keys:
+        if key not in source:
+            continue
+        raw = source.get(key)
+        if not isinstance(raw, bool):
+            continue
+        if found is not None and found != raw:
+            return False
+        found = raw
+    return found
+
+
+def _evidence_card_flag(card: Mapping[str, Any], keys: tuple[str, ...]) -> bool | None:
+    direct = _evidence_bool_flag(card, keys)
+    if direct is not None:
+        return direct
+    delivery = card.get("delivery")
+    nested = _evidence_bool_flag(delivery, keys)
+    if nested is not None:
+        return nested
+    runs = card.get("runs")
+    if isinstance(runs, list):
+        values: list[bool] = []
+        for run in runs:
+            if not isinstance(run, Mapping):
+                continue
+            value = _evidence_bool_flag(run, keys)
+            if value is None:
+                value = _evidence_bool_flag(run.get("delivery"), keys)
+            if value is not None:
+                values.append(value)
+        if values:
+            return all(values)
+    return None
+
+
+def _evidence_task_flag(
+    detail: Mapping[str, Any],
+    cards: list[Any],
+    keys: tuple[str, ...],
+) -> bool | None:
+    detail_value = _evidence_bool_flag(detail, keys)
+    card_values: list[bool | None] = []
+    for card in cards:
+        if isinstance(card, Mapping):
+            card_values.append(_evidence_card_flag(card, keys))
+        else:
+            card_values.append(None)
+    if detail_value is False or any(value is False for value in card_values):
+        return False
+    if detail_value is True:
+        return True
+    if cards and all(value is True for value in card_values):
+        return True
+    return None
+
+
+def _evidence_approval_state(source: Any) -> bool:
+    if not isinstance(source, Mapping):
+        return False
+    for key in ("finalApproval", "final_approval"):
+        final = source.get(key)
+        if not isinstance(final, Mapping):
+            continue
+        state = str(
+            final.get("state") or final.get("status") or final.get("outcome") or ""
+        ).strip().lower()
+        if state in ("approved", "accepted", "passed", "pass"):
+            return True
+    status = str(source.get("status") or source.get("phase") or "").strip().lower()
+    return status == "accepted"
+
+
+def _evidence_review_approved(detail: Mapping[str, Any]) -> bool:
+    raw_review = detail.get("reviewResult")
+    if not isinstance(raw_review, Mapping):
+        return False
+    inner = _evidence_bool_flag(raw_review, _ADVERSARIAL_EVIDENCE_KEYS + ("approved",))
+    if inner is not None:
+        return inner
+    verdict = str(raw_review.get("verdict") or raw_review.get("status") or "").strip().lower()
+    return verdict in ("pass", "passed", "approved") and raw_review.get("stale") is not True
+
+
+def _evidence_collect_checks(detail: Mapping[str, Any], cards: list[Any]) -> list[Any]:
+    checks: list[Any] = []
+
+    def extend(raw: Any) -> None:
+        if isinstance(raw, (list, tuple)):
+            checks.extend(raw)
+
+    extend(detail.get("checks"))
+    for card in cards:
+        if not isinstance(card, Mapping):
+            continue
+        extend(card.get("checks"))
+        runs = card.get("runs")
+        if isinstance(runs, list):
+            for run in runs:
+                if not isinstance(run, Mapping):
+                    continue
+                extend(run.get("checks"))
+                extend(run.get("verifyChecks"))
+                extend(run.get("verify_checks"))
+        delivery = card.get("delivery")
+        if isinstance(delivery, Mapping):
+            extend(delivery.get("checks"))
+    return checks
+
+
+def _evidence_card_passed(card: Mapping[str, Any]) -> bool:
+    status = str(card.get("status") or "").strip().lower()
+    if status:
+        return status in _PASSED_CARD_STATUSES
+    return card.get("passed") is True or card.get("ok") is True
+
+
+def summarize_run_evidence(task_detail: Mapping[str, Any]) -> dict[str, Any]:
+    """Summarize fail-closed L0-L4 evidence for a task detail payload without crashing on old records.
+
+    Only explicit check records and explicit isolation/review/approval attestations are
+    honored. Passed cards without explicit checks never fabricate higher-tier evidence.
+    """
+    from .evidence_gates import evaluate_evidence_ladder, format_evidence_badge
+
+    detail: Mapping[str, Any] = task_detail if isinstance(task_detail, Mapping) else {}
+    raw_cards = detail.get("cards")
+    cards: list[Any] = list(raw_cards) if isinstance(raw_cards, (list, tuple)) else []
+    total_cards = len(cards)
+    passed_cards = sum(
+        1
+        for card in cards
+        if isinstance(card, Mapping) and _evidence_card_passed(card)
+    )
+    empty_tiers = {"L1": False, "L2": False, "L3": False, "L4": False}
+    try:
+        checks = _evidence_collect_checks(detail, cards)
+        isolated_verified = _evidence_task_flag(detail, cards, _ISOLATED_EVIDENCE_KEYS) is True
+        live_smoke_passed = _evidence_task_flag(detail, cards, _LIVE_SMOKE_EVIDENCE_KEYS) is True
+        adversarial_tri = _evidence_task_flag(detail, cards, _ADVERSARIAL_EVIDENCE_KEYS)
+        if adversarial_tri is None:
+            adversarial_approved = _evidence_review_approved(detail)
+        else:
+            adversarial_approved = adversarial_tri
+        human_tri = _evidence_task_flag(detail, cards, _HUMAN_EVIDENCE_KEYS)
+        if human_tri is None:
+            human_approved = _evidence_approval_state(detail)
+        else:
+            human_approved = human_tri
+        evaluated = evaluate_evidence_ladder(
+            checks=checks,
+            isolated_verified=isolated_verified,
+            live_smoke_passed=live_smoke_passed,
+            adversarial_approved=adversarial_approved,
+            human_approved=human_approved,
+        )
+        level = str(evaluated.get("level") or "L0")
+        try:
+            badge = format_evidence_badge(level)
+        except (ValueError, TypeError):
+            level = "L0"
+            badge = format_evidence_badge("L0")
+        raw_tiers = evaluated.get("tiers")
+        tiers = {
+            key: bool(raw_tiers.get(key)) if isinstance(raw_tiers, Mapping) else False
+            for key in ("L1", "L2", "L3", "L4")
+        }
+    except Exception:
+        level = "L0"
+        try:
+            badge = format_evidence_badge("L0")
+        except Exception:
+            badge = "L0"
+        tiers = empty_tiers
+    return {
+        "level": level,
+        "badge": badge,
+        "passedCards": passed_cards,
+        "totalCards": total_cards,
+        "tiers": tiers,
+    }
