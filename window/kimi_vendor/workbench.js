@@ -4738,6 +4738,8 @@
     renderSidebarTree();
     if (isQuota) {
       lastRenderedChatTaskId = "";
+      lastRenderedChatSig = "";
+      lastRenderedChatItemKeys = new Set();
       void triggerAutoQuotaRefresh({ minIntervalMs: 3000 });
       renderQuotaDashboard();
       syncQuotaAutoRefreshTimer();
@@ -9170,6 +9172,189 @@
   }
 
   let lastRenderedChatTaskId = "";
+  let lastRenderedChatSig = "";
+  let lastRenderedChatItemKeys = new Set();
+  let lastRenderedKanbanTaskId = "";
+  let lastRenderedKanbanSig = "";
+
+  function currentUiLocale() {
+    try {
+      if (window.TeamUpI18n && typeof window.TeamUpI18n.getLocale === "function") {
+        return String(window.TeamUpI18n.getLocale() || "zh-CN");
+      }
+    } catch {}
+    return String(document.documentElement?.lang || "zh-CN");
+  }
+
+  function buildChatEventSignature(ev, task) {
+    if (!ev || typeof ev !== "object") return null;
+    if (ev.collapsibleSystem) {
+      return [
+        "sys",
+        ev.foldId || "",
+        ev.roleName || "",
+        ev.summaryText || "",
+        ev.text || "",
+        ev.badgeText || "",
+        ev.timeText || "",
+      ];
+    }
+    switch (ev.kind) {
+      case "user":
+        return [
+          "user",
+          ev.text || "",
+          ev.deliveryState || "",
+          ev.deliveryReason || "",
+          ev.recipientRole || "",
+          Boolean(ev.cliAgent),
+          Boolean(ev.localNote),
+        ];
+      case "lead-thinking":
+        return ["lead-thinking", ev.headline || "", Boolean(ev.open), ev.steps || []];
+      case "routing":
+        return [
+          "routing",
+          ev.state || "",
+          ev.queueLabel || "",
+          ev.draft?.title || "",
+          ev.draft?.plan || null,
+          ev.subtaskStates || null,
+        ];
+      case "worker-report":
+        return [
+          "worker-report",
+          ev.roleId || "",
+          ev.roleName || "",
+          ev.executionMode || "",
+          ev.badgeText || "",
+          ev.timeText || "",
+          ev.summaryText || "",
+          Boolean(ev.isSystemSummary),
+          Boolean(ev.canDiff),
+          ev.cardId || "",
+          formatLiveProgressLine(ev.liveProgress) || "",
+          String(ev.liveProgress?.phase || ""),
+        ];
+      case "lead-discuss": {
+        const cardDiscId = ev.discussionId || ev.discussionState?.discussionId || task?.discussionId || "_default";
+        const discStateById = task?.discussionStates?.[cardDiscId] || null;
+        return [
+          "lead-discuss",
+          ev.streamId || "",
+          Boolean(ev.streaming),
+          ev.source || "",
+          ev.controllerUsed || "",
+          ev.leadRole || "",
+          ev.mode || "",
+          ev.streamStatus || "",
+          ev.thinking || "",
+          Boolean(ev.thinkingOpen),
+          ev.reply || "",
+          ev.warnings || [],
+          ev.activeRosterMode || "",
+          ev.selectedRoles || [],
+          ev.intendedDispatchRoles || [],
+          ev.intendedBakeoffRoles || [],
+          ev.readyToDispatch !== false,
+          Number(ev.stateSeq || ev.discussionState?.stateSeq || 0),
+          Boolean(ev.discussionState?.dispatchLocked),
+          Boolean(discStateById ? discStateById.dispatchLocked : task?.discussionState?.dispatchLocked),
+          Number(discStateById?.stateSeq || task?.discussionState?.stateSeq || 0),
+          Boolean(ev.dispatchDraft),
+        ];
+      }
+      case "bakeoff-summary":
+        return [
+          "bakeoff-summary",
+          ev.source || "",
+          ev.controllerUsed || "",
+          ev.taskRef || "",
+          ev.summary || "",
+          ev.recommendedRole || "",
+          ev.recommendation || "",
+          ev.comparison || [],
+        ];
+      case "lead-summary":
+        return ["lead-summary", ev.actionKind || "", ev.statusLabel || "", Boolean(ev.approved), ev.text || ""];
+      case "action-plan": {
+        const bp = ev.blueprint || task?.blueprint || null;
+        const quotaBits = bp?.plan
+          ? Object.keys(bp.plan).map((r) => {
+              const info = roleMiniQuotaInfo(r);
+              return [r, info.label, info.pct];
+            })
+          : [];
+        return [
+          "action-plan",
+          Boolean(ev.superseded),
+          bp?.blueprintId || "",
+          bp?.revision || 0,
+          bp?.leadRole || currentLeadRole || "",
+          bp?.pathsResolved !== false,
+          bp?.gates || null,
+          bp?.plan || null,
+          quotaBits,
+        ];
+      }
+      case "conclusion":
+        return [
+          "conclusion",
+          ev.roleId || "",
+          ev.roleName || "",
+          ev.badgeText || "",
+          ev.timeText || "",
+          ev.cardTitle || "",
+          ev.summaryText || "",
+          ev.files || [],
+          ev.diffStatsText || "",
+          ev.checkText || "",
+          ev.checkPassed !== false,
+          ev.modelLabel || "",
+          Boolean(ev.downgraded),
+          ev.citations || [],
+          Boolean(ev.canDiff),
+          ev.cardId || "",
+        ];
+      default:
+        return [ev.kind || "", ev.text || "", ev.summaryText || ""];
+    }
+  }
+
+  function buildChatRenderSignature(task) {
+    const locale = currentUiLocale();
+    if (!task) return JSON.stringify({ id: "", locale, empty: true });
+    const effSnap = getEffectiveSnapshot(task).snapshot;
+    const pinned = task.pinnedRoles ? [...task.pinnedRoles].sort().join(",") : "";
+    return JSON.stringify({
+      id: task.id || "",
+      locale,
+      kind: task.kind || "",
+      status: task.status || "",
+      archived: Boolean(task.archived),
+      acceptanceState: task.acceptanceState || "",
+      pendingStrict: Boolean(task.pendingStrict),
+      liveTaskId: task.liveTaskId || "",
+      draftTurns: task.draftTurns?.length || 0,
+      canDiff: canLoadTaskDiff(task),
+      acceptedNow: isTaskAcceptedNow(task),
+      terminalNow: isTerminalTaskStatus(task),
+      activeLive: isActiveLiveSnapshotTask(task),
+      pendingApproval: taskHasPendingApproval(task, effSnap),
+      diffOpts: diffRole?.options?.length || 0,
+      bpFocus: activeDrawer === "blueprint" ? blueprintFocusRole : "",
+      pinned,
+      routingState: task._routingEvent?.state || "",
+      bpId: task.blueprint?.blueprintId || "",
+      bpRev: task.blueprint?.revision || 0,
+      g2: task.gateStates?.gate2?.status || "",
+      g3: task.gateStates?.gate3?.status || "",
+      suggesting: Boolean(suggesting),
+      submitting: Boolean(submitting),
+      leads: dynamicLeadRoles().join(","),
+      events: (task.events || []).map((ev) => buildChatEventSignature(ev, task)),
+    });
+  }
 
   function appendDeliverySummary(parent, text) {
     const raw = String(text || "").replace(/\r\n?/g, "\n");
@@ -9512,10 +9697,38 @@
     const taskId = task?.id || "";
     const switchingTask = taskId !== lastRenderedChatTaskId;
     const chatVisibleNow = isChatStreamVisible();
+    const nextChatSig = buildChatRenderSignature(task);
+    if (!switchingTask && nextChatSig === lastRenderedChatSig) {
+      if (stream && chatVisibleNow && pendingScrollRestoreTaskId === taskId) {
+        suppressScrollCapture = true;
+        try {
+          stream.scrollTop = taskScrollTops.has(taskId)
+            ? (taskScrollTops.get(taskId) || 0)
+            : stream.scrollHeight;
+        } finally {
+          suppressScrollCapture = false;
+        }
+      }
+      return;
+    }
     const prevScrollTop = stream && chatVisibleNow ? stream.scrollTop : null;
     const wasNearBottom = switchingTask || !stream || !chatVisibleNow
       || (stream.scrollHeight - stream.scrollTop - stream.clientHeight) < 80;
+    const prevChatKeys = switchingTask ? new Set() : lastRenderedChatItemKeys;
+    const nextChatKeys = new Set();
+    const chatKeyCounts = new Map();
+    const appendChatItem = (el, baseKey) => {
+      const seq = (chatKeyCounts.get(baseKey) || 0) + 1;
+      chatKeyCounts.set(baseKey, seq);
+      const itemKey = `${baseKey}#${seq}`;
+      nextChatKeys.add(itemKey);
+      if (!switchingTask && prevChatKeys.size > 0 && !prevChatKeys.has(itemKey) && !isMotionReduced()) {
+        el.classList.add("is-entering");
+      }
+      history.append(el);
+    };
     lastRenderedChatTaskId = taskId;
+    lastRenderedChatSig = nextChatSig;
     suppressScrollCapture = true;
     try {
       history.replaceChildren();
@@ -9525,6 +9738,7 @@
       }
       if (!task || !task.events.length) {
         history.hidden = true;
+        lastRenderedChatItemKeys = new Set();
         return;
       }
       history.hidden = false;
@@ -9562,7 +9776,7 @@
         }
         det.append(sumEl, ul);
         foldLi.append(det);
-        history.append(foldLi);
+        appendChatItem(foldLi, `fold:${group[0]?.foldId || "sys"}`);
       } else if (ev.kind === "user") {
         const li = node("li", "", "chat-msg is-user");
         li.append(node("p", ev.text, "chat-user-bubble"));
@@ -9571,7 +9785,7 @@
           const pill = node("span", receipt.text, "chat-receipt-pill" + (receipt.cls ? ` ${receipt.cls}` : ""));
           li.append(pill);
         }
-        history.append(li);
+        appendChatItem(li, `user:${String(ev.text || "").slice(0, 64)}`);
       } else if (ev.kind === "lead-thinking") {
         const nextEv = task.events[idx + 1]?.kind === "routing" ? task.events[++idx] : null;
         const li = node("li", "", "chat-msg is-lead");
@@ -9606,7 +9820,7 @@
           }
         }
         li.append(body);
-        history.append(li);
+        appendChatItem(li, `lead-thinking:${ev.headline || ""}`);
       } else if (ev.kind === "routing") {
         const li = node("li", "", "chat-msg is-lead");
         li.append(agentAvatar("lead", "is-md"));
@@ -9618,7 +9832,7 @@
         body.append(head, routeIntro);
         body.append(renderPlanList(task, ev));
         li.append(body);
-        history.append(li);
+        appendChatItem(li, `routing:${ev.draft?.title || ""}`);
       } else if (ev.kind === "worker-report") {
         const [originLabel] = hostOrigin(ev.roleId, ev.executionMode || null);
         const li = node("li", "", "chat-msg is-worker");
@@ -9645,7 +9859,7 @@
           body.append(acts);
         }
         li.append(body);
-        history.append(li);
+        appendChatItem(li, `worker:${ev.cardId || ev.roleId || "worker"}`);
       } else if (ev.kind === "lead-discuss") {
         const li = node("li", "", "chat-msg is-lead");
         if (ev.streamId) li.dataset.streamId = ev.streamId;
@@ -9717,7 +9931,7 @@
           }
           body.append(streamActs);
           li.append(body);
-          history.append(li);
+          appendChatItem(li, `discuss:${ev.streamId || ev.discussionId || "stream"}`);
           continue;
         }
 
@@ -9867,7 +10081,7 @@
         acts.append(bakeoffBtn, dispatchBtn);
         body.append(acts);
         li.append(body);
-        history.append(li);
+        appendChatItem(li, `discuss:${ev.streamId || ev.discussionId || "card"}`);
       } else if (ev.kind === "bakeoff-summary") {
         const li = node("li", "", "chat-msg is-lead");
         li.append(agentAvatar("lead", "is-md"));
@@ -9917,7 +10131,7 @@
           body.append(recBox);
         }
         li.append(body);
-        history.append(li);
+        appendChatItem(li, `bakeoff:${ev.taskRef || "summary"}`);
       } else if (ev.kind === "lead-summary") {
         const taskAccepted = isTaskAcceptedNow(task);
         const taskClosed = taskAccepted || isTerminalTaskStatus(task);
@@ -9975,7 +10189,7 @@
         }
         if (acts.children?.length || acts.childNodes?.length) body.append(acts);
         li.append(body);
-        history.append(li);
+        appendChatItem(li, `lead-summary:${ev.actionKind || "summary"}`);
       } else if (ev.kind === "action-plan") {
         const bp = ev.blueprint || task.blueprint;
         if (!bp) continue;
@@ -10048,7 +10262,7 @@
         }
         body.append(card);
         li.append(body);
-        history.append(li);
+        appendChatItem(li, `action-plan:${bp.blueprintId || "bp"}`);
       } else if (ev.kind === "conclusion") {
         const li = node("li", "", "chat-msg is-worker");
         li.append(agentAvatar(ev.roleId, "is-md"));
@@ -10122,9 +10336,10 @@
 
         body.append(bubble);
         li.append(body);
-        history.append(li);
+        appendChatItem(li, `conclusion:${ev.cardId || ev.roleId || "conc"}`);
       }
     }
+      lastRenderedChatItemKeys = nextChatKeys;
       if (stream) {
         if (!chatVisibleNow) {
           if (taskId) pendingScrollRestoreTaskId = taskId;
@@ -10175,32 +10390,30 @@
 
   function measureCardRects() {
     const rects = new Map();
-    if (reducedMotion.matches) return rects;
+    if (isMotionReduced()) return rects;
     for (const el of document.querySelectorAll(".kanban-col-body .kanban-card[data-card-id]")) {
-      rects.set(el.dataset.cardId, el.getBoundingClientRect());
+      if (el.dataset.flying === "1") continue;
+      const colKey = el.parentElement?.id || el.closest?.(".kanban-col-body")?.id || "";
+      rects.set(el.dataset.cardId, { colKey, rect: el.getBoundingClientRect() });
     }
     return rects;
   }
 
-  function animateCardFlight(prevRects) {
-    if (reducedMotion.matches || !prevRects.size) return;
+  function animateCardFlight(prevRects, { sameTask = true } = {}) {
+    if (isMotionReduced() || !sameTask || !prevRects?.size) return;
     for (const el of document.querySelectorAll(".kanban-col-body .kanban-card[data-card-id]")) {
       const old = prevRects.get(el.dataset.cardId);
       if (!old) continue;
-      const cur = el.getBoundingClientRect();
-      const dx = old.left - cur.left;
-      const dy = old.top - cur.top;
-      if (Math.abs(dx) < 2 && Math.abs(dy) < 2) continue;
-      el.style.transition = "none";
-      el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(1.015)`;
-      el.style.zIndex = "3";
-      const replayCardFlight = () => {
-        el.style.transition = "transform 320ms cubic-bezier(0.22, 1, 0.36, 1)";
-        el.style.transform = "";
+      const curColKey = el.parentElement?.id || el.closest?.(".kanban-col-body")?.id || "";
+      if (!old.colKey || !curColKey || old.colKey === curColKey) continue;
+      el.dataset.flying = "1";
+      el.classList.add("is-col-arriving");
+      const clearArrival = () => {
+        delete el.dataset.flying;
+        el.classList.remove("is-col-arriving");
       };
-      if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(replayCardFlight);
-      else replayCardFlight();
-      window.setTimeout(() => { el.style.transition = ""; el.style.zIndex = ""; }, 340);
+      el.addEventListener("animationend", clearArrival, { once: true });
+      window.setTimeout(clearArrival, 260);
     }
   }
 
@@ -11086,9 +11299,9 @@
       return;
     }
 
-    const backlogCards = [];
-    const executingCards = [];
-    const reviewCards = [];
+    const backlogSpecs = [];
+    const executingSpecs = [];
+    const reviewSpecs = [];
     const dispatchPool = hasSnapshotView ? snapshot.task?.dispatchPool : null;
     const isDynamicPoolView = Boolean(hasSnapshotView && dispatchPool?.mode === "dynamic_pool" && Array.isArray(dispatchPool.cards));
 
@@ -11141,7 +11354,7 @@
           isViewingLive && resolveTaskRef(activeTask) && poolCard.assignedRole
           && (poolCard.assignedRole !== snapLead || poolCard.status === "rescued_passed" || poolCard.rescueAttempted === true)
         );
-        const card = buildKanbanCard({
+        const spec = {
           cardId: `pool-${poolTaskScope}-${poolCard.cardId}`,
           title: `${poolCard.cardId} · ${poolCard.title || poolCard.cardId}`,
           roleId: displayRole,
@@ -11151,24 +11364,26 @@
           reasonCode: null,
           actionLabel: canDiff ? "看改动" : null,
           onAction: canDiff ? () => openDiffForRole(poolCard.assignedRole, poolCard.cardId) : null,
-        });
-        if (col === "executing") executingCards.push(card);
-        else if (col === "review") reviewCards.push(card);
-        else backlogCards.push(card);
+          synthetic: false,
+        };
+        if (col === "executing") executingSpecs.push(spec);
+        else if (col === "review") reviewSpecs.push(spec);
+        else backlogSpecs.push(spec);
       }
 
       if (isViewingLive && !taskAcceptance.historicalAccepted && taskHasPendingApproval(activeTask, snapshot)) {
-        reviewCards.unshift(buildKanbanCard({
+        reviewSpecs.unshift({
           cardId: "live-approval-gate",
           title: "本次推进需要你确认后继续放行",
           roleId: "codex",
           statusKey: "needs-verification",
           chips: [["等待你确认", "warn"]],
           meta: "主协调提醒",
+          reasonCode: null,
           actionLabel: "查看详情",
           onAction: () => openApprovalModal("high-il-pending", null, activeTask),
           synthetic: true,
-        }));
+        });
       }
     } else if (hasSnapshotView) {
       const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
@@ -11201,7 +11416,7 @@
         const deliverable = humanDeliverable(roleId, agent, receipts[receipts.length - 1], taskAcceptance, snapshot);
         const snapLead = getSnapshotLeadRole(snapshot);
         const canDiff = roleId !== snapLead && Boolean(isViewingLive && resolveTaskRef(activeTask));
-        const card = buildKanbanCard({
+        const spec = {
           cardId: "live-" + roleId,
           title: deliverable,
           roleId,
@@ -11211,24 +11426,26 @@
           reasonCode: snapshotReason,
           actionLabel: canDiff ? "看改动" : null,
           onAction: canDiff ? () => openDiffForRole(roleId) : null,
-        });
-        if (col === "executing") executingCards.push(card);
-        else if (col === "review") reviewCards.push(card);
-        else backlogCards.push(card);
+          synthetic: false,
+        };
+        if (col === "executing") executingSpecs.push(spec);
+        else if (col === "review") reviewSpecs.push(spec);
+        else backlogSpecs.push(spec);
       }
 
       if (isViewingLive && !taskAcceptance.historicalAccepted && taskHasPendingApproval(activeTask, snapshot)) {
-        reviewCards.unshift(buildKanbanCard({
+        reviewSpecs.unshift({
           cardId: "live-approval-gate",
           title: "本次推进需要你确认后继续放行",
           roleId: "codex",
           statusKey: "needs-verification",
           chips: [["等待你确认", "warn"]],
           meta: "主协调提醒",
+          reasonCode: null,
           actionLabel: "查看详情",
           onAction: () => openApprovalModal("high-il-pending", null, activeTask),
           synthetic: true,
-        }));
+        });
       }
     } else if (activeTask?.draft || activeTask?.cliPlan) {
       const planView = activeTask.draft || activeTask.cliPlan;
@@ -11251,7 +11468,7 @@
         ];
         const draftLead = planView.leadRole || "codex";
         const canDiff = Boolean(cardState?.canDiff && shownTask && roleId !== draftLead);
-        const card = buildKanbanCard({
+        const spec = {
           cardId: activeTask.id + "-" + roleId,
           title: taskText,
           roleId,
@@ -11264,10 +11481,11 @@
             : activeTask.draft && activeTask.status === "approval"
               ? () => openApprovalModal(activeTask.pendingStrict ? "strict-dispatch" : "high-il-pending", activeTask.draft, activeTask)
               : null,
-        });
-        if (col === "executing") executingCards.push(card);
-        else if (col === "review") reviewCards.push(card);
-        else backlogCards.push(card);
+          synthetic: false,
+        };
+        if (col === "executing") executingSpecs.push(spec);
+        else if (col === "review") reviewSpecs.push(spec);
+        else backlogSpecs.push(spec);
       }
     }
 
@@ -11282,17 +11500,18 @@
       const blockerAdvisory = activeReview.advisoryOnly === true
         || activeReview.reviewSource === "snapshot_state_rules"
         || activeReview.independentReview === false;
-      reviewCards.unshift(buildKanbanCard({
+      reviewSpecs.unshift({
         cardId: "review-blocker-card",
         title: blockerAdvisory ? "快照状态规则提示阻断，建议核查" : "独立审查发现阻断项，已阻止静默放行",
         roleId: "codex",
         statusKey: "blocked",
         chips: [["阻断放行", "danger"]],
         meta: blockerAdvisory ? "规则建议（非独立审查）" : "独立审查",
+        reasonCode: null,
         actionLabel: "看详情",
         onAction: () => setDrawer("review"),
         synthetic: true,
-      }));
+      });
     }
 
     const reviewTitleEl = colReviewTitle || colReview?.closest?.(".kanban-col")?.querySelector?.("h3");
@@ -11305,7 +11524,7 @@
     const taskIsFailed = activeTask?.status === "failed" || activeTask?.confirmedTerminal === "failed"
       || ["已失败", "工单已结束 · 未验收"].includes(stageLabel)
       || snapshot?.task?.status === "failed";
-    const allAgentsAccepted = reviewCards.length > 0 && reviewCards.every((el) => el?.dataset?.state === "accepted");
+    const allAgentsAccepted = reviewSpecs.length > 0 && reviewSpecs.every((s) => s?.statusKey === "accepted");
     const poolAcceptedClean = isDynamicPoolView
       && (taskAcceptance.kind === "accepted_verified" || taskAcceptance.kind === "accepted_historical")
       && !activeReviewBlocking;
@@ -11326,7 +11545,7 @@
       reviewDotClass = "col-dot is-done";
       reviewEmptyHint = "暂无已验收记录";
     } else if ((taskAcceptance.kind === "accepted_verified" || taskAcceptance.kind === "accepted_historical")
-      && !activeReviewBlocking && (!reviewCards.length || allAgentsAccepted)) {
+      && !activeReviewBlocking && (!reviewSpecs.length || allAgentsAccepted)) {
       reviewHeadingText = "已验收";
       reviewDotClass = "col-dot is-done";
       reviewEmptyHint = "暂无已验收记录";
@@ -11335,10 +11554,61 @@
       reviewDotClass = "col-dot is-review";
       reviewEmptyHint = "暂无待核记录";
     }
+
+    const isRealSpec = (s) => !s?.synthetic
+      && s?.cardId !== "live-approval-gate"
+      && s?.cardId !== "review-blocker-card";
+    const realReviewSpecs = reviewSpecs.filter(isRealSpec);
+    const passedCount = realReviewSpecs.filter((s) => ["returned", "accepted"].includes(String(s?.statusKey || ""))).length;
+    const blockedCount = realReviewSpecs.filter((s) => String(s?.statusKey || "") === "blocked").length;
+    const realTotal = backlogSpecs.length + executingSpecs.length + realReviewSpecs.length;
+    const progressSummaryText = realTotal > 0
+      ? `已交回 ${passedCount}/${realTotal}`
+        + (executingSpecs.length > 0 ? ` · 进行中 ${executingSpecs.length}` : "")
+        + (blockedCount > 0 ? ` · 受阻 ${blockedCount}` : "")
+      : "暂无派工";
+
+    const kanbanTaskId = activeTask?.id || "";
+    const serializeSpec = (s) => [
+      s.cardId || "",
+      s.statusKey || "",
+      s.roleId || "",
+      s.title || "",
+      s.reasonCode || "",
+      s.synthetic ? 1 : 0,
+      s.meta || "",
+      s.actionLabel || "",
+      (s.chips || []).map((c) => c.join(":")).join(","),
+    ];
+    const nextKanbanSig = JSON.stringify({
+      taskId: kanbanTaskId,
+      taskRef: resolveTaskRef(activeTask) || "",
+      focusedRole: focusedRole || "",
+      originFilter: originFilter || "all",
+      locale: currentUiLocale(),
+      reviewHeadingText,
+      reviewDotClass,
+      reviewEmptyHint,
+      progressSummaryText,
+      backlog: backlogSpecs.map(serializeSpec),
+      executing: executingSpecs.map(serializeSpec),
+      review: reviewSpecs.map(serializeSpec),
+    });
+    const hasKanbanDom = Boolean(
+      colBacklog?.childElementCount || colExecuting?.childElementCount || colReview?.childElementCount
+    );
+    if (kanbanTaskId === lastRenderedKanbanTaskId && nextKanbanSig === lastRenderedKanbanSig && hasKanbanDom) {
+      return;
+    }
+
+    const sameKanbanTask = kanbanTaskId === lastRenderedKanbanTaskId && hasKanbanDom;
     if (reviewTitleEl && reviewTitleEl.textContent !== reviewHeadingText) reviewTitleEl.textContent = reviewHeadingText;
     if (reviewDotEl && reviewDotEl.className !== reviewDotClass) reviewDotEl.className = reviewDotClass;
 
     const prevRects = measureCardRects();
+    const backlogCards = backlogSpecs.map(buildKanbanCard);
+    const executingCards = executingSpecs.map(buildKanbanCard);
+    const reviewCards = reviewSpecs.map(buildKanbanCard);
     colBacklog.replaceChildren(...backlogCards);
     if (!backlogCards.length) renderColEmpty(colBacklog, "icon-inbox", "暂无待开始分工");
     colExecuting.replaceChildren(...executingCards);
@@ -11350,20 +11620,11 @@
     countExecuting.textContent = String(executingCards.length);
     countReview.textContent = String(reviewCards.length);
     if (boardProgressSummary) {
-      const isRealCard = (el) => el?.dataset?.synthetic !== "true"
-        && el?.dataset?.cardId !== "live-approval-gate"
-        && el?.dataset?.cardId !== "review-blocker-card";
-      const realReviewCards = reviewCards.filter(isRealCard);
-      const passedCount = realReviewCards.filter((el) => ["returned", "accepted"].includes(String(el?.dataset?.state || ""))).length;
-      const blockedCount = realReviewCards.filter((el) => String(el?.dataset?.state || "") === "blocked").length;
-      const realTotal = backlogCards.length + executingCards.length + realReviewCards.length;
-      boardProgressSummary.textContent = realTotal > 0
-        ? `已交回 ${passedCount}/${realTotal}`
-          + (executingCards.length > 0 ? ` · 进行中 ${executingCards.length}` : "")
-          + (blockedCount > 0 ? ` · 受阻 ${blockedCount}` : "")
-        : "暂无派工";
+      boardProgressSummary.textContent = progressSummaryText;
     }
-    animateCardFlight(prevRects);
+    lastRenderedKanbanTaskId = kanbanTaskId;
+    lastRenderedKanbanSig = nextKanbanSig;
+    animateCardFlight(prevRects, { sameTask: sameKanbanTask });
   }
 
   const cliStartLabels = {
@@ -17950,6 +18211,8 @@
   function setV5TextSmooth(el, text) {
     if (!el) return;
     const next = String(text || "");
+    if (el.dataset?.v5RawText === next && (next === "" || el.textContent !== "")) return;
+    if (el.dataset) el.dataset.v5RawText = next;
     if (el.textContent === next) return;
     el.textContent = next;
     if (!isMotionReduced() && typeof el.animate === "function") {
