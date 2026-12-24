@@ -101,6 +101,8 @@
     "运行信息与排障": "Runtime & Diagnostics",
     "正在连接工作台…": "Connecting to workbench…",
     "正在连接工作台...": "Connecting to workbench...",
+    "工作台正在准备中": "Preparing Workbench",
+    "重新连接": "Reconnect",
     "跳到主要内容": "Skip to main content",
     "工作台": "Workbench",
     "Team up · 工作台": "Team Up · Workbench",

@@ -4,10 +4,13 @@
   const WORKBENCH_URL = "http://127.0.0.1:8766/";
   const MAX_POLL_ATTEMPTS = 24;
   const POLL_INTERVAL_MS = 650;
+  const DEFAULT_BOOT_TITLE = "工作台正在准备中";
 
-  const spinnerEl = document.getElementById("spinner");
   const statusTextEl = document.getElementById("status-text");
   const detailTextEl = document.getElementById("detail-text");
+  const bootTrackEl = document.getElementById("boot-track");
+  const bootBarEl = document.getElementById("boot-bar");
+  const recoveryPanelEl = document.getElementById("recovery-panel");
   const retryBtn = document.getElementById("retry-btn");
   const restartBtn = document.getElementById("restart-btn");
   const doctorBtn = document.getElementById("doctor-btn");
@@ -17,17 +20,65 @@
   let pollTimer = null;
   let attempts = 0;
   let pollGeneration = 0;
+  let currentProgress = 0.12;
 
-  function setStatus(title, detail, spinning) {
-    if (statusTextEl) {
+  function clampProgress(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) {
+      return currentProgress;
+    }
+    if (num < 0.08) {
+      return 0.08;
+    }
+    if (num > 1) {
+      return 1;
+    }
+    return num;
+  }
+
+  function setProgress(ratio, forceReset) {
+    const next = clampProgress(ratio);
+    currentProgress = forceReset ? next : Math.max(currentProgress, next);
+    if (bootBarEl) {
+      bootBarEl.style.transform = "scaleX(" + currentProgress.toFixed(3) + ")";
+    }
+    if (bootTrackEl) {
+      bootTrackEl.setAttribute("aria-valuenow", String(Math.round(currentProgress * 100)));
+    }
+  }
+
+  function setBootStalled(stalled) {
+    if (bootBarEl) {
+      bootBarEl.classList.toggle("is-stalled", Boolean(stalled));
+    }
+  }
+
+  function setRecoveryVisible(visible) {
+    if (!recoveryPanelEl) {
+      return;
+    }
+    if (visible) {
+      recoveryPanelEl.hidden = false;
+      window.requestAnimationFrame(function () {
+        recoveryPanelEl.classList.add("is-visible");
+      });
+    } else {
+      recoveryPanelEl.classList.remove("is-visible");
+      recoveryPanelEl.hidden = true;
+      if (doctorPanelEl) {
+        doctorPanelEl.classList.add("hidden");
+      }
+    }
+  }
+
+  function setStatus(title, detail, active) {
+    if (statusTextEl && typeof title === "string") {
       statusTextEl.textContent = title;
     }
-    if (detailTextEl) {
+    if (detailTextEl && typeof detail === "string") {
       detailTextEl.textContent = detail;
     }
-    if (spinnerEl) {
-      spinnerEl.classList.toggle("hidden", !spinning);
-    }
+    setBootStalled(!active);
   }
 
   function cancelActivePoll() {
@@ -47,10 +98,18 @@
     return Promise.reject(new Error("Tauri IPC unavailable"));
   }
 
+  function enterWorkbench(targetUrl) {
+    setProgress(1, false);
+    setBootStalled(false);
+    document.body.setAttribute("data-boot-ready", "true");
+    window.location.replace(targetUrl || WORKBENCH_URL);
+  }
+
   function renderDoctorReport(report) {
     if (!doctorPanelEl || !doctorListEl) {
       return;
     }
+    setRecoveryVisible(true);
     doctorPanelEl.classList.remove("hidden");
     while (doctorListEl.firstChild) {
       doctorListEl.removeChild(doctorListEl.firstChild);
@@ -60,7 +119,7 @@
     if (checks.length === 0) {
       const empty = document.createElement("li");
       empty.className = "doctor-item";
-      empty.textContent = "No diagnostic checks returned.";
+      empty.textContent = "未返回诊断检查项。";
       doctorListEl.appendChild(empty);
       return;
     }
@@ -94,15 +153,16 @@
 
   function runDoctor() {
     const gen = cancelActivePoll();
-    setStatus("Running Doctor self-check...", "Inspecting Python, Git, local port 8766, and agent CLIs.", true);
+    setRecoveryVisible(true);
+    setStatus("正在执行 Doctor 自检…", "正在检查 Python、Git、本地端口 8766 与 Agent CLI 状态。", true);
     return invokeTauri("run_doctor")
       .then(function (report) {
         if (gen !== pollGeneration) {
           return;
         }
         renderDoctorReport(report);
-        const summary = report && report.summary ? report.summary : "Self-check complete.";
-        setStatus("Doctor self-check finished", summary, false);
+        const summary = report && report.summary ? report.summary : "自检已完成。";
+        setStatus("Doctor 自检完成", summary, false);
       })
       .catch(function (err) {
         if (gen !== pollGeneration) {
@@ -114,11 +174,11 @@
               name: "Engine Endpoint",
               ok: false,
               status: "error",
-              detail: WORKBENCH_URL + " could not be verified (" + String(err && err.message ? err.message : err) + ")"
+              detail: WORKBENCH_URL + " 无法验证（" + String(err && err.message ? err.message : err) + "）"
             }
           ]
         });
-        setStatus("Local Team Up engine did not respond", "Start teamupd or click Retry Connection.", false);
+        setStatus("未能连接到本地 Team Up 引擎", "请确认 teamupd 已启动，或点击「重新连接」重试。", false);
       });
   }
 
@@ -127,9 +187,11 @@
       return;
     }
     attempts += 1;
+    const smoothRatio = 0.14 + 0.76 * (1 - Math.exp(-attempts * 0.22));
+    setProgress(smoothRatio, false);
     setStatus(
-      "Starting local Team Up workbench...",
-      "Checking local engine via Tauri IPC (attempt " + attempts + "/" + MAX_POLL_ATTEMPTS + ")",
+      DEFAULT_BOOT_TITLE,
+      "正在检测本地引擎（第 " + attempts + "/" + MAX_POLL_ATTEMPTS + " 次）",
       true
     );
 
@@ -140,8 +202,7 @@
         }
         if (status && status.healthy) {
           const targetUrl = status.url || WORKBENCH_URL;
-          setStatus("Team Up engine is ready", "Opening workbench at " + targetUrl, false);
-          window.location.replace(targetUrl);
+          enterWorkbench(targetUrl);
           return;
         }
         const reason = status && status.last_error ? status.last_error : "waiting for local teamupd on port 8766";
@@ -160,7 +221,8 @@
       return;
     }
     if (attempts >= MAX_POLL_ATTEMPTS) {
-      setStatus("Could not reach local Team Up engine", "Last status: " + reason, false);
+      setRecoveryVisible(true);
+      setStatus("未能连接到本地 Team Up 引擎", "最近状态：" + reason, false);
       runDoctor();
       return;
     }
@@ -172,6 +234,10 @@
   function startPolling() {
     const gen = cancelActivePoll();
     attempts = 0;
+    document.body.removeAttribute("data-boot-ready");
+    setRecoveryVisible(false);
+    setProgress(0.12, true);
+    setStatus(DEFAULT_BOOT_TITLE, "", true);
     probeOnce(gen);
   }
 
@@ -190,7 +256,8 @@
   if (restartBtn) {
     restartBtn.addEventListener("click", function () {
       const gen = cancelActivePoll();
-      setStatus("Restarting local Team Up engine...", "Requesting sidecar restart via Rust host.", true);
+      setStatus("正在重启本地引擎…", "已通过桌面宿主请求重启 sidecar。", true);
+      setProgress(0.24, true);
       invokeTauri("restart_sidecar")
         .then(function (status) {
           if (gen !== pollGeneration) {
@@ -198,8 +265,7 @@
           }
           if (status && status.healthy) {
             const targetUrl = status.url || WORKBENCH_URL;
-            setStatus("Team Up engine restarted", "Opening workbench at " + targetUrl, false);
-            window.location.replace(targetUrl);
+            enterWorkbench(targetUrl);
             return;
           }
           startPolling();
@@ -208,7 +274,8 @@
           if (gen !== pollGeneration) {
             return;
           }
-          setStatus("Restart failed", String(err && err.message ? err.message : err), false);
+          setRecoveryVisible(true);
+          setStatus("重启引擎失败", String(err && err.message ? err.message : err), false);
           runDoctor();
         });
     });
