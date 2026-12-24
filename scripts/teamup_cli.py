@@ -110,6 +110,15 @@ def parser():
     root.add_argument("--skill", action="store_true", help="输出版本绑定 SKILL.md 原文（无需守护进程）")
     cmd = root.add_subparsers(dest="command")
     cmd.add_parser("status")
+    cmd.add_parser("worker-protocol", help="离线输出 Open Worker Protocol v1.0 JSON（无需守护进程）")
+    memory = cmd.add_parser("memory").add_subparsers(dest="action", required=True)
+    mem_list = memory.add_parser("list")
+    mem_list.add_argument("--project", required=True)
+    mem_list.add_argument("--include-invalidated", action="store_true")
+    mem_invalidate = memory.add_parser("invalidate")
+    mem_invalidate.add_argument("--project", required=True)
+    mem_invalidate.add_argument("--id", required=True)
+    mem_invalidate.add_argument("--reason", default="manual")
     profile = cmd.add_parser("profile").add_subparsers(dest="action", required=True)
     legacy = profile.add_parser("import-legacy", help="预览旧工作台项目、模型和宿主模式")
     legacy.add_argument("--source", help="旧工作台的本机 DEP-SIX-PROD-*.sqlite3 文件")
@@ -261,6 +270,15 @@ def parser():
     remote_mcp_setup_cmd.add_argument("--json", action="store_true", help="输出结构化 UTF-8 JSON")
     remote_mcp_setup_cmd.add_argument("--lang", choices=["zh", "en"], default="zh", help="输出语言（默认 zh）")
     return root
+
+
+def load_worker_protocol_spec():
+    repo_root = Path(__file__).resolve().parents[1]
+    src_root = str(repo_root / "src")
+    if src_root not in sys.path:
+        sys.path.insert(0, src_root)
+    from teamupd.worker_protocol import export_worker_protocol_spec
+    return export_worker_protocol_spec()
 
 
 def read_file(path, limit, *, size_error="input_too_large"):
@@ -1334,6 +1352,16 @@ def run(args, wb):
                 break
             time.sleep(min(0.25, left))
         return {"ok": False, "code": "reload_wait_timeout", "oldPid": old_pid}
+    if args.command == "worker-protocol":
+        return load_worker_protocol_spec()
+    if args.command == "memory":
+        pid = quote(str(args.project), safe="")
+        base = f"/api/projects/{pid}/memory"
+        if args.action == "list":
+            query = {"include_invalidated": "1"} if args.include_invalidated else None
+            return wb.call(base, query=query)
+        mid = quote(str(args.id), safe="")
+        return wb.call(f"{base}/{mid}/invalidate", data={"reason": args.reason or "manual"})
     if args.command == "status":
         card = wb.call("/api/ops/status").get("statusCard", {})
         pending = wb.call("/api/drafts/pending")
@@ -1819,6 +1847,16 @@ def main(argv=None):
             if args.json:
                 forwarded_argv.append("--json")
             return int(remote_mcp_setup.main(forwarded_argv))
+        if args.command == "worker-protocol":
+            result = load_worker_protocol_spec()
+            payload = json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n"
+            buffer = getattr(sys.stdout, "buffer", None)
+            if buffer is not None:
+                buffer.write(payload.encode("utf-8"))
+                buffer.flush()
+            else:
+                sys.stdout.write(payload)
+            return 0
         wb = Workbench()
         result = run(args, wb)
     except HelpRequested as exc:

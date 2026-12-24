@@ -146,7 +146,7 @@ class TestV086I18nContracts(unittest.TestCase):
     def test_sw_caches_i18n_js_and_bumps_cache_name(self) -> None:
         self.assertIn('"/i18n.js"', self.sw)
         self.assertNotIn("teamup-static-shell-v084-r2", self.sw)
-        self.assertRegex(self.sw, r'const CACHE_NAME\s*=\s*"teamup-static-shell-v08[6-9]-r\d+"')
+        self.assertRegex(self.sw, r'const CACHE_NAME\s*=\s*"teamup-static-shell-v(?:08[6-9]|09\d)-r\d+"')
 
     def test_i18n_js_source_safety_and_p0_p1_p2_structure(self) -> None:
         for forbidden in (

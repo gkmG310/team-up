@@ -163,6 +163,7 @@ Open `http://127.0.0.1:8766` in your browser. Plug in any custom headless CLI vi
 | :--- | :--- |
 | [HOST-MATRIX.md](HOST-MATRIX.md) | Built-in CLI adapters, desktop collaborator, and declarative custom adapter matrix |
 | [docs/GEMINI-WEB-MCP.md](docs/GEMINI-WEB-MCP.md) | Gemini Web remote MCP gateway setup (Tailscale Funnel + OAuth 2.0 PKCE) |
+| [docs/WORKER-PROTOCOL.md](docs/WORKER-PROTOCOL.md) | Web / Desktop Worker Open Integration Protocol v1.0 |
 | [docs/REMOTE-MOBILE-FEISHU.md](docs/REMOTE-MOBILE-FEISHU.md) | Mobile LAN QR / Tailscale PWA & Feishu long-connection bot guide |
 | [docs/START-STOP.md](docs/START-STOP.md) | Windows / macOS / Linux start, stop, hot-reload, and troubleshooting guide |
 | [docs/DESIGN.md](docs/DESIGN.md) | Single-process engine, SQLite state machine, DAG concurrency, and review committee |

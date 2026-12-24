@@ -65,6 +65,7 @@ from .runtime import (
     format_scope_mismatch_summary,
 )
 from .store import StoreError
+from .worker_protocol import RESERVED_PUSH_ROLES, load_custom_pull_workers
 
 
 _PULL_ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
@@ -198,6 +199,18 @@ def pull_worker_roles() -> frozenset[str]:
         if not role or not _PULL_ROLE_RE.fullmatch(role):
             continue
         if role in disallowed:
+            continue
+        roles.add(role)
+    try:
+        custom_workers, _warnings = load_custom_pull_workers()
+        custom_roles = list(custom_workers.keys()) if isinstance(custom_workers, dict) else []
+    except Exception:
+        custom_roles = []
+    for raw_role in custom_roles:
+        role = str(raw_role or "").strip().lower()
+        if not role or not _PULL_ROLE_RE.fullmatch(role):
+            continue
+        if role in _RESERVED_PULL_ROLES or role in RESERVED_PUSH_ROLES or role in SUPPORTED_ROLES:
             continue
         roles.add(role)
     return frozenset(roles)

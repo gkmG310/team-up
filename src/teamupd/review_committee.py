@@ -26,7 +26,7 @@ import stat
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from trisession.dispatch_spec import normalize_exclusive_path
 from trisession.headless_job import run_headless_process
@@ -45,6 +45,7 @@ from .advisor import (
     verify_advisor_cli_contract,
 )
 from .context_budget import extract_first_line_conclusion, format_bounded_payload, render_bounded_block
+from .risk_review import assess_change_risk, select_heterogeneous_reviewers
 from .runtime import _path_within_allowed, _run_git, _run_git_bytes, _strip_dot_slash, safe_remove_tree_no_follow
 from .workers import HostCliInfo, _child_env, _is_terminal_worker_event, parse_worker_output
 
@@ -320,11 +321,18 @@ def should_auto_review_turbo(
         reasons.append(f"lines:{total_lines}")
     if numstat_failed:
         reasons.append("numstat_unavailable")
+    risk_res = assess_change_risk(list(distinct_files), card_count=total_cards)
+    if risk_res.get("triggersReview") is True:
+        for risk_reason in risk_res.get("reasons") or []:
+            text = str(risk_reason or "").strip()
+            if text and text not in reasons:
+                reasons.append(text)
     return bool(reasons), {
         "totalCards": total_cards,
         "totalFiles": total_files,
         "totalLines": total_lines,
         "reasons": reasons,
+        "riskAssessment": risk_res,
     }
 
 
@@ -856,6 +864,7 @@ def select_review_roles(
     *,
     mode: str = "committee",
     contract_verifier: Callable[[HostCliInfo], tuple[bool, str]] | None = None,
+    author_roles: Sequence[str] | None = None,
 ) -> list[str]:
     """Select verified read-only sandboxed reviewer roles (ONLY codex / antigravity)."""
     verifier = contract_verifier or (lambda c: verify_advisor_cli_contract(c, allow_probe=False))
@@ -870,9 +879,15 @@ def select_review_roles(
     active_verified = [r for r in verified if not is_reviewer_in_cooldown(r)]
     if active_verified:
         verified = active_verified
-    if mode == "advisor":
-        return verified[:1]
-    return verified[:2]
+    max_reviewers = 1 if mode == "advisor" else 2
+    if author_roles is not None:
+        selection = select_heterogeneous_reviewers(
+            author_roles,
+            verified,
+            max_reviewers=max_reviewers,
+        )
+        return list(selection.get("selected") or [])
+    return verified[:max_reviewers]
 
 
 def _run_single_reviewer(
@@ -1297,6 +1312,7 @@ def run_review_committee(
     timeout_seconds: int | None = None,
     cancel_check: Callable[[], bool] | None = None,
     contract_verifier: Callable[[HostCliInfo], tuple[bool, str]] | None = None,
+    author_roles: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Run read-only adversarial code review across verified sandboxed roles (`codex` / `antigravity`)."""
     eff_timeout = _configured_review_timeout_sec() if timeout_seconds is None else int(timeout_seconds)
@@ -1311,7 +1327,9 @@ def run_review_committee(
 
     # Select verified roles (allow live probe on manual/auto run when cache is cold)
     probe_verifier = contract_verifier or (lambda c: verify_advisor_cli_contract(c, allow_probe=True))
-    roles = select_review_roles(clis, mode=norm_mode, contract_verifier=probe_verifier)
+    roles = select_review_roles(
+        clis, mode=norm_mode, contract_verifier=probe_verifier, author_roles=author_roles
+    )
     if not roles:
         raise ValueError("review_no_verified_reviewer")
 

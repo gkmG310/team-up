@@ -45,8 +45,15 @@ from .docker_verify import (
     required_docker_verify_images,
 )
 from .mcp_bridge import _fingerprint_scoped_worktree, pull_worker_roles
+from .project_memory import VerifiedMemoryStore, extract_memories_from_accepted_run
 from .quota_bridge import QuotaAndModelBridge
-from .review_committee import run_review_committee, select_review_roles, should_auto_review_turbo
+from .review_committee import (
+    build_rework_plan_from_review,
+    run_review_committee,
+    select_review_roles,
+    should_auto_review_turbo,
+)
+from .risk_review import evaluate_auto_rework_policy
 from .runtime import (
     RuntimeAdapter,
     WorktreeHandle,
@@ -800,6 +807,7 @@ class DispatchScheduler:
         self._review_locks_guard = threading.Lock()
         self._review_locks: dict[str, threading.Lock] = {}
         self._review_inflight: set[str] = set()
+        self._auto_rework_rounds: dict[str, int] = {}
         self._turbo_resume_refs: set[str] = set()
         self._turbo_resume_threads: dict[str, threading.Thread] = {}
         self._turbo_resume_retry_counts: dict[str, int] = {}
@@ -3609,6 +3617,7 @@ class DispatchScheduler:
         mode: str = "committee",
         triggered_by: str = "manual",
         timeout_seconds: int | None = None,
+        author_roles: list[str] | None = None,
     ) -> dict[str, Any]:
         """Run serialized, handle-bound read-only review committee for a task and persist result."""
         if self.sandbox_mode:
@@ -3663,15 +3672,31 @@ class DispatchScheduler:
                     return self._stop.is_set() or self._is_run_terminal_or_inactive(task_ref)
 
                 try:
+                    review_kwargs: dict[str, Any] = {
+                        "mode": mode,
+                        "triggered_by": triggered_by,
+                        "timeout_seconds": timeout_seconds,
+                        "cancel_check": _review_cancel_check,
+                        "contract_verifier": self._advisor_contract_verifier,
+                    }
+                    if author_roles is not None:
+                        if not self._custom_review_runner:
+                            review_kwargs["author_roles"] = author_roles
+                        else:
+                            try:
+                                sig = inspect.signature(self._review_runner)
+                                params = sig.parameters.values()
+                                if "author_roles" in sig.parameters or any(
+                                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params
+                                ):
+                                    review_kwargs["author_roles"] = author_roles
+                            except (TypeError, ValueError):
+                                pass
                     review_res = self._review_runner(
                         detail,
                         repo_path,
                         clis,
-                        mode=mode,
-                        triggered_by=triggered_by,
-                        timeout_seconds=timeout_seconds,
-                        cancel_check=_review_cancel_check,
-                        contract_verifier=self._advisor_contract_verifier,
+                        **review_kwargs,
                     )
                 except ValueError as exc:
                     code = str(exc) or "review_failed"
@@ -3948,6 +3973,135 @@ class DispatchScheduler:
             evidence["citations"] = citations
         return evidence
 
+    def record_accepted_project_memory(
+        self,
+        task_ref: str,
+        detail: dict[str, Any] | None = None,
+        *,
+        assume_accepted: bool = False,
+    ) -> None:
+        """Best-effort invalidate stale memories and persist memories from an accepted run."""
+        try:
+            run_detail: dict[str, Any] = dict(detail) if isinstance(detail, dict) else {}
+            try:
+                fetched = self.store.get_run_detail(task_ref)
+                if isinstance(fetched, dict):
+                    merged = dict(run_detail)
+                    merged.update(fetched)
+                    run_detail = merged
+            except Exception:
+                pass
+            if not assume_accepted and str(run_detail.get("status") or "") != "accepted":
+                return
+            run_detail["status"] = "accepted"
+            project_id = str(run_detail.get("projectId") or "").strip()
+            if not project_id:
+                return
+            changed_paths: list[str] = []
+            for source in (run_detail.get("changedPaths"),):
+                if isinstance(source, list):
+                    changed_paths.extend(str(p) for p in source if p)
+            cards = run_detail.get("cards")
+            if isinstance(cards, list):
+                for card in cards:
+                    if not isinstance(card, dict):
+                        continue
+                    delivery = card.get("delivery") if isinstance(card.get("delivery"), dict) else {}
+                    ds = delivery.get("diffStats") if isinstance(delivery.get("diffStats"), dict) else {}
+                    for source in (
+                        delivery.get("changedPaths"),
+                        ds.get("changedPaths"),
+                        card.get("changedPaths"),
+                        card.get("paths"),
+                    ):
+                        if isinstance(source, list):
+                            changed_paths.extend(str(p) for p in source if p)
+            mem_store = VerifiedMemoryStore(Path(self.store.db_path).parent / "project-memory.sqlite3")
+            mem_store.invalidate_stale_for_paths(project_id, changed_paths)
+            for item in extract_memories_from_accepted_run(run_detail):
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    mem_store.record_verified_memory(project_id, **item)
+                except Exception:
+                    continue
+        except Exception:
+            return
+
+    def _try_turbo_auto_rework(
+        self,
+        task_ref: str,
+        detail: dict[str, Any],
+        review_res: dict[str, Any],
+        gate_metrics: dict[str, Any],
+    ) -> bool:
+        """Attempt at most one bounded review-triggered auto rework; never raise."""
+        try:
+            if not task_ref or review_res.get("blocksRelease") is not True:
+                return False
+            raw_targets = review_res.get("reworkTargets")
+            has_explicit_targets = isinstance(raw_targets, (list, tuple)) and bool(raw_targets)
+            raw_findings = review_res.get("findings")
+            has_fix_suggestion = isinstance(raw_findings, list) and any(
+                isinstance(f, dict)
+                and str(f.get("severity") or "").strip().lower() == "blocker"
+                and bool(str(f.get("suggestion") or "").strip())
+                for f in raw_findings
+            )
+            if not (has_explicit_targets or has_fix_suggestion):
+                return False
+            risk_assessment = gate_metrics.get("riskAssessment")
+            if not isinstance(risk_assessment, dict):
+                risk_assessment = {}
+            with self._review_locks_guard:
+                prior = int(self._auto_rework_rounds.get(task_ref, 0))
+            policy = evaluate_auto_rework_policy(
+                review_result=review_res,
+                risk_assessment=risk_assessment,
+                prior_auto_rework_rounds=prior,
+                max_auto_rework_rounds=1,
+            )
+            if policy.get("shouldAutoRework") is not True:
+                return False
+            fresh_detail = self.store.get_run_detail(task_ref) or detail
+            if not isinstance(fresh_detail, dict):
+                fresh_detail = detail
+            plan = build_rework_plan_from_review(fresh_detail, review_res)
+            if not plan or not isinstance(plan, dict):
+                return False
+            if not callable(getattr(self.store, "rework_cards_from_review", None)):
+                return False
+            with self._review_locks_guard:
+                if int(self._auto_rework_rounds.get(task_ref, 0)) >= 1:
+                    return False
+                self._auto_rework_rounds[task_ref] = max(1, int(policy.get("nextRound") or 1))
+            _updated, _pids, cancelled_ids, reworked = self.store.rework_cards_from_review(
+                task_ref,
+                feedback_by_card=plan,
+                drain_orphan=drain_orphaned_dispatch_process,
+            )
+            try:
+                self.mark_cancelled(cancelled_ids)
+                self.store.drain_dispatches(cancelled_ids, drain_orphan=drain_orphaned_dispatch_process)
+            except Exception:
+                pass
+            try:
+                self.store.emit_event(
+                    kind="review_rework",
+                    project_id=detail.get("projectId") or "",
+                    task_ref=task_ref,
+                    text=f"评审阻断触发第 1 轮自动返工（{len(reworked)} 张卡），完成后将重新评审。",
+                    meta={"autoReworkRound": 1, "reworkedCards": list(reworked or [])},
+                    only_if_status="ready_to_accept",
+                    require_active=False,
+                )
+            except Exception:
+                pass
+            self.wake()
+            return True
+        except Exception:
+            return False
+
     def _maybe_auto_accept_turbo(
         self,
         detail: dict[str, Any],
@@ -4043,6 +4197,8 @@ class DispatchScheduler:
             except Exception as exc:
                 reason = redact_secrets_only(str(exc))[:300] or exc.__class__.__name__
                 _emit_readonly_auto_accept_error(reason)
+            else:
+                self.record_accepted_project_memory(task_ref, detail)
             return
         if atype != "code":
             return
@@ -4050,23 +4206,38 @@ class DispatchScheduler:
         proj = self.store.get_project(detail.get("projectId") or "")
         repo_path = Path(proj["workspace_path"]) if proj and proj.get("workspace_path") else None
         need_auto_review, gate_metrics = should_auto_review_turbo(detail, repo_path=repo_path)
+        author_roles: list[str] = []
+        for c in (detail.get("cards") or []):
+            if not isinstance(c, dict) or c.get("status") != "passed":
+                continue
+            role = str(c.get("authorRole") or c.get("assignedRole") or "").strip().lower()
+            if role and role not in author_roles:
+                author_roles.append(role)
         if need_auto_review:
             cur_rev = detail.get("reviewResult") if isinstance(detail.get("reviewResult"), dict) else None
             has_fresh_review = bool(cur_rev and not cur_rev.get("stale") and cur_rev.get("diffFingerprint") == expected_fp)
             if has_fresh_review:
                 if cur_rev.get("blocksRelease") is True:
+                    self._try_turbo_auto_rework(task_ref, detail, cur_rev, gate_metrics)
                     return
             else:
                 clis = self.clis()
                 # Worker thread (not HTTP): always allow live contract probe so cold cache / Store upgrade cannot bypass the gate!
                 probe_verifier = self._advisor_contract_verifier or (lambda c: verify_advisor_cli_contract(c, allow_probe=True))
                 has_reviewer = self._custom_review_runner or bool(
-                    select_review_roles(clis, mode="committee", contract_verifier=probe_verifier)
+                    select_review_roles(
+                        clis, mode="committee", contract_verifier=probe_verifier,
+                        author_roles=author_roles or None,
+                    )
                 )
                 if has_reviewer:
                     try:
-                        rev_res = self.run_review_for_task(task_ref, mode="committee", triggered_by="turbo_auto_gate")
+                        rev_res = self.run_review_for_task(
+                            task_ref, mode="committee", triggered_by="turbo_auto_gate",
+                            author_roles=author_roles or None,
+                        )
                         if rev_res.get("blocksRelease") is True:
+                            self._try_turbo_auto_rework(task_ref, detail, rev_res, gate_metrics)
                             return
                         expected_fp = str(rev_res.get("diffFingerprint") or expected_fp)
                     except StoreError as exc:
@@ -4159,6 +4330,7 @@ class DispatchScheduler:
                 require_turbo_all_green=True,
                 expected_fingerprint=expected_fp,
             )
+            self.record_accepted_project_memory(task_ref, detail, assume_accepted=True)
         except Exception as exc:
             if _turbo_dispatch_fenced():
                 return

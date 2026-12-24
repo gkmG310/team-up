@@ -29,7 +29,7 @@ import threading
 import time
 import traceback
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 
 from . import ALL_ROLES, DEPLOYMENT_ID, SUPPORTED_ROLES, VERSION
@@ -50,6 +50,7 @@ from .mcp_bridge import (
 )
 from .notify_hooks import validate_notify_config
 from .pr_review_loop import PrReviewLedger, fetch_pr_metadata
+from .project_memory import VerifiedMemoryStore
 from .quota_bridge import QuotaAndModelBridge
 from .remote_access import (
     COOKIE_NAME as REMOTE_COOKIE_NAME,
@@ -84,6 +85,7 @@ from .scheduler import DispatchScheduler, drain_orphaned_dispatch_process
 from .sound_notify import SystemSoundNotifier
 from .store import DEFAULT_PER_ROLE_CONCURRENCY, StoreError, TeamUpStore, utcnow
 from .telemetry import build_telemetry_summary, build_usage_ledger, record_telemetry_event, render_telemetry_report
+from .worker_protocol import export_worker_protocol_spec, load_custom_pull_workers
 from trisession import lead_router
 from trisession.readable_diff import redact_secrets_only
 
@@ -2203,6 +2205,19 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if path == "/api/ops/worker-protocol":
+            try:
+                custom_workers, warnings = load_custom_pull_workers()
+            except Exception as exc:
+                custom_workers, warnings = {}, [str(exc)[:200]]
+            self._send_json({
+                "ok": True,
+                "spec": export_worker_protocol_spec(),
+                "customPullWorkers": custom_workers,
+                "warnings": list(warnings or []),
+            }, close=is_cli)
+            return
+
         if path == "/api/ops/diagnostics":
             diagnostics = self.app.diagnostics.snapshot()
             self._send_json({"ok": True, "diagnostics": diagnostics, **diagnostics}, close=is_cli)
@@ -2264,6 +2279,18 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if not proj or proj.get("deleted"):
                 raise StoreError("project_not_found", f"项目不存在: {pid}", status=404)
             self._send_json({"ok": True, "projectId": pid, "readonlyMounts": proj["readonlyMounts"]}, close=is_cli)
+            return
+
+        m_memory = re.fullmatch(r"/api/projects/([^/]+)/memory", path)
+        if m_memory:
+            pid = unquote(m_memory.group(1))
+            include_invalidated = q1("include_invalidated", "0").strip().lower() in ("1", "true", "yes")
+            mem_store = VerifiedMemoryStore(Path(self.app.store.db_path).parent / "project-memory.sqlite3")
+            try:
+                items = mem_store.list_memories(pid, include_invalidated=include_invalidated)
+            except ValueError as exc:
+                raise StoreError("invalid_project_id", str(exc)[:200], status=400) from exc
+            self._send_json({"ok": True, "projectId": pid, "items": items}, close=is_cli)
             return
 
         if path == "/api/drafts/pending":
@@ -2645,6 +2672,20 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "code": "internal_error", "error": redact_secrets_only(str(exc))[:300]}, status=500, close=True)
 
     def _dispatch_post(self, path: str, body: dict[str, Any], *, is_cli: bool) -> None:
+        m_memory_invalidate = re.fullmatch(r"/api/projects/([^/]+)/memory/([^/]+)/invalidate", path)
+        if m_memory_invalidate:
+            _pid = unquote(m_memory_invalidate.group(1))
+            memory_id = unquote(m_memory_invalidate.group(2))
+            reason = str(body.get("reason") or "manual")
+            mem_store = VerifiedMemoryStore(Path(self.app.store.db_path).parent / "project-memory.sqlite3")
+            invalidated = bool(mem_store.invalidate_memory(memory_id, reason=reason))
+            self._send_json({
+                "ok": True,
+                "invalidated": invalidated,
+                "memoryId": memory_id,
+            }, close=is_cli)
+            return
+
         if path == "/api/auth/pair":
             pin = str(body.get("pin") or "")
             ver = self.app.remote_access.verify_pin(pin)
@@ -3911,6 +3952,12 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     expected_review_id=exp_review_id,
                     require_override_identity=override_review,
                 )
+                try:
+                    recorder = getattr(self.app.scheduler, "record_accepted_project_memory", None)
+                    if callable(recorder):
+                        recorder(ref, updated, assume_accepted=True)
+                except Exception:
+                    pass
                 self._send_json({
                     "ok": True,
                     "taskRef": updated["taskRef"],
@@ -4176,6 +4223,12 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                     close=is_cli,
                 )
                 return
+            try:
+                recorder = getattr(self.app.scheduler, "record_accepted_project_memory", None)
+                if callable(recorder):
+                    recorder(ref, res.get("run") if isinstance(res.get("run"), dict) else None, assume_accepted=True)
+            except Exception:
+                pass
             self._send_json({"ok": True, "accepted": True, **res, "serverEpoch": self.app.server_epoch}, close=is_cli)
             return
 

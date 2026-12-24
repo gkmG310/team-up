@@ -251,7 +251,7 @@ while ($startWatch.ElapsedMilliseconds -lt 15000) {
         throw "teamupd exited immediately (code $exitCode): $err"
     }
 
-    $ready = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+    $ready = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -in @('127.0.0.1', '0.0.0.0', '::', '::1') })
     if ($ready) {
         $readyOwnerPid = $ready[0].OwningProcess
         $readyProc = Get-CimInstance Win32_Process -Filter "ProcessId=$readyOwnerPid" -ErrorAction SilentlyContinue

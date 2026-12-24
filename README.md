@@ -163,6 +163,7 @@ teamup remote-mcp setup
 | :--- | :--- |
 | [HOST-MATRIX.md](HOST-MATRIX.md) | 内置 CLI 适配器、桌面端与声明式自定义扩展能力矩阵 |
 | [docs/GEMINI-WEB-MCP.md](docs/GEMINI-WEB-MCP.md) | Gemini 网页端远程 MCP 网关接入指南（Tailscale Funnel + OAuth 2.0 PKCE） |
+| [docs/WORKER-PROTOCOL.md](docs/WORKER-PROTOCOL.md) | Web / Desktop Worker 开放接入协议 v1.0 |
 | [docs/REMOTE-MOBILE-FEISHU.md](docs/REMOTE-MOBILE-FEISHU.md) | 手机局域网扫码 / Tailscale PWA 与飞书长连接机器人配置指南 |
 | [docs/START-STOP.md](docs/START-STOP.md) | Windows / macOS / Linux 启停脚本、热重载与排障指南 |
 | [docs/DESIGN.md](docs/DESIGN.md) | 单进程引擎、SQLite 状态机、DAG 并发与对抗评审会架构设计 |
