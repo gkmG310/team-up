@@ -67,6 +67,7 @@ async fn sidecar_status(state: tauri::State<'_, AppState>) -> Result<SidecarStat
             url: SidecarConfig::default().base_url(),
             healthy: false,
             last_error: Some("sidecar state lock poisoned".to_string()),
+            engine_mode: None,
         },
     })
     .await
@@ -84,6 +85,7 @@ async fn restart_sidecar(state: tauri::State<'_, AppState>) -> Result<SidecarSta
             url: SidecarConfig::default().base_url(),
             healthy: false,
             last_error: Some("sidecar state lock poisoned".to_string()),
+            engine_mode: None,
         },
     })
     .await
@@ -94,11 +96,26 @@ async fn restart_sidecar(state: tauri::State<'_, AppState>) -> Result<SidecarSta
 async fn run_doctor(state: tauri::State<'_, AppState>) -> Result<DoctorReport, String> {
     let sidecar = Arc::clone(&state.sidecar);
     tauri::async_runtime::spawn_blocking(move || {
-        let (host, port) = match sidecar.lock() {
-            Ok(mgr) => (mgr.config().host.clone(), mgr.config().port),
-            Err(_) => (sidecar::DEFAULT_HOST.to_string(), sidecar::DEFAULT_PORT),
+        let (host, port, resource_dir, bundled_sidecar_bin) = match sidecar.lock() {
+            Ok(mgr) => (
+                mgr.config().host.clone(),
+                mgr.config().port,
+                mgr.config().resource_dir.clone(),
+                mgr.config().bundled_sidecar_bin.clone(),
+            ),
+            Err(_) => (
+                sidecar::DEFAULT_HOST.to_string(),
+                sidecar::DEFAULT_PORT,
+                None,
+                None,
+            ),
         };
-        doctor::run_doctor(&host, port)
+        doctor::run_doctor_with_context(
+            &host,
+            port,
+            resource_dir.as_deref(),
+            bundled_sidecar_bin.as_deref(),
+        )
     })
     .await
     .map_err(|e| format!("run_doctor task failed: {}", e))
@@ -205,8 +222,10 @@ pub fn run() {
         .setup(|app| {
             if let Some(state) = app.try_state::<AppState>() {
                 let sidecar = Arc::clone(&state.sidecar);
+                let resource_dir = app.path().resource_dir().ok();
                 tauri::async_runtime::spawn_blocking(move || {
                     if let Ok(mut mgr) = sidecar.lock() {
+                        mgr.set_resource_dir(resource_dir);
                         let _ = mgr.ensure_running();
                     }
                 });

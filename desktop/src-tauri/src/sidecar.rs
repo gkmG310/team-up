@@ -13,6 +13,7 @@ pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8766;
 pub const PYTHON_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
+pub const USER_AGENT: &str = concat!("team-up-desktop/", env!("CARGO_PKG_VERSION"));
 
 pub fn default_python_candidates() -> Vec<String> {
     if cfg!(target_os = "windows") {
@@ -41,6 +42,8 @@ pub struct SidecarConfig {
     pub port: u16,
     pub python_candidates: Vec<String>,
     pub repo_root: Option<PathBuf>,
+    pub resource_dir: Option<PathBuf>,
+    pub bundled_sidecar_bin: Option<PathBuf>,
 }
 
 impl Default for SidecarConfig {
@@ -50,6 +53,8 @@ impl Default for SidecarConfig {
             port: DEFAULT_PORT,
             python_candidates: default_python_candidates(),
             repo_root: detect_repo_root(),
+            resource_dir: None,
+            bundled_sidecar_bin: detect_bundled_sidecar_bin(),
         }
     }
 }
@@ -67,6 +72,7 @@ pub struct SidecarStatus {
     pub url: String,
     pub healthy: bool,
     pub last_error: Option<String>,
+    pub engine_mode: Option<String>,
 }
 
 /// Strictly restrict health probes to exact canonical loopback literals to prevent SSRF.
@@ -76,6 +82,10 @@ pub fn is_loopback_host(host: &str) -> bool {
 
 fn is_http_200_status_line(line: &str) -> bool {
     line.starts_with("HTTP/1.1 200 ") || line.starts_with("HTTP/1.0 200 ")
+}
+
+fn is_http_404_status_line(line: &str) -> bool {
+    line.starts_with("HTTP/1.1 404 ") || line.starts_with("HTTP/1.0 404 ")
 }
 
 fn resolve_loopback_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
@@ -107,22 +117,33 @@ fn resolve_loopback_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, Stri
     Ok(loopback_addrs)
 }
 
-fn probe_single_addr(addr: SocketAddr, host: &str, port: u16, timeout: Duration) -> Result<bool, String> {
+fn build_probe_request(path: &str, host: &str, port: u16) -> String {
+    let host_header = if host == "::1" {
+        format!("[::1]:{}", port)
+    } else {
+        format!("{}:{}", host, port)
+    };
+    format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: {}\r\n\r\n",
+        path, host_header, USER_AGENT
+    )
+}
+
+/// Returns (is_200, is_404) for a single HTTP GET over a fresh loopback TcpStream.
+fn probe_single_addr_path(
+    addr: SocketAddr,
+    host: &str,
+    port: u16,
+    path: &str,
+    timeout: Duration,
+) -> Result<(bool, bool), String> {
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("connect {} failed: {}", addr, e))?;
 
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let host_header = if host == "::1" {
-        format!("[::1]:{}", port)
-    } else {
-        format!("{}:{}", host, port)
-    };
-    let request = format!(
-        "GET /api/snapshot HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: team-up-desktop/0.8.8\r\n\r\n",
-        host_header
-    );
+    let request = build_probe_request(path, host, port);
 
     stream
         .write_all(request.as_bytes())
@@ -150,15 +171,33 @@ fn probe_single_addr(addr: SocketAddr, host: &str, port: u16, timeout: Duration)
     }
 
     if received.is_empty() {
-        return Ok(false);
+        return Ok((false, false));
     }
 
     let head = String::from_utf8_lossy(&received);
     let first_line = head.lines().next().unwrap_or("");
-    Ok(is_http_200_status_line(first_line))
+    Ok((
+        is_http_200_status_line(first_line),
+        is_http_404_status_line(first_line),
+    ))
 }
 
-/// Send a lightweight HTTP/1.1 GET /api/snapshot probe over resolved loopback TcpStreams.
+fn probe_single_addr(addr: SocketAddr, host: &str, port: u16, timeout: Duration) -> Result<bool, String> {
+    let (ok, not_found) = probe_single_addr_path(addr, host, port, "/api/health", timeout)?;
+    if ok {
+        return Ok(true);
+    }
+    if not_found {
+        let (snapshot_ok, _) =
+            probe_single_addr_path(addr, host, port, "/api/snapshot", timeout)?;
+        return Ok(snapshot_ok);
+    }
+    Ok(false)
+}
+
+/// Send a lightweight HTTP/1.1 GET /api/health probe over resolved loopback TcpStreams.
+/// Only when /api/health returns HTTP 404 (older running daemon) does it fall back to
+/// GET /api/snapshot HTTP/1.1 for backward compatibility.
 pub fn probe_loopback_health(host: &str, port: u16, timeout: Duration) -> Result<bool, String> {
     let addrs = resolve_loopback_addrs(host, port)?;
     let mut last_err: Option<String> = None;
@@ -214,22 +253,59 @@ pub fn detect_repo_root() -> Option<PathBuf> {
     None
 }
 
+fn is_engine_root(candidate: &Path) -> bool {
+    candidate.join("src").join("teamupd").is_dir()
+        && candidate.join("window").join("kimi_vendor").is_dir()
+}
+
+pub fn detect_bundled_engine_root(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(rd) = resource_dir {
+        candidates.push(rd.join("engine"));
+        candidates.push(rd.to_path_buf());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("engine"));
+        }
+    }
+
+    candidates
+        .into_iter()
+        .find(|candidate| is_engine_root(candidate))
+}
+
+pub fn detect_bundled_sidecar_bin() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let parent = exe.parent()?;
+    let bin_name = if cfg!(target_os = "windows") {
+        "teamupd-sidecar.exe"
+    } else {
+        "teamupd-sidecar"
+    };
+    let candidate = parent.join(bin_name);
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 pub fn apply_repo_pythonpath(cmd: &mut Command, repo_root: Option<&Path>) {
     if let Some(root) = repo_root {
         cmd.current_dir(root);
+        cmd.env("TEAMUP_RUNTIME_ROOT", root);
         let src_dir = root.join("src");
-        if src_dir.is_dir() {
-            let pythonpath = match std::env::var_os("PYTHONPATH") {
-                Some(existing) if !existing.is_empty() => {
-                    let mut paths = vec![src_dir];
-                    paths.extend(std::env::split_paths(&existing));
-                    std::env::join_paths(paths).ok()
-                }
-                _ => Some(src_dir.into_os_string()),
-            };
-            if let Some(val) = pythonpath {
-                cmd.env("PYTHONPATH", val);
+        let pythonpath = match std::env::var_os("PYTHONPATH") {
+            Some(existing) if !existing.is_empty() => {
+                let mut paths = vec![src_dir];
+                paths.extend(std::env::split_paths(&existing));
+                std::env::join_paths(paths).ok()
             }
+            _ => Some(src_dir.into_os_string()),
+        };
+        if let Some(val) = pythonpath {
+            cmd.env("PYTHONPATH", val);
         }
     }
 }
@@ -245,7 +321,7 @@ fn configure_hidden_command(cmd: &mut Command) {
     }
 }
 
-fn preflight_python(candidate: &str, repo_root: Option<&Path>, timeout: Duration) -> Result<(), String> {
+fn preflight_python(candidate: &str, engine_root: Option<&Path>, timeout: Duration) -> Result<(), String> {
     let mut cmd = Command::new(candidate);
     cmd.args([
         "-c",
@@ -255,7 +331,7 @@ fn preflight_python(candidate: &str, repo_root: Option<&Path>, timeout: Duration
     .stdout(Stdio::null())
     .stderr(Stdio::null());
 
-    apply_repo_pythonpath(&mut cmd, repo_root);
+    apply_repo_pythonpath(&mut cmd, engine_root);
     configure_hidden_command(&mut cmd);
 
     let mut child = cmd
@@ -296,6 +372,7 @@ pub struct SidecarManager {
     config: SidecarConfig,
     child: Option<Child>,
     last_error: Option<String>,
+    engine_mode: Option<String>,
 }
 
 impl SidecarManager {
@@ -304,11 +381,16 @@ impl SidecarManager {
             config,
             child: None,
             last_error: None,
+            engine_mode: None,
         }
     }
 
     pub fn config(&self) -> &SidecarConfig {
         &self.config
+    }
+
+    pub fn set_resource_dir(&mut self, dir: Option<PathBuf>) {
+        self.config.resource_dir = dir;
     }
 
     fn refresh_child_state(&mut self) {
@@ -317,6 +399,7 @@ impl SidecarManager {
                 Ok(Some(status)) => {
                     self.last_error = Some(format!("managed teamupd exited with {}", status));
                     self.child = None;
+                    self.engine_mode = None;
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -331,9 +414,12 @@ impl SidecarManager {
         let healthy = probe_loopback_health(
             &self.config.host,
             self.config.port,
-            Duration::from_millis(450),
+            Duration::from_millis(1500),
         )
         .unwrap_or(false);
+        if healthy && self.child.is_none() && self.engine_mode.is_none() {
+            self.engine_mode = Some("external".to_string());
+        }
         let managed_pid = self.child.as_ref().map(|c| c.id());
         SidecarStatus {
             running: healthy || managed_pid.is_some(),
@@ -341,47 +427,82 @@ impl SidecarManager {
             url: self.config.base_url(),
             healthy,
             last_error: self.last_error.clone(),
+            engine_mode: self.engine_mode.clone(),
         }
     }
 
-    /// Reuse an already-running local teamupd instance, or spawn a managed Python sidecar.
+    /// Reuse an already-running local teamupd instance, or launch via system Python >= 3.11,
+    /// falling back to the bundled standalone sidecar binary.
     pub fn ensure_running(&mut self) -> SidecarStatus {
         self.refresh_child_state();
         if probe_loopback_health(
             &self.config.host,
             self.config.port,
-            Duration::from_millis(450),
+            Duration::from_millis(1500),
         )
         .unwrap_or(false)
         {
             self.last_error = None;
+            if self.child.is_none() {
+                self.engine_mode = Some("external".to_string());
+            }
             return self.status();
         }
 
         if self.child.is_none() {
-            if let Err(err) = self.spawn_python_sidecar() {
-                self.last_error = Some(err);
-                return self.status();
-            }
-        }
+            let effective_engine_root = self
+                .config
+                .repo_root
+                .clone()
+                .or_else(|| detect_bundled_engine_root(self.config.resource_dir.as_deref()));
+            self.engine_mode = None;
 
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline {
-            if probe_loopback_health(
-                &self.config.host,
-                self.config.port,
-                Duration::from_millis(350),
-            )
-            .unwrap_or(false)
-            {
-                self.last_error = None;
-                return self.status();
+            let mut bundled_attempted = false;
+            if let Err(py_err) = self.spawn_python_sidecar() {
+                self.last_error = Some(py_err);
+                match self.spawn_bundled_sidecar(effective_engine_root.as_deref()) {
+                    Ok(()) => {
+                        bundled_attempted = true;
+                        self.last_error = None;
+                    }
+                    Err(bundle_err) => {
+                        self.last_error = Some(format!(
+                            "{}; bundled sidecar fallback failed: {}",
+                            self.last_error.take().unwrap_or_default(),
+                            bundle_err
+                        ));
+                        return self.status();
+                    }
+                }
             }
-            self.refresh_child_state();
-            if self.child.is_none() {
-                break;
+
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < deadline {
+                if probe_loopback_health(
+                    &self.config.host,
+                    self.config.port,
+                    Duration::from_millis(1500),
+                )
+                .unwrap_or(false)
+                {
+                    self.last_error = None;
+                    return self.status();
+                }
+                self.refresh_child_state();
+                if self.child.is_none() {
+                    if !bundled_attempted {
+                        if self
+                            .spawn_bundled_sidecar(effective_engine_root.as_deref())
+                            .is_ok()
+                        {
+                            bundled_attempted = true;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(200));
             }
-            thread::sleep(Duration::from_millis(200));
         }
 
         self.status()
@@ -395,12 +516,17 @@ impl SidecarManager {
             ));
         }
 
+        let effective_engine_root = self
+            .config
+            .repo_root
+            .clone()
+            .or_else(|| detect_bundled_engine_root(self.config.resource_dir.as_deref()));
         let port_str = self.config.port.to_string();
         let mut errors: Vec<String> = Vec::new();
         for candidate in &self.config.python_candidates {
             if let Err(preflight_err) = preflight_python(
                 candidate,
-                self.config.repo_root.as_deref(),
+                effective_engine_root.as_deref(),
                 PYTHON_PREFLIGHT_TIMEOUT,
             ) {
                 errors.push(preflight_err);
@@ -408,7 +534,7 @@ impl SidecarManager {
             }
 
             let mut cmd = Command::new(candidate);
-            cmd.args(["-m", "teamupd", "--port", &port_str])
+            cmd.args(["-B", "-m", "teamupd", "--port", &port_str])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -416,12 +542,13 @@ impl SidecarManager {
                 .env("TEAMUP_HOST", &self.config.host)
                 .env("TEAMUP_PORT", &port_str);
 
-            apply_repo_pythonpath(&mut cmd, self.config.repo_root.as_deref());
+            apply_repo_pythonpath(&mut cmd, effective_engine_root.as_deref());
             configure_hidden_command(&mut cmd);
 
             match cmd.spawn() {
                 Ok(child) => {
                     self.child = Some(child);
+                    self.engine_mode = Some("system_python".to_string());
                     self.last_error = None;
                     return Ok(());
                 }
@@ -432,10 +559,53 @@ impl SidecarManager {
         }
 
         Err(format!(
-            "unable to launch `python -m teamupd --port {}` ({})",
+            "unable to launch `python -B -m teamupd --port {}` ({})",
             port_str,
             errors.join("; ")
         ))
+    }
+
+    fn spawn_bundled_sidecar(&mut self, engine_root: Option<&Path>) -> Result<(), String> {
+        if !is_loopback_host(&self.config.host) {
+            return Err(format!(
+                "refusing to bind sidecar to non-loopback host '{}'",
+                self.config.host
+            ));
+        }
+
+        let bin = self
+            .config
+            .bundled_sidecar_bin
+            .as_ref()
+            .filter(|p| p.is_file())
+            .ok_or_else(|| "bundled sidecar binary not found".to_string())?;
+
+        let port_str = self.config.port.to_string();
+        let mut cmd = Command::new(bin);
+        cmd.arg("--port")
+            .arg(&port_str)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env("PYTHONUNBUFFERED", "1")
+            .env("TEAMUP_HOST", &self.config.host)
+            .env("TEAMUP_PORT", &port_str);
+
+        if let Some(root) = engine_root {
+            cmd.env("TEAMUP_RUNTIME_ROOT", root);
+        }
+
+        configure_hidden_command(&mut cmd);
+
+        match cmd.spawn() {
+            Ok(child) => {
+                self.child = Some(child);
+                self.engine_mode = Some("bundled_sidecar".to_string());
+                self.last_error = None;
+                Ok(())
+            }
+            Err(err) => Err(format!("bundled sidecar spawn failed: {}", err)),
+        }
     }
 
     pub fn restart(&mut self) -> SidecarStatus {
@@ -445,6 +615,7 @@ impl SidecarManager {
 
     pub fn shutdown(&mut self) {
         if let Some(mut child) = self.child.take() {
+            self.engine_mode = None;
             #[cfg(unix)]
             {
                 let pid_str = child.id().to_string();
@@ -466,6 +637,8 @@ impl SidecarManager {
 
             let _ = child.kill();
             let _ = child.wait();
+        } else {
+            self.engine_mode = None;
         }
     }
 }
@@ -479,6 +652,20 @@ impl Drop for SidecarManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("teamup-sidecar-{}-{}-{}", tag, std::process::id(), nanos))
+    }
+
+    fn make_engine_root(root: &Path) {
+        std::fs::create_dir_all(root.join("src").join("teamupd")).unwrap();
+        std::fs::create_dir_all(root.join("window").join("kimi_vendor")).unwrap();
+    }
 
     #[test]
     fn default_config_uses_loopback_8766() {
@@ -488,6 +675,8 @@ mod tests {
         assert_eq!(cfg.base_url(), "http://127.0.0.1:8766");
         assert!(!cfg.python_candidates.is_empty());
         assert!(cfg.python_candidates.iter().any(|c| c.starts_with("python")));
+        assert_eq!(cfg.resource_dir, None);
+        assert_eq!(cfg.bundled_sidecar_bin, detect_bundled_sidecar_bin());
     }
 
     #[test]
@@ -512,6 +701,8 @@ mod tests {
         assert!(is_http_200_status_line("HTTP/1.0 200 OK"));
         assert!(!is_http_200_status_line("HTTP/1.1 2000 Weird"));
         assert!(!is_http_200_status_line("HTTP/1.1 403 Forbidden"));
+        assert!(is_http_404_status_line("HTTP/1.1 404 Not Found"));
+        assert!(!is_http_404_status_line("HTTP/1.1 4040 Weird"));
     }
 
     #[test]
@@ -526,5 +717,115 @@ mod tests {
         let err = probe_loopback_health("example.com", 8766, Duration::from_millis(100))
             .expect_err("non-loopback host must be rejected");
         assert!(err.contains("non-loopback"));
+    }
+
+    #[test]
+    fn detect_bundled_engine_root_finds_engine_subdir_and_root() {
+        let base = unique_temp_dir("engine-root");
+        let sub_dir = base.join("with-engine-subdir");
+        make_engine_root(&sub_dir.join("engine"));
+        assert_eq!(
+            detect_bundled_engine_root(Some(&sub_dir)),
+            Some(sub_dir.join("engine"))
+        );
+
+        let flat_dir = base.join("flat-layout");
+        make_engine_root(&flat_dir);
+        assert_eq!(detect_bundled_engine_root(Some(&flat_dir)), Some(flat_dir));
+
+        // Missing kimi_vendor must not qualify as a bundled engine root.
+        let incomplete = base.join("incomplete");
+        std::fs::create_dir_all(incomplete.join("src").join("teamupd")).unwrap();
+        assert_ne!(detect_bundled_engine_root(Some(&incomplete)), Some(incomplete.clone()));
+        assert_ne!(detect_bundled_engine_root(Some(&incomplete)), Some(incomplete.join("engine")));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn user_agent_uses_cargo_pkg_version() {
+        assert_eq!(USER_AGENT, concat!("team-up-desktop/", env!("CARGO_PKG_VERSION")));
+        let req = build_probe_request("/api/health", "127.0.0.1", 8766);
+        assert!(req.starts_with("GET /api/health HTTP/1.1\r\n"));
+        assert!(req.contains(&format!(
+            "User-Agent: team-up-desktop/{}\r\n",
+            env!("CARGO_PKG_VERSION")
+        )));
+    }
+
+    #[test]
+    fn health_probe_uses_api_health_first() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req.starts_with("GET /api/health HTTP/1.1\r\n"), "unexpected req: {}", req);
+            assert!(req.contains("User-Agent: team-up-desktop/"));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+        });
+
+        let ok = probe_loopback_health("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+        assert!(ok);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn health_probe_falls_back_to_snapshot_only_on_404() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for (expected_path, status_line) in [
+                ("/api/health", "HTTP/1.1 404 Not Found"),
+                ("/api/snapshot", "HTTP/1.1 200 OK"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(
+                    req.starts_with(&format!("GET {} HTTP/1.1\r\n", expected_path)),
+                    "unexpected req: {}",
+                    req
+                );
+                let resp = format!(
+                    "{}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                    status_line
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let ok = probe_loopback_health("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+        assert!(ok);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn sidecar_status_exposes_engine_mode() {
+        let status = SidecarStatus {
+            running: true,
+            managed_pid: Some(1234),
+            url: "http://127.0.0.1:8766".to_string(),
+            healthy: true,
+            last_error: None,
+            engine_mode: Some("system_python".to_string()),
+        };
+        assert_eq!(status.engine_mode.as_deref(), Some("system_python"));
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(json.contains("\"engine_mode\":\"system_python\""));
+
+        let mut mgr = SidecarManager::new(SidecarConfig {
+            port: 1,
+            repo_root: None,
+            ..SidecarConfig::default()
+        });
+        assert_eq!(mgr.status().engine_mode, None);
+        mgr.set_resource_dir(Some(PathBuf::from("custom-resources")));
+        assert_eq!(mgr.config().resource_dir, Some(PathBuf::from("custom-resources")));
     }
 }

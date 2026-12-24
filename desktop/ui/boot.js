@@ -2,7 +2,7 @@
   "use strict";
 
   const WORKBENCH_URL = "http://127.0.0.1:8766/";
-  const MAX_POLL_ATTEMPTS = 24;
+  const MAX_POLL_ATTEMPTS = 36;
   const POLL_INTERVAL_MS = 650;
   const DEFAULT_BOOT_TITLE = "工作台正在准备中";
 

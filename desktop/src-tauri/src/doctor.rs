@@ -1,9 +1,10 @@
 use crate::sidecar::{
-    apply_repo_pythonpath, default_python_candidates, detect_repo_root, format_loopback_url,
-    probe_loopback_health,
+    apply_repo_pythonpath, default_python_candidates, detect_bundled_engine_root, detect_repo_root,
+    format_loopback_url, probe_loopback_health,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -158,9 +159,13 @@ fn probe_agent_cli(cli: &str) -> Result<String, String> {
     run_hidden_command(cli, &["--version"])
 }
 
-fn check_python() -> DoctorCheck {
+fn check_python_runtime(
+    repo_root: Option<&Path>,
+    bundled_engine_root: Option<&Path>,
+    bundled_sidecar_bin: Option<&Path>,
+) -> DoctorCheck {
     let candidates = default_python_candidates();
-    let repo_root = detect_repo_root();
+    let effective_root = repo_root.or(bundled_engine_root);
     let mut partial_version: Option<String> = None;
 
     for candidate in &candidates {
@@ -169,14 +174,17 @@ fn check_python() -> DoctorCheck {
             "-c",
             "import sys, teamupd; assert sys.version_info >= (3, 11); print(f'Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')",
         ]);
-        apply_repo_pythonpath(&mut cmd, repo_root.as_deref());
+        apply_repo_pythonpath(&mut cmd, effective_root);
 
         if let Ok(version) = run_command_with_timeout(cmd, COMMAND_TIMEOUT) {
             return DoctorCheck {
                 name: "Python Runtime".to_string(),
                 ok: true,
                 status: "ok".to_string(),
-                detail: format!("{} ({}, teamupd importable)", candidate, version),
+                detail: format!(
+                    "{} ({}, teamupd importable, reusing system Python)",
+                    candidate, version
+                ),
             };
         }
 
@@ -187,13 +195,24 @@ fn check_python() -> DoctorCheck {
         }
     }
 
+    if let Some(bin) = bundled_sidecar_bin {
+        if bin.is_file() {
+            return DoctorCheck {
+                name: "Python Runtime".to_string(),
+                ok: true,
+                status: "ok".to_string(),
+                detail: "Bundled standalone engine ready; system Python not required".to_string(),
+            };
+        }
+    }
+
     let detail = match partial_version {
         Some(found) => format!(
-            "Found {} but Python >= 3.11 with importable `teamupd` was not satisfied.",
+            "Found {} but Python >= 3.11 with importable `teamupd` was not satisfied, and bundled sidecar is unavailable.",
             found
         ),
         None => format!(
-            "No usable Python >= 3.11 found (checked: {}).",
+            "No usable Python >= 3.11 found (checked: {}), and bundled sidecar is unavailable.",
             candidates.join(", ")
         ),
     };
@@ -225,18 +244,18 @@ fn check_git() -> DoctorCheck {
 
 fn check_local_engine_port(host: &str, port: u16) -> DoctorCheck {
     let base_url = format_loopback_url(host, port);
-    match probe_loopback_health(host, port, Duration::from_millis(500)) {
+    match probe_loopback_health(host, port, Duration::from_millis(1500)) {
         Ok(true) => DoctorCheck {
             name: format!("Local Engine ({})", base_url),
             ok: true,
             status: "ok".to_string(),
-            detail: format!("{}/api/snapshot responded HTTP 200", base_url),
+            detail: format!("{}/api/health responded HTTP 200", base_url),
         },
         Ok(false) => DoctorCheck {
             name: format!("Local Engine ({})", base_url),
             ok: false,
             status: "warn".to_string(),
-            detail: format!("Port {} responded but /api/snapshot was not HTTP 200", port),
+            detail: format!("Port {} responded but /api/health (and fallback /api/snapshot) was not HTTP 200", port),
         },
         Err(err) => DoctorCheck {
             name: format!("Local Engine ({})", base_url),
@@ -296,9 +315,20 @@ pub fn build_summary(checks: &[DoctorCheck]) -> (bool, String) {
     (ok, summary)
 }
 
-pub fn run_doctor(host: &str, port: u16) -> DoctorReport {
+pub fn run_doctor_with_context(
+    host: &str,
+    port: u16,
+    resource_dir: Option<&Path>,
+    bundled_sidecar_bin: Option<&Path>,
+) -> DoctorReport {
+    let repo_root = detect_repo_root();
+    let bundled_engine_root = detect_bundled_engine_root(resource_dir);
     let checks = vec![
-        check_python(),
+        check_python_runtime(
+            repo_root.as_deref(),
+            bundled_engine_root.as_deref(),
+            bundled_sidecar_bin,
+        ),
         check_git(),
         check_local_engine_port(host, port),
         check_agent_clis(),
@@ -309,6 +339,10 @@ pub fn run_doctor(host: &str, port: u16) -> DoctorReport {
         summary,
         checks,
     }
+}
+
+pub fn run_doctor(host: &str, port: u16) -> DoctorReport {
+    run_doctor_with_context(host, port, None, None)
 }
 
 #[cfg(test)]
