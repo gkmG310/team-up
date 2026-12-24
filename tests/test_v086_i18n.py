@@ -113,7 +113,7 @@ class TestV086I18nContracts(unittest.TestCase):
         for body in re.findall(r"<script\b[^>]*>(.*?)</script>", self.html, re.S | re.I):
             self.assertEqual(body.strip(), "")
 
-    def test_locale_card_and_switch_buttons(self) -> None:
+    def test_locale_card_and_select_six_locales(self) -> None:
         pane_pos = self.html.index('id="v5-pane-system"')
         motion_pos = self.html.index('id="v5-motion-card"')
         card_pos = self.html.index('id="v5-locale-card"')
@@ -122,14 +122,25 @@ class TestV086I18nContracts(unittest.TestCase):
         self.assertLess(card_pos, pane_end)
         self.assertLess(abs(card_pos - motion_pos), 1200)
 
-        seg_pos = self.html.index('id="v5-locale-seg"')
-        self.assertGreater(seg_pos, card_pos)
-        seg_block = self.html[seg_pos : seg_pos + 700]
-        self.assertIn('data-set-locale="zh"', seg_block)
-        self.assertIn('data-set-locale="en"', seg_block)
+        select_pos = self.html.index('id="v5-locale-select"')
+        self.assertGreater(select_pos, card_pos)
+        select_tag_end = self.html.index(">", select_pos)
+        select_tag = self.html[select_pos - 100 : select_tag_end + 1]
+        self.assertIn('class="approval-tier-select v5-locale-select"', select_tag)
+        self.assertIn('aria-label="界面语言"', select_tag)
+        self.assertNotIn("v5-locale-seg", self.html)
+        select_block = self.html[select_pos : self.html.index("</select>", select_pos)]
+        for value, native in (
+            ("zh-CN", "简体中文"),
+            ("en", "English"),
+            ("ja", "日本語"),
+            ("ko", "한국어"),
+            ("es", "Español"),
+            ("de", "Deutsch"),
+        ):
+            self.assertIn(f'<option value="{value}"', select_block)
+            self.assertIn(native, select_block)
         self.assertIn("界面语言", self.html[card_pos - 120 : card_pos + 300])
-        self.assertIn("中文", seg_block)
-        self.assertIn("English", seg_block)
 
     def test_styles_cover_mention_chip_dark_contrast_reduced_motion_and_mobile(self) -> None:
         self.assertIn(".u1-mention-chip", self.css)
@@ -145,8 +156,10 @@ class TestV086I18nContracts(unittest.TestCase):
 
     def test_sw_caches_i18n_js_and_bumps_cache_name(self) -> None:
         self.assertIn('"/i18n.js"', self.sw)
+        for code in ("zh-CN", "en", "ja", "ko", "es", "de"):
+            self.assertIn(f'"/locales/{code}.js"', self.sw)
         self.assertNotIn("teamup-static-shell-v084-r2", self.sw)
-        self.assertRegex(self.sw, r'const CACHE_NAME\s*=\s*"teamup-static-shell-v(?:08[6-9]|09\d)-r\d+"')
+        self.assertRegex(self.sw, r'const CACHE_NAME\s*=\s*"teamup-static-shell-v092-r1"')
 
     def test_i18n_js_source_safety_and_p0_p1_p2_structure(self) -> None:
         for forbidden in (

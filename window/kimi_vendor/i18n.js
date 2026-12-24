@@ -607,7 +607,7 @@
     "读取局域网访问状态失败": "Failed to read LAN access status",
     "当前环境不支持局域网访问": "LAN access is not supported in this environment",
     "连接状态": "Connection Status",
-    "已关闭": "Closed",
+    "已关闭": "Disabled",
     "运行状态自检": "Runtime Self-check",
     "发起受控管理变更（需桌面确认窗批准）": "Request Controlled Admin Change (Desktop Approval Required)",
     "申请切换主控": "Request Lead Switch",
@@ -689,8 +689,6 @@
     "运行中": "Running",
     "正常": "Normal",
     "已停止": "Stopped",
-    "已关闭": "Disabled",
-    "连接中": "Connecting",
     "缺少依赖": "Missing Dependency",
     "连接异常": "Connection Error",
     "待核验": "Unverified",
@@ -716,7 +714,135 @@
     "本机服务": "Local service",
     "取消排空": "Cancel drain",
     "正在原地换版重启…": "Restarting in place…",
-    "local_worktree · 独立低权": "local_worktree · Isolated low-privilege"
+    "local_worktree · 独立低权": "local_worktree · Isolated low-privilege",
+    "收起": "Collapse",
+    "进展简报": "Progress Brief",
+    "变化": "Changes",
+    "暂无新增里程碑变化": "No new milestone changes",
+    "按当前计划继续推进": "Continue per the current plan",
+    "推进中，可随时查看看板或发送 @追问": "In progress — check the board anytime or send an @follow-up",
+    "收起详情": "Collapse details",
+    "当前尚无可对比代码改动": "No code changes to compare yet",
+    "代码卡片在独立 Git worktree 产生改动并交回后，将在此列出涉及成员并开放并排/统一对比。": "Once code cards produce changes in an isolated Git worktree and hand them back, involved members will be listed here with side-by-side/unified comparison enabled.",
+    "代码卡片在独立 Git worktree 完成改动并交回后，将在此列出可对比的卡片与成员。": "Once code cards complete changes in an isolated Git worktree and hand them back, comparable cards and members will be listed here.",
+    "尚未有代码卡片交回改动": "No code cards have returned changes yet",
+    "成员在独立 Git worktree 产生改动并交回后，将在此列出并开放并排/统一对比。": "Once members produce changes in an isolated Git worktree and hand them back, they will be listed here with side-by-side/unified comparison enabled.",
+    "查看该卡改动": "View this card's changes",
+    "可点击下方单卡直接打开并排/统一 Diff，或点击右上角发起多视角只读评审会。": "Click an individual card below to open side-by-side/unified Diff, or use the top-right button to start a multi-perspective read-only review.",
+    "点击右上角「打开完整对比与审查」可查看并排/统一 Diff、发起多视角只读评审会或一键转返工。": "Click \"Open full compare & review\" at top right to view side-by-side/unified Diff, start a multi-perspective read-only review, or send back for rework in one click.",
+    "Kimi 授权已确认，额度读取待确认。": "Kimi authorization confirmed — quota pending confirmation.",
+    "Kimi 授权已完成，额度读取待确认。": "Kimi authorization complete — quota pending confirmation.",
+    "缓存 暂无": "Cache N/A",
+    "未上报": "Unreported",
+    "暂不可查": "Not available yet",
+    "暂不支持查余额": "Balance check not supported",
+    "可查池平均剩余": "Avg. remaining in queryable pools",
+    "活跃绑定端": "Active bound agents",
+    "桌面端协作托管": "Desktop-hosted collaboration",
+    "远程 MCP 协作托管": "Remote MCP-hosted collaboration",
+    "额度由桌面端管理": "Quota managed by the desktop app",
+    "额度由 Gemini 官方页管理": "Quota managed on the official Gemini page",
+    "ChatGPT · 官方订阅": "ChatGPT · Official Subscription",
+    "Kimi Official · 官方订阅": "Kimi Official · Official Subscription",
+    "备用账号": "Backup account",
+    "每周额度": "Weekly quota",
+    "每月额度": "Monthly quota",
+    "平均上下文占用": "Avg. context usage",
+    "平均缓存命中": "Avg. cache hits",
+    "累计费用 / 今日": "Total spend / Today",
+    "立即续期": "Renew now",
+    "立即续期 Kimi Official": "Renew Kimi Official now",
+    "换号 / 重新登录": "Switch account / Sign in again",
+    "换号或重新登录 Kimi Official": "Switch account or sign in to Kimi Official again",
+    "打开 Kimi 授权页": "Open Kimi authorization page",
+    "打开连接器配置": "Open connector settings",
+    "打开桌面客户端": "Open desktop client",
+    "重新登录授权": "Sign in and authorize again",
+    "继续换号": "Continue account switch",
+    "查看官方订阅页": "View official subscription page",
+    "打开 Gemini 自定义连接器": "Open Gemini custom connector",
+    "Cockpit 近期本机样本": "Cockpit recent local samples",
+    "Gemini 5 小时": "Gemini 5-hour",
+    "Gemini 每周": "Gemini weekly",
+    "Claude/GPT 5 小时": "Claude/GPT 5-hour",
+    "Claude/GPT 每周": "Claude/GPT weekly",
+    "额度池": "Quota pool",
+    "账号池": "Account pool",
+    "供应商配置切换": "Provider configuration switch",
+    "申请切换": "Request switch",
+    "切换账号请求待确认或未受理": "Account switch request pending or not accepted",
+    "当前绑定账号 / 池": "Current bound account / pool",
+    "实时剩余": "Live remaining",
+    "紧缺": "Critical",
+    "快照离线 · 未虚构数值": "Snapshot offline · No fabricated values",
+    "暂无样本": "No samples yet",
+    "月度总额度（Kimi / Code 拆分）无官方公开 API。": "Monthly total quota (Kimi / Code split) has no official public API.",
+    "Gemini 网页端通过官方自定义远程 MCP 接入（Tailscale Funnel + OAuth 2.0）。": "Gemini web connects via the official custom remote MCP (Tailscale Funnel + OAuth 2.0).",
+    "正在汇总本地行为日志与断点指标…": "Aggregating local behavior logs and breakpoint metrics…",
+    "统计汇总超时，请点击刷新重试。": "Stats aggregation timed out. Click Refresh to retry.",
+    "当前模式未连接统计接口（仅在线工作台服务可用）。": "Analytics API not connected in current mode (only available in the online workbench service).",
+    "暂无法读取使用洞察数据。": "Unable to read usage insights right now.",
+    "按用途核对": "Check by Purpose",
+    "按执行端核对": "Check by Agent",
+    "协作漏斗": "Collaboration Funnel",
+    "产品断点识别": "Product Breakpoint Detection",
+    "各端宿主稳定性": "Per-Agent Host Stability",
+    "讨论 → 派工": "Discussion → Dispatch",
+    "真实缓存命中（逐调用）": "Real Cache Hits (Per Call)",
+    "真实缓存与协作开销账本": "Real Cache & Collaboration Cost Ledger",
+    "会话连续性（前缀 / 续接）": "Session Continuity (Prefix / Reuse)",
+    "验证门禁通过率": "Verification Gate Pass Rate",
+    "主控耗时 P50 / P95": "Lead Latency P50 / P95",
+    "当前摘要未包含逐调用缓存账本字段": "Current summary does not include per-call cache ledger fields",
+    "当前数据源未返回逐调用缓存账本（旧版服务或历史快照）。": "Current data source did not return the per-call cache ledger (legacy service or historical snapshot).",
+    "当前时间窗内暂未触发异常断点。": "No abnormal breakpoints triggered in the current time window.",
+    "暂无已验收记录": "No accepted records yet",
+    "暂无已取消记录": "No cancelled records yet",
+    "暂无未验收记录": "No unaccepted records yet",
+    "暂无待核记录": "No records pending verification",
+    "旧版数据暂缺": "Legacy data unavailable",
+    "暂无调用记录": "No calls recorded yet",
+    "暂无验证样本": "No verification samples yet",
+    "最近调用明细": "Recent call details",
+    "未知（未上报）": "Unknown (unreported)",
+    "更新统计基线失败，请稍后重试": "Failed to update stats baseline. Please retry later.",
+    "已重置统计基线": "Stats baseline reset",
+    "已恢复全量统计": "Full stats restored",
+    "· 已验收": "· Accepted",
+    "正在读取七端只读自检状态…": "Reading read-only self-check status for all seven agents…",
+    "请输入电脑端 Team Up 显示的配对 PIN 完成连接。": "Enter the pairing PIN shown on Team Up on your computer to connect.",
+    "请输入配对 PIN。": "Enter the pairing PIN.",
+    "请启用 JavaScript 以完成远端配对。": "Please enable JavaScript to complete remote pairing.",
+    "远端访问配对 · Team Up": "Remote Access Pairing · Team Up",
+    "网络异常，请重试。": "Network error. Please try again.",
+    "配对 PIN 错误，请重试。": "Incorrect pairing PIN. Please try again.",
+    "PIN 已锁定，请稍后重试。": "PIN is locked. Please try again later.",
+    "PIN 已暂时锁定。": "PIN is temporarily locked.",
+    "服务端未配置配对 PIN。": "Pairing PIN is not configured on the server.",
+    "状态读取中": "Reading status",
+    "待处理": "Pending",
+    "已停用": "Disabled",
+    "已取消": "Cancelled",
+    "需重新连接": "Reconnect required",
+    "需处理": "Action needed",
+    "阻断放行": "Release blocked",
+    "部分待核验": "Partially unverified",
+    "正在处理": "Processing",
+    "待命中": "Standby",
+    "存在关注项": "Items need attention",
+    "存在占用锁": "Occupancy lock present",
+    "已完成改动": "Changes completed",
+    "已全部完成": "All completed",
+    "常规自动 · 关键确认": "Standard Auto · Key Confirmations",
+    "待连接": "Waiting to connect",
+    "待审批": "Pending approval",
+    "待接收": "Pending receipt",
+    "待核": "Pending check",
+    "未开始": "Not started",
+    "阻塞": "Blocked",
+    "阻塞待处理": "Blocked, pending action",
+    "已暂停派工": "Dispatch paused",
+    "已验收 · 当前待核": "Accepted · Pending current check",
   };
 
   var ZH_EN_RULES = [
@@ -854,13 +980,345 @@
     ["^运行正常（v([^）]*)）$", "Running normally (v$1)"],
     ["^覆盖 (\\d+)/(\\d+) \\+ 汇总 (\\d+) · 漏报 (\\d+)$", "Coverage $1/$2 + Summary $3 · Unreported $4"],
     ["^覆盖 (\\d+)/(\\d+) · 漏报 (\\d+)$", "Coverage $1/$2 · Unreported $3"],
-    ["^覆盖 (\\d+)/(\\d+) \\+ 汇总 (\\d+)$", "Coverage $1/$2 + Summary $3"]
+    ["^覆盖 (\\d+)/(\\d+) \\+ 汇总 (\\d+)$", "Coverage $1/$2 + Summary $3"],
+    ["^缓存 (.+) 覆盖 (\\d+)/(\\d+)$", "Cache $1 · $2/$3"],
+    ["^v([0-9.]+) · 零模型调用$", "v$1 · Zero Model Calls"],
+    ["^任务 (TASK-[A-Za-z0-9-]+) 验收合入完成$", "Task $1 accepted & merged"],
+    ["^(\\d+)% · (\\d+) 天 (\\d+) 小时后重置$", "$1% · resets in $2d $3h"],
+    ["^其余 (\\d+) 个备用账号 · 最高可用 (\\d+)%$", "$1 backup accounts · Best available $2%"],
+    ["^当前共有 (\\d+) 张代码卡已交回改动（涉及 (\\d+) 个成员）$", "$1 code cards have returned changes ($2 members involved)"],
+    ["^已加载近 (\\d+) 小时真实使用数据（本地 SQLite）$", "Loaded real usage data for the last $1 hours (local SQLite)"],
+    ["^已从基线 (.+) 起汇总（本地 SQLite）$", "Aggregated from baseline $1 (local SQLite)"],
+    ["^(\\d+) 分钟 \\((\\d+)s\\)$", "$1 min ($2s)"],
+    ["^待拍板 \\((\\d+)\\)$", "To decide ($1)"],
+    ["^待确认 \\((\\d+)\\)$", "Pending ($1)"],
   ];
-
   var COMPILED_RULES = ZH_EN_RULES.map(function (pair) {
     return [new RegExp(pair[0]), pair[1]];
   });
 
+  var LOCALE_CODES = ["zh-CN", "en", "ja", "ko", "es", "de"];
+  var LOCALE_SCRIPTS = {
+    "zh-CN": "locales/zh-CN.js",
+    en: "locales/en.js",
+    ja: "locales/ja.js",
+    ko: "locales/ko.js",
+    es: "locales/es.js",
+    de: "locales/de.js"
+  };
+  var LOCALE_META = {
+    "zh-CN": {
+      code: "zh-CN", nativeName: "简体中文", htmlLang: "zh-CN", numberLocale: "zh-CN", direction: "ltr",
+      thousands: ",", decimal: ".",
+      justNow: "刚刚", minutesAgo: "{n} 分钟前", hoursAgo: "{n} 小时前", daysAgo: "{n} 天前",
+      minutesLater: "{n} 分钟后", hoursLater: "{n} 小时后", daysLater: "{n} 天后"
+    },
+    en: {
+      code: "en", nativeName: "English", htmlLang: "en", numberLocale: "en-US", direction: "ltr",
+      thousands: ",", decimal: ".",
+      justNow: "Just now", minutesAgo: "{n} minutes ago", hoursAgo: "{n} hours ago", daysAgo: "{n} days ago",
+      minutesLater: "in {n} minutes", hoursLater: "in {n} hours", daysLater: "in {n} days"
+    },
+    ja: {
+      code: "ja", nativeName: "日本語", htmlLang: "ja", numberLocale: "ja-JP", direction: "ltr",
+      thousands: ",", decimal: ".",
+      justNow: "たった今", minutesAgo: "{n} 分前", hoursAgo: "{n} 時間前", daysAgo: "{n} 日前",
+      minutesLater: "{n} 分後", hoursLater: "{n} 時間後", daysLater: "{n} 日後"
+    },
+    ko: {
+      code: "ko", nativeName: "한국어", htmlLang: "ko", numberLocale: "ko-KR", direction: "ltr",
+      thousands: ",", decimal: ".",
+      justNow: "방금 전", minutesAgo: "{n}분 전", hoursAgo: "{n}시간 전", daysAgo: "{n}일 전",
+      minutesLater: "{n}분 후", hoursLater: "{n}시간 후", daysLater: "{n}일 후"
+    },
+    es: {
+      code: "es", nativeName: "Español", htmlLang: "es", numberLocale: "es-ES", direction: "ltr",
+      thousands: ".", decimal: ",",
+      justNow: "Justo ahora", minutesAgo: "hace {n} minutos", hoursAgo: "hace {n} horas", daysAgo: "hace {n} días",
+      minutesLater: "dentro de {n} minutos", hoursLater: "dentro de {n} horas", daysLater: "dentro de {n} días"
+    },
+    de: {
+      code: "de", nativeName: "Deutsch", htmlLang: "de", numberLocale: "de-DE", direction: "ltr",
+      thousands: ".", decimal: ",",
+      justNow: "Gerade eben", minutesAgo: "vor {n} Minuten", hoursAgo: "vor {n} Stunden", daysAgo: "vor {n} Tagen",
+      minutesLater: "in {n} Minuten", hoursLater: "in {n} Stunden", daysLater: "in {n} Tagen"
+    }
+  };
+
+  function normalizeLocale(input) {
+    if (typeof input !== "string") return "";
+    var raw = input.trim().toLowerCase().replace(/_/g, "-");
+    if (!raw) return "";
+    if (raw === "zh" || raw.indexOf("zh-") === 0) return "zh-CN";
+    if (raw === "en" || raw.indexOf("en-") === 0) return "en";
+    if (raw === "ja" || raw.indexOf("ja-") === 0) return "ja";
+    if (raw === "ko" || raw.indexOf("ko-") === 0) return "ko";
+    if (raw === "es" || raw.indexOf("es-") === 0) return "es";
+    if (raw === "de" || raw.indexOf("de-") === 0) return "de";
+    return "";
+  }
+
+  function hasCJK(s) {
+    return /[\u4e00-\u9fff]/.test(s);
+  }
+
+  function escapeRegExp(s) {
+    return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function compilePhraseEntry(sourceZh, template) {
+    var parts = String(sourceZh).split(/\{([A-Za-z0-9_]+)\}/g);
+    var names = [];
+    var pattern = "^";
+    for (var i = 0; i < parts.length; i += 1) {
+      if (i % 2 === 0) {
+        pattern += escapeRegExp(parts[i]);
+      } else {
+        names.push(parts[i]);
+        pattern += "(.+?)";
+      }
+    }
+    pattern += "$";
+    return {
+      source: sourceZh,
+      regex: new RegExp(pattern),
+      names: names,
+      template: String(template)
+    };
+  }
+
+  function compileRuleEntry(pair) {
+    var source = String(pair[0]);
+    var replacement = String(pair[1]);
+    return {
+      source: source,
+      regex: new RegExp(source),
+      replacement: replacement
+    };
+  }
+
+  function makeRecord(code, payload) {
+    var payloadObj = payload && typeof payload === "object" ? payload : {};
+    var baseMeta = LOCALE_META[code] || LOCALE_META.en;
+    var extraMeta = payloadObj.meta && typeof payloadObj.meta === "object" ? payloadObj.meta : {};
+    var mergedMeta = {};
+    var key;
+    for (key in baseMeta) {
+      if (Object.prototype.hasOwnProperty.call(baseMeta, key)) mergedMeta[key] = baseMeta[key];
+    }
+    for (key in extraMeta) {
+      if (Object.prototype.hasOwnProperty.call(extraMeta, key)) mergedMeta[key] = extraMeta[key];
+    }
+    var keys = payloadObj.keys && typeof payloadObj.keys === "object" ? payloadObj.keys : {};
+    var phrases = payloadObj.phrases && typeof payloadObj.phrases === "object" ? payloadObj.phrases : {};
+    var phraseList = [];
+    var phraseKey;
+    for (phraseKey in phrases) {
+      if (Object.prototype.hasOwnProperty.call(phrases, phraseKey)) {
+        phraseList.push(compilePhraseEntry(phraseKey, phrases[phraseKey]));
+      }
+    }
+    var ruleList = [];
+    var rawRules = Array.isArray(payloadObj.rules) ? payloadObj.rules : [];
+    for (var i = 0; i < rawRules.length; i += 1) {
+      if (Array.isArray(rawRules[i]) && rawRules[i].length >= 2) {
+        ruleList.push(compileRuleEntry(rawRules[i]));
+      }
+    }
+    return {
+      meta: mergedMeta,
+      keys: keys,
+      phrases: phrases,
+      rules: rawRules,
+      phraseList: phraseList,
+      ruleList: ruleList
+    };
+  }
+
+  var locales = {
+    "zh-CN": makeRecord("zh-CN", { meta: LOCALE_META["zh-CN"], keys: {}, phrases: {}, rules: [] }),
+    en: makeRecord("en", { meta: LOCALE_META.en, keys: ZH_TO_EN, phrases: {}, rules: ZH_EN_RULES })
+  };
+  var loadingLocaleScripts = {};
+
+  function applyPhraseTemplate(template, names, match) {
+    var map = {};
+    for (var i = 0; i < names.length; i += 1) {
+      map[names[i]] = match[i + 1];
+    }
+    return String(template).replace(/\{([A-Za-z0-9_]+)\}/g, function (whole, name) {
+      return Object.prototype.hasOwnProperty.call(map, name) ? map[name] : whole;
+    });
+  }
+
+  function matchRecord(rec, core) {
+    if (!rec) return null;
+    if (Object.prototype.hasOwnProperty.call(rec.keys, core)) return rec.keys[core];
+    var i;
+    var phraseList = rec.phraseList || [];
+    for (i = 0; i < phraseList.length; i += 1) {
+      var pm = phraseList[i].regex.exec(core);
+      if (pm) return applyPhraseTemplate(phraseList[i].template, phraseList[i].names, pm);
+    }
+    var ruleList = rec.ruleList || [];
+    for (i = 0; i < ruleList.length; i += 1) {
+      if (ruleList[i].regex.test(core)) return core.replace(ruleList[i].regex, ruleList[i].replacement);
+    }
+    return null;
+  }
+
+  function lookupEnglish(core) {
+    if (Object.prototype.hasOwnProperty.call(ZH_TO_EN, core)) return ZH_TO_EN[core];
+    for (var i = 0; i < COMPILED_RULES.length; i += 1) {
+      var pair = COMPILED_RULES[i];
+      if (pair[0].test(core)) return core.replace(pair[0], pair[1]);
+    }
+    return null;
+  }
+
+  function translateCoreFor(core, localeCode) {
+    if (localeCode === "zh-CN" || !core) return core;
+    var rec = locales[localeCode];
+    if (rec) {
+      var hit = matchRecord(rec, core);
+      if (hit !== null && hit !== undefined) return hit;
+    }
+    if (localeCode !== "en" && locales.en) {
+      var enHit = matchRecord(locales.en, core);
+      if (enHit !== null && enHit !== undefined) return enHit;
+    }
+    var eng = lookupEnglish(core);
+    if (eng !== null && eng !== undefined) return eng;
+    return core;
+  }
+
+  function translateText(value, localeCode) {
+    if (typeof value !== "string" || !value) return value;
+    var loc = localeCode ? (normalizeLocale(localeCode) || currentLocale) : currentLocale;
+    if (loc === "zh-CN") return value;
+    if (Object.prototype.hasOwnProperty.call(ZH_TO_EN, value)) {
+      if (loc === "en") return ZH_TO_EN[value];
+      var exactPack = locales[loc] && Object.prototype.hasOwnProperty.call(locales[loc].keys, value)
+        ? locales[loc].keys[value] : null;
+      if (exactPack !== null) return exactPack;
+      return translateCoreFor(value, loc);
+    }
+    var m = /^(\s*)([\s\S]*?)(\s*)$/.exec(value);
+    var lead = m ? m[1] : "";
+    var trail = m ? m[3] : "";
+    var core = m ? m[2] : value;
+    if (!core || !hasCJK(core)) return value;
+    var translated = translateCoreFor(core, loc);
+    return lead + translated + trail;
+  }
+
+  function interpolate(template, params) {
+    var out = String(template);
+    if (params === null || params === undefined) return out;
+    if (Array.isArray(params)) {
+      for (var i = 0; i < params.length; i += 1) {
+        out = out.split("{" + i + "}").join(String(params[i]));
+      }
+      var pos = 0;
+      out = out.replace(/%[sd]/g, function () {
+        var next = pos < params.length ? String(params[pos]) : "";
+        pos += 1;
+        return next;
+      });
+      return out;
+    }
+    if (typeof params === "object") {
+      return out.replace(/\{\{?([A-Za-z0-9_]+)\}?\}/g, function (whole, name) {
+        if (Object.prototype.hasOwnProperty.call(params, name)) return String(params[name]);
+        return whole;
+      });
+    }
+    return out.split("{0}").join(String(params));
+  }
+
+  function t(key, params) {
+    if (typeof key !== "string" || !key) return key;
+    var loc = currentLocale;
+    if (loc === "zh-CN") return interpolate(key, params);
+    var rec = locales[loc];
+    if (rec && Object.prototype.hasOwnProperty.call(rec.phrases, key)) {
+      return interpolate(rec.phrases[key], params);
+    }
+    if (rec && Object.prototype.hasOwnProperty.call(rec.keys, key)) {
+      return interpolate(rec.keys[key], params);
+    }
+    var translated = translateCoreFor(key, loc);
+    return interpolate(translated, params);
+  }
+
+  function getActiveMeta() {
+    var rec = locales[currentLocale];
+    if (rec && rec.meta) return rec.meta;
+    return LOCALE_META[currentLocale] || LOCALE_META.en;
+  }
+
+  function formatNumber(value, options) {
+    var num = Number(value);
+    if (!Number.isFinite(num)) return String(value);
+    var meta = getActiveMeta();
+    var tag = meta.numberLocale || currentLocale;
+    if (typeof Intl !== "undefined" && Intl && typeof Intl.NumberFormat === "function") {
+      try {
+        return new Intl.NumberFormat(tag, options || undefined).format(num);
+      } catch (err) {}
+    }
+    var digits = options && typeof options.minimumFractionDigits === "number" ? options.minimumFractionDigits : 0;
+    var maxDigits = options && typeof options.maximumFractionDigits === "number" ? options.maximumFractionDigits : Math.max(digits, 3);
+    var fixed = num.toFixed(digits);
+    var parts = fixed.split(".");
+    var sign = parts[0].charAt(0) === "-" ? "-" : "";
+    var whole = sign ? parts[0].slice(1) : parts[0];
+    var grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, meta.thousands || ",");
+    if (parts.length > 1) {
+      var frac = parts[1];
+      if (maxDigits < frac.length) frac = frac.slice(0, Math.max(0, maxDigits));
+      if (frac) grouped += (meta.decimal || ".") + frac;
+    }
+    return sign + grouped;
+  }
+
+  function formatRelativeTime(value, unit) {
+    var meta = getActiveMeta();
+    var now = Date.now();
+    var diffSec;
+    if (typeof value === "object" && value && typeof value.getTime === "function") {
+      diffSec = (value.getTime() - now) / 1000;
+    } else if (typeof value === "string" && value) {
+      var parsed = Date.parse(value);
+      diffSec = Number.isNaN(parsed) ? 0 : (parsed - now) / 1000;
+    } else {
+      var num = Number(value);
+      if (!Number.isFinite(num)) return String(value);
+      var u = String(unit || "second").toLowerCase();
+      if (u === "ms" || u === "millisecond" || u === "milliseconds") diffSec = num / 1000;
+      else if (u === "min" || u === "minute" || u === "minutes") diffSec = num * 60;
+      else if (u === "h" || u === "hour" || u === "hours") diffSec = num * 3600;
+      else if (u === "d" || u === "day" || u === "days") diffSec = num * 86400;
+      else if (num > 1e11) diffSec = (num - now) / 1000;
+      else diffSec = num;
+    }
+    var abs = Math.abs(diffSec);
+    var future = diffSec > 0;
+    if (abs < 60) return meta.justNow || "Just now";
+    var mins = Math.round(abs / 60);
+    if (mins < 60) return interpolate(future ? meta.minutesLater : meta.minutesAgo, { n: mins });
+    var hours = Math.round(mins / 60);
+    if (hours < 24) return interpolate(future ? meta.hoursLater : meta.hoursAgo, { n: hours });
+    var days = Math.round(hours / 24);
+    return interpolate(future ? meta.daysLater : meta.daysAgo, { n: days });
+  }
+
+  function getSupportedLocales() {
+    return LOCALE_CODES.slice();
+  }
+
+  var started = false;
+  var currentLocale = "zh-CN";
   var SKIP_TAGS = {
     SCRIPT: true,
     STYLE: true,
@@ -883,8 +1341,6 @@
   var ATTRS = ["placeholder", "title", "aria-label"];
   var textCache = (typeof WeakMap === "function") ? new WeakMap() : null;
   var attrCache = (typeof WeakMap === "function") ? new WeakMap() : null;
-
-  var currentLocale = "zh";
   var origDocTitle = null;
   var appliedDocTitle = null;
   var observer = null;
@@ -892,7 +1348,6 @@
   var pendingNodes = new Set();
   var pendingAttrNodes = new Set();
   var flushScheduled = false;
-  var started = false;
 
   function readStorage(key) {
     try {
@@ -911,39 +1366,17 @@
     var search = (window.location && typeof window.location.search === "string") ? window.location.search : "";
     var m = /[?&]lang=([^&#]+)/.exec(search);
     if (m) {
-      var q = m[1].replace(/\+/g, " ").toLowerCase();
-      if (q === "en") return "en";
-      if (q === "zh") return "zh";
+      var q = "";
+      try { q = decodeURIComponent(m[1].replace(/\+/g, " ")); } catch (err) { q = m[1]; }
+      var fromQuery = normalizeLocale(q);
+      if (fromQuery) return fromQuery;
     }
-    var saved = readStorage(STORAGE_KEY);
-    if (saved === "en" || saved === "zh") return saved;
+    var saved = normalizeLocale(readStorage(STORAGE_KEY) || "");
+    if (saved) return saved;
     var nav = (typeof navigator !== "undefined" && (navigator.language || navigator.userLanguage)) || "";
-    if (/^en/i.test(nav)) return "en";
-    return "zh";
-  }
-
-  function hasCJK(s) {
-    return /[一-鿿]/.test(s);
-  }
-
-  function translateText(value) {
-    if (typeof value !== "string" || !value) return value;
-    if (Object.prototype.hasOwnProperty.call(ZH_TO_EN, value)) return ZH_TO_EN[value];
-    var m = /^(\s*)([\s\S]*?)(\s*)$/.exec(value);
-    var lead = m ? m[1] : "";
-    var trail = m ? m[3] : "";
-    var core = m ? m[2] : value;
-    if (!core || !hasCJK(core)) return value;
-    if (Object.prototype.hasOwnProperty.call(ZH_TO_EN, core)) {
-      return lead + ZH_TO_EN[core] + trail;
-    }
-    for (var i = 0; i < COMPILED_RULES.length; i++) {
-      var pair = COMPILED_RULES[i];
-      if (pair[0].test(core)) {
-        return lead + core.replace(pair[0], pair[1]) + trail;
-      }
-    }
-    return value;
+    var fromNav = normalizeLocale(nav);
+    if (fromNav && /^(zh|ja|ko|es|de|en)/i.test(String(nav))) return fromNav;
+    return "zh-CN";
   }
 
   function getAttr(el, name) {
@@ -979,12 +1412,12 @@
     var id = el.id || getAttr(el, "id") || "";
     if (id && SKIP_IDS[id]) return true;
     if (el.classList && typeof el.classList.contains === "function") {
-      for (var i = 0; i < SKIP_CLASSES.length; i++) {
+      for (var i = 0; i < SKIP_CLASSES.length; i += 1) {
         if (el.classList.contains(SKIP_CLASSES[i])) return true;
       }
     } else {
       var cls = typeof el.className === "string" ? (" " + el.className + " ") : "";
-      for (var j = 0; j < SKIP_CLASSES.length; j++) {
+      for (var j = 0; j < SKIP_CLASSES.length; j += 1) {
         if (cls.indexOf(" " + SKIP_CLASSES[j] + " ") !== -1) return true;
       }
     }
@@ -1010,60 +1443,57 @@
     } else if (cur !== rec.applied) {
       rec.orig = cur;
     }
-    if (currentLocale === "en") {
-      var next = translateText(rec.orig);
-      if (next !== cur) node.nodeValue = next;
-      rec.applied = next;
-    } else {
-      if (textCache) {
-        if (cur === rec.applied || cur === translateText(rec.orig)) node.nodeValue = rec.orig;
-        textCache.delete(node);
-      } else if (hasCJK(cur) === false) {
-        node.nodeValue = rec.orig;
-      }
+    if (currentLocale === "zh-CN") {
+      if (cur !== rec.orig) node.nodeValue = rec.orig;
+      rec.applied = rec.orig;
+      return;
     }
+    var next = translateText(rec.orig);
+    if (next !== cur) node.nodeValue = next;
+    rec.applied = next;
   }
 
   function syncElementAttrs(el) {
-    if (currentLocale === "en") {
-      var store = attrCache ? attrCache.get(el) : null;
-      if (!store) {
-        store = {};
-        if (attrCache) attrCache.set(el, store);
-      }
-      for (var i = 0; i < ATTRS.length; i++) {
-        var attr = ATTRS[i];
-        var cacheName = "data-i18n-orig-" + attr;
-        var val = getAttr(el, attr);
-        var orig = getAttr(el, cacheName);
-        if (val === null) {
-          if (orig !== null) removeAttr(el, cacheName);
-          delete store[attr];
-          continue;
-        }
-        if (orig === null || (store[attr] !== undefined && val !== store[attr] && val !== translateText(orig))) {
-          orig = val;
-          setAttr(el, cacheName, orig);
-        }
-        var translated = translateText(orig);
-        if (val !== translated) setAttr(el, attr, translated);
-        store[attr] = translated;
-      }
-    } else {
-      for (var j = 0; j < ATTRS.length; j++) {
+    if (currentLocale === "zh-CN") {
+      var storeZh = attrCache ? attrCache.get(el) : null;
+      for (var j = 0; j < ATTRS.length; j += 1) {
         var a = ATTRS[j];
         var cn = "data-i18n-orig-" + a;
         var saved = getAttr(el, cn);
         if (saved !== null) {
-          var cur = getAttr(el, a);
-          var lastApplied = (attrCache && attrCache.get(el)) ? attrCache.get(el)[a] : undefined;
-          if (lastApplied === undefined || cur === lastApplied || cur === translateText(saved)) {
+          var curVal = getAttr(el, a);
+          var lastApplied = storeZh ? storeZh[a] : undefined;
+          if (lastApplied === undefined || curVal === lastApplied || curVal === saved) {
             setAttr(el, a, saved);
           }
           removeAttr(el, cn);
         }
       }
       if (attrCache) attrCache.delete(el);
+      return;
+    }
+    var store = attrCache ? attrCache.get(el) : null;
+    if (!store) {
+      store = {};
+      if (attrCache) attrCache.set(el, store);
+    }
+    for (var i = 0; i < ATTRS.length; i += 1) {
+      var attr = ATTRS[i];
+      var cacheName = "data-i18n-orig-" + attr;
+      var val = getAttr(el, attr);
+      var orig = getAttr(el, cacheName);
+      if (val === null) {
+        if (orig !== null) removeAttr(el, cacheName);
+        delete store[attr];
+        continue;
+      }
+      if (orig === null || (store[attr] !== undefined && val !== store[attr] && val !== translateText(orig))) {
+        orig = val;
+        setAttr(el, cacheName, orig);
+      }
+      var translated = translateText(orig);
+      if (val !== translated) setAttr(el, attr, translated);
+      store[attr] = translated;
     }
   }
 
@@ -1076,17 +1506,14 @@
     } else if (cur !== appliedDocTitle) {
       origDocTitle = cur;
     }
-    if (currentLocale === "en") {
-      var next = translateText(origDocTitle);
-      if (next !== cur) document.title = next;
-      appliedDocTitle = next;
-    } else {
-      if (cur === appliedDocTitle || cur === translateText(origDocTitle)) {
-        if (cur !== origDocTitle) document.title = origDocTitle;
-      }
-      origDocTitle = null;
-      appliedDocTitle = null;
+    if (currentLocale === "zh-CN") {
+      if (cur !== origDocTitle) document.title = origDocTitle;
+      appliedDocTitle = origDocTitle;
+      return;
     }
+    var next = translateText(origDocTitle);
+    if (next !== cur) document.title = next;
+    appliedDocTitle = next;
   }
 
   function walk(node) {
@@ -1107,12 +1534,13 @@
     var children = node.childNodes;
     if (!children) return;
     var list = Array.prototype.slice.call(children);
-    for (var i = 0; i < list.length; i++) walk(list[i]);
+    for (var i = 0; i < list.length; i += 1) walk(list[i]);
   }
 
   function syncLocaleChrome() {
+    var meta = getActiveMeta();
     if (document.documentElement) {
-      document.documentElement.lang = currentLocale === "en" ? "en" : "zh-CN";
+      document.documentElement.lang = meta.htmlLang || currentLocale;
     }
     if (document.body) {
       if (document.body.dataset) document.body.dataset.locale = currentLocale;
@@ -1120,19 +1548,38 @@
     }
     if (typeof document.querySelectorAll === "function") {
       var btns = document.querySelectorAll("#v5-locale-seg [data-set-locale]");
-      for (var i = 0; i < btns.length; i++) {
+      for (var i = 0; i < btns.length; i += 1) {
         var btn = btns[i];
-        var active = getAttr(btn, "data-set-locale") === currentLocale;
+        var wanted = normalizeLocale(getAttr(btn, "data-set-locale"));
+        var active = wanted === currentLocale;
         if (btn.classList && typeof btn.classList.toggle === "function") {
           btn.classList.toggle("is-active", active);
         }
         setAttr(btn, "aria-pressed", active ? "true" : "false");
       }
     }
+    var select = null;
+    if (typeof document.getElementById === "function") {
+      select = document.getElementById("v5-locale-select");
+    }
+    if (select) {
+      var opts = select.options || (typeof select.querySelectorAll === "function" ? select.querySelectorAll("option") : []);
+      var matched = false;
+      for (var j = 0; j < opts.length; j += 1) {
+        var opt = opts[j];
+        if (opt && opt.value === currentLocale) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched && select.value !== currentLocale) {
+        select.value = currentLocale;
+      }
+    }
   }
 
   function startObserver() {
-    if (!observer || observerActive || currentLocale !== "en" || !document.body) return;
+    if (!observer || observerActive || currentLocale === "zh-CN" || !document.body) return;
     observer.observe(document.body, {
       childList: true,
       subtree: true,
@@ -1153,7 +1600,8 @@
   function applyDom(root) {
     stopObserver();
     try {
-      var target = root || document;
+      var target = root || (typeof document !== "undefined" ? document : null);
+      if (!target) return;
       if (target === document) {
         if (document.body) walk(document.body);
         if (document.documentElement && document.documentElement !== document.body) {
@@ -1165,7 +1613,7 @@
       }
       syncLocaleChrome();
     } finally {
-      if (currentLocale === "en") startObserver();
+      if (currentLocale !== "zh-CN") startObserver();
     }
   }
 
@@ -1175,7 +1623,7 @@
     var attrBatch = pendingAttrNodes;
     pendingNodes = new Set();
     pendingAttrNodes = new Set();
-    if (currentLocale !== "en" || (!nodeBatch.size && !attrBatch.size)) return;
+    if (currentLocale === "zh-CN" || (!nodeBatch.size && !attrBatch.size)) return;
     stopObserver();
     try {
       nodeBatch.forEach(function (n) {
@@ -1188,7 +1636,7 @@
         syncElementAttrs(el);
       });
     } finally {
-      if (currentLocale === "en") startObserver();
+      if (currentLocale !== "zh-CN") startObserver();
     }
   }
 
@@ -1211,8 +1659,8 @@
   }
 
   function onMutations(mutations) {
-    if (currentLocale !== "en") return;
-    for (var i = 0; i < mutations.length; i++) {
+    if (currentLocale === "zh-CN") return;
+    for (var i = 0; i < mutations.length; i += 1) {
       var m = mutations[i];
       if (m.type === "attributes") {
         if (m.target && m.target.nodeType === 1 && !isSkippedElement(m.target) && !hasSkippedAncestor(m.target)) {
@@ -1222,7 +1670,7 @@
         if (m.target && !hasSkippedAncestor(m.target)) scheduleFlush(m.target);
       } else if (m.type === "childList" && m.addedNodes) {
         if (m.target && (isSkippedElement(m.target) || hasSkippedAncestor(m.target))) continue;
-        for (var j = 0; j < m.addedNodes.length; j++) {
+        for (var j = 0; j < m.addedNodes.length; j += 1) {
           var added = m.addedNodes[j];
           if (added && !hasSkippedAncestor(added)) scheduleFlush(added);
         }
@@ -1234,8 +1682,7 @@
     var cur = node;
     while (cur && cur.nodeType !== 9) {
       if (cur.nodeType === 1 && getAttr(cur, "data-set-locale") !== null) {
-        var seg = getAttr(cur, "data-set-locale");
-        if (seg === "en" || seg === "zh") return cur;
+        if (normalizeLocale(getAttr(cur, "data-set-locale"))) return cur;
       }
       cur = cur.parentNode;
     }
@@ -1247,14 +1694,57 @@
     if (btn) setLocale(getAttr(btn, "data-set-locale"));
   }
 
+  function onLocaleSelectChange(e) {
+    var target = e && e.target ? e.target : null;
+    if (target && typeof target.value === "string") setLocale(target.value);
+  }
+
+  function loadLocaleScript(code) {
+    if (loadingLocaleScripts[code]) return;
+    if (typeof document === "undefined" || !document || typeof document.createElement !== "function") return;
+    loadingLocaleScripts[code] = true;
+    var script = document.createElement("script");
+    script.src = LOCALE_SCRIPTS[code] || ("locales/" + code + ".js");
+    script.async = true;
+    var onDone = function () {
+      if (started && currentLocale === code && typeof document !== "undefined" && document.body) {
+        applyDom(document);
+      }
+    };
+    if (typeof script.addEventListener === "function") {
+      script.addEventListener("load", onDone, { once: true });
+      script.addEventListener("error", function () { loadingLocaleScripts[code] = false; }, { once: true });
+    }
+    var mount = document.head || document.documentElement || document.body;
+    if (mount && typeof mount.appendChild === "function") mount.appendChild(script);
+  }
+
+  function ensureLocale(code) {
+    if (code === "zh-CN" || code === "en") return;
+    if (!locales[code]) loadLocaleScript(code);
+  }
+
+  function registerLocale(code, payload) {
+    var norm = normalizeLocale(code);
+    if (!norm || !payload || typeof payload !== "object") return false;
+    locales[norm] = makeRecord(norm, payload);
+    if (started && norm === currentLocale && typeof document !== "undefined" && document.body) {
+      applyDom(document);
+    }
+    return true;
+  }
+
   function getLocale() {
     return currentLocale;
   }
 
   function setLocale(next) {
-    currentLocale = next === "en" ? "en" : "zh";
+    var norm = normalizeLocale(next);
+    if (!norm) norm = "zh-CN";
+    currentLocale = norm;
     writeStorage(STORAGE_KEY, currentLocale);
-    applyDom(document);
+    if (typeof document !== "undefined") applyDom(document);
+    ensureLocale(currentLocale);
     if (typeof window.dispatchEvent === "function" && typeof Event === "function") {
       try {
         window.dispatchEvent(new Event("resize"));
@@ -1273,17 +1763,32 @@
     if (typeof document.addEventListener === "function") {
       document.addEventListener("click", onDocumentClick, false);
     }
+    var select = typeof document.getElementById === "function" ? document.getElementById("v5-locale-select") : null;
+    if (select && typeof select.addEventListener === "function" && !select.__teamupI18nBound) {
+      try {
+        Object.defineProperty(select, "__teamupI18nBound", { value: true, configurable: true });
+      } catch (err) {
+        select.__teamupI18nBound = true;
+      }
+      select.addEventListener("change", onLocaleSelectChange, false);
+    }
+    ensureLocale(currentLocale);
   }
 
   window.TeamUpI18n = {
     getLocale: getLocale,
     setLocale: setLocale,
+    getSupportedLocales: getSupportedLocales,
+    registerLocale: registerLocale,
+    t: t,
+    formatNumber: formatNumber,
+    formatRelativeTime: formatRelativeTime,
     translateText: translateText,
     applyDom: applyDom,
     ZH_TO_EN: ZH_TO_EN
   };
 
-  if (document.readyState === "loading" && typeof document.addEventListener === "function") {
+  if (typeof document !== "undefined" && document.readyState === "loading" && typeof document.addEventListener === "function") {
     document.addEventListener("DOMContentLoaded", start, { once: true });
   } else {
     start();

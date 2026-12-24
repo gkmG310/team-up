@@ -988,9 +988,10 @@
       });
       const data = await response.json().catch(() => null);
       const unavailable = response.status === 404 || response.status === 501;
-      return { ok: response.ok, status: response.status, unavailable, networkError: false, data };
-    } catch (_) {
-      return { ok: false, status: 0, unavailable: true, networkError: true, data: null };
+      return { ok: response.ok, status: response.status, unavailable, timedOut: false, networkError: false, data };
+    } catch (err) {
+      const timedOut = Boolean(err && (err.name === "TimeoutError" || err.name === "AbortError"));
+      return { ok: false, status: 0, unavailable: !timedOut, timedOut, networkError: true, data: null };
     }
   }
 
@@ -6196,11 +6197,19 @@
     }
     composerModelPopover.hidden = !open;
     composerModelBtn.setAttribute("aria-expanded", String(open));
+    syncComposerModelPopoverPane();
     if (open) {
       if (!modelsCatalog) void loadModelsCatalog();
       renderComposerModelPopover();
       fitComposerModelPopover();
     }
+  }
+
+  function syncComposerModelPopoverPane() {
+    const pane = composerModelWrap?.closest?.(".todos-chat-pane");
+    if (!pane) return null;
+    pane.classList.toggle("has-open-popover", Boolean(composerModelPopover && !composerModelPopover.hidden));
+    return pane;
   }
 
   function fitComposerModelPopover() {
@@ -6214,6 +6223,7 @@
     if (composerModelPopover.getBoundingClientRect().right > window.innerWidth - 12) {
       composerModelPopover.classList.add("is-align-right");
     }
+    syncComposerModelPopoverPane();
   }
   window.addEventListener("resize", fitComposerModelPopover);
 
@@ -7002,6 +7012,7 @@
       if (v5Layer2Open) { event.preventDefault(); closeV5Layer2(); return; }
       if (projectModal && !projectModal.hidden) { event.preventDefault(); closeProjectModal(); return; }
       if (approvalModal && !approvalModal.hidden) { event.preventDefault(); closeApprovalModal({ userDismissed: true }); return; }
+      if (chatBriefPanel && !chatBriefPanel.hidden && closeTaskBriefPanel()) { event.preventDefault(); return; }
       if (activeDrawer) { event.preventDefault(); setDrawer(""); return; }
       if (shell.classList.contains("is-mobile-sidebar-open")) { event.preventDefault(); setMobileSidebarOpen(false, { moveFocus: true }); }
     }
@@ -7390,7 +7401,7 @@
     const rawHours = Number(analyticsWindowSelect?.value || 168);
     const windowHours = Math.max(1, Math.min(2160, Number.isFinite(rawHours) ? rawHours : 168));
     try {
-      const res = await apiJson(`/api/telemetry/summary?window_hours=${windowHours}`);
+      const res = await apiJson(`/api/telemetry/summary?window_hours=${windowHours}`, { timeoutMs: 20000 });
       if (meterSeq !== cacheMeterSeq) return;
       if (res.ok && res.data?.summary) {
         updateStageCacheMeter(res.data.summary.cacheLedger || null);
@@ -9286,6 +9297,16 @@
     addRow("待拍板", [...(brief?.pendingDecisions || []), ...(brief?.blocked || [])], "当前无待拍板或受阻事项");
     addRow("下一步", brief?.nextSteps, "按当前计划继续推进");
     chatBriefPanel.append(grid);
+  }
+
+  function closeTaskBriefPanel({ restoreFocus = true } = {}) {
+    if (!chatBriefPanel || chatBriefPanel.hidden) return false;
+    const task = findActiveTask();
+    if (!task) return false;
+    briefOpenByTask.delete(task.id);
+    renderTaskBriefPanel(task);
+    if (restoreFocus) chatBriefBtn?.focus();
+    return true;
   }
 
   chatBriefBtn?.addEventListener("click", () => {
@@ -14716,7 +14737,7 @@
     if (analyticsRefreshBtn) analyticsRefreshBtn.disabled = true;
     let res;
     try {
-      res = await apiJson(`/api/telemetry/summary?window_hours=${windowHours}`);
+      res = await apiJson(`/api/telemetry/summary?window_hours=${windowHours}`, { timeoutMs: 20000 });
     } finally {
       if (seq === analyticsRequestSeq && analyticsRefreshBtn) analyticsRefreshBtn.disabled = false;
     }
@@ -14743,6 +14764,10 @@
       if (meterSeq === cacheMeterSeq) {
         updateStageCacheMeter(latestAnalyticsSummary?.cacheLedger || null);
       }
+      return;
+    }
+    if (res.timedOut) {
+      if (analyticsStatusMsg) analyticsStatusMsg.textContent = "统计汇总超时，请点击刷新重试。";
       return;
     }
     if (res.unavailable) {
