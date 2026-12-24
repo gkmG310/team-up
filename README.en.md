@@ -5,17 +5,18 @@
 **Turn Web, Desktop, and all your local AI CLIs into one parallel, verifiable, and observable engineering team**
 
 [![Version](https://img.shields.io/badge/version-v0.9.2-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.en.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
 [![License](https://img.shields.io/badge/License-MITNC--1.0-ef4444?style=flat-square)](LICENSE)
 
-[简体中文](README.md) · **English**
+[简体中文](README.md) · **English** · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Deutsch](README.de.md)
 
 <br />
 
 <img src="docs/assets/en/workbench-home.png" alt="Team Up Apple Stack-Glass Workbench Home" width="96%" />
 
-*Apple Stack-Glass Layered Workbench (EN/ZH Auto i18n) · Turbo Autonomous Mode · 11-Agent Matrix · Live Per-Call Cache Hit Ring*
+*Apple Stack-Glass Layered Workbench · Built-in 6-Language UI (`zh-CN / en / ja / ko / es / de`) · 100% Rust Tauri v2 Desktop · 11-Agent Matrix · Live Per-Call Cache Hit Ring*
 
 </div>
 
@@ -67,7 +68,7 @@
 <img src="docs/assets/en/workbench-layer2.png" alt="Team Up Layered Glass Drawer and Project Archiving" width="96%" />
 </div>
 
-*Soft-receded workspace backdrop · 5-tab frosted drawer · one-click project folder archive & restore · LAN/Tailscale mobile PWA (ETag 304 instant reload) & human-readable Feishu task cards*
+*Soft-receded workspace backdrop · 5-tab frosted drawer · built-in 6-language switcher (`简体中文 / English / 日本語 / 한국어 / Español / Deutsch`) · one-click project folder archive & restore · LAN/Tailscale mobile PWA (ETag 304 instant reload) & human-readable Feishu task cards*
 
 ---
 
@@ -101,9 +102,11 @@ teamup task accept --task TASK-XXXXXXXX
 
 ---
 
-## 10-Second Quick Start (One-Liner / `uvx`)
+## 10-Second Quick Start (Desktop Installer / One-Liner / `uvx`)
 
-> Requires only **Python 3.11+** (pure standard library, zero `pip install` runtime dependencies) + **Git 2.30+** + at least 1 signed-in host (CLI / Kimi Work / Gemini Web).
+> **Desktop App (Out of the Box)**: Download the native Windows / macOS / Linux installer from [GitHub Releases](https://github.com/tiboman310/team-up/releases/latest) (100% Rust Tauri v2 shell with dual-track engine: reuses system Python 3.11+ automatically or falls back to the bundled standalone engine).
+>
+> **CLI / Web Workbench**: Requires only **Python 3.11+** (pure standard library, zero `pip install` runtime dependencies) + **Git 2.30+** + at least 1 signed-in host (CLI / Kimi Work / Gemini Web).
 
 ```bash
 # Option A: One-line install & start

@@ -5,17 +5,18 @@
 **把网页端、桌面端与本机全部 AI CLI，编排成一支并行、可验证、可观测的本地工程团队**
 
 [![Version](https://img.shields.io/badge/version-v0.9.2-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.en.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
 [![License](https://img.shields.io/badge/License-MITNC--1.0-ef4444?style=flat-square)](LICENSE)
 
-**简体中文** · [English](README.en.md)
+**简体中文** · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Deutsch](README.de.md)
 
 <br />
 
 <img src="docs/assets/workbench-home.png" alt="Team Up Apple Stack-Glass 工作台首页" width="96%" />
 
-*Apple Stack-Glass 分层工作台 · 默认尽量自动（Turbo） · 11 端协同 · 实时逐调用缓存命中率环*
+*Apple Stack-Glass 分层工作台 · 原生内置 6 语种切换（中 / 英 / 日 / 韩 / 西 / 德） · 100% Rust Tauri v2 桌面端 · 11 端协同 · 实时逐调用缓存命中率环*
 
 </div>
 
@@ -67,7 +68,7 @@
 <img src="docs/assets/workbench-layer2.png" alt="Team Up Apple Stack-Glass 二级抽屉与项目归档管理" width="96%" />
 </div>
 
-*背景双栏柔焦退让、五标签玻璃抽屉收束低频管理 · 支持项目文件夹一键归档与恢复、局域网/Tailscale 手机扫码（ETag 304 秒开）与飞书人话任务卡*
+*背景双栏柔焦退让、五标签玻璃抽屉收束低频管理 · 内置 6 语种实时切换（简体中文 / English / 日本語 / 한국어 / Español / Deutsch）、项目文件夹一键归档与恢复、局域网/Tailscale 手机扫码（ETag 304 秒开）与飞书人话任务卡*
 
 ---
 
@@ -101,9 +102,11 @@ teamup task accept --task TASK-XXXXXXXX
 
 ---
 
-## 10 秒上手（一行安装 / `uvx`）
+## 10 秒上手（桌面安装包 / 一行安装 / `uvx`）
 
-> 仅需 **Python 3.11+**（纯标准库，零 `pip install` 第三方依赖）+ **Git 2.30+** + 至少 1 个已登录端（CLI / Kimi Work / Gemini Web）。
+> **桌面端开箱即用**：在 [GitHub Releases](https://github.com/tiboman310/team-up/releases/latest) 直接下载 Windows / macOS / Linux 原生安装包（Tauri v2 双轨引擎：自动复用本机 Python 3.11+ 或零配置启用内置引擎）。
+>
+> **命令行运行**：仅需 **Python 3.11+**（纯标准库，零 `pip install` 第三方依赖）+ **Git 2.30+** + 至少 1 个已登录端（CLI / Kimi Work / Gemini Web）。
 
 ```bash
 # 方式 A：单行安装并启动

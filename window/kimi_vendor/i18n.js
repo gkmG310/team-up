@@ -917,6 +917,10 @@
     "服务端未配置配对 PIN。": "Pairing PIN is not configured on the server.",
     "配对 PIN 错误，请重试。": "Incorrect pairing PIN; please retry.",
     "网络异常，请重试。": "Network error; please retry.",
+    "去确认": "Confirm",
+    "旧": "Old",
+    "新": "New",
+    "变更": "Change",
   };
 
   var ZH_EN_PHRASES = {
@@ -1618,6 +1622,11 @@
     var ce = getAttr(el, "contenteditable");
     if (ce !== null && String(ce).toLowerCase() !== "false") return true;
     if (el.isContentEditable) return true;
+    if (typeof el.hasAttribute === "function") {
+      if (el.hasAttribute("data-i18n-system")) return false;
+    } else if (getAttr(el, "data-i18n-system") !== null) {
+      return false;
+    }
     if (isBuiltInSentinelText(el)) return false;
     var id = el.id || getAttr(el, "id") || "";
     if (id && SKIP_IDS[id]) return true;
@@ -1827,6 +1836,10 @@
     }
   }
 
+  function canSyncAttrsOnly(el) {
+    return Boolean(el && el.nodeType === 1 && (el.tagName || el.nodeName || "").toUpperCase() === "TEXTAREA");
+  }
+
   function flushPending() {
     flushScheduled = false;
     var nodeBatch = pendingNodes;
@@ -1838,11 +1851,11 @@
     try {
       nodeBatch.forEach(function (n) {
         if (!n || hasSkippedAncestor(n)) return;
-        if (n.nodeType === 1 && !isSkippedElement(n)) walk(n);
+        if (n.nodeType === 1 && (!isSkippedElement(n) || canSyncAttrsOnly(n))) walk(n);
         else if (n.nodeType === 3) syncTextNode(n);
       });
       attrBatch.forEach(function (el) {
-        if (!el || el.nodeType !== 1 || isSkippedElement(el) || hasSkippedAncestor(el)) return;
+        if (!el || el.nodeType !== 1 || (isSkippedElement(el) && !canSyncAttrsOnly(el)) || hasSkippedAncestor(el)) return;
         syncElementAttrs(el);
       });
     } finally {
@@ -1873,7 +1886,7 @@
     for (var i = 0; i < mutations.length; i += 1) {
       var m = mutations[i];
       if (m.type === "attributes") {
-        if (m.target && m.target.nodeType === 1 && !isSkippedElement(m.target) && !hasSkippedAncestor(m.target)) {
+        if (m.target && m.target.nodeType === 1 && (!isSkippedElement(m.target) || canSyncAttrsOnly(m.target)) && !hasSkippedAncestor(m.target)) {
           scheduleAttrFlush(m.target);
         }
       } else if (m.type === "characterData") {

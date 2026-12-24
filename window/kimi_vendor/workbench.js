@@ -1856,6 +1856,7 @@
         tone: taskClosedWithoutAcceptance ? "blocked" : (pool?.terminal ? (green > 0 ? "returned" : "blocked") : "executing"),
         badgeText: `主控统筹 · ${green}/${total} 绿灯`,
         summaryText: leadSummary,
+        isSystemSummary: true,
         liveProgress: null,
         timeText: formatShortTime(snapshot.snapshotAt),
         canDiff: false,
@@ -9591,7 +9592,9 @@
         body.append(thought);
 
         if (nextEv) {
-          body.append(node("p", `我把「${nextEv.draft.title}」拆给下面几位成员同步推进：`, "chat-text"));
+          const splitIntro = node("p", `我把「${nextEv.draft.title}」拆给下面几位成员同步推进：`, "chat-text");
+          splitIntro.setAttribute("data-i18n-system", "1");
+          body.append(splitIntro);
           body.append(renderPlanList(task, nextEv));
           if (nextEv.state === "strict-wait") {
             const actWrap = node("div", "", "chat-msg-actions");
@@ -9610,7 +9613,9 @@
         const body = node("div", "", "chat-msg-body");
         const head = node("div", "", "chat-msg-head");
         head.append(node("strong", "主控"));
-        body.append(head, node("p", `我把「${ev.draft.title}」拆给下面几位成员同步推进：`, "chat-text"));
+        const routeIntro = node("p", `我把「${ev.draft.title}」拆给下面几位成员同步推进：`, "chat-text");
+        routeIntro.setAttribute("data-i18n-system", "1");
+        body.append(head, routeIntro);
         body.append(renderPlanList(task, ev));
         li.append(body);
         history.append(li);
@@ -9622,7 +9627,9 @@
         const head = node("div", "", "chat-msg-head");
         const metaParts = [originLabel, ev.badgeText, ev.timeText].filter(Boolean).join(" · ");
         head.append(node("strong", ev.roleName), node("span", metaParts, "chat-msg-meta"));
-        body.append(head, node("p", ev.summaryText, "chat-text"));
+        const summaryEl = node("p", ev.summaryText, "chat-text");
+        if (ev.isSystemSummary) summaryEl.setAttribute("data-i18n-system", "1");
+        body.append(head, summaryEl);
         const liveLine = formatLiveProgressLine(ev.liveProgress);
         if (liveLine) {
           const livePhase = String(ev.liveProgress?.phase || "").trim().toLowerCase();
@@ -10213,7 +10220,9 @@
     if (synthetic) card.dataset.synthetic = "true";
 
     const diagnosis = blockReasonText(reasonCode);
-    card.append(node("h4", diagnosis || cardTitle, diagnosis ? "chat-text" : "kanban-card-title"));
+    const titleEl = node("h4", diagnosis || cardTitle, diagnosis ? "chat-text" : "kanban-card-title");
+    if (synthetic || diagnosis) titleEl.setAttribute("data-i18n-system", "1");
+    card.append(titleEl);
 
     if (chips?.length) {
       const chipRow = node("div", "", "kanban-card-chips");
