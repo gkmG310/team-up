@@ -116,9 +116,9 @@ class TestFeishuRichCards(unittest.TestCase):
         self.assertEqual(only_ref["header"]["title"]["content"], "[任务失败] TASK-7")
 
         proj_only = build_event_card({
-            "kind": "task_accepted", "taskRef": "TASK-8", "projectName": "SampleApp",
+            "kind": "task_accepted", "taskRef": "TASK-8", "projectName": "Sample App",
         })
-        self.assertEqual(proj_only["header"]["title"]["content"], "[已完成] SampleApp")
+        self.assertEqual(proj_only["header"]["title"]["content"], "[已完成] Sample App")
 
     def test_raw_enum_conclusions_replaced_with_human_text(self) -> None:
         expected = {
@@ -216,7 +216,7 @@ class TestFeishuRichCards(unittest.TestCase):
             "taskRef": "TASK-AP1",
             "status": "pending_approval",
             "requestId": "req-ap-1",
-            "projectName": "SampleApp",
+            "projectName": "Sample App",
             "title": "上线前审批",
         })
         self.assertTrue(res["sent"])

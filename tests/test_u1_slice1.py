@@ -1475,7 +1475,7 @@ const win = {
   fetch: async (url) => {
     const u = String(url);
     if (u.includes("/api/telemetry/summary")) return { ok: true, status: 200, json: async () => ({ ok: true, summary: summaryPayload }) };
-    if (u.includes("/api/projects")) return { ok: true, status: 200, json: async () => ({ ok: true, projects: [{ project_id: "default", name: "SampleApp", workspace_path: "/ws" }], taskStates: {} }) };
+    if (u.includes("/api/projects")) return { ok: true, status: 200, json: async () => ({ ok: true, projects: [{ project_id: "default", name: "Sample App", workspace_path: "/ws" }], taskStates: {} }) };
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
   },
 };
@@ -1817,7 +1817,7 @@ const win = {
       };
     }
     if (u.includes("/api/projects")) {
-      return { ok: true, status: 200, json: async () => ({ ok: true, projects: [{ id: "default", project_id: "default", name: "SampleApp", workspace_path: "/ws" }], taskStates: {} }) };
+      return { ok: true, status: 200, json: async () => ({ ok: true, projects: [{ id: "default", project_id: "default", name: "Sample App", workspace_path: "/ws" }], taskStates: {} }) };
     }
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
   },
@@ -1951,7 +1951,7 @@ async function flush(n = 8) {
     },
     fetch: async (url) => {
       const u = String(url);
-      if (u.includes("/api/projects")) return { ok: true, status: 200, json: async () => ({ ok: true, projects: [{ id: "default", name: "SampleApp", workspace_path: "/ws" }], taskStates: {} }) };
+      if (u.includes("/api/projects")) return { ok: true, status: 200, json: async () => ({ ok: true, projects: [{ id: "default", name: "Sample App", workspace_path: "/ws" }], taskStates: {} }) };
       if (u.includes("/conclusions")) return { ok: true, status: 200, json: async () => ({ ok: true, artifactType: "controlled_op", decisions: [], conclusions: [] }) };
       return { ok: true, status: 200, json: async () => ({ ok: true }) };
     },
@@ -2159,7 +2159,7 @@ const win = {
   EventSource: FakeES,
   fetch: async (url) => {
     const u = String(url);
-    if (u.includes("/api/projects")) return { ok: true, status: 200, json: async () => ({ ok: true, projects: [{ id: "default", name: "SampleApp", workspace_path: "/ws" }], taskStates: {} }) };
+    if (u.includes("/api/projects")) return { ok: true, status: 200, json: async () => ({ ok: true, projects: [{ id: "default", name: "Sample App", workspace_path: "/ws" }], taskStates: {} }) };
     if (u.includes("/api/tasks/TASK-CCC33333/conclusions")) {
       return { ok: true, status: 200, json: async () => ({ ok: true, issueVersion: 1, artifactType: "code", decisions: [], conclusions: conclusionsPayload }) };
     }
@@ -2292,7 +2292,7 @@ async function triggerPoll() {
     setTimeout: (fn, ms) => { if (ms <= 300) setImmediate(fn); return 1; },
     fetch: async (url) => {
       const u = String(url);
-      if (u.includes("/api/projects")) return { ok: true, status: 200, json: async () => ({ ok: true, projects: [{ id: "default", name: "SampleApp", workspace_path: "/ws" }], taskStates: {} }) };
+      if (u.includes("/api/projects")) return { ok: true, status: 200, json: async () => ({ ok: true, projects: [{ id: "default", name: "Sample App", workspace_path: "/ws" }], taskStates: {} }) };
       if (u.includes("/api/snapshot?task_ref=TASK-EEE55555")) return { ok: true, status: 200, json: async () => ({ ok: true, online: true, stale: false, snapshot: consultAccepted }) };
       if (u.includes("/conclusions")) return { ok: true, status: 200, json: async () => ({ ok: true, artifactType: "consult", decisions: [], conclusions: [] }) };
       return { ok: true, status: 200, json: async () => ({ ok: true }) };
@@ -2467,7 +2467,7 @@ function runScenario(conclusionsBeforeSnapshot) {
           ok: true, status: 200,
           json: async () => ({
             ok: true,
-            projects: [{ id: "default", name: "SampleApp", workspace_path: "/ws" }],
+            projects: [{ id: "default", name: "Sample App", workspace_path: "/ws" }],
             taskStates: {
               "TASK-BBB22222": { project_id: "default", title: "Historical Task B", status: "done", archived: false },
             },

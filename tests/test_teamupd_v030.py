@@ -199,7 +199,7 @@ class TestTeamUpV030StoreAndDAG(unittest.TestCase):
                 CREATE TABLE task_messages (id INTEGER PRIMARY KEY, project_id TEXT, task_id TEXT, sender_role TEXT, msg_kind TEXT, title TEXT, body TEXT, meta_json TEXT, created_at TEXT);
                 CREATE TABLE workbench_role_models (role TEXT, model_id TEXT, effort TEXT, updated_at INTEGER);
             """)
-            lc.execute("INSERT INTO projects VALUES ('proj-demo','SampleApp-0.6.0','D:\\\\demoapp-060','',0,'2026-12-08T00:00:00+00:00')")
+            lc.execute("INSERT INTO projects VALUES ('proj-demo','demo-app-0.6.0','D:\\\\demo-workspace','',0,'2026-12-08T00:00:00+00:00')")
             lc.execute("INSERT INTO project_readonly_mounts VALUES ('proj-demo','[{\"target\":\".teamup-pydeps\",\"source\":\".teamup-pydeps\"}]')")
             snap = json.dumps({"task": {"stage": {"label": "已验收"}, "leadRole": "antigravity", "dispatchPool": {"cards": [{"cardId": "c1", "title": "C1", "status": "passed", "paths": ["app.py"]}]}}})
             lc.execute("INSERT INTO workbench_task_state VALUES ('TASK-12345678','proj-demo',0,0,'Wave-1','2026-12-09T06:00:00+00:00','','','historical','{}','DEP-OLD',?)", (snap,))
@@ -215,7 +215,7 @@ class TestTeamUpV030StoreAndDAG(unittest.TestCase):
             second = store.import_legacy_workbench(legacy_db)
             self.assertEqual(second, {"projects": 0, "tasks": 0, "messages": 0, "models": 0})
             proj = store.get_project("proj-demo")
-            self.assertEqual(proj["name"], "SampleApp-0.6.0")
+            self.assertEqual(proj["name"], "demo-app-0.6.0")
             self.assertEqual(len(proj["readonlyMounts"]), 1)
             det = store.get_run_detail("TASK-12345678")
             self.assertEqual(det["status"], "accepted")

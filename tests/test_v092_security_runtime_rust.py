@@ -65,7 +65,7 @@ class EscapedKeyRedactionTests(unittest.TestCase):
 
     def test_escaped_key_redactor_preserves_windows_paths_and_metrics(self) -> None:
         safe_samples = [
-            r"C:\Users\Administrator\notes: ok",
+            r"C:\Users\alice\notes: ok",
             r"C:\users\demo\config: ready",
             r"C:\Users\alice\secret\notes: ok",
             r"D:\Teamup\src\token_manager\config: ready",

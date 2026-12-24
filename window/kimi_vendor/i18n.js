@@ -968,6 +968,10 @@
     "指纹 {fingerprint} · 外部 · {count} 次": "Fingerprint {fingerprint} · External · {count} times",
     "已同步 {synced}/{total} · 漂移 {drift} · 缺失 {missing}": "Synced {synced}/{total} · Drifted {drift} · Missing {missing}",
     "服务地址：{address}": "Service address: {address}",
+    "运行自检：待自检": "Self-check: Pending self-check",
+    "运行自检：正常": "Self-check: Normal",
+    "运行自检：已实测正常": "Self-check: Verified OK",
+    "运行自检：服务异常": "Self-check: Service issue",
     "运行自检：{overall}": "Self-check: {overall}",
     "已接入能力：{count} 项": "Capabilities: {count}",
     "进行中任务：{count} 个": "Active tasks: {count}",
@@ -1090,7 +1094,68 @@
     ["^独立复核\\s*·\\s*(.+)$", "Independent Review · $1"],
     ["^复核结果[:：]\\s*(.+)$", "Review Verdict: $1"],
     ["^CLI\\s*·\\s*主控统筹\\s*·\\s*(\\d+/\\d+)\\s*绿灯$", "CLI · Lead Orchestration · $1 passed"],
+    ["^正在统筹\\s*(\\d+)\\s*张卡片：已绿灯交付\\s*(\\d+)\\s*张，执行中\\s*(\\d+)\\s*张，待领\\s*(\\d+)\\s*张，受阻\\s*(\\d+)\\s*张。?$", "Coordinating $1 cards: $2 passed, $3 active, $4 queued, $5 blocked."],
+    ["^正在统筹\\s*(\\d+)\\s*张卡片：已绿灯交付\\s*(\\d+)\\s*张，执行中\\s*(\\d+)\\s*张，待领\\s*(\\d+)\\s*张。?$", "Coordinating $1 cards: $2 passed, $3 active, $4 queued."],
+    ["^正在统筹\\s*(\\d+)\\s*张卡片：已绿灯交付\\s*(\\d+)\\s*张，执行中\\s*(\\d+)\\s*张，受阻\\s*(\\d+)\\s*张。?$", "Coordinating $1 cards: $2 passed, $3 active, $4 blocked."],
     ["^正在统筹\\s*(\\d+)\\s*张卡片：已绿灯交付\\s*(\\d+)\\s*张，执行中\\s*(\\d+)\\s*张。?$", "Coordinating $1 cards: $2 passed, $3 active."],
+    ["^本轮\\s*(\\d+)\\s*张卡片已收尾（(\\d+)\\s*绿），待确认最终验收。$", "$1 cards completed ($2 passed); ready for final confirmation."],
+    ["^完成「(.+)」$", "Completed \"$1\""],
+    ["^正在推进「(.+)」$", "Working on \"$1\""],
+    ["^正在验收「(.+)」$", "Verifying \"$1\""],
+    ["^正在推进这项开发改动$", "Working on this code change"],
+    ["^改动\\s*(\\d+)\\s*个文件\\s*\\(\\+(\\d+)\\s*/\\s*-(\\d+)\\)$", "Changed $1 file(s) (+$2 / -$3)"],
+    ["^改动\\s*(\\d+)\\s*个文件$", "Changed $1 file(s)"],
+    ["^验证通过\\s*\\((\\d+)\\s*项\\)$", "Verified ($1 checks passed)"],
+    ["^验证通过$", "Verified"],
+    ["^封存核验通过$", "Verification passed"],
+    ["^已完成改动并通过封存核验$", "Changes completed and passed verification"],
+    ["^已完成改动，待你核对结果$", "Changes completed — ready for your review"],
+    ["^桌面\\s*·\\s*已交付\\s*·\\s*(.+)$", "Desktop · Delivered · $1"],
+    ["^桌面\\s*·\\s*执行中\\s*·\\s*(.+)$", "Desktop · Running · $1"],
+    ["^桌面\\s*·\\s*(.+)$", "Desktop · $1"],
+    ["^(.+?)\\s*·\\s*桌面$", "$1 · Desktop"],
+    ["^(.+)\\s*·\\s*已交付\\s*·\\s*(.+)$", "$1 · Delivered · $2"],
+    ["^(.+)\\s*·\\s*执行中\\s*·\\s*(.+)$", "$1 · Running · $2"],
+    ["^已交付\\s*·\\s*待验收\\s*\\((\\d+)\\)$", "Delivered · To Verify ($1)"],
+    ["^已交付\\s*·\\s*待验收$", "Delivered · To Verify"],
+    ["^已交付\\s*·\\s*(.+)$", "Delivered · $1"],
+    ["^执行中\\s*·\\s*(.+)$", "Running · $1"],
+    ["^方式未记录\\s*·\\s*进展\\s*·\\s*(.+)$", "Mode unrecorded · Update · $1"],
+    ["^方式未记录\\s*·\\s*(.+)$", "Mode unrecorded · $1"],
+    ["^已拆解为\\s*(\\d+)\\s*张动态任务卡（主控[:：]\\s*(.+)）$", "Split into $1 dynamic task cards (Lead: $2)"],
+    ["^思考过程$", "Reasoning"],
+    ["^拆分目标[:：]\\s*拆分为核心改动、测试检查与结果汇总$", "Split goal: core changes, verification checks, and summary"],
+    ["^推进顺序[:：]\\s*执行成员先并行落地改动并自查，完成后由主控汇总提交给你确认$", "Execution order: agents implement and self-check in parallel, then the lead summarizes for your confirmation"],
+    ["^你$", "You"],
+    ["^(.+?)\\s*·\\s*(\\d+)\\s*项并行$", "$1 · $2 parallel"],
+    ["^待领取$", "Unclaimed"],
+    ["^待领\\s*·\\s*(.+)$", "Open · $1"],
+    ["^各成员已交回改动，待你核对后确认放行。?$", "All members have delivered their changes. Please review and approve."],
+    ["^所有分卡均已完成，请核对后确认放行。?$", "All cards are complete. Please review and approve."],
+    ["^等待你确认后?继续$", "Waiting for your confirmation to continue"],
+    ["^点这里去确认$", "Click here to confirm"],
+    ["^「(.+)」已完成阶段工作，请核对下方各成员产出后直接在本机工作台验收并合入代码[:：]?$", "\"$1\" has completed this stage. Review each member's output below to accept and merge locally:"],
+    ["^「(.+)」已完成阶段工作，请核对下方各成员产出后再确认放行[:：]?$", "\"$1\" has completed this stage. Review each member's output below before approving:"],
+    ["^/\\s*(\\d+)\\s*绿灯$", "/ $1 passed"],
+    ["^总卡$", "Total"],
+    ["^(\\d+)\\s*卡$", "$1 cards"],
+    ["^(\\d+)\\s*张$", "$1 cards"],
+    ["^(\\d+)\\s*绿$", "$1 passed"],
+    ["^(\\d+)\\s*红$", "$1 failed"],
+    ["^(\\d+)\\s*跑$", "$1 active"],
+    ["^子任务卡\\s*·\\s*领取端$", "Cards · Assignee"],
+    ["^现在$", "Now"],
+    ["^进行中\\s*·\\s*含自动返工与兜底$", "In Progress · Incl. auto-rework & fallback"],
+    ["^已通过\\s*·\\s*绿灯就绪$", "Passed · Ready"],
+    ["^可领[:：]\\s*(.+)$", "Eligible: $1"],
+    ["^排队等待空闲端领取$", "Queued for next idle agent"],
+    ["^已认领$", "Claimed"],
+    ["^返工$", "Rework"],
+    ["^兜底$", "Fallback"],
+    ["^暂无提醒$", "No notifications yet"],
+    ["^(\\d{2}:\\d{2}(?::\\d{2})?)\\s*·\\s*待验收\\s*·\\s*(.+)$", "$1 · To Verify · $2"],
+    ["^(\\d{2}:\\d{2}(?::\\d{2})?)\\s*·\\s*进行中\\s*·\\s*(.+)$", "$1 · In Progress · $2"],
+    ["^(\\d{2}:\\d{2}(?::\\d{2})?)\\s*·\\s*已验收\\s*·\\s*(.+)$", "$1 · Accepted · $2"],
     ["^我把「(.+)」拆给下面几位成员同步推进：$", "Split \"$1\" across these agents in parallel:"],
     ["^已交付\\s*「(.+)」$", "Delivered \"$1\""],
     ["^执行中\\s*「(.+)」$", "Running \"$1\""],
@@ -1130,6 +1195,8 @@
     ["^已接线（仅无头 CLI 轨道 · 原生沿用旧钩子） · 与协调器隔离$", "Wired (headless CLI track · native keeps legacy hooks) · Isolated from coordinator"],
     ["^已接线 · 固定 pin 本机 CLI \\+ 规则回退$", "Wired · Pinned local CLI + rule fallback"],
     ["^已接线 · 本机主控\\+规则回退$", "Wired · Local lead + rule fallback"],
+    ["^已接线 · 待核验只读端 · 只读$", "Wired · Read-only agent pending check · Read-only"],
+    ["^已接线 · 待固定 pin（规则回退）$", "Wired · Pin pending (rule fallback)"],
     ["^已接线 · (.+)$", "Wired · $1"],
     ["^仅手动切换 · (.+)$", "Manual only · $1"],
     ["^已就绪（(.+)） · 只读$", "Ready ($1) · Read-only"],
@@ -1369,6 +1436,20 @@
       var pair = COMPILED_RULES[i];
       if (pair[0].test(core)) return core.replace(pair[0], pair[1]);
     }
+    if (/^成员分工[:：]/.test(core)) {
+      return core
+        .replace(/^成员分工[:：]\s*/, "Assignments: ")
+        .replace(/（桌面）/g, " (Desktop)")
+        .replace(/（CLI）/g, " (CLI)")
+        .replace(/负责动态任务池待命/g, " on dynamic pool standby")
+        .replace(/负责执行中「/g, " running \"")
+        .replace(/负责已交付「/g, " delivered \"")
+        .replace(/负责已完成「/g, " completed \"")
+        .replace(/负责待开始「/g, " queued \"")
+        .replace(/负责「/g, " assigned \"")
+        .replace(/」/g, "\"")
+        .replace(/；\s*/g, "; ");
+    }
     return null;
   }
 
@@ -1594,6 +1675,48 @@
     if (typeof el.removeAttribute === "function") el.removeAttribute(name);
   }
 
+  var SYSTEM_CHAT_PATTERNS = [
+    /^正在推进「.+」$/,
+    /^正在验收「.+」$/,
+    /^完成「.+」$/,
+    /^正在推进这项开发改动$/,
+    /^各成员已交回改动，待你核对后确认放行。?$/,
+    /^所有分卡均已完成，请核对后确认放行。?$/,
+    /^\d{2}:\d{2}(?::\d{2})?\s*·\s*(?:待验收|进行中|已验收)\s*·\s*.+$/
+  ];
+
+  function matchesSystemChatTemplate(txt) {
+    if (!txt) return false;
+    for (var i = 0; i < SYSTEM_CHAT_PATTERNS.length; i += 1) {
+      if (SYSTEM_CHAT_PATTERNS[i].test(txt)) return true;
+    }
+    return false;
+  }
+
+  function hasClassName(el, cls) {
+    if (!el) return false;
+    if (el.classList && typeof el.classList.contains === "function") {
+      return el.classList.contains(cls);
+    }
+    return typeof el.className === "string" && (" " + el.className + " ").indexOf(" " + cls + " ") !== -1;
+  }
+
+  function isSystemChatText(el) {
+    if (!el || !hasClassName(el, "chat-text")) return false;
+    var children = el.childNodes;
+    if (textCache && children && children.length) {
+      for (var i = 0; i < children.length; i += 1) {
+        var child = children[i];
+        if (child && child.nodeType === 3) {
+          var rec = textCache.get(child);
+          if (rec && matchesSystemChatTemplate(String(rec.orig || "").trim())) return true;
+        }
+      }
+    }
+    var txt = typeof el.textContent === "string" ? el.textContent.trim() : "";
+    return matchesSystemChatTemplate(txt);
+  }
+
   function isBuiltInSentinelText(el) {
     if (!el) return false;
     var children = el.childNodes;
@@ -1627,7 +1750,7 @@
     } else if (getAttr(el, "data-i18n-system") !== null) {
       return false;
     }
-    if (isBuiltInSentinelText(el)) return false;
+    if (isBuiltInSentinelText(el) || isSystemChatText(el)) return false;
     var id = el.id || getAttr(el, "id") || "";
     if (id && SKIP_IDS[id]) return true;
     if (el.classList && typeof el.classList.contains === "function") {
