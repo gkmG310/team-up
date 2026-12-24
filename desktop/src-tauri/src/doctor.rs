@@ -171,6 +171,7 @@ fn check_python_runtime(
     for candidate in &candidates {
         let mut cmd = Command::new(candidate);
         cmd.args([
+            "-B",
             "-c",
             "import sys, teamupd; assert sys.version_info >= (3, 11); print(f'Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')",
         ]);

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import errno
+import hashlib
 import inspect
 import json
 import os
@@ -104,14 +105,26 @@ def _atomic_write_posix(target: Path, data: bytes, *, mode: int) -> None:
         raise
 
 
-def _acquire_single_instance_mutex(name: str = "Local\\TeamUpDaemonV030", *, lock_dir: Path | None = None) -> int | None:
+_DEFAULT_WIN_MUTEX_NAME = "Local\\TeamUpDaemonV030"
+
+
+def _resolve_windows_mutex_name(name: str = _DEFAULT_WIN_MUTEX_NAME, *, lock_dir: Path | None = None) -> str:
+    if lock_dir is None or name != _DEFAULT_WIN_MUTEX_NAME:
+        return name
+    norm = str(Path(lock_dir).expanduser().resolve()).casefold()
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+    return f"{_DEFAULT_WIN_MUTEX_NAME}_{digest}"
+
+
+def _acquire_single_instance_mutex(name: str = _DEFAULT_WIN_MUTEX_NAME, *, lock_dir: Path | None = None) -> int | None:
     if os.name == "nt":
+        scoped_name = _resolve_windows_mutex_name(name, lock_dir=lock_dir)
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
         k32.CreateMutexW.restype = wintypes.HANDLE
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
         k32.CloseHandle.restype = wintypes.BOOL
-        handle = k32.CreateMutexW(None, False, name)
+        handle = k32.CreateMutexW(None, False, scoped_name)
         if not handle:
             return None
         if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS

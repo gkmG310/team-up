@@ -289,6 +289,9 @@ class TeamUpApp:
         self._gzip_cache: dict[tuple[Any, ...], bytes] = {}
         self._gzip_cache_lock = threading.Lock()
         self._etag_cache: dict[tuple[str, bool], tuple[bytes, str]] = {}
+        self._telemetry_summary_cache_lock = threading.Lock()
+        self._telemetry_summary_cache: dict[tuple[int, str], tuple[float, dict[str, Any]]] = {}
+        self._telemetry_summary_cache_ttl_sec = 8.0
         self._lead_session_lock = threading.Lock()
         self._lead_session_cache: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
         self._lead_session_gen: dict[tuple[str, str, str, str, str], int] = {}
@@ -2595,18 +2598,34 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             window_hours = self._parse_int_param(q1("window_hours", "168"), 168, min_val=1, max_val=2160)
             ignore_baseline = q1("ignore_baseline", "0") in ("1", "true", "yes")
             baseline_at = "" if ignore_baseline else str(self.app.store.get_setting("telemetry_baseline_at", "") or "")
+            cache_key = (window_hours, baseline_at)
+            now_mono = time.monotonic()
+            cached_payload: dict[str, Any] | None = None
+            with self.app._telemetry_summary_cache_lock:
+                hit = self.app._telemetry_summary_cache.get(cache_key)
+                if hit is not None and (now_mono - hit[0]) < self.app._telemetry_summary_cache_ttl_sec:
+                    cached_payload = hit[1]
+            if cached_payload is not None:
+                self._send_json(cached_payload, close=is_cli)
+                return
             summary = build_telemetry_summary(
                 self.app.store.db_path,
                 window_hours=window_hours,
                 since_ts=baseline_at or None,
             )
-            self._send_json({
+            payload = {
                 "ok": True,
                 "summary": summary,
                 "breakpoints": summary["breakpoints"],
                 "hostReliability": summary["hostReliability"],
                 "unitCost": self._unit_cost_summary(window_hours, baseline_at or None),
-            }, close=is_cli)
+            }
+            with self.app._telemetry_summary_cache_lock:
+                cache = self.app._telemetry_summary_cache
+                if cache_key not in cache and len(cache) >= 16:
+                    cache.pop(next(iter(cache)), None)
+                cache[cache_key] = (time.monotonic(), payload)
+            self._send_json(payload, close=is_cli)
             return
 
         if path == "/api/telemetry/unit-cost":
@@ -3764,10 +3783,14 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if action == "reset":
                 ts = datetime.now(timezone.utc).isoformat()
                 self.app.store.set_setting("telemetry_baseline_at", ts)
+                with self.app._telemetry_summary_cache_lock:
+                    self.app._telemetry_summary_cache.clear()
                 self._send_json({"ok": True, "baselineAt": ts}, close=is_cli)
                 return
             if action == "clear":
                 self.app.store.set_setting("telemetry_baseline_at", "")
+                with self.app._telemetry_summary_cache_lock:
+                    self.app._telemetry_summary_cache.clear()
                 self._send_json({"ok": True, "baselineAt": None}, close=is_cli)
                 return
             raise StoreError("invalid_baseline_action", "仅支持 reset 或 clear", status=400)

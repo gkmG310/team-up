@@ -163,6 +163,73 @@ def _redact_assignment_kv(match: re.Match[str], *, suffix: str = "") -> str:
     return f"{key}{sep}{_REDACTED}"
 
 
+_ESCAPED_KEY_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-\\{}"
+)
+_ESCAPED_KV_SEP_RE = re.compile(r"[ \t]*(?:={2,3}|:?=|:)[ \t]*")
+_ESCAPED_KV_VAL_RE = re.compile(
+    rf'(?:{_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')'
+    rf'|`(?:\\.|[^`\\\r\n])*`'
+    rf'|{_STRING_PREFIX_RE_PART}?["\'][^\r\n]*'
+    rf'|[^\s,;"\\\'`]+)'
+)
+
+
+def _redact_escaped_assignment_kv(text: str, *, suffix: str = "") -> str:
+    """Linear-time O(N) redactor for unquoted keys containing backslashes/escapes (e.g. api\\u005fkey: secret)."""
+    if not text or "\\" not in text or (":" not in text and "=" not in text):
+        return text
+    n = len(text)
+    out: list[str] = []
+    emit_pos = 0
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch not in (":", "="):
+            i += 1
+            continue
+        sep_m = _ESCAPED_KV_SEP_RE.match(text, i)
+        if sep_m is None:
+            i += 1
+            continue
+        # Scan backward over horizontal whitespace, then up to 128 chars of escaped-key token.
+        k_end = i
+        while k_end > emit_pos and text[k_end - 1] in (" ", "\t"):
+            k_end -= 1
+        k_start = k_end
+        min_start = max(emit_pos, k_end - 128)
+        while k_start > min_start and text[k_start - 1] in _ESCAPED_KEY_CHARS:
+            k_start -= 1
+        raw_key = text[k_start:k_end]
+        if "\\" not in raw_key:
+            i = sep_m.end()
+            continue
+        decoded_key = _decode_single_quoted_key(raw_key)
+        is_sensitive = _is_sensitive_identifier(decoded_key) or _is_sensitive_identifier(raw_key)
+        if not is_sensitive:
+            i = sep_m.end()
+            continue
+        val_m = _ESCAPED_KV_VAL_RE.match(text, sep_m.end())
+        if val_m is None:
+            i = sep_m.end()
+            continue
+        val = val_m.group(0)
+        if val == _REDACTED or _is_numeric_token_metric(decoded_key, val):
+            i = val_m.end()
+            continue
+        if suffix == ".py" and decoded_key in _PY_NON_SECRET_TUPLE_KEYS and sep_m.group(0).strip() in ("==", "==="):
+            i = val_m.end()
+            continue
+        out.append(text[emit_pos : sep_m.end()])
+        out.append(_REDACTED)
+        emit_pos = val_m.end()
+        i = val_m.end()
+    if emit_pos == 0:
+        return text
+    out.append(text[emit_pos:])
+    return "".join(out)
+
+
 def _is_safe_py_multiline_non_secret_paren(
     lines: list[str],
     start_idx: int,
@@ -522,6 +589,7 @@ def _redact_line_checked_ex(text: str, *, suffix: str = "") -> tuple[str, bool, 
         json_ambig, unclosed_depth = False, 0
     out = _AUTH_HEADER_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
+    out = _redact_escaped_assignment_kv(out, suffix=suffix)
     out = _ASSIGN_KV_RE.sub(lambda m: _redact_assignment_kv(m, suffix=suffix), out)
     for pat in _TOKEN_PATTERNS:
         out = pat.sub(_REDACTED, out)
@@ -549,6 +617,7 @@ def _redact_secrets_in_segment(seg: str) -> str:
         out, _, _ = _redact_json_kv_line_ex(out)
     out = _AUTH_HEADER_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
+    out = _redact_escaped_assignment_kv(out)
     out = _ASSIGN_KV_RE.sub(_redact_assignment_kv, out)
     out = _UNCLOSED_KV_RE.sub(_redact_unclosed_kv, out)
     for pat in _TOKEN_PATTERNS:

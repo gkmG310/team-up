@@ -297,6 +297,7 @@ pub fn detect_bundled_sidecar_bin() -> Option<PathBuf> {
 }
 
 pub fn apply_repo_pythonpath(cmd: &mut Command, repo_root: Option<&Path>) {
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
     if let Some(root) = repo_root {
         cmd.current_dir(root);
         cmd.env("TEAMUP_RUNTIME_ROOT", root);
@@ -328,6 +329,7 @@ fn preflight_python(
     }
     let mut cmd = Command::new(candidate);
     cmd.args([
+        "-B",
         "-c",
         "import sys, teamupd; assert sys.version_info >= (3, 11)",
     ])
@@ -878,5 +880,16 @@ mod tests {
         assert_eq!(mgr.status().engine_mode, None);
         mgr.set_resource_dir(Some(PathBuf::from("custom-resources")));
         assert_eq!(mgr.config().resource_dir, Some(PathBuf::from("custom-resources")));
+    }
+
+    #[test]
+    fn apply_repo_pythonpath_disables_bytecode_writes() {
+        let mut cmd = Command::new("python");
+        apply_repo_pythonpath(&mut cmd, None);
+        let has_no_bytecode = cmd.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new("PYTHONDONTWRITEBYTECODE")
+                && v == Some(std::ffi::OsStr::new("1"))
+        });
+        assert!(has_no_bytecode, "PYTHONDONTWRITEBYTECODE=1 must be set");
     }
 }
