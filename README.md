@@ -131,7 +131,7 @@ teamup task accept --task TASK-XXXXXXXX
 
 ### 分级前置要求
 
-1. **桌面工作台（开箱即用）**：在 [GitHub Releases](https://github.com/tiboman310/team-up/releases/latest) 下载原生 Tauri v2 安装包（自动复用本机 Python 3.11+ 或启用内置独立引擎）。源码/CLI 运行需 **Python 3.11+**（纯标准库，零 `pip install` 运行时依赖）+ **Git 2.30+**。
+1. **桌面工作台（开箱即用）**：在 [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) 下载原生 Tauri v2 安装包（自动复用本机 Python 3.11+ 或启用内置独立引擎）。源码/CLI 运行需 **Python 3.11+**（纯标准库，零 `pip install` 运行时依赖）+ **Git 2.30+**。
 2. **Coding CLI 执行端**：需自行在本机安装并登录至少 1 个官方 CLI（Codex / Antigravity / Gemini CLI / OpenCode / Kimi Code / CodeBuddy / DSH / Z-Code，或在 `~/.teamup/hosts.json` 中配置自定义 CLI）。
 3. **Gemini Web 远程 MCP（可选进阶）**：需额外部署 Docker 验证镜像与 HTTPS 隧道（如 Tailscale Funnel），运行 `teamup remote-mcp setup` 完成配置。
 
@@ -140,15 +140,15 @@ teamup task accept --task TASK-XXXXXXXX
 ```bash
 # 方式 A：单行安装并启动
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/tiboman310/team-up/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/install.sh | sh
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/tiboman310/team-up/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/install.ps1 | iex
 
 # 方式 B：通过 uvx 零 clone 运行
-uvx --from git+https://github.com/tiboman310/team-up.git teamup start --open-browser
+uvx --from git+https://github.com/gkmG310/team-up.git teamup start --open-browser
 
 # 方式 C：源码直跑
-git clone https://github.com/tiboman310/team-up.git && cd team-up
+git clone https://github.com/gkmG310/team-up.git && cd team-up
 ./scripts/start_teamupd.sh --open-browser  # Windows: .\scripts\start_teamupd.ps1 -OpenBrowser
 
 # Gemini Web 可选进阶向导（检测 Tailscale Funnel、认证配置与 Docker 验证镜像）

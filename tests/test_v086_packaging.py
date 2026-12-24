@@ -49,7 +49,7 @@ class PyprojectTests(unittest.TestCase):
         self.assertEqual(project["readme"], "README.en.md")
         self.assertIn("authors", project)
         urls = json.dumps(project["urls"])
-        self.assertIn("https://github.com/tiboman310/team-up", urls)
+        self.assertIn("https://github.com/gkmG310/team-up", urls)
 
     def test_scripts_packages_data_files_and_dynamic_version(self) -> None:
         self.assertEqual(self.data["project"]["scripts"], {

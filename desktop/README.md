@@ -59,4 +59,4 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
 ## Homebrew Cask (macOS)
 
-The Homebrew Cask template lives at `packaging/homebrew/team-up.rb` and targets GitHub Releases on `tiboman310/team-up` (`v0.8.8`).
+The Homebrew Cask template lives at `packaging/homebrew/team-up.rb` and targets GitHub Releases on `gkmG310/team-up` (`v0.8.8`).

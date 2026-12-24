@@ -1,6 +1,6 @@
 #!/bin/sh
 # Team Up one-line installer for macOS / Linux.
-# Usage: curl -fsSL https://raw.githubusercontent.com/tiboman310/team-up/main/scripts/install.sh | sh
+# Usage: curl -fsSL https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/install.sh | sh
 set -eu
 
 if [ -n "${TEAMUP_INSTALL_DIR:-}" ]; then
@@ -11,7 +11,7 @@ else
   echo "Error: HOME is not set; set TEAMUP_INSTALL_DIR explicitly." >&2
   exit 1
 fi
-REPO_URL="${TEAMUP_REPO:-https://github.com/tiboman310/team-up.git}"
+REPO_URL="${TEAMUP_REPO:-https://github.com/gkmG310/team-up.git}"
 NO_START="${TEAMUP_NO_START:-0}"
 OPEN_BROWSER="${TEAMUP_OPEN_BROWSER:-0}"
 

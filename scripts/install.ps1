@@ -1,5 +1,5 @@
 # Team Up one-line installer for Windows PowerShell 5.1+.
-# Usage: irm https://raw.githubusercontent.com/tiboman310/team-up/main/scripts/install.ps1 | iex
+# Usage: irm https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
 
 if (-not [string]::IsNullOrWhiteSpace($env:TEAMUP_INSTALL_DIR)) {
@@ -13,7 +13,7 @@ if (-not [string]::IsNullOrWhiteSpace($env:TEAMUP_INSTALL_DIR)) {
 $RepoUrl = if (-not [string]::IsNullOrWhiteSpace($env:TEAMUP_REPO)) {
     $env:TEAMUP_REPO
 } else {
-    'https://github.com/tiboman310/team-up.git'
+    'https://github.com/gkmG310/team-up.git'
 }
 
 if ($InstallDir.StartsWith('-')) {

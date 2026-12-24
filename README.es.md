@@ -122,7 +122,7 @@ teamup task accept --task TASK-XXXXXXXX
 
 ### Requisitos por Niveles
 
-1. **Workbench de Escritorio (listo para usar)**: Descarga el instalador nativo Tauri v2 en [GitHub Releases](https://github.com/tiboman310/team-up/releases/latest) (reutiliza Python 3.11+ del sistema o utiliza el motor autónomo integrado). El modo CLI/código fuente requiere **Python 3.11+** (biblioteca estándar pura, sin dependencias externas de `pip install`) + **Git 2.30+**.
+1. **Workbench de Escritorio (listo para usar)**: Descarga el instalador nativo Tauri v2 en [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) (reutiliza Python 3.11+ del sistema o utiliza el motor autónomo integrado). El modo CLI/código fuente requiere **Python 3.11+** (biblioteca estándar pura, sin dependencias externas de `pip install`) + **Git 2.30+**.
 2. **Coding CLIs**: Instala e inicia sesión localmente en al menos un CLI oficial (Codex, Antigravity, Gemini CLI, OpenCode, Kimi Code, CodeBuddy, DSH, Z-Code o un CLI personalizado en `~/.teamup/hosts.json`).
 3. **Gemini Web Remote MCP (opcional avanzado)**: Requiere la imagen Docker de verificación + un túnel HTTPS (p. ej. Tailscale Funnel) + configuración OAuth 2.0 PKCE (`teamup remote-mcp setup --lang en`).
 
@@ -131,15 +131,15 @@ teamup task accept --task TASK-XXXXXXXX
 ```bash
 # Opción A: Instalar e iniciar en una línea
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/tiboman310/team-up/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/install.sh | sh
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/tiboman310/team-up/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/install.ps1 | iex
 
 # Opción B: Ejecutar directamente con uvx (sin clonar manualmente)
-uvx --from git+https://github.com/tiboman310/team-up.git teamup start --open-browser
+uvx --from git+https://github.com/gkmG310/team-up.git teamup start --open-browser
 
 # Opción C: Ejecutar desde el código fuente
-git clone https://github.com/tiboman310/team-up.git && cd team-up
+git clone https://github.com/gkmG310/team-up.git && cd team-up
 ./scripts/start_teamupd.sh --open-browser  # Windows: .\scripts\start_teamupd.ps1 -OpenBrowser
 
 # Asistente opcional avanzado para Gemini Web (diagnostica Tailscale Funnel, auth e imagen Docker)
@@ -154,7 +154,7 @@ Los instaladores de escritorio anteriores a v1.0 no están firmados digitalmente
 
 - **macOS**: El artefacto `.dmg` / `.app.tar.gz` actual está compilado en CI para Apple Silicon (`aarch64`) y **aún no ha sido verificado manualmente en un Mac físico**. Si Gatekeeper bloquea la apertura, ejecuta `xattr -cr "/Applications/Team Up.app"`.
 - **Windows**: Si SmartScreen muestra una advertencia en `.exe` o `.msi`, selecciona **Más información → Ejecutar de todas formas**.
-- **Verificación de hashes**: Comprueba tus descargas con `SHA256SUMS.txt` en [Releases](https://github.com/tiboman310/team-up/releases/latest) (`sha256sum -c SHA256SUMS.txt` o PowerShell `Get-FileHash`).
+- **Verificación de hashes**: Comprueba tus descargas con `SHA256SUMS.txt` en [Releases](https://github.com/gkmG310/team-up/releases/latest) (`sha256sum -c SHA256SUMS.txt` o PowerShell `Get-FileHash`).
 - **Alternativa desde código fuente**: Puedes ejecutar siempre desde el código fuente con `uvx`, el script de instalación o `git clone`.
 
 ---

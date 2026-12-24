@@ -131,7 +131,7 @@ teamup task accept --task TASK-XXXXXXXX
 
 ### Tiered Prerequisites
 
-1. **Desktop Workbench (Out of the Box)**: Download the native Tauri v2 installer from [GitHub Releases](https://github.com/tiboman310/team-up/releases/latest) (reuses system Python 3.11+ automatically or falls back to the bundled standalone engine). Source/CLI mode requires **Python 3.11+** (pure stdlib, zero `pip install` runtime deps) + **Git 2.30+**.
+1. **Desktop Workbench (Out of the Box)**: Download the native Tauri v2 installer from [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) (reuses system Python 3.11+ automatically or falls back to the bundled standalone engine). Source/CLI mode requires **Python 3.11+** (pure stdlib, zero `pip install` runtime deps) + **Git 2.30+**.
 2. **Coding CLIs**: Install and sign in to at least one locally installed official CLI (Codex, Antigravity, Gemini CLI, OpenCode, Kimi Code, CodeBuddy, DSH, Z-Code, or a custom CLI via `~/.teamup/hosts.json`).
 3. **Gemini Web Remote MCP (Optional Advanced)**: Requires the Docker verification image + an HTTPS tunnel (e.g. Tailscale Funnel) + OAuth 2.0 PKCE setup (`teamup remote-mcp setup --lang en`).
 
@@ -140,15 +140,15 @@ teamup task accept --task TASK-XXXXXXXX
 ```bash
 # Option A: One-line install & start
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/tiboman310/team-up/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/install.sh | sh
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/tiboman310/team-up/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/install.ps1 | iex
 
 # Option B: Run directly via uvx (zero manual clone)
-uvx --from git+https://github.com/tiboman310/team-up.git teamup start --open-browser
+uvx --from git+https://github.com/gkmG310/team-up.git teamup start --open-browser
 
 # Option C: Run from source
-git clone https://github.com/tiboman310/team-up.git && cd team-up
+git clone https://github.com/gkmG310/team-up.git && cd team-up
 ./scripts/start_teamupd.sh --open-browser  # Windows: .\scripts\start_teamupd.ps1 -OpenBrowser
 
 # Gemini Web optional advanced setup wizard (probes Tailscale Funnel, auth & Docker verify image)
@@ -163,7 +163,7 @@ Pre-1.0 desktop binaries are currently unsigned:
 
 - **macOS**: The `.dmg` / `.app.tar.gz` artifact is currently Apple Silicon (`aarch64`) CI-built and **not yet manually verified on a physical Mac**. If Gatekeeper blocks launch, run `xattr -cr "/Applications/Team Up.app"`.
 - **Windows**: If SmartScreen prompts on the `.exe` or `.msi`, choose **More info → Run anyway**.
-- **Checksums**: Verify downloads against `SHA256SUMS.txt` on the [Releases](https://github.com/tiboman310/team-up/releases/latest) page (`sha256sum -c SHA256SUMS.txt` or PowerShell `Get-FileHash`).
+- **Checksums**: Verify downloads against `SHA256SUMS.txt` on the [Releases](https://github.com/gkmG310/team-up/releases/latest) page (`sha256sum -c SHA256SUMS.txt` or PowerShell `Get-FileHash`).
 - **Source fallback**: Prefer running from source anytime via `uvx`, the install script, or `git clone`.
 
 <details>

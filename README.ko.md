@@ -122,7 +122,7 @@ teamup task accept --task TASK-XXXXXXXX
 
 ### 단계별 사전 요구사항
 
-1. **데스크톱 워크벤치(바로 실행)**: [GitHub Releases](https://github.com/tiboman310/team-up/releases/latest)에서 네이티브 Tauri v2 설치 파일 다운로드(시스템 Python 3.11+ 자동 재사용 또는 내장 엔진 사용). 소스/CLI 실행 시 **Python 3.11+**(순수 표준 라이브러리, `pip install` 런타임 의존성 없음) + **Git 2.30+**가 필요합니다.
+1. **데스크톱 워크벤치(바로 실행)**: [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest)에서 네이티브 Tauri v2 설치 파일 다운로드(시스템 Python 3.11+ 자동 재사용 또는 내장 엔진 사용). 소스/CLI 실행 시 **Python 3.11+**(순수 표준 라이브러리, `pip install` 런타임 의존성 없음) + **Git 2.30+**가 필요합니다.
 2. **Coding CLI**: 로컬에 최소 1개 이상의 공식 CLI를 직접 설치하고 로그인해야 합니다(Codex / Antigravity / Gemini CLI / OpenCode / Kimi Code / CodeBuddy / DSH / Z-Code 또는 `~/.teamup/hosts.json` 커스텀 CLI).
 3. **Gemini Web Remote MCP(선택 고급 구성)**: Docker 검증 이미지 + HTTPS 터널(예: Tailscale Funnel) + OAuth 2.0 PKCE 설정이 필요합니다(`teamup remote-mcp setup --lang en`).
 
@@ -131,15 +131,15 @@ teamup task accept --task TASK-XXXXXXXX
 ```bash
 # 방법 A: 한 줄 설치 및 실행
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/tiboman310/team-up/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/install.sh | sh
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/tiboman310/team-up/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/install.ps1 | iex
 
 # 방법 B: uvx로 클론 없이 바로 실행
-uvx --from git+https://github.com/tiboman310/team-up.git teamup start --open-browser
+uvx --from git+https://github.com/gkmG310/team-up.git teamup start --open-browser
 
 # 방법 C: 소스에서 실행
-git clone https://github.com/tiboman310/team-up.git && cd team-up
+git clone https://github.com/gkmG310/team-up.git && cd team-up
 ./scripts/start_teamupd.sh --open-browser  # Windows: .\scripts\start_teamupd.ps1 -OpenBrowser
 
 # Gemini Web 선택 고급 설정 마법사 (Tailscale Funnel, 인증, Docker 검증 이미지 자동 진단)
@@ -154,7 +154,7 @@ v1.0 이전 데스크톱 설치 파일은 현재 코드 서명이 되어 있지 
 
 - **macOS**: 현재 `.dmg` / `.app.tar.gz`는 Apple Silicon(`aarch64`) CI 빌드이며 **실제 Mac 기기에서는 아직 수동 검증되지 않았습니다**. Gatekeeper 차단 시 `xattr -cr "/Applications/Team Up.app"`을 실행하세요.
 - **Windows**: SmartScreen 경고가 나타나면 **추가 정보 → 실행**을 선택하세요.
-- **체크섬 검증**: [Releases](https://github.com/tiboman310/team-up/releases/latest)의 `SHA256SUMS.txt`로 해시를 검증하세요(`sha256sum -c SHA256SUMS.txt` 또는 PowerShell `Get-FileHash`).
+- **체크섬 검증**: [Releases](https://github.com/gkmG310/team-up/releases/latest)의 `SHA256SUMS.txt`로 해시를 검증하세요(`sha256sum -c SHA256SUMS.txt` 또는 PowerShell `Get-FileHash`).
 - **소스 실행 대안**: 미서명 바이너리 대신 언제든지 `uvx`, 설치 스크립트 또는 `git clone`으로 소스에서 직접 실행할 수 있습니다.
 
 ---

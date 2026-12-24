@@ -5,10 +5,10 @@ cask "team-up" do
 
   depends_on arch: :arm64
 
-  url "https://github.com/tiboman310/team-up/releases/download/v#{version}/Team.Up_#{version}_aarch64.dmg"
+  url "https://github.com/gkmG310/team-up/releases/download/v#{version}/Team.Up_#{version}_aarch64.dmg"
   name "Team Up"
   desc "Local multi-agent orchestration workbench powered by a Tauri v2 Rust shell"
-  homepage "https://github.com/tiboman310/team-up"
+  homepage "https://github.com/gkmG310/team-up"
 
   livecheck do
     url :url

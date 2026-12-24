@@ -246,11 +246,11 @@ class PackagingAndDocsTests(unittest.TestCase):
         self.assertIn('version "0.9.2"', cask)
         self.assertIn("depends_on arch: :arm64", cask)
         self.assertIn(
-            'url "https://github.com/tiboman310/team-up/releases/download/v#{version}/Team.Up_#{version}_aarch64.dmg"',
+            'url "https://github.com/gkmG310/team-up/releases/download/v#{version}/Team.Up_#{version}_aarch64.dmg"',
             cask,
         )
         self.assertNotIn("verified:", cask)
-        self.assertIn('homepage "https://github.com/tiboman310/team-up"', cask)
+        self.assertIn('homepage "https://github.com/gkmG310/team-up"', cask)
         self.assertIn('app "Team Up.app"', cask)
         self.assertTrue(cask.rstrip().endswith("end"))
 

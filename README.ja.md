@@ -122,7 +122,7 @@ teamup task accept --task TASK-XXXXXXXX
 
 ### 段階的前提条件
 
-1. **デスクトップワークベンチ（すぐ使える）**：[GitHub Releases](https://github.com/tiboman310/team-up/releases/latest) からネイティブ Tauri v2 インストーラーを入手（システム Python 3.11+ を自動再利用、未導入時は内蔵エンジンで起動）。ソース/CLI 実行には **Python 3.11+**（標準ライブラリのみ、外部 `pip install` 不要）+ **Git 2.30+** が必要です。
+1. **デスクトップワークベンチ（すぐ使える）**：[GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) からネイティブ Tauri v2 インストーラーを入手（システム Python 3.11+ を自動再利用、未導入時は内蔵エンジンで起動）。ソース/CLI 実行には **Python 3.11+**（標準ライブラリのみ、外部 `pip install` 不要）+ **Git 2.30+** が必要です。
 2. **Coding CLI**：ローカルに 1 つ以上の公式 CLI をインストール・サインインしてください（Codex / Antigravity / Gemini CLI / OpenCode / Kimi Code / CodeBuddy / DSH / Z-Code、または `~/.teamup/hosts.json` のカスタム CLI）。
 3. **Gemini Web Remote MCP（オプションの上級設定）**：Docker 検証イメージ + HTTPS トンネル（例：Tailscale Funnel）+ OAuth 2.0 PKCE 設定が必要です（`teamup remote-mcp setup --lang en`）。
 
@@ -131,15 +131,15 @@ teamup task accept --task TASK-XXXXXXXX
 ```bash
 # 方法 A：1 行インストール＆起動
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/tiboman310/team-up/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/install.sh | sh
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/tiboman310/team-up/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/install.ps1 | iex
 
 # 方法 B：uvx でクローン不要の直接起動
-uvx --from git+https://github.com/tiboman310/team-up.git teamup start --open-browser
+uvx --from git+https://github.com/gkmG310/team-up.git teamup start --open-browser
 
 # 方法 C：ソースから起動
-git clone https://github.com/tiboman310/team-up.git && cd team-up
+git clone https://github.com/gkmG310/team-up.git && cd team-up
 ./scripts/start_teamupd.sh --open-browser  # Windows: .\scripts\start_teamupd.ps1 -OpenBrowser
 
 # Gemini Web オプション設定ウィザード（Tailscale Funnel・認証・Docker 検証イメージを自動診断）
@@ -154,7 +154,7 @@ v1.0 以前のデスクトップインストーラーは現在コード未署名
 
 - **macOS**：現在の `.dmg` / `.app.tar.gz` は Apple Silicon (`aarch64`) 向けの CI ビルドであり、**実機 Mac での手動検証は未完了**です。Gatekeeper でブロックされた場合は `xattr -cr "/Applications/Team Up.app"` を実行してください。
 - **Windows**：SmartScreen の警告が表示された場合は **詳細情報 → 実行** を選択してください。
-- **チェックサム検証**：[Releases](https://github.com/tiboman310/team-up/releases/latest) の `SHA256SUMS.txt` でハッシュを照合してください（`sha256sum -c SHA256SUMS.txt` または PowerShell `Get-FileHash`）。
+- **チェックサム検証**：[Releases](https://github.com/gkmG310/team-up/releases/latest) の `SHA256SUMS.txt` でハッシュを照合してください（`sha256sum -c SHA256SUMS.txt` または PowerShell `Get-FileHash`）。
 - **ソース実行フォールバック**：未署名バイナリを避けたい場合は `uvx`・インストールスクリプト・`git clone` から直接実行できます。
 
 ---

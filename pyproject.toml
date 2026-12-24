@@ -13,9 +13,9 @@ readme = "README.en.md"
 authors = [{name = "Team Up contributors"}]
 
 [project.urls]
-Homepage = "https://github.com/tiboman310/team-up"
-Repository = "https://github.com/tiboman310/team-up"
-Issues = "https://github.com/tiboman310/team-up/issues"
+Homepage = "https://github.com/gkmG310/team-up"
+Repository = "https://github.com/gkmG310/team-up"
+Issues = "https://github.com/gkmG310/team-up/issues"
 
 [project.scripts]
 teamup = "teamupd.cli_entry:main"
