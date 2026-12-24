@@ -1653,8 +1653,8 @@ Promise.resolve(win.__ROSTER_PROBE__()).then(() => {
         self.assertIn("V040_ROSTER_VM_OK", proc.stdout)
 
     def test_v040_version_anchor(self) -> None:
-        self.assertEqual(VERSION, "0.8.8")
-        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V088-LOCAL")
+        self.assertEqual(VERSION, "0.9.0")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V090-LOCAL")
 
 
 if __name__ == "__main__":
