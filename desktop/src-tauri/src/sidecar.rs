@@ -626,6 +626,7 @@ impl SidecarManager {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .env("PYTHONUNBUFFERED", "1")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("TEAMUP_HOST", &self.config.host)
             .env("TEAMUP_PORT", &port_str)
             .env_remove("PYTHONPATH")

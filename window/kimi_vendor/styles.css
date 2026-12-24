@@ -2861,7 +2861,7 @@ button.composer-model-effort-tick:hover { background: var(--surface); color: var
 .workbench-v3 .todos-chat-pane.has-open-popover,
 .workbench-v3 .todos-chat-pane:has(.composer-model-popover:not([hidden])) {
   position: relative;
-  z-index: 40;
+  z-index: 15;
 }
 .workbench-v3 .u1-chat-bar {
   min-height: 46px;
@@ -4340,7 +4340,8 @@ html[data-theme="dark"] .u1-seg-thumb {
 .v5-layer2-back { width: auto; min-width: 68px; white-space: nowrap; flex: none; }
 .v5-icon-back { transform: rotate(180deg); }
 .v5-layer2-head-spacer { width: 64px; flex: none; }
-.v5-layer2-seg { position: relative; display: flex; align-items: center; gap: 2px; padding: 3px; border-radius: 11px; background: var(--surface-subtle, rgba(100, 116, 139, 0.10)); }
+.v5-layer2-seg { position: relative; display: flex; align-items: center; gap: 2px; padding: 3px; border-radius: 11px; min-width: 0; overflow-x: auto; scrollbar-width: none; background: var(--surface-subtle, rgba(100, 116, 139, 0.10)); }
+.v5-layer2-seg::-webkit-scrollbar { display: none; }
 .v5-seg-btn { position: relative; z-index: 1; border: 0; background: transparent; min-height: 32px; padding: 6px 12px; border-radius: 8px; font-size: 13px; font-weight: 500; color: var(--ink-secondary); cursor: pointer; white-space: nowrap; transition: color 160ms ease-out; }
 .v5-seg-btn:hover { color: var(--ink); }
 .v5-seg-btn.is-active, .v5-seg-btn.is-active:hover { color: var(--accent); font-weight: 600; background: transparent; }
@@ -4612,6 +4613,7 @@ body.v5-reduced-motion .v5-onboard-card { animation: none !important; }
   .gantt-bar,
   .workbench-v3 .gantt-seg.is-unrolling,
   .workbench-v3 .composer-model-popover,
+  .workbench-v3 .chat-brief-panel,
   .workbench-v3 .task-context-menu { animation: none !important; }
   .workbench-v3 .v4-shell.has-v5-sheet > .project-sidebar, .workbench-v3 .v4-shell.has-v5-sheet > .todos-split { filter: blur(1px); transform: scale(0.985) translate3d(-4px, 0, 0); }
 }

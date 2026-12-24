@@ -290,7 +290,8 @@ class TeamUpApp:
         self._gzip_cache_lock = threading.Lock()
         self._etag_cache: dict[tuple[str, bool], tuple[bytes, str]] = {}
         self._telemetry_summary_cache_lock = threading.Lock()
-        self._telemetry_summary_cache: dict[tuple[int, str], tuple[float, dict[str, Any]]] = {}
+        self._telemetry_summary_cache: dict[tuple[int, str, tuple[int, int, int, int]], tuple[float, dict[str, Any]]] = {}
+        self._telemetry_summary_cache_gen = 0
         self._telemetry_summary_cache_ttl_sec = 8.0
         self._lead_session_lock = threading.Lock()
         self._lead_session_cache: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
@@ -856,7 +857,28 @@ class TeamUpApp:
             body["timeoutSeconds"] = timeout_seconds
         return self.handle_drain_request(body)[1]
 
+    def invalidate_telemetry_summary_cache(self) -> None:
+        with self._telemetry_summary_cache_lock:
+            self._telemetry_summary_cache_gen += 1
+            self._telemetry_summary_cache.clear()
+
+    def _telemetry_db_watermark(self) -> tuple[int, int, int, int]:
+        db_path = Path(self.store.db_path)
+        wal_path = Path(f"{db_path}-wal")
+        try:
+            st_db = db_path.stat()
+            db_sig = (int(st_db.st_mtime_ns), int(st_db.st_size))
+        except OSError:
+            db_sig = (0, 0)
+        try:
+            st_wal = wal_path.stat()
+            wal_sig = (int(st_wal.st_mtime_ns), int(st_wal.st_size))
+        except OSError:
+            wal_sig = (0, 0)
+        return (db_sig[0], db_sig[1], wal_sig[0], wal_sig[1])
+
     def _on_store_event(self, ev: dict[str, Any]) -> None:
+        self.invalidate_telemetry_summary_cache()
         self.broadcaster.notify(ev)
         notifier = self.sound_notifier
         feishu = self.feishu_bot
@@ -2598,10 +2620,13 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             window_hours = self._parse_int_param(q1("window_hours", "168"), 168, min_val=1, max_val=2160)
             ignore_baseline = q1("ignore_baseline", "0") in ("1", "true", "yes")
             baseline_at = "" if ignore_baseline else str(self.app.store.get_setting("telemetry_baseline_at", "") or "")
-            cache_key = (window_hours, baseline_at)
+            wm_fn = getattr(self.app, "_telemetry_db_watermark", None)
+            watermark = wm_fn() if callable(wm_fn) else (0, 0, 0, 0)
+            cache_key = (window_hours, baseline_at, watermark)
             now_mono = time.monotonic()
             cached_payload: dict[str, Any] | None = None
             with self.app._telemetry_summary_cache_lock:
+                start_gen = getattr(self.app, "_telemetry_summary_cache_gen", 0)
                 hit = self.app._telemetry_summary_cache.get(cache_key)
                 if hit is not None and (now_mono - hit[0]) < self.app._telemetry_summary_cache_ttl_sec:
                     cached_payload = hit[1]
@@ -2621,10 +2646,11 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 "unitCost": self._unit_cost_summary(window_hours, baseline_at or None),
             }
             with self.app._telemetry_summary_cache_lock:
-                cache = self.app._telemetry_summary_cache
-                if cache_key not in cache and len(cache) >= 16:
-                    cache.pop(next(iter(cache)), None)
-                cache[cache_key] = (time.monotonic(), payload)
+                if getattr(self.app, "_telemetry_summary_cache_gen", 0) == start_gen:
+                    cache = self.app._telemetry_summary_cache
+                    if cache_key not in cache and len(cache) >= 16:
+                        cache.pop(next(iter(cache)), None)
+                    cache[cache_key] = (now_mono, payload)
             self._send_json(payload, close=is_cli)
             return
 
@@ -3780,17 +3806,24 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/telemetry/baseline":
             action = str(body.get("action") or "").strip().lower()
+            inv = getattr(self.app, "invalidate_telemetry_summary_cache", None)
             if action == "reset":
                 ts = datetime.now(timezone.utc).isoformat()
                 self.app.store.set_setting("telemetry_baseline_at", ts)
-                with self.app._telemetry_summary_cache_lock:
-                    self.app._telemetry_summary_cache.clear()
+                if callable(inv):
+                    inv()
+                else:
+                    with self.app._telemetry_summary_cache_lock:
+                        self.app._telemetry_summary_cache.clear()
                 self._send_json({"ok": True, "baselineAt": ts}, close=is_cli)
                 return
             if action == "clear":
                 self.app.store.set_setting("telemetry_baseline_at", "")
-                with self.app._telemetry_summary_cache_lock:
-                    self.app._telemetry_summary_cache.clear()
+                if callable(inv):
+                    inv()
+                else:
+                    with self.app._telemetry_summary_cache_lock:
+                        self.app._telemetry_summary_cache.clear()
                 self._send_json({"ok": True, "baselineAt": None}, close=is_cli)
                 return
             raise StoreError("invalid_baseline_action", "仅支持 reset 或 clear", status=400)
@@ -3969,6 +4002,9 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 event_id = record_telemetry_event(self.app.store.db_path, body)
             except ValueError as exc:
                 raise StoreError("invalid_telemetry_event", str(exc)[:200]) from exc
+            inv = getattr(self.app, "invalidate_telemetry_summary_cache", None)
+            if callable(inv):
+                inv()
             self._send_json({"ok": True, "id": event_id}, close=is_cli)
             return
 

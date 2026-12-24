@@ -843,6 +843,174 @@
     "阻塞待处理": "Blocked, pending action",
     "已暂停派工": "Dispatch paused",
     "已验收 · 当前待核": "Accepted · Pending current check",
+    "未绑定": "Unbound",
+    "未接入": "Not connected",
+    "已上报": "Reported",
+    "端": "agents",
+    "实时同步": "Live sync",
+    "cc-switch 实时同步": "cc-switch live sync",
+    "申请切换配置": "Request Profile Switch",
+    "供应商配置切换": "Provider Profile Switching",
+    "OpenCode Go · 共享订阅池": "OpenCode Go · Shared Subscription Pool",
+    "OpenCode Go · 订阅池": "OpenCode Go · Subscription Pool",
+    "账号池": "Account Pool",
+    "上次额度": "Previous quota",
+    "月度总额度（Kimi / Code 拆分）无官方公开 API。": "Monthly total quota (Kimi / Code split) has no official public API.",
+    "查看官方订阅页": "Open Official Subscription Page",
+    "Gemini 网页端通过官方自定义远程 MCP 接入（Tailscale Funnel + OAuth 2.0）。": "Gemini Web connects via official custom remote MCP (Tailscale Funnel + OAuth 2.0).",
+    "查看官方额度页": "Open Official Quota Page",
+    "打开 Gemini 自定义连接器": "Open Gemini Custom Connectors",
+    "打开连接器配置": "Open Connector Settings",
+    "打开桌面客户端": "Open Desktop Client",
+    "重新登录授权": "Re-authenticate",
+    "继续换号": "Continue Switch",
+    "已取消换号。": "Account switch cancelled.",
+    "打开 Kimi 授权页": "Open Kimi Auth Page",
+    "立即续期 Kimi Official": "Renew Kimi Official now",
+    "换号或重新登录 Kimi Official": "Switch account or re-login Kimi Official",
+    "额度数据已更新": "Quota data updated",
+    "端侧接入与凭据": "Agent Connections & Credentials",
+    "已就绪": "Ready",
+    "待验证": "Pending verification",
+    "配置连接": "Configure",
+    "重新验证": "Re-verify",
+    "已实测正常": "Verified OK",
+    "快照通道在线（服务与锁待核验）": "Snapshot channel online (service & lock pending check)",
+    "申请确认新版": "Request Version Approval",
+    "待自检": "Pending self-check",
+    "可立即参与任务": "Ready to join tasks immediately",
+    "当前暂无阶段成果": "No stage results yet",
+    "等待开始新协作": "Ready to start a new collaboration",
+    "成员完成交回、记录短结论或产物验收后，将在此集中展示真实成果与依据。": "Once members deliver results, short conclusions, or accepted deliverables, verified outcomes and evidence will appear here.",
+    "在左侧输入任务目标后，可在此直接查看交付成果、切换到看板追踪多卡进度，或在改动页核对 Diff。": "Enter a goal on the left to inspect deliverables here, switch to Board to track cards, or review diffs in Changes.",
+    "交付核对与独立审查": "Deliverable Check & Independent Review",
+    "查看审查记录": "View Review Log",
+    "非代码类任务不会产生 Git worktree 代码改动；请切换到「成果」核对交回正文与依据，或点击右上角查看独立审查记录。": "Non-code tasks do not produce Git worktree diffs; switch to Results to review deliverables and evidence, or view the independent review log above.",
+    "代码卡": "Code Card",
+    "冲突": "Conflict",
+    "旧版数据暂缺": "Unavailable in legacy data",
+    "当前摘要未包含逐调用缓存账本字段": "Current summary does not include per-call cache ledger fields",
+    "当前数据源未返回逐调用缓存账本（旧版服务或历史快照）。": "Current data source did not return a per-call cache ledger (legacy server or snapshot).",
+    "暂无验证样本": "No verification samples",
+    "查看真实逐调用缓存账本": "View real per-call cache ledger",
+    "运行中主任务不可归档": "Active main task cannot be archived",
+    "运行中的当前主任务不能删除": "Active main task cannot be deleted",
+    "运行中的当前主任务不能归档": "Active main task cannot be archived",
+    "未检测到局域网地址": "No LAN address detected",
+    "受控管理发起": "Request Controlled Admin Action",
+    "原生端填新会话 ID（手动端留空）": "Enter new session ID for native agents (leave blank for manual)",
+    "收起待确认抽屉": "Close pending drawer",
+    "收起方案抽屉": "Close plan drawer",
+    "例如：D:\\Work\\my-project": "e.g. D:\\Work\\my-project",
+    "保存结果待确认，请刷新核对": "Save result unconfirmed; please refresh to verify",
+    "任务名称未保存": "Task name not saved",
+    "保存结果待核对": "Save result pending check",
+    "执行方式未保存": "Execution mode not saved",
+    "已保存执行方式，适用于后续派工": "Execution mode saved for future dispatches",
+    "该任务当前无待确认事项": "No pending confirmations for this task",
+    "实时快照已过期或任务不一致，未能生成比稿汇总。": "Live snapshot expired or task mismatch; could not generate bake-off summary.",
+    "比稿汇总请求失败，请稍后重试。": "Bake-off summary request failed; please retry later.",
+    "PIN 已锁定，请稍后重试。": "PIN is locked; please retry later.",
+    "PIN 已暂时锁定。": "PIN is temporarily locked.",
+    "请输入配对 PIN。": "Please enter the pairing PIN.",
+    "服务端未配置配对 PIN。": "Pairing PIN is not configured on the server.",
+    "配对 PIN 错误，请重试。": "Incorrect pairing PIN; please retry.",
+    "网络异常，请重试。": "Network error; please retry.",
+  };
+
+  var ZH_EN_PHRASES = {
+    "正用于：{roles}": "Used for: {roles}",
+    "正用于: {roles}": "Used for: {roles}",
+    "v{version} · 零模型调用": "v{version} · Zero Model Calls",
+    "任务 {taskId} 验收合入完成": "Task {taskId} accepted & merged",
+    "已加载近 {hours} 小时真实使用数据（本地 SQLite）": "Loaded real usage data for the last {hours} hours (local SQLite)",
+    "已从基线 {baseline} 起汇总（本地 SQLite）": "Aggregated from baseline {baseline} (local SQLite)",
+    "已交回 {delivered}/{total} · 进行中 {active} · 受阻 {blocked}": "Delivered {delivered}/{total} · Active {active} · Blocked {blocked}",
+    "已交回 {delivered}/{total} · 进行中 {active}": "Delivered {delivered}/{total} · Active {active}",
+    "已交回 {delivered}/{total} · 受阻 {blocked}": "Delivered {delivered}/{total} · Blocked {blocked}",
+    "已交回 {delivered}/{total}": "Delivered {delivered}/{total}",
+    "当前共有 {count} 张代码卡已交回改动（涉及 {agents} 个成员）": "{count} code cards have returned changes ({agents} members involved)",
+    "涉及成员：{roles}": "Involved members: {roles}",
+    "有 {count} 项待拍板决定需确认": "{count} decisions need your confirmation",
+    "其余 {count} 个备用账号 · 最高可用 {pct}%": "{count} backup accounts · Best available {pct}%",
+    "其余 {count} 个备用账号": "{count} backup accounts",
+    "{count} 个备用账号": "{count} backup accounts",
+    "{pct}% · {days} 天 {hours} 小时后重置": "{pct}% · resets in {days}d {hours}h",
+    "{pct}% · {hours} 小时后重置": "{pct}% · resets in {hours}h",
+    "{pct}% · {minutes} 分钟后重置": "{pct}% · resets in {minutes}m",
+    "设为 {role} 当前账号": "Set as current account for {role}",
+    "查看 {role} 模型与推理等级": "View {role} model and reasoning effort",
+    "选择 {role} 配置": "Choose {role} configuration",
+    "{role} 供应商配置": "{role} provider configuration",
+    "待确认：{provider}": "Pending confirmation: {provider}",
+    "待确认窗批准：{provider}": "Pending confirmation dialog approval: {provider}",
+    "当前共有 {count} 份成员改动可对比": "{count} member change sets to compare",
+    "当前任务为「{type}」，不涉及代码 Diff": "This task is \"{type}\" and has no code diff",
+    "缓存 {value}": "Cache {value}",
+    "覆盖 {covered}/{total} + 汇总 {summary} · 漏报 {unreported}": "Coverage {covered}/{total} + Summary {summary} · Unreported {unreported}",
+    "覆盖 {covered}/{total} · 漏报 {unreported}": "Coverage {covered}/{total} · Unreported {unreported}",
+    "覆盖 {covered}/{total} + 汇总 {summary}": "Coverage {covered}/{total} + Summary {summary}",
+    "覆盖 {covered}/{total}": "Coverage {covered}/{total}",
+    "冲突 {count} 处 · 漏报 {unreported} 笔": "{count} conflicts · {unreported} unreported",
+    "冲突 {count} 处 · 漏报 {unreported}": "{count} conflicts · {unreported} unreported",
+    "冲突 {count} 处": "{count} conflicts",
+    "漏报 {count} 笔": "{count} unreported",
+    "运行正常（v{version}） · 回滚快照就绪": "Running normally (v{version}) · Rollback snapshot ready",
+    "运行正常（v{version}）": "Running normally (v{version})",
+    "外部故障 {external} · 内部故障 {internal} · 慢操作 {slow}": "External errors {external} · Internal errors {internal} · Slow ops {slow}",
+    "指纹 {fingerprint} · 内部 · {count} 次": "Fingerprint {fingerprint} · Internal · {count} times",
+    "指纹 {fingerprint} · 外部 · {count} 次": "Fingerprint {fingerprint} · External · {count} times",
+    "已同步 {synced}/{total} · 漂移 {drift} · 缺失 {missing}": "Synced {synced}/{total} · Drifted {drift} · Missing {missing}",
+    "服务地址：{address}": "Service address: {address}",
+    "运行自检：{overall}": "Self-check: {overall}",
+    "已接入能力：{count} 项": "Capabilities: {count}",
+    "进行中任务：{count} 个": "Active tasks: {count}",
+    "部署标识：{id}": "Deployment ID: {id}",
+    "应用凭证：{credentials} · 安全白名单：{whitelist}": "Credentials: {credentials} · Allowlist: {whitelist}",
+    "{count} 个账号": "{count} accounts",
+    "{count} 个文件": "{count} files",
+    "{count} 分钟": "{count} min",
+    "{count} 小时": "{count} hr",
+    "{count} 池": "{count} pools",
+    "{count} 次请求": "{count} requests",
+    "已提交 {role} 账号切换，待系统确认窗批准": "Submitted account switch for {role}; awaiting system confirmation dialog approval",
+    "已选 {count} 位优先助手，其余按任务复杂度自动安排。": "{count} preferred assistants selected; the rest are arranged automatically by task complexity.",
+    "已记住 {count} 位优先助手，新任务将自动推进": "Remembered {count} preferred assistants; new tasks will proceed automatically",
+    "已选 {count} 位偏好，当前成员尚未就绪，可先去「成员与额度」检查连接。": "{count} preferences selected; current members are not ready yet — check connections in Members & Quota.",
+    "第 {count} 轮": "Round {count}",
+    "共 {count} 项": "{count} items total",
+    "共 {count} 条": "{count} records total",
+    "{count} 条记录": "{count} records",
+    "项目（{count}）": "Projects ({count})",
+    "{count} 分钟 ({seconds}s)": "{count} min ({seconds}s)",
+    "待拍板 ({count})": "To decide ({count})",
+    "待确认 ({count})": "Pending ({count})",
+    "已选 {count} 位成员": "{count} members selected",
+    "排队中 · {reason}": "Queued · {reason}",
+    "已送达 {recipient}": "Delivered {recipient}",
+    "未送达 {recipient} · {reason}": "Undelivered {recipient} · {reason}",
+    "PIN 已锁定，请 {seconds} 秒后重试。": "PIN is locked; please retry in {seconds}s.",
+    "配对失败（{status}），请重试。": "Pairing failed ({status}); please retry.",
+    "已知缓存读 {read} / 输入 {input} · 未知 {unknown} 次": "Known cache read {read} / input {input} · {unknown} unknown",
+    "缺报按未知不计零 · 未知 {unknown} 次": "Missing telemetry stays unknown (never 0) · {unknown} unknown",
+    "整单 {tasks} · 分支 {branches}": "Tasks {tasks} · Branches {branches}",
+    "{converted} / {total} 会话": "{converted} / {total} sessions",
+    "共 {total} 次 · 拦截 {failed} 次": "{total} total · {failed} blocked",
+    "超时 {count} 次": "{count} timeouts",
+    "模型缓存口径：{text}（未知调用绝不计入分母，亦不折算为 0）": "Model cache metric: {text} (unknown calls are excluded from denominator and never counted as 0)",
+    "编排转发字节：{bytes} B（仅传输字节，非 Token 亦非计费费用）": "Orchestration forwarded bytes: {bytes} B (transport bytes only, not tokens or billing)",
+    "另有 {count} 条「会话汇总，调用覆盖未知」记录，不拆分为虚假逐次调用。": "{count} additional session-summary records with unknown call coverage (not split into synthetic calls).",
+    "另有 {count} 笔已执行派发缺少用量回执（整笔漏报），在补齐前不报单件合格交付成本。": "{count} executed dispatches are missing usage receipts (unreported); unit cost is withheld until reconciled.",
+    "已知费用小计：{detail}（覆盖 {covered} 次，缺报 {missing} 次）": "Known cost subtotal: {detail} ({covered} covered, {missing} unreported)",
+    "已知费用小计：暂无（缺报 {missing} 次，不外推估算）": "Known cost subtotal: N/A ({missing} unreported, no extrapolation)",
+    "单件合格交付成本：{currency} {amount}（{count} 件合格交付）": "Cost per qualified delivery: {currency} {amount} ({count} qualified deliveries)",
+    "最近调用明细（展示前 {shown} / 共 {total} 条 · 可核对单次分子/分母）": "Recent call details (showing first {shown} of {total} · verifiable numerator/denominator)",
+    "最近调用明细（共 {total} 条 · 可核对单次分子/分母）": "Recent call details ({total} total · verifiable numerator/denominator)",
+    "调用 {calls}（覆 {covered}/未知 {unknown}）· 分子/分母 {read}/{input} · 命中 {hit} · 转发 {bytes} B": "Calls {calls} ({covered} cov / {unknown} unk) · {read}/{input} · Hit {hit} · Fwd {bytes} B",
+    "覆 {covered}/未知 {unknown} · 读/入 {read}/{input} · 命中 {hit} · 转发 {bytes} B": "{covered} cov / {unknown} unk · Read/In {read}/{input} · Hit {hit} · Fwd {bytes} B",
+    "cc-switch 实时 · 今日 {today} · 累计 {total}": "cc-switch live · Today {today} · Total {total}",
+    "今日 {today}": "Today {today}",
+    "累计 {total}": "Total {total}",
   };
 
   var ZH_EN_RULES = [
@@ -992,6 +1160,18 @@
     ["^(\\d+) 分钟 \\((\\d+)s\\)$", "$1 min ($2s)"],
     ["^待拍板 \\((\\d+)\\)$", "To decide ($1)"],
     ["^待确认 \\((\\d+)\\)$", "Pending ($1)"],
+    ["^PIN 已锁定，请 (\\d+) 秒后重试。$", "PIN is locked; please retry in $1s."],
+    ["^配对失败（(\\d+)），请重试。$", "Pairing failed ($1); please retry."],
+    ["^(\\d+) 池$", "$1 pools"],
+    ["^(\\d+) 次请求$", "$1 requests"],
+    ["^覆盖未知 · 冲突 (\\d+) · 漏报 (\\d+)$", "Coverage unknown · $1 conflicts · $2 unreported"],
+    ["^覆盖未知 · 冲突 (\\d+)$", "Coverage unknown · $1 conflicts"],
+    ["^覆盖未知 · 漏报 (\\d+)$", "Coverage unknown · $1 unreported"],
+    ["^覆盖 (\\d+)/(\\d+) \\+ 汇总 (\\d+) · 冲突 (\\d+) · 漏报 (\\d+)$", "Coverage $1/$2 + Summary $3 · $4 conflicts · $5 unreported"],
+    ["^覆盖 (\\d+)/(\\d+) · 冲突 (\\d+) · 漏报 (\\d+)$", "Coverage $1/$2 · $3 conflicts · $4 unreported"],
+    ["^覆盖 (\\d+)/(\\d+) · 冲突 (\\d+)$", "Coverage $1/$2 · $3 conflicts"],
+    ["^读 ([^/]+) / 入 ([^·]+) · 转发 ([^ ]+) B(.*)$", "Read $1 / In $2 · Fwd $3 B$4"],
+    ["^未知（(.+)） · 转发 ([^ ]+) B(.*)$", "Unknown ($1) · Fwd $2 B$3"],
   ];
   var COMPILED_RULES = ZH_EN_RULES.map(function (pair) {
     return [new RegExp(pair[0]), pair[1]];
@@ -999,12 +1179,12 @@
 
   var LOCALE_CODES = ["zh-CN", "en", "ja", "ko", "es", "de"];
   var LOCALE_SCRIPTS = {
-    "zh-CN": "locales/zh-CN.js",
-    en: "locales/en.js",
-    ja: "locales/ja.js",
-    ko: "locales/ko.js",
-    es: "locales/es.js",
-    de: "locales/de.js"
+    "zh-CN": "/locales/zh-CN.js",
+    en: "/locales/en.js",
+    ja: "/locales/ja.js",
+    ko: "/locales/ko.js",
+    es: "/locales/es.js",
+    de: "/locales/de.js"
   };
   var LOCALE_META = {
     "zh-CN": {
@@ -1137,9 +1317,18 @@
 
   var locales = {
     "zh-CN": makeRecord("zh-CN", { meta: LOCALE_META["zh-CN"], keys: {}, phrases: {}, rules: [] }),
-    en: makeRecord("en", { meta: LOCALE_META.en, keys: ZH_TO_EN, phrases: {}, rules: ZH_EN_RULES })
+    en: makeRecord("en", { meta: LOCALE_META.en, keys: ZH_TO_EN, phrases: ZH_EN_PHRASES, rules: ZH_EN_RULES })
   };
   var loadingLocaleScripts = {};
+  var SENTINEL_ORIG = { "新任务": true, "默认项目": true };
+  var SENTINEL_TEXTS = {
+    "新任务": true, "默认项目": true,
+    "New Task": true, "Default Project": true,
+    "新しいタスク": true, "デフォルトプロジェクト": true,
+    "새 작업": true, "기본 프로젝트": true,
+    "Nueva tarea": true, "Proyecto predeterminado": true,
+    "Neue Aufgabe": true, "Standardprojekt": true
+  };
 
   function applyPhraseTemplate(template, names, match) {
     var map = {};
@@ -1373,9 +1562,16 @@
     }
     var saved = normalizeLocale(readStorage(STORAGE_KEY) || "");
     if (saved) return saved;
-    var nav = (typeof navigator !== "undefined" && (navigator.language || navigator.userLanguage)) || "";
-    var fromNav = normalizeLocale(nav);
-    if (fromNav && /^(zh|ja|ko|es|de|en)/i.test(String(nav))) return fromNav;
+    if (typeof navigator !== "undefined") {
+      var navList = Array.isArray(navigator.languages) && navigator.languages.length
+        ? navigator.languages
+        : [navigator.language || navigator.userLanguage || ""];
+      for (var i = 0; i < navList.length; i += 1) {
+        var cand = String(navList[i] || "");
+        var fromNav = normalizeLocale(cand);
+        if (fromNav && /^(zh|ja|ko|es|de|en)/i.test(cand)) return fromNav;
+      }
+    }
     return "zh-CN";
   }
 
@@ -1392,8 +1588,19 @@
   }
 
   function isBuiltInSentinelText(el) {
-    var txt = (el && typeof el.textContent === "string") ? el.textContent.trim() : "";
-    return txt === "新任务" || txt === "默认项目" || txt === "New Task" || txt === "Default Project";
+    if (!el) return false;
+    var children = el.childNodes;
+    if (textCache && children && children.length) {
+      for (var i = 0; i < children.length; i += 1) {
+        var child = children[i];
+        if (child && child.nodeType === 3) {
+          var rec = textCache.get(child);
+          if (rec && SENTINEL_ORIG[String(rec.orig || "").trim()]) return true;
+        }
+      }
+    }
+    var txt = typeof el.textContent === "string" ? el.textContent.trim() : "";
+    return Boolean(txt && SENTINEL_TEXTS[txt]);
   }
 
   function isSkippedElement(el) {
@@ -1704,10 +1911,11 @@
     if (typeof document === "undefined" || !document || typeof document.createElement !== "function") return;
     loadingLocaleScripts[code] = true;
     var script = document.createElement("script");
-    script.src = LOCALE_SCRIPTS[code] || ("locales/" + code + ".js");
+    script.src = LOCALE_SCRIPTS[code] || ("/locales/" + code + ".js");
     script.async = true;
+    var hadRecordBefore = Boolean(locales[code]);
     var onDone = function () {
-      if (started && currentLocale === code && typeof document !== "undefined" && document.body) {
+      if (!hadRecordBefore && !locales[code] && started && currentLocale === code && typeof document !== "undefined" && document.body) {
         applyDom(document);
       }
     };
@@ -1727,7 +1935,47 @@
   function registerLocale(code, payload) {
     var norm = normalizeLocale(code);
     if (!norm || !payload || typeof payload !== "object") return false;
-    locales[norm] = makeRecord(norm, payload);
+    var existing = locales[norm];
+    if (existing && (Object.keys(existing.keys || {}).length > 0 || Object.keys(existing.phrases || {}).length > 0 || (existing.rules || []).length > 0)) {
+      var mergedKeys = {};
+      var k;
+      for (k in existing.keys) {
+        if (Object.prototype.hasOwnProperty.call(existing.keys, k)) mergedKeys[k] = existing.keys[k];
+      }
+      if (payload.keys && typeof payload.keys === "object") {
+        for (k in payload.keys) {
+          if (Object.prototype.hasOwnProperty.call(payload.keys, k)) mergedKeys[k] = payload.keys[k];
+        }
+      }
+      var mergedPhrases = {};
+      for (k in existing.phrases) {
+        if (Object.prototype.hasOwnProperty.call(existing.phrases, k)) mergedPhrases[k] = existing.phrases[k];
+      }
+      if (payload.phrases && typeof payload.phrases === "object") {
+        for (k in payload.phrases) {
+          if (Object.prototype.hasOwnProperty.call(payload.phrases, k)) mergedPhrases[k] = payload.phrases[k];
+        }
+      }
+      var mergedRules = [];
+      var seenRule = {};
+      var addRule = function (pair) {
+        if (!Array.isArray(pair) || pair.length < 2) return;
+        var pat = String(pair[0]);
+        if (seenRule[pat]) return;
+        seenRule[pat] = true;
+        mergedRules.push(pair);
+      };
+      if (Array.isArray(payload.rules)) payload.rules.forEach(addRule);
+      if (Array.isArray(existing.rules)) existing.rules.forEach(addRule);
+      locales[norm] = makeRecord(norm, {
+        meta: payload.meta || existing.meta,
+        keys: mergedKeys,
+        phrases: mergedPhrases,
+        rules: mergedRules
+      });
+    } else {
+      locales[norm] = makeRecord(norm, payload);
+    }
     if (started && norm === currentLocale && typeof document !== "undefined" && document.body) {
       applyDom(document);
     }

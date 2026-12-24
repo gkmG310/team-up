@@ -190,7 +190,7 @@ fn check_python_runtime(
         }
 
         if partial_version.is_none() {
-            if let Ok(ver) = run_hidden_command(candidate, &["--version"]) {
+            if let Ok(ver) = run_hidden_command(candidate, &["-B", "--version"]) {
                 partial_version = Some(format!("{} ({})", candidate, ver));
             }
         }

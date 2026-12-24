@@ -3869,7 +3869,7 @@
         serverTaskStates.set(ref, result.data.state);
         persistLocalTaskStates();
         confirmed = true;
-      } else if (result.unavailable) {
+      } else if (result.unavailable || result.timedOut) {
         const synced = await loadProjects();
         const observed = serverTaskStates.get(ref);
         confirmed = Boolean(synced && observed?.project_id === projectId && !observed.deleted && observed.display_title === title);
@@ -3879,7 +3879,7 @@
         if (activeView === "task") renderActiveWorkspace();
         taskRenameDialog.close();
       } else {
-        taskRenameStatus.textContent = result.unavailable ? "保存结果待确认，请刷新核对" : "任务名称未保存";
+        taskRenameStatus.textContent = (result.unavailable || result.timedOut) ? "保存结果待确认，请刷新核对" : "任务名称未保存";
         taskRenameStatus.hidden = false;
       }
     } finally {
@@ -3962,7 +3962,7 @@
       },
     });
     if (!res.ok) {
-      if (res.unavailable) {
+      if (res.unavailable || res.timedOut) {
         const synced = await loadProjects();
         if (manageSeq !== taskManageSeq) return;
         const st = serverTaskStates.get(manageRef) || serverTaskStates.get(task.id) || null;
@@ -4699,7 +4699,7 @@
         }
         showToast("已保存执行方式，适用于后续派工", "ok");
       } else {
-        showToast(result.unavailable ? "保存结果待核对" : "执行方式未保存", "warn");
+        showToast((result.unavailable || result.timedOut) ? "保存结果待核对" : "执行方式未保存", "warn");
       }
     } finally {
       changingHostMode = "";
@@ -5025,6 +5025,7 @@
   }
 
   function openProjectModal() {
+    setComposerModelPopoverOpen(false);
     if (!projectModal) return;
     if (projectNameInput) projectNameInput.value = "";
     if (projectWorkspaceInput) projectWorkspaceInput.value = "";
@@ -5580,6 +5581,7 @@
 
   function setDrawer(next, opts = {}) {
     hideGanttTooltip();
+    if (next) setComposerModelPopoverOpen(false);
     if (!v5Layer2SuppressSync && next && Object.hasOwn(V5_DRAWER_TO_TAB, next)) {
       openV5Layer2(V5_DRAWER_TO_TAB[next], { sourceDrawer: next });
       return;
@@ -6222,6 +6224,9 @@
     composerModelPopover.classList.remove("is-align-right");
     if (composerModelPopover.getBoundingClientRect().right > window.innerWidth - 12) {
       composerModelPopover.classList.add("is-align-right");
+      if (composerModelPopover.getBoundingClientRect().left < 12) {
+        composerModelPopover.classList.remove("is-align-right");
+      }
     }
     syncComposerModelPopoverPane();
   }
@@ -6769,7 +6774,10 @@
     }
   });
   document.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape" && composerModelPopover && !composerModelPopover.hidden) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
       setComposerModelPopoverOpen(false);
       composerModelBtn?.focus();
     }
@@ -7007,7 +7015,9 @@
   });
 
   document.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
+      if (taskRenameDialog?.open) return;
       if (v5OnboardOpen) { event.preventDefault(); closeV5Onboarding(false); return; }
       if (v5Layer2Open) { event.preventDefault(); closeV5Layer2(); return; }
       if (projectModal && !projectModal.hidden) { event.preventDefault(); closeProjectModal(); return; }
@@ -12000,6 +12010,7 @@
 
   function openApprovalModal(mode, draftObj, targetTask) {
     hideGanttTooltip();
+    setComposerModelPopoverOpen(false);
     if (!approvalModal) return;
     if (mode === "high-il-pending" && targetTask) {
       const tgtSnap = getEffectiveSnapshot(targetTask).snapshot;
@@ -17476,6 +17487,7 @@
   }
 
   function openV5Layer2(tab, opts = {}) {
+    setComposerModelPopoverOpen(false);
     const nextTab = V5_LAYER2_TABS.includes(tab) ? tab : "team";
     const prevTab = v5Layer2Tab;
     const tabChanged = !v5Layer2Open || prevTab !== nextTab;

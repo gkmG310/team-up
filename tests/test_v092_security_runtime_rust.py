@@ -31,6 +31,16 @@ class EscapedKeyRedactionTests(unittest.TestCase):
             (r'api\u{5f}token: "brace-secret-000"', "brace-secret-000"),
             (r"corp\password: corp-secret-abc", "corp-secret-abc"),
             (r'api\u005fkey: "unclosed-secret-xyz', "unclosed-secret-xyz"),
+            (r'"api\x5fkey": "dq-hex-secret-1"', "dq-hex-secret-1"),
+            (r'"api\u{5f}key": "dq-brace-secret-2"', "dq-brace-secret-2"),
+            (r'"api\U0000005fkey": "dq-u8-secret-3"', "dq-u8-secret-3"),
+            (r"api\U0000005fkey: u8-secret-5", "u8-secret-5"),
+            (r"pass\U00000077ord: u8-secret-6", "u8-secret-6"),
+            (r"api\u005fkey: `unclosed-bt-secret-10", "unclosed-bt-secret-10"),
+            (r"api\u005fkey: \leading-bs-secret-11", "leading-bs-secret-11"),
+            (r"api\u005fkey: part1\part2-secret-12", "part2-secret-12"),
+            (r'api\u005fkey: ["arr-secret-15", "arr-secret-16"]', "arr-secret-16"),
+            (r'api\u005fkey: {a: "obj-secret-13", b: "obj-secret-14"}', "obj-secret-14"),
         ]
         for raw, secret in samples:
             with self.subTest(raw=raw):
@@ -41,10 +51,24 @@ class EscapedKeyRedactionTests(unittest.TestCase):
                 self.assertIn("[SECRET_REDACTED]", out_redact)
                 self.assertIn("[SECRET_REDACTED]", out_secrets)
 
+    def test_multiline_escaped_identifiers_redacted_in_document(self) -> None:
+        docs = [
+            ('const pass\\u0077ord = `\nsuper-secret-multiline-js\n`;', ".js", "super-secret-multiline-js"),
+            ('const api\\u005fkey = [\n  "super-secret-arr-1"\n];', ".js", "super-secret-arr-1"),
+            ('api\\u005fkey = """\nsuper-secret-py\n"""', ".py", "super-secret-py"),
+            ('"api\\U0000005fkey": "super-secret-json"', ".json", "super-secret-json"),
+        ]
+        for doc, suffix, secret in docs:
+            with self.subTest(suffix=suffix, secret=secret):
+                out, _ = readable_diff._redact_document_checked(doc, suffix=suffix)
+                self.assertNotIn(secret, out, f"multiline doc leaked secret: {out}")
+
     def test_escaped_key_redactor_preserves_windows_paths_and_metrics(self) -> None:
         safe_samples = [
             r"C:\Users\Administrator\notes: ok",
             r"C:\users\demo\config: ready",
+            r"C:\Users\alice\secret\notes: ok",
+            r"D:\Teamup\src\token_manager\config: ready",
             "max_tokens: 4096",
         ]
         for raw in safe_samples:

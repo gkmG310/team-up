@@ -76,6 +76,7 @@ jobs:
               'test_v088_*.py',
               'test_v090_*.py',
               'test_v091_*.py',
+              'test_v092_*.py',
               'test_v084_mobile_pwa.py',
           ]
           files = []
@@ -106,7 +107,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(window/kimi_vendor/*.js desktop/ui/*.js)
+          files=(window/kimi_vendor/*.js window/kimi_vendor/locales/*.js desktop/ui/*.js)
           if [ "${#files[@]}" -eq 0 ]; then
             echo "No frontend JS files found." >&2
             exit 1

@@ -73,7 +73,7 @@ _UNCLOSED_KV_RE = re.compile(
     rf'([ \t]*(?::?=|:)[ \t]*)(?:{_STRING_PREFIX_RE_PART}?["\'][^\r\n]*)',
 )
 _ASSIGN_START_RE = re.compile(
-    r'^([ \t]*(?:(?:export|const|let|var|readonly)[ \t]+)*)([A-Za-z0-9_-]+)'
+    r'^([ \t]*(?:(?:export|const|let|var|readonly)[ \t]+)*)([A-Za-z0-9_\\{}-]+)'
     r'([ \t]*(?::?=|:)[ \t]*)(.*)$',
     re.IGNORECASE,
 )
@@ -170,8 +170,14 @@ _ESCAPED_KV_SEP_RE = re.compile(r"[ \t]*(?:={2,3}|:?=|:)[ \t]*")
 _ESCAPED_KV_VAL_RE = re.compile(
     rf'(?:{_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')'
     rf'|`(?:\\.|[^`\\\r\n])*`'
+    rf'|`[^\r\n]*'
     rf'|{_STRING_PREFIX_RE_PART}?["\'][^\r\n]*'
-    rf'|[^\s,;"\\\'`]+)'
+    rf'|[^\s,;"\'`]+)'
+)
+
+
+_HAS_UNICODE_HEX_ESCAPE_RE = re.compile(
+    r'\\(?:u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]{1,6}\}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{2})'
 )
 
 
@@ -204,14 +210,37 @@ def _redact_escaped_assignment_kv(text: str, *, suffix: str = "") -> str:
         if "\\" not in raw_key:
             i = sep_m.end()
             continue
+        # Skip Windows drive paths like C:\Users\alice\secret\notes: ok unless a real hex/unicode escape appears.
+        is_win_drive_path = (
+            k_start >= 2
+            and text[k_start] == "\\"
+            and text[k_start - 1] == ":"
+            and text[k_start - 2].isalpha()
+            and (k_start == 2 or not (text[k_start - 3].isalnum() or text[k_start - 3] == "_"))
+        )
+        if is_win_drive_path and not _HAS_UNICODE_HEX_ESCAPE_RE.search(raw_key):
+            i = sep_m.end()
+            continue
         decoded_key = _decode_single_quoted_key(raw_key)
         is_sensitive = _is_sensitive_identifier(decoded_key) or _is_sensitive_identifier(raw_key)
         if not is_sensitive:
             i = sep_m.end()
             continue
-        val_m = _ESCAPED_KV_VAL_RE.match(text, sep_m.end())
+        val_start = sep_m.end()
+        if val_start >= n:
+            i = n
+            break
+        if text[val_start] in ("{", "["):
+            end_idx, _, _ = _scan_balanced_container(text, val_start)
+            next_pos = (end_idx + 1) if end_idx is not None else n
+            out.append(text[emit_pos:val_start])
+            out.append(_REDACTED)
+            emit_pos = next_pos
+            i = next_pos
+            continue
+        val_m = _ESCAPED_KV_VAL_RE.match(text, val_start)
         if val_m is None:
-            i = sep_m.end()
+            i = val_start
             continue
         val = val_m.group(0)
         if val == _REDACTED or _is_numeric_token_metric(decoded_key, val):
@@ -220,7 +249,7 @@ def _redact_escaped_assignment_kv(text: str, *, suffix: str = "") -> str:
         if suffix == ".py" and decoded_key in _PY_NON_SECRET_TUPLE_KEYS and sep_m.group(0).strip() in ("==", "==="):
             i = val_m.end()
             continue
-        out.append(text[emit_pos : sep_m.end()])
+        out.append(text[emit_pos:val_start])
         out.append(_REDACTED)
         emit_pos = val_m.end()
         i = val_m.end()
@@ -353,11 +382,28 @@ def _decode_single_quoted_key(inner: str) -> str:
                         out.append(chr(int(hex_part, 16)))
                         i += 6
                         continue
+            elif nxt == "U" and i + 10 <= n:
+                hex_part = inner[i + 2 : i + 10]
+                if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                    cp = int(hex_part, 16)
+                    if cp <= 0x10FFFF:
+                        out.append(chr(cp))
+                        i += 10
+                        continue
             elif nxt == "x" and i + 4 <= n:
                 hex_part = inner[i + 2 : i + 4]
                 if all(c in "0123456789abcdefABCDEF" for c in hex_part):
                     out.append(chr(int(hex_part, 16)))
                     i += 4
+                    continue
+            elif nxt in "01234567":
+                oct_end = i + 2
+                while oct_end < min(n, i + 4) and inner[oct_end] in "01234567":
+                    oct_end += 1
+                cp = int(inner[i + 1 : oct_end], 8)
+                if cp <= 0xFF:
+                    out.append(chr(cp))
+                    i = oct_end
                     continue
             elif nxt in ("'", '"', "\\", "/"):
                 out.append(nxt)
@@ -370,16 +416,18 @@ def _decode_single_quoted_key(inner: str) -> str:
 
 def _decode_key_token(raw_key: str) -> tuple[str | None, bool]:
     stripped = raw_key.strip()
-    if stripped.startswith('"') and stripped.endswith('"'):
+    has_escape = "\\u" in stripped or "\\U" in stripped or "\\x" in stripped
+    if stripped.startswith('"') and stripped.endswith('"') and len(stripped) >= 2:
         try:
             decoded = json.loads(stripped)
             return (decoded if isinstance(decoded, str) else None), False
         except Exception:
-            return None, ("\\" in stripped)
+            return _decode_single_quoted_key(stripped[1:-1]), ("\\" in stripped)
     if stripped.startswith("'") and stripped.endswith("'") and len(stripped) >= 2:
-        has_escape = "\\u" in stripped or "\\x" in stripped
         return _decode_single_quoted_key(stripped[1:-1]), has_escape
-    return stripped, ("\\u" in stripped or "\\x" in stripped)
+    if "\\" in stripped:
+        return _decode_single_quoted_key(stripped), has_escape
+    return stripped, has_escape
 
 
 def _scan_quoted_end(text: str, start: int, quote_ch: str) -> int | None:
@@ -816,7 +864,12 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
             numeric_yaml_indent = None
 
         assign_m = _ASSIGN_START_RE.match(line) if ("=" in line or ":" in line) else None
-        if assign_m and _is_sensitive_identifier(assign_m.group(2)):
+        assign_lhs_decoded = (
+            _decode_single_quoted_key(assign_m.group(2))
+            if (assign_m and "\\" in assign_m.group(2))
+            else (assign_m.group(2) if assign_m else "")
+        )
+        if assign_m and (_is_sensitive_identifier(assign_lhs_decoded) or _is_sensitive_identifier(assign_m.group(2))):
             lhs_prefix, lhs_key, sep, rhs = assign_m.groups()
             lhs = f"{lhs_prefix}{lhs_key}"
             rhs_strip = rhs.lstrip()

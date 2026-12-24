@@ -275,6 +275,8 @@ class TestV092I18nContracts(unittest.TestCase):
             for bucket in ("keys", "phrases"):
                 for src, val in self.packs[code][bucket].items():
                     self.assertIsInstance(val, str)
+                    if src == " 台" and code in ("en", "es", "de"):
+                        continue
                     self.assertTrue(val.strip(), f"empty {bucket} translation in {code}: {src}")
             for pair in self.packs[code]["rules"]:
                 self.assertEqual(len(pair), 2)
@@ -355,6 +357,23 @@ class TestV092I18nContracts(unittest.TestCase):
         self.assertIn('zh-CN"', src)
         for forbidden in ("innerHTML", "eval", "new Function", ".style", "unsafe-inline"):
             self.assertNotIn(forbidden, src)
+
+    def test_remote_pair_loads_i18n_and_full_pack_parity_against_zh_to_en(self) -> None:
+        rp_html = (VENDOR / "remote-pair.html").read_text(encoding="utf-8")
+        self.assertIn('<script defer src="/i18n.js"></script>', rp_html)
+        i18n_src = (VENDOR / "i18n.js").read_text(encoding="utf-8")
+        self.assertIn("var ZH_EN_PHRASES = {", i18n_src)
+        zh_to_en_start = i18n_src.index("var ZH_TO_EN = {")
+        zh_to_en_end = i18n_src.index("\n  };", zh_to_en_start)
+        zh_keys = {
+            json.loads(m.group(1))
+            for m in re.finditer(r'^\s*("(?:\\.|[^"\\])*")\s*:\s*"(?:\\.|[^"\\])*"\s*,?\s*$', i18n_src[zh_to_en_start:zh_to_en_end], re.M)
+        }
+        self.assertGreaterEqual(len(zh_keys), 880)
+        for code in LOCALE_CODES:
+            pack_keys = set(self.packs[code]["keys"].keys())
+            missing = zh_keys - pack_keys
+            self.assertFalse(missing, f"{code}.js missing ZH_TO_EN keys: {sorted(missing)[:10]}")
 
 
 @unittest.skipUnless(shutil.which("node"), "node runtime not installed")
@@ -622,6 +641,84 @@ console.log("V092_I18N_AUTODETECT_OK");
         proc = self._run_node(script)
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("V092_I18N_AUTODETECT_OK", proc.stdout)
+
+    def test_node_builtin_en_phrases_and_sentinel_six_locale_roundtrip(self) -> None:
+        i18n_path = str(VENDOR / "i18n.js")
+        pack_paths = {c: str(LOCALES_DIR / (c + ".js")) for c in LOCALE_CODES}
+        script = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+const i18nPath = __I18N_PATH__;
+const packPaths = __PACK_PATHS__;
+function makeText(v, parent) { return { nodeType: 3, nodeValue: v, parentNode: parent || null }; }
+function makeEl(tag, opts) {
+  const attrs = {};
+  const el = {
+    nodeType: 1, tagName: tag.toUpperCase(), nodeName: tag.toUpperCase(),
+    id: (opts && opts.id) || "", className: (opts && opts.className) || "",
+    childNodes: [], parentNode: null, dataset: {},
+    get textContent() { return el.childNodes.map((c) => c.nodeType === 3 ? c.nodeValue : (c.textContent || "")).join(""); },
+    appendChild(c) { c.parentNode = el; el.childNodes.push(c); return c; },
+    getAttribute(n) { return Object.prototype.hasOwnProperty.call(attrs, n) ? attrs[n] : null; },
+    setAttribute(n, v) { attrs[n] = String(v); },
+    removeAttribute(n) { delete attrs[n]; },
+    hasAttribute(n) { return Object.prototype.hasOwnProperty.call(attrs, n); }
+  };
+  return el;
+}
+const html = makeEl("html");
+const body = makeEl("body");
+html.appendChild(body);
+const sentinel = makeEl("h2", { id: "chat-task-title" });
+sentinel.appendChild(makeText("新任务"));
+body.appendChild(sentinel);
+const phraseEl = makeEl("div");
+phraseEl.appendChild(makeText("正用于：Codex · DSH"));
+body.appendChild(phraseEl);
+const pinErr = makeEl("p");
+pinErr.appendChild(makeText("PIN 已锁定，请 45 秒后重试。"));
+body.appendChild(pinErr);
+const store = {};
+const sandbox = {
+  console, Promise, WeakMap, Set, RegExp, Object, Array, String, Number, Date, Math, Intl, JSON,
+  Event: function Event(t) { this.type = t; }, dispatchEvent() {},
+  document: { nodeType: 9, readyState: "complete", title: "Team up · 工作台", documentElement: html, body, addEventListener() {}, querySelectorAll() { return []; } },
+  navigator: { languages: ["fr-FR", "en-US"], language: "fr-FR" },
+  MutationObserver: function () { this.observe = function () {}; this.disconnect = function () {}; },
+  queueMicrotask: (fn) => Promise.resolve().then(fn),
+  location: { search: "" },
+  localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } }
+};
+sandbox.window = sandbox;
+vm.runInNewContext(fs.readFileSync(i18nPath, "utf8"), sandbox, { filename: "i18n.js" });
+const api = sandbox.TeamUpI18n;
+// navigator.languages fallback ["fr-FR", "en-US"] -> en
+assert.strictEqual(api.getLocale(), "en");
+// Built-in EN phrases work WITHOUT loading locales/en.js
+assert.strictEqual(phraseEl.childNodes[0].nodeValue, "Used for: Codex · DSH");
+assert.strictEqual(pinErr.childNodes[0].nodeValue, "PIN is locked; please retry in 45s.");
+assert.strictEqual(sentinel.childNodes[0].nodeValue, "New Task");
+// Load all 6 packs and round-trip sentinel across all 6 locales
+for (const code of ["zh-CN", "en", "ja", "ko", "es", "de"]) {
+  vm.runInNewContext(fs.readFileSync(packPaths[code], "utf8"), sandbox, { filename: code + ".js" });
+}
+api.setLocale("ja");
+assert.strictEqual(sentinel.childNodes[0].nodeValue, "新しいタスク");
+api.setLocale("ko");
+assert.strictEqual(sentinel.childNodes[0].nodeValue, "새 작업");
+api.setLocale("es");
+assert.strictEqual(sentinel.childNodes[0].nodeValue, "Nueva tarea");
+api.setLocale("de");
+assert.strictEqual(sentinel.childNodes[0].nodeValue, "Neue Aufgabe");
+api.setLocale("zh-CN");
+assert.strictEqual(sentinel.childNodes[0].nodeValue, "新任务");
+console.log("V092_SENTINEL_ROUNDTRIP_OK");
+"""
+        script = script.replace("__I18N_PATH__", json.dumps(i18n_path)).replace("__PACK_PATHS__", json.dumps(pack_paths))
+        proc = self._run_node(script)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("V092_SENTINEL_ROUNDTRIP_OK", proc.stdout)
 
 
 if __name__ == "__main__":

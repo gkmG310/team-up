@@ -361,8 +361,9 @@ def run_daemon(
     data_root.mkdir(parents=True, exist_ok=True)
     (data_root / "logs").mkdir(parents=True, exist_ok=True)
 
-    mutex_dir = data_root if skip_session_publish else cli_session_dir()
-    mutex = None if skip_mutex else _acquire_single_instance_mutex(lock_dir=mutex_dir)
+    # Scope single-instance lock strictly to data_root so distinct --data-dir
+    # instances never collide and same --data-dir instances never split-brain SQLite.
+    mutex = None if skip_mutex else _acquire_single_instance_mutex(lock_dir=data_root)
     scheduler: DispatchScheduler | None = None
     httpd: TeamUpHTTPServer | None = None
     sound_notifier: SystemSoundNotifier | None = None

@@ -135,7 +135,7 @@ class TestV092UiPopoverTelemetryStatic(unittest.TestCase):
         self.assertIn(".workbench-v3 .todos-chat-pane:has(.composer-model-popover:not([hidden]))", css)
         rule = _css_rule(css, ".workbench-v3 .todos-chat-pane.has-open-popover")
         self.assertIn("position: relative;", rule)
-        self.assertIn("z-index: 40;", rule)
+        self.assertIn("z-index: 15;", rule)
         # Existing popover rule contract must remain untouched.
         self.assertIn(".composer-model-popover {\n  position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 22;", css)
 
@@ -155,8 +155,9 @@ class TestV092UiPopoverTelemetryStatic(unittest.TestCase):
 
         escape_fn = _extract_js_function(
             self.workbench,
-            '(event) => {\n    if (event.key === "Escape") {\n      if (v5OnboardOpen)',
+            '(event) => {\n    if (event.isComposing || event.keyCode === 229) return;\n    if (event.key === "Escape") {',
         )
+        self.assertIn("taskRenameDialog?.open", escape_fn)
         self.assertIn("closeTaskBriefPanel()", escape_fn)
         self.assertLess(escape_fn.index("closeTaskBriefPanel()"), escape_fn.index("if (activeDrawer)"))
         close_fn = _extract_js_function(
@@ -513,7 +514,7 @@ console.log("MODEL_POPOVER_PANE_OK");
         )
         listener_src = _extract_js_function(
             self.workbench,
-            '(event) => {\n    if (event.key === "Escape") {\n      if (v5OnboardOpen)',
+            '(event) => {\n    if (event.isComposing || event.keyCode === 229) return;\n    if (event.key === "Escape") {',
         )
         script = """
 const assert = require("assert");
@@ -539,6 +540,7 @@ assert.strictEqual(closeTaskBriefPanelImpl(), false, "already hidden brief must 
 
 const v5OnboardOpen = false;
 const v5Layer2Open = false;
+const taskRenameDialog = { open: false };
 const projectModal = { hidden: true };
 const approvalModal = { hidden: true };
 let activeDrawer = "";
@@ -553,7 +555,14 @@ let closeCalls = 0;
 function closeTaskBriefPanel() { closeCalls += 1; return true; }
 const keydownHandler = eval("(" + LISTENER_SRC + ")");
 chatBriefPanel.hidden = false;
+// IME composition and open <dialog> must not close the brief panel behind them.
 let prevented = false;
+keydownHandler({ key: "Escape", isComposing: true, preventDefault() { prevented = true; } });
+assert.strictEqual(closeCalls, 0);
+taskRenameDialog.open = true;
+keydownHandler({ key: "Escape", preventDefault() { prevented = true; } });
+assert.strictEqual(closeCalls, 0);
+taskRenameDialog.open = false;
 keydownHandler({ key: "Escape", preventDefault() { prevented = true; } });
 assert.strictEqual(prevented, true);
 assert.strictEqual(closeCalls, 1);
