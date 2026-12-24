@@ -174,13 +174,4 @@ teamup remote-mcp setup
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 版本演进记录与路线图单一真相页（当前基线 `v0.9.2`） |
 
 ## 测试与许可
-
-```bash
-# macOS / Linux
-PYTHONPATH=src python3 -B -m unittest discover -s tests -p "test_*.py"
-
-# Windows (PowerShell)
-$env:PYTHONPATH = "src"; python -B -m unittest discover -s tests -p "test_*.py"
-```
-
-基于 [MITNC-1.0](LICENSE) 协议发布（`LicenseRef-MITNC-1.0`）· 第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+基于 [NC-1.0](LICENSE) 协议发布（`LicenseRef-NC-1.0`）· 第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
