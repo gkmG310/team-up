@@ -2813,6 +2813,8 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             _tok, cookie_hdr = self.app.remote_access.create_session(
                 self.headers.get("User-Agent") or "",
                 is_https=is_https,
+                replace_cookie="; ".join(self.headers.get_all("Cookie") or []),
+                dedupe_user_agent=True,
             )
             self._send_json(
                 {

@@ -14105,9 +14105,13 @@
     if (opsLanStatusMsg) {
       if (typeof opts.status === "string") {
         opsLanStatusMsg.textContent = opts.status;
+        if (opsLanStatusMsg.dataset) {
+          opsLanStatusMsg.dataset.lanTransient = opts.status === "已保存，需重载生效" ? "1" : "0";
+        }
       } else {
         const curMsg = String(opsLanStatusMsg.textContent || "").trim();
         const isTransient = !curMsg
+          || (opsLanStatusMsg.dataset && opsLanStatusMsg.dataset.lanTransient === "1")
           || curMsg === "正在重载，等待新进程就绪…"
           || curMsg === "正在发起重载…"
           || curMsg === "读取局域网访问状态失败"
@@ -14117,6 +14121,7 @@
           || curMsg === "未开启";
         if (isTransient) {
           opsLanStatusMsg.textContent = needsReload ? "已保存，需重载生效" : (enabled ? "已开启" : "未开启");
+          if (opsLanStatusMsg.dataset) opsLanStatusMsg.dataset.lanTransient = "1";
         }
       }
     }
@@ -14138,6 +14143,7 @@
     if (!res.ok || !res.data || typeof res.data !== "object") {
       if (opsLanStatusMsg && !String(opsLanStatusMsg.textContent || "").trim()) {
         opsLanStatusMsg.textContent = res.unavailable ? "当前环境不支持局域网访问" : "读取局域网访问状态失败";
+        if (opsLanStatusMsg.dataset) opsLanStatusMsg.dataset.lanTransient = "1";
       }
       return;
     }
@@ -14259,7 +14265,10 @@
   async function reloadForLanBindChange() {
     if (!opsLanAccessBox || !lanAccessIsLocal()) return;
     if (opsLanReloadBtn) opsLanReloadBtn.disabled = true;
-    if (opsLanStatusMsg) opsLanStatusMsg.textContent = "正在发起重载…";
+    if (opsLanStatusMsg) {
+      opsLanStatusMsg.textContent = "正在发起重载…";
+      if (opsLanStatusMsg.dataset) opsLanStatusMsg.dataset.lanTransient = "1";
+    }
     try {
       const out = await apiJson("/api/ops/drain", {
         method: "POST",
@@ -14287,7 +14296,10 @@
         renderOpsCard(latestOpsCard);
       }
       if (opsLanReloadBtn) opsLanReloadBtn.hidden = true;
-      if (opsLanStatusMsg) opsLanStatusMsg.textContent = "正在重载，等待新进程就绪…";
+      if (opsLanStatusMsg) {
+        opsLanStatusMsg.textContent = "正在重载，等待新进程就绪…";
+        if (opsLanStatusMsg.dataset) opsLanStatusMsg.dataset.lanTransient = "1";
+      }
       if (typeof scheduleOpsUpgradePoll === "function") scheduleOpsUpgradePoll();
     } catch (_) {
       if (opsLanReloadBtn) opsLanReloadBtn.hidden = false;

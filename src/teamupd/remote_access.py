@@ -1237,6 +1237,8 @@ class RemoteAccessManager:
         is_https: bool = True,
         ttl_sec: int = DEFAULT_SESSION_TTL_SECONDS,
         now: datetime | None = None,
+        replace_cookie: str = "",
+        dedupe_user_agent: bool = False,
     ) -> tuple[str, str]:
         if isinstance(ttl_sec, bool) or not isinstance(ttl_sec, int) or ttl_sec <= 0:
             raise ValueError("invalid_ttl_sec: must be a positive integer")
@@ -1244,16 +1246,31 @@ class RemoteAccessManager:
         token = secrets.token_urlsafe(32)
         token_hash = _hash_token(token)
         expires_dt = now_dt + timedelta(seconds=ttl_sec)
+        clean_ua = _sanitize_user_agent(user_agent)
+        replace_token = _extract_cookie_token(replace_cookie) if replace_cookie else ""
+        replace_hash = _hash_token(replace_token) if replace_token else ""
         with self._lock:
             with self._cross_process_lock():
                 self._load()
                 self._prune_sessions_locked(now_dt)
+                if replace_hash or (dedupe_user_agent and clean_ua):
+                    filtered: list[dict[str, Any]] = []
+                    for entry in self._state.get("sessions", []):
+                        if not isinstance(entry, dict):
+                            continue
+                        stored_hash = str(entry.get("tokenHash") or "")
+                        if replace_hash and stored_hash and hmac.compare_digest(stored_hash, replace_hash):
+                            continue
+                        if dedupe_user_agent and clean_ua and str(entry.get("userAgent") or "") == clean_ua:
+                            continue
+                        filtered.append(entry)
+                    self._state["sessions"] = filtered
                 self._state["sessions"].append({
                     "tokenHash": token_hash,
                     "createdAt": _format_utc_iso(now_dt),
                     "expiresAt": _format_utc_iso(expires_dt),
                     "deviceGeneration": int(self._state["deviceGeneration"]),
-                    "userAgent": _sanitize_user_agent(user_agent),
+                    "userAgent": clean_ua,
                 })
                 self._state["sessions"] = self._state["sessions"][-MAX_ACTIVE_SESSIONS:]
                 self._save()

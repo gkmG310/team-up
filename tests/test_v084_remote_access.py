@@ -889,6 +889,29 @@ class TestV084RemoteAccess(unittest.TestCase):
             disk_gen = json.loads((root2 / "remote_access.json").read_text(encoding="utf-8"))["deviceGeneration"]
             self.assertGreaterEqual(disk_gen, 2)
 
+    def test_create_session_dedupes_same_device_and_replaced_cookie(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = RemoteAccessManager(Path(tmp))
+            # Repeated re-pair from same phone UA replaces prior session instead of accumulating.
+            tok1, _ = mgr.create_session("iPhone Safari/18", dedupe_user_agent=True)
+            tok2, _ = mgr.create_session("iPhone Safari/18", dedupe_user_agent=True)
+            self.assertEqual(mgr.redacted_status()["activeSessionCount"], 1)
+            self.assertFalse(mgr.validate_session(f"{COOKIE_NAME}={tok1}"))
+            self.assertTrue(mgr.validate_session(f"{COOKIE_NAME}={tok2}"))
+
+            # Distinct device keeps both active.
+            tok_other, _ = mgr.create_session("Android Chrome/130", dedupe_user_agent=True)
+            self.assertEqual(mgr.redacted_status()["activeSessionCount"], 2)
+            self.assertTrue(mgr.validate_session(f"{COOKIE_NAME}={tok2}"))
+            self.assertTrue(mgr.validate_session(f"{COOKIE_NAME}={tok_other}"))
+
+            # Blank UA without cookie does not wipe other blank-UA sessions; passing replace_cookie replaces only itself.
+            tok_blank1, _ = mgr.create_session("", dedupe_user_agent=True)
+            tok_blank2, _ = mgr.create_session("", replace_cookie=f"{COOKIE_NAME}={tok_blank1}", dedupe_user_agent=True)
+            self.assertEqual(mgr.redacted_status()["activeSessionCount"], 3)
+            self.assertFalse(mgr.validate_session(f"{COOKIE_NAME}={tok_blank1}"))
+            self.assertTrue(mgr.validate_session(f"{COOKIE_NAME}={tok_blank2}"))
+
 
 if __name__ == "__main__":
     unittest.main()

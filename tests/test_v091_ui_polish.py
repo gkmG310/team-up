@@ -44,6 +44,28 @@ EXACT_ZH = [
     "Kimi Work 由桌面端托管",
     "正在读取执行方式…",
     "执行方式暂无法读取",
+    "已开启",
+    "未开启",
+    "已保存，需重载生效",
+    "正在开启局域网访问…",
+    "正在关闭局域网访问…",
+    "已开启局域网访问",
+    "已关闭局域网访问",
+    "更新局域网访问失败",
+    "正在生成新 PIN…",
+    "已生成新 PIN，仅显示一次",
+    "已生成新 PIN",
+    "生成新 PIN 失败",
+    "正在断开全部手机…",
+    "已断开全部手机连接",
+    "断开手机连接失败",
+    "正在发起重载…",
+    "正在重载，等待新进程就绪…",
+    "发起重载失败",
+    "已复制访问地址",
+    "复制失败，请手动复制",
+    "读取局域网访问状态失败",
+    "当前环境不支持局域网访问",
 ]
 
 DYNAMIC_ZH = [
@@ -119,7 +141,7 @@ class TestV091UiPolishStatic(unittest.TestCase):
             self.assertNotIn(b"\r", raw, f"{name} must be pure LF")
 
     def test_sw_cache_name_bumped(self) -> None:
-        self.assertIn('const CACHE_NAME = "teamup-static-shell-v091-r1";', self.sw)
+        self.assertIn('const CACHE_NAME = "teamup-static-shell-v091-r2";', self.sw)
 
     def test_en_translation_coverage_no_cjk_leftover(self) -> None:
         zh_map = _extract_js_object(self.i18n, "var ZH_TO_EN =")
@@ -387,6 +409,55 @@ function textOf(el) {
         proc = self._run_node(script)
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("HOST_MODE_LOAD_OK", proc.stdout)
+
+    def test_lan_connected_phones_counter_i18n_roundtrip(self) -> None:
+        i18n_src = (VENDOR / "i18n.js").read_text(encoding="utf-8")
+        script = f"""
+const assert = require("assert");
+const vm = require("vm");
+function makeText(v, parent) {{
+  return {{ nodeType: 3, nodeValue: v, parentNode: parent }};
+}}
+const countEl = {{ nodeType: 1, tagName: "STRONG", id: "ops-lan-session-count", childNodes: [], getAttribute() {{ return null; }}, setAttribute() {{}}, removeAttribute() {{}} }};
+countEl.childNodes.push(makeText("6", countEl));
+const spanEl = {{ nodeType: 1, tagName: "SPAN", childNodes: [], getAttribute() {{ return null; }}, setAttribute() {{}}, removeAttribute() {{}} }};
+const tPrefix = makeText("已连接手机 ", spanEl);
+const tSuffix = makeText(" 台", spanEl);
+countEl.parentNode = spanEl;
+spanEl.childNodes.push(tPrefix, countEl, tSuffix);
+const statusEl = {{ nodeType: 1, tagName: "P", id: "ops-lan-status-msg", childNodes: [], getAttribute() {{ return null; }}, setAttribute() {{}}, removeAttribute() {{}} }};
+const tStatus = makeText("已开启", statusEl);
+statusEl.childNodes.push(tStatus);
+const body = {{ nodeType: 1, tagName: "BODY", dataset: {{}}, childNodes: [spanEl, statusEl], getAttribute() {{ return null; }}, setAttribute() {{}}, removeAttribute() {{}} }};
+spanEl.parentNode = body;
+statusEl.parentNode = body;
+const doc = {{
+  readyState: "complete",
+  title: "Team up · 工作台",
+  body,
+  documentElement: {{ lang: "zh-CN", getAttribute() {{ return null; }}, setAttribute() {{}}, removeAttribute() {{}} }},
+  querySelectorAll() {{ return []; }},
+  addEventListener() {{}},
+}};
+const sandbox = {{
+  window: {{ location: {{ search: "" }}, localStorage: {{ getItem() {{ return "zh"; }}, setItem() {{}} }} }},
+  document: doc,
+  navigator: {{ language: "zh-CN" }},
+  Set, WeakMap, Promise, Event: function Event() {{}},
+}};
+sandbox.window.window = sandbox.window;
+vm.runInNewContext({json.dumps(i18n_src)}, sandbox);
+sandbox.window.TeamUpI18n.setLocale("en");
+assert.strictEqual(tPrefix.nodeValue + countEl.childNodes[0].nodeValue + tSuffix.nodeValue, "Connected Phones 6");
+assert.strictEqual(tStatus.nodeValue, "Enabled");
+sandbox.window.TeamUpI18n.setLocale("zh");
+assert.strictEqual(tPrefix.nodeValue + countEl.childNodes[0].nodeValue + tSuffix.nodeValue, "已连接手机 6 台");
+assert.strictEqual(tStatus.nodeValue, "已开启");
+console.log("LAN_I18N_OK");
+"""
+        proc = self._run_node(script)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("LAN_I18N_OK", proc.stdout)
 
 
 if __name__ == "__main__":
