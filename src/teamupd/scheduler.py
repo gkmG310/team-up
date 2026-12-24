@@ -2107,6 +2107,14 @@ class DispatchScheduler:
                     targeted_mention_entries=mention_pairs_nc,
                     focus_paths=job.get("paths") if isinstance(job.get("paths"), list) else None,
                 )
+                non_code_memory = self._project_memory_context_block(
+                    str(job.get("projectId") or ""),
+                    job.get("paths") if isinstance(job.get("paths"), list) else [],
+                )
+                if non_code_memory:
+                    non_code_sections = self._attach_optional_prompt_block(
+                        non_code_sections, non_code_memory
+                    )
                 try:
                     non_code_prompt, _ = _fit_sections_to_budget(
                         non_code_sections, lambda txt: len(txt) <= _MAX_PROMPT_CHARS
@@ -2493,6 +2501,10 @@ class DispatchScheduler:
             salvage_origin_rc = ""
             salvage_origin_exit: int | None = None
             advisor_used = False
+            project_memory_block = self._project_memory_context_block(
+                str(job.get("projectId") or ""),
+                job.get("paths") if isinstance(job.get("paths"), list) else [],
+            )
 
             for turn in range(3):
                 stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev)
@@ -2539,6 +2551,10 @@ class DispatchScheduler:
                     confirmed_decisions=job.get("confirmedDecisions") or [],
                     repo_map_file=repo_map_file,
                 )
+                if project_memory_block:
+                    code_sections = self._attach_optional_prompt_block(
+                        code_sections, project_memory_block
+                    )
                 try:
                     prompt, _ = _fit_sections_to_budget(
                         code_sections, lambda txt: len(txt) <= _MAX_PROMPT_CHARS
@@ -3973,6 +3989,45 @@ class DispatchScheduler:
             evidence["citations"] = citations
         return evidence
 
+    def _project_memory_context_block(
+        self,
+        project_id: str,
+        target_paths: Any = (),
+    ) -> str:
+        """Best-effort bounded verified project-memory block for worker prompts."""
+        pid = str(project_id or "").strip()
+        if not pid:
+            return ""
+        try:
+            raw_db_path = getattr(self.store, "db_path", None)
+            if not raw_db_path:
+                return ""
+            mem_path = Path(raw_db_path).parent / "project-memory.sqlite3"
+            if not mem_path.is_file():
+                return ""
+            paths = [str(p) for p in (target_paths or []) if str(p or "").strip()]
+            block = VerifiedMemoryStore(mem_path).build_memory_context_block(
+                pid,
+                target_paths=paths,
+            )
+            return str(block or "")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _attach_optional_prompt_block(sections: Any, block: str) -> Any:
+        if not block or sections is None:
+            return sections
+        try:
+            existing = list(getattr(sections, "optional_blocks", ()) or ())
+            if existing and str(existing[-1]).startswith("仓库结构速览"):
+                existing.insert(len(existing) - 1, block)
+            else:
+                existing.append(block)
+            return dc_replace(sections, optional_blocks=tuple(existing))
+        except Exception:
+            return sections
+
     def record_accepted_project_memory(
         self,
         task_ref: str,
@@ -3997,27 +4052,37 @@ class DispatchScheduler:
             project_id = str(run_detail.get("projectId") or "").strip()
             if not project_id:
                 return
+            artifact_type = normalize_artifact_type(run_detail.get("artifactType") or "code")
             changed_paths: list[str] = []
-            for source in (run_detail.get("changedPaths"),):
-                if isinstance(source, list):
-                    changed_paths.extend(str(p) for p in source if p)
-            cards = run_detail.get("cards")
-            if isinstance(cards, list):
-                for card in cards:
-                    if not isinstance(card, dict):
-                        continue
-                    delivery = card.get("delivery") if isinstance(card.get("delivery"), dict) else {}
-                    ds = delivery.get("diffStats") if isinstance(delivery.get("diffStats"), dict) else {}
-                    for source in (
-                        delivery.get("changedPaths"),
-                        ds.get("changedPaths"),
-                        card.get("changedPaths"),
-                        card.get("paths"),
-                    ):
-                        if isinstance(source, list):
-                            changed_paths.extend(str(p) for p in source if p)
+            if artifact_type == "code":
+                for source in (run_detail.get("changedPaths"),):
+                    if isinstance(source, list):
+                        changed_paths.extend(str(p) for p in source if p)
+                cards = run_detail.get("cards")
+                if isinstance(cards, list):
+                    for card in cards:
+                        if not isinstance(card, dict):
+                            continue
+                        delivery = card.get("delivery") if isinstance(card.get("delivery"), dict) else {}
+                        ds = delivery.get("diffStats") if isinstance(delivery.get("diffStats"), dict) else {}
+                        card_paths: list[str] = []
+                        for source in (
+                            delivery.get("changedPaths"),
+                            delivery.get("changedFiles"),
+                            ds.get("changedPaths"),
+                            card.get("changedPaths"),
+                        ):
+                            if isinstance(source, list):
+                                card_paths.extend(str(p) for p in source if p)
+                        if not card_paths:
+                            # Fallback to approved card scope ONLY when delivery has no real changed paths.
+                            fallback = card.get("paths")
+                            if isinstance(fallback, list):
+                                card_paths.extend(str(p) for p in fallback if p)
+                        changed_paths.extend(card_paths)
             mem_store = VerifiedMemoryStore(Path(self.store.db_path).parent / "project-memory.sqlite3")
-            mem_store.invalidate_stale_for_paths(project_id, changed_paths)
+            if artifact_type == "code" and changed_paths:
+                mem_store.invalidate_stale_for_paths(project_id, changed_paths)
             for item in extract_memories_from_accepted_run(run_detail):
                 if not isinstance(item, dict):
                     continue
@@ -4034,9 +4099,29 @@ class DispatchScheduler:
         detail: dict[str, Any],
         review_res: dict[str, Any],
         gate_metrics: dict[str, Any],
+        *,
+        dispatch_fenced: Callable[[], bool] | None = None,
     ) -> bool:
         """Attempt at most one bounded review-triggered auto rework; never raise."""
+
+        def _turbo_dispatch_fenced() -> bool:
+            if callable(dispatch_fenced):
+                try:
+                    return bool(dispatch_fenced())
+                except Exception:
+                    return True
+            return False
+
         try:
+            stop_ev = getattr(self, "_stop", None)
+            if stop_ev is not None and stop_ev.is_set():
+                return False
+            try:
+                draining = bool(self.is_draining())
+            except Exception:
+                draining = bool(getattr(self, "_draining", False))
+            if draining or _turbo_dispatch_fenced():
+                return False
             if not task_ref or review_res.get("blocksRelease") is not True:
                 return False
             raw_targets = review_res.get("reworkTargets")
@@ -4071,20 +4156,38 @@ class DispatchScheduler:
                 return False
             if not callable(getattr(self.store, "rework_cards_from_review", None)):
                 return False
+            if _turbo_dispatch_fenced():
+                return False
             with self._review_locks_guard:
                 if int(self._auto_rework_rounds.get(task_ref, 0)) >= 1:
                     return False
                 self._auto_rework_rounds[task_ref] = max(1, int(policy.get("nextRound") or 1))
-            _updated, _pids, cancelled_ids, reworked = self.store.rework_cards_from_review(
-                task_ref,
-                feedback_by_card=plan,
-                drain_orphan=drain_orphaned_dispatch_process,
-            )
+            try:
+                _updated, _pids, cancelled_ids, reworked = self.store.rework_cards_from_review(
+                    task_ref,
+                    feedback_by_card=plan,
+                    expected_review_id=str(review_res.get("reviewId") or ""),
+                    expected_review_fingerprint=str(review_res.get("diffFingerprint") or ""),
+                    require_review_identity=bool(review_res.get("reviewId")),
+                    drain_orphan=drain_orphaned_dispatch_process,
+                )
+            except Exception:
+                with self._review_locks_guard:
+                    # Roll back the consumed rework round so a failed store call never burns quota.
+                    self._auto_rework_rounds.pop(task_ref, None)
+                return False
             try:
                 self.mark_cancelled(cancelled_ids)
-                self.store.drain_dispatches(cancelled_ids, drain_orphan=drain_orphaned_dispatch_process)
             except Exception:
                 pass
+            ok_drained = False
+            try:
+                ok_drained, _ = self.store.drain_dispatches(
+                    cancelled_ids,
+                    drain_orphan=drain_orphaned_dispatch_process,
+                )
+            except Exception:
+                ok_drained = False
             try:
                 self.store.emit_event(
                     kind="review_rework",
@@ -4092,12 +4195,13 @@ class DispatchScheduler:
                     task_ref=task_ref,
                     text=f"评审阻断触发第 1 轮自动返工（{len(reworked)} 张卡），完成后将重新评审。",
                     meta={"autoReworkRound": 1, "reworkedCards": list(reworked or [])},
-                    only_if_status="ready_to_accept",
+                    only_if_status="running",
                     require_active=False,
                 )
             except Exception:
                 pass
-            self.wake()
+            if ok_drained:
+                self.wake()
             return True
         except Exception:
             return False
@@ -4218,7 +4322,10 @@ class DispatchScheduler:
             has_fresh_review = bool(cur_rev and not cur_rev.get("stale") and cur_rev.get("diffFingerprint") == expected_fp)
             if has_fresh_review:
                 if cur_rev.get("blocksRelease") is True:
-                    self._try_turbo_auto_rework(task_ref, detail, cur_rev, gate_metrics)
+                    self._try_turbo_auto_rework(
+                        task_ref, detail, cur_rev, gate_metrics,
+                        dispatch_fenced=_turbo_dispatch_fenced,
+                    )
                     return
             else:
                 clis = self.clis()
@@ -4237,7 +4344,10 @@ class DispatchScheduler:
                             author_roles=author_roles or None,
                         )
                         if rev_res.get("blocksRelease") is True:
-                            self._try_turbo_auto_rework(task_ref, detail, rev_res, gate_metrics)
+                            self._try_turbo_auto_rework(
+                                task_ref, detail, rev_res, gate_metrics,
+                                dispatch_fenced=_turbo_dispatch_fenced,
+                            )
                             return
                         expected_fp = str(rev_res.get("diffFingerprint") or expected_fp)
                     except StoreError as exc:
@@ -4324,13 +4434,14 @@ class DispatchScheduler:
         if _turbo_dispatch_fenced():
             return
         try:
-            self.store.accept_run_safely(
+            updated, _merge_res, newly_accepted = self.store.accept_run_safely(
                 task_ref,
                 self.runtime,
                 require_turbo_all_green=True,
                 expected_fingerprint=expected_fp,
             )
-            self.record_accepted_project_memory(task_ref, detail, assume_accepted=True)
+            if newly_accepted is True:
+                self.record_accepted_project_memory(task_ref, updated)
         except Exception as exc:
             if _turbo_dispatch_fenced():
                 return

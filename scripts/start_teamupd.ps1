@@ -144,11 +144,20 @@ function Resolve-TeamUpPythonExe {
     return (Get-Command python -ErrorAction Stop).Source
 }
 
-$listening = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
-if ($listening) {
-    $ownerPid = $listening[0].OwningProcess
-    $ownerProc = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
-    if (Test-TeamUpDaemonProcess $ownerProc) {
+$listening = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -in @('127.0.0.1', '0.0.0.0', '::', '::1') })
+if ($listening.Count -gt 0) {
+    $ownerPids = @($listening | Select-Object -ExpandProperty OwningProcess -Unique | Where-Object { $_ -gt 0 })
+    $ownerPid = $null
+    $ownerProc = $null
+    foreach ($candidatePid in $ownerPids) {
+        $candidateProc = Get-CimInstance Win32_Process -Filter "ProcessId=$candidatePid" -ErrorAction SilentlyContinue
+        if (Test-TeamUpDaemonProcess $candidateProc) {
+            $ownerPid = $candidatePid
+            $ownerProc = $candidateProc
+            break
+        }
+    }
+    if ($null -ne $ownerPid) {
         $probePy = Resolve-TeamUpPythonExe -Preferred $PythonExe -OwnerProcess $ownerProc
         $existingState = 'not_ready'
         $existingWatch = [Diagnostics.Stopwatch]::StartNew()
@@ -171,7 +180,9 @@ if ($listening) {
         if ($OpenBrowser) { Start-Process "http://127.0.0.1:$Port" }
         exit 0
     }
-    throw "Port 127.0.0.1:$Port is already in use by non-teamupd PID $ownerPid ($($ownerProc.Name)). Stop it or choose another -Port."
+    $blockerPid = if ($ownerPids.Count -gt 0) { $ownerPids[0] } else { $listening[0].OwningProcess }
+    $blockerProc = Get-CimInstance Win32_Process -Filter "ProcessId=$blockerPid" -ErrorAction SilentlyContinue
+    throw "Port 127.0.0.1:$Port is already in use by non-teamupd PID $blockerPid ($($blockerProc.Name)). Stop it or choose another -Port."
 }
 
 $py = Resolve-TeamUpPythonExe -Preferred $PythonExe
@@ -252,10 +263,19 @@ while ($startWatch.ElapsedMilliseconds -lt 15000) {
     }
 
     $ready = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -in @('127.0.0.1', '0.0.0.0', '::', '::1') })
-    if ($ready) {
-        $readyOwnerPid = $ready[0].OwningProcess
-        $readyProc = Get-CimInstance Win32_Process -Filter "ProcessId=$readyOwnerPid" -ErrorAction SilentlyContinue
-        if ((Test-TeamUpDaemonProcess $readyProc) -and (Test-ProcessInCreatedTree -Process $readyProc -RootPid $daemonPid)) {
+    if ($ready.Count -gt 0) {
+        $readyPids = @($ready | Select-Object -ExpandProperty OwningProcess -Unique | Where-Object { $_ -gt 0 })
+        $readyOwnerPid = $null
+        $readyProc = $null
+        foreach ($candidatePid in $readyPids) {
+            $candidateProc = Get-CimInstance Win32_Process -Filter "ProcessId=$candidatePid" -ErrorAction SilentlyContinue
+            if ((Test-TeamUpDaemonProcess $candidateProc) -and (Test-ProcessInCreatedTree -Process $candidateProc -RootPid $daemonPid)) {
+                $readyOwnerPid = $candidatePid
+                $readyProc = $candidateProc
+                break
+            }
+        }
+        if ($null -ne $readyOwnerPid) {
             $probeState = Get-TeamUpCliProbeState -PythonExe $py -OwnerPid $readyOwnerPid -ExpectedPort $Port -TimeoutSec 1.0
             $lastProbeState = $probeState
             $lastReadyOwnerPid = $readyOwnerPid
@@ -270,8 +290,9 @@ while ($startWatch.ElapsedMilliseconds -lt 15000) {
             if ($OpenBrowser) { Start-Process "http://127.0.0.1:$Port" }
             exit 0
         }
+        $claimPid = if ($readyPids.Count -gt 0) { $readyPids[0] } else { $ready[0].OwningProcess }
         Stop-CreatedProcessTree -RootPid $daemonPid
-        throw "Port 127.0.0.1:$Port was claimed by non-teamupd PID $readyOwnerPid during startup."
+        throw "Port 127.0.0.1:$Port was claimed by non-teamupd PID $claimPid during startup."
     }
 }
 if ($lastProbeState -eq 'recovering' -and $null -ne $lastReadyOwnerPid -and $null -ne (Get-Process -Id $lastReadyOwnerPid -ErrorAction SilentlyContinue)) {

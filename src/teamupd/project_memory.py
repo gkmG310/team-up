@@ -45,6 +45,7 @@ _MAX_PROJECT_ID_CHARS = 128
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_NON_WS_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 _WS_RE = re.compile(r"\s+")
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _DARWIN_OS_ROOT_SYMLINKS = frozenset((Path("/var"), Path("/tmp"), Path("/etc")))
@@ -149,8 +150,8 @@ def _validate_source_commit_sha(source_commit_sha: object) -> str:
 def _sanitize_summary(summary: object) -> tuple[str, str]:
     if not isinstance(summary, str):
         raise ValueError("invalid_summary: must be a string")
-    no_nul = summary.replace("\x00", "")
-    redacted = redact_secrets_only(no_nul)
+    no_ctrl = _NON_WS_CONTROL_CHARS_RE.sub("", summary)
+    redacted = redact_secrets_only(no_ctrl)
     collapsed = _WS_RE.sub(" ", _CONTROL_CHARS_RE.sub(" ", redacted)).strip()
     if len(collapsed) > MAX_SUMMARY_CHARS:
         collapsed = collapsed[:MAX_SUMMARY_CHARS].rstrip()
@@ -182,6 +183,9 @@ def _normalize_safe_relpath(raw_path: object) -> str:
     while text.startswith("./"):
         text = text[2:]
     text = text.rstrip("/")
+    while text.endswith("/**") or text.endswith("/*"):
+        text = text[:-3] if text.endswith("/**") else text[:-2]
+        text = text.rstrip("/")
     if not text or text == ".":
         raise ValueError(f"invalid_anchor_path: invalid relative path: {raw_path!r}")
     parts = text.split("/")
@@ -486,9 +490,16 @@ class VerifiedMemoryStore:
                 rows = conn.execute(sql, (pid, capped_limit)).fetchall()
                 return [self._row_to_dict(r) for r in rows]
 
-    def invalidate_memory(self, memory_id: str, *, reason: str = "manual") -> bool:
+    def invalidate_memory(
+        self,
+        memory_id: str,
+        *,
+        reason: str = "manual",
+        project_id: str | None = None,
+    ) -> bool:
         if not isinstance(memory_id, str) or not memory_id.strip():
             return False
+        pid = _validate_project_id(project_id) if project_id is not None else None
         clean_id = memory_id.strip()
         clean_reason = _sanitize_reason(reason, default="manual")
         now = _utc_now_iso()
@@ -497,14 +508,24 @@ class VerifiedMemoryStore:
             with closing(self._connect(isolation_level=None)) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    cur = conn.execute(
-                        """
-                        UPDATE project_memories
-                        SET invalidated_at = ?, invalidated_reason = ?
-                        WHERE memory_id = ? AND invalidated_at IS NULL
-                        """,
-                        (now, clean_reason, clean_id),
-                    )
+                    if pid is not None:
+                        cur = conn.execute(
+                            """
+                            UPDATE project_memories
+                            SET invalidated_at = ?, invalidated_reason = ?
+                            WHERE memory_id = ? AND project_id = ? AND invalidated_at IS NULL
+                            """,
+                            (now, clean_reason, clean_id, pid),
+                        )
+                    else:
+                        cur = conn.execute(
+                            """
+                            UPDATE project_memories
+                            SET invalidated_at = ?, invalidated_reason = ?
+                            WHERE memory_id = ? AND invalidated_at IS NULL
+                            """,
+                            (now, clean_reason, clean_id),
+                        )
                     conn.execute("COMMIT")
                     return cur.rowcount > 0
                 except Exception:
@@ -730,7 +751,7 @@ def extract_memories_from_accepted_run(detail: Mapping[str, Any]) -> list[dict[s
         if not isinstance(card, Mapping):
             continue
         card_status = str(card.get("status") or card.get("dbStatus") or "").strip().lower()
-        if card_status and card_status != "passed":
+        if card_status != "passed":
             continue
 
         delivery = card.get("delivery") if isinstance(card.get("delivery"), Mapping) else {}

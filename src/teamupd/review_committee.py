@@ -886,7 +886,12 @@ def select_review_roles(
             verified,
             max_reviewers=max_reviewers,
         )
-        return list(selection.get("selected") or [])
+        selected = list(selection.get("selected") or [])
+        if selected:
+            return selected
+        # P0: all verified reviewers authored cards on this run — never return [] while
+        # verified reviewers exist (that would deadlock the Turbo auto-review gate).
+        return verified[:max_reviewers]
     return verified[:max_reviewers]
 
 

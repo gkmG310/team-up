@@ -44,13 +44,14 @@ from .github_pr import create_or_update_github_pr, run_deduped_pr_review
 from .kimi_auth import KimiRenewalManager
 from .mcp_bridge import (
     McpLeaseManager,
+    load_custom_pull_workers,
     parse_mcp_usage,
     pull_worker_roles,
     sanitize_mcp_model,
 )
 from .notify_hooks import validate_notify_config
 from .pr_review_loop import PrReviewLedger, fetch_pr_metadata
-from .project_memory import VerifiedMemoryStore
+from .project_memory import VerifiedMemoryStore, _validate_project_id as _validate_memory_project_id
 from .quota_bridge import QuotaAndModelBridge
 from .remote_access import (
     COOKIE_NAME as REMOTE_COOKIE_NAME,
@@ -85,7 +86,7 @@ from .scheduler import DispatchScheduler, drain_orphaned_dispatch_process
 from .sound_notify import SystemSoundNotifier
 from .store import DEFAULT_PER_ROLE_CONCURRENCY, StoreError, TeamUpStore, utcnow
 from .telemetry import build_telemetry_summary, build_usage_ledger, record_telemetry_event, render_telemetry_report
-from .worker_protocol import export_worker_protocol_spec, load_custom_pull_workers
+from .worker_protocol import export_worker_protocol_spec
 from trisession import lead_router
 from trisession.readable_diff import redact_secrets_only
 
@@ -102,6 +103,41 @@ _EXPLICIT_WRITE_INTENT_RE = re.compile(
 )
 _NEGATION_PREFIX_RE = re.compile(r"(?:不要|禁止|不得|无需|切勿|do\s+not|don't|never)", re.I)
 _CLAUSE_SEP_RE = re.compile(r"[，。；,.;!\n]")
+_LOCAL_WIN_ABS_PATH_RE = re.compile(r"(?i)(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s\"'<>|]*")
+_LOCAL_UNC_PATH_RE = re.compile(r"\\\\[^\s\"'<>|]+")
+_LOCAL_FILE_URL_RE = re.compile(r"(?i)file://[^\s\"'<>|]+")
+_LOCAL_POSIX_ABS_PATH_RE = re.compile(r"(?<![\w:/.])/(?:[^\s\"'<>|]+)")
+
+
+def _redact_local_absolute_paths(text: str) -> str:
+    cleaned = _LOCAL_FILE_URL_RE.sub("<local-path>", str(text or ""))
+    cleaned = _LOCAL_UNC_PATH_RE.sub("<local-path>", cleaned)
+    cleaned = _LOCAL_WIN_ABS_PATH_RE.sub("<local-path>", cleaned)
+    cleaned = _LOCAL_POSIX_ABS_PATH_RE.sub("<local-path>", cleaned)
+    return cleaned
+
+
+def _sanitize_worker_protocol_warnings(
+    warnings: Any,
+    *,
+    is_remote: bool,
+    local_roots: Any = (),
+) -> list[str]:
+    roots = sorted(
+        {str(r) for r in (local_roots or ()) if str(r or "").strip()},
+        key=len,
+        reverse=True,
+    )
+    out: list[str] = []
+    for raw in list(warnings or []):
+        text = redact_secrets_only(str(raw or ""))
+        if is_remote:
+            for root in roots:
+                if len(root) >= 3:
+                    text = text.replace(root, "<local-path>")
+            text = _redact_local_absolute_paths(text)
+        out.append(text[:400])
+    return out
 
 
 def _has_unnegated_write_intent(text: str) -> bool:
@@ -302,6 +338,21 @@ class TeamUpApp:
         self._upgrade_reason = ""
         self._idempotency_lock = threading.Lock()
         self._idempotency_entries: dict[str, dict[str, Any]] = {}
+        self._memory_store: VerifiedMemoryStore | None = None
+        self._memory_store_lock = threading.Lock()
+
+    @property
+    def memory_store(self) -> VerifiedMemoryStore:
+        """Lazily constructed single shared VerifiedMemoryStore for this app instance."""
+        existing = self._memory_store
+        if existing is not None:
+            return existing
+        with self._memory_store_lock:
+            if self._memory_store is None:
+                self._memory_store = VerifiedMemoryStore(
+                    Path(self.store.db_path).parent / "project-memory.sqlite3"
+                )
+            return self._memory_store
 
     def build_idempotency_fingerprint(
         self,
@@ -2214,7 +2265,16 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "spec": export_worker_protocol_spec(),
                 "customPullWorkers": custom_workers,
-                "warnings": list(warnings or []),
+                "warnings": _sanitize_worker_protocol_warnings(
+                    warnings,
+                    is_remote=self._is_remote(),
+                    local_roots=(
+                        Path.home(),
+                        self.app.data_root,
+                        self.app.repo_root,
+                        Path(self.app.store.db_path).parent,
+                    ),
+                ),
             }, close=is_cli)
             return
 
@@ -2284,10 +2344,20 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         m_memory = re.fullmatch(r"/api/projects/([^/]+)/memory", path)
         if m_memory:
             pid = unquote(m_memory.group(1))
-            include_invalidated = q1("include_invalidated", "0").strip().lower() in ("1", "true", "yes")
-            mem_store = VerifiedMemoryStore(Path(self.app.store.db_path).parent / "project-memory.sqlite3")
             try:
-                items = mem_store.list_memories(pid, include_invalidated=include_invalidated)
+                pid = _validate_memory_project_id(pid)
+            except ValueError as exc:
+                raise StoreError("invalid_project_id", str(exc)[:200], status=400) from exc
+            include_invalidated = q1("include_invalidated", "0").strip().lower() in ("1", "true", "yes")
+            mem_db = Path(self.app.store.db_path).parent / "project-memory.sqlite3"
+            if not mem_db.is_file():
+                # Zero-disk read: never create the SQLite file/WAL on a read-only list (sandbox-safe).
+                self._send_json({"ok": True, "projectId": pid, "items": []}, close=is_cli)
+                return
+            try:
+                items = self.app.memory_store.list_memories(
+                    pid, include_invalidated=include_invalidated
+                )
             except ValueError as exc:
                 raise StoreError("invalid_project_id", str(exc)[:200], status=400) from exc
             self._send_json({"ok": True, "projectId": pid, "items": items}, close=is_cli)
@@ -2674,11 +2744,40 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
     def _dispatch_post(self, path: str, body: dict[str, Any], *, is_cli: bool) -> None:
         m_memory_invalidate = re.fullmatch(r"/api/projects/([^/]+)/memory/([^/]+)/invalidate", path)
         if m_memory_invalidate:
-            _pid = unquote(m_memory_invalidate.group(1))
+            pid_raw = unquote(m_memory_invalidate.group(1))
             memory_id = unquote(m_memory_invalidate.group(2))
             reason = str(body.get("reason") or "manual")
-            mem_store = VerifiedMemoryStore(Path(self.app.store.db_path).parent / "project-memory.sqlite3")
-            invalidated = bool(mem_store.invalidate_memory(memory_id, reason=reason))
+            try:
+                pid = _validate_memory_project_id(pid_raw)
+            except ValueError as exc:
+                raise StoreError("invalid_project_id", str(exc)[:200], status=400) from exc
+            mem_store = self.app.memory_store
+            try:
+                supports_project_scope = False
+                try:
+                    params = inspect.signature(mem_store.invalidate_memory).parameters
+                    supports_project_scope = "project_id" in params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    )
+                except (TypeError, ValueError):
+                    supports_project_scope = True
+                if supports_project_scope:
+                    invalidated = bool(
+                        mem_store.invalidate_memory(memory_id, reason=reason, project_id=pid)
+                    )
+                else:
+                    owned = any(
+                        str(item.get("memory_id") or "") == memory_id
+                        for item in mem_store.list_memories(
+                            pid, include_invalidated=True, limit=500
+                        )
+                    )
+                    invalidated = (
+                        bool(mem_store.invalidate_memory(memory_id, reason=reason))
+                        if owned else False
+                    )
+            except ValueError as exc:
+                raise StoreError("invalid_memory_request", str(exc)[:200], status=400) from exc
             self._send_json({
                 "ok": True,
                 "invalidated": invalidated,
@@ -3954,8 +4053,8 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 )
                 try:
                     recorder = getattr(self.app.scheduler, "record_accepted_project_memory", None)
-                    if callable(recorder):
-                        recorder(ref, updated, assume_accepted=True)
+                    if callable(recorder) and newly_accepted:
+                        recorder(ref, updated)
                 except Exception:
                     pass
                 self._send_json({

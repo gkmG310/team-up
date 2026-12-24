@@ -60,9 +60,13 @@ WORKSPACE_SANDBOX_TOOLS: tuple[str, ...] = (
 _ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_DISPLAY_NAME_CHARS = 48
+_MAX_HOMEPAGE_URL_CHARS = 512
 _MAX_CONFIG_BYTES = 128 * 1024
 _DARWIN_OS_ROOT_SYMLINKS = frozenset((Path("/var"), Path("/tmp"), Path("/etc")))
 _PRIVATE_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_HEX_LABEL_RE = re.compile(r"^0x[0-9a-f]+$")
+_NUM_OR_HEX_LABEL_RE = re.compile(r"^(?:[0-9]+|0x[0-9a-f]+)$")
 
 
 def _is_symlink_or_reparse_point(path: Path, *, allow_darwin_os_ancestor: bool = False) -> bool:
@@ -113,6 +117,8 @@ def _validate_homepage_url(raw_url: object) -> str:
     url = raw_url.strip()
     if not url:
         return ""
+    if len(url) > _MAX_HOMEPAGE_URL_CHARS:
+        raise ValueError(f"invalid_homepage_url: URL exceeds {_MAX_HOMEPAGE_URL_CHARS} characters")
     if _CONTROL_CHARS_RE.search(url) or any(ch.isspace() for ch in url):
         raise ValueError("invalid_homepage_url: control or whitespace characters not allowed")
     parsed = urlsplit(url)
@@ -120,6 +126,12 @@ def _validate_homepage_url(raw_url: object) -> str:
         raise ValueError(f"invalid_homepage_url: only https:// URLs are allowed, got {url!r}")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("invalid_homepage_url: credentials in URL are not allowed")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("invalid_homepage_url: invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"invalid_homepage_url: port out of range: {port!r}")
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         raise ValueError("invalid_homepage_url: hostname is required")
@@ -140,8 +152,18 @@ def _validate_homepage_url(raw_url: object) -> str:
             or ip_obj.is_unspecified
         ):
             raise ValueError(f"invalid_homepage_url: non-global IP host not allowed: {host!r}")
-    elif "." not in host:
-        raise ValueError(f"invalid_homepage_url: single-label host not allowed: {host!r}")
+    else:
+        if "." not in host:
+            raise ValueError(f"invalid_homepage_url: single-label host not allowed: {host!r}")
+        if re.fullmatch(r"[0-9.]+", host):
+            raise ValueError(f"invalid_homepage_url: numeric IP variant not allowed: {host!r}")
+        labels = host.split(".")
+        if any(not _DNS_LABEL_RE.fullmatch(label) for label in labels):
+            raise ValueError(f"invalid_homepage_url: invalid DNS hostname label: {host!r}")
+        if any(_HEX_LABEL_RE.fullmatch(label) for label in labels):
+            raise ValueError(f"invalid_homepage_url: hex IP variant not allowed: {host!r}")
+        if labels[-1].isdigit() or all(_NUM_OR_HEX_LABEL_RE.fullmatch(label) for label in labels):
+            raise ValueError(f"invalid_homepage_url: numeric/octal/hex IP variant not allowed: {host!r}")
     return url
 
 

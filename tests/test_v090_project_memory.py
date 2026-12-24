@@ -431,6 +431,76 @@ class TestVerifiedProjectMemory(unittest.TestCase):
             self.assertEqual(len(set(ids)), 24)
             self.assertEqual(len(store.list_memories("proj-mt", limit=50)), 24)
 
+    def test_v090_wave3_idor_glob_control_chars_and_empty_card_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VerifiedMemoryStore(Path(tmpdir) / "wave3.db")
+
+            # Glob suffix normalization and overlap invalidation
+            m_glob = store.record_verified_memory(
+                "proj-a",
+                kind="architecture_note",
+                summary="Keep teamupd modules stdlib-only",
+                anchor_paths=("src/teamupd/**", "docs/notes/*"),
+                source_task_ref="TASK-W3-1",
+                source_commit_sha="aaaa111",
+            )
+            self.assertEqual(m_glob["anchor_paths"], ["src/teamupd", "docs/notes"])
+
+            # IDOR guard: wrong project_id cannot invalidate proj-a memory
+            self.assertFalse(
+                store.invalidate_memory(m_glob["memory_id"], reason="idor", project_id="proj-b")
+            )
+            self.assertEqual(len(store.list_memories("proj-a")), 1)
+            with self.assertRaises(ValueError):
+                store.invalidate_memory(m_glob["memory_id"], project_id="   ")
+
+            # Glob overlap triggers stale invalidation for nested file change
+            invalidated = store.invalidate_stale_for_paths("proj-a", ["src/teamupd/server.py"])
+            self.assertEqual(invalidated, 1)
+            self.assertEqual(store.list_memories("proj-a"), [])
+
+            # Matching project_id succeeds for manual invalidation
+            m_a2 = store.record_verified_memory(
+                "proj-a",
+                kind="convention",
+                summary="Use pure LF",
+                anchor_paths=("README.md",),
+                source_task_ref="TASK-W3-2",
+                source_commit_sha="bbbb222",
+            )
+            self.assertTrue(
+                store.invalidate_memory(m_a2["memory_id"], reason="owner", project_id="proj-a")
+            )
+
+            # Control-char insertion before secret redaction must not bypass redaction
+            ctrl_secret = "sk-\x07proj-\x081234567890abcdefghijklmnop"
+            rec_ctrl = store.record_verified_memory(
+                "proj-a",
+                kind="pitfall",
+                summary=f"Never commit {ctrl_secret}",
+                source_task_ref="TASK-W3-3",
+                source_commit_sha="cccc333",
+            )
+            self.assertNotIn("1234567890abcdefghijklmnop", rec_ctrl["summary"])
+            self.assertNotIn("\x07", rec_ctrl["summary"])
+
+            # Empty card status must be ignored by extract_memories_from_accepted_run
+            empty_status_detail = {
+                "taskRef": "TASK-W3-4",
+                "status": "accepted",
+                "mergeResult": {"commitSha": "dddd444455556666"},
+                "cards": [
+                    {
+                        "cardId": "card-no-status",
+                        "delivery": {
+                            "deliverySummary": "Should be skipped because status is empty.",
+                            "changedPaths": ["src/teamupd/a.py"],
+                        },
+                    }
+                ],
+            }
+            self.assertEqual(extract_memories_from_accepted_run(empty_status_detail), [])
+
     def test_source_and_test_files_are_pure_lf(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         for rel in ("src/teamupd/project_memory.py", "tests/test_v090_project_memory.py"):

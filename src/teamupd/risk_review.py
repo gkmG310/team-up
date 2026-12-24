@@ -42,21 +42,21 @@ _DEFAULT_PREFERRED_ORDER: tuple[str, ...] = (
 )
 
 _SECURITY_PATH_RE = re.compile(
-    r"(?i)(?:^|/)(?:remote_access|mcp_remote|remote_mcp_setup|kimi_auth|auth|oauth|security|csp|cookie|ssrf|webhook)(?:[^/]*)(?:\.[a-z0-9]+)?$"
+    r"(?i)(?:^|/)(?:remote_access|mcp_remote|remote_mcp_setup|mcp_bridge|mcp_fs|worker_protocol|kimi_auth|auth|oauth|security|csp|cookie|ssrf|webhook)(?:[^/]*)(?:\.[a-z0-9]+)?$"
 )
 _SECURITY_DIFF_RE = re.compile(
     r"(?i)\b(?:oauth|remote_access|mcp_remote|content-security-policy|csp|set-cookie|cookie|ssrf|webhook|bearer|authorization|api[_-]?key|secret[_-]?key|hmac|jwt|csrf|cors|redact|sanitize|permission|token[_-]?auth|access[_-]?token)\b|鉴权|脱敏|权限"
 )
 
 _CONCURRENCY_PATH_RE = re.compile(
-    r"(?i)(?:^|/)(?:scheduler|reloader|daemon|runtime|keep_awake|worker_stream|workers)(?:\.[a-z0-9]+)?$"
+    r"(?i)(?:^|/)(?:scheduler|reloader|daemon|runtime|keep_awake|worker_stream|workers|headless_job)(?:\.[a-z0-9]+)?$"
 )
 _CONCURRENCY_DIFF_RE = re.compile(
     r"(?i)\b(?:threading\.lock|rlock|asyncio\.lock|fcntl\.flock|msvcrt\.locking|filelock|acquire\(|scheduler|drain|lease|subprocess\.|popen\(|pidfile|pid\b|reloader|begin\s+immediate|begin\s+exclusive|wal\b|sqlite3\.connect|commit\(|rollback\(|deadlock|race\s+condition|atomic)\b"
 )
 
 _SCHEMA_PATH_RE = re.compile(
-    r"(?i)(?:^|/)(?:store|store_projects|store_telemetry|migrations?|schema)(?:\.[a-z0-9]+)?$|/migrations?/"
+    r"(?i)(?:^|/)(?:store|store_projects|store_telemetry|project_memory|migrations?|schema)(?:\.[a-z0-9]+)?$|/migrations?/"
 )
 _SCHEMA_DIFF_RE = re.compile(
     r"(?i)\b(?:alter\s+table|create\s+table|drop\s+table|pragma\s+|user_version|schema_version|migration|migrate_)\b"
@@ -75,7 +75,17 @@ def _normalize_role(role: str) -> str:
 
 
 def _normalize_path(path: str) -> str:
-    return str(path or "").strip().replace("\\", "/").lstrip("./")
+    s = str(path or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lstrip("/")
+
+
+def _is_doc_or_test_path(norm_path: str) -> bool:
+    low = norm_path.lower()
+    if low.startswith("docs/") or low.startswith("tests/"):
+        return True
+    return low.endswith(".md") or low.endswith(".txt")
 
 
 def _top_level_subsystem(norm_path: str) -> str:
@@ -142,21 +152,21 @@ def assess_change_risk(
         if reason not in reasons:
             reasons.append(reason)
 
-    sec_paths = [p for p in norm_paths if _SECURITY_PATH_RE.search(p)]
+    sec_paths = [p for p in norm_paths if not _is_doc_or_test_path(p) and _SECURITY_PATH_RE.search(p)]
     sec_diff = _SECURITY_DIFF_RE.search(diff) if diff else None
     if sec_paths:
         _add_surface("security_auth", f"security_auth_path:{sec_paths[0]}")
     if sec_diff:
         _add_surface("security_auth", f"security_auth_diff:{sec_diff.group(0).lower()}")
 
-    conc_paths = [p for p in norm_paths if _CONCURRENCY_PATH_RE.search(p)]
+    conc_paths = [p for p in norm_paths if not _is_doc_or_test_path(p) and _CONCURRENCY_PATH_RE.search(p)]
     conc_diff = _CONCURRENCY_DIFF_RE.search(diff) if diff else None
     if conc_paths:
         _add_surface("concurrency_lifecycle", f"concurrency_lifecycle_path:{conc_paths[0]}")
     if conc_diff:
         _add_surface("concurrency_lifecycle", f"concurrency_lifecycle_diff:{conc_diff.group(0).lower()}")
 
-    schema_paths = [p for p in norm_paths if _SCHEMA_PATH_RE.search(p)]
+    schema_paths = [p for p in norm_paths if not _is_doc_or_test_path(p) and _SCHEMA_PATH_RE.search(p)]
     schema_diff = _SCHEMA_DIFF_RE.search(diff) if diff else None
     if schema_paths:
         _add_surface("schema_migration", f"schema_migration_path:{schema_paths[0]}")

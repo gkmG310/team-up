@@ -114,6 +114,30 @@ class TestAssessChangeRisk(unittest.TestCase):
         self.assertEqual(res["requiredEvidenceLevel"], "L2")
         self.assertIn("cross_module_core", res["riskSurfaces"])
 
+    def test_v090_wave3_leading_dot_docs_and_new_high_risk_paths(self) -> None:
+        dot_res = assess_change_risk(
+            [".github/workflows/ci.yml", ".teamup/config.json", "src/teamupd/helper.py"]
+        )
+        self.assertEqual(dot_res["riskLevel"], "low")
+        self.assertFalse(dot_res["triggersReview"])
+
+        doc_res = assess_change_risk(
+            ["docs/auth_guide.md", "tests/test_oauth.py", "notes/security.txt"]
+        )
+        self.assertEqual(doc_res["riskLevel"], "low")
+        self.assertEqual(doc_res["riskSurfaces"], [])
+
+        for path, expected_surface in (
+            ("src/teamupd/mcp_bridge.py", "security_auth"),
+            ("src/teamupd/mcp_fs.py", "security_auth"),
+            ("src/teamupd/worker_protocol.py", "security_auth"),
+            ("src/teamupd/headless_job.py", "concurrency_lifecycle"),
+            ("src/teamupd/project_memory.py", "schema_migration"),
+        ):
+            r = assess_change_risk([path])
+            self.assertEqual(r["riskLevel"], "high", path)
+            self.assertIn(expected_surface, r["riskSurfaces"], path)
+
 
 class TestSelectHeterogeneousReviewers(unittest.TestCase):
     def test_prefers_heterogeneous_families(self) -> None:

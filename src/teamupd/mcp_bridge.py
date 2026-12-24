@@ -56,6 +56,7 @@ from .mcp_fs import (
     _is_sensitive_workspace_path,
     _resolve_jailed_relpath,
 )
+from .project_memory import VerifiedMemoryStore
 from .runtime import (
     VerifyResult,
     _has_link_or_reparse_in_tree,
@@ -65,7 +66,10 @@ from .runtime import (
     format_scope_mismatch_summary,
 )
 from .store import StoreError
-from .worker_protocol import RESERVED_PUSH_ROLES, load_custom_pull_workers
+from .worker_protocol import (
+    RESERVED_PUSH_ROLES,
+    load_custom_pull_workers as _load_custom_pull_workers_uncached,
+)
 
 
 _PULL_ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
@@ -138,6 +142,86 @@ _MCP_USAGE_INT_KEYS = frozenset((
     "input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens",
 ))
 _MCP_USAGE_ALLOWED_KEYS = _MCP_USAGE_INT_KEYS | frozenset(("input_includes_cache",))
+_CUSTOM_PULL_WORKERS_CACHE_TTL_SEC = 2.0
+_CUSTOM_PULL_WORKERS_CACHE_MAX_ENTRIES = 64
+_CUSTOM_PULL_WORKERS_CACHE_LOCK = threading.Lock()
+_CUSTOM_PULL_WORKERS_CACHE: dict[
+    tuple[str, int | None, int | None, int | None],
+    tuple[float, dict[str, dict[str, Any]], list[str]],
+] = {}
+
+
+def _copy_custom_pull_workers(
+    workers: dict[str, dict[str, Any]] | None,
+    warnings: list[str] | None,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    clean_workers: dict[str, dict[str, Any]] = {}
+    if isinstance(workers, dict):
+        for role, cfg in workers.items():
+            clean_workers[str(role)] = dict(cfg) if isinstance(cfg, dict) else cfg
+    clean_warnings = [str(w) for w in (warnings or [])]
+    return clean_workers, clean_warnings
+
+
+def load_custom_pull_workers(
+    config_path: Path | None = None,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Cached wrapper over ``worker_protocol.load_custom_pull_workers``.
+
+    Cache key: ``(path, mtime_ns, size, ino)``. Missing/unreadable files use a short
+    2 second TTL so 1.5s scheduler ticks and every RPC never rescan disk needlessly.
+    """
+    target = Path.home() / ".teamup" / "hosts.json" if config_path is None else Path(config_path)
+    raw_target = str(target)
+    if raw_target.startswith(("\\\\", "//")) or "\x00" in raw_target:
+        try:
+            workers, warnings = _load_custom_pull_workers_uncached(config_path)
+        except Exception:
+            return {}, []
+        return _copy_custom_pull_workers(workers, warnings)
+
+    now = time.monotonic()
+    try:
+        st = os.lstat(target)
+        fingerprint: tuple[int | None, int | None, int | None] = (
+            int(getattr(st, "st_mtime_ns", 0) or 0),
+            int(getattr(st, "st_size", 0) or 0),
+            int(getattr(st, "st_ino", 0) or 0),
+        )
+        missing = False
+    except OSError:
+        fingerprint = (None, None, None)
+        missing = True
+
+    cache_key = (raw_target, fingerprint[0], fingerprint[1], fingerprint[2])
+    with _CUSTOM_PULL_WORKERS_CACHE_LOCK:
+        cached = _CUSTOM_PULL_WORKERS_CACHE.get(cache_key)
+        if cached is not None:
+            expires_at, cached_workers, cached_warnings = cached
+            if not missing or now < expires_at:
+                return _copy_custom_pull_workers(cached_workers, cached_warnings)
+
+    try:
+        workers, warnings = _load_custom_pull_workers_uncached(config_path)
+    except Exception:
+        workers, warnings = {}, []
+    clean_workers, clean_warnings = _copy_custom_pull_workers(workers, warnings)
+    expires_at = now + _CUSTOM_PULL_WORKERS_CACHE_TTL_SEC if missing else 0.0
+    with _CUSTOM_PULL_WORKERS_CACHE_LOCK:
+        _CUSTOM_PULL_WORKERS_CACHE[cache_key] = (expires_at, clean_workers, clean_warnings)
+        if len(_CUSTOM_PULL_WORKERS_CACHE) > _CUSTOM_PULL_WORKERS_CACHE_MAX_ENTRIES:
+            # Drop expired entries first, then oldest insertion order entries.
+            expired_keys = [
+                key for key, (exp, _w, _wn) in _CUSTOM_PULL_WORKERS_CACHE.items()
+                if exp and exp <= now
+            ]
+            for key in expired_keys:
+                _CUSTOM_PULL_WORKERS_CACHE.pop(key, None)
+            while len(_CUSTOM_PULL_WORKERS_CACHE) > _CUSTOM_PULL_WORKERS_CACHE_MAX_ENTRIES:
+                oldest = next(iter(_CUSTOM_PULL_WORKERS_CACHE))
+                _CUSTOM_PULL_WORKERS_CACHE.pop(oldest, None)
+        result = _copy_custom_pull_workers(clean_workers, clean_warnings)
+    return result
 
 
 def sanitize_mcp_model(value: Any) -> str:
@@ -210,7 +294,7 @@ def pull_worker_roles() -> frozenset[str]:
         role = str(raw_role or "").strip().lower()
         if not role or not _PULL_ROLE_RE.fullmatch(role):
             continue
-        if role in _RESERVED_PULL_ROLES or role in RESERVED_PUSH_ROLES or role in SUPPORTED_ROLES:
+        if role in disallowed or role in _RESERVED_PULL_ROLES or role in RESERVED_PUSH_ROLES or role in SUPPORTED_ROLES:
             continue
         roles.add(role)
     return frozenset(roles)
@@ -225,6 +309,20 @@ def pull_role_concurrency_limits(role: str) -> dict[str, int]:
             "perProject": GEMINIWEB_PER_PROJECT_CONCURRENCY,
             "maxProjects": GEMINIWEB_MAX_PROJECTS,
         }
+    try:
+        custom_workers, _warnings = load_custom_pull_workers()
+        cfg = custom_workers.get(clean) if isinstance(custom_workers, dict) else None
+        if isinstance(cfg, dict):
+            raw = cfg.get("maxConcurrency", 1)
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                limit = max(1, min(4, raw))
+                return {
+                    "maxTotal": limit,
+                    "perProject": limit,
+                    "maxProjects": limit,
+                }
+    except Exception:
+        pass
     return {
         "maxTotal": DEFAULT_PULL_ROLE_CONCURRENCY,
         "perProject": DEFAULT_PULL_ROLE_CONCURRENCY,
@@ -1227,6 +1325,23 @@ class McpLeaseManager:
             card["artifactSpec"] = dict(job.get("artifactSpec") or {})
         if handoff:
             card["handoff"] = handoff
+        project_id = str(job.get("projectId") or "").strip()
+        if project_id:
+            try:
+                raw_db_path = getattr(self.store, "db_path", None)
+                if raw_db_path:
+                    mem_path = Path(raw_db_path).parent / "project-memory.sqlite3"
+                else:
+                    mem_path = Path(self.data_root) / "project-memory.sqlite3"
+                if mem_path.is_file() and mem_path.stat().st_size > 0:
+                    memory_block = VerifiedMemoryStore(mem_path).build_memory_context_block(
+                        project_id,
+                        target_paths=[str(p) for p in (job.get("paths") or [])],
+                    )
+                    if memory_block:
+                        card["projectMemory"] = str(memory_block)
+            except Exception:
+                pass
         return card
 
     def _next_retry_delay(self, attempts: int) -> float:
