@@ -48,6 +48,8 @@ __all__ = [
 
 DEFAULT_PORT = 8767
 DEFAULT_VERIFY_IMAGE = "python:3.12-slim"
+DEFAULT_GIT_VERIFY_IMAGE = "teamup-python-git:3.12-slim"
+GIT_IMAGE_BUILD_COMMAND = "python -B -m teamupd.docker_verify build-git-image"
 CONFIG_FILENAME = "remote-mcp-config.json"
 AUTH_STORE_FILENAME = "remote-mcp-auth.json"
 TAILSCALE_INSTALL_URL = "https://tailscale.com/download"
@@ -218,8 +220,16 @@ def _default_probe_tailscale(port: int) -> dict[str, Any]:
     }
 
 
+def _configured_git_verify_image() -> str:
+    raw = str(os.environ.get("TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE") or "").strip()
+    if raw and ".." not in raw and _IMAGE_RE.fullmatch(raw):
+        return raw
+    return DEFAULT_GIT_VERIFY_IMAGE
+
+
 def _default_probe_docker() -> dict[str, Any]:
     image = _configured_verify_image()
+    git_image = _configured_git_verify_image()
     exe = _find_executable(
         "docker",
         (r"C:\Program Files\Docker\Docker\resources\bin\docker.exe",),
@@ -230,6 +240,8 @@ def _default_probe_docker() -> dict[str, Any]:
             "daemonReady": False,
             "image": image,
             "imageReady": False,
+            "gitImage": git_image,
+            "gitImageReady": False,
             "reason": "not_installed",
         }
     info_proc = _run_command([exe, "info", "--format", "{{.ServerVersion}}"], PROBE_TIMEOUT_SEC)
@@ -239,6 +251,8 @@ def _default_probe_docker() -> dict[str, Any]:
             "daemonReady": False,
             "image": image,
             "imageReady": False,
+            "gitImage": git_image,
+            "gitImageReady": False,
             "reason": "daemon_unavailable",
         }
     inspect_proc = _run_command(
@@ -250,11 +264,22 @@ def _default_probe_docker() -> dict[str, Any]:
         and inspect_proc.returncode == 0
         and (inspect_proc.stdout or "").strip()
     )
+    git_inspect_proc = _run_command(
+        [exe, "image", "inspect", git_image, "--format", "{{.Id}}"],
+        PROBE_TIMEOUT_SEC,
+    )
+    git_image_ready = bool(
+        git_inspect_proc is not None
+        and git_inspect_proc.returncode == 0
+        and (git_inspect_proc.stdout or "").strip()
+    )
     return {
         "installed": True,
         "daemonReady": True,
         "image": image,
         "imageReady": image_ready,
+        "gitImage": git_image,
+        "gitImageReady": git_image_ready,
         "reason": "ready" if image_ready else "image_missing",
     }
 
@@ -667,9 +692,11 @@ def _normalize_tailscale_probe(raw: Any, port: int) -> dict[str, Any]:
 
 def _normalize_docker_probe(raw: Any) -> dict[str, Any]:
     image = _configured_verify_image()
+    git_image = _configured_git_verify_image()
     installed = False
     daemon_ready = False
     image_ready = False
+    git_image_ready: bool | None = None
     if isinstance(raw, bool):
         installed = raw
         daemon_ready = raw
@@ -688,11 +715,20 @@ def _normalize_docker_probe(raw: Any) -> dict[str, Any]:
             raw,
             ("imageReady", "imageAvailable", "imagePresent", "imageExists", "imagePulled", "hasImage"),
         )
+        explicit_git_image = _first_bool(
+            raw,
+            ("gitImageReady", "hasGitImage", "git_image_ready"),
+        )
         found_image, image_val = _first_present(raw, ("image", "imageName", "verifyImage"))
         if found_image:
             candidate = str(image_val or "").strip()
             if candidate and ".." not in candidate and _IMAGE_RE.fullmatch(candidate):
                 image = candidate
+        found_git_image, git_image_val = _first_present(raw, ("gitImage", "git_image"))
+        if found_git_image:
+            candidate_git = str(git_image_val or "").strip()
+            if candidate_git and ".." not in candidate_git and _IMAGE_RE.fullmatch(candidate_git):
+                git_image = candidate_git
         if explicit_installed is None:
             installed = bool(
                 ok_raw is True
@@ -709,6 +745,8 @@ def _normalize_docker_probe(raw: Any) -> dict[str, Any]:
             image_ready = bool(installed and ok_raw is True)
         else:
             image_ready = bool(explicit_image and installed)
+        if explicit_git_image is not None:
+            git_image_ready = bool(explicit_git_image and installed and daemon_ready)
     docker_ok = bool(installed and daemon_ready and image_ready)
     if docker_ok:
         reason = "ready"
@@ -724,9 +762,12 @@ def _normalize_docker_probe(raw: Any) -> dict[str, Any]:
         "daemonReady": bool(daemon_ready),
         "image": image,
         "imageReady": bool(image_ready),
+        "gitImage": git_image,
+        "gitImageReady": git_image_ready,
         "installUrl": DOCKER_INSTALL_URL,
         "installCommand": _docker_install_command(),
         "pullCommand": f"docker pull {image}",
+        "gitBuildCommand": GIT_IMAGE_BUILD_COMMAND,
         "reason": reason,
     }
 
@@ -827,6 +868,8 @@ def _build_next_commands(
         if not docker["installed"]:
             add(str(docker["installCommand"]))
         add(str(docker["pullCommand"]))
+    if docker.get("gitImageReady") is False:
+        add(str(docker.get("gitBuildCommand") or GIT_IMAGE_BUILD_COMMAND))
     if not gateway["ok"]:
         serve_public = public_base or "https://<your-funnel-host>"
         add(

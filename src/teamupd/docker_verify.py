@@ -40,6 +40,11 @@ from .env_sync import windows_no_window_kwargs
 REMOTE_ISOLATED_VERIFY_ROLES = frozenset(("geminiweb",))
 DEFAULT_DOCKER_VERIFY_IMAGE = "python:3.12-slim"
 DEFAULT_DOCKER_PYTHON_GIT_VERIFY_IMAGE = "teamup-python-git:3.12-slim"
+PYTHON_GIT_VERIFY_DOCKERFILE_TMPL = (
+    "FROM {base_image}\n"
+    "RUN apt-get update && apt-get install -y --no-install-recommends git "
+    "&& rm -rf /var/lib/apt/lists/*\n"
+)
 DEFAULT_DOCKER_NODE_VERIFY_IMAGE = "node:22-slim"
 _NODE_CONTAINER_EXES = frozenset(("node", "npm", "pnpm", "yarn", "npx", "tsc", "vite", "vitest", "jest"))
 DEFAULT_DOCKER_VERIFY_CONCURRENCY = 4
@@ -628,6 +633,81 @@ def probe_docker_verify_runtime(
         "image": eff_image,
         "osType": os_type,
         "reason": "",
+    }
+
+
+def build_python_git_verify_image(
+    *,
+    image: str | None = None,
+    base_image: str | None = None,
+    timeout: float = 300.0,
+) -> dict[str, Any]:
+    """Build the local Python+git Docker verify image (default: teamup-python-git:3.12-slim)."""
+    try:
+        target = select_docker_verify_image("git", explicit_image=image)
+        if base_image is not None:
+            raw_base = str(base_image).strip()
+            if not raw_base or ".." in raw_base or not _IMAGE_RE.fullmatch(raw_base):
+                raise ValueError("invalid base image reference format")
+            eff_base = raw_base
+        else:
+            eff_base = configured_docker_verify_image()
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "image": str(image or ""),
+            "baseImage": str(base_image or ""),
+            "reason": str(exc),
+            "output": "",
+        }
+
+    docker_exe = resolve_docker_exe()
+    if not docker_exe:
+        return {
+            "ok": False,
+            "image": target,
+            "baseImage": eff_base,
+            "reason": "docker_cli_not_found",
+            "output": "",
+        }
+
+    dockerfile = PYTHON_GIT_VERIFY_DOCKERFILE_TMPL.format(base_image=eff_base)
+    host_env = _minimal_host_docker_env()
+    try:
+        proc = subprocess.run(
+            [docker_exe, "build", "-t", target, "-"],
+            input=dockerfile,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(10.0, float(timeout)),
+            env=host_env,
+            **windows_no_window_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "ok": False,
+            "image": target,
+            "baseImage": eff_base,
+            "reason": f"docker_build_failed: {type(exc).__name__}",
+            "output": "",
+        }
+    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    if proc.returncode != 0:
+        return {
+            "ok": False,
+            "image": target,
+            "baseImage": eff_base,
+            "reason": f"docker_build_exited_{proc.returncode}",
+            "output": combined[-800:],
+        }
+    return {
+        "ok": True,
+        "image": target,
+        "baseImage": eff_base,
+        "reason": "",
+        "output": combined[-400:],
     }
 
 
@@ -2243,3 +2323,35 @@ def run_isolated_docker_verification(
                 shutil.rmtree(snap_root, ignore_errors=True)
         finally:
             eff_sem.release()
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(
+        prog="python -B -m teamupd.docker_verify",
+        description="Inspect or build Team Up isolated Docker verification images.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("probe-git-image", help="Check whether teamup-python-git:3.12-slim is ready.")
+    p_build = sub.add_parser("build-git-image", help="Build teamup-python-git:3.12-slim from python:3.12-slim + git.")
+    p_build.add_argument("--image", default=None, help="Target image tag (default: teamup-python-git:3.12-slim).")
+    p_build.add_argument("--base-image", default=None, help="Base Python image (default: python:3.12-slim).")
+    p_build.add_argument("--timeout", type=float, default=300.0, help="Build timeout in seconds.")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "probe-git-image":
+        res = probe_python_git_verify_image()
+    else:
+        res = build_python_git_verify_image(
+            image=args.image,
+            base_image=args.base_image,
+            timeout=args.timeout,
+        )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

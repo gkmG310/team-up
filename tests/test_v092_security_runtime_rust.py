@@ -17,7 +17,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from teamupd import daemon, remote_access
+from teamupd import daemon, docker_verify, remote_access, remote_mcp_setup
 from teamupd import server as server_mod
 from trisession import readable_diff
 
@@ -202,6 +202,8 @@ class RemoteLocaleAndRustBytecodeContractTests(unittest.TestCase):
         for rel in (
             "src/trisession/readable_diff.py",
             "src/teamupd/daemon.py",
+            "src/teamupd/docker_verify.py",
+            "src/teamupd/remote_mcp_setup.py",
             "src/teamupd/server.py",
             "src/teamupd/remote_access.py",
             "desktop/src-tauri/src/sidecar.rs",
@@ -210,6 +212,44 @@ class RemoteLocaleAndRustBytecodeContractTests(unittest.TestCase):
         ):
             raw = (ROOT / rel).read_bytes()
             self.assertNotIn(b"\r", raw, f"{rel} must be pure LF")
+
+
+class DockerGitVerifyImageBuildTests(unittest.TestCase):
+    def test_build_python_git_verify_image_invokes_docker_build_and_validates_inputs(self) -> None:
+        bad = docker_verify.build_python_git_verify_image(image="bad;rm -rf /")
+        self.assertFalse(bad["ok"])
+        self.assertIn("invalid", bad["reason"])
+
+        bad_base = docker_verify.build_python_git_verify_image(base_image="../evil")
+        self.assertFalse(bad_base["ok"])
+        self.assertIn("invalid", bad_base["reason"])
+
+        with mock.patch.object(docker_verify, "resolve_docker_exe", return_value=""):
+            no_cli = docker_verify.build_python_git_verify_image()
+            self.assertFalse(no_cli["ok"])
+            self.assertEqual(no_cli["reason"], "docker_cli_not_found")
+
+        fake_proc = mock.Mock(returncode=0, stdout="built ok", stderr="")
+        with mock.patch.object(docker_verify, "resolve_docker_exe", return_value="docker"), \
+             mock.patch.object(docker_verify.subprocess, "run", return_value=fake_proc) as run_mock:
+            res = docker_verify.build_python_git_verify_image()
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["image"], docker_verify.DEFAULT_DOCKER_PYTHON_GIT_VERIFY_IMAGE)
+            argv = run_mock.call_args.args[0]
+            self.assertEqual(argv, ["docker", "build", "-t", "teamup-python-git:3.12-slim", "-"])
+            self.assertIn("FROM python:3.12-slim", run_mock.call_args.kwargs["input"])
+            self.assertIn("git", run_mock.call_args.kwargs["input"])
+
+    def test_remote_mcp_setup_recommends_git_image_build_when_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res = remote_mcp_setup.run_setup_wizard(
+                data_dir=Path(tmp),
+                probe_tailscale=lambda _p: {"installed": True, "loggedIn": True, "dnsName": "demo.ts.net", "funnelActive": True},
+                probe_docker=lambda: {"installed": True, "daemonReady": True, "imageReady": True, "gitImageReady": False},
+                probe_gateway=lambda _p: {"ok": True, "listening": True, "status": 200},
+            )
+            self.assertIn(remote_mcp_setup.GIT_IMAGE_BUILD_COMMAND, res["nextCommands"])
+            self.assertIs(res["checks"]["docker"]["gitImageReady"], False)
 
 
 if __name__ == "__main__":
