@@ -14,9 +14,9 @@ Thank you for your interest in contributing to **Team Up**!
 
 ## Architecture & Directory Map / 模块化目录地图
 
-Team Up follows a **zero-runtime-dependency Python 3.11+ stdlib core + zero-build Web UI + 100% Rust Tauri v2 thin desktop shell** architecture:
+Team Up follows a **zero-runtime-dependency Python 3.11+ stdlib core + zero-build Web UI + Rust Tauri v2 thin desktop shell** architecture:
 
-- `desktop/` — **Tauri v2 100% Rust thin desktop shell** (`desktop/src-tauri/` for native window, tray, and Python sidecar lifecycle; `desktop/ui/` for splash/shell glue). It reuses the existing Web workbench without rewriting the UI or Python engine.
+- `desktop/` — **Tauri v2 Rust thin desktop shell** (`desktop/src-tauri/` for native window, tray, and Python sidecar lifecycle; `desktop/ui/` for splash/shell glue). It reuses the existing Web workbench without rewriting the UI or Python engine.
 - `src/teamupd/` — **Python 3.11+ stdlib core daemon & orchestrator** (SQLite state machine, Git worktree isolation, dynamic dispatch pool, adversarial review committee, usage/cache ledger, local HTTP/SSE workbench server, and remote MCP gateway).
 - `src/trisession/` — Session/adapter helpers and bridge assets.
 - `window/kimi_vendor/` — **Zero-build, strict-CSP Web workbench frontend** (`index.html`, `styles.css`, `mobile.css`, `workbench-catalog.js`, `workbench-sse.js`, `workbench.js`, `i18n.js`, `sw.js`).

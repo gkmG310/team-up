@@ -1,6 +1,6 @@
-# Team Up Desktop (Tauri v2, 100% Rust Thin Shell)
+# Team Up Desktop (Tauri v2, Rust Thin Shell)
 
-Lightweight native desktop wrapper for Team Up built with **Tauri v2** (100% Rust host, zero Electron).
+Lightweight native desktop wrapper for Team Up built with **Tauri v2** (Rust host, zero Electron).
 It reuses the existing local Team Up Web Workbench served by the Python `teamupd` engine on `http://127.0.0.1:8766` without rewriting the Web UI or Python kernel.
 
 ## Architecture
