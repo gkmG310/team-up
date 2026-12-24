@@ -32,7 +32,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 
-from . import ALL_ROLES, DEPLOYMENT_ID, SUPPORTED_ROLES, VERSION
+from . import ALL_ROLES, DEPLOYMENT_ID, SUPPORTED_ROLES, VERSION, resolve_runtime_root
 from .adapters import get_registry, reload_registry
 from .advisor import get_cached_advisor_readiness
 from .artifacts import normalize_artifact_type, requires_git_workspace, summarize_run_evidence
@@ -318,7 +318,7 @@ class TeamUpApp:
         self.repo_root = (
             Path(repo_root).expanduser().resolve()
             if repo_root is not None
-            else Path(__file__).resolve().parents[2]
+            else resolve_runtime_root()
         )
         self.path_sync_info = dict(path_sync_info or {})
         self.rollback_active = bool(rollback_active)

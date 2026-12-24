@@ -12,9 +12,10 @@ from typing import Any
 from trisession import lead_router
 from trisession.readable_diff import redact_secrets_only
 
+from . import resolve_runtime_root
 from .store import StoreError
 
-_SERVER_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SERVER_REPO_ROOT = resolve_runtime_root()
 _GZIP_COMPRESSIBLE_SUFFIXES = frozenset((".js", ".css", ".html", ".json", ".svg"))
 _GZIP_CACHE_MAX_ITEMS = 32
 

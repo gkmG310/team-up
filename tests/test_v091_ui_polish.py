@@ -181,9 +181,11 @@ class TestV091UiPolishStatic(unittest.TestCase):
         )
         loading_pos = load_fn.index("hostModesLoading = true;")
         api_pos = load_fn.index('apiJson("/api/hosts/mode")')
-        done_pos = load_fn.index("hostModesLoading = false; hostModesLoaded = true;")
+        finally_pos = load_fn.index("hostModesLoading = hostModesInFlight > 0;")
+        done_pos = load_fn.index("hostModesLoaded = true;")
         self.assertLess(loading_pos, api_pos)
-        self.assertLess(api_pos, done_pos)
+        self.assertLess(api_pos, finally_pos)
+        self.assertLess(finally_pos, load_fn.index("if (revision !== hostModeRevision) return;"))
         self.assertLess(load_fn.index("if (revision !== hostModeRevision) return;"), done_pos)
 
         layer2_fn = _extract_function(
@@ -298,6 +300,7 @@ const assert = require("assert");
 let hostModes = null;
 let hostModesLoaded = false;
 let hostModesLoading = false;
+let hostModesInFlight = 0;
 let hostModeRevision = 0;
 let changingHostMode = "";
 let activeView = "task";
@@ -356,6 +359,27 @@ function textOf(el) {
   const readyText = textOf(sessionsHostModes);
   assert(!readyText.includes("正在读取执行方式…"), "loading copy should clear: " + readyText);
   assert(!readyText.includes("执行方式暂无法读取"), "unavailable copy should clear: " + readyText);
+
+  // Race regression: revision bumped while loadHostModes is in flight must still clear hostModesLoading.
+  const loadPromise = loadHostModes();
+  assert.strictEqual(hostModesLoading, true);
+  hostModeRevision += 1;
+  resolveFetch({ ok: true, data: { roles: {} } });
+  await loadPromise;
+  assert.strictEqual(hostModesLoading, false, "revision bump must not deadlock hostModesLoading");
+
+  // Error regression: HTTP 500 should set hostModesLoaded=true, show unavailable, and not loop.
+  hostModes = null;
+  const errPromise = loadHostModes();
+  resolveFetch({ ok: false, status: 500, data: null });
+  await errPromise;
+  assert.strictEqual(hostModesLoading, false);
+  assert.strictEqual(hostModesLoaded, true);
+  const callsAfterErr = calls.length;
+  renderHostModeSettings();
+  assert.strictEqual(calls.length, callsAfterErr, "500 error must not cause infinite retry loop");
+  const errText = textOf(sessionsHostModes);
+  assert(errText.includes("执行方式暂无法读取"), "expected unavailable copy after 500: " + errText);
   console.log("HOST_MODE_LOAD_OK");
 })().catch((err) => { console.error(err); process.exit(1); });
 """

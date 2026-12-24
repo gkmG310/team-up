@@ -24,7 +24,7 @@ class TauriBundleConfigTests(unittest.TestCase):
             (ROOT / "desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8")
         )
         bundle = conf["bundle"]
-        self.assertEqual(bundle.get("resources"), {"bundled-engine": "engine"})
+        self.assertEqual(bundle.get("resources"), {"bundled-engine/": "engine/"})
         self.assertEqual(bundle.get("externalBin"), ["binaries/teamupd-sidecar"])
 
 

@@ -3,12 +3,24 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import sys
 import sysconfig
 
 VERSION = "0.9.0"
 DEPLOYMENT_ID = f"TEAMUP-V{VERSION.replace('.', '')}-LOCAL"
 DEFAULT_PORT = 8766
+
+
+def resolve_python_executable() -> str:
+    """Return a real Python interpreter path even when running inside a frozen PyInstaller sidecar."""
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    for candidate in ("python3", "python"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return sys.executable
 
 
 def _has_runtime_assets(root: Path) -> bool:
@@ -20,20 +32,26 @@ def _has_runtime_assets(root: Path) -> bool:
 
 def resolve_runtime_root() -> Path:
     """Resolve the runtime root containing window/kimi_vendor, scripts/teamup_cli.py, and SKILL.md."""
+    is_frozen = bool(getattr(sys, "frozen", False))
+    meipass = getattr(sys, "_MEIPASS", None)
+    if is_frozen:
+        if meipass:
+            meipass_path = Path(meipass)
+            if _has_runtime_assets(meipass_path):
+                return meipass_path
+        exe_dir = Path(sys.executable).resolve().parent
+        if _has_runtime_assets(exe_dir):
+            return exe_dir
+
     env_root = str(os.environ.get("TEAMUP_RUNTIME_ROOT") or "").strip()
     if env_root:
         env_path = Path(env_root).expanduser()
         if _has_runtime_assets(env_path):
             return env_path
-    meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         meipass_path = Path(meipass)
         if _has_runtime_assets(meipass_path):
             return meipass_path
-    if getattr(sys, "frozen", False):
-        exe_dir = Path(sys.executable).resolve().parent
-        if _has_runtime_assets(exe_dir):
-            return exe_dir
 
     source_root = Path(__file__).resolve().parents[2]
     if _has_runtime_assets(source_root):

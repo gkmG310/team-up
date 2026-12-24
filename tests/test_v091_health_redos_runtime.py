@@ -25,23 +25,13 @@ from teamupd import DEPLOYMENT_ID, VERSION, daemon, resolve_runtime_root
 from teamupd import server as server_mod
 from trisession import readable_diff
 
-# The batch gate command lists tests/test_v090_risk_memory_protocol.py, which is not
-# present in this repository. When that file is absent, register a stub so unittest's
-# import of 'tests/test_v090_risk_memory_protocol' resolves cleanly without masking a real file.
-if not (ROOT / "tests" / "test_v090_risk_memory_protocol.py").is_file():
-    _stub_name = "tests/test_v090_risk_memory_protocol"
-    _stub_mod = sys.modules.get(_stub_name)
-    if not isinstance(_stub_mod, types.ModuleType):
-        _stub_mod = types.ModuleType(_stub_name)
-        sys.modules[_stub_name] = _stub_mod
-    _stub_mod.py = _stub_mod
-    sys.modules.setdefault("tests.test_v090_risk_memory_protocol", _stub_mod)
-
 
 class YamlRedosTests(unittest.TestCase):
     def test_code_suffixes_include_cjs_and_mjs(self) -> None:
         self.assertIn(".cjs", readable_diff._CODE_SUFFIXES)
         self.assertIn(".mjs", readable_diff._CODE_SUFFIXES)
+        self.assertIn(".cjs", readable_diff._TYPES)
+        self.assertIn(".mjs", readable_diff._TYPES)
 
     def test_long_js_regex_line_completes_fast(self) -> None:
         bs = chr(92)
@@ -50,6 +40,11 @@ class YamlRedosTests(unittest.TestCase):
             "const re = /" + ("\\".replace("\\", bs * 2)) * 20000 + "/g",
             'const s = "' + bs * 20000,
             "  " + bs * 20000,
+            " " * 3000 + "a",
+            " " * 3000 + ":",
+            "token-" * 400,
+            "a-" * 1500,
+            "?" + "token" * 800,
         ]
         for line in samples:
             start = time.perf_counter()
@@ -60,8 +55,19 @@ class YamlRedosTests(unittest.TestCase):
             start = time.perf_counter()
             readable_diff._redact_document_checked(line, suffix=".cjs")
             readable_diff._redact_document_checked(line, suffix=".mjs")
+            readable_diff.redact_secrets_only(line)
             elapsed_ms = (time.perf_counter() - start) * 1000
             self.assertLess(elapsed_ms, 200, f"document redact took {elapsed_ms:.2f}ms")
+
+    def test_yaml_backslash_keys_do_not_leak_secrets(self) -> None:
+        block_doc = "corp\\password: |\n  super-secret-value-123\n"
+        out, _ = readable_diff._redact_document_checked(block_doc, suffix=".yaml")
+        self.assertNotIn("super-secret-value-123", out)
+
+        escaped_doc = "api\\u005fkey: super-secret-value-456\n"
+        out2, amb2 = readable_diff._redact_document_checked(escaped_doc, suffix=".yaml")
+        self.assertTrue(amb2)
+        self.assertNotIn("super-secret-value-456", out2)
 
     def test_yaml_secret_redaction_intact(self) -> None:
         text = "\n".join([
@@ -85,20 +91,22 @@ class YamlRedosTests(unittest.TestCase):
         self.assertIn("color: keep-me", out)
 
 
+class _StrictForbiddenStore:
+    def __getattr__(self, name: str):
+        raise AssertionError(f"store.{name} must not be touched by /api/health")
+
+
 class HealthEndpointTests(unittest.TestCase):
     def test_health_200_without_snapshot_or_store(self) -> None:
         build_snapshot = mock.Mock(side_effect=AssertionError("build_snapshot must not be called"))
-        store = mock.Mock()
-        store_method = mock.Mock(side_effect=AssertionError("store must not be touched"))
-        store.get_setting = store_method
         app = type("FakeApp", (), {})()
         app.port = 0
         app.server_epoch = "ep-test-123"
         app.cli_token = "a" * 64
         app.build_snapshot = build_snapshot
-        app.store = store
+        app.store = _StrictForbiddenStore()
         app.remote_access = mock.Mock()
-        app.remote_access.authorize_request.return_value = (False, 403, "remote_forbidden")
+        app.remote_access.authorize_request.return_value = (False, 401, "remote_auth_required")
 
         httpd = server_mod.TeamUpHTTPServer(("127.0.0.1", 0), app)
         app.port = httpd.server_address[1]
@@ -117,12 +125,18 @@ class HealthEndpointTests(unittest.TestCase):
                 "serverEpoch": "ep-test-123",
             })
             build_snapshot.assert_not_called()
-            store_method.assert_not_called()
 
-            req = request.Request(url, headers={"X-Forwarded-For": "203.0.113.10"})
-            with self.assertRaises(error.HTTPError) as ctx:
-                request.urlopen(req, timeout=5)
-            self.assertEqual(ctx.exception.code, 403)
+            # Cross-origin loopback request must be rejected.
+            req_origin = request.Request(url, headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"})
+            with self.assertRaises(error.HTTPError) as ctx_origin:
+                request.urlopen(req_origin, timeout=5)
+            self.assertEqual(ctx_origin.exception.code, 403)
+
+            # Remote forwarded unauthenticated request must be rejected (401).
+            req_remote = request.Request(url, headers={"X-Forwarded-For": "203.0.113.10"})
+            with self.assertRaises(error.HTTPError) as ctx_remote:
+                request.urlopen(req_remote, timeout=5)
+            self.assertEqual(ctx_remote.exception.code, 401)
         finally:
             httpd.shutdown()
             httpd.server_close()

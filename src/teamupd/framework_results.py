@@ -271,7 +271,9 @@ def run_python_test_check(
         isinstance(args, Sequence) and not isinstance(args, (str, bytes, bytearray))
     ):
         raise ValueError("unsupported_test_command")
-    argv = (sys.executable, "-B", "-m", framework, *args)
+    from . import resolve_python_executable
+    py_exe = resolve_python_executable()
+    argv = (py_exe, "-B", "-m", framework, *args)
     if not all(isinstance(a, str) and a.strip() and "\x00" not in a for a in argv):
         raise ValueError("invalid_test_argument")
     child_env = dict(os.environ if env is None else env)
@@ -280,7 +282,7 @@ def run_python_test_check(
         path = Path(td).resolve() / "result"
         nonce = os.urandom(16).hex()
         proc = run_headless_process(
-            [sys.executable, "-B", str(Path(__file__).resolve()), str(path), nonce, *argv[3:]],
+            [py_exe, "-B", str(Path(__file__).resolve()), str(path), nonce, *argv[3:]],
             Path(cwd).resolve(strict=True), timeout=timeout, env=child_env,
         )
         receipt_state = "missing"

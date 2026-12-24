@@ -3,6 +3,7 @@ pub mod sidecar;
 
 use doctor::DoctorReport;
 use sidecar::{SidecarConfig, SidecarManager, SidecarStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -17,6 +18,7 @@ const DOCTOR_WINDOW_LABEL: &str = "doctor";
 
 struct AppState {
     sidecar: Arc<Mutex<SidecarManager>>,
+    cancel_boot: Arc<AtomicBool>,
 }
 
 fn focus_window(app: &AppHandle, label: &str) {
@@ -172,6 +174,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             TRAY_QUIT_ID => {
                 if let Some(state) = app.try_state::<AppState>() {
+                    state.cancel_boot.store(true, Ordering::SeqCst);
                     if let Ok(mut mgr) = state.sidecar.lock() {
                         mgr.shutdown();
                     }
@@ -202,10 +205,12 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let manager = SidecarManager::new(SidecarConfig::default());
+    let cancel_boot = manager.cancel_token();
 
     let app = tauri::Builder::default()
         .manage(AppState {
             sidecar: Arc::new(Mutex::new(manager)),
+            cancel_boot,
         })
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             focus_main_window(app);
@@ -239,6 +244,7 @@ pub fn run() {
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
             if let Some(state) = app_handle.try_state::<AppState>() {
+                state.cancel_boot.store(true, Ordering::SeqCst);
                 if let Ok(mut mgr) = state.sidecar.lock() {
                     mgr.shutdown();
                 }

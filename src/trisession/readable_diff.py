@@ -26,8 +26,8 @@ _RAW_ENTRY = re.compile(
 )
 _OID_RE = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})\Z")
 _TYPES = frozenset({
-    ".c", ".cfg", ".conf", ".cpp", ".css", ".env", ".go", ".h", ".html",
-    ".ini", ".java", ".js", ".json", ".jsx", ".md", ".py", ".rs", ".sh",
+    ".c", ".cfg", ".cjs", ".conf", ".cpp", ".css", ".env", ".go", ".h", ".html",
+    ".ini", ".java", ".js", ".json", ".jsx", ".md", ".mjs", ".py", ".rs", ".sh",
     ".sql", ".toml", ".ts", ".tsx", ".txt", ".yaml", ".yml",
 })
 _STATUS = {b"A": "added", b"D": "deleted", b"M": "modified"}
@@ -60,21 +60,21 @@ _CODE_SUFFIXES = frozenset({
 _COLON_SEP_RE = re.compile(r"[ \t]*:[ \t]*")
 _UNQUOTED_JSON_VAL_RE = re.compile(r"[^\s,}\]]+")
 _YAML_KV_RE = re.compile(
-    r'^([ \t]*(?:-\s+)?)("(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|[^"\':\\\r\n]+)([ \t]*:[ \t]*)(.*)$'
+    r'^([ \t]*(?:-[ \t]+)?)'
+    r'("(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|[^ \t"\':\r\n][^:\r\n]*)'
+    r'(:[ \t]*)(.*)$'
 )
 _ASSIGN_KV_RE = re.compile(
-    rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
-    rf'(\s*(?:={{2,3}}|:?=|:)\s*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;"\\\'`]+)',
-    re.IGNORECASE,
+    rf'(?<![A-Za-z0-9_?&-])([A-Za-z0-9_-]+)'
+    rf'([ \t]*(?:={{2,3}}|:?=|:)[ \t]*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;"\\\'`]+)',
 )
 _UNCLOSED_KV_RE = re.compile(
-    rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
-    rf'(\s*(?::?=|:)\s*)(?:{_STRING_PREFIX_RE_PART}?["\'][^\r\n]*)',
-    re.IGNORECASE,
+    rf'(?<![A-Za-z0-9_?&-])([A-Za-z0-9_-]+)'
+    rf'([ \t]*(?::?=|:)[ \t]*)(?:{_STRING_PREFIX_RE_PART}?["\'][^\r\n]*)',
 )
 _ASSIGN_START_RE = re.compile(
-    rf'^([ \t]*(?:(?:export|const|let|var|readonly)[ \t]+)*(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'
-    r'(\s*(?::?=|:)\s*)(.*)$',
+    r'^([ \t]*(?:(?:export|const|let|var|readonly)[ \t]+)*)([A-Za-z0-9_-]+)'
+    r'([ \t]*(?::?=|:)[ \t]*)(.*)$',
     re.IGNORECASE,
 )
 _PY_NON_SECRET_TUPLE_KEYS = frozenset((
@@ -86,9 +86,8 @@ _URL_USERINFO_RE = re.compile(
     r'([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)([^\s:/@"\'<>]+):([^\s/@"\'<>]+)@'
 )
 _URL_QUERY_SECRET_RE = re.compile(
-    rf'([?&](?:key|[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Za-z0-9_-]+[_-]key)=)'
+    r'([?&])([A-Za-z0-9_-]+)(=)'
     r'(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|["\'][^&\s<>#]+|[^&\s"\'<>#]+)',
-    re.IGNORECASE,
 )
 _AUTH_HEADER_SCHEME_RE = re.compile(
     r'(\b(?:Proxy-)?Authorization\s*:\s*)(?:[A-Za-z0-9._-]+\s+)?'
@@ -120,8 +119,43 @@ def _is_numeric_token_metric(key: str | None, value: str) -> bool:
     return bool(key and key.casefold() in _NUMERIC_TOKEN_METRIC_KEYS and re.fullmatch(r"[0-9]+", value))
 
 
+def _is_sensitive_identifier(key: str) -> bool:
+    if not key:
+        return False
+    if _SENSITIVE_KEY_RE.search(key):
+        return True
+    return len(key) > 4 and key.casefold().endswith("_key") and all(
+        ch.isalnum() or ch == "_" for ch in key[:-4]
+    )
+
+
+def _is_sensitive_query_param(key: str) -> bool:
+    if not key:
+        return False
+    low = key.casefold()
+    if low == "key" or _SENSITIVE_KEY_RE.search(key):
+        return True
+    return len(low) > 4 and (low.endswith("_key") or low.endswith("-key"))
+
+
+def _redact_url_query_secret(match: re.Match[str]) -> str:
+    q_prefix, key, eq = match.groups()
+    if not _is_sensitive_query_param(key):
+        return match.group(0)
+    return f"{q_prefix}{key}{eq}{_REDACTED}"
+
+
+def _redact_unclosed_kv(match: re.Match[str]) -> str:
+    key, sep = match.groups()
+    if not _is_sensitive_identifier(key):
+        return match.group(0)
+    return f"{key}{sep}{_REDACTED}"
+
+
 def _redact_assignment_kv(match: re.Match[str], *, suffix: str = "") -> str:
     key, sep, value = match.groups()
+    if not _is_sensitive_identifier(key):
+        return match.group(0)
     if value == _REDACTED or _is_numeric_token_metric(key, value):
         return match.group(0)
     if suffix == ".py" and key in _PY_NON_SECRET_TUPLE_KEYS and sep.strip() in ("==", "==="):
@@ -480,7 +514,8 @@ def _redact_line_checked_ex(text: str, *, suffix: str = "") -> tuple[str, bool, 
     out = _PEM_END_RE.sub(_REDACTED, out)
     if "://" in out and "@" in out:
         out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", out)
-    out = _URL_QUERY_SECRET_RE.sub(rf"\1{_REDACTED}", out)
+    if "?" in out or "&" in out:
+        out = _URL_QUERY_SECRET_RE.sub(_redact_url_query_secret, out)
     if '"' in out or "'" in out:
         out, json_ambig, unclosed_depth = _redact_json_kv_line_ex(out, suffix=suffix)
     else:
@@ -508,13 +543,14 @@ def _redact_secrets_in_segment(seg: str) -> str:
     if not seg:
         return seg
     out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", seg) if ("://" in seg and "@" in seg) else seg
-    out = _URL_QUERY_SECRET_RE.sub(rf"\1{_REDACTED}", out)
+    if "?" in out or "&" in out:
+        out = _URL_QUERY_SECRET_RE.sub(_redact_url_query_secret, out)
     if '"' in out or "'" in out:
         out, _, _ = _redact_json_kv_line_ex(out)
     out = _AUTH_HEADER_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _ASSIGN_KV_RE.sub(_redact_assignment_kv, out)
-    out = _UNCLOSED_KV_RE.sub(rf"\1\2{_REDACTED}", out)
+    out = _UNCLOSED_KV_RE.sub(_redact_unclosed_kv, out)
     for pat in _TOKEN_PATTERNS:
         out = pat.sub(_REDACTED, out)
     return out
@@ -710,9 +746,10 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                 continue
             numeric_yaml_indent = None
 
-        assign_m = _ASSIGN_START_RE.match(line)
-        if assign_m:
-            lhs, sep, rhs = assign_m.groups()
+        assign_m = _ASSIGN_START_RE.match(line) if ("=" in line or ":" in line) else None
+        if assign_m and _is_sensitive_identifier(assign_m.group(2)):
+            lhs_prefix, lhs_key, sep, rhs = assign_m.groups()
+            lhs = f"{lhs_prefix}{lhs_key}"
             rhs_strip = rhs.lstrip()
             m_tq = _TRIPLE_QUOTE_START_RE.match(rhs_strip)
             if m_tq:
@@ -768,7 +805,7 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                 out_lines.append(f"{lhs}{sep}{_REDACTED}")
                 continue
 
-        yaml_m = _YAML_KV_RE.match(line)
+        yaml_m = _YAML_KV_RE.match(line) if ":" in line else None
         if yaml_m:
             prefix, raw_key, sep, rhs = yaml_m.groups()
             raw_key_strip = raw_key.strip()
@@ -785,6 +822,8 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                 decoded_key, key_ambig = _decode_key_token(raw_key)
                 if key_ambig:
                     ambiguous = True
+                    out_lines.append(f"{prefix}{raw_key}{sep}{_REDACTED}")
+                    continue
                 rhs_trim = rhs.strip()
                 num_rhs_re = (
                     r"([0-9]+)(?:[ \t]*(?:[,;}\]]+|(?://|#).*))?"

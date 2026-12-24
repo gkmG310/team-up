@@ -36,7 +36,7 @@
     ],
     "category": "DeveloperTool",
     "resources": {
-      "bundled-engine": "engine"
+      "bundled-engine/": "engine/"
     },
     "externalBin": [
       "binaries/teamupd-sidecar"

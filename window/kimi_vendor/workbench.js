@@ -27,6 +27,7 @@
   let hostModes = null;
   let hostModesLoaded = false;
   let hostModesLoading = false;
+  let hostModesInFlight = 0;
   let hostModeRevision = 0;
   let changingHostMode = "";
 
@@ -4661,10 +4662,18 @@
   async function loadHostModes() {
     if (changingHostMode) return;
     const revision = ++hostModeRevision;
+    hostModesInFlight += 1;
     hostModesLoading = true;
-    const result = await apiJson("/api/hosts/mode");
+    if (!hostModes) renderHostModeSettings();
+    let result = { ok: false, data: null };
+    try {
+      result = await apiJson("/api/hosts/mode");
+    } finally {
+      hostModesInFlight = Math.max(0, hostModesInFlight - 1);
+      hostModesLoading = hostModesInFlight > 0;
+    }
     if (revision !== hostModeRevision) return;
-    hostModesLoading = false; hostModesLoaded = true;
+    hostModesLoaded = true;
     hostModes = result.ok && result.data?.roles && typeof result.data.roles === "object" ? result.data.roles : null;
     renderHostModeSettings();
     refreshHostOriginBadges();
@@ -17479,11 +17488,7 @@
     }
 
     if (nextTab === "team") {
-      if (!hostModes) {
-        if (!hostModesLoading) void loadHostModes();
-      } else if (!hostModesLoading) {
-        void loadHostModes();
-      }
+      if (!hostModesLoading) void loadHostModes();
       void loadHostsCatalog();
       renderQuotaDashboard();
       void triggerAutoQuotaRefresh({ minIntervalMs: 3000 });
@@ -17718,7 +17723,7 @@
       body.replaceChildren(node("p", "暂未读取到飞书连接状态，点击右上角「刷新」重试。", "chat-msg-meta"));
       return;
     }
-    const st = String(fs.state || "").toLowerCase();
+    const st = String(fs.state || "").trim().toLowerCase();
     const rawConnectedStates = ["started", "running", "connected", "online", "ok", "ready"];
     const stateLabel = !fs.enabled
       ? "已关闭"
@@ -17726,7 +17731,13 @@
         ? "已连接"
         : st === "disabled" || st === "stopped"
           ? "已停止"
-          : fs.state || "待核验";
+          : st === "starting"
+            ? "连接中"
+            : st === "dependency_missing"
+              ? "缺少依赖"
+              : st === "failed" || st === "error"
+                ? "连接异常"
+                : String(fs.state || "").trim() || "待核验";
     const wrap = node("div", "", "v5-tasks-list");
     const row = node("div", "", "v5-pane-bar");
     row.append(
@@ -17742,10 +17753,20 @@
       online: "在线",
       ok: "正常",
       ready: "就绪",
+      stopped: "已停止",
+      disabled: "已关闭",
+      disabled_by_config: "已在配置中关闭",
+      missing_credentials: "尚未配置飞书应用凭证",
+      dependency_missing: "缺少飞书 SDK 依赖",
+      transport_failed: "飞书长连接通道异常",
+      start_failed: "飞书机器人启动失败",
+      starting: "正在建立飞书连接",
     };
     const rawDetail = fs.detail == null ? "" : String(fs.detail).trim();
     const detailToken = rawDetail.toLowerCase();
-    if (rawDetail && !(stateLabel === "已连接" && rawConnectedStates.includes(detailToken))) {
+    const isRedundantConnected = stateLabel === "已连接" && rawConnectedStates.includes(detailToken);
+    const isRedundantStopped = (stateLabel === "已停止" || stateLabel === "已关闭") && ["stopped", "disabled"].includes(detailToken);
+    if (rawDetail && !isRedundantConnected && !isRedundantStopped) {
       const detailText = Object.hasOwn(humanStateDetails, detailToken) ? humanStateDetails[detailToken] : rawDetail;
       wrap.append(node("p", detailText, "chat-msg-meta"));
     }

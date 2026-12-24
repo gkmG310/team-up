@@ -1205,7 +1205,8 @@ class LocalWorktreeRuntime:
             ):
                 if venv_py.is_file():
                     return [str(venv_py), *cmd[1:]]
-            return [sys.executable, *cmd[1:]]
+            from . import resolve_python_executable
+            return [resolve_python_executable(), *cmd[1:]]
         if base_name in ("node", "node.exe"):
             found = shutil.which("node") or r"C:\Program Files\nodejs\node.exe"
             return [found, *cmd[1:]] if Path(found).is_file() else None

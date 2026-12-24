@@ -682,9 +682,10 @@ def _default_bridge_sender(
     handoff_path = handoff_dir / f"{delivery_id}.md"
     handoff_path.write_text(_build_handoff_markdown(payload), encoding="utf-8")
     msg = _sanitize_bridge_message(redact_secrets_only(json.dumps(payload, ensure_ascii=False)))
+    from . import resolve_python_executable
     proc = subprocess.run(
         [
-            sys.executable,
+            resolve_python_executable(),
             "-B",
             str(script_path),
             "send-to-ag",

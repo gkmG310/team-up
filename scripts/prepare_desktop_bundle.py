@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 IGNORE_PATTERNS = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store")
@@ -70,39 +71,58 @@ def write_stub_sidecar(dest: Path) -> Path:
 def build_sidecar(triple: str, root: Path = ROOT) -> Path:
     root = Path(root)
     sep = ";" if os.name == "nt" else ":"
-    cmd = [
-        sys.executable,
-        "-m",
-        "PyInstaller",
-        "--noconfirm",
-        "--clean",
-        "--onefile",
-        "--noconsole",
-        "--name",
-        "teamupd-sidecar",
-        "--paths",
-        "src",
-        "--add-data",
-        f"window/kimi_vendor{sep}window/kimi_vendor",
-        "--add-data",
-        f"src/trisession/verifier_vite_bridge.cjs{sep}trisession",
-        "--collect-submodules",
-        "teamupd",
-        "--collect-submodules",
-        "trisession",
-        "scripts/sidecar_entry.py",
-    ]
-    subprocess.run(cmd, cwd=root, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    built_name = "teamupd-sidecar.exe" if os.name == "nt" else "teamupd-sidecar"
-    built = root / "dist" / built_name
-    if not built.is_file():
-        raise FileNotFoundError(f"PyInstaller output not found: {built}")
-    dest = sidecar_output_path(triple, root)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(built, dest)
-    if os.name != "nt":
-        dest.chmod(0o755)
-    return dest
+    with tempfile.TemporaryDirectory(prefix="teamup-pyinstaller-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        dist_dir = tmp_path / "dist"
+        work_dir = tmp_path / "build"
+        spec_dir = tmp_path / "spec"
+        cmd = [
+            sys.executable,
+            "-m",
+            "PyInstaller",
+            "--noconfirm",
+            "--clean",
+            "--onefile",
+            "--name",
+            "teamupd-sidecar",
+            "--distpath",
+            str(dist_dir),
+            "--workpath",
+            str(work_dir),
+            "--specpath",
+            str(spec_dir),
+            "--paths",
+            str(root / "src"),
+            "--add-data",
+            f"{root / 'window' / 'kimi_vendor'}{sep}window/kimi_vendor",
+            "--add-data",
+            f"{root / 'src' / 'trisession' / 'verifier_vite_bridge.cjs'}{sep}trisession",
+            "--add-data",
+            f"{root / 'SKILL.md'}{sep}.",
+            "--collect-submodules",
+            "teamupd",
+            "--collect-submodules",
+            "trisession",
+        ]
+        if os.name == "nt":
+            cmd.append("--noconsole")
+        cmd.append(str(root / "scripts" / "sidecar_entry.py"))
+        subprocess.run(
+            cmd,
+            cwd=root,
+            check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        built_name = "teamupd-sidecar.exe" if os.name == "nt" else "teamupd-sidecar"
+        built = dist_dir / built_name
+        if not built.is_file():
+            raise FileNotFoundError(f"PyInstaller output not found: {built}")
+        dest = sidecar_output_path(triple, root)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(built, dest)
+        if os.name != "nt":
+            dest.chmod(0o755)
+        return dest
 
 
 def main(argv: list[str] | None = None) -> int:

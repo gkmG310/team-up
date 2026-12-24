@@ -88,21 +88,18 @@ class TestV091DesktopBundle(unittest.TestCase):
                     self.assertTrue(os.access(dest, os.X_OK))
 
     def test_main_stub_sidecar_with_target_override(self) -> None:
-        with mock.patch.object(mod, "ROOT", REPO_ROOT), mock.patch.object(
-            mod, "stage_bundled_engine"
-        ) as stage_mock, mock.patch.object(mod, "detect_rust_target_triple") as detect_mock:
-            triple = "x86_64-pc-windows-msvc"
-            expected = mod.sidecar_output_path(triple, REPO_ROOT)
-            try:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            with mock.patch.object(mod, "ROOT", fake_root), mock.patch.object(
+                mod, "stage_bundled_engine"
+            ) as stage_mock, mock.patch.object(mod, "detect_rust_target_triple") as detect_mock:
+                triple = "x86_64-pc-windows-msvc"
+                expected = mod.sidecar_output_path(triple, fake_root)
                 rc = mod.main(["--stub-sidecar", "--target", triple])
                 self.assertEqual(rc, 0)
-                stage_mock.assert_called_once_with(REPO_ROOT)
+                stage_mock.assert_called_once_with(fake_root)
                 detect_mock.assert_not_called()
                 self.assertTrue(expected.is_file())
-            finally:
-                expected.unlink(missing_ok=True)
-                if expected.parent.is_dir() and not any(expected.parent.iterdir()):
-                    expected.parent.rmdir()
 
     def test_detect_rust_target_triple_parses_host(self) -> None:
         fake = mock.Mock(stdout="rustc 1.80.0\nhost: aarch64-apple-darwin\nrelease: 1.80.0\n")

@@ -230,9 +230,10 @@ def _check_syntax(repo: Path, command: str, blobs: list[bytes], deadline: float,
     if remaining <= 0:
         raise VerifyHookError("verify_hook_timeout")
     payload = b"".join(len(blob).to_bytes(4, "big") + blob for blob in blobs)
+    py_exe = (shutil.which("python3") or shutil.which("python") or sys.executable) if getattr(sys, "frozen", False) else sys.executable
     try:
         result = subprocess.run(
-            [sys.executable, "-I", "-S", "-B", "-c", _SYNTAX_CHECK, command],
+            [py_exe, "-I", "-S", "-B", "-c", _SYNTAX_CHECK, command],
             cwd=repo, input=payload, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             timeout=remaining, check=False,
             **windows_no_window_kwargs(),
@@ -948,7 +949,7 @@ def _run_bounded_check(
     elif "/" not in exe and "\\" not in exe and ":" not in exe:
         if windows_runner is not None and exe.casefold() in {"python", "python.exe", "python3", "python3.exe"}:
             import sys
-            which = sys.executable
+            which = (shutil.which("python3") or shutil.which("python")) if getattr(sys, "frozen", False) else sys.executable
         else:
             which = shutil.which(exe)
         if not which:

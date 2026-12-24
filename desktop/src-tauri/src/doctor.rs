@@ -1,6 +1,6 @@
 use crate::sidecar::{
-    apply_repo_pythonpath, default_python_candidates, detect_bundled_engine_root, detect_repo_root,
-    format_loopback_url, probe_loopback_health,
+    apply_repo_pythonpath, default_python_candidates, detect_bundled_engine_root,
+    detect_bundled_sidecar_bin, detect_repo_root, format_loopback_url, probe_loopback_health,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -342,7 +342,8 @@ pub fn run_doctor_with_context(
 }
 
 pub fn run_doctor(host: &str, port: u16) -> DoctorReport {
-    run_doctor_with_context(host, port, None, None)
+    let bundled_bin = detect_bundled_sidecar_bin();
+    run_doctor_with_context(host, port, None, bundled_bin.as_deref())
 }
 
 #[cfg(test)]

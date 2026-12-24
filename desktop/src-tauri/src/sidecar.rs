@@ -3,11 +3,15 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as UnixCommandExt;
 
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -225,7 +229,7 @@ pub fn probe_loopback_health(host: &str, port: u16, timeout: Duration) -> Result
 pub fn detect_repo_root() -> Option<PathBuf> {
     if let Ok(env_root) = std::env::var("TEAMUP_REPO_ROOT") {
         let candidate = PathBuf::from(env_root);
-        if candidate.join("src").join("teamupd").is_dir() {
+        if is_engine_root(&candidate) {
             return Some(candidate);
         }
     }
@@ -243,7 +247,7 @@ pub fn detect_repo_root() -> Option<PathBuf> {
     for start in roots {
         let mut cursor: Option<&Path> = Some(start.as_path());
         while let Some(dir) = cursor {
-            if dir.join("src").join("teamupd").is_dir() {
+            if is_engine_root(dir) {
                 return Some(dir.to_path_buf());
             }
             cursor = dir.parent();
@@ -262,6 +266,7 @@ pub fn detect_bundled_engine_root(resource_dir: Option<&Path>) -> Option<PathBuf
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(rd) = resource_dir {
         candidates.push(rd.join("engine"));
+        candidates.push(rd.join("engine").join("bundled-engine"));
         candidates.push(rd.to_path_buf());
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -295,18 +300,9 @@ pub fn apply_repo_pythonpath(cmd: &mut Command, repo_root: Option<&Path>) {
     if let Some(root) = repo_root {
         cmd.current_dir(root);
         cmd.env("TEAMUP_RUNTIME_ROOT", root);
-        let src_dir = root.join("src");
-        let pythonpath = match std::env::var_os("PYTHONPATH") {
-            Some(existing) if !existing.is_empty() => {
-                let mut paths = vec![src_dir];
-                paths.extend(std::env::split_paths(&existing));
-                std::env::join_paths(paths).ok()
-            }
-            _ => Some(src_dir.into_os_string()),
-        };
-        if let Some(val) = pythonpath {
-            cmd.env("PYTHONPATH", val);
-        }
+        cmd.env("PYTHONPATH", root.join("src"));
+    } else {
+        cmd.env_remove("TEAMUP_RUNTIME_ROOT");
     }
 }
 
@@ -315,13 +311,21 @@ fn configure_hidden_command(cmd: &mut Command) {
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     {
-        let _ = cmd;
+        cmd.process_group(0);
     }
 }
 
-fn preflight_python(candidate: &str, engine_root: Option<&Path>, timeout: Duration) -> Result<(), String> {
+fn preflight_python(
+    candidate: &str,
+    engine_root: Option<&Path>,
+    timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<(), String> {
+    if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+        return Err(format!("{}: preflight cancelled", candidate));
+    }
     let mut cmd = Command::new(candidate);
     cmd.args([
         "-c",
@@ -340,6 +344,11 @@ fn preflight_python(candidate: &str, engine_root: Option<&Path>, timeout: Durati
 
     let deadline = Instant::now() + timeout;
     loop {
+        if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{}: preflight cancelled", candidate));
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 if status.success() {
@@ -373,6 +382,7 @@ pub struct SidecarManager {
     child: Option<Child>,
     last_error: Option<String>,
     engine_mode: Option<String>,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 impl SidecarManager {
@@ -382,7 +392,12 @@ impl SidecarManager {
             child: None,
             last_error: None,
             engine_mode: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn cancel_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
     }
 
     pub fn config(&self) -> &SidecarConfig {
@@ -435,6 +450,9 @@ impl SidecarManager {
     /// falling back to the bundled standalone sidecar binary.
     pub fn ensure_running(&mut self) -> SidecarStatus {
         self.refresh_child_state();
+        if self.cancel_flag.load(Ordering::Relaxed) {
+            return self.status();
+        }
         if probe_loopback_health(
             &self.config.host,
             self.config.port,
@@ -459,6 +477,9 @@ impl SidecarManager {
 
             let mut bundled_attempted = false;
             if let Err(py_err) = self.spawn_python_sidecar() {
+                if self.cancel_flag.load(Ordering::Relaxed) {
+                    return self.status();
+                }
                 self.last_error = Some(py_err);
                 match self.spawn_bundled_sidecar(effective_engine_root.as_deref()) {
                     Ok(()) => {
@@ -476,8 +497,12 @@ impl SidecarManager {
                 }
             }
 
-            let deadline = Instant::now() + Duration::from_secs(12);
+            let mut deadline = Instant::now() + Duration::from_secs(12);
             while Instant::now() < deadline {
+                if self.cancel_flag.load(Ordering::Relaxed) {
+                    self.shutdown();
+                    return self.status();
+                }
                 if probe_loopback_health(
                     &self.config.host,
                     self.config.port,
@@ -491,12 +516,19 @@ impl SidecarManager {
                 self.refresh_child_state();
                 if self.child.is_none() {
                     if !bundled_attempted {
-                        if self
-                            .spawn_bundled_sidecar(effective_engine_root.as_deref())
-                            .is_ok()
-                        {
-                            bundled_attempted = true;
-                            continue;
+                        match self.spawn_bundled_sidecar(effective_engine_root.as_deref()) {
+                            Ok(()) => {
+                                bundled_attempted = true;
+                                deadline = Instant::now() + Duration::from_secs(15);
+                                continue;
+                            }
+                            Err(bundle_err) => {
+                                self.last_error = Some(format!(
+                                    "{}; bundled sidecar fallback failed: {}",
+                                    self.last_error.take().unwrap_or_default(),
+                                    bundle_err
+                                ));
+                            }
                         }
                     }
                     break;
@@ -524,10 +556,14 @@ impl SidecarManager {
         let port_str = self.config.port.to_string();
         let mut errors: Vec<String> = Vec::new();
         for candidate in &self.config.python_candidates {
+            if self.cancel_flag.load(Ordering::Relaxed) {
+                return Err("sidecar launch cancelled".to_string());
+            }
             if let Err(preflight_err) = preflight_python(
                 candidate,
                 effective_engine_root.as_deref(),
                 PYTHON_PREFLIGHT_TIMEOUT,
+                Some(self.cancel_flag.as_ref()),
             ) {
                 errors.push(preflight_err);
                 continue;
@@ -565,7 +601,7 @@ impl SidecarManager {
         ))
     }
 
-    fn spawn_bundled_sidecar(&mut self, engine_root: Option<&Path>) -> Result<(), String> {
+    fn spawn_bundled_sidecar(&mut self, _engine_root: Option<&Path>) -> Result<(), String> {
         if !is_loopback_host(&self.config.host) {
             return Err(format!(
                 "refusing to bind sidecar to non-loopback host '{}'",
@@ -589,11 +625,9 @@ impl SidecarManager {
             .stderr(Stdio::null())
             .env("PYTHONUNBUFFERED", "1")
             .env("TEAMUP_HOST", &self.config.host)
-            .env("TEAMUP_PORT", &port_str);
-
-        if let Some(root) = engine_root {
-            cmd.env("TEAMUP_RUNTIME_ROOT", root);
-        }
+            .env("TEAMUP_PORT", &port_str)
+            .env_remove("PYTHONPATH")
+            .env_remove("TEAMUP_RUNTIME_ROOT");
 
         configure_hidden_command(&mut cmd);
 
@@ -616,11 +650,22 @@ impl SidecarManager {
     pub fn shutdown(&mut self) {
         if let Some(mut child) = self.child.take() {
             self.engine_mode = None;
-            #[cfg(unix)]
+            #[cfg(target_os = "windows")]
             {
                 let pid_str = child.id().to_string();
+                let mut tk = Command::new("taskkill");
+                tk.args(["/PID", &pid_str, "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW);
+                let _ = tk.status();
+            }
+            #[cfg(unix)]
+            {
+                let pgid_arg = format!("-{}", child.id());
                 let _ = Command::new("kill")
-                    .args(["-TERM", &pid_str])
+                    .args(["-TERM", &pgid_arg])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -633,6 +678,12 @@ impl SidecarManager {
                         Err(_) => break,
                     }
                 }
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pgid_arg])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
             }
 
             let _ = child.kill();

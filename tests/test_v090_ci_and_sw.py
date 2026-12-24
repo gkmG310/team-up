@@ -26,7 +26,7 @@ class TestV090CiAndSw(unittest.TestCase):
 
     def test_sw_cache_bumped_to_v090_r1(self) -> None:
         sw_text = (REPO_ROOT / "window/kimi_vendor/sw.js").read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "teamup-static-shell-v090-r1";', sw_text)
+        self.assertRegex(sw_text, r'const CACHE_NAME = "teamup-static-shell-v09\d+-r\d+";')
         self.assertNotIn("teamup-static-shell-v088-r1", sw_text)
 
     def test_readmes_link_worker_protocol(self) -> None:

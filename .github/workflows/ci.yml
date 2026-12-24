@@ -75,6 +75,7 @@ jobs:
               'test_v087_*.py',
               'test_v088_*.py',
               'test_v090_*.py',
+              'test_v091_*.py',
               'test_v084_mobile_pwa.py',
           ]
           files = []
@@ -116,13 +117,18 @@ jobs:
           done
 
   desktop-rust-check:
-    name: Desktop Rust Check (Tauri v2)
-    runs-on: ubuntu-latest
+    name: Desktop Rust Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install GTK / WebKit2GTK dependencies
+        if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -135,6 +141,11 @@ jobs:
             pkg-config \
             file \
             patchelf
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Set up Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable

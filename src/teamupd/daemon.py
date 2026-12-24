@@ -559,7 +559,7 @@ def run_daemon(
             _publish_cli_session_and_shim(repo_root=repo_root, port=port, cli_token=cli_token, data_root=data_root)
 
         scheduler.start()
-        if not skip_session_publish and not supervised_boot:
+        if not skip_session_publish and not supervised_boot and not getattr(sys, "frozen", False):
             threading.Thread(
                 target=_record_release,
                 kwargs={"update_upgrade_state": True},
