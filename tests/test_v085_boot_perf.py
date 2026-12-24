@@ -256,13 +256,17 @@ class TestV085BootPerf(unittest.TestCase):
         self.assertIsNone(re.search(r'<link[^>]+href=["\']https?://', html, re.I))
 
         body_open = html.index("<body>")
+        svg_defs_pos = html.index('<svg class="svg-defs"')
         loader_pos = html.index('id="v5-boot-loader"')
-        self.assertLess(loader_pos - body_open, 120, "boot loader must be at the top of <body>")
+        app_shell_pos = html.index('<div class="app-shell"')
+        self.assertGreater(loader_pos, body_open, "boot loader must be inside <body>")
+        self.assertLess(svg_defs_pos, loader_pos, "svg-defs must precede boot loader")
         self.assertLess(loader_pos, html.index('<a class="skip-link"'))
+        self.assertLess(loader_pos, app_shell_pos, "boot loader must precede .app-shell")
         loader_end = html.index('<a class="skip-link"', loader_pos)
         loader_frag = html[loader_pos:loader_end]
         self.assertIn('class="v5-boot-bar"', loader_frag)
-        self.assertIn("正在连接工作台…", loader_frag)
+        self.assertIn("工作台正在准备中", loader_frag)
         self.assertNotIn("<script", loader_frag)
         self.assertNotIn("http://", loader_frag)
         self.assertNotIn("https://", loader_frag)
@@ -276,7 +280,10 @@ class TestV085BootPerf(unittest.TestCase):
         self.assertIn("z-index: 105", loader_css)
         self.assertIn("scaleX(0.65)", loader_css)
         self.assertIn('data-boot-stage="scripts"', loader_css)
-        self.assertIn("scaleX(0.85)", loader_css)
+        self.assertTrue(
+            "scaleX(0.88)" in loader_css or "scaleX(0.85)" in loader_css,
+            "scripts stage must advance progress bar to scaleX(0.88) or scaleX(0.85)",
+        )
         self.assertIn("scaleX(1)", loader_css)
         self.assertIn('data-boot-ready="true"', loader_css)
         self.assertIn("200ms", loader_css)

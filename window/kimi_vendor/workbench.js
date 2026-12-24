@@ -18077,7 +18077,7 @@
       if (immediate || typeof window.setTimeout !== "function") {
         hideBootLoaderNow();
       } else {
-        window.setTimeout(hideBootLoaderNow, 200);
+        window.setTimeout(hideBootLoaderNow, 340);
       }
     };
     if (bootLoader) {

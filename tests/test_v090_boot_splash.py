@@ -15,9 +15,11 @@ DESKTOP_UI = ROOT / "desktop" / "ui"
 MODIFIED_FILES = [
     "window/kimi_vendor/index.html",
     "window/kimi_vendor/styles.css",
+    "window/kimi_vendor/workbench.js",
     "window/kimi_vendor/i18n.js",
     "desktop/ui/index.html",
     "desktop/ui/boot.js",
+    "tests/test_v085_boot_perf.py",
     "tests/test_v090_boot_splash.py",
 ]
 
@@ -36,6 +38,7 @@ class TestV090BootSplash(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.web_html = (VENDOR / "index.html").read_text(encoding="utf-8")
         cls.web_css = (VENDOR / "styles.css").read_text(encoding="utf-8")
+        cls.web_js = (VENDOR / "workbench.js").read_text(encoding="utf-8")
         cls.i18n_js = (VENDOR / "i18n.js").read_text(encoding="utf-8")
         cls.desktop_html = (DESKTOP_UI / "index.html").read_text(encoding="utf-8")
         cls.desktop_js = (DESKTOP_UI / "boot.js").read_text(encoding="utf-8")
@@ -48,10 +51,15 @@ class TestV090BootSplash(unittest.TestCase):
 
     def test_web_boot_splash_markup_and_strict_csp(self) -> None:
         body_open = self.web_html.index("<body>")
+        svg_defs_pos = self.web_html.index('<svg class="svg-defs"')
         loader_pos = self.web_html.index('id="v5-boot-loader"')
-        self.assertLess(loader_pos - body_open, 120)
-        loader_end = self.web_html.index('<a class="skip-link"', loader_pos)
-        frag = self.web_html[loader_pos:loader_end]
+        skip_link_pos = self.web_html.index('<a class="skip-link"')
+        app_shell_pos = self.web_html.index('<div class="app-shell"')
+        self.assertGreater(svg_defs_pos, body_open)
+        self.assertLess(svg_defs_pos, loader_pos, "<svg class='svg-defs'> must precede #v5-boot-loader")
+        self.assertLess(loader_pos, skip_link_pos)
+        self.assertLess(loader_pos, app_shell_pos)
+        frag = self.web_html[loader_pos:skip_link_pos]
 
         for token in (
             'role="status"',
@@ -64,12 +72,14 @@ class TestV090BootSplash(unittest.TestCase):
             'href="#icon-teamup-logo"',
             'class="v5-boot-title v5-boot-pill"',
             "工作台正在准备中",
+            'aria-label="工作台正在准备中"',
             'class="v5-boot-track"',
             'role="progressbar"',
             'class="v5-boot-bar"',
         ):
             self.assertIn(token, frag, f"Missing expected web boot markup: {token}")
 
+        self.assertNotIn("正在连接工作台…", frag)
         self.assertNotIn("<script", frag.lower())
         self.assertNotIn("<style", self.web_html.lower())
         self.assertIsNone(re.search(r"\sstyle\s*=", self.web_html, re.I))
@@ -86,6 +96,12 @@ class TestV090BootSplash(unittest.TestCase):
             "radial-gradient(",
             'body[data-theme="dark"] #v5-boot-loader',
             'html[data-theme="dark"] #v5-boot-loader',
+            'body[data-theme="dark"] #v5-boot-loader .v5-boot-title',
+            'html[data-theme="dark"] #v5-boot-loader .v5-boot-title',
+            "@media (prefers-color-scheme: dark)",
+            'html:not([data-theme="light"]) body:not([data-theme="light"]) #v5-boot-loader',
+            'html:not([data-theme="light"]) body:not([data-theme="light"]) #v5-boot-loader .v5-boot-title',
+            'html:not([data-theme="light"]) body:not([data-theme="light"]) #v5-boot-loader .v5-boot-track',
             ".v5-boot-emblem",
             ".v5-boot-glow",
             ".v5-boot-logo",
@@ -107,8 +123,16 @@ class TestV090BootSplash(unittest.TestCase):
             "body:not(.workbench-v3) #v5-boot-loader",
             "body:has(> #remote-auth-overlay:not([hidden])) #v5-boot-loader",
             "@media (prefers-reduced-motion: reduce)",
+            'html[data-reduced-motion="true"] #v5-boot-loader',
+            'html[data-reduced-motion="true"] #v5-boot-loader[data-boot-stage="scripts"] .v5-boot-bar { transform: scaleX(0.88); }',
         ):
             self.assertIn(token, css, f"Missing expected web boot CSS token: {token}")
+
+        self.assertNotIn("scaleX(0.85)", css)
+
+    def test_web_workbench_js_boot_loader_exit_timeout_exceeds_320ms(self) -> None:
+        self.assertIn("window.setTimeout(hideBootLoaderNow, 340)", self.web_js)
+        self.assertNotIn("window.setTimeout(hideBootLoaderNow, 200)", self.web_js)
 
     def test_desktop_boot_splash_markup_css_and_ipc_js(self) -> None:
         html = self.desktop_html
@@ -131,9 +155,12 @@ class TestV090BootSplash(unittest.TestCase):
             "Doctor 自检",
             "重启引擎",
             '<script src="boot.js"',
+            "--accent: #4f46e5;",
+            "--accent-hover: #4338ca;",
         ):
             self.assertIn(token, html, f"Missing expected desktop boot HTML/CSS token: {token}")
 
+        self.assertNotIn("--accent-hover: #818cf8", html)
         self.assertIsNone(re.search(r"\son[a-z]+\s*=", html, re.I))
         self.assertNotIn("https://", html)
         for body in re.findall(r"<script\b[^>]*>(.*?)</script>", html, re.S | re.I):
@@ -152,6 +179,15 @@ class TestV090BootSplash(unittest.TestCase):
             "restart_sidecar",
             "Math.max(currentProgress",
             'setAttribute("data-boot-ready", "true")',
+            "function runDoctor(failureReason)",
+            "runDoctor(reason)",
+            "setProgress(0.55, false)",
+            "setProgress(1, false)",
+            "function isDoctorWindow()",
+            "syncDoctorWindowControls()",
+            "retryBtn.hidden = doctorOnly",
+            "retryBtn.disabled = doctorOnly",
+            "}, 120);",
         ):
             self.assertIn(token, js, f"Missing expected desktop boot.js token: {token}")
 
@@ -162,7 +198,7 @@ class TestV090BootSplash(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "node runtime not installed")
     def test_js_syntax_check(self) -> None:
-        for path in (DESKTOP_UI / "boot.js", VENDOR / "i18n.js"):
+        for path in (DESKTOP_UI / "boot.js", VENDOR / "i18n.js", VENDOR / "workbench.js"):
             proc = subprocess.run(
                 [shutil.which("node"), "--check", str(path)],
                 capture_output=True,

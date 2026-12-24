@@ -4631,6 +4631,8 @@ html[data-theme="dark"] #v5-boot-loader {
   white-space: nowrap;
   transition: color 200ms ease;
 }
+body[data-theme="dark"] #v5-boot-loader .v5-boot-title,
+html[data-theme="dark"] #v5-boot-loader .v5-boot-title,
 body[data-theme="dark"] #v5-boot-loader .v5-boot-pill,
 html[data-theme="dark"] #v5-boot-loader .v5-boot-pill {
   color: #f1f5f9;
@@ -4650,6 +4652,25 @@ html[data-theme="dark"] #v5-boot-loader .v5-boot-pill {
 body[data-theme="dark"] #v5-boot-loader .v5-boot-track,
 html[data-theme="dark"] #v5-boot-loader .v5-boot-track {
   background: rgba(255, 255, 255, 0.12);
+}
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="light"]) body:not([data-theme="light"]) #v5-boot-loader {
+    background:
+      radial-gradient(ellipse 64% 52% at 24% 18%, rgba(14, 116, 144, 0.32), transparent 60%),
+      radial-gradient(ellipse 66% 56% at 76% 22%, rgba(109, 40, 217, 0.34), transparent 62%),
+      radial-gradient(ellipse 48% 44% at 50% 92%, rgba(30, 58, 138, 0.22), transparent 64%),
+      #0b0f17;
+  }
+  html:not([data-theme="light"]) body:not([data-theme="light"]) #v5-boot-loader .v5-boot-title,
+  html:not([data-theme="light"]) body:not([data-theme="light"]) #v5-boot-loader .v5-boot-pill {
+    color: #f1f5f9;
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+  html:not([data-theme="light"]) body:not([data-theme="light"]) #v5-boot-loader .v5-boot-track {
+    background: rgba(255, 255, 255, 0.12);
+  }
 }
 #v5-boot-loader .v5-boot-bar {
   position: relative;
@@ -4726,11 +4747,21 @@ body:has(> #remote-auth-overlay:not([hidden])) #v5-boot-loader {
   #v5-boot-loader .v5-boot-glow { animation: none; opacity: 0.72; transform: none; }
   #v5-boot-loader .v5-boot-bar { animation: none; transform: scaleX(0.65); transition: none; }
   #v5-boot-loader .v5-boot-bar::after { animation: none; opacity: 0; }
-  #v5-boot-loader[data-boot-stage="scripts"] .v5-boot-bar { transform: scaleX(0.85); }
+  #v5-boot-loader[data-boot-stage="scripts"] .v5-boot-bar { transform: scaleX(0.88); }
   #v5-boot-loader[data-boot-stage="ready"] .v5-boot-bar,
   #v5-boot-loader[data-boot-ready="true"] .v5-boot-bar { transform: scaleX(1); }
   body:not(.workbench-v3) #v5-boot-loader { animation: none; opacity: 0; visibility: hidden; }
 }
+html[data-reduced-motion="true"] #v5-boot-loader { transition-duration: 0.01ms; }
+html[data-reduced-motion="true"] #v5-boot-loader[data-boot-ready="true"],
+html[data-reduced-motion="true"] [data-boot-ready="true"] #v5-boot-loader { transform: none; }
+html[data-reduced-motion="true"] #v5-boot-loader .v5-boot-glow { animation: none; opacity: 0.72; transform: none; }
+html[data-reduced-motion="true"] #v5-boot-loader .v5-boot-bar { animation: none; transform: scaleX(0.65); transition: none; }
+html[data-reduced-motion="true"] #v5-boot-loader .v5-boot-bar::after { animation: none; opacity: 0; }
+html[data-reduced-motion="true"] #v5-boot-loader[data-boot-stage="scripts"] .v5-boot-bar { transform: scaleX(0.88); }
+html[data-reduced-motion="true"] #v5-boot-loader[data-boot-stage="ready"] .v5-boot-bar,
+html[data-reduced-motion="true"] #v5-boot-loader[data-boot-ready="true"] .v5-boot-bar { transform: scaleX(1); }
+html[data-reduced-motion="true"] body:not(.workbench-v3) #v5-boot-loader { animation: none; opacity: 0; visibility: hidden; }
 
 /* v0.8.7 Layer 2 unit cost KPI row & task evidence tier pill */
 .unit-cost-kpi-row {
