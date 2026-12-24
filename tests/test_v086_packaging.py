@@ -67,7 +67,8 @@ class PyprojectTests(unittest.TestCase):
         self.assertEqual(pkg_data["trisession"], ["*.cjs"])
 
         data_files = tool_setuptools["data-files"]
-        self.assertEqual(data_files["share/team-up/window/kimi_vendor"], ["window/kimi_vendor/*"])
+        self.assertEqual(data_files["share/team-up/window/kimi_vendor"], ["window/kimi_vendor/*.*"])
+        self.assertEqual(data_files["share/team-up/window/kimi_vendor/locales"], ["window/kimi_vendor/locales/*.js"])
         self.assertEqual(data_files["share/team-up/scripts"], ["scripts/teamup_cli.py"])
         self.assertEqual(data_files["share/team-up"], ["SKILL.md"])
 

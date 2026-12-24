@@ -35,6 +35,7 @@ include = ["teamupd*", "trisession*"]
 trisession = ["*.cjs"]
 
 [tool.setuptools.data-files]
-"share/team-up/window/kimi_vendor" = ["window/kimi_vendor/*"]
+"share/team-up/window/kimi_vendor" = ["window/kimi_vendor/*.*"]
+"share/team-up/window/kimi_vendor/locales" = ["window/kimi_vendor/locales/*.js"]
 "share/team-up/scripts" = ["scripts/teamup_cli.py"]
 "share/team-up" = ["SKILL.md"]
