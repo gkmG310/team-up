@@ -1,5 +1,5 @@
 cask "team-up" do
-  version "0.9.0"
+  version "0.9.1"
   # Release pipeline (release-desktop.yml) replaces :no_check with the published DMG SHA-256.
   sha256 :no_check
 

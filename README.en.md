@@ -4,7 +4,7 @@
 
 **Turn Web, Desktop, and all your local AI CLIs into one parallel, verifiable, and observable engineering team**
 
-[![Version](https://img.shields.io/badge/version-v0.9.0-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.9.1-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
 [![License](https://img.shields.io/badge/License-MITNC--1.0-ef4444?style=flat-square)](LICENSE)
@@ -168,7 +168,7 @@ Open `http://127.0.0.1:8766` in your browser. Plug in any custom headless CLI vi
 | [docs/START-STOP.md](docs/START-STOP.md) | Windows / macOS / Linux start, stop, hot-reload, and troubleshooting guide |
 | [docs/DESIGN.md](docs/DESIGN.md) | Single-process engine, SQLite state machine, DAG concurrency, and review committee |
 | [docs/SECURITY.md](docs/SECURITY.md) | Local-first security boundary, cross-frame redaction, and threat model |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Release history and single-source-of-truth roadmap (baseline `v0.9.0`) |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Release history and single-source-of-truth roadmap (baseline `v0.9.1`) |
 
 ## Testing & License
 

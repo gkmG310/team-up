@@ -2,7 +2,7 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项、**合回 `main` 分支（确保 `main` 始终指向最新已发布稳定版）**、在 `main` 上打 tag 并推送；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.9.0`（`main` / `refs/tags/v0.9.0`，最后同步日期：2026-12-24）
+> **现网基线**：`v0.9.1`（`main` / `refs/tags/v0.9.1`，最后同步日期：2026-12-24）
 > **推进总路线（已拍板 · 全球化本地优先主线）**：**`v0.3.0`–`v0.9.0` 全部主线里程碑已发布；后续按需迭代 `v1.0.0`（长期稳定与生态深化）。**
 
 ---
@@ -118,6 +118,7 @@
   - **核心巨石零行为变更模块化拆解**：从 `store.py`、`server.py`、`mcp_bridge.py` 与 `workbench.js` 分别拆出 `src/teamupd/store_projects.py`（`StoreProjectsMixin`）、`src/teamupd/server_helpers.py`（含静态 gzip 常量与 `EventBroadcaster`）、`src/teamupd/mcp_fs.py`（工作区沙箱路径/指纹）与 `window/kimi_vendor/workbench-catalog.js`（只读角色/状态词表），完整保留兼容重导出并登记至 `reloader.py`、`remote_access.PUBLIC_SHELL_PATHS` 与 `sw.js`（`teamup-static-shell-v088-r1`）。
   - **三平台 GitHub Actions CI / Tauri v2 发版流水线与贡献者指南**：新增 `.github/workflows/ci.yml`（Windows/macOS/Linux × Python 3.11/3.12、Node 语法检查与 Rust `cargo check`/`cargo test --lib`）、`.github/workflows/release-desktop.yml`（三平台 Tauri v2 原生打包 + Python wheel/sdist/`SHA256SUMS.txt` 自动挂接 Release）、`.gitattributes`（`* text=auto eol=lf` 跨平台纯 LF 保障）与 `CONTRIBUTING.md`。
 - [x] **`v0.9.0`**（`refs/tags/v0.9.0`，自主质量智能与开放算力生态 + 统一极简苹果启动屏）
+- [x] **`v0.9.1`**（`refs/tags/v0.9.1`，开箱即用双轨桌面引擎 + ReDoS 修复 + `/api/health` 轻量探活 + 设置/EN 体验收口）
   - **统一极简苹果极光启动屏（「工作台正在准备中」）**：Web/手机工作台与 Tauri v2 桌面壳共用双色极光柔雾底、60px Team Up 轨道发光图标与 220×4px 渐变光带进度条，支持预渲染暗色无白闪、320ms 缩放淡出退场、`<svg class="svg-defs">` 前置安全渲染与独立 `#doctor` 窗口防劫持，同步 `sw.js` 缓存至 `teamup-static-shell-v090-r1`。
   - **风险触发异构核验与限 1 轮自动返工（`src/teamupd/risk_review.py`）**：确定性扫描 `security_auth` / `concurrency_lifecycle` / `schema_migration` / `cross_module_core` 四大风险面并接入 `should_auto_review_turbo`；`select_review_roles` 优先挑选异构模型家族评审端（全作者场景安全回退防死锁）；Turbo 遇 `blocker` 时按严格 `reviewId`/`diffFingerprint`/取消/排空围栏触发限 1 轮有界自动返工。
   - **最小已验收项目记忆（`src/teamupd/project_memory.py`）**：纯标准库 SQLite 记忆引擎，严格溯源 `accepted` 任务与 `commit_sha`（仅 `newly_accepted` 写入，跨项目 IDOR 隔离、非空白控制字符先行剥离脱敏、`/**` glob 路径重叠自动失效），在推送端提示词与 MCP 领单载荷自动注入有界上下文，暴露 `GET /api/projects/<pid>/memory`、`POST /api/projects/<pid>/memory/<mid>/invalidate` 与 `teamup memory list|invalidate`。
