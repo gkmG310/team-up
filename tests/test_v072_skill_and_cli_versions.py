@@ -406,7 +406,7 @@ class BundledSkillMarkdownTests(unittest.TestCase):
         markdown = cli_versions.load_bundled_skill_markdown()
         self.assertEqual(markdown, (ROOT / "SKILL.md").read_text(encoding="utf-8"))
         required_tokens = (
-            "v0.9.1",
+            "v0.9.2",
             "外部主控",
             "teamup --skill",
             "teamup status",
