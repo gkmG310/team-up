@@ -20,6 +20,21 @@ def _has_runtime_assets(root: Path) -> bool:
 
 def resolve_runtime_root() -> Path:
     """Resolve the runtime root containing window/kimi_vendor, scripts/teamup_cli.py, and SKILL.md."""
+    env_root = str(os.environ.get("TEAMUP_RUNTIME_ROOT") or "").strip()
+    if env_root:
+        env_path = Path(env_root).expanduser()
+        if _has_runtime_assets(env_path):
+            return env_path
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        meipass_path = Path(meipass)
+        if _has_runtime_assets(meipass_path):
+            return meipass_path
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        if _has_runtime_assets(exe_dir):
+            return exe_dir
+
     source_root = Path(__file__).resolve().parents[2]
     if _has_runtime_assets(source_root):
         return source_root

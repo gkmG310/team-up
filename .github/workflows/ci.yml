@@ -139,6 +139,9 @@ jobs:
       - name: Set up Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Stage desktop bundle and stub sidecar
+        run: python scripts/prepare_desktop_bundle.py --stub-sidecar
+
       - name: Run cargo check and cargo test --lib
         shell: bash
         run: |

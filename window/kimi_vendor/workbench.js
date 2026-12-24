@@ -25,6 +25,8 @@
   let reloadingHostsCatalog = false;
   let hostsCatalogInFlight = null;
   let hostModes = null;
+  let hostModesLoaded = false;
+  let hostModesLoading = false;
   let hostModeRevision = 0;
   let changingHostMode = "";
 
@@ -4604,6 +4606,10 @@
 
   function renderHostModeSettings() {
     const activeRoles = dynamicModeRoles();
+    const needsHostModes = activeRoles.some((role) => !hostModes?.[role]);
+    if (needsHostModes && !hostModesLoading && !hostModesLoaded) {
+      void loadHostModes();
+    }
     for (const container of [sessionsHostModes, opsHostModes]) {
       if (!container) continue;
       const rows = activeRoles.map((role) => {
@@ -4632,7 +4638,8 @@
         head.append(toggle);
         row.append(head);
         if (!entry) {
-          row.append(node("p", "执行方式暂无法读取", "chat-msg-meta"));
+          const pending = hostModesLoading || !hostModesLoaded;
+          row.append(node("p", pending ? "正在读取执行方式…" : "执行方式暂无法读取", "chat-msg-meta"));
         } else if (current === "desktop" && entry.desktopReady !== true) {
           row.append(node("p", "桌面端未连接，请先换绑或切回 CLI", "host-mode-warning"));
           if (latestOpsCard?.capabilities?.providerSwitch?.wired !== false
@@ -4654,8 +4661,10 @@
   async function loadHostModes() {
     if (changingHostMode) return;
     const revision = ++hostModeRevision;
+    hostModesLoading = true;
     const result = await apiJson("/api/hosts/mode");
     if (revision !== hostModeRevision) return;
+    hostModesLoading = false; hostModesLoaded = true;
     hostModes = result.ok && result.data?.roles && typeof result.data.roles === "object" ? result.data.roles : null;
     renderHostModeSettings();
     refreshHostOriginBadges();
@@ -17470,7 +17479,11 @@
     }
 
     if (nextTab === "team") {
-      void loadHostModes();
+      if (!hostModes) {
+        if (!hostModesLoading) void loadHostModes();
+      } else if (!hostModesLoading) {
+        void loadHostModes();
+      }
       void loadHostsCatalog();
       renderQuotaDashboard();
       void triggerAutoQuotaRefresh({ minIntervalMs: 3000 });
@@ -17706,9 +17719,10 @@
       return;
     }
     const st = String(fs.state || "").toLowerCase();
+    const rawConnectedStates = ["started", "running", "connected", "online", "ok", "ready"];
     const stateLabel = !fs.enabled
       ? "已关闭"
-      : ["running", "connected", "online", "ok", "ready"].includes(st)
+      : rawConnectedStates.includes(st)
         ? "已连接"
         : st === "disabled" || st === "stopped"
           ? "已停止"
@@ -17721,7 +17735,20 @@
     );
     const details = node("p", `应用凭证：${fs.configured ? "已配置" : "未配置"} · 安全白名单：${fs.whitelistConfigured ? "已设置" : "未设置"}`, "chat-msg-meta");
     wrap.append(row, details);
-    if (fs.detail) wrap.append(node("p", String(fs.detail), "chat-msg-meta"));
+    const humanStateDetails = {
+      started: "已启动",
+      running: "运行中",
+      connected: "已连接",
+      online: "在线",
+      ok: "正常",
+      ready: "就绪",
+    };
+    const rawDetail = fs.detail == null ? "" : String(fs.detail).trim();
+    const detailToken = rawDetail.toLowerCase();
+    if (rawDetail && !(stateLabel === "已连接" && rawConnectedStates.includes(detailToken))) {
+      const detailText = Object.hasOwn(humanStateDetails, detailToken) ? humanStateDetails[detailToken] : rawDetail;
+      wrap.append(node("p", detailText, "chat-msg-meta"));
+    }
     if (!fs.configured) wrap.append(node("p", "在服务端配置飞书应用凭证后，机器人会自动连接并推送待办与结果。", "chat-msg-meta"));
     body.replaceChildren(wrap);
   }

@@ -2108,6 +2108,16 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "code": auth_code}, status=auth_status, close=True)
             return
 
+        if path == "/api/health":
+            self._send_json({
+                "ok": True,
+                "status": "ok",
+                "version": VERSION,
+                "deploymentId": DEPLOYMENT_ID,
+                "serverEpoch": self.app.server_epoch,
+            }, close=is_cli)
+            return
+
         try:
             self._dispatch_get(path, qs, is_cli=is_cli)
         except StoreError as exc:

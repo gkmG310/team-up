@@ -55,12 +55,12 @@ _SINGLE_QUOTE_START_RE = re.compile(
     rf'^({_STRING_PREFIX_RE_PART}?)(["\'])'
 )
 _CODE_SUFFIXES = frozenset({
-    ".c", ".cpp", ".go", ".h", ".java", ".js", ".json", ".jsx", ".py", ".rs", ".ts", ".tsx",
+    ".c", ".cjs", ".cpp", ".go", ".h", ".java", ".js", ".json", ".jsx", ".mjs", ".py", ".rs", ".ts", ".tsx",
 })
 _COLON_SEP_RE = re.compile(r"[ \t]*:[ \t]*")
 _UNQUOTED_JSON_VAL_RE = re.compile(r"[^\s,}\]]+")
 _YAML_KV_RE = re.compile(
-    rf'^([ \t]*(?:-\s+)?)(["\']?(?:\\.|[^"\':\r\n])*?["\']?)(\s*:\s*)(.*)$'
+    r'^([ \t]*(?:-\s+)?)("(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|[^"\':\\\r\n]+)([ \t]*:[ \t]*)(.*)$'
 )
 _ASSIGN_KV_RE = re.compile(
     rf'(?<![?&])(\b(?:[A-Za-z0-9_-]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_-]*|[A-Z0-9_]+_KEY))'

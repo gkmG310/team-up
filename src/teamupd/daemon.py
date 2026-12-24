@@ -181,7 +181,7 @@ def _publish_cli_session_and_shim(*, repo_root: Path, port: int, cli_token: str,
     # Publish CLI shim FIRST so cli-session.json serves as the atomic
     # commit marker guaranteeing both shim and session file are ready together.
     cli_script = repo_root / "scripts" / "teamup_cli.py"
-    if cli_script.is_file():
+    if cli_script.is_file() and not getattr(sys, "frozen", False):
         if os.name == "nt":
             shim = teamup_dir / "teamup.cmd"
             shim_tmp = teamup_dir / "teamup.cmd.tmp"
