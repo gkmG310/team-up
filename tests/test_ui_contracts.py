@@ -988,9 +988,9 @@ class UiContractHttpTests(unittest.TestCase):
             "projectId": self.project["project_id"],
             "title": "比稿：无效端",
             "taskKind": "bakeoff",
-            "plan": {"kimiwork": "a", "kimicode": "b"},
+            "plan": {"unknown_role": "a", "kimicode": "b"},
             "exclusivePaths": {
-                "kimiwork": ["docs/proposals/bakeoff-11112222-kimiwork.md"],
+                "unknown_role": ["docs/proposals/bakeoff-11112222-unknown.md"],
                 "kimicode": ["docs/proposals/bakeoff-11112222-kimicode.md"],
             },
         })
@@ -1486,6 +1486,7 @@ class UiContractHttpTests(unittest.TestCase):
             self.assertEqual(st, 400, f"top invalid dryRun={dry_flag} body={body}")
             self.assertEqual(body["code"], "invalid_bakeoff_participants")
 
+        (self.root / "repo").mkdir(parents=True, exist_ok=True)
         top_valid_cards = [
             _card("tv1", role="dsh", path="docs/proposals/tv1.md"),
             _card("tv2", role="opencode", path="docs/proposals/tv2.md"),
@@ -3379,7 +3380,10 @@ class UiContractHttpTests(unittest.TestCase):
             self.app.enable_local_lead_cli = old_cli
             self.app.lead_discusser = old_disc
 
-        wb_src = (REPO / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+        wb_src = "\n".join(
+            (REPO / "window" / "kimi_vendor" / name).read_text(encoding="utf-8")
+            for name in ("workbench.js", "workbench-ops-quota.js")
+        )
         # Heuristic same-prompt fallback replacement must NOT exist; only explicit replacesEventId replaces
         self.assertNotIn('tailEv.source === "rules_fallback"', wb_src)
         self.assertIn("task.originProjectId", wb_src)
@@ -3629,7 +3633,10 @@ class UiContractHttpTests(unittest.TestCase):
             self.assertNotIn(f"{proj_b['project_id']}::{shared_did}", del_keys)
 
             # Frontend blocks conflicting move and anchors delete on single primaryPid
-            wb_src = (REPO / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+            wb_src = "\n".join(
+                (REPO / "window" / "kimi_vendor" / name).read_text(encoding="utf-8")
+                for name in ("workbench.js", "workbench-ops-quota.js")
+            )
             self.assertIn("目标项目已存在同标识草稿讨论，无法移入", wb_src)
             self.assertNotIn("projectIds: delPids", wb_src)
         finally:

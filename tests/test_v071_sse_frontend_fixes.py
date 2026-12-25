@@ -13,11 +13,14 @@ SSE_GATE = ROOT / "window" / "kimi_vendor" / "workbench-sse.js"
 
 HARNESS = r"""
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
 const workbenchPath = process.argv[1];
 const ssePath = process.argv[2];
+const vendorDir = path.dirname(workbenchPath);
+const catalogSrc = fs.readFileSync(path.join(vendorDir, "workbench-catalog.js"), "utf8");
 const workbenchSrcRaw = fs.readFileSync(workbenchPath, "utf8");
 const sseSrc = fs.readFileSync(ssePath, "utf8");
 
@@ -234,6 +237,7 @@ async function bootWorkbench({ fetchImpl, maxBufferOverride } = {}) {
     encodeURIComponent, decodeURIComponent,
   });
 
+  vm.runInContext(catalogSrc, ctx, { filename: "workbench-catalog.js" });
   vm.runInContext(sseSrc, ctx, { filename: "workbench-sse.js" });
   if (maxBufferOverride !== undefined) {
     const sseApi = vm.runInContext("globalThis.TeamUpSseWatermark", ctx);

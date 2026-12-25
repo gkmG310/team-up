@@ -355,6 +355,8 @@ function makeHarness(handler) {
       let remoteSessionActive = false;
       let remoteSessionAuthenticated = true;
       let taskManageSeq = 0;
+      let projectManageSeq = 0;
+      const activeProjectArchiveActions = new Set();
       let activeTaskId = "";
       let activeProjectId = "proj-default";
       let activeView = "task";
@@ -407,7 +409,7 @@ async function main() {
   if (ok1 !== true) throw new Error("expected retry success");
   if (h.calls.api.length !== 3) throw new Error("expected 3 api calls, got " + h.calls.api.length);
   for (const call of h.calls.api) {
-    if (call.url !== "/api/projects") throw new Error("unexpected url " + call.url);
+    if (call.url !== "/api/projects?include_archived=1") throw new Error("unexpected url " + call.url);
     if (!call.options || call.options.timeoutMs !== 20000) throw new Error("missing timeoutMs 20000");
   }
   if (JSON.stringify(h.calls.timeouts) !== JSON.stringify([1000, 2000])) {

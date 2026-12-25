@@ -152,9 +152,11 @@ class EvaluateCliVersionTests(unittest.TestCase):
         self.assertIn("无效", result["message"])
 
     def test_builtin_baselines_and_upgrade_hints_cover_all_builtin_roles(self) -> None:
-        expected_roles = {"codex", "opencode", "kimicode", "zcode", "dsh", "antigravity", "claude", "gemini"}
-        self.assertTrue(expected_roles.issubset(cli_versions.CLI_MIN_VERSIONS))
-        self.assertTrue(expected_roles.issubset(cli_versions.CLI_UPGRADE_HINTS))
+        expected_roles = {"codex", "opencode", "kimicode", "zcode", "dsh", "antigravity", "codebuddy", "gemini"}
+        self.assertEqual(set(cli_versions.CLI_MIN_VERSIONS), expected_roles)
+        self.assertEqual(set(cli_versions.CLI_UPGRADE_HINTS), expected_roles)
+        self.assertNotIn("claude", cli_versions.CLI_MIN_VERSIONS)
+        self.assertNotIn("claude", cli_versions.CLI_UPGRADE_HINTS)
         for role in expected_roles:
             self.assertIsNotNone(cli_versions.parse_semver(cli_versions.CLI_MIN_VERSIONS[role]), role)
             self.assertTrue(cli_versions.CLI_UPGRADE_HINTS[role].strip(), role)

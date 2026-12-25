@@ -64,13 +64,19 @@ _YAML_KV_RE = re.compile(
     r'("(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|[^ \t"\':\r\n][^:\r\n]*)'
     r'(:[ \t]*)(.*)$'
 )
-_ASSIGN_KV_RE = re.compile(
-    rf'(?<![A-Za-z0-9_?&-])([A-Za-z0-9_-]+)'
-    rf'([ \t]*(?:={{2,3}}|:?=|:)[ \t]*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;"\\\'`]+)',
+_ASSIGN_KV_HEAD_RE = re.compile(
+    r'(?<![A-Za-z0-9_?&-])([A-Za-z0-9_-]+)'
+    r'([ \t]*(?:={2,3}|:?=|:)[ \t]*)',
 )
-_UNCLOSED_KV_RE = re.compile(
-    rf'(?<![A-Za-z0-9_?&-])([A-Za-z0-9_-]+)'
-    rf'([ \t]*(?::?=|:)[ \t]*)(?:{_STRING_PREFIX_RE_PART}?["\'][^\r\n]*)',
+_ASSIGN_KV_VAL_RE = re.compile(
+    rf'(?:{_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;"\\\'`]+)',
+)
+_UNCLOSED_KV_HEAD_RE = re.compile(
+    r'(?<![A-Za-z0-9_?&-])([A-Za-z0-9_-]+)'
+    r'([ \t]*(?::?=|:)[ \t]*)',
+)
+_UNCLOSED_KV_VAL_RE = re.compile(
+    rf'(?:{_STRING_PREFIX_RE_PART}?["\'][^\r\n]*)',
 )
 _ASSIGN_START_RE = re.compile(
     r'^([ \t]*(?:(?:export|const|let|var|readonly)[ \t]+)*)([A-Za-z0-9_\\{}-]+)'
@@ -145,22 +151,74 @@ def _redact_url_query_secret(match: re.Match[str]) -> str:
     return f"{q_prefix}{key}{eq}{_REDACTED}"
 
 
-def _redact_unclosed_kv(match: re.Match[str]) -> str:
-    key, sep = match.groups()
-    if not _is_sensitive_identifier(key):
-        return match.group(0)
-    return f"{key}{sep}{_REDACTED}"
+def _sub_assignment_kv(text: str, *, suffix: str = "") -> str:
+    """Linear-time O(N) assignment/KV redactor that never skips embedded secrets after non-sensitive prefixes (e.g. 'Error: api_key=secret')."""
+    if not text or (":" not in text and "=" not in text):
+        return text
+    out: list[str] = []
+    pos = 0
+    emit_pos = 0
+    n = len(text)
+    while pos < n:
+        head_m = _ASSIGN_KV_HEAD_RE.search(text, pos)
+        if head_m is None:
+            break
+        key, sep = head_m.groups()
+        val_start = head_m.end()
+        if not _is_sensitive_identifier(key):
+            pos = val_start
+            continue
+        val_m = _ASSIGN_KV_VAL_RE.match(text, val_start)
+        if val_m is None:
+            pos = val_start
+            continue
+        value = val_m.group(0)
+        if (
+            value == _REDACTED
+            or _is_numeric_token_metric(key, value)
+            or (suffix == ".py" and key in _PY_NON_SECRET_TUPLE_KEYS and sep.strip() in ("==", "==="))
+        ):
+            pos = val_m.end()
+            continue
+        out.append(text[emit_pos:val_start])
+        out.append(_REDACTED)
+        emit_pos = val_m.end()
+        pos = val_m.end()
+    if emit_pos == 0:
+        return text
+    out.append(text[emit_pos:])
+    return "".join(out)
 
 
-def _redact_assignment_kv(match: re.Match[str], *, suffix: str = "") -> str:
-    key, sep, value = match.groups()
-    if not _is_sensitive_identifier(key):
-        return match.group(0)
-    if value == _REDACTED or _is_numeric_token_metric(key, value):
-        return match.group(0)
-    if suffix == ".py" and key in _PY_NON_SECRET_TUPLE_KEYS and sep.strip() in ("==", "==="):
-        return match.group(0)
-    return f"{key}{sep}{_REDACTED}"
+def _sub_unclosed_kv(text: str) -> str:
+    """Linear-time O(N) redactor for unclosed quoted KV values without swallowing secrets after non-sensitive prefixes."""
+    if not text or (":" not in text and "=" not in text) or ('"' not in text and "'" not in text):
+        return text
+    out: list[str] = []
+    pos = 0
+    emit_pos = 0
+    n = len(text)
+    while pos < n:
+        head_m = _UNCLOSED_KV_HEAD_RE.search(text, pos)
+        if head_m is None:
+            break
+        key, _sep = head_m.groups()
+        val_start = head_m.end()
+        if not _is_sensitive_identifier(key):
+            pos = val_start
+            continue
+        val_m = _UNCLOSED_KV_VAL_RE.match(text, val_start)
+        if val_m is None:
+            pos = val_start
+            continue
+        out.append(text[emit_pos:val_start])
+        out.append(_REDACTED)
+        emit_pos = val_m.end()
+        pos = val_m.end()
+    if emit_pos == 0:
+        return text
+    out.append(text[emit_pos:])
+    return "".join(out)
 
 
 _ESCAPED_KEY_CHARS = frozenset(
@@ -638,7 +696,7 @@ def _redact_line_checked_ex(text: str, *, suffix: str = "") -> tuple[str, bool, 
     out = _AUTH_HEADER_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _redact_escaped_assignment_kv(out, suffix=suffix)
-    out = _ASSIGN_KV_RE.sub(lambda m: _redact_assignment_kv(m, suffix=suffix), out)
+    out = _sub_assignment_kv(out, suffix=suffix)
     for pat in _TOKEN_PATTERNS:
         out = pat.sub(_REDACTED, out)
     out = _PEM_BASE64_LINE_RE.sub(_REDACTED, out)
@@ -666,8 +724,8 @@ def _redact_secrets_in_segment(seg: str) -> str:
     out = _AUTH_HEADER_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     out = _redact_escaped_assignment_kv(out)
-    out = _ASSIGN_KV_RE.sub(_redact_assignment_kv, out)
-    out = _UNCLOSED_KV_RE.sub(_redact_unclosed_kv, out)
+    out = _sub_assignment_kv(out)
+    out = _sub_unclosed_kv(out)
     for pat in _TOKEN_PATTERNS:
         out = pat.sub(_REDACTED, out)
     return out

@@ -664,6 +664,7 @@ class Package4UsageAndMcpObservabilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             store = MagicMock()
             store.is_dispatch_cancelled.return_value = False
+            store.is_dispatch_drain_held.return_value = False
             runtime = MagicMock()
             sched = MagicMock()
             sched._finish_dispatch.side_effect = [
@@ -745,6 +746,7 @@ class Package4UsageAndMcpObservabilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             store = MagicMock()
             store.is_dispatch_cancelled.return_value = False
+            store.is_dispatch_drain_held.return_value = False
             sched = MagicMock()
             sched._finish_dispatch.return_value = {"status": "accepted", "dispatches": []}
             mgr = McpLeaseManager(store, MagicMock(), sched, MagicMock(), Path(td))
@@ -1354,6 +1356,7 @@ class CodexR1RegressionTests(unittest.TestCase):
             wt.mkdir()
             store = MagicMock()
             store.is_dispatch_cancelled.return_value = False
+            store.is_dispatch_drain_held.return_value = False
             store.fail_unclaimable_tasks.return_value = []
             store.claim_ready_dispatches.return_value = []
             runtime = MagicMock()

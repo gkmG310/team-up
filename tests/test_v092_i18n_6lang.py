@@ -246,7 +246,7 @@ class TestV092I18nContracts(unittest.TestCase):
 
     def test_sw_caches_all_locale_packs_and_bumps_cache(self) -> None:
         sw = (VENDOR / "sw.js").read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "teamup-static-shell-v092-r1";', sw)
+        self.assertRegex(sw, r'const CACHE_NAME = "teamup-static-shell-v09\d+-r\d+";')
         self.assertNotIn('"teamup-static-shell-v091-r2"', sw)
         for code in LOCALE_CODES:
             self.assertIn(f'"/locales/{code}.js"', sw)

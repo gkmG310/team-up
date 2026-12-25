@@ -15,6 +15,11 @@ if _SRC not in sys.path:
 
 from teamupd import docker_verify
 
+try:
+    from tests.test_v083_remote_policy_routing import RemotePolicyRoutingTests
+except ModuleNotFoundError:
+    from test_v083_remote_policy_routing import RemotePolicyRoutingTests
+
 
 class DockerMultiRuntimeTests(unittest.TestCase):
     def test_select_docker_verify_image_default_routing(self) -> None:
@@ -171,7 +176,6 @@ class DockerMultiRuntimeTests(unittest.TestCase):
 
     def test_claim_probes_per_card_required_images_and_skips_unavailable_node_card(self) -> None:
         from teamupd.runtime import LocalWorktreeRuntime
-        from test_v083_remote_policy_routing import RemotePolicyRoutingTests
 
         # Pure Node card with only node:22-slim -> probes node:22-slim only, claimed=True.
         t1 = RemotePolicyRoutingTests()
@@ -355,7 +359,6 @@ class DockerMultiRuntimeTests(unittest.TestCase):
 
     def test_p2_2_dag_blocked_js_card_not_probed_when_py_card_ready(self) -> None:
         from teamupd.runtime import LocalWorktreeRuntime
-        from test_v083_remote_policy_routing import RemotePolicyRoutingTests
 
         t = RemotePolicyRoutingTests()
         t.setUp()
@@ -409,7 +412,6 @@ class DockerMultiRuntimeTests(unittest.TestCase):
 
     def test_p1_2_kimiwork_inherited_isolated_admission_and_recovery(self) -> None:
         from teamupd.runtime import LocalWorktreeRuntime
-        from test_v083_remote_policy_routing import RemotePolicyRoutingTests
 
         t = RemotePolicyRoutingTests()
         t.setUp()
@@ -491,7 +493,6 @@ class DockerMultiRuntimeTests(unittest.TestCase):
         import threading
         from teamupd.scheduler import DispatchScheduler
         from teamupd.workers import HostCliInfo, WorkerRunOutcome
-        from test_v083_remote_policy_routing import RemotePolicyRoutingTests
 
         t = RemotePolicyRoutingTests()
         t.setUp()
@@ -654,7 +655,6 @@ class DockerMultiRuntimeTests(unittest.TestCase):
     def test_r5b_busy_role_starvation_in_list_claimable_and_scheduler(self) -> None:
         from teamupd.scheduler import DispatchScheduler
         from teamupd.workers import HostCliInfo, WorkerRunOutcome
-        from test_v083_remote_policy_routing import RemotePolicyRoutingTests
 
         t = RemotePolicyRoutingTests()
         t.setUp()
@@ -673,7 +673,7 @@ class DockerMultiRuntimeTests(unittest.TestCase):
             busy_job = t.store.claim_next_dispatch(available_roles={"codex"})
             self.assertIsNotNone(busy_job)
 
-            # Queue a codex-only non-isolated card FIRST, followed by an inherited-isolated claude card.
+            # Queue a codex-only non-isolated card FIRST, followed by an inherited-isolated codebuddy card.
             r_codex_q = t._create_run(
                 eligible_roles=["codex"],
                 cards=[{
@@ -684,8 +684,8 @@ class DockerMultiRuntimeTests(unittest.TestCase):
                     "eligibleRoles": ["codex"],
                 }],
             )
-            r_claude_iso = t._create_run(
-                eligible_roles=["geminiweb", "claude"],
+            r_codebuddy_iso = t._create_run(
+                eligible_roles=["geminiweb", "codebuddy"],
                 cards=[
                     {
                         "cardId": "card-up",
@@ -695,13 +695,13 @@ class DockerMultiRuntimeTests(unittest.TestCase):
                         "eligibleRoles": ["geminiweb"],
                     },
                     {
-                        "cardId": "card-claude-iso",
-                        "title": "inherited claude",
+                        "cardId": "card-codebuddy-iso",
+                        "title": "inherited codebuddy",
                         "summary": "down",
                         "paths": ["src/target.py"],
                         "dependsOn": ["card-up"],
                         "verifyCommands": [{"name": "js", "argv": ["node", "--check", "src/target.js"]}],
-                        "eligibleRoles": ["claude"],
+                        "eligibleRoles": ["codebuddy"],
                     },
                 ],
             )
@@ -710,19 +710,19 @@ class DockerMultiRuntimeTests(unittest.TestCase):
             t.store.finish_dispatch(up_job["dispatchId"], passed=True, commit_sha="d" * 40, summary="ok")
 
             # list_claimable_ready_candidates with per_role_concurrency=1 must skip busy codex card
-            # and expose claude's inherited-isolated card so scheduler probes its image.
+            # and expose codebuddy's inherited-isolated card so scheduler probes its image.
             cands = t.store.list_claimable_ready_candidates(
-                available_roles={"codex", "claude"},
+                available_roles={"codex", "codebuddy"},
                 per_role_concurrency=1,
             )
-            self.assertEqual([c["cardId"] for c in cands], ["card-claude-iso"])
-            self.assertEqual(cands[0]["isolatedRoles"], ["claude"])
+            self.assertEqual([c["cardId"] for c in cands], ["card-codebuddy-iso"])
+            self.assertEqual(cands[0]["isolatedRoles"], ["codebuddy"])
             self.assertEqual(cands[0]["nonIsolatedRoles"], [])
 
             # max_concurrency=1 (with 1 active codex dispatch) returns [] immediately.
             self.assertEqual(
                 t.store.list_claimable_ready_candidates(
-                    available_roles={"codex", "claude"},
+                    available_roles={"codex", "codebuddy"},
                     per_role_concurrency=1,
                     max_concurrency=1,
                 ),
@@ -731,14 +731,14 @@ class DockerMultiRuntimeTests(unittest.TestCase):
             # skip_card_keys skips the specified card.
             self.assertEqual(
                 t.store.list_claimable_ready_candidates(
-                    available_roles={"codex", "claude"},
+                    available_roles={"codex", "codebuddy"},
                     per_role_concurrency=1,
-                    skip_card_keys={(r_claude_iso["runId"], "card-claude-iso")},
+                    skip_card_keys={(r_codebuddy_iso["runId"], "card-codebuddy-iso")},
                 ),
                 [],
             )
 
-            # Scheduler _dispatch_available must probe and claim card-claude-iso without starving claude.
+            # Scheduler _dispatch_available must probe and claim card-codebuddy-iso without starving codebuddy.
             probed: list[object] = []
             worker_roles: list[str] = []
 
@@ -753,7 +753,7 @@ class DockerMultiRuntimeTests(unittest.TestCase):
             t.runtime.is_isolated_verify_ready = _iso_ok
             clis = {
                 "codex": HostCliInfo(role="codex", configured=True, exe="codex", status="ready", version="1.0.0"),
-                "claude": HostCliInfo(role="claude", configured=True, exe="claude", status="ready", version="1.0.0"),
+                "codebuddy": HostCliInfo(role="codebuddy", configured=True, exe="codebuddy", status="ready", version="1.0.0"),
             }
             sched = DispatchScheduler(
                 store=t.store,
@@ -770,14 +770,13 @@ class DockerMultiRuntimeTests(unittest.TestCase):
             for th in threads:
                 th.join(timeout=5.0)
             self.assertGreaterEqual(len(probed), 1)
-            self.assertEqual(worker_roles, ["claude"])
+            self.assertEqual(worker_roles, ["codebuddy"])
             # Busy codex's queued card remains untouched.
             self.assertEqual(t._read_task_row(r_codex_q["runId"], "card-codex-q")["status"], "queued")
         finally:
             t.doCleanups()
 
     def test_r5b_failed_roles_multi_role_fallback_when_isolated_role_blocked(self) -> None:
-        from test_v083_remote_policy_routing import RemotePolicyRoutingTests
 
         t = RemotePolicyRoutingTests()
         t.setUp()
@@ -821,7 +820,6 @@ class DockerMultiRuntimeTests(unittest.TestCase):
         import time
         from teamupd.scheduler import DispatchScheduler
         from teamupd.workers import HostCliInfo, WorkerRunOutcome
-        from test_v083_remote_policy_routing import RemotePolicyRoutingTests
 
         t = RemotePolicyRoutingTests()
         t.setUp()
@@ -904,7 +902,6 @@ class DockerMultiRuntimeTests(unittest.TestCase):
 
     def test_r5b_wait_for_card_ttl_cache_and_queued_cards_fail_closed(self) -> None:
         from teamupd import mcp_bridge
-        from test_v083_remote_policy_routing import RemotePolicyRoutingTests
 
         t = RemotePolicyRoutingTests()
         t.setUp()
@@ -978,7 +975,6 @@ class DockerMultiRuntimeTests(unittest.TestCase):
         import sqlite3
         from teamupd import docker_verify
         from teamupd.runtime import LocalWorktreeRuntime
-        from test_v083_remote_policy_routing import RemotePolicyRoutingTests
 
         t = RemotePolicyRoutingTests()
         t.setUp()

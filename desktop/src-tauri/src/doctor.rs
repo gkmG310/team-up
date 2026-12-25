@@ -16,7 +16,17 @@ use std::path::PathBuf;
 
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
-pub const AGENT_CLIS: [&str; 6] = ["codex", "agy", "claude", "kimi", "opencode", "gh"];
+pub const AGENT_CLIS: [&str; 9] = [
+    "codex",
+    "agy",
+    "opencode",
+    "kimi",
+    "zcode",
+    "dsh",
+    "codebuddy",
+    "gemini",
+    "gh",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorCheck {
@@ -355,7 +365,17 @@ mod tests {
     fn agent_cli_list_covers_expected_tools() {
         assert_eq!(
             AGENT_CLIS,
-            ["codex", "agy", "claude", "kimi", "opencode", "gh"]
+            [
+                "codex",
+                "agy",
+                "opencode",
+                "kimi",
+                "zcode",
+                "dsh",
+                "codebuddy",
+                "gemini",
+                "gh",
+            ]
         );
     }
 

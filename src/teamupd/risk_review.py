@@ -19,7 +19,6 @@ ROLE_MODEL_FAMILIES: dict[str, str] = {
     "antigravity": "google",
     "gemini": "google",
     "geminiweb": "google",
-    "claude": "anthropic",
     "kimicode": "moonshot",
     "kimiwork": "moonshot",
     "dsh": "multi",
@@ -37,7 +36,7 @@ HIGH_RISK_SURFACES: frozenset[str] = frozenset({
 _DEFAULT_PREFERRED_ORDER: tuple[str, ...] = (
     "codex",
     "antigravity",
-    "claude",
+    "kimicode",
     "geminiweb",
 )
 

@@ -1,5 +1,5 @@
 """Comprehensive Murphy's-law tests for Team Up v0.4.0:
-- Unified CliAdapter & AdapterRegistry (8 built-ins incl. Claude Code & Gemini CLI)
+- Unified CliAdapter & AdapterRegistry (8 built-ins incl. CodeBuddy & Gemini CLI)
 - Declarative custom CLI adapters (~/.teamup/hosts.json) + security invariants
 - Optional pluggable QuotaProvider (CcSwitchQuotaProvider vs NoopQuotaProvider degradation)
 - Dynamic /api/hosts, /api/hosts/reload, /api/hosts/mode, /api/models/default, custom worker dispatch E2E
@@ -29,7 +29,7 @@ if str(SRC) not in sys.path:
 from teamupd import DEPLOYMENT_ID, VERSION
 from teamupd.adapters import (
     AdapterRegistry,
-    ClaudeCodeAdapter,
+    CodeBuddyAdapter,
     DeclarativeCliAdapter,
     DshAdapter,
     GeminiCliAdapter,
@@ -110,7 +110,7 @@ class TestV040AdaptersAndRegistry(unittest.TestCase):
                 "TEAMUP_HOSTS_CONFIG",
                 "TEAMUP_DISABLED_HOSTS",
                 "TEAMUP_QUOTA_PROVIDER",
-                "TEAMUP_HOST_CLAUDE_EXE",
+                "TEAMUP_HOST_CODEBUDDY_EXE",
                 "TEAMUP_HOST_MYBOT_EXE",
             )
         }
@@ -127,37 +127,38 @@ class TestV040AdaptersAndRegistry(unittest.TestCase):
     def test_builtin_eight_adapters_registered_and_capabilities(self) -> None:
         reg = AdapterRegistry(config_path=self.tmp / "missing.json")
         roles = reg.valid_roles(include_disabled=True)
-        for expected in ("codex", "antigravity", "opencode", "kimicode", "zcode", "dsh", "claude", "gemini"):
-            self.assertIn(expected, roles)
+        expected_roles = ("codex", "antigravity", "opencode", "kimicode", "zcode", "dsh", "codebuddy", "gemini")
+        self.assertEqual(roles, expected_roles)
+        self.assertNotIn("claude", roles)
         self.assertEqual(reg.lead_roles(), ("codex", "antigravity"))
         self.assertEqual(reg.custom_roles(), ())
 
-    def test_claude_code_and_gemini_cli_adapters(self) -> None:
-        claude = ClaudeCodeAdapter()
-        cli_c = HostCliInfo(role="claude", exe="/usr/local/bin/claude", configured=True, status="ready")
-        argv_c = claude.build_argv(
-            cli_c, workspace=self.tmp, prompt="fix bug", model="claude-sonnet-4-5", resume_session_id="sess-1"
+    def test_codebuddy_and_gemini_cli_adapters(self) -> None:
+        codebuddy = CodeBuddyAdapter()
+        cli_c = HostCliInfo(role="codebuddy", exe="/usr/local/bin/codebuddy", configured=True, status="ready")
+        argv_c = codebuddy.build_argv(
+            cli_c, workspace=self.tmp, prompt="fix bug", model="deepseek-v3.2", resume_session_id="sess-1"
         )
         self.assertIn("-p", argv_c)
         self.assertIn("fix bug", argv_c)
         self.assertIn("--model", argv_c)
-        self.assertIn("claude-sonnet-4-5", argv_c)
+        self.assertIn("deepseek-v3.2", argv_c)
         self.assertIn("--resume", argv_c)
         self.assertIn("sess-1", argv_c)
-        self.assertTrue(claude.is_terminal_event({"type": "result", "result": "done"}))
+        self.assertTrue(codebuddy.is_terminal_event({"type": "result", "result": "done"}))
         raw_c = "\n".join([
-            json.dumps({"type": "assistant", "session_id": "s-c1", "message": {"model": "claude-sonnet-4-5", "content": [{"type": "text", "text": "thinking"}]}}),
+            json.dumps({"type": "assistant", "session_id": "s-c1", "message": {"model": "deepseek-v3.2", "content": [{"type": "text", "text": "thinking"}]}}),
             json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": "s-c1", "result": "patched successfully"}),
         ]).encode("utf-8")
-        ok, sid, mod, summary = claude.parse_output(raw_c)
+        ok, sid, mod, summary = codebuddy.parse_output(raw_c)
         self.assertTrue(ok)
         self.assertEqual(sid, "s-c1")
-        self.assertEqual(mod, "claude-sonnet-4-5")
+        self.assertEqual(mod, "deepseek-v3.2")
         self.assertIn("patched successfully", summary)
 
         # Error result must fail closed
         raw_c_err = json.dumps({"type": "result", "is_error": True, "result": "permission denied"}).encode("utf-8")
-        ok_err, _, _, _ = claude.parse_output(raw_c_err)
+        ok_err, _, _, _ = codebuddy.parse_output(raw_c_err)
         self.assertFalse(ok_err)
 
         gemini = GeminiCliAdapter()
@@ -190,8 +191,8 @@ class TestV040AdaptersAndRegistry(unittest.TestCase):
         self.assertTrue(ok_gd)
         self.assertEqual(sum_gd, "Fixed the bug.")
 
-        # Claude extract_live_activity must aggregate tool_use blocks even after text/thinking
-        act_c1 = claude.extract_live_activity({
+        # CodeBuddy extract_live_activity must aggregate tool_use blocks even after text/thinking
+        act_c1 = codebuddy.extract_live_activity({
             "type": "assistant",
             "message": {
                 "content": [
@@ -438,14 +439,14 @@ class TestV040AdaptersAndRegistry(unittest.TestCase):
         # Windows npm .cmd shim unwrapping
         if os.name == "nt":
             fake_npm = self.tmp / "npm"
-            (fake_npm / "node_modules" / "@anthropic-ai" / "claude-code").mkdir(parents=True)
-            cmd_f = fake_npm / "claude.cmd"
+            (fake_npm / "node_modules" / "@tencent-ai" / "codebuddy-code").mkdir(parents=True)
+            cmd_f = fake_npm / "codebuddy.cmd"
             cmd_f.write_text("@echo off\n", encoding="utf-8")
-            js_f = fake_npm / "node_modules" / "@anthropic-ai" / "claude-code" / "cli.js"
+            js_f = fake_npm / "node_modules" / "@tencent-ai" / "codebuddy-code" / "cli.js"
             js_f.write_text("console.log('hi');\n", encoding="utf-8")
             node_f = fake_npm / "node.exe"
             node_f.write_bytes(b"MZ")
-            n_exe, e_js = resolve_npm_cmd_node_entry(str(cmd_f), ("node_modules/@anthropic-ai/claude-code/cli.js",))
+            n_exe, e_js = resolve_npm_cmd_node_entry(str(cmd_f), ("node_modules/@tencent-ai/codebuddy-code/cli.js",))
             self.assertEqual(n_exe, str(node_f))
             self.assertEqual(e_js, str(js_f))
 
@@ -470,13 +471,13 @@ class TestV040AdaptersAndRegistry(unittest.TestCase):
 
         # Env disable & exe override
         os.environ["TEAMUP_DISABLED_HOSTS"] = "zcode,dsh"
-        os.environ["TEAMUP_HOST_CLAUDE_EXE"] = sys.executable
+        os.environ["TEAMUP_HOST_CODEBUDDY_EXE"] = sys.executable
         reg2 = AdapterRegistry(config_path=self.tmp / "missing.json")
         self.assertNotIn("zcode", reg2.valid_roles(include_disabled=False))
         self.assertNotIn("dsh", reg2.valid_roles(include_disabled=False))
-        claude_info = reg2.get("claude").discover()
-        self.assertTrue(claude_info.configured)
-        self.assertEqual(claude_info.status, "ready")
+        codebuddy_info = reg2.get("codebuddy").discover()
+        self.assertTrue(codebuddy_info.configured)
+        self.assertEqual(codebuddy_info.status, "ready")
 
     def test_real_subprocess_declarative_adapter_execution(self) -> None:
         script = self.tmp / "fake_bot.py"
@@ -967,7 +968,6 @@ class TestV040HttpAndCustomWorkerE2E(unittest.TestCase):
                 "opencode": {"enabled": False},
                 "kimicode": {"enabled": False},
                 "zcode": {"enabled": False},
-                "claude": {"enabled": False},
                 "gemini": {"enabled": False},
                 "codebuddy": {"enabled": False},
                 "mybot": {
@@ -1028,7 +1028,6 @@ class TestV040HttpAndCustomWorkerE2E(unittest.TestCase):
                 "opencode": {"enabled": False},
                 "kimicode": {"enabled": False},
                 "zcode": {"enabled": False},
-                "claude": {"enabled": False},
                 "gemini": {"enabled": False},
                 "codebuddy": {"enabled": False},
                 "mybot": {"enabled": False},
@@ -1259,7 +1258,7 @@ const hostsPayload = {
   configLoaded: true,
   configWarnings: [],
   roles: ['codex', 'antigravity', 'opencode', 'kimicode', 'zcode', 'dsh', 'mybot'],
-  allRoles: ['codex', 'antigravity', 'opencode', 'kimicode', 'zcode', 'dsh', 'claude', 'gemini', 'mybot'],
+  allRoles: ['codex', 'antigravity', 'opencode', 'kimicode', 'zcode', 'dsh', 'codebuddy', 'gemini', 'mybot'],
   leadRoles: ['codex', 'antigravity'],
   builtinCount: 8,
   customCount: 1,

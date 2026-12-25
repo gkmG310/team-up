@@ -50,7 +50,7 @@ class KimiWorkPluginTemplateTests(unittest.TestCase):
         self.assertTrue(manifest_path.is_file())
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "teamup-worker")
-        self.assertEqual(manifest["version"], "0.8.0")
+        self.assertEqual(manifest["version"], "0.9.2")
         self.assertEqual(manifest["license"], "LicenseRef-MITNC-1.0")
         self.assertIsInstance(manifest.get("description"), str)
         self.assertTrue(manifest["description"].strip())
@@ -165,7 +165,7 @@ class InstallKimiWorkPluginTests(unittest.TestCase):
         self.assertEqual(args[args.index("--role") + 1], role)
         self.assertEqual(args, ["-B", "-m", "teamupd.mcp_worker", "--role", role])
         self.assertEqual(manifest["name"], "teamup-worker")
-        self.assertEqual(manifest["version"], "0.8.0")
+        self.assertEqual(manifest["version"], "0.9.2")
         self.assertEqual(manifest["license"], "LicenseRef-MITNC-1.0")
         self.assertIs(server["deferred"], False)
         self.assertEqual(server["toolTimeoutMs"], 660000)
@@ -239,7 +239,7 @@ class InstallKimiWorkPluginTests(unittest.TestCase):
         self.assertTrue(summary["ok"])
         self.assertEqual(summary["role"], "kimiwork")
         self.assertEqual(summary["plugin"], "teamup-worker")
-        self.assertEqual(summary["version"], "0.8.0")
+        self.assertEqual(summary["version"], "0.9.2")
         self.assertEqual(Path(summary["outDir"]), out_dir.resolve())
         self.assertIn("kimi.plugin.json", summary["files"])
         self.assertIn("skills/teamup-watchdog/SKILL.md", summary["files"])
@@ -259,7 +259,7 @@ class InstallKimiWorkPluginTests(unittest.TestCase):
         self.assertTrue(Path(server["env"]["PYTHONPATH"]).is_absolute())
         self.assertEqual(server["env"]["PYTHONIOENCODING"], "utf-8")
         self.assertEqual(manifest["name"], "teamup-worker")
-        self.assertEqual(manifest["version"], "0.8.0")
+        self.assertEqual(manifest["version"], "0.9.2")
         self.assertEqual(manifest["license"], "LicenseRef-MITNC-1.0")
         self.assertEqual(manifest["description"], "按端认领 Team Up 卡片、看门狗自动等待与原地热自修交付")
         self.assertEqual(manifest["interface"]["displayName"], "Team Up 自动接单")
@@ -344,7 +344,7 @@ class InstallKimiWorkPluginTests(unittest.TestCase):
 
     def test_install_dir_without_out_dir_renders_to_temp_and_syncs(self) -> None:
         install_dir = self.tmp / "direct-install"
-        proc = _run_installer(["--install-kimiwork-dir", str(install_dir), "--role", "claude"])
+        proc = _run_installer(["--install-kimiwork-dir", str(install_dir), "--role", "codebuddy"])
         self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
         summary = _decode_json_stdout(proc)
         out_dir = Path(summary["outDir"])
@@ -352,7 +352,7 @@ class InstallKimiWorkPluginTests(unittest.TestCase):
         self.assertTrue(out_dir.is_dir())
         manifest = json.loads((install_dir / "kimi.plugin.json").read_text(encoding="utf-8"))
         args = manifest["mcpServers"]["teamup"]["args"]
-        self.assertEqual(args[args.index("--role") + 1], "claude")
+        self.assertEqual(args[args.index("--role") + 1], "codebuddy")
         self.assertTrue((install_dir / "skills" / "teamup-watchdog" / "SKILL.md").is_file())
 
     def test_invalid_role_and_file_install_target_fail_with_json_error(self) -> None:

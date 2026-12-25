@@ -227,11 +227,13 @@ console.log("SSE_GATE_VM_OK");
     def test_workbench_subscribe_buffer_history_watermark_epoch_and_batched_ops_refresh(self) -> None:
         script = r"""
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
 const workbenchPath = process.argv[1];
 const ssePath = process.argv[2];
+const catalogSrc = fs.readFileSync(path.join(path.dirname(workbenchPath), "workbench-catalog.js"), "utf8");
 const originalSrc = fs.readFileSync(workbenchPath, "utf8");
 const sseSrc = fs.readFileSync(ssePath, "utf8");
 
@@ -453,6 +455,7 @@ const ctx = vm.createContext({
   encodeURIComponent, decodeURIComponent,
 });
 
+vm.runInContext(catalogSrc, ctx, { filename: "workbench-catalog.js" });
 vm.runInContext(sseSrc, ctx, { filename: "workbench-sse.js" });
 
 (async () => {

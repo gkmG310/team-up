@@ -35,8 +35,9 @@ class TestWorkerProtocol(unittest.TestCase):
         self.assertEqual(BUILTIN_PULL_WORKERS, ("kimiwork", "geminiweb"))
         self.assertEqual(
             RESERVED_PUSH_ROLES,
-            frozenset(("codex", "antigravity", "kimicode", "opencode", "dsh", "zcode", "claude", "gemini", "codebuddy")),
+            frozenset(("codex", "antigravity", "kimicode", "opencode", "dsh", "zcode", "gemini", "codebuddy")),
         )
+        self.assertNotIn("claude", RESERVED_PUSH_ROLES)
         self.assertEqual(len(CORE_PULL_TOOLS), 5)
         self.assertEqual(len(WORKSPACE_SANDBOX_TOOLS), 5)
         self.assertIn("teamup_read_files_batch", WORKSPACE_SANDBOX_TOOLS)
@@ -75,7 +76,7 @@ class TestWorkerProtocol(unittest.TestCase):
 
     def test_validate_worker_manifest_rejections(self) -> None:
         # Reserved push roles rejected
-        for reserved in ("codex", "claude", "gemini", "codebuddy"):
+        for reserved in ("codex", "kimicode", "gemini", "codebuddy"):
             with self.assertRaises(ValueError):
                 validate_worker_manifest(
                     {

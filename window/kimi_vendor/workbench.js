@@ -19,6 +19,167 @@
     ? workbenchCatalog.isPullWorkerRole
     : (r) => PULL_WORKER_ROLES.has(String(r || "").trim().toLowerCase());
   const modeRoles = Array.isArray(workbenchCatalog.modeRoles) ? workbenchCatalog.modeRoles : [];
+
+  let _blueprintMod = null, _ganttMod = null, _diffMod = null, _chatViewsMod = null, _opsQuotaMod = null, _chatFallbackSigSeq = 0;
+
+  function getBlueprintMod() {
+    if (_blueprintMod) return _blueprintMod;
+    const ns = typeof globalThis !== "undefined" ? globalThis.TEAMUP_WORKBENCH_BLUEPRINT : null;
+    if (!ns || typeof ns.createWorkbenchBlueprint !== "function") return null;
+    _blueprintMod = ns.createWorkbenchBlueprint({
+      get blueprintDrawer() { return blueprintDrawer; }, get blueprintDrawerBody() { return blueprintDrawerBody; },
+      get blueprintDrawerTitle() { return blueprintDrawerTitle; }, get blueprintDrawerFoot() { return blueprintDrawerFoot; },
+      get draftsDrawerBody() { return draftsDrawerBody; }, get draftsDrawerFoot() { return draftsDrawerFoot; },
+      get quotaRefreshBtn() { return quotaRefreshBtn; }, get quotaRefreshIcon() { return quotaRefreshIcon; },
+      get leadSelect() { return leadSelect; }, get status() { return status; },
+      get activeDrawer() { return activeDrawer; }, get activeView() { return activeView; }, get activeProjectId() { return activeProjectId; },
+      get blueprintDrawerMode() { return blueprintDrawerMode; }, set blueprintDrawerMode(v) { blueprintDrawerMode = v; },
+      get blueprintFocusRole() { return blueprintFocusRole; }, set blueprintFocusRole(v) { blueprintFocusRole = v; },
+      get pendingExternalDrafts() { return pendingExternalDrafts; }, get modelsCatalog() { return modelsCatalog; },
+      get approvalTier() { return approvalTier; }, get latestOpsCard() { return latestOpsCard; }, get reducedMotion() { return reducedMotion; },
+      get quotaManualRefreshActive() { return quotaManualRefreshActive; }, set quotaManualRefreshActive(v) { quotaManualRefreshActive = v; },
+      get currentLeadRole() { return currentLeadRole; }, set currentLeadRole(v) { currentLeadRole = v; },
+      get confirmedControlRole() { return confirmedControlRole; }, set confirmedControlRole(v) { confirmedControlRole = v; },
+      get pendingControlRole() { return pendingControlRole; }, set pendingControlRole(v) { pendingControlRole = v; },
+      get leadRequestSeq() { return leadRequestSeq; }, set leadRequestSeq(v) { leadRequestSeq = v; },
+      get suggesting() { return suggesting; }, set suggesting(v) { suggesting = v; },
+      get submitting() { return submitting; }, get seenChatEventIds() { return seenChatEventIds; },
+      node, agentAvatar, humanRoleName, hostOrigin, hostModeFor, dynamicLeadRoles, dynamicModeRoles,
+      findActiveTask, resolveTaskRef, taskOwnerProjectId, isCurrentlyViewing, isActiveLiveSnapshotTask,
+      getEffectiveSnapshot, getSnapshotLeadRole, setDrawer, renderActiveWorkspace, renderTaskChatHistory,
+      apiJson, postAdminRequest, showToast, roleMiniQuotaInfo, modelTierText, representedEfforts,
+      effortLabel, modelEffortText, buildEffortSlider, refreshQuotasApi, updateComposerModelUi,
+      draftControls, markPostEventSeen,
+    });
+    return _blueprintMod;
+  }
+
+  function getGanttMod() {
+    if (_ganttMod) return _ganttMod;
+    const ns = typeof globalThis !== "undefined" ? globalThis.TEAMUP_WORKBENCH_GANTT : null;
+    if (!ns || typeof ns.createWorkbenchGantt !== "function") return null;
+    _ganttMod = ns.createWorkbenchGantt({
+      get ganttTooltip() { return ganttTooltip; }, get todosGantt() { return todosGantt; },
+      get todosDiffView() { return todosDiffView; }, get boardProgressSummary() { return boardProgressSummary; },
+      get chatDiffBtn() { return chatDiffBtn; }, get railReview() { return railReview; }, get originButtons() { return originButtons; },
+      get ganttBoundTaskRef() { return ganttBoundTaskRef; }, set ganttBoundTaskRef(v) { ganttBoundTaskRef = v; },
+      get ganttRoleFilter() { return ganttRoleFilter; }, set ganttRoleFilter(v) { ganttRoleFilter = v; },
+      get ganttGroupFilter() { return ganttGroupFilter; }, set ganttGroupFilter(v) { ganttGroupFilter = v; },
+      get ganttExpandedCardId() { return ganttExpandedCardId; }, set ganttExpandedCardId(v) { ganttExpandedCardId = v; },
+      get ganttCollapsedGroups() { return ganttCollapsedGroups; }, get focusedRole() { return focusedRole; },
+      get originFilter() { return originFilter; }, set originFilter(v) { originFilter = v; },
+      node, svgIcon, agentAvatar, humanRoleName, hostOrigin, resolveTaskRef, getSnapshotLeadRole,
+      classifyTaskAcceptance, classifyLiveAgentState, branchBlockReason, humanDeliverable,
+      blockReasonText, blockedReasonDisplay, classifyPoolGroup, poolCardClaimed, poolCardMatchesRole,
+      poolStatusLabel, formatDeliveryDiffStats, openDiffForRole, renderKanban,
+    });
+    return _ganttMod;
+  }
+
+  function getDiffMod() {
+    if (_diffMod) return _diffMod;
+    const ns = typeof globalThis !== "undefined" ? globalThis.TEAMUP_WORKBENCH_DIFF : null;
+    if (!ns || typeof ns.createWorkbenchDiff !== "function") return null;
+    _diffMod = ns.createWorkbenchDiff({
+      get diffRole() { return diffRole; }, get diffStatus() { return diffStatus; }, get diffResults() { return diffResults; },
+      get diffLoad() { return diffLoad; }, get split() { return split; }, get unified() { return unified; },
+      get noticeAudit() { return noticeAudit; }, get approvalModalArtifactForm() { return approvalModalArtifactForm; },
+      get approvalModalConfirm() { return approvalModalConfirm; }, get approvalModalPlan() { return approvalModalPlan; },
+      get diffMessage() { return diffMessage; }, set diffMessage(v) { diffMessage = v; },
+      get activeDiffCardId() { return activeDiffCardId; }, set activeDiffCardId(v) { activeDiffCardId = v; },
+      get diffSequence() { return diffSequence; }, set diffSequence(v) { diffSequence = v; },
+      get diffFiles() { return diffFiles; }, set diffFiles(v) { diffFiles = v; },
+      get diffTruncated() { return diffTruncated; }, set diffTruncated(v) { diffTruncated = v; },
+      get diffPendingFilePath() { return diffPendingFilePath; }, set diffPendingFilePath(v) { diffPendingFilePath = v; },
+      get diffMode() { return diffMode; }, set diffMode(v) { diffMode = v; },
+      get shownTask() { return shownTask; }, set shownTask(v) { shownTask = v; },
+      get shownRoles() { return shownRoles; }, set shownRoles(v) { shownRoles = v; },
+      get shownAttempts() { return shownAttempts; }, set shownAttempts(v) { shownAttempts = v; },
+      get activeProjectId() { return activeProjectId; }, get activeDrawer() { return activeDrawer; },
+      get latestOpsCard() { return latestOpsCard; }, get desktopNotifyAuditLog() { return desktopNotifyAuditLog; },
+      get notificationStates() { return notificationStates; }, get roles() { return roles; }, get optInRoles() { return optInRoles; },
+      get historicalSnapshots() { return historicalSnapshots; }, get liveSnapshots() { return liveSnapshots; }, get activeLiveTaskRefs() { return activeLiveTaskRefs; },
+      node, svgIcon, humanRoleName, hostOrigin, trackUiEvent, apiJson, findActiveTask, resolveTaskRef,
+      taskOwnerProjectId, isCurrentlyViewing, isActiveLiveSnapshotTask, isTerminalTaskStatus,
+      canLoadTaskDiff, getEffectiveSnapshot, getSnapshotLeadRole, activeDisplayRoles, isSnapshotStale,
+      branchBlockReason, snapshotBlockRecords, publicBlockReason, blockReasonText, blockedReasonDisplay,
+      classifyPoolGroup, setDrawer, clearDiff, loadTaskConclusions,
+    });
+    return _diffMod;
+  }
+
+  function getChatViewsMod() {
+    if (_chatViewsMod) return _chatViewsMod;
+    const ns = typeof globalThis !== "undefined" ? globalThis.TEAMUP_WORKBENCH_CHAT_VIEWS : null;
+    if (!ns || typeof ns.createWorkbenchChatViews !== "function") return null;
+    _chatViewsMod = ns.createWorkbenchChatViews({
+      get todosResultView() { return todosResultView; }, get chatDecisionStrip() { return chatDecisionStrip; }, get diffRole() { return diffRole; },
+      get activeDrawer() { return activeDrawer; }, get blueprintFocusRole() { return blueprintFocusRole; }, get currentLeadRole() { return currentLeadRole; },
+      get suggesting() { return suggesting; }, get submitting() { return submitting; }, get hostModes() { return hostModes; },
+      get decisionPreviewByKey() { return decisionPreviewByKey; }, get confirmingDecisionKeys() { return confirmingDecisionKeys; },
+      get historicalSnapshots() { return historicalSnapshots; },
+      node, agentAvatar, humanRoleName, displayTaskTitle, isTaskAcceptedNow, isGenericConclusionSummary,
+      formatDeliveryDiffStats, poolStatusLabel, parseReceiptAttempt, formatLiveProgressLine,
+      roleMiniQuotaInfo, currentUiLocale, getEffectiveSnapshot, canLoadTaskDiff, isTerminalTaskStatus,
+      isActiveLiveSnapshotTask, taskHasPendingApproval, dynamicLeadRoles, dynamicModeRoles,
+      resolveTaskRef, authoritativeTaskProjectId, findActiveTask, renderTaskChatHistory,
+      renderTaskBriefPanel, updateU1TopicAndStage, loadTaskConclusions, apiJson, showToast,
+      _setBoundedMap,
+    });
+    return _chatViewsMod;
+  }
+
+  function getOpsQuotaMod() {
+    if (_opsQuotaMod) return _opsQuotaMod;
+    const ns = typeof globalThis !== "undefined" ? globalThis.TEAMUP_WORKBENCH_OPS_QUOTA : null;
+    if (!ns || typeof ns.createWorkbenchOpsQuota !== "function") return null;
+    _opsQuotaMod = ns.createWorkbenchOpsQuota({
+      get chatReacceptBtn() { return chatReacceptBtn; }, get chatCancelBtn() { return chatCancelBtn; }, get reviewRunnerPanel() { return reviewRunnerPanel; },
+      get taskRenameDialog() { return taskRenameDialog; }, get taskRenameInput() { return taskRenameInput; }, get taskRenameStatus() { return taskRenameStatus; },
+      get taskRenameSave() { return taskRenameSave; }, get taskRenameCancel() { return taskRenameCancel; },
+      get projectNameInput() { return projectNameInput; }, get projectWorkspaceInput() { return projectWorkspaceInput; },
+      get projectBranchInput() { return projectBranchInput; }, get projectModalFeedback() { return projectModalFeedback; }, get projectModalSubmit() { return projectModalSubmit; },
+      get composerModelRolesEl() { return composerModelRolesEl; }, get composerModelFlyoutEl() { return composerModelFlyoutEl; },
+      get quotaBindingsCard() { return quotaBindingsCard; }, get quotaCardsGrid() { return quotaCardsGrid; }, get quotaSyncNote() { return quotaSyncNote; },
+      get sidebarQuotaPill() { return sidebarQuotaPill; }, get quotaSummaryGrid() { return quotaSummaryGrid; },
+      get opsLeadTargetSelect() { return opsLeadTargetSelect; }, get opsAdminFeedback() { return opsAdminFeedback; },
+      get opsRebindRoleSelect() { return opsRebindRoleSelect; }, get opsRebindTargetInput() { return opsRebindTargetInput; }, get opsRebindRequestBtn() { return opsRebindRequestBtn; },
+      get analyticsBaselineResetBtn() { return analyticsBaselineResetBtn; }, get analyticsBaselineClearBtn() { return analyticsBaselineClearBtn; },
+      get analyticsWindowSelect() { return analyticsWindowSelect; }, get analyticsCopyBtn() { return analyticsCopyBtn; }, get analyticsStatusMsg() { return analyticsStatusMsg; },
+      get reacceptingTask() { return reacceptingTask; }, set reacceptingTask(v) { reacceptingTask = v; },
+      get cancellingTask() { return cancellingTask; }, set cancellingTask(v) { cancellingTask = v; },
+      get activeDrawer() { return activeDrawer; }, get activeView() { return activeView; }, get activeProjectId() { return activeProjectId; },
+      get activeTaskId() { return activeTaskId; }, set activeTaskId(v) { activeTaskId = v; },
+      get modalStartRequestId() { return modalStartRequestId; }, get modalFinalTaskRef() { return modalFinalTaskRef; }, get renameTarget() { return renameTarget; },
+      get taskManageSeq() { return taskManageSeq; }, set taskManageSeq(v) { taskManageSeq = v; },
+      get projectCounter() { return projectCounter; }, set projectCounter(v) { projectCounter = v; },
+      get projects() { return projects; }, get requests() { return requests; }, get serverTaskStates() { return serverTaskStates; },
+      get archivedLiveTasks() { return archivedLiveTasks; }, get historicalLoadSeq() { return historicalLoadSeq; }, get historicalSnapshots() { return historicalSnapshots; },
+      get liveSnapshots() { return liveSnapshots; }, get activeLiveTaskRefs() { return activeLiveTaskRefs; },
+      get globalPendingApprovals() { return globalPendingApprovals; }, set globalPendingApprovals(v) { globalPendingApprovals = v; },
+      get liveQuotaPoolsData() { return liveQuotaPoolsData; }, get liveQuotasOverride() { return liveQuotasOverride; }, get modelsCatalog() { return modelsCatalog; },
+      get ccSwitchAvailable() { return ccSwitchAvailable; }, get quotaMetricLabels() { return quotaMetricLabels; }, get roles() { return roles; },
+      get liveProvidersByRole() { return liveProvidersByRole; }, get pendingProviderSwitches() { return pendingProviderSwitches; },
+      get poolLoginActivity() { return poolLoginActivity; }, get lastKimiAutoRenewAt() { return lastKimiAutoRenewAt; }, get KIMI_AUTO_RENEW_COOLDOWN_MS() { return KIMI_AUTO_RENEW_COOLDOWN_MS; },
+      get activeModelHoverRole() { return activeModelHoverRole; }, set activeModelHoverRole(v) { activeModelHoverRole = v; },
+      get hoverRoleSwitchTimer() { return hoverRoleSwitchTimer; }, set hoverRoleSwitchTimer(v) { hoverRoleSwitchTimer = v; },
+      get pendingControlRole() { return pendingControlRole; }, set pendingControlRole(v) { pendingControlRole = v; }, get latestOpsCard() { return latestOpsCard; },
+      node, svgIcon, agentAvatar, humanRoleName, hostOrigin, displayTaskTitle, findActiveTask,
+      findTaskByRef, resolveTaskRef, isTerminalTaskStatus, isActiveLiveSnapshotTask,
+      isPrimaryLiveSnapshotTask, isProtectedActiveLiveTask, isServerBackedTask,
+      taskHasPendingApproval, getEffectiveSnapshot, apiJson, postAdminRequest, showToast,
+      setDrawer, applyLiveTerminal, loadPendingDrafts, loadProjects, renderActiveWorkspace,
+      renderSidebarTree, renderArchiveDrawer, renderReviewResults, updateDiff, report,
+      closeApprovalModal, readDraftStatus, readHistoricalTaskStatus, persistLocalTaskStates,
+      selectTask, clearTaskEphemeralState, markDraftDiscussionDeleted, createTaskInProject,
+      buildDraftTask, closeProjectModal, cacheHistoricalSnapshot, classifyTaskAcceptance,
+      ensureLiveTaskSession, notifyTaskLifecycleTransition, syncDynamicPoolChatEvents,
+      normalizeQuotaPoolsArray, validPoolSubPools, validQuotaRatio, activeDisplayRoles,
+      shortModelLabel, renderComposerModelFlyout, renderQuotaPoolView, isSnapshotStale,
+      refreshQuotasApi, loadAnalyticsSummary, isProviderSwitchSupported,
+    });
+    return _opsQuotaMod;
+  }
   let hostsCatalog = null;
   let hostsCatalogById = new Map();
   let hostsCatalogRevision = 0;
@@ -3585,61 +3746,9 @@
     return true;
   }
 
-  async function loadHistoricalSnapshot(task, { allowPrimary = false } = {}) {
-    const ref = resolveTaskRef(task);
-    if (!task || !/^TASK-[A-F0-9]{8}$/.test(ref) || (!allowPrimary && isPrimaryLiveSnapshotTask(task))) return null;
-    const seq = (historicalLoadSeq.get(ref) || 0) + 1;
-    historicalLoadSeq.set(ref, seq);
-    const result = await apiJson(`/api/snapshot?task_ref=${encodeURIComponent(ref)}`);
-    const snapshot = result.data?.snapshot;
-    if (historicalLoadSeq.get(ref) !== seq) return null;
-    if (!result.ok || result.data?.online !== true || result.data?.stale === true
-        || snapshot?.task?.id !== ref || findTaskByRef(ref) !== task) return null;
-    cacheHistoricalSnapshot(ref, snapshot);
-    if (window.SANYUAN_SAMPLE?.task?.id === ref) {
-      window.SANYUAN_SAMPLE = snapshot;
-    }
-    if (result.data?.historical === true && typeof result.data?.originDeployment === "string" && result.data.originDeployment) {
-      task.originDeployment = result.data.originDeployment;
-    }
-    const phase = snapshot.task.stage?.label;
-    const acceptance = classifyTaskAcceptance(snapshot);
-    const terminal = acceptance.historicalAccepted || ["已验收", "已验收 · 当前待核"].includes(phase) || snapshot.task?.status === "accepted"
-      ? "accepted" : (phase === "已取消" || snapshot.task?.status === "cancelled") ? "cancelled"
-      : (["已失败", "工单已结束 · 未验收", "工单已结束", "失败"].includes(phase) || snapshot.task?.status === "failed") ? "failed" : "";
-    if (terminal) {
-      activeLiveTaskRefs.delete(ref);
-      liveSnapshots.delete(ref);
-      globalPendingApprovals = Array.isArray(globalPendingApprovals)
-        ? globalPendingApprovals.filter((item) => item?.taskRef !== ref)
-        : [];
-    } else if (activeLiveTaskRefs.has(ref)) {
-      liveSnapshots.set(ref, snapshot);
-      ensureLiveTaskSession(snapshot, taskHasPendingApproval(task, snapshot), acceptance, { isPrimary: false });
-    }
-    notifyTaskLifecycleTransition(ref, task.title || snapshot.task?.title || ref, snapshot.task, acceptance.statusNote || phase);
-    if (terminal) {
-      if (acceptance?.kind && acceptance.kind !== "none") {
-        task.acceptanceState = acceptance.kind;
-      }
-      applyLiveTerminal(task, terminal, acceptance.statusNote || phase);
-      if (snapshot?.task?.dispatchPool?.mode === "dynamic_pool") {
-        syncDynamicPoolChatEvents(task, snapshot, snapshot.task.dispatchPool, acceptance);
-      }
-      if (modalFinalTaskRef && modalFinalTaskRef === ref) {
-        closeApprovalModal();
-      }
-    }
-    if (Object.prototype.hasOwnProperty.call(snapshot?.task || {}, "reviewResult")) {
-      task.reviewResult = snapshot.task.reviewResult || null;
-    }
-    if (findActiveTask() === task && activeView === "task") {
-      updateDiff(snapshot, Array.isArray(snapshot.agents) ? snapshot.agents : []);
-      renderReviewResults();
-      renderActiveWorkspace();
-    }
-    renderSidebarTree();
-    return snapshot;
+  async function loadHistoricalSnapshot(task, opts) {
+    const m = getOpsQuotaMod();
+    return m ? m.loadHistoricalSnapshot(task, opts) : null;
   }
 
   function closeTaskContextMenu() {
@@ -3702,387 +3811,24 @@
   let cancellingTask = false;
   let reacceptingTask = false;
   function reacceptableTaskRef(task) {
-    if (!task || task.archived || isTerminalTaskStatus(task) || !isActiveLiveSnapshotTask(task)) return "";
-    const live = resolveTaskRef(task);
-    if (!/^TASK-[A-F0-9]{8}$/.test(live)) return "";
-    const fa = getEffectiveSnapshot(task).snapshot?.task?.finalApproval;
-    return fa && fa.canReapply === true ? live : "";
+    const m = getOpsQuotaMod();
+    return m ? m.reacceptableTaskRef(task) : "";
   }
-  chatReacceptBtn?.addEventListener("click", async () => {
-    const task = findActiveTask();
-    const ref = reacceptableTaskRef(task);
-    if (!ref || reacceptingTask) return;
-    reacceptingTask = true;
-    chatReacceptBtn.disabled = true;
-    try {
-      const result = await apiJson(`/api/tasks/${encodeURIComponent(ref)}/manage`, {
-        method: "POST", body: { action: "accept" },
-      });
-      if (result.ok && result.data?.requestId) {
-        const effSnap = getEffectiveSnapshot(task).snapshot;
-        if (effSnap?.task?.finalApproval) {
-          effSnap.task.finalApproval = {
-            ...effSnap.task.finalApproval,
-            requestId: result.data.requestId,
-            state: result.data.state === "approved" ? "approved" : "pending",
-            canReapply: false,
-          };
-        }
-        if (result.data.state === "approved") {
-          applyLiveTerminal(task, "accepted");
-          showToast("已验收并合入代码", "ok");
-        } else if (result.data.reapplied === false) {
-          showToast(`已有进行中的终验单（${result.data.requestId}），请在系统终验窗确认`, "ok");
-        } else {
-          showToast(`已重新发起终验（${result.data.requestId}），请在系统终验窗确认`, "ok");
-        }
-        await loadPendingDrafts();
-      } else if (result.data?.code === "final_approval_already_pending") {
-        showToast("已有进行中的终验单，请在系统终验窗确认", "ok");
-        await loadPendingDrafts();
-      } else if (result.data?.code === "task_already_accepted") {
-        showToast("任务已完成终验", "ok");
-      } else if (result.data?.code === "review_blocker_requires_override") {
-        showToast(result.data?.error || "只读对抗评审存在阻断项，请在右侧评审面板按意见转返工或人工复核放行", "warn");
-        if (activeDrawer !== "review") setDrawer("review");
-        if (reviewRunnerPanel) reviewRunnerPanel.open = true;
-      } else if (result.data?.code === "final_approval_not_ready") {
-        showToast("当前任务未处于可终验状态", "warn");
-      } else {
-        showToast("暂未确认重发终验结果，请查看任务状态", "warn");
-      }
-      await loadProjects();
-    } finally {
-      reacceptingTask = false;
-      chatReacceptBtn.disabled = false;
-      renderActiveWorkspace();
-    }
-  });
+  chatReacceptBtn?.addEventListener("click", () => void getOpsQuotaMod()?.handleChatReaccept());
   function cancellableTaskRef(task) {
-    if (!task || task.archived) return "";
-    const live = resolveTaskRef(task);
-    if (task.kind === "live" || /^TASK-[A-F0-9]{8}$/.test(live)) {
-      return !isTerminalTaskStatus(task) && isActiveLiveSnapshotTask(task) && /^TASK-[A-F0-9]{8}$/.test(live) ? live : "";
-    }
-    const draft = task.requestId;
-    if (!task.pendingStrict && ["pending", "queued"].includes(requests.get(draft)?.state ?? task.cliStartState)) {
-      if (/^start-[a-f0-9]{32}$/.test(draft || "")) return draft;
-    }
-    return "";
+    const m = getOpsQuotaMod();
+    return m ? m.cancellableTaskRef(task) : "";
   }
-  chatCancelBtn?.addEventListener("click", async () => {
-    const task = findActiveTask();
-    const ref = cancellableTaskRef(task);
-    if (!ref || cancellingTask || window.confirm?.(`终止「${displayTaskTitle(task)}」？`) !== true) return;
-    cancellingTask = true;
-    chatCancelBtn.disabled = true;
-    try {
-      const result = await apiJson(`/api/tasks/${encodeURIComponent(ref)}/manage`, {
-        method: "POST", body: { action: "cancel" },
-      });
-      if (result.ok && result.data?.state === "cancelled" && result.data?.taskRef === ref) {
-        task.status = "cancelled";
-        if (ref.startsWith("start-")) {
-          task.cliStartState = "cancelled";
-          report(ref, { state: "cancelled" });
-          requests.delete(ref);
-        } else {
-          applyLiveTerminal(task, "cancelled");
-        }
-        if (modalStartRequestId === ref || modalFinalTaskRef === ref) closeApprovalModal();
-        showToast("任务已终止", "ok");
-      } else if (result.data?.code === "cancel_stop_unconfirmed") {
-        showToast("已请求停止，确认停写后结束任务", "warn");
-      } else if (result.data?.code === "task_cancel_task_ref_required") {
-        showToast("任务已起跑，请打开执行中的任务后再终止", "warn");
-        await readDraftStatus();
-      } else if (result.data?.code === "task_closed") {
-        showToast("任务已结束", "warn");
-        if (ref.startsWith("start-")) await readDraftStatus();
-        else await readHistoricalTaskStatus(task);
-      } else {
-        showToast("暂未确认终止结果，请查看任务状态", "warn");
-      }
-      await loadProjects();
-    } finally {
-      cancellingTask = false;
-      chatCancelBtn.disabled = false;
-      renderActiveWorkspace();
-    }
-  });
+  chatCancelBtn?.addEventListener("click", () => void getOpsQuotaMod()?.handleChatCancel());
   taskRenameCancel?.addEventListener("click", () => taskRenameDialog.close());
   taskRenameDialog?.addEventListener("cancel", (event) => {
     if (taskRenameSave.disabled) event.preventDefault();
   });
-  taskRenameForm?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (!renameTarget || taskRenameSave.disabled) return;
-    const { kind, projectId, ref } = renameTarget;
-    const title = taskRenameInput.value.trim();
-    if (!title || Array.from(title).length > 120) {
-      taskRenameStatus.textContent = "请输入 1–120 个字符";
-      taskRenameStatus.hidden = false;
-      return;
-    }
-    if (kind === "project") {
-      taskRenameStatus.hidden = true;
-      taskRenameSave.disabled = taskRenameCancel.disabled = true;
-      try {
-        const result = await apiJson("/api/projects/rename", {
-          method: "POST", body: { project_id: projectId, name: title },
-        });
-        const targetProj = projects.find((p) => p.id === projectId);
-        if ((result.ok && result.data?.project) || result.unavailable) {
-          if (targetProj) targetProj.name = result.data?.project?.name || title;
-          renderSidebarTree();
-          if (activeView === "task") renderActiveWorkspace();
-          taskRenameDialog.close();
-          showToast("已重命名文件夹", "ok");
-        } else {
-          taskRenameStatus.textContent = "文件夹名称未保存";
-          taskRenameStatus.hidden = false;
-        }
-      } finally {
-        taskRenameSave.disabled = taskRenameCancel.disabled = false;
-      }
-      return;
-    }
-    const targetProj = projects.find((p) => p.id === projectId);
-    const targetTask = targetProj?.tasks.find((task) => task.id === ref || resolveTaskRef(task) === ref);
-    if (targetTask && !isServerBackedTask(targetTask)) {
-      targetTask.title = title;
-      taskRenameStatus.hidden = true;
-      renderSidebarTree();
-      if (activeView === "task") renderActiveWorkspace();
-      taskRenameDialog.close();
-      showToast("已重命名会话", "ok");
-      return;
-    }
-    const manageSeq = ++taskManageSeq;
-    taskRenameStatus.hidden = true;
-    taskRenameSave.disabled = taskRenameCancel.disabled = true;
-    try {
-      const result = await apiJson(`/api/tasks/${encodeURIComponent(ref)}/manage`, {
-        method: "POST", body: { action: "rename", projectId, title },
-      });
-      let confirmed = false;
-      if (manageSeq === taskManageSeq && result.ok && result.data?.state) {
-        serverTaskStates.set(ref, result.data.state);
-        persistLocalTaskStates();
-        confirmed = true;
-      } else if (result.unavailable || result.timedOut) {
-        const synced = await loadProjects();
-        const observed = serverTaskStates.get(ref);
-        confirmed = Boolean(synced && observed?.project_id === projectId && !observed.deleted && observed.display_title === title);
-      }
-      if (confirmed) {
-        renderSidebarTree();
-        if (activeView === "task") renderActiveWorkspace();
-        taskRenameDialog.close();
-      } else {
-        taskRenameStatus.textContent = (result.unavailable || result.timedOut) ? "保存结果待确认，请刷新核对" : "任务名称未保存";
-        taskRenameStatus.hidden = false;
-      }
-    } finally {
-      taskRenameSave.disabled = taskRenameCancel.disabled = false;
-    }
-  });
+  taskRenameForm?.addEventListener("submit", (event) => void getOpsQuotaMod()?.handleTaskRenameSubmit(event));
 
   async function manageTaskSession(proj, task, action, targetProjectId) {
-    if (!proj || !task) return;
-    if ((action === "delete" || action === "archive") && isProtectedActiveLiveTask(task)) {
-      showToast(action === "delete" ? "运行中的当前主任务不能删除" : "运行中的当前主任务不能归档", "warn");
-      return;
-    }
-    if (action === "delete" && window.confirm?.(`确定删除会话「${displayTaskTitle(task)}」？此操作无法撤销。`) !== true) return;
-    const manageSeq = ++taskManageSeq;
-    const manageRef = resolveTaskRef(task) || task.requestId || task.id;
-    if (!isServerBackedTask(task)) {
-      if (action === "move" && targetProjectId) {
-        const destProj = projects.find((p) => p.id === targetProjectId);
-        if (!destProj || destProj === proj) return;
-        if (task.discussionId && destProj.tasks.some((item) => item !== task && item.discussionId === task.discussionId)) {
-          showToast("目标项目已存在同标识草稿讨论，无法移入", "warn");
-          return;
-        }
-        if (!task.originProjectId) task.originProjectId = task.projectId || proj.id;
-        proj.tasks = proj.tasks.filter((item) => item !== task);
-        task.projectId = destProj.id;
-        task.archived = false;
-        destProj.collapsed = false;
-        destProj.tasks.unshift(task);
-        selectTask(destProj.id, task.id);
-        showToast(`已移动至「${destProj.name}」`, "ok");
-        return;
-      }
-      if (action === "archive" || action === "unarchive") {
-        const nextArchived = action === "archive";
-        task.archived = nextArchived;
-        if (nextArchived) {
-          proj.showArchived = true;
-          clearTaskEphemeralState(task.id);
-        }
-        renderSidebarTree();
-        if (activeView === "task") renderActiveWorkspace();
-        if (activeDrawer === "archive") renderArchiveDrawer();
-        showToast(nextArchived ? "已归档会话" : "已恢复会话", "ok");
-        return;
-      }
-      if (action === "delete") {
-        if (task.discussionId) {
-          const primaryPid = task.originProjectId || task.projectId || proj.id;
-          markDraftDiscussionDeleted(primaryPid, task.discussionId);
-          void apiJson(`/api/tasks/${encodeURIComponent("draft-" + task.discussionId)}/manage`, {
-            method: "POST",
-            body: { action: "delete", projectId: primaryPid },
-          });
-        }
-        proj.tasks = proj.tasks.filter((item) => item !== task);
-        archivedLiveTasks.delete(task.id);
-        clearTaskEphemeralState(task.id);
-        if (activeTaskId === task.id) {
-          activeTaskId = "";
-          const nextTask = proj.tasks.find((item) => !item.archived);
-          if (nextTask) selectTask(proj.id, nextTask.id);
-          else createTaskInProject(proj.id);
-        } else {
-          renderSidebarTree();
-        }
-        if (activeDrawer === "archive") renderArchiveDrawer();
-        showToast("已删除会话", "ok");
-      }
-      return;
-    }
-    const res = await apiJson(`/api/tasks/${encodeURIComponent(manageRef)}/manage`, {
-      method: "POST",
-      body: {
-        action,
-        targetProjectId: targetProjectId || undefined,
-        projectId: task.projectId || proj.id,
-        title: task.title || "",
-      },
-    });
-    if (!res.ok) {
-      if (res.unavailable || res.timedOut) {
-        const synced = await loadProjects();
-        if (manageSeq !== taskManageSeq) return;
-        const st = serverTaskStates.get(manageRef) || serverTaskStates.get(task.id) || null;
-        const confirmed = Boolean(synced && st && (
-          (action === "delete" && Boolean(st.deleted))
-          || (action === "archive" && !st.deleted && st.archived === true)
-          || (action === "unarchive" && !st.deleted && st.archived === false)
-          || (action === "move" && !st.deleted && targetProjectId && st.project_id === targetProjectId)
-        ));
-        if (confirmed) {
-          if (action === "delete" || action === "archive") clearTaskEphemeralState(task.id);
-          if (action === "delete" && activeTaskId === task.id) {
-            activeTaskId = "";
-            const nextTask = proj.tasks.find((t) => !t.archived);
-            if (nextTask) {
-              selectTask(proj.id, nextTask.id);
-            } else {
-              createTaskInProject(proj.id);
-            }
-          }
-          if (action === "move") {
-            const destProj = projects.find((p) => p.id === targetProjectId);
-            showToast(`已移动至「${destProj?.name || targetProjectId}」`, "ok");
-          } else if (action === "archive" || action === "unarchive") {
-            showToast(action === "archive" ? "已归档会话" : "已恢复会话", "ok");
-          } else {
-            showToast("已删除会话", "ok");
-          }
-          return;
-        }
-        showToast("操作结果待确认，请刷新核对", "warn");
-        return;
-      }
-      const code = res.data?.code || "";
-      if (code === "active_live_task_cannot_delete") {
-        showToast("运行中的当前主任务不能删除", "warn");
-        return;
-      }
-      if (code === "active_live_task_cannot_archive") {
-        showToast("运行中的当前主任务不能归档", "warn");
-        return;
-      }
-      if (code === "live_task_status_unverified") {
-        showToast("无法核验任务实时状态，操作已拒绝", "warn");
-        return;
-      }
-      if (code === "historical_task_readonly") {
-        showToast("历史部署任务为只读，不支持此操作", "warn");
-        return;
-      }
-      showToast("操作未生效，请稍后重试", "warn");
-      return;
-    }
-    if (manageSeq !== taskManageSeq) return;
-
-    if (action === "move" && targetProjectId) {
-      const destProj = projects.find((p) => p.id === targetProjectId);
-      if (!destProj || destProj === proj) return;
-      proj.tasks = proj.tasks.filter((t) => t !== task);
-      task.projectId = destProj.id;
-      task.archived = false;
-      destProj.collapsed = false;
-      destProj.tasks.unshift(task);
-      const nextSt = res.data?.state || { task_id: manageRef, project_id: destProj.id, archived: false, deleted: false, title: task.title || "" };
-      serverTaskStates.set(manageRef, nextSt);
-      if (manageRef !== task.id) serverTaskStates.delete(task.id);
-      persistLocalTaskStates();
-      selectTask(destProj.id, task.id);
-      await loadProjects();
-      showToast(`已移动至「${destProj.name}」`, "ok");
-      return;
-    }
-
-    if (action === "archive" || action === "unarchive") {
-      const nextArchived = action === "archive";
-      task.archived = nextArchived;
-      if (nextArchived) {
-        proj.showArchived = true;
-        clearTaskEphemeralState(task.id);
-      }
-      const prevSt = serverTaskStates.get(manageRef) || serverTaskStates.get(task.id) || {};
-      serverTaskStates.set(manageRef, {
-        ...prevSt,
-        task_id: manageRef,
-        project_id: task.projectId || proj.id,
-        archived: nextArchived,
-        deleted: false,
-        title: res.data?.state?.title || task.title || "",
-      });
-      if (manageRef !== task.id) serverTaskStates.delete(task.id);
-      persistLocalTaskStates();
-      renderSidebarTree();
-      if (activeView === "task") renderActiveWorkspace();
-      await loadProjects();
-      showToast(nextArchived ? "已归档会话" : "已恢复会话", "ok");
-      return;
-    }
-
-    if (action === "delete") {
-      proj.tasks = proj.tasks.filter((t) => t !== task);
-      archivedLiveTasks.delete(task.id);
-      clearTaskEphemeralState(task.id);
-      serverTaskStates.set(manageRef, { task_id: manageRef, project_id: proj.id, archived: false, deleted: true, title: "" });
-      if (manageRef !== task.id) serverTaskStates.delete(task.id);
-      persistLocalTaskStates();
-      if (activeTaskId === task.id) {
-        activeTaskId = "";
-        const nextTask = proj.tasks.find((t) => !t.archived);
-        if (nextTask) {
-          selectTask(proj.id, nextTask.id);
-        } else {
-          createTaskInProject(proj.id);
-        }
-      } else {
-        renderSidebarTree();
-      }
-      await loadProjects();
-      showToast("已删除会话", "ok");
-    }
+    const m = getOpsQuotaMod();
+    if (m) return m.manageTaskSession(proj, task, action, targetProjectId);
   }
 
   function openTaskContextMenu(proj, task, clientX, clientY) {
@@ -5052,10 +4798,8 @@
   }
 
   function formatProjectError(data) {
-    const code = String(data?.code || data?.error || data?.detail || "");
-    if (/workspace_path/i.test(code)) return "请输入有效的本地绝对路径（例如 D:\\Work\\project）。";
-    if (/name_empty|name_too_long/i.test(code)) return "项目名称不能为空，且不超过 120 字。";
-    if (/project_id_conflict/i.test(code)) return "项目标识已存在，请换一个名称重试。";
+    const m = getOpsQuotaMod();
+    if (m) return m.formatProjectError(data);
     return "创建项目失败，请检查输入后重试。";
   }
 
@@ -5065,83 +4809,7 @@
   projectModal?.addEventListener("click", (event) => {
     if (event.target === projectModal) closeProjectModal();
   });
-
-  projectCreateForm?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const name = String(projectNameInput?.value || "").trim();
-    const workspacePath = String(projectWorkspaceInput?.value || "").trim();
-    const repoBranch = String(projectBranchInput?.value || "").trim();
-    if (!name) {
-      if (projectModalFeedback) {
-        projectModalFeedback.textContent = "请填写项目名称。";
-        projectModalFeedback.className = "approval-modal-feedback is-warn";
-        projectModalFeedback.hidden = false;
-      }
-      projectNameInput?.focus();
-      return;
-    }
-
-    if (projectModalSubmit) projectModalSubmit.disabled = true;
-    const res = await apiJson("/api/projects", {
-      method: "POST",
-      body: { name, workspace_path: workspacePath, repo_branch: repoBranch },
-    });
-    if (projectModalSubmit) projectModalSubmit.disabled = false;
-
-    if (res.ok && res.data?.ok !== false) {
-      const p = res.data?.project || res.data || {};
-      const pid = p.project_id || p.id || ("proj-" + (++projectCounter));
-      let proj = projects.find((item) => item.id === pid);
-      if (!proj) {
-        proj = {
-          id: pid,
-          name: p.name || name,
-          workspacePath: p.workspace_path ?? workspacePath,
-          repoBranch: p.repo_branch ?? repoBranch,
-          createdAt: p.created_at || new Date().toISOString(),
-          collapsed: false,
-          folderDeleted: false,
-          archived: false,
-          showAllTasks: false,
-          tasks: [buildDraftTask(pid)],
-        };
-        projects.push(proj);
-      }
-      closeProjectModal();
-      selectTask(proj.id, proj.tasks[0]?.id || "");
-      showToast(`已创建本地项目分组「${proj.name}」（仅工作台本地视图）`, "ok");
-      return;
-    }
-
-    if (res.unavailable) {
-      projectCounter += 1;
-      const localPid = "proj-" + projectCounter;
-      const firstTask = buildDraftTask(localPid);
-      const localProj = {
-        id: localPid,
-        name,
-        workspacePath,
-        repoBranch,
-        createdAt: new Date().toISOString(),
-        collapsed: false,
-        folderDeleted: false,
-        archived: false,
-        showAllTasks: false,
-        tasks: [firstTask],
-      };
-      projects.push(localProj);
-      closeProjectModal();
-      selectTask(localProj.id, firstTask.id);
-      showToast("离线预览：项目仅保存在当前页面", "warn");
-      return;
-    }
-
-    if (projectModalFeedback) {
-      projectModalFeedback.textContent = formatProjectError(res.data);
-      projectModalFeedback.className = "approval-modal-feedback is-danger";
-      projectModalFeedback.hidden = false;
-    }
-  });
+  projectCreateForm?.addEventListener("submit", (event) => void getOpsQuotaMod()?.handleProjectCreateSubmit(event));
 
   async function loadProjects() {
     const seqBefore = taskManageSeq;
@@ -5638,27 +5306,7 @@
   }
 
   function openBlueprintDrawer(mode = "plan", focusRole = "") {
-    const task = findActiveTask();
-    if (!task) return;
-    const sameTarget = activeDrawer === "blueprint" && blueprintDrawerMode === mode && (!focusRole || blueprintFocusRole === focusRole);
-    if (sameTarget) {
-      setDrawer("");
-      return;
-    }
-    const wasOpen = activeDrawer === "blueprint";
-    blueprintDrawerMode = mode;
-    blueprintFocusRole = mode === "plan" ? (focusRole || "") : "";
-    if (wasOpen && blueprintDrawerBody && !reducedMotion.matches) {
-      blueprintDrawerBody.classList.add("is-swapping");
-      window.setTimeout(() => {
-        renderBlueprintDrawer();
-        blueprintDrawerBody.classList.remove("is-swapping");
-      }, 140);
-      setDrawer("blueprint", { keepOpen: true });
-    } else {
-      setDrawer("blueprint", { keepOpen: true });
-    }
-    if (activeView === "task") renderTaskChatHistory(task);
+    getBlueprintMod()?.openBlueprintDrawer(mode, focusRole);
   }
 
   function normalizeQuotaPoolsArray(rawPools) {
@@ -5672,28 +5320,8 @@
   }
 
   function roleMiniQuotaInfo(roleId) {
-    const poolsList = normalizeQuotaPoolsArray(liveQuotaPoolsData?.pools);
-    const bindings = liveQuotaPoolsData?.bindings && typeof liveQuotaPoolsData.bindings === "object"
-      ? liveQuotaPoolsData.bindings
-      : {};
-    const boundPoolId = bindings[roleId] || "";
-    const pool = (boundPoolId ? poolsList.find((p) => p.id === boundPoolId) : null)
-      || poolsList.find((p) => p.role === roleId || (Array.isArray(p.sharedByRoles) && p.sharedByRoles.includes(roleId)) || (Array.isArray(p.roles) && p.roles.includes(roleId)));
-    if (pool) {
-      const subs = validPoolSubPools(pool);
-      if (pool.supported !== false && pool.status !== "unsupported" && subs.length) {
-        const pct = Math.round(Math.min(...subs.map((s) => s.pct)));
-        return { pct, label: `${pct}%` };
-      }
-      if (pool.statusText) return { pct: null, label: String(pool.statusText) };
-    }
-    const q = liveQuotasOverride?.[roleId] || window.SANYUAN_SAMPLE?.stardust?.quota?.[roleId];
-    const ratio = validQuotaRatio(q?.remainingRatio) ?? validQuotaRatio(q?.fiveHourRatio) ?? validQuotaRatio(q?.weeklyRatio);
-    if (ratio !== null) {
-      const pct = Math.round(ratio * 100);
-      return { pct, label: `${pct}%` };
-    }
-    return { pct: null, label: roleId === "dsh" ? "未开放" : "—" };
+    const m = getOpsQuotaMod();
+    return m ? m.roleMiniQuotaInfo(roleId) : { pct: null, label: roleId === "dsh" ? "未开放" : "—" };
   }
 
   function activeDisplayRoles(extraSources = []) {
@@ -5755,22 +5383,8 @@
   }
 
   function modelTierText(roleId, modelId) {
-    const id = typeof modelId === "string" ? modelId.trim() : "";
-    const roleEntry = modelsCatalog?.[roleId];
-    const list = Array.isArray(roleEntry?.availableModels)
-      ? roleEntry.availableModels
-      : (Array.isArray(roleEntry?.models) ? roleEntry.models : []);
-    if (!id) {
-      const defId = roleEntry?.selectedModel || roleEntry?.defaultModel || "";
-      const defHit = list.find((m) => m?.id === defId);
-      const defLabel = (defHit?.displayName && defHit.displayName !== "未识别档位")
-        ? defHit.displayName
-        : (roleEntry?.defaultDisplayName && roleEntry.defaultDisplayName !== "未识别档位" ? roleEntry.defaultDisplayName : defId);
-      return defLabel ? `默认 · ${defLabel}` : "默认档位";
-    }
-    const hit = list.find((m) => m?.id === id);
-    if (hit?.displayName && hit.displayName !== "未识别档位") return `${hit.displayName}`;
-    return id;
+    const m = getOpsQuotaMod();
+    return m ? m.modelTierText(roleId, modelId) : String(modelId || "默认档位");
   }
 
   function shortModelLabel(roleId) {
@@ -6121,77 +5735,7 @@
   }
 
   function renderComposerModelPopover() {
-    if (!composerModelRolesEl || !composerModelFlyoutEl) return;
-    if (hoverRoleSwitchTimer) {
-      window.clearTimeout(hoverRoleSwitchTimer);
-      hoverRoleSwitchTimer = null;
-    }
-    const displayRoles = activeDisplayRoles();
-    if (!activeModelHoverRole || !displayRoles.some(([rid]) => rid === activeModelHoverRole)) {
-      activeModelHoverRole = displayRoles[0]?.[0] || "codex";
-    }
-    const activateRole = (targetRoleId) => {
-      if (hoverRoleSwitchTimer) {
-        window.clearTimeout(hoverRoleSwitchTimer);
-        hoverRoleSwitchTimer = null;
-      }
-      activeModelHoverRole = targetRoleId;
-      for (const el of composerModelRolesEl.children) {
-        el.classList.toggle("is-active", el.dataset.role === targetRoleId);
-      }
-      renderComposerModelFlyout(targetRoleId);
-    };
-    const roleBtns = displayRoles.map(([roleId, roleName], idx) => {
-      const btn = node("button", "", "composer-model-role-btn" + (activeModelHoverRole === roleId ? " is-active" : ""));
-      btn.type = "button";
-      const meta = node("span", "", "composer-model-role-meta");
-      meta.append(agentAvatar(roleId, "is-sm"), node("strong", roleName));
-      const right = node("span", "", "composer-model-role-right");
-      right.append(node("span", shortModelLabel(roleId), "composer-model-role-cur"), svgIcon("icon-chevron-right"));
-      btn.append(meta, right);
-      btn.dataset.role = roleId;
-      btn.addEventListener("mouseenter", () => {
-        if (hoverRoleSwitchTimer) window.clearTimeout(hoverRoleSwitchTimer);
-        if (activeModelHoverRole === roleId) return;
-        hoverRoleSwitchTimer = window.setTimeout(() => {
-          hoverRoleSwitchTimer = null;
-          activateRole(roleId);
-        }, 75);
-      });
-      btn.addEventListener("mouseleave", () => {
-        if (hoverRoleSwitchTimer) {
-          window.clearTimeout(hoverRoleSwitchTimer);
-          hoverRoleSwitchTimer = null;
-        }
-      });
-      btn.addEventListener("click", () => {
-        if (hoverRoleSwitchTimer) {
-          window.clearTimeout(hoverRoleSwitchTimer);
-          hoverRoleSwitchTimer = null;
-        }
-        activateRole(roleId);
-      });
-      btn.addEventListener("keydown", (e) => {
-        if (e.key === "ArrowDown") {
-          e.preventDefault();
-          const next = composerModelRolesEl.children[(idx + 1) % composerModelRolesEl.children.length];
-          next?.focus();
-          next?.click();
-        } else if (e.key === "ArrowUp") {
-          e.preventDefault();
-          const prev = composerModelRolesEl.children[(idx - 1 + composerModelRolesEl.children.length) % composerModelRolesEl.children.length];
-          prev?.focus();
-          prev?.click();
-        } else if (e.key === "ArrowRight") {
-          e.preventDefault();
-          activateRole(roleId);
-          composerModelFlyoutEl.querySelector("button")?.focus();
-        }
-      });
-      return btn;
-    });
-    composerModelRolesEl.replaceChildren(...roleBtns);
-    renderComposerModelFlyout(activeModelHoverRole);
+    getOpsQuotaMod()?.renderComposerModelPopover();
   }
 
   function setComposerModelPopoverOpen(open) {
@@ -6271,463 +5815,21 @@
   }
 
   function renderDraftsDrawer() {
-    if (!draftsDrawerBody) return;
-    if (!pendingExternalDrafts.length) {
-      draftsDrawerBody.replaceChildren(node("p", "当前没有等待确认的外部安排。", "chat-msg-meta"));
-      if (draftsDrawerFoot) draftsDrawerFoot.replaceChildren();
-      return;
-    }
-    const items = pendingExternalDrafts.map((item) => {
-      const card = node("article", "", "drawer-row-card");
-      const top = node("div", "", "drawer-row-top");
-      const titleEl = node("strong", String(item.title || "外部待审安排"));
-      const leadPill = node("span", `主控 · ${humanRoleName(item.leadRole || "codex")}`, "conc-pill");
-      top.append(titleEl, leadPill);
-      card.append(top);
-      if (item.scope) card.append(node("p", String(item.scope), "chat-text"));
-      const ps = item.planSummary && typeof item.planSummary === "object" ? Object.entries(item.planSummary) : [];
-      if (ps.length) {
-        const ul = node("ul", "", "bakeoff-compare-points");
-        for (const [rk, desc] of ps) {
-          const prefix = rk === "_summary" ? "概述" : humanRoleName(rk);
-          ul.append(node("li", `${prefix}：${desc}`));
-        }
-        card.append(ul);
-      }
-      const metaRow = node("div", "", "conc-meta-row");
-      const epEntries = item.exclusivePaths && typeof item.exclusivePaths === "object" ? Object.keys(item.exclusivePaths) : [];
-      if (epEntries.length) metaRow.append(node("span", `写域：${epEntries.map(humanRoleName).join("、")}`, "conc-pill"));
-      metaRow.append(node("span", `来源：${item.sourceOrigin || "workbench"}`, "conc-pill"));
-      card.append(metaRow);
-      return card;
-    });
-    draftsDrawerBody.replaceChildren(...items);
-    if (draftsDrawerFoot) {
-      draftsDrawerFoot.replaceChildren(
-        node("span", "安全边界：涉及起跑与终验的最终确认，请在系统 High IL 确认窗完成。", "chat-msg-meta"),
-      );
-    }
+    getBlueprintMod()?.renderDraftsDrawer();
   }
 
   async function reviseBlueprint(task, patch = {}) {
-    const bp = task?.blueprint;
-    if (!task || task.archived || !bp?.blueprintId) return false;
-    const body = {
-      blueprintId: bp.blueprintId,
-      expectedRevision: bp.revision,
-    };
-    if (patch.leadRole) body.leadRole = patch.leadRole;
-    if (patch.strategyId) body.strategyId = patch.strategyId;
-    if (patch.inlineComments) body.inlineComments = patch.inlineComments;
-    if (patch.mutations) body.mutations = patch.mutations;
-    const res = await apiJson("/api/lead/blueprint/revise", { method: "POST", body });
-    if (!res.ok) {
-      const code = res.data?.code || "";
-      if (code === "blueprint_already_submitted") {
-        showToast("该方案已提交执行，无法再修改", "warn");
-      } else if (code === "blueprint_revision_conflict") {
-        showToast("方案已被更新，请刷新当前方案后再调整", "warn");
-      } else if (code === "cli_write_paths_overlap") {
-        showToast("多个成员的负责路径存在重叠，请拆分后再保存", "warn");
-      } else if (code === "invalid_exclusive_paths") {
-        showToast("路径格式无效，请使用相对路径（如 README.md 或 src/app.py）", "warn");
-      } else if (code === "hard_gate_cannot_be_disabled") {
-        showToast("启动与终验门禁为安全硬边界，不可关闭", "warn");
-      } else if (code === "bad_model_override") {
-        showToast("所选模型不在该成员可用目录中，已保留原设置", "warn");
-      } else {
-        showToast("方案调整未生效，请稍后重试", "warn");
-      }
-      return false;
-    }
-    const nextBp = res.data?.blueprint || res.data;
-    if (nextBp && nextBp.blueprintId) {
-      task.blueprint = nextBp;
-      if (task.draft) {
-        task.draft.plan = { ...(nextBp.plan || task.draft.plan) };
-        task.draft.exclusivePaths = { ...(nextBp.exclusivePaths || {}) };
-        task.draft.pathsResolved = Boolean(nextBp.pathsResolved);
-        task.draft.leadRole = nextBp.leadRole;
-        task.draft.projectId = nextBp.projectId;
-        task.draft.baseCommit = nextBp.baseCommit;
-        task.draft.blueprintId = nextBp.blueprintId;
-        task.draft.revision = task.draft.expectedRevision = nextBp.revision;
-        task.draft.blueprintDigest = nextBp.blueprintDigest;
-        task.draft.modelOverrides = { ...(nextBp.modelOverrides || {}) };
-        task.draft.effortOverrides = { ...(nextBp.effortOverrides || {}) };
-        task.draft.workflow = {
-          complexityTier: nextBp.complexityTier,
-          strategyId: nextBp.strategyId,
-          gates: { ...(nextBp.gates || {}) },
-          maxReviewRounds: nextBp.maxReviewRounds || 2,
-        };
-      }
-      for (const ev of (task.events || [])) {
-        if (ev?.kind === "action-plan" && ev.blueprint?.blueprintId === nextBp.blueprintId) {
-          ev.blueprint = nextBp;
-          if (task.draft) ev.draft = task.draft;
-        }
-      }
-      if (task._routingEvent && task.draft) task._routingEvent.draft = task.draft;
-    }
-    if (activeDrawer === "blueprint") renderBlueprintDrawer();
-    if (activeView === "task") renderActiveWorkspace();
-    return true;
+    const m = getBlueprintMod();
+    return m ? m.reviseBlueprint(task, patch) : false;
   }
 
   async function decideTaskGate(task, gateId, decision, comment = "") {
-    if (!task) return false;
-    const taskRef = resolveTaskRef(task) || task.id;
-    const safeGate = String(gateId || "").trim().toLowerCase();
-    if (safeGate !== "gate2" && safeGate !== "gate3") {
-      showToast("该节点必须通过系统安全确认窗处理", "warn");
-      return false;
-    }
-    const idemKey = `ui-${safeGate}-${decision}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const body = { decision, idempotencyKey: idemKey };
-    if (comment && comment.trim()) body.comment = comment.trim();
-    const res = await apiJson(`/api/tasks/${encodeURIComponent(taskRef)}/gates/${encodeURIComponent(safeGate)}/decide`, {
-      method: "POST",
-      body,
-    });
-    if (!res.ok) {
-      const code = res.data?.code || "";
-      if (code === "gate_escalation") {
-        task.gateStates = { ...(task.gateStates || {}), [safeGate]: res.data };
-        showToast("已超过 2 轮修改上限，已升级为人工裁决状态", "warn");
-        if (activeDrawer === "blueprint") renderBlueprintDrawer();
-      } else if (code === "high_il_required") {
-        showToast("该关键确认不可绕过桌面确认窗", "warn");
-      } else {
-        showToast("确认记录提交失败，请稍后重试", "warn");
-      }
-      return false;
-    }
-    task.gateStates = { ...(task.gateStates || {}), [safeGate]: res.data };
-    showToast(decision === "approve" ? "已记录本节点通过" : "已记录修改意见并进入新一轮", "ok");
-    if (activeDrawer === "blueprint") renderBlueprintDrawer();
-    if (activeView === "task") renderTaskChatHistory(task);
-    return true;
+    const m = getBlueprintMod();
+    return m ? m.decideTaskGate(task, gateId, decision, comment) : false;
   }
 
   function renderBlueprintDrawer() {
-    if (!blueprintDrawerBody) return;
-    const task = findActiveTask();
-    const bp = task?.blueprint || null;
-    if (!bp) {
-      const snapshot = getEffectiveSnapshot(task).snapshot || {};
-      const isLiveBo = blueprintDrawerMode === "compare" && isActiveLiveSnapshotTask(task) && snapshot?.task?.bakeoff?.enabled === true;
-      if (isLiveBo) {
-        if (blueprintDrawerTitle) blueprintDrawerTitle.textContent = "比稿对比";
-        const snapLead = getSnapshotLeadRole(snapshot);
-        const agentsList = Array.isArray(snapshot.agents) ? snapshot.agents.filter((a) => a?.id && a.id !== snapLead) : [];
-        const wrap = node("div", "", "drawer-section");
-        wrap.append(node("p", `当前正在进行多端比稿（总负责：${humanRoleName(snapLead)}），参与成员：${agentsList.map((a) => humanRoleName(a.id)).join("、") || "待读取"}。`, "chat-text"));
-        const runBoBtn = node("button", "生成主控比稿对比", "button workbench-primary");
-        runBoBtn.type = "button";
-        runBoBtn.addEventListener("click", () => { setDrawer(""); void runBakeoffSummary(); });
-        wrap.append(runBoBtn);
-        blueprintDrawerBody.replaceChildren(wrap);
-        if (blueprintDrawerFoot) blueprintDrawerFoot.replaceChildren(node("span", `实时任务 ${resolveTaskRef(task) || ""}`, "chat-msg-meta"));
-        return;
-      }
-      if (blueprintDrawerTitle) blueprintDrawerTitle.textContent = "方案与分工调整";
-      blueprintDrawerBody.replaceChildren(node("p", "发送需求后，可在此查看并调整方案档位、成员模型与分工细节。", "chat-msg-meta"));
-      if (blueprintDrawerFoot) blueprintDrawerFoot.replaceChildren();
-      return;
-    }
-
-    const editable = task.kind === "draft" && Boolean(task.pendingStrict) && !task.liveTaskId && !task.archived;
-
-    if (blueprintDrawerMode === "compare") {
-      if (blueprintDrawerTitle) blueprintDrawerTitle.textContent = "方案对比";
-      const strategies = Array.isArray(bp.strategies) ? bp.strategies : [];
-      if (!strategies.length) {
-        blueprintDrawerBody.replaceChildren(node("p", "当前任务仅有一个默认方案。", "chat-msg-meta"));
-      } else {
-        const tbl = node("table", "", "compare-table");
-        const thead = document.createElement("thead");
-        const hrow = document.createElement("tr");
-        hrow.append(node("th", "方案"), node("th", "成员数"), node("th", "核心分工"), node("th", "操作"));
-        thead.append(hrow);
-        tbl.append(thead);
-        const tbody = document.createElement("tbody");
-        for (const st of strategies) {
-          const tr = document.createElement("tr");
-          const isCur = st.id === bp.strategyId;
-          const rolesList = Object.keys(st.plan || {});
-          tr.append(
-            node("td", `${st.label || st.id}${isCur ? "（当前）" : ""}`),
-            node("td", `${rolesList.length} 端`),
-            node("td", rolesList.map((r) => `${humanRoleName(r)}`).join(" + ")),
-          );
-          const actTd = document.createElement("td");
-          const useBtn = node("button", isCur ? "当前使用" : (editable ? "选用" : "已锁定"), "button " + (isCur || !editable ? "button-secondary" : "workbench-primary"));
-          useBtn.type = "button";
-          useBtn.disabled = isCur || !editable;
-          useBtn.addEventListener("click", () => { if (editable) void reviseBlueprint(task, { strategyId: st.id }); });
-          actTd.append(useBtn);
-          tr.append(actTd);
-          tbody.append(tr);
-        }
-        tbl.append(tbody);
-        blueprintDrawerBody.replaceChildren(tbl);
-      }
-      if (blueprintDrawerFoot) {
-        blueprintDrawerFoot.replaceChildren(node("span", `总负责：${humanRoleName(bp.leadRole)} · 复杂度 ${bp.complexityTier || "L1"} · 修订 v${bp.revision || 1}`, "chat-msg-meta"));
-      }
-      return;
-    }
-
-    if (blueprintDrawerTitle) blueprintDrawerTitle.textContent = "方案与分工调整";
-    const fragments = [];
-
-    const strategies = Array.isArray(bp.strategies) ? bp.strategies : [];
-    if (strategies.length >= 2) {
-      const stratSec = node("div", "", "drawer-section");
-      stratSec.append(node("div", "推进方式", "drawer-section-title"));
-      const segWrap = node("div", "", "seg-wrap");
-      const activeIdx = Math.max(0, strategies.findIndex((s) => s.id === bp.strategyId));
-      segWrap.dataset.active = String(activeIdx > 0 ? 1 : 0);
-      segWrap.append(node("div", "", "seg-indicator"));
-      strategies.slice(0, 2).forEach((st, idx) => {
-        const isActive = st.id === bp.strategyId;
-        const btn = node("button", st.label || st.id, "seg-item" + (isActive ? " is-active" : ""));
-        btn.type = "button";
-        btn.disabled = !editable && !isActive;
-        btn.addEventListener("click", () => {
-          if (editable && !isActive) void reviseBlueprint(task, { strategyId: st.id });
-        });
-        segWrap.append(btn);
-      });
-      stratSec.append(segWrap);
-      fragments.push(stratSec);
-    }
-
-    const rosterSec = node("div", "", "drawer-section");
-    rosterSec.append(node("div", "成员分工与模型档位", "drawer-section-title"));
-    const planEntries = Object.entries(bp.plan || {});
-    for (const [roleId, roleDesc] of planEntries) {
-      const card = node("div", "", "drawer-row-card" + (blueprintFocusRole === roleId ? " is-highlighted" : ""));
-      const top = node("div", "", "drawer-row-top");
-      const left = node("div", "", "drawer-row-left");
-      const miniQ = roleMiniQuotaInfo(roleId);
-      left.append(
-        agentAvatar(roleId, "is-sm"),
-        node("strong", humanRoleName(roleId)),
-        node("span", miniQ.label ? `额度 ${miniQ.label}` : "", "conc-pill"),
-      );
-      top.append(left);
-      card.append(top, node("p", String(roleDesc || ""), "chat-text"));
-
-      const ctrlRow = node("div", "", "drawer-row-controls");
-      const roleCat = modelsCatalog?.[roleId];
-      const avail = Array.isArray(roleCat?.availableModels) ? roleCat.availableModels : [];
-      const curOverride = bp.modelOverrides?.[roleId] || "";
-      const canReviseExecution = editable && avail.length > 0 && !roleCat.stale
-        && (bp.executionModes?.[roleId] || hostModeFor(roleId)) === "cli"
-        && bp.exclusivePaths?.[roleId]?.length && approvalTier !== "strict";
-      const canReviseModel = Boolean(canReviseExecution && roleCat.supportsCliOverride);
-      if (canReviseModel) {
-        const sel = node("select", "", "quota-select");
-        sel.setAttribute("aria-label", `${humanRoleName(roleId)} 模型档位`);
-        const defOpt = node("option", `跟随默认（${modelTierText(roleId, "")}）`);
-        defOpt.value = "";
-        sel.append(defOpt);
-        for (const m of avail) {
-          if (!m?.id) continue;
-          const label = m.displayName && m.displayName !== "未识别档位"
-            ? `${m.displayName} (${m.id})`
-            : `未识别档位 (${m.id})`;
-          const opt = node("option", label);
-          opt.value = m.id;
-          if (curOverride === m.id) opt.selected = true;
-          sel.append(opt);
-        }
-        sel.value = curOverride;
-        sel.addEventListener("change", async () => {
-          const ok = await reviseBlueprint(task, { mutations: { modelOverrides: { [roleId]: sel.value } } });
-          if (!ok && activeDrawer === "blueprint") renderBlueprintDrawer();
-        });
-        ctrlRow.append(sel);
-      } else {
-        ctrlRow.append(node("span", `模型：${modelTierText(roleId, curOverride)}`, "conc-pill"));
-      }
-
-      const modelId = curOverride || roleCat?.selectedModel || roleCat?.defaultModel;
-      const model = avail.find((item) => item?.id === modelId);
-      const variants = new Map(representedEfforts(model, avail));
-      const allowed = [...variants.keys()];
-      const canReviseEffort = canReviseExecution && !model?.effortLocked && allowed.length
-        && (roleCat.supportsEffortOverride === true || (canReviseModel && roleCat.supportsEffortOverride !== false));
-      const effort = bp.effortOverrides?.[roleId] || null;
-      if (canReviseEffort) {
-        const effortDisplay = !effort && model?.defaultEffort ? `默认 · ${effortLabel(model.defaultEffort)}` : "";
-        ctrlRow.append(buildEffortSlider(roleId, [null, ...allowed], effort, effortDisplay, async (value) => {
-          const mutations = { effortOverrides: { [roleId]: value } };
-          const exactModel = variants.get(value) || modelId;
-          if (!canReviseModel) {
-            mutations.modelOverrides = { [roleId]: value ? modelId : null };
-          } else if (value && curOverride !== exactModel) {
-            mutations.modelOverrides = { [roleId]: exactModel };
-          }
-          return reviseBlueprint(task, { mutations });
-        }, () => {
-          if (activeDrawer === "blueprint") {
-            blueprintDrawer?.querySelector(`.drawer-row-controls [aria-label="${humanRoleName(roleId)} 推理等级"]`)?.focus({ preventScroll: true });
-          }
-        }));
-      } else {
-        const label = effort ? effortLabel(effort) : model?.effortLocked ? modelEffortText({}, model) : "";
-        if (label) ctrlRow.append(node("span", label, "conc-pill"));
-      }
-      if (task.kind === "draft" && task.pendingStrict && bp.exclusivePaths?.[roleId]?.length
-          && Object.keys(bp.exclusivePaths).length > 1) {
-        const remove = node("button", "移出本次分工", "button button-secondary");
-        remove.type = "button";
-        remove.setAttribute("aria-label", `将 ${humanRoleName(roleId)} 移出本次分工`);
-        remove.addEventListener("click", () => void reviseBlueprint(task, {
-          mutations: { workerRoles: Object.keys(bp.exclusivePaths).filter((role) => role !== roleId) },
-        }));
-        ctrlRow.append(remove);
-      }
-      card.append(ctrlRow);
-
-      const epList = Array.isArray(bp.exclusivePaths?.[roleId]) ? bp.exclusivePaths[roleId] : [];
-      const det = document.createElement("details");
-      det.className = "scope-details";
-      if (editable && epList.length && bp.pathsResolved === false) det.open = true;
-      det.append(node("summary", epList.length
-        ? `负责范围（${epList.length} 项${bp.pathsResolved === false ? " · 待核对" : ""}）`
-        : "负责范围说明"));
-      const detBody = node("div", "", "scope-details-body");
-      if (editable && epList.length) {
-        const pathForm = document.createElement("form");
-        pathForm.className = "comment-bar";
-        const pathIn = document.createElement("input");
-        pathIn.type = "text";
-        pathIn.value = epList.join(", ");
-        pathIn.placeholder = "如 README.md, src/app.py";
-        pathIn.setAttribute("aria-label", `${humanRoleName(roleId)} 负责路径`);
-        const pathSaveBtn = node("button", "保存路径", "button button-secondary");
-        pathSaveBtn.type = "submit";
-        pathForm.append(pathIn, pathSaveBtn);
-        pathForm.addEventListener("submit", async (e) => {
-          e.preventDefault();
-          const parsed = pathIn.value.split(/[,，\n]+/).map((s) => s.trim()).filter(Boolean);
-          if (!parsed.length) return;
-          pathSaveBtn.disabled = true;
-          await reviseBlueprint(task, { mutations: { exclusivePaths: { [roleId]: parsed } } });
-          pathSaveBtn.disabled = false;
-        });
-        detBody.append(pathForm);
-      } else {
-        detBody.append(node("span", epList.length ? epList.join("、") : "只读协调或全仓库只读审查，不直接改源码"));
-      }
-      det.append(detBody);
-      card.append(det);
-
-      rosterSec.append(card);
-    }
-    fragments.push(rosterSec);
-
-    const gatesSec = node("div", "", "drawer-section");
-    gatesSec.append(node("div", "节奏确认卡点", "drawer-section-title"));
-    const gatesMeta = [
-      ["gate1", "1. 正式开工前确认（硬门禁）", true],
-      ["gate2", "2. 界面交互与文案验收", false],
-      ["gate3", "3. 接口与验收标准对齐", false],
-      ["gate4", "4. 最终独立终验放行（硬门禁）", true],
-    ];
-    for (const [gid, glabel, isHard] of gatesMeta) {
-      const enabled = Boolean(bp.gates?.[gid]);
-      const gRow = node("div", "", "drawer-row-card");
-      const gTop = node("div", "", "drawer-row-top");
-      gTop.append(node("span", glabel));
-      if (isHard) {
-        gTop.append(node("span", "必经系统确认窗", "conc-pill is-ok"));
-      } else if (editable) {
-        const swLabel = document.createElement("label");
-        swLabel.className = "switch-ctrl";
-        const cb = document.createElement("input");
-        cb.type = "checkbox";
-        cb.checked = enabled;
-        cb.addEventListener("change", async () => {
-          const ok = await reviseBlueprint(task, { mutations: { gates: { [gid]: cb.checked } } });
-          if (!ok && activeDrawer === "blueprint") renderBlueprintDrawer();
-        });
-        swLabel.append(cb, node("span", enabled ? "已开启" : "已跳过"));
-        gTop.append(swLabel);
-      } else {
-        gTop.append(node("span", enabled ? "已开启" : "已跳过", "conc-pill"));
-      }
-      gRow.append(gTop);
-      if (!isHard && enabled && latestOpsCard?.capabilities?.taskGates?.wired === true && (task.kind === "live" || task.liveTaskId)) {
-        const gState = task.gateStates?.[gid];
-        const actRow = node("div", "", "drawer-row-controls");
-        const roundText = gState?.status === "gate_escalation"
-          ? "已超 2 轮 · 待人工裁决"
-          : (gState?.status === "approved" ? "已确认通过" : `修改轮次 ${gState?.reviewRound || 0}/2`);
-        actRow.append(node("span", roundText, "conc-pill"));
-        if (gState?.status !== "gate_escalation" && gState?.status !== "approved") {
-          const okBtn = node("button", "确认通过", "button button-secondary");
-          okBtn.type = "button";
-          okBtn.addEventListener("click", () => void decideTaskGate(task, gid, "approve"));
-          const revBtn = node("button", "要求改一轮", "button button-ghost");
-          revBtn.type = "button";
-          revBtn.addEventListener("click", () => void decideTaskGate(task, gid, "revise"));
-          actRow.append(okBtn, revBtn);
-        }
-        gRow.append(actRow);
-      }
-      gatesSec.append(gRow);
-    }
-    fragments.push(gatesSec);
-
-    const existingComments = Array.isArray(bp.inlineComments) ? bp.inlineComments : [];
-    if (existingComments.length) {
-      const notesSec = node("div", "", "drawer-section");
-      notesSec.append(node("div", `已附加备注（${existingComments.length}）`, "drawer-section-title"));
-      for (const c of existingComments) {
-        const cTxt = typeof c === "string" ? c : String(c?.text || "").trim();
-        if (!cTxt) continue;
-        const cRole = typeof c === "object" && c?.role ? humanRoleName(c.role) : "全体成员";
-        const cRow = node("div", "", "drawer-row-card");
-        cRow.append(node("span", cRole, "conc-pill"), node("p", cTxt, "chat-text"));
-        notesSec.append(cRow);
-      }
-      fragments.push(notesSec);
-    }
-
-    if (editable) {
-      const commentForm = document.createElement("form");
-      commentForm.className = "comment-bar";
-      const commentIn = document.createElement("input");
-      commentIn.type = "text";
-      commentIn.placeholder = "补充一条调整要求或边界备注…";
-      commentIn.maxLength = 300;
-      const commentBtn = node("button", "应用备注", "button button-secondary");
-      commentBtn.type = "submit";
-      commentForm.append(commentIn, commentBtn);
-      commentForm.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const txt = commentIn.value.trim();
-        if (!txt) return;
-        commentBtn.disabled = true;
-        const targetRole = (blueprintFocusRole && blueprintFocusRole !== bp.leadRole) ? blueprintFocusRole : undefined;
-        const ok = await reviseBlueprint(task, { inlineComments: [{ text: txt, role: targetRole }] });
-        commentBtn.disabled = false;
-        if (ok) commentIn.value = "";
-      });
-      fragments.push(commentForm);
-    }
-
-    blueprintDrawerBody.replaceChildren(...fragments);
-    if (blueprintDrawerFoot) {
-      blueprintDrawerFoot.replaceChildren(
-        node("span", `版本 v${bp.revision || 1} · 摘要 ${(bp.blueprintDigest || "").slice(0, 10)}…`, "chat-msg-meta"),
-      );
-    }
+    getBlueprintMod()?.renderBlueprintDrawer();
   }
 
   reviewClose?.addEventListener("click", () => setDrawer(""));
@@ -6811,101 +5913,13 @@
   draftModeHelp?.addEventListener("click", () => setDrawer("sessions", { keepOpen: true }));
 
   async function refreshQuotaByRequest() {
-    if (quotaManualRefreshActive) return;
-    quotaManualRefreshActive = true;
-    if (quotaRefreshBtn) {
-      quotaRefreshBtn.disabled = true;
-      quotaRefreshBtn.setAttribute("aria-busy", "true");
-    }
-    quotaRefreshIcon?.classList.add("is-spinning");
-    try {
-      await refreshQuotasApi(true);
-    } finally {
-      quotaManualRefreshActive = false;
-      if (quotaRefreshBtn) {
-        quotaRefreshBtn.disabled = false;
-        quotaRefreshBtn.removeAttribute("aria-busy");
-      }
-      quotaRefreshIcon?.classList.remove("is-spinning");
-    }
+    const m = getBlueprintMod();
+    if (m) return m.refreshQuotaByRequest();
   }
 
   if (leadSelect) {
     leadSelect.value = currentLeadRole;
-    leadSelect.addEventListener("change", async () => {
-      const allowedLeads = dynamicLeadRoles();
-      const rawLead = String(leadSelect.value || "").trim().toLowerCase();
-      const nextLead = allowedLeads.includes(rawLead) ? rawLead : (allowedLeads[0] || "codex");
-      const baseLead = confirmedControlRole || currentLeadRole || "antigravity";
-      if (nextLead === baseLead) {
-        leadSelect.value = baseLead;
-        updateComposerModelUi();
-        return;
-      }
-      leadSelect.value = baseLead;
-      currentLeadRole = baseLead;
-      updateComposerModelUi();
-      const seq = ++leadRequestSeq;
-      const res = await postAdminRequest("/api/lead/controller/request", {
-        target_role: nextLead,
-        project_id: activeProjectId || "proj-default",
-      });
-      if (seq !== leadRequestSeq) return;
-      if (res.unavailable) {
-        currentLeadRole = nextLead;
-        leadSelect.value = nextLead;
-        try { window.localStorage.setItem("teamup_v4_lead_role", currentLeadRole); } catch {}
-        updateComposerModelUi();
-        const task = findActiveTask();
-        if (task?.blueprint) {
-          void reviseBlueprint(task, { leadRole: currentLeadRole });
-        } else if (activeView === "task") {
-          renderActiveWorkspace();
-        }
-        status.textContent = `离线预览模式：已调整总负责为「${humanRoleName(currentLeadRole)}」（仅本地生效）`;
-        showToast(`离线预览模式：当前总负责：${humanRoleName(currentLeadRole)}`, "ok");
-        return;
-      }
-      if (res.networkError || res.status >= 500) {
-        status.textContent = "主控切换申请结果待核对，可查看确认窗，或重试同一请求";
-        showToast("主控切换申请结果待核对，请查看确认窗", "warn");
-        return;
-      }
-      if (res.ok && res.data?.requestId) {
-        if (res.data.applied === true || res.data.state === "applied") {
-          pendingControlRole = null;
-          confirmedControlRole = nextLead;
-          currentLeadRole = nextLead;
-          leadSelect.value = nextLead;
-          try { window.localStorage.setItem("teamup_v4_lead_role", currentLeadRole); } catch {}
-          updateComposerModelUi();
-          status.textContent = `总负责已切换为 ${humanRoleName(nextLead)}`;
-          showToast(`当前总负责：${humanRoleName(nextLead)}`, "ok");
-          const task = findActiveTask();
-          if (task?.blueprint && task.kind === "draft" && task.pendingStrict && !task.liveTaskId && !task.archived) {
-            void reviseBlueprint(task, { leadRole: nextLead });
-          } else if (activeView === "task") {
-            renderActiveWorkspace();
-          }
-        } else if (res.data.state === "pending") {
-          pendingControlRole = { role: nextLead, expiresAt: Date.now() + 600000 };
-          status.textContent = `已提交主控切换申请：${humanRoleName(nextLead)}（单号 ${res.data.requestId}，待桌面确认窗批准生效）`;
-          showToast(`已提交主控切换申请：${humanRoleName(nextLead)}，请在桌面确认窗批准`, "ok");
-        } else if (["expired", "rejected", "stale"].includes(res.data.state)) {
-          pendingControlRole = null;
-          status.textContent = `原主控切换申请 ${res.data.requestId} 已失效或被拒绝，请重新提交`;
-          showToast("原主控切换申请已失效，请重新提交", "warn");
-        } else {
-          pendingControlRole = null;
-          status.textContent = `原主控切换申请 ${res.data.requestId} 已处理，当前主控以工作台状态为准`;
-        }
-        return;
-      }
-      const reasonCode = res.data?.code || "请求未受理";
-      const activeLead = confirmedControlRole || baseLead;
-      status.textContent = `主控切换申请未受理（${reasonCode}），已保留当前主控 ${humanRoleName(activeLead)}`;
-      showToast(`主控切换未受理（${reasonCode}）`, "warn");
-    });
+    leadSelect.addEventListener("change", () => void getBlueprintMod()?.handleLeadSelectChange());
   }
 
   const composerModePlaceholders = {
@@ -6943,73 +5957,8 @@
   }
 
   async function runBakeoffSummary() {
-    if (suggesting || submitting) return;
-    const task = findActiveTask();
-    const taskRef = resolveTaskRef(task);
-    if (!task || !isActiveLiveSnapshotTask(task) || !taskRef) {
-      status.textContent = "仅支持对当前运行中的实时任务做比稿汇总。";
-      return;
-    }
-    const sentProjectId = taskOwnerProjectId(task) || activeProjectId;
-    const sentTaskId = task.id;
-    const sentTaskRef = taskRef;
-    const snapshot = getEffectiveSnapshot(task).snapshot || {};
-    const snapLead = getSnapshotLeadRole(snapshot);
-    const workerRoles = Array.isArray(snapshot.agents)
-      ? snapshot.agents.map((a) => a?.id).filter((id) => typeof id === "string" && id !== snapLead)
-      : [];
-
-    suggesting = true;
-    draftControls();
-    status.textContent = "主控正在读取各端改动并生成比稿汇总…";
-    const res = await apiJson("/api/lead/bakeoff-summary", {
-      method: "POST",
-      body: {
-        task_ref: sentTaskRef,
-        project_id: sentProjectId,
-        lead_role: snapLead,
-        roles: workerRoles.length ? workerRoles : undefined,
-      },
-      timeoutMs: 50000,
-    });
-    suggesting = false;
-    draftControls();
-
-    const stillViewing = isCurrentlyViewing(sentProjectId, sentTaskId, sentTaskRef);
-    if (res.ok && res.data?.bakeoff) {
-      const bo = res.data.bakeoff;
-      const evtId = res.data?.event?.id;
-      const alreadyRendered = Boolean(evtId && seenChatEventIds.has(`${task.id}::${sentTaskRef}::${evtId}`));
-      markPostEventSeen(res.data?.event);
-      if (evtId) {
-        seenChatEventIds.add(`${task.id}::${sentTaskRef}::${evtId}`);
-      }
-      if (!alreadyRendered) {
-        task.events.push({
-          kind: "bakeoff-summary",
-          taskRef: bo.taskRef || sentTaskRef,
-          summary: bo.summary || "",
-          source: bo.source || "rules_fallback",
-          controllerUsed: bo.controllerUsed || "rules",
-          participants: Array.isArray(bo.participants) ? bo.participants : [],
-          recommendation: bo.recommendation || "",
-          recommendedRole: bo.recommendedRole || "",
-          comparison: Array.isArray(bo.comparison) ? bo.comparison : [],
-          warnings: Array.isArray(bo.warnings) ? bo.warnings : [],
-        });
-      }
-      task.statusNote = "比稿汇总已生成（只读对比），请人工决策定稿";
-      if (stillViewing) {
-        status.textContent = task.statusNote;
-        renderActiveWorkspace();
-      }
-      return;
-    }
-
-    task.statusNote = (res.status === 409 || res.status === 503)
-      ? "实时快照已过期或任务不一致，未能生成比稿汇总。"
-      : "比稿汇总请求失败，请稍后重试。";
-    if (stillViewing) status.textContent = task.statusNote;
+    const m = getBlueprintMod();
+    if (m) return m.runBakeoffSummary();
   }
 
   chatBakeoffBtn?.addEventListener("click", () => {
@@ -7261,9 +6210,7 @@
   }
 
   function hideGanttTooltip() {
-    if (!ganttTooltip) return;
-    ganttTooltip.hidden = true;
-    ganttTooltip.replaceChildren();
+    getGanttMod()?.hideGanttTooltip();
   }
   window.addEventListener("blur", hideGanttTooltip);
   window.addEventListener("keydown", (event) => {
@@ -7425,380 +6372,11 @@
   }
 
   function renderBoardResultView(task, snapshot, hasSnapshotView) {
-    if (!todosResultView) return;
-    const artifactLabels = { code: "代码改动", research: "资料调研", consult: "只读咨询", file: "文件交付", controlled_op: "受控操作" };
-    const artType = String(task?.artifactType || (hasSnapshotView ? snapshot?.task?.artifactType : "") || "code").trim().toLowerCase() || "code";
-    const artLabel = artifactLabels[artType] || artType;
-    const isNonCode = Boolean(artType && artType !== "code");
-    const taskIsAccepted = isTaskAcceptedNow(task, hasSnapshotView ? snapshot : null);
-
-    const isGenericSummary = isGenericConclusionSummary;
-    const pickRicherSummary = (cur, next) => {
-      const a = String(cur || "").trim();
-      const b = String(next || "").trim();
-      if (!b) return a;
-      if (!a || (isGenericSummary(a) && !isGenericSummary(b))) return b;
-      return b.length > a.length && isGenericSummary(a) ? b : a;
-    };
-    const normalizeList = (arr) => {
-      if (!Array.isArray(arr)) return [];
-      return arr
-        .map((x) => (typeof x === "string" ? x.trim() : String(x?.text || x?.label || x?.path || "").trim()))
-        .filter(Boolean);
-    };
-    const normalizeFilePaths = (arr) => {
-      if (!Array.isArray(arr)) return [];
-      const seen = new Set();
-      const out = [];
-      for (const x of arr) {
-        const raw = typeof x === "string" ? x : String(x?.path || x?.label || "");
-        const norm = raw.trim().replace(/\\/g, "/");
-        if (!norm || seen.has(norm)) continue;
-        seen.add(norm);
-        out.push(norm);
-      }
-      return out;
-    };
-
-    const entries = [];
-    const byKey = new Map();
-    const upsertEntry = (key, data) => {
-      if (!key) return;
-      const existing = byKey.get(key);
-      if (!existing) {
-        const created = {
-          key,
-          cardId: data.cardId || "",
-          attempt: Number(data.attempt || 0) || 0,
-          receiptId: data.receiptId || "",
-          roleId: data.roleId || "",
-          roleName: data.roleName || (data.roleId ? humanRoleName(data.roleId) : ""),
-          title: data.title || "",
-          summary: String(data.summary || "").trim(),
-          citations: [...new Set(normalizeList(data.citations))],
-          files: normalizeFilePaths(data.files),
-          checkText: String(data.checkText || "").trim(),
-          diffStatsText: String(data.diffStatsText || "").trim(),
-          modelLabel: String(data.modelLabel || "").trim(),
-          statusLabel: String(data.statusLabel || "").trim(),
-        };
-        byKey.set(key, created);
-        entries.push(created);
-        return;
-      }
-      if (!existing.cardId && data.cardId) existing.cardId = data.cardId;
-      if (!existing.receiptId && data.receiptId) existing.receiptId = data.receiptId;
-      if (!existing.roleId && data.roleId) existing.roleId = data.roleId;
-      if (!existing.roleName && (data.roleName || data.roleId)) {
-        existing.roleName = data.roleName || humanRoleName(data.roleId);
-      }
-      if (data.title && (!existing.title || existing.title === "结论" || existing.title === "交付成果")) {
-        existing.title = data.title;
-      }
-      existing.summary = pickRicherSummary(existing.summary, data.summary);
-      for (const c of normalizeList(data.citations)) {
-        if (!existing.citations.includes(c)) existing.citations.push(c);
-      }
-      for (const f of normalizeFilePaths(data.files)) {
-        if (!existing.files.includes(f)) existing.files.push(f);
-      }
-      if (!existing.checkText && data.checkText) existing.checkText = String(data.checkText).trim();
-      if (!existing.diffStatsText && data.diffStatsText) existing.diffStatsText = String(data.diffStatsText).trim();
-      if (!existing.modelLabel && data.modelLabel) existing.modelLabel = String(data.modelLabel).trim();
-      if (!existing.statusLabel && data.statusLabel) existing.statusLabel = String(data.statusLabel).trim();
-    };
-
-    const rawConclusionSources = [];
-    if (task?.conclusionsByReceiptId instanceof Map) {
-      for (const item of task.conclusionsByReceiptId.values()) rawConclusionSources.push(item);
-    } else if (task?.conclusionsByReceiptId && typeof task.conclusionsByReceiptId === "object") {
-      for (const item of Object.values(task.conclusionsByReceiptId)) rawConclusionSources.push(item);
-    }
-    for (const ev of (task?.events || [])) {
-      if (ev?.kind === "conclusion") rawConclusionSources.push(ev);
-    }
-
-    const pool = hasSnapshotView ? snapshot?.task?.dispatchPool : null;
-    const isDynamicPool = Boolean(pool?.mode === "dynamic_pool" && Array.isArray(pool.cards));
-    const cards = isDynamicPool ? pool.cards : [];
-    const poolCardById = new Map();
-    for (const c of cards) {
-      const cid = String(c?.cardId || "").trim();
-      if (cid) poolCardById.set(cid, c);
-    }
-
-    // 1. Seed authoritative current-round deliverables from dynamic pool snapshot cards FIRST.
-    // Cards currently reworked/queued/executing/blocked are NOT shown as current deliverables.
-    for (let idx = 0; idx < cards.length; idx += 1) {
-      const c = cards[idx];
-      if (!c || typeof c !== "object") continue;
-      const isCurrentPassed = c.status === "passed" || c.status === "rescued_passed";
-      if (!isCurrentPassed) continue;
-      const cid = String(c.cardId || "").trim();
-      const key = cid ? `card:${cid}` : `pool-idx:${idx}`;
-      const roleId = String(c.assignedRole || "").trim();
-      const attempt = Number(c.attempt || 0) || 0;
-      const commitCite = typeof c.commitSha === "string" && c.commitSha.length >= 7 ? [c.commitSha.slice(0, 8)] : [];
-      const verifyPassed = Number(c.delivery?.verifyPassedCount || 0);
-      const checkText = isNonCode
-        ? (taskIsAccepted ? "产物已验收" : "产物已交回 · 待按类型验收")
-        : (verifyPassed > 0 ? `验证通过 (${verifyPassed} 项)` : "封存核验通过");
-      upsertEntry(key, {
-        cardId: cid,
-        attempt,
-        roleId,
-        roleName: roleId ? humanRoleName(roleId) : "待认领",
-        title: cid && c.title ? `${cid} · ${c.title}` : (c.title || cid || "交付卡片"),
-        summary: String(c.delivery?.deliverySummary || "").trim(),
-        citations: commitCite,
-        files: c.delivery?.changedFiles || [],
-        checkText,
-        diffStatsText: formatDeliveryDiffStats(c.delivery),
-        modelLabel: typeof c.delivery?.actualModel === "string" ? c.delivery.actualModel : "",
-        statusLabel: taskIsAccepted ? "已验收" : poolStatusLabel(c.status, c.attempt, c.maxAttempts),
-      });
-    }
-
-    // 2. Enrich current-round pool cards ONLY from same-attempt + same-role conclusions,
-    //    and append non-card conclusions (e.g. review findings / legacy receipts).
-    let anonIdx = 0;
-    for (const item of rawConclusionSources) {
-      if (!item || typeof item !== "object") continue;
-      const cardId = String(item.cardId || "").trim();
-      const receiptId = String(item.receiptId || item.receipt_id || item.publicRef || item.id || "").trim();
-      const itemAttempt = Number(item.attempt || parseReceiptAttempt(receiptId) || 0) || 0;
-      const roleId = String(item.roleId || item.role || item.senderRole || "").trim();
-      const roleName = String(item.roleName || (roleId ? humanRoleName(roleId) : "")).trim();
-      const rawTitle = String(item.cardTitle || item.title || item.badgeText || "").trim();
-      const title = rawTitle || (cardId ? `卡片 ${cardId}` : "交付结论");
-      const summary = String(item.summaryText || item.summary || item.conclusion || item.text || "").trim();
-      const citations = [
-        ...normalizeList(item.citations),
-        ...normalizeList(item.evidence),
-      ];
-      const files = normalizeFilePaths(item.files || item.changedFiles);
-
-      if (isDynamicPool && cardId && poolCardById.has(cardId)) {
-        const snapCard = poolCardById.get(cardId);
-        if (snapCard.status !== "passed" && snapCard.status !== "rescued_passed") {
-          continue; // Superseded by rework / retry / non-passed current state
-        }
-        const cardAttempt = Number(snapCard.attempt || 0) || 0;
-        const cardRole = String(snapCard.assignedRole || "").trim();
-        if (itemAttempt > 0 && cardAttempt > 0 && itemAttempt !== cardAttempt) {
-          continue; // Different attempt -> do not mix rounds
-        }
-        if (roleId && cardRole && roleId !== cardRole) {
-          continue; // Reassigned to a different role -> do not mix authors/commits
-        }
-        if (itemAttempt === 0 && cardAttempt > 1) {
-          const cardCommitShort = typeof snapCard.commitSha === "string" && snapCard.commitSha.length >= 7
-            ? snapCard.commitSha.slice(0, 8) : "";
-          const matchesCommit = cardCommitShort && citations.some((c) => c.includes(cardCommitShort));
-          const cardDelSum = String(snapCard.delivery?.deliverySummary || "").trim();
-          const matchesSummary = cardDelSum && summary === cardDelSum;
-          if (!matchesCommit && !matchesSummary) {
-            continue; // Untagged older handback cannot bleed into attempt >= 2
-          }
-        }
-        upsertEntry(`card:${cardId}`, {
-          cardId,
-          attempt: cardAttempt,
-          receiptId,
-          roleId: cardRole || roleId,
-          roleName: cardRole ? humanRoleName(cardRole) : roleName,
-          title,
-          summary,
-          citations,
-          files,
-          checkText: item.checkText || "",
-          diffStatsText: item.diffStatsText || "",
-          modelLabel: item.modelLabel || "",
-        });
-        continue;
-      }
-
-      const key = cardId
-        ? `card:${cardId}`
-        : (receiptId ? `receipt:${receiptId}` : `conc:${roleId}:${anonIdx++}`);
-      upsertEntry(key, {
-        cardId,
-        attempt: itemAttempt,
-        receiptId,
-        roleId,
-        roleName,
-        title,
-        summary,
-        citations,
-        files,
-        checkText: item.checkText || "",
-        diffStatsText: item.diffStatsText || "",
-        modelLabel: item.modelLabel || "",
-      });
-    }
-
-    const nodes = [];
-    const hero = node("div", "", "u1-result-hero");
-    hero.append(node("h3", task ? displayTaskTitle(task) : "成果工作区"));
-    const heroBadges = node("div", "", "u1-result-hero-badges");
-    heroBadges.append(node("span", artLabel, "conc-pill"));
-    if (entries.length) {
-      heroBadges.append(node("span", `共 ${entries.length} 项`, "conc-pill"));
-    }
-    hero.append(heroBadges);
-    nodes.push(hero);
-
-    if (entries.length) {
-      for (const item of entries) {
-        const card = node("div", "", "u1-result-card");
-        if (item.cardId) card.dataset.cardId = item.cardId;
-        const author = item.roleName || (item.roleId ? humanRoleName(item.roleId) : "成员");
-        const headingText = item.title && item.title.includes(author)
-          ? item.title
-          : `${author} · ${item.title || "交付结论"}`;
-        card.append(
-          node("strong", headingText),
-          node("div", item.summary || "已完成交回"),
-        );
-        if (item.citations.length) {
-          card.append(node("small", `依据：${item.citations.join(" · ")}`));
-        }
-        if (item.files.length) {
-          card.append(node("small", `文件：${item.files.slice(0, 6).join(" · ")}${item.files.length > 6 ? ` 等 ${item.files.length} 个` : ""}`));
-        }
-        const resolvedCheckText = (taskIsAccepted && item.checkText && item.checkText.includes("待按类型验收"))
-          ? "产物已验收"
-          : (taskIsAccepted && isNonCode && !item.checkText ? "产物已验收" : item.checkText);
-        const resolvedStatus = taskIsAccepted && item.statusLabel && item.statusLabel.includes("绿灯")
-          ? "已验收"
-          : item.statusLabel;
-        const metaParts = [
-          resolvedStatus ? `状态：${resolvedStatus}` : "",
-          resolvedCheckText || "",
-          item.diffStatsText || "",
-          item.modelLabel ? `模型：${item.modelLabel}` : "",
-        ].filter(Boolean);
-        if (metaParts.length) {
-          card.append(node("small", metaParts.join(" · ")));
-        }
-        nodes.push(card);
-      }
-    } else {
-      const empty = node("div", "", "u1-result-card");
-      empty.append(
-        node("strong", task ? "当前暂无阶段成果" : "等待开始新协作"),
-        node("small", task
-          ? "成员完成交回、记录短结论或产物验收后，将在此集中展示真实成果与依据。"
-          : "在左侧输入任务目标后，可在此直接查看交付成果、切换到看板追踪多卡进度，或在改动页核对 Diff。"),
-      );
-      nodes.push(empty);
-    }
-    todosResultView.replaceChildren(...nodes);
+    getChatViewsMod()?.renderBoardResultView(task, snapshot, hasSnapshotView);
   }
 
   function renderBoardDiffView(task, snapshot, hasSnapshotView) {
-    if (!todosDiffView) return;
-    const artifactLabels = { code: "代码改动", research: "资料调研", consult: "只读咨询", file: "文件交付", controlled_op: "受控操作" };
-    const artType = String(task?.artifactType || (hasSnapshotView ? snapshot?.task?.artifactType : "") || "code").trim().toLowerCase() || "code";
-    const isCodeTask = artType === "code";
-
-    const nodes = [];
-    const hero = node("div", "", "u1-result-hero");
-    hero.append(node("h3", isCodeTask ? "代码改动与独立审查" : "交付核对与独立审查"));
-    const openBtn = node("button", isCodeTask ? "打开完整对比与审查" : "查看审查记录", "button workbench-primary");
-    openBtn.type = "button";
-    openBtn.addEventListener("click", () => {
-      if (isCodeTask && hasSnapshotView && chatDiffBtn && !chatDiffBtn.hidden) chatDiffBtn.click();
-      else railReview?.click();
-    });
-    hero.append(openBtn);
-    nodes.push(hero);
-
-    if (!isCodeTask) {
-      const nonCodeCard = node("div", "", "u1-result-card");
-      nonCodeCard.append(
-        node("strong", `当前任务为「${artifactLabels[artType] || artType}」，不涉及代码 Diff`),
-        node("small", "非代码类任务不会产生 Git worktree 代码改动；请切换到「成果」核对交回正文与依据，或点击右上角查看独立审查记录。"),
-      );
-      nodes.push(nonCodeCard);
-      todosDiffView.replaceChildren(...nodes);
-      return;
-    }
-
-    const pool = hasSnapshotView ? snapshot?.task?.dispatchPool : null;
-    const isDynamic = pool?.mode === "dynamic_pool" && Array.isArray(pool.cards);
-    const snapLead = hasSnapshotView ? getSnapshotLeadRole(snapshot) : "";
-    const summaryCard = node("div", "", "u1-result-card");
-
-    if (hasSnapshotView && isDynamic) {
-      const returnedCards = pool.cards.filter((c) => {
-        if (!c || !c.assignedRole) return false;
-        const st = String(c.status || "");
-        const hasDiffEvidence = Boolean(
-          c.commitSha
-          || (Array.isArray(c.delivery?.changedFiles) && c.delivery.changedFiles.length > 0)
-          || Number(c.delivery?.diffStats?.filesChanged || 0) > 0
-        );
-        return st === "passed" || st === "rescued_passed" || hasDiffEvidence;
-      });
-      if (returnedCards.length > 0) {
-        const uniqueRoles = [...new Set(returnedCards.map((c) => c.assignedRole))];
-        summaryCard.append(
-          node("strong", `当前共有 ${returnedCards.length} 张代码卡已交回改动（涉及 ${uniqueRoles.length} 个成员）`),
-          node("div", `涉及成员：${uniqueRoles.map((r) => humanRoleName(r)).join(" · ")}`),
-          node("small", "可点击下方单卡直接打开并排/统一 Diff，或点击右上角发起多视角只读评审会。"),
-        );
-        nodes.push(summaryCard);
-        for (const c of returnedCards) {
-          const item = node("div", "", "u1-result-card");
-          const stats = formatDeliveryDiffStats(c.delivery);
-          item.append(
-            node("strong", `${c.cardId || ""} · ${c.title || "代码卡"}`),
-            node("small", `${humanRoleName(c.assignedRole)}${stats ? ` · ${stats}` : ""}${c.commitSha ? ` · ${String(c.commitSha).slice(0, 8)}` : ""}`),
-          );
-          const btn = node("button", "查看该卡改动", "kanban-card-action");
-          btn.type = "button";
-          btn.addEventListener("click", () => openDiffForRole(c.assignedRole, c.cardId));
-          item.append(btn);
-          nodes.push(item);
-        }
-      } else {
-        summaryCard.append(
-          node("strong", "尚未有代码卡片交回改动"),
-          node("small", "代码卡片在独立 Git worktree 完成改动并交回后，将在此列出可对比的卡片与成员。"),
-        );
-        nodes.push(summaryCard);
-      }
-    } else if (hasSnapshotView) {
-      const agents = Array.isArray(snapshot?.agents) ? snapshot.agents : [];
-      const returnedAgents = agents.filter((a) => {
-        if (!a?.id || a.id === snapLead) return false;
-        const st = String(a.status || "").toLowerCase();
-        return ["returned", "accepted", "done", "completed"].includes(st)
-          || (Array.isArray(a.receipts) && a.receipts.length > 0)
-          || Boolean(a.commitSha || a.headSha);
-      });
-      if (returnedAgents.length > 0) {
-        summaryCard.append(
-          node("strong", `当前共有 ${returnedAgents.length} 份成员改动可对比`),
-          node("div", `涉及成员：${returnedAgents.map((a) => humanRoleName(a.id, a.name)).join(" · ")}`),
-          node("small", "点击右上角「打开完整对比与审查」可查看并排/统一 Diff、发起多视角只读评审会或一键转返工。"),
-        );
-      } else {
-        summaryCard.append(
-          node("strong", "尚未有成员交回代码改动"),
-          node("small", "成员在独立 Git worktree 产生改动并交回后，将在此列出并开放并排/统一对比。"),
-        );
-      }
-      nodes.push(summaryCard);
-    } else {
-      summaryCard.append(
-        node("strong", "当前尚无可对比代码改动"),
-        node("small", "代码卡片在独立 Git worktree 产生改动并交回后，将在此列出涉及成员并开放并排/统一对比。"),
-      );
-      nodes.push(summaryCard);
-    }
-    todosDiffView.replaceChildren(...nodes);
+    getGanttMod()?.renderBoardDiffView(task, snapshot, hasSnapshotView);
   }
 
   function updateU1TopicAndStage(task, effSnap, hasSnapshotView = false) {
@@ -8062,39 +6640,13 @@
   }
 
   function quotaMeters(value) {
-    const list = node("div", "", "workbench-quota");
-    let reportedCount = 0;
-    for (const [key, label] of Object.entries(quotaMetricLabels)) {
-      const ratio = validQuotaRatio(value?.[key]);
-      if (ratio === null) continue;
-      reportedCount += 1;
-      const percent = Math.round(ratio * 100) + "%";
-      const row = node("div", "", "quota-metric");
-      const bar = node("progress", "");
-      bar.max = 1;
-      bar.value = ratio;
-      bar.setAttribute("aria-label", label);
-      row.append(node("span", label), node("span", percent, "quota-value"), bar);
-      list.append(row);
-    }
-    if (!reportedCount) {
-      const row = node("div", "", "quota-metric");
-      row.append(node("span", "额度"), node("span", "未上报", "quota-value is-unreported"));
-      list.append(row);
-    } else if (value?.source === "estimate") {
-      list.append(node("span", "估算", "workbench-session-meta"));
-    }
-    return list;
+    const m = getOpsQuotaMod();
+    return m ? m.quotaMeters(value) : node("div", "", "workbench-quota");
   }
 
   function avgMetricRatio(quotaMap, key) {
-    const vals = [];
-    for (const [role] of activeDisplayRoles([quotaMap])) {
-      const n = validQuotaRatio(quotaMap?.[role]?.[key]);
-      if (n !== null) vals.push(n);
-    }
-    if (!vals.length) return null;
-    return vals.reduce((a, b) => a + b, 0) / vals.length;
+    const m = getOpsQuotaMod();
+    return m ? m.avgMetricRatio(quotaMap, key) : null;
   }
 
   function validPoolSubPools(pool) {
@@ -8115,32 +6667,8 @@
   }
 
   function roleQuotaSummary(roleId) {
-    if (liveQuotaPoolsData && Array.isArray(liveQuotaPoolsData.pools)) {
-      const bindings = liveQuotaPoolsData.bindings || {};
-      const poolId = bindings[roleId];
-      const pool = liveQuotaPoolsData.pools.find((p) => p && (p.id === poolId || (Array.isArray(p.roles) && p.roles.includes(roleId))));
-      if (pool) {
-        const subPools = validPoolSubPools(pool);
-        if (pool.supported !== false && pool.ok !== false && subPools.length) {
-          const minPct = Math.min(...subPools.map((s) => s.pct));
-          return { pct: minPct, label: `${minPct}%` };
-        }
-        if (typeof pool.remainingRatio === "number" && Number.isFinite(pool.remainingRatio)) {
-          const pct = Math.max(0, Math.min(100, Math.round(pool.remainingRatio * 100)));
-          return { pct, label: `${pct}%` };
-        }
-        return { pct: null, label: "暂不可查" };
-      }
-    }
-    const snapshot = window.SANYUAN_SAMPLE || {};
-    const qMap = liveQuotasOverride || (!isSnapshotStale() ? (snapshot.stardust?.quota || {}) : {});
-    const q = qMap?.[roleId];
-    const ratio = validQuotaRatio(q?.remainingRatio) ?? validQuotaRatio(q?.fiveHourRatio) ?? validQuotaRatio(q?.weeklyRatio);
-    if (ratio !== null) {
-      const pct = Math.round(ratio * 100);
-      return { pct, label: `${pct}%` };
-    }
-    return { pct: null, label: roleId === "dsh" ? "暂不可查" : "未上报" };
+    const m = getOpsQuotaMod();
+    return m ? m.roleQuotaSummary(roleId) : { pct: null, label: roleId === "dsh" ? "暂不可查" : "未上报" };
   }
 
   const QUOTA_AUTO_REFRESH_INTERVAL_MS = 60000;
@@ -8152,15 +6680,8 @@
   let lastKimiAutoRenewAt = 0;
 
   function shouldExcludeKimiFromAutoRefresh() {
-    const pools = normalizeQuotaPoolsArray(liveQuotaPoolsData?.pools);
-    const kimiPool = pools.find(
-      (item) => item && item.provider === "kimi_official" && item.reauthRole === "kimicode",
-    );
-    if (!kimiPool) return false;
-    const current = poolLoginActivity.get(kimiPool.id);
-    if (current?.busy || current?.confirmation || current?.error) return true;
-    const now = Date.now();
-    return lastKimiAutoRenewAt > 0 && (now - lastKimiAutoRenewAt) < KIMI_AUTO_RENEW_COOLDOWN_MS;
+    const m = getOpsQuotaMod();
+    return m ? m.shouldExcludeKimiFromAutoRefresh() : false;
   }
 
   function canUseKimiRenewal() {
@@ -8916,259 +7437,12 @@
   }
 
   function renderQuotaDashboard() {
-    if (liveQuotaPoolsData && normalizeQuotaPoolsArray(liveQuotaPoolsData.pools).length > 0) {
-      renderQuotaPoolView(liveQuotaPoolsData);
-      return;
-    }
-    if (quotaBindingsCard) quotaBindingsCard.hidden = true;
-    quotaCardsGrid?.classList.remove("is-grouped");
-    const snapshot = window.SANYUAN_SAMPLE || {};
-    const live = !isSnapshotStale();
-    const quotaMap = liveQuotasOverride || (live ? (snapshot.stardust?.quota || {}) : {});
-    if (quotaSyncNote) {
-      quotaSyncNote.textContent = ccSwitchAvailable
-        ? "cc-switch 实时同步"
-        : (liveQuotasOverride ? "本地配额实时同步" : (live ? "实时同步" : "快照离线 · 未虚构数值"));
-    }
-
-    const reportedRoles = roles.filter(([r]) => {
-      const q = quotaMap?.[r];
-      if (!q) return false;
-      return Object.keys(quotaMetricLabels).some((k) => validQuotaRatio(q[k]) !== null)
-        || (Number(q.requestCount) > 0 || Number(q.providerCount) > 0);
-    });
-    const avgRemain = avgMetricRatio(quotaMap, "remainingRatio");
-    const avgContext = avgMetricRatio(quotaMap, "contextRatio");
-    const avgCache = avgMetricRatio(quotaMap, "cacheHitRatio");
-    const totalTodayUsd = roles.reduce((acc, [r]) => acc + (Number(quotaMap?.[r]?.todayCostUsd) || 0), 0);
-    const totalAllUsd = roles.reduce((acc, [r]) => acc + (Number(quotaMap?.[r]?.totalCostUsd) || 0), 0);
-    if (quotaSyncNote && ccSwitchAvailable && totalAllUsd > 0) {
-      quotaSyncNote.textContent = `cc-switch 实时 · 今日 $${totalTodayUsd.toFixed(2)} · 累计 $${totalAllUsd.toFixed(2)}`;
-    }
-    const anyLow = reportedRoles.some(([r]) => {
-      const q = quotaMap[r];
-      const rem = validQuotaRatio(q?.remainingRatio);
-      const fh = validQuotaRatio(q?.fiveHourRatio);
-      return (rem !== null && rem < 0.25) || (fh !== null && fh < 0.25);
-    });
-
-    if (sidebarQuotaPill) {
-      if (avgRemain !== null) {
-        sidebarQuotaPill.textContent = Math.round(avgRemain * 100) + "%";
-        sidebarQuotaPill.classList.toggle("is-low", anyLow);
-        sidebarQuotaPill.hidden = false;
-      } else if (avgCache !== null) {
-        sidebarQuotaPill.textContent = Math.round(avgCache * 100) + "%";
-        sidebarQuotaPill.classList.remove("is-low");
-        sidebarQuotaPill.hidden = false;
-      } else {
-        sidebarQuotaPill.hidden = true;
-      }
-    }
-
-    if (!quotaSummaryGrid || !quotaCardsGrid) return;
-
-    const kpis = [
-      {
-        label: "平均剩余额度",
-        value: avgRemain !== null ? Math.round(avgRemain * 100) + "%" : "—",
-        tone: avgRemain !== null && avgRemain < 0.2 ? "is-low" : avgRemain !== null && avgRemain < 0.45 ? "is-warn" : "",
-      },
-      { label: "已上报成员", value: `${reportedRoles.length} / ${roles.length}`, tone: "" },
-      { label: "平均上下文占用", value: avgContext !== null ? Math.round(avgContext * 100) + "%" : "—", tone: "" },
-      {
-        label: totalAllUsd > 0 && avgCache !== null ? "平均缓存命中" : (totalAllUsd > 0 ? "累计费用 / 今日" : "平均缓存命中"),
-        value: avgCache !== null ? Math.round(avgCache * 100) + "%" : (totalAllUsd > 0 ? `$${totalAllUsd.toFixed(2)}` : "—"),
-        tone: "",
-      },
-    ];
-    quotaSummaryGrid.replaceChildren(...kpis.map((kpi) => {
-      const card = node("div", "", "quota-kpi-card");
-      card.append(node("span", kpi.label, "quota-kpi-label"), node("strong", kpi.value, "quota-kpi-value " + kpi.tone));
-      return card;
-    }));
-
-    const ordered = [
-      ...reportedRoles,
-      ...roles.filter(([r]) => !reportedRoles.some(([rr]) => rr === r)),
-    ];
-    quotaCardsGrid.replaceChildren(...ordered.map(([roleId, roleName]) => {
-      const q = quotaMap?.[roleId];
-      const provList = Array.isArray(liveProvidersByRole?.[roleId]) ? liveProvidersByRole[roleId] : [];
-      const hasMetrics = q && Object.keys(quotaMetricLabels).some((k) => validQuotaRatio(q[k]) !== null);
-      const hasData = Boolean(hasMetrics || (q && (Number(q.requestCount) > 0 || Number(q.providerCount) > 0)) || provList.length);
-      const card = node("article", "", "quota-agent-card");
-
-      const head = node("div", "", "quota-agent-head");
-      const meta = node("div", "", "quota-agent-meta");
-      const [originLabel] = hostOrigin(roleId);
-      meta.append(node("strong", roleName), node("span", originLabel));
-
-      const badges = node("div", "", "quota-agent-badges");
-      if (hasData) {
-        if (q?.source === "estimate") badges.append(node("span", "估算", "kanban-chip is-muted"));
-        const rem = validQuotaRatio(q?.remainingRatio) ?? validQuotaRatio(q?.fiveHourRatio);
-        const activeName = q?.activeProvider?.name || "";
-        const statusInfo = roleId === "dsh" && rem === null
-          ? ["暂不支持查余额", "muted"]
-          : rem === null ? [activeName || "已上报", "info"]
-          : rem < 0.2 ? ["紧缺", "danger"]
-          : rem < 0.5 ? ["偏低", "warn"]
-          : ["充足", "ok"];
-        badges.append(node("span", statusInfo[0], "kanban-chip is-" + statusInfo[1]));
-      } else {
-        badges.append(node("span", roleId === "dsh" ? "暂不支持查余额" : "未上报", "kanban-chip is-muted"));
-      }
-      head.append(agentAvatar(roleId, "is-lg"), meta, badges);
-      card.append(head);
-
-      if (q && (Number(q.requestCount) > 0 || Number(q.totalCostUsd) > 0 || Number(q.todayCostUsd) > 0)) {
-        const usageLine = node("div", "", "quota-agent-usage");
-        usageLine.append(
-          node("span", `今日 $${Number(q.todayCostUsd || 0).toFixed(2)}`),
-          node("span", `累计 $${Number(q.totalCostUsd || 0).toFixed(2)}`),
-          node("span", `${Number(q.requestCount || 0).toLocaleString()} 次请求`),
-        );
-        card.append(usageLine);
-      }
-
-      const bars = node("div", "", "quota-bars");
-      for (const [key, label] of Object.entries(quotaMetricLabels)) {
-        const ratio = validQuotaRatio(q?.[key]);
-        const row = node("div", "", "quota-bar-row");
-        if (ratio === null) {
-          const emptyText = hasData ? "—" : "未上报";
-          row.append(node("span", label), node("span", emptyText, "quota-value is-unreported"));
-          const track = node("div", "", "quota-bar-track is-unreported");
-          bars.append(row, track);
-          continue;
-        }
-        const pct = Math.round(ratio * 100);
-        row.append(node("span", label), node("span", pct + "%", "quota-value"));
-        const track = node("div", "", "quota-bar-track");
-        const fill = node("div", "", "quota-bar-fill");
-        if (["remainingRatio", "fiveHourRatio", "weeklyRatio"].includes(key)) {
-          if (ratio < 0.2) fill.classList.add("is-low");
-          else if (ratio < 0.45) fill.classList.add("is-warn");
-          else fill.classList.add("is-ok");
-        }
-        fill.style.width = pct + "%";
-        track.append(fill);
-        row.append(track);
-        bars.append(row);
-      }
-      card.append(bars);
-
-      if (provList.length) {
-        const swRow = node("div", "", "quota-provider-row");
-        const switchableProvs = provList.filter((pv) => isProviderSwitchSupported(pv, roleId));
-        if (switchableProvs.length) {
-          const sel = node("select", "", "quota-provider-select");
-          sel.setAttribute("aria-label", `${roleName} Provider 切换`);
-          const defaultPv = switchableProvs.find((pv) => pv.isCurrent) || switchableProvs[0];
-          for (const pv of switchableProvs) {
-            const opt = node("option", pv.name + (pv.isCurrent ? "（当前）" : ""));
-            opt.value = pv.id;
-            if (pv.id === defaultPv.id) opt.selected = true;
-            sel.append(opt);
-          }
-          sel.value = defaultPv.id;
-          const swBtn = node("button", "申请切换", "button button-secondary quota-switch-btn");
-          swBtn.type = "button";
-          swBtn.addEventListener("click", async () => {
-            const chosenId = sel.value;
-            const chosen = switchableProvs.find((pv) => pv.id === chosenId);
-            if (!chosen || !isProviderSwitchSupported(chosen, roleId)) return;
-            swBtn.disabled = true;
-            const res = await apiJson("/api/providers/switch", {
-              method: "POST",
-              body: { role: roleId, providerId: chosenId, requestedBy: "workbench" },
-            });
-            swBtn.disabled = false;
-            if (res.ok && res.data?.status === "pending_approval") {
-              showToast(`已提交 ${roleName} 切换至「${chosen?.name || chosenId}」，请在 High IL 确认窗物理批准`, "ok");
-              void refreshQuotasApi();
-            } else {
-              showToast("无法提交配置切换请求", "warn");
-            }
-          });
-          swRow.append(sel, swBtn);
-          card.append(swRow);
-
-          const pendingSw = pendingProviderSwitches.find((item) => item.role === roleId);
-          if (pendingSw) {
-            card.append(node("div", `待确认窗批准：${pendingSw.providerName}`, "quota-switch-pending"));
-          }
-        } else {
-          const currentPv = provList.find((pv) => pv.isCurrent) || provList[0];
-          const viewLabel = provList.length > 1
-            ? `${currentPv.name} 等 ${provList.length} 项 · 仅查看`
-            : `${currentPv.name} · 仅查看`;
-          swRow.append(node("span", viewLabel, "workbench-session-meta"));
-          card.append(swRow);
-        }
-      }
-      return card;
-    }));
+    getOpsQuotaMod()?.renderQuotaDashboard();
   }
 
   function renderPlanList(task, routingEv) {
-    const planList = node("div", "", "chat-plan-list");
-    const doneLabel = task?.acceptanceState === "accepted_historical"
-      ? "历史已验收"
-      : task?.acceptanceState === "accepted_verified"
-        ? "已验收"
-        : "已完成";
-    const warnLabel = task?.acceptanceState === "accepted_unchecked" ? "当前未核" : "已验收 · 待核";
-    const subtaskStatusMap = {
-      backlog: ["待开始", "is-backlog"],
-      standby: ["候补待命 (0卡)", "is-backlog"],
-      busyOther: ["执行他务", "is-executing"],
-      queued: ["排队中", "is-backlog"],
-      pending: ["待批准", "is-backlog"],
-      executing: ["进行中", "is-executing"],
-      review: ["已完成", "is-review"],
-      done: [doneLabel, "is-done"],
-      warn: [warnLabel, "is-warn"],
-    };
-    const planEntries = Object.entries(routingEv.draft?.plan || {});
-    for (const [roleId, desc] of planEntries) {
-      if (!desc) continue;
-      const roleName = humanRoleName(roleId);
-      const row = node("div", "", "chat-plan-item");
-      const stKey = routingEv.subtaskStates?.[roleId] || "backlog";
-      const [baseLabel, stCls] = subtaskStatusMap[stKey] || ["待开始", "is-backlog"];
-      const stLabel = stKey === "queued" && routingEv.queueLabel ? routingEv.queueLabel : baseLabel;
-
-      const rightWrap = node("div", "", "chat-plan-right");
-      rightWrap.style.display = "inline-flex";
-      rightWrap.style.alignItems = "center";
-      rightWrap.style.gap = "6px";
-      rightWrap.append(node("span", stLabel, "chat-plan-state " + stCls));
-
-      if (task?.kind !== "live") {
-        task.pinnedRoles = task.pinnedRoles || new Set();
-        const isPinned = task.pinnedRoles.has(roleId);
-        const pinBtn = node("button", isPinned ? "已锁定" : "锁定", "chat-plan-pin-btn" + (isPinned ? " is-pinned" : ""));
-        pinBtn.type = "button";
-        pinBtn.title = "多轮调整时保留该成员分工不被覆盖";
-        pinBtn.addEventListener("click", () => {
-          if (task.pinnedRoles.has(roleId)) task.pinnedRoles.delete(roleId);
-          else task.pinnedRoles.add(roleId);
-          renderTaskChatHistory(task);
-        });
-        rightWrap.append(pinBtn);
-      }
-
-      row.append(
-        agentAvatar(roleId, "is-sm"),
-        node("span", roleName, "chat-plan-who"),
-        node("span", desc, "chat-plan-desc"),
-        rightWrap,
-      );
-      planList.append(row);
-    }
-    return planList;
+    const m = getChatViewsMod();
+    return m ? m.renderPlanList(task, routingEv) : node("div", "", "chat-plan-list");
   }
 
   let lastRenderedChatTaskId = "";
@@ -9187,267 +7461,30 @@
   }
 
   function buildChatEventSignature(ev, task) {
-    if (!ev || typeof ev !== "object") return null;
-    if (ev.collapsibleSystem) {
-      return [
-        "sys",
-        ev.foldId || "",
-        ev.roleName || "",
-        ev.summaryText || "",
-        ev.text || "",
-        ev.badgeText || "",
-        ev.timeText || "",
-      ];
-    }
-    switch (ev.kind) {
-      case "user":
-        return [
-          "user",
-          ev.text || "",
-          ev.deliveryState || "",
-          ev.deliveryReason || "",
-          ev.recipientRole || "",
-          Boolean(ev.cliAgent),
-          Boolean(ev.localNote),
-        ];
-      case "lead-thinking":
-        return ["lead-thinking", ev.headline || "", Boolean(ev.open), ev.steps || []];
-      case "routing":
-        return [
-          "routing",
-          ev.state || "",
-          ev.queueLabel || "",
-          ev.draft?.title || "",
-          ev.draft?.plan || null,
-          ev.subtaskStates || null,
-        ];
-      case "worker-report":
-        return [
-          "worker-report",
-          ev.roleId || "",
-          ev.roleName || "",
-          ev.executionMode || "",
-          ev.badgeText || "",
-          ev.timeText || "",
-          ev.summaryText || "",
-          Boolean(ev.isSystemSummary),
-          Boolean(ev.canDiff),
-          ev.cardId || "",
-          formatLiveProgressLine(ev.liveProgress) || "",
-          String(ev.liveProgress?.phase || ""),
-        ];
-      case "lead-discuss": {
-        const cardDiscId = ev.discussionId || ev.discussionState?.discussionId || task?.discussionId || "_default";
-        const discStateById = task?.discussionStates?.[cardDiscId] || null;
-        return [
-          "lead-discuss",
-          ev.streamId || "",
-          Boolean(ev.streaming),
-          ev.source || "",
-          ev.controllerUsed || "",
-          ev.leadRole || "",
-          ev.mode || "",
-          ev.streamStatus || "",
-          ev.thinking || "",
-          Boolean(ev.thinkingOpen),
-          ev.reply || "",
-          ev.warnings || [],
-          ev.activeRosterMode || "",
-          ev.selectedRoles || [],
-          ev.dispatchIntendedRoles || [],
-          ev.bakeoffIntendedRoles || [],
-          ev.readyToDispatch !== false,
-          Number(ev.stateSeq || ev.discussionState?.stateSeq || 0),
-          Boolean(ev.discussionState?.dispatchLocked),
-          Boolean(discStateById ? discStateById.dispatchLocked : task?.discussionState?.dispatchLocked),
-          Number(discStateById?.stateSeq || task?.discussionState?.stateSeq || 0),
-          Boolean(ev.dispatchDraft),
-        ];
-      }
-      case "bakeoff-summary":
-        return [
-          "bakeoff-summary",
-          ev.source || "",
-          ev.controllerUsed || "",
-          ev.taskRef || "",
-          ev.summary || "",
-          ev.recommendedRole || "",
-          ev.recommendation || "",
-          ev.comparison || [],
-        ];
-      case "lead-summary":
-        return ["lead-summary", ev.actionKind || "", ev.statusLabel || "", Boolean(ev.approved), ev.text || ""];
-      case "action-plan": {
-        const bp = ev.blueprint || task?.blueprint || null;
-        const quotaBits = bp?.plan
-          ? Object.keys(bp.plan).map((r) => {
-              const info = roleMiniQuotaInfo(r);
-              return [r, info.label, info.pct];
-            })
-          : [];
-        return [
-          "action-plan",
-          Boolean(ev.superseded),
-          bp?.blueprintId || "",
-          bp?.revision || 0,
-          bp?.leadRole || currentLeadRole || "",
-          bp?.pathsResolved !== false,
-          bp?.gates || null,
-          bp?.plan || null,
-          quotaBits,
-        ];
-      }
-      case "conclusion":
-        return [
-          "conclusion",
-          ev.roleId || "",
-          ev.roleName || "",
-          ev.badgeText || "",
-          ev.timeText || "",
-          ev.cardTitle || "",
-          ev.summaryText || "",
-          ev.files || [],
-          ev.diffStatsText || "",
-          ev.checkText || "",
-          ev.checkPassed !== false,
-          ev.modelLabel || "",
-          Boolean(ev.downgraded),
-          ev.citations || [],
-          Boolean(ev.canDiff),
-          ev.cardId || "",
-        ];
-      default:
-        return [ev.kind || "", ev.text || "", ev.summaryText || ""];
-    }
+    const m = getChatViewsMod();
+    return m ? m.buildChatEventSignature(ev, task) : [ev?.kind || ""];
   }
 
   function buildChatRenderSignature(task) {
-    const locale = currentUiLocale();
-    if (!task) return JSON.stringify({ id: "", locale, empty: true });
-    const effSnap = getEffectiveSnapshot(task).snapshot;
-    const pinned = task.pinnedRoles ? [...task.pinnedRoles].sort().join(",") : "";
-    return JSON.stringify({
-      id: task.id || "",
-      locale,
-      kind: task.kind || "",
-      status: task.status || "",
-      archived: Boolean(task.archived),
-      acceptanceState: task.acceptanceState || "",
-      pendingStrict: Boolean(task.pendingStrict),
-      liveTaskId: task.liveTaskId || "",
-      draftTurns: task.draftTurns?.length || 0,
-      canDiff: canLoadTaskDiff(task),
-      acceptedNow: isTaskAcceptedNow(task),
-      terminalNow: isTerminalTaskStatus(task),
-      activeLive: isActiveLiveSnapshotTask(task),
-      pendingApproval: taskHasPendingApproval(task, effSnap),
-      diffOpts: diffRole?.options?.length || 0,
-      bpFocus: activeDrawer === "blueprint" ? blueprintFocusRole : "",
-      pinned,
-      routingState: task._routingEvent?.state || "",
-      bpId: task.blueprint?.blueprintId || "",
-      bpRev: task.blueprint?.revision || 0,
-      g2: task.gateStates?.gate2?.status || "",
-      g3: task.gateStates?.gate3?.status || "",
-      suggesting: Boolean(suggesting),
-      submitting: Boolean(submitting),
-      leads: dynamicLeadRoles().join(","),
-      modeRoles: dynamicModeRoles().join(","),
-      hostModes: hostModes && typeof hostModes === "object"
-        ? Object.keys(hostModes).sort().map((r) => `${r}:${hostModes[r]?.mode || ""}`).join(",")
-        : "",
-      events: (task.events || []).map((ev) => buildChatEventSignature(ev, task)),
-    });
+    const m = getChatViewsMod();
+    return m ? m.buildChatRenderSignature(task) : `fallback:${++_chatFallbackSigSeq}:${task?.id || ""}:${task?.events?.length || 0}`;
   }
 
   function appendDeliverySummary(parent, text) {
-    const raw = String(text || "").replace(/\r\n?/g, "\n");
-    const fencePattern = /```([\s\S]*?)```/g;
-    let cursor = 0;
-    let match;
-    const unescapeOutsideCode = (segment) => {
-      if (segment.includes("\n")) return segment;
-      return segment.replace(/(?<![A-Za-z]:)\\n(?![A-Za-z0-9_.-]+(?:[\\/]|[.](?:py|ts|tsx|js|jsx|json|md|txt|ps1|yaml|yml|css|html|exe|dll)\b))/g, "\n");
-    };
-    const appendText = (value) => {
-      const content = unescapeOutsideCode(value).trim();
-      if (!content) return;
-      const paragraph = node("p", "", "conc-line");
-      paragraph.textContent = content;
-      parent.append(paragraph);
-    };
-    while ((match = fencePattern.exec(raw)) !== null) {
-      appendText(raw.slice(cursor, match.index));
-      const codeText = match[1]
-        .replace(/^[ \t]*[\w+#.-]+[ \t]*\n/, "")
-        .replace(/^\n/, "")
-        .replace(/\n$/, "");
-      const pre = document.createElement("pre");
-      pre.className = "conc-line conc-code";
-      const code = document.createElement("code");
-      code.textContent = codeText;
-      pre.append(code);
-      parent.append(pre);
-      cursor = fencePattern.lastIndex;
-    }
-    appendText(raw.slice(cursor));
+    const m = getChatViewsMod();
+    if (m) return m.appendDeliverySummary(parent, text);
+    const content = String(text || "").trim();
+    if (content) parent.append(node("p", content, "conc-line"));
   }
 
   function formatDeliveryReceipt(ev) {
-    if (!ev) return null;
-    const state = String(ev.deliveryState || "").toLowerCase();
-    const recip = ev.recipientRole ? `@${humanRoleName(ev.recipientRole)}` : "";
-    if (ev.cliAgent) return { text: "CLI Agent · 工作台记录", cls: "" };
-    if (state === "delivered") {
-      return { text: recip ? `已送达 ${recip}` : "已送达", cls: "is-delivered" };
-    }
-    if (state === "queued") {
-      const suffix = ev.deliveryReason === "queued_for_next_safe_boundary" ? "下一安全边界投递" : "等待定向投递";
-      return { text: `排队中 · ${suffix}${recip ? ` ${recip}` : ""}`, cls: "is-queued" };
-    }
-    if (state === "undelivered") {
-      const r = String(ev.deliveryReason || "");
-      const why = r === "host_disabled"
-        ? "成员已禁用"
-        : r === "task_inactive"
-          ? "任务未运行"
-          : r.startsWith("host_unavailable:")
-            ? `端不可用（${r.split(":")[1] || "offline"}）`
-            : r.startsWith("unknown_role:")
-              ? "未识别角色"
-              : "未送达";
-      return { text: `未送达${recip ? ` ${recip}` : ""} · ${why}`, cls: "is-undelivered" };
-    }
-    if (ev.localNote || state === "local_note") {
-      return { text: "本地备注 · 未派发宿主", cls: "" };
-    }
-    return null;
+    const m = getChatViewsMod();
+    return m ? m.formatDeliveryReceipt(ev) : null;
   }
 
   function buildDeterministicBrief(task) {
-    if (!task) return null;
-    if (task.brief && typeof task.brief === "object") return task.brief;
-    const changed = [];
-    const blocked = [];
-    const pendingDecisions = [];
-    for (const ev of (task.events || [])) {
-      if (ev.kind === "conclusion") changed.push(`${ev.roleName || humanRoleName(ev.roleId)}：${ev.summaryText || "已交回成果"}`);
-      else if (ev.kind === "worker-report" && ev.tone === "blocked") blocked.push(`${ev.roleName || humanRoleName(ev.roleId)}：${ev.summaryText || "受阻"}`);
-    }
-    for (const d of (task.decisions || [])) {
-      if (d && d.status === "pending") pendingDecisions.push(d);
-    }
-    const nextSteps = pendingDecisions.length
-      ? [`有 ${pendingDecisions.length} 项待拍板决定需确认`]
-      : [task.status === "done" ? "任务已完成验收" : "推进中，可随时查看看板或发送 @追问"];
-    return {
-      changed: changed.slice(-6),
-      pendingDecisions,
-      blocked: blocked.slice(-4),
-      nextSteps,
-      issueVersion: task.issueVersion || 1,
-      modelCalls: 0,
-    };
+    const m = getChatViewsMod();
+    return m ? m.buildDeterministicBrief(task) : (task?.brief || null);
   }
 
   function renderTaskBriefPanel(task) {
@@ -9530,171 +7567,7 @@
   });
 
   function renderTaskDecisionStrip(task) {
-    if (!chatDecisionStrip) return;
-    const pending = Array.isArray(task?.decisions)
-      ? task.decisions.filter((d) => d && d.status === "pending" && !String(d.decisionId || "").startsWith("approval:"))
-      : [];
-    if (!task || !pending.length || task.archived) {
-      chatDecisionStrip.hidden = true;
-      chatDecisionStrip.replaceChildren();
-      return;
-    }
-    chatDecisionStrip.hidden = false;
-    chatDecisionStrip.replaceChildren();
-
-    const taskRef = resolveTaskRef(task);
-    const projId = authoritativeTaskProjectId(task, getEffectiveSnapshot(task).snapshot);
-    for (const dec of pending) {
-      const decKey = `${task.id}::${dec.decisionId}`;
-      const decVer = Number.isInteger(dec.issueVersion) && dec.issueVersion >= 1
-        ? dec.issueVersion
-        : (Number.isInteger(task.issueVersion) && task.issueVersion >= 1 ? task.issueVersion : 1);
-      const rawOpts = Array.isArray(dec.options) ? dec.options : [];
-      const normOpts = rawOpts.map((rawOpt) => ({
-        id: typeof rawOpt === "string" ? rawOpt : String(rawOpt.id || rawOpt.label || ""),
-        label: typeof rawOpt === "string" ? rawOpt : String(rawOpt.label || rawOpt.id || ""),
-        impact: typeof rawOpt === "object" && rawOpt ? String(rawOpt.impact || "").trim() : "",
-        reason: typeof rawOpt === "object" && rawOpt ? String(rawOpt.reason || "").trim() : "",
-        evidenceRefs: typeof rawOpt === "object" && rawOpt && Array.isArray(rawOpt.evidenceRefs)
-          ? rawOpt.evidenceRefs.map((e) => String(e || "").trim()).filter(Boolean)
-          : [],
-      })).filter((o) => o.id);
-      const rawPreview = decisionPreviewByKey.get(decKey);
-      let previewOpt = "";
-      if (rawPreview && typeof rawPreview === "object") {
-        if (rawPreview.issueVersion === decVer && normOpts.some((o) => o.id === rawPreview.optionId)) {
-          previewOpt = rawPreview.optionId;
-        } else {
-          decisionPreviewByKey.delete(decKey);
-        }
-      } else if (typeof rawPreview === "string" && rawPreview) {
-        decisionPreviewByKey.delete(decKey);
-      }
-      const previewObj = normOpts.find((o) => o.id === previewOpt) || null;
-      const isConfirming = confirmingDecisionKeys.has(decKey);
-
-      const card = node("div", "", "decision-card");
-      card.dataset.decisionId = String(dec.decisionId || "");
-      const head = node("div", "", "decision-card-head");
-      head.append(
-        node("strong", dec.title || "待拍板事项"),
-        node("span", `待确认 · v${decVer}`, "chat-msg-meta"),
-      );
-      card.append(head);
-      if (dec.impact && !previewObj?.impact) card.append(node("p", dec.impact, "decision-impact"));
-
-      if (normOpts.length) {
-        const optRow = node("div", "", "decision-options");
-        for (const opt of normOpts) {
-          const btn = node("button", opt.label, "decision-option-btn" + (previewOpt === opt.id ? " is-previewing" : ""));
-          btn.type = "button";
-          btn.disabled = isConfirming;
-          btn.setAttribute("aria-pressed", String(previewOpt === opt.id));
-          btn.dataset.decisionOption = opt.id;
-          btn.addEventListener("click", () => {
-            if (confirmingDecisionKeys.has(decKey)) return;
-            // Switching preview NEVER confirms or mutates the committed decision; bound strictly to decVer!
-            _setBoundedMap(decisionPreviewByKey, decKey, { optionId: opt.id, issueVersion: decVer });
-            renderTaskDecisionStrip(task);
-          });
-          optRow.append(btn);
-        }
-        card.append(optRow);
-      }
-
-      if (previewObj && (previewObj.impact || previewObj.reason || previewObj.evidenceRefs.length)) {
-        const detailBox = node("div", "", "decision-preview-detail");
-        if (previewObj.impact) detailBox.append(node("div", `影响：${previewObj.impact}`, "decision-preview-impact"));
-        if (previewObj.reason) detailBox.append(node("div", `依据：${previewObj.reason}`, "decision-preview-reason"));
-        if (previewObj.evidenceRefs.length) {
-          const evUl = node("ul", "", "decision-evidence-list");
-          for (const evRef of previewObj.evidenceRefs) evUl.append(node("li", evRef));
-          detailBox.append(evUl);
-        }
-        card.append(detailBox);
-      }
-
-      const actions = node("div", "", "decision-actions");
-      const previewNote = node(
-        "span",
-        !normOpts.length
-          ? "暂无可选方案，请等待主控补充选项"
-          : previewObj
-            ? `预览方案：${previewObj.label}（尚未拍板）`
-            : "先点选方案预览影响，再点击确认拍板",
-        "decision-preview-note",
-      );
-      const statusMsg = node("span", "", "decision-status-msg");
-      const confirmBtn = node("button", isConfirming ? "提交中…" : "确认拍板", "button button-primary");
-      confirmBtn.type = "button";
-      confirmBtn.disabled = isConfirming || !previewObj || !taskRef;
-      confirmBtn.addEventListener("click", async () => {
-        if (!previewObj || !taskRef || confirmingDecisionKeys.has(decKey)) return;
-        confirmingDecisionKeys.add(decKey);
-        confirmBtn.disabled = true;
-        statusMsg.textContent = "";
-        const expectedVer = decVer;
-        let res;
-        try {
-          res = await apiJson(`/api/tasks/${encodeURIComponent(taskRef)}/decisions/confirm`, {
-            method: "POST",
-            body: {
-              projectId: projId,
-              decisionId: dec.decisionId,
-              selectedOption: previewObj.id,
-              expectedIssueVersion: expectedVer,
-            },
-          });
-        } finally {
-          confirmingDecisionKeys.delete(decKey);
-        }
-        const curActiveTask = findActiveTask();
-        const stillViewing = Boolean(curActiveTask && curActiveTask.id === task.id && resolveTaskRef(curActiveTask) === taskRef);
-        if (res.ok) {
-          dec.status = "confirmed";
-          dec.selectedOption = previewObj.id;
-          const nextVer = Number.isInteger(res.data?.decision?.issueVersion)
-            ? res.data.decision.issueVersion
-            : (expectedVer + 1);
-          task.issueVersion = nextVer;
-          for (const other of (task.decisions || [])) {
-            if (other && other.status === "pending") other.issueVersion = nextVer;
-          }
-          task.brief = null;
-          const prefix = `${task.id}::`;
-          for (const [k, v] of [...decisionPreviewByKey.entries()]) {
-            if (k.startsWith(prefix) && (!v || typeof v !== "object" || v.issueVersion !== nextVer)) {
-              decisionPreviewByKey.delete(k);
-            }
-          }
-          decisionPreviewByKey.delete(decKey);
-          if (stillViewing) {
-            renderTaskDecisionStrip(task);
-            renderTaskBriefPanel(task);
-            const effCtx = getEffectiveSnapshot(task);
-            const hasSnapCtx = effCtx.isViewingLive || Boolean(resolveTaskRef(task) && historicalSnapshots.has(resolveTaskRef(task)));
-            updateU1TopicAndStage(task, effCtx.snapshot, hasSnapCtx);
-            void loadTaskConclusions(task);
-          }
-          return;
-        }
-        if (res.status === 409 || res.data?.code === "stale_issue_version") {
-          decisionPreviewByKey.delete(decKey);
-          if (stillViewing) {
-            showToast("议题版本已变化，旧选择已失效，正在同步最新状态", "warn");
-            renderTaskDecisionStrip(task);
-            void loadTaskConclusions(task);
-          }
-        } else if (stillViewing) {
-          renderTaskDecisionStrip(task);
-          showToast(res.data?.error || "拍板提交失败，请重试", "warn");
-        }
-      });
-      actions.append(previewNote, confirmBtn);
-      card.append(actions);
-      if (statusMsg) card.append(statusMsg);
-      chatDecisionStrip.append(card);
-    }
+    getChatViewsMod()?.renderTaskDecisionStrip(task);
   }
 
   function renderTaskChatHistory(task) {
@@ -10543,737 +8416,30 @@
   }
 
   function formatGanttDuration(ms) {
-    if (!Number.isFinite(ms) || ms < 0) return "—";
-    const totalSec = Math.max(0, Math.round(ms / 1000));
-    const hours = Math.floor(totalSec / 3600);
-    const mins = Math.floor((totalSec % 3600) / 60);
-    const secs = totalSec % 60;
-    if (hours > 0) return `${hours}h${mins < 10 ? "0" : ""}${mins}m`;
-    return mins > 0 ? `${mins}m${secs < 10 ? "0" : ""}${secs}s` : `${secs}s`;
+    const m = getGanttMod();
+    return m ? m.formatGanttDuration(ms) : "—";
   }
 
   function formatGanttTick(mins) {
-    if (mins <= 0) return "0m";
-    if (mins >= 1440) {
-      const days = mins / 1440;
-      return `+${Number.isInteger(days) ? days : days.toFixed(1)}d`;
-    }
-    if (mins >= 60) {
-      const hrs = mins / 60;
-      return `+${Number.isInteger(hrs) ? hrs : hrs.toFixed(1)}h`;
-    }
-    return `+${mins}m`;
+    const m = getGanttMod();
+    return m ? m.formatGanttTick(mins) : "0m";
   }
 
   function normalizeGanttPool(effectiveSnapshot, activeTask) {
-    const pool = effectiveSnapshot?.task?.dispatchPool;
-    if (pool && Array.isArray(pool.cards)) {
-      return {
-        mode: pool.mode || "dynamic_pool",
-        taskRef: pool.taskRef || effectiveSnapshot?.task?.id || resolveTaskRef(activeTask) || "",
-        windowStartAt: typeof pool.windowStartAt === "number" ? pool.windowStartAt : null,
-        windowEndAt: typeof pool.windowEndAt === "number" ? pool.windowEndAt : null,
-        terminal: pool.terminal === true,
-        allowPartialAcceptance: pool.allowPartialAcceptance === true,
-        counts: pool.counts && typeof pool.counts === "object" ? pool.counts : null,
-        byRole: Array.isArray(pool.byRole) ? pool.byRole : null,
-        cards: pool.cards,
-      };
-    }
-    const agents = Array.isArray(effectiveSnapshot?.agents) ? effectiveSnapshot.agents : [];
-    const snapLead = getSnapshotLeadRole(effectiveSnapshot);
-    const nonLead = agents.filter((a) => a?.id && a.id !== snapLead);
-    if (nonLead.length > 0) {
-      const taskAcceptance = classifyTaskAcceptance(effectiveSnapshot);
-      const cards = nonLead.map((agent) => {
-        const cls = classifyLiveAgentState(agent, taskAcceptance, effectiveSnapshot);
-        const reasonCode = branchBlockReason(effectiveSnapshot, agent) || null;
-        let status = "queued";
-        if (cls.col === "executing") status = "executing";
-        else if (cls.statusKey === "blocked" || cls.statusKey === "needs-verification" || reasonCode) status = "blocked_non_retryable";
-        else if (cls.col === "review") status = "passed";
-        return {
-          cardId: agent.id,
-          title: humanDeliverable(agent.id, agent, (agent.receipts || []).slice(-1)[0], taskAcceptance, effectiveSnapshot),
-          status,
-          assignedRole: agent.id,
-          eligibleRoles: [agent.id],
-          executionMode: agent.executionMode || undefined,
-          attempt: 1,
-          maxAttempts: 1,
-          rescueAttempted: false,
-          reasonCode,
-          reasonZh: reasonCode ? blockReasonText(reasonCode) : null,
-          createdAt: null,
-          claimedAt: null,
-          startedAt: null,
-          endedAt: null,
-          commitSha: null,
-          runs: [],
-        };
-      });
-      return {
-        mode: "legacy",
-        taskRef: effectiveSnapshot?.task?.id || resolveTaskRef(activeTask) || "",
-        windowStartAt: null,
-        windowEndAt: null,
-        terminal: Boolean(taskAcceptance.isTerminal),
-        allowPartialAcceptance: false,
-        counts: null,
-        byRole: null,
-        cards,
-      };
-    }
-    return null;
+    const m = getGanttMod();
+    return m ? m.normalizeGanttPool(effectiveSnapshot, activeTask) : null;
   }
 
   function positionGanttTooltip(event) {
-    if (!ganttTooltip || ganttTooltip.hidden) return;
-    const pad = 12;
-    let x = 0;
-    let y = 0;
-    const rect = ganttTooltip.getBoundingClientRect();
-    if (event && typeof event.clientX === "number" && typeof event.clientY === "number") {
-      x = event.clientX + 12;
-      y = event.clientY + 12;
-      if (x + rect.width > window.innerWidth - pad) x = Math.max(pad, event.clientX - rect.width - 12);
-      if (y + rect.height > window.innerHeight - pad) y = Math.max(pad, event.clientY - rect.height - 12);
-    } else if (event?.currentTarget?.getBoundingClientRect) {
-      const targetRect = event.currentTarget.getBoundingClientRect();
-      x = Math.min(window.innerWidth - rect.width - pad, Math.max(pad, targetRect.left));
-      y = targetRect.bottom + 8;
-      if (y + rect.height > window.innerHeight - pad) y = Math.max(pad, targetRect.top - rect.height - 8);
-    }
-    ganttTooltip.style.left = `${x}px`;
-    ganttTooltip.style.top = `${y}px`;
+    getGanttMod()?.positionGanttTooltip(event);
   }
 
   function showGanttTooltip(event, titleText, durationText, metaText, errorText) {
-    if (!ganttTooltip) return;
-    const head = node("div", "", "gantt-tt-head");
-    head.append(node("span", titleText));
-    if (durationText) head.append(node("span", durationText));
-    const parts = [head];
-    if (metaText) parts.push(node("div", metaText, "gantt-tt-meta"));
-    if (errorText) parts.push(node("div", errorText, "gantt-tt-err"));
-    ganttTooltip.replaceChildren(...parts);
-    ganttTooltip.hidden = false;
-    positionGanttTooltip(event);
+    getGanttMod()?.showGanttTooltip(event, titleText, durationText, metaText, errorText);
   }
 
   function renderGantt(effectiveSnapshot, activeTask, isViewingLive) {
-    if (!todosGantt) return;
-    hideGanttTooltip();
-    const prevFocusKey = (document.activeElement && todosGantt.contains(document.activeElement))
-      ? (document.activeElement.dataset?.ganttFocusKey || "")
-      : "";
-    const prevViewport = todosGantt.querySelector(".gantt-viewport");
-    const prevScrollTop = prevViewport ? prevViewport.scrollTop : 0;
-    const prevScrollLeft = prevViewport ? prevViewport.scrollLeft : 0;
-
-    const pool = normalizeGanttPool(effectiveSnapshot, activeTask);
-    if (!pool || !pool.cards.length) {
-      const empty = node("div", "", "gantt-empty");
-      const tile = node("span", "", "kanban-empty-tile");
-      tile.append(svgIcon("icon-gantt"));
-      empty.append(tile, node("p", "当前任务暂无可展示的子任务甘特数据"));
-      todosGantt.replaceChildren(empty);
-      return;
-    }
-
-    if (pool.taskRef && pool.taskRef !== ganttBoundTaskRef) {
-      ganttBoundTaskRef = pool.taskRef;
-      ganttRoleFilter = "";
-      ganttGroupFilter = "";
-      ganttExpandedCardId = "";
-    }
-
-    const snapLead = getSnapshotLeadRole(effectiveSnapshot);
-    const derivedCounts = { total: pool.cards.length, claimed: 0, unclaimed: 0, green: 0, red: 0, running: 0, rework: 0 };
-    const roleMap = new Map();
-    for (const c of pool.cards) {
-      const grp = classifyPoolGroup(c.status);
-      if (poolCardClaimed(c)) derivedCounts.claimed += 1;
-      if (grp === "queued") derivedCounts.unclaimed += 1;
-      if (grp === "green") derivedCounts.green += 1;
-      else if (grp === "red") derivedCounts.red += 1;
-      else if (grp === "active") {
-        derivedCounts.running += 1;
-        if (c.status === "rescuing" || Number(c.attempt || 0) > 1) derivedCounts.rework += 1;
-      }
-      if (c.assignedRole) {
-        if (!roleMap.has(c.assignedRole)) {
-          roleMap.set(c.assignedRole, { role: c.assignedRole, claimed: 0, green: 0, red: 0, running: 0 });
-        }
-        const entry = roleMap.get(c.assignedRole);
-        entry.claimed += 1;
-        if (grp === "green") entry.green += 1;
-        else if (grp === "red") entry.red += 1;
-        else if (grp === "active") entry.running += 1;
-      }
-    }
-    const counts = {
-      total: typeof pool.counts?.total === "number" ? pool.counts.total : derivedCounts.total,
-      claimed: typeof pool.counts?.claimed === "number" ? pool.counts.claimed : derivedCounts.claimed,
-      unclaimed: typeof pool.counts?.unclaimed === "number" ? pool.counts.unclaimed : derivedCounts.unclaimed,
-      green: typeof pool.counts?.green === "number" ? pool.counts.green : derivedCounts.green,
-      red: typeof pool.counts?.red === "number" ? pool.counts.red : derivedCounts.red,
-      running: typeof pool.counts?.running === "number" ? pool.counts.running : derivedCounts.running,
-      rework: typeof pool.counts?.rework === "number" ? pool.counts.rework : derivedCounts.rework,
-    };
-    const roleOrder = ["antigravity", "opencode", "dsh", "kimicode", "codex", "zcode", "kimiwork", "geminiweb"];
-    const byRole = (pool.byRole && pool.byRole.length ? pool.byRole : [...roleMap.values()])
-      .slice()
-      .sort((a, b) => {
-        const ia = roleOrder.indexOf(a.role);
-        const ib = roleOrder.indexOf(b.role);
-        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
-      });
-
-    // Summary & Host Filter Strip
-    const summaryShell = node("div", "", "gantt-summary-shell");
-    const kpiRow = node("div", "", "gantt-kpi-row");
-    const progCluster = node("div", "", "gantt-progress-cluster");
-    const progTrack = node("div", "", "gantt-progress-track");
-    const denom = Math.max(1, counts.total);
-    const activePlain = Math.max(0, counts.running - counts.rework);
-    for (const [clsName, val] of [
-      ["is-green", counts.green],
-      ["is-running", activePlain],
-      ["is-rework", counts.rework],
-      ["is-red", counts.red],
-    ]) {
-      const seg = node("div", "", "gantt-progress-seg " + clsName);
-      seg.style.width = `${((Math.max(0, val) / denom) * 100).toFixed(2)}%`;
-      progTrack.append(seg);
-    }
-    const ratio = node("span", "", "gantt-progress-ratio");
-    ratio.append(document.createTextNode(`${counts.green} `), node("span", `/ ${counts.total} 绿灯`));
-    progCluster.append(progTrack, ratio);
-
-    const counters = node("div", "", "gantt-counters");
-    counters.setAttribute("role", "group");
-    counters.setAttribute("aria-label", "状态汇总筛选");
-    const kpiSpecs = [
-      { key: "", label: "总卡", val: counts.total, dot: "", cls: "" },
-      { key: "claimed", label: "已领", val: counts.claimed, dot: "is-running", cls: "" },
-      { key: "active", label: "进行中", val: counts.running, dot: "is-running", cls: "" },
-      { key: "queued", label: "待领", val: counts.unclaimed, dot: "is-queued", cls: "" },
-      { key: "green", label: "绿灯", val: counts.green, dot: "is-green", cls: "is-green" },
-      { key: "red", label: "红灯", val: counts.red, dot: "is-red", cls: "is-red" },
-    ];
-    for (const spec of kpiSpecs) {
-      const chip = node("button", "", "gantt-kpi-chip" + (spec.cls ? " " + spec.cls : "") + (ganttGroupFilter === spec.key ? " is-active" : ""));
-      chip.type = "button";
-      chip.dataset.ganttFocusKey = `kpi:${spec.key || "all"}`;
-      chip.setAttribute("aria-pressed", String(ganttGroupFilter === spec.key));
-      if (spec.dot) {
-        const d = node("i", "", "gantt-kpi-dot " + spec.dot);
-        d.setAttribute("aria-hidden", "true");
-        chip.append(d);
-      }
-      chip.append(document.createTextNode(spec.label + " "), node("strong", String(spec.val)));
-      chip.addEventListener("click", () => {
-        ganttGroupFilter = ganttGroupFilter === spec.key ? "" : spec.key;
-        renderGantt(effectiveSnapshot, activeTask, isViewingLive);
-      });
-      counters.append(chip);
-    }
-    if (ganttRoleFilter || ganttGroupFilter) {
-      const resetBtn = node("button", "重置筛选", "gantt-kpi-chip is-active");
-      resetBtn.type = "button";
-      resetBtn.dataset.ganttFocusKey = "kpi:reset";
-      resetBtn.addEventListener("click", () => {
-        ganttRoleFilter = "";
-        ganttGroupFilter = "";
-        renderGantt(effectiveSnapshot, activeTask, isViewingLive);
-      });
-      counters.append(resetBtn);
-    }
-    kpiRow.append(progCluster, counters);
-    summaryShell.append(kpiRow);
-
-    if (byRole.length > 0) {
-      const hostsRow = node("div", "", "gantt-hosts-row");
-      hostsRow.setAttribute("role", "group");
-      hostsRow.setAttribute("aria-label", "各端领取汇总");
-      for (const r of byRole) {
-        const pill = node("button", "", "gantt-host-pill" + (ganttRoleFilter === r.role ? " is-active" : ""));
-        pill.type = "button";
-        pill.dataset.ganttFocusKey = `role:${r.role}`;
-        pill.setAttribute("aria-pressed", String(ganttRoleFilter === r.role));
-        pill.append(
-          agentAvatar(r.role, "is-xs"),
-          node("span", humanRoleName(r.role), "gantt-host-name"),
-          node("span", String(r.claimed || 0), "gantt-host-count"),
-        );
-        const stats = node("span", "", "gantt-host-stats");
-        if (r.green) stats.append(node("span", `${r.green}绿`, "gantt-mini-stat is-g"));
-        if (r.running) stats.append(node("span", `${r.running}跑`, "gantt-mini-stat is-b"));
-        if (r.red) stats.append(node("span", `${r.red}红`, "gantt-mini-stat is-r"));
-        if (stats.childNodes.length) pill.append(stats);
-        pill.addEventListener("click", () => {
-          ganttRoleFilter = ganttRoleFilter === r.role ? "" : r.role;
-          renderGantt(effectiveSnapshot, activeTask, isViewingLive);
-        });
-        hostsRow.append(pill);
-      }
-      summaryShell.append(hostsRow);
-    }
-
-    // Time window calculation (guarded against bad/epoch-0 timestamps and capped at <= 8 ticks)
-    const MIN_VALID_TS = 946684800000;
-    const validTs = (v) => typeof v === "number" && Number.isFinite(v) && v >= MIN_VALID_TS;
-    const nowMs = Date.now();
-    let minTs = validTs(pool.windowStartAt) ? pool.windowStartAt : Infinity;
-    let maxTs = validTs(pool.windowEndAt) ? pool.windowEndAt : -Infinity;
-    for (const c of pool.cards) {
-      for (const ts of [c.createdAt, c.claimedAt, c.startedAt]) {
-        if (validTs(ts) && ts < minTs) minTs = ts;
-      }
-      if (validTs(c.endedAt) && c.endedAt > maxTs) maxTs = c.endedAt;
-      for (const r of Array.isArray(c.runs) ? c.runs : []) {
-        for (const ts of [r.claimedAt, r.startedAt]) {
-          if (validTs(ts) && ts < minTs) minTs = ts;
-        }
-        if (validTs(r.endedAt) && r.endedAt > maxTs) maxTs = r.endedAt;
-      }
-    }
-    const isLiveWindow = !pool.terminal && !validTs(pool.windowEndAt);
-    if (!Number.isFinite(minTs)) minTs = nowMs - 60000;
-    if (isLiveWindow) maxTs = Math.max(nowMs, maxTs, minTs + 60000);
-    else if (!Number.isFinite(maxTs) || maxTs <= minTs) maxTs = minTs + 60000;
-    const spanMs = Math.max(60000, maxTs - minTs);
-    const totalMins = Math.max(1, Math.ceil(spanMs / 60000));
-    const niceSteps = [1, 2, 3, 5, 10, 15, 30, 60, 120, 240, 360, 720, 1440, 2880, 4320, 10080];
-    const minStep = totalMins / 6;
-    const stepMins = niceSteps.find((s) => s >= minStep) || Math.ceil(minStep / 1440) * 1440;
-    const nowPct = isLiveWindow ? 94 : 100;
-    const ticks = [];
-    for (let t = 0; t <= totalMins && ticks.length < 8; t += stepMins) {
-      const pct = Math.min(100, ((t * 60000) / spanMs) * 100) * (nowPct / 100);
-      if (isLiveWindow && t > 0 && pct >= nowPct - 10) continue;
-      ticks.push({ pct, label: formatGanttTick(t), isEnd: false });
-    }
-    if (!isLiveWindow && ticks.length > 1 && ticks[ticks.length - 1].pct >= 92) {
-      ticks[ticks.length - 1].isEnd = true;
-    }
-    const scalePct = (ts) => {
-      if (!validTs(ts)) return 0;
-      const ratioVal = (ts - minTs) / spanMs;
-      return Math.max(0, Math.min(nowPct, ratioVal * nowPct));
-    };
-
-    // Filter cards by host pill, focusedRole, originFilter, and group filter
-    const filteredCards = pool.cards.filter((c) => {
-      const roleForFilter = c.assignedRole || (Array.isArray(c.eligibleRoles) ? c.eligibleRoles[0] : "");
-      if (focusedRole && !poolCardMatchesRole(c, focusedRole)) return false;
-      if (ganttRoleFilter && !poolCardMatchesRole(c, ganttRoleFilter)) return false;
-      if (originFilter !== "all" && roleForFilter) {
-        const modeHint = pool.mode === "dynamic_pool" ? "cli" : c.executionMode;
-        const [, , originType] = hostOrigin(roleForFilter, modeHint);
-        if (originFilter !== originType) return false;
-      }
-      if (ganttGroupFilter === "claimed") return poolCardClaimed(c);
-      if (ganttGroupFilter && classifyPoolGroup(c.status) !== ganttGroupFilter) return false;
-      return true;
-    });
-    if (boardProgressSummary) {
-      const gPassed = filteredCards.filter((c) => classifyPoolGroup(c.status) === "green").length;
-      const gRunning = filteredCards.filter((c) => classifyPoolGroup(c.status) === "active").length;
-      const gBlocked = filteredCards.filter((c) => classifyPoolGroup(c.status) === "red").length;
-      boardProgressSummary.textContent = filteredCards.length > 0
-        ? `已交回 ${gPassed}/${filteredCards.length}`
-          + (gRunning > 0 ? ` · 进行中 ${gRunning}` : "")
-          + (gBlocked > 0 ? ` · 受阻 ${gBlocked}` : "")
-        : "当前筛选无卡片";
-    }
-
-    const viewport = node("div", "", "gantt-viewport");
-    viewport.addEventListener("scroll", hideGanttTooltip, { passive: true });
-    const canvas = node("div", "", "gantt-canvas");
-
-    // Sticky Time Ruler
-    const rulerRow = node("div", "", "gantt-ruler-row");
-    const rulerLabel = node("div", "", "gantt-ruler-label");
-    rulerLabel.append(node("span", "子任务卡 · 领取端"), node("span", `${filteredCards.length} 张`));
-    const rulerAxis = node("div", "", "gantt-ruler-axis");
-    for (const tick of ticks) {
-      const tk = node("span", tick.label, "gantt-tick" + (tick.isEnd ? " is-end" : ""));
-      tk.style.left = `${tick.pct.toFixed(2)}%`;
-      rulerAxis.append(tk);
-    }
-    if (isLiveWindow) {
-      const nb = node("span", "现在", "gantt-now-badge");
-      nb.style.left = `${nowPct}%`;
-      rulerAxis.append(nb);
-    }
-    rulerRow.append(rulerLabel, rulerAxis);
-    canvas.append(rulerRow);
-
-    // Option-3 Status Groups (Red pinned top -> Active -> Queued -> Green)
-    const groups = [
-      { key: "red", title: "需关注 · 红灯受阻", dot: "is-red" },
-      { key: "active", title: "进行中 · 含自动返工与兜底", dot: "is-active" },
-      { key: "queued", title: "待领取 · 动态任务池", dot: "is-queued" },
-      { key: "green", title: "已通过 · 绿灯就绪", dot: "is-green" },
-    ];
-
-    let renderedGroups = 0;
-    for (const grp of groups) {
-      const grpCards = filteredCards.filter((c) => classifyPoolGroup(c.status) === grp.key);
-      if (!grpCards.length) continue;
-      renderedGroups += 1;
-      const collapsed = ganttCollapsedGroups.has(grp.key);
-      const bodyId = `gantt-group-body-${grp.key}`;
-      const section = node("section", "", "gantt-group" + (collapsed ? " is-collapsed" : ""));
-      section.dataset.groupKey = grp.key;
-
-      const headBtn = node("button", "", "gantt-group-head");
-      headBtn.type = "button";
-      headBtn.dataset.ganttFocusKey = `group:${grp.key}`;
-      headBtn.setAttribute("aria-expanded", String(!collapsed));
-      headBtn.setAttribute("aria-controls", bodyId);
-      const headLeft = node("div", "", "gantt-group-head-left");
-      const chev = svgIcon("icon-chevron-down");
-      chev.classList.add("gantt-group-chevron");
-      const dot = node("span", "", "gantt-group-dot " + grp.dot);
-      dot.setAttribute("aria-hidden", "true");
-      headLeft.append(chev, dot, node("span", grp.title, "gantt-group-title"), node("span", String(grpCards.length), "gantt-group-count"));
-      headBtn.append(headLeft);
-      headBtn.addEventListener("click", () => {
-        if (ganttCollapsedGroups.has(grp.key)) ganttCollapsedGroups.delete(grp.key);
-        else ganttCollapsedGroups.add(grp.key);
-        renderGantt(effectiveSnapshot, activeTask, isViewingLive);
-      });
-      section.append(headBtn);
-
-      const body = node("div", "", "gantt-group-body");
-      body.id = bodyId;
-      for (const card of grpCards) {
-        const expanded = ganttExpandedCardId === card.cardId;
-        const safeId = String(card.cardId || "card").replace(/[^A-Za-z0-9_-]/g, "_");
-        const drawerId = `gantt-detail-${safeId}`;
-        const rowWrap = node("div", "", "gantt-row-wrap" + (expanded ? " is-expanded" : ""));
-        const row = node("div", "", "gantt-card-row");
-        row.tabIndex = 0;
-        row.dataset.ganttFocusKey = `card:${card.cardId}`;
-        row.setAttribute("role", "button");
-        row.setAttribute("aria-expanded", String(expanded));
-        if (expanded) row.setAttribute("aria-controls", drawerId);
-        const toggleCard = () => {
-          ganttExpandedCardId = ganttExpandedCardId === card.cardId ? "" : card.cardId;
-          renderGantt(effectiveSnapshot, activeTask, isViewingLive);
-        };
-        row.addEventListener("click", toggleCard);
-        row.addEventListener("keydown", (event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            toggleCard();
-          }
-        });
-
-        // Left pinned cell
-        const metaCell = node("div", "", "gantt-card-meta");
-        if (card.assignedRole) {
-          metaCell.append(agentAvatar(card.assignedRole, "is-sm"));
-        } else {
-          const stack = node("span", "", "gantt-avatar-stack");
-          const elig = Array.isArray(card.eligibleRoles) && card.eligibleRoles.length ? card.eligibleRoles : ["codex"];
-          for (const er of elig.slice(0, 3)) stack.append(agentAvatar(er, "is-xs"));
-          metaCell.append(stack);
-        }
-        const copy = node("div", "", "gantt-card-copy");
-        const line1 = node("div", "", "gantt-card-line1");
-        line1.append(node("span", card.cardId, "gantt-card-id"));
-        const titleEl = node("span", card.title || card.cardId, "gantt-card-title");
-        titleEl.title = card.title || card.cardId;
-        line1.append(titleEl);
-
-        const line2 = node("div", "", "gantt-card-line2");
-        const assigneeText = card.assignedRole
-          ? humanRoleName(card.assignedRole)
-          : `可领: ${(card.eligibleRoles || []).map((r) => humanRoleName(r)).join(" / ")}`;
-        const assigneeEl = node("span", assigneeText, "gantt-assignee-txt");
-        assigneeEl.title = assigneeText;
-        line2.append(assigneeEl);
-        if (card.status === "executing" && Number(card.attempt || 0) > 1) {
-          line2.append(node("span", `返工 ${card.attempt}/${card.maxAttempts || 3}`, "gantt-micro-badge is-rework"));
-        } else if (card.status === "rescuing") {
-          line2.append(node("span", "Codex 兜底", "gantt-micro-badge is-rescue"));
-        } else if (card.status === "rescued_passed") {
-          line2.append(node("span", "兜底通过", "gantt-micro-badge is-rescue"));
-        } else if (grp.key === "red") {
-          const runCount = Array.isArray(card.runs) && card.runs.length ? card.runs.length : (card.attempt || 1);
-          line2.append(node("span", `×${runCount}`, "gantt-micro-badge is-red"));
-        } else if (card.status === "queued") {
-          line2.append(node("span", "待领", "gantt-micro-badge is-queued"));
-        } else if (Number(card.attempt || 0) > 1 && grp.key === "green") {
-          line2.append(node("span", `第${card.attempt}次通过`, "gantt-micro-badge is-green"));
-        }
-        copy.append(line1, line2);
-        metaCell.append(copy);
-
-        // Right timeline track
-        const track = node("div", "", "gantt-track");
-        for (const tick of ticks.slice(1)) {
-          const gl = node("span", "", "gantt-gridline");
-          gl.style.left = `${tick.pct.toFixed(2)}%`;
-          track.append(gl);
-        }
-        if (isLiveWindow) {
-          const nl = node("span", "", "gantt-now-line");
-          nl.style.left = `${nowPct}%`;
-          track.append(nl);
-        }
-
-        const bindBarTooltip = (barEl, ttTitle, ttDur, ttMeta, ttErr) => {
-          barEl.tabIndex = 0;
-          barEl.setAttribute("aria-describedby", "gantt-tooltip");
-          const openTip = (e) => showGanttTooltip(e, ttTitle, ttDur, ttMeta, ttErr);
-          barEl.addEventListener("mouseenter", openTip);
-          barEl.addEventListener("mousemove", positionGanttTooltip);
-          barEl.addEventListener("mouseleave", hideGanttTooltip);
-          barEl.addEventListener("focus", openTip);
-          barEl.addEventListener("blur", hideGanttTooltip);
-        };
-
-        const runs = Array.isArray(card.runs) ? card.runs : [];
-        if (card.status === "queued" && !runs.length) {
-          const qSeg = node("div", "", "gantt-seg is-queued");
-          qSeg.style.left = "1%";
-          qSeg.style.width = `${Math.max(14, nowPct - 3).toFixed(2)}%`;
-          qSeg.append(node("span", "排队等待空闲端领取", "gantt-seg-label"));
-          bindBarTooltip(qSeg, `${card.cardId} · 待领取`, "", `${card.title || ""} · ${assigneeText}`, "");
-          track.append(qSeg);
-        } else if (runs.length) {
-          for (const run of runs) {
-            const startTs = validTs(run.startedAt) ? run.startedAt
-              : (validTs(run.claimedAt) ? run.claimedAt
-                : (validTs(card.startedAt) ? card.startedAt : minTs));
-            const endTs = validTs(run.endedAt) ? run.endedAt : maxTs;
-            const rawLeft = scalePct(startTs);
-            const rawRight = scalePct(endTs);
-            const clampedW = Math.min(nowPct, Math.max(3.5, rawRight - rawLeft));
-            const clampedL = Math.max(0, Math.min(rawLeft, nowPct - clampedW));
-            const durText = formatGanttDuration(endTs - startTs);
-            const visualState = (run.status === "executing" && run.kind !== "rescue" && Number(run.attempt || 0) > 1)
-              ? "retrying"
-              : (run.status || card.status);
-            const seg = node("div", "", "gantt-seg is-" + visualState);
-            seg.style.left = `${clampedL.toFixed(2)}%`;
-            seg.style.width = `${clampedW.toFixed(2)}%`;
-            const accent = node("span", "", "gantt-seg-accent");
-            accent.setAttribute("aria-hidden", "true");
-            const labelTxt = run.kind === "rescue"
-              ? `兜底 · ${durText}`
-              : (runs.length > 1 ? `#${run.attempt} · ${durText}` : durText);
-            seg.append(accent, node("span", labelTxt, "gantt-seg-label"));
-            const runCtx = { timeoutSeconds: run.timeoutSeconds ?? card.timeoutSeconds, errorDetail: run.errorDetail };
-            const errTxt = blockedReasonDisplay(run.reasonCode, run.reasonZh, runCtx);
-            bindBarTooltip(
-              seg,
-              `${card.cardId} · ${run.kind === "rescue" ? "Codex 兜底" : `第 ${run.attempt} 次`}`,
-              durText,
-              `${humanRoleName(run.role)} · ${poolStatusLabel(run.status, run.attempt, card.maxAttempts)}`,
-              errTxt,
-            );
-            track.append(seg);
-          }
-        } else {
-          const startTs = validTs(card.startedAt) ? card.startedAt : minTs;
-          const endTs = validTs(card.endedAt) ? card.endedAt : maxTs;
-          const rawLeft = scalePct(startTs);
-          const clampedW = Math.min(nowPct, Math.max(10, scalePct(endTs) - rawLeft));
-          const clampedL = Math.max(0, Math.min(rawLeft, nowPct - clampedW));
-          const seg = node("div", "", "gantt-seg is-" + (card.status || "queued"));
-          seg.style.left = `${clampedL.toFixed(2)}%`;
-          seg.style.width = `${clampedW.toFixed(2)}%`;
-          const accent = node("span", "", "gantt-seg-accent");
-          accent.setAttribute("aria-hidden", "true");
-          seg.append(accent, node("span", poolStatusLabel(card.status, card.attempt, card.maxAttempts), "gantt-seg-label"));
-          bindBarTooltip(seg, `${card.cardId}`, "", `${assigneeText} · ${poolStatusLabel(card.status, card.attempt, card.maxAttempts)}`, blockedReasonDisplay(card.reasonCode, card.reasonZh, card));
-          track.append(seg);
-        }
-
-        row.append(metaCell, track);
-        rowWrap.append(row);
-
-        // Inline accordion detail drawer
-        if (expanded) {
-          const drawer = node("div", "", "gantt-detail-drawer");
-          drawer.id = drawerId;
-          const inner = node("div", "", "gantt-detail-inner");
-          const topBar = node("div", "", "gantt-detail-top");
-          const metaInfo = [];
-          if (typeof card.pathCount === "number") metaInfo.push(`独占路径 ${card.pathCount} 条`);
-          metaInfo.push(`尝试 ${card.attempt || 0}/${card.maxAttempts || 3}`);
-          topBar.append(node("span", metaInfo.join(" · ")));
-          if (card.commitSha) {
-            topBar.append(node("span", `commit ${String(card.commitSha).slice(0, 8)}`, "mono"));
-          } else {
-            topBar.append(node("span", poolStatusLabel(card.status, card.attempt, card.maxAttempts)));
-          }
-          inner.append(topBar);
-
-          const RESCUE_SKIP_LABELS = {
-            lead_rescue_circuit_tripped: "主控沙箱熔断",
-            lead_excluded_by_card: "主控已被该卡排除",
-            verify_hook_config_invalid: "验证配置无效",
-            lead_offline_or_unconfigured: "主控未就绪",
-          };
-          const cardReason = blockedReasonDisplay(card.reasonCode, card.reasonZh, card);
-          const rescueSkipText = typeof card.rescueSkippedReason === "string" && card.rescueSkippedReason.trim()
-            ? (RESCUE_SKIP_LABELS[card.rescueSkippedReason.trim()] || card.rescueSkippedReason.trim())
-            : "";
-          if (cardReason || rescueSkipText) {
-            const reasonBox = node("div", "", "gantt-detail-reason");
-            const parts = [];
-            if (cardReason) {
-              const hasCode = card.reasonCode && cardReason.includes(card.reasonCode);
-              parts.push(card.reasonCode && !hasCode ? `${cardReason} (${card.reasonCode})` : cardReason);
-            }
-            if (rescueSkipText) parts.push(`未兜底：${rescueSkipText}`);
-            reasonBox.append(
-              svgIcon("icon-alert-triangle"),
-              node("span", parts.join(" · ")),
-            );
-            inner.append(reasonBox);
-          }
-
-          const formatVerifyFailure = (vf) => {
-            if (!vf || typeof vf !== "object") return "";
-            const name = typeof vf.checkName === "string" && vf.checkName.trim() ? vf.checkName.trim() : "verify";
-            const exitPart = Number.isInteger(vf.exitCode) ? ` (exit ${vf.exitCode})` : "";
-            const mutPart = vf.mutatedWorktree === true ? " · 工作树被写入" : "";
-            const toPart = vf.timedOut === true ? " · 超时" : "";
-            const prev = typeof vf.outputPreview === "string" ? vf.outputPreview.replace(/\s+/g, " ").trim().slice(0, 360) : "";
-            return `${name}${exitPart}${mutPart}${toPart}${prev ? `: ${prev}` : ""}`;
-          };
-          const runsWrap = node("div", "", "gantt-detail-runs");
-          if (runs.length) {
-            for (const r of runs) {
-              const rItem = node("div", "", "gantt-detail-run");
-              const rLeft = node("div", "", "gantt-detail-run-left");
-              rLeft.append(
-                agentAvatar(r.role, "is-xs"),
-                node("strong", r.kind === "rescue" ? `${humanRoleName(r.role)} 兜底` : `第 ${r.attempt} 次`),
-                node("span", humanRoleName(r.role)),
-                node("span", poolStatusLabel(r.status, r.attempt, card.maxAttempts), "gantt-micro-badge " + (
-                  r.status === "passed" || r.status === "rescued_passed" ? "is-green"
-                    : r.status === "rescuing" ? "is-rescue"
-                      : r.status === "executing" ? (Number(r.attempt || 0) > 1 ? "is-rework" : "is-running")
-                        : "is-red"
-                )),
-              );
-              if (r.warmHandoff === true) {
-                rLeft.append(node("span", "热接棒", "gantt-micro-badge is-rework"));
-              }
-              const rRight = node("div", "", "gantt-detail-run-right");
-              const rCtx = { timeoutSeconds: r.timeoutSeconds ?? card.timeoutSeconds, errorDetail: r.errorDetail };
-              const rReason = blockedReasonDisplay(r.reasonCode, r.reasonZh, rCtx);
-              if (rReason) rRight.append(node("span", rReason));
-              const rStart = validTs(r.startedAt) ? r.startedAt : r.claimedAt;
-              const rEnd = validTs(r.endedAt) ? r.endedAt : maxTs;
-              rRight.append(node("span", validTs(rStart) ? formatGanttDuration(rEnd - rStart) : "—"));
-              rItem.append(rLeft, rRight);
-              runsWrap.append(rItem);
-              const vfText = formatVerifyFailure(r.verifyFailure);
-              if (vfText) {
-                const vfRow = node("div", vfText, "gantt-detail-reason");
-                vfRow.title = typeof r.verifyFailure?.outputPreview === "string" ? r.verifyFailure.outputPreview : vfText;
-                runsWrap.append(vfRow);
-              }
-            }
-          } else {
-            const waitItem = node("div", "", "gantt-detail-run");
-            waitItem.append(node("span", "尚未领取，空闲兼容端将自动接入。"));
-            runsWrap.append(waitItem);
-          }
-          inner.append(runsWrap);
-
-          const actRow = node("div", "", "gantt-detail-actions");
-          actRow.append(node("span", pool.mode === "legacy" ? "旧静态分工兼容视图" : "按卡隔离执行 · 核验通过纳入终验"));
-          const canGanttDiff = Boolean(
-            card.assignedRole && isViewingLive && resolveTaskRef(activeTask)
-            && (card.assignedRole !== snapLead
-              || (pool.mode === "dynamic_pool" && (card.status === "rescued_passed" || card.rescueAttempted === true)))
-          );
-          if (canGanttDiff) {
-            const diffBtn = node("button", "看改动", "kanban-card-action");
-            diffBtn.type = "button";
-            diffBtn.addEventListener("click", (event) => {
-              event.stopPropagation();
-              openDiffForRole(card.assignedRole, pool.mode === "dynamic_pool" ? card.cardId : "");
-            });
-            actRow.append(diffBtn);
-          }
-          inner.append(actRow);
-          drawer.append(inner);
-          rowWrap.append(drawer);
-        }
-
-        body.append(rowWrap);
-      }
-      section.append(body);
-      canvas.append(section);
-    }
-
-    if (!renderedGroups) {
-      const noMatch = node("div", "", "gantt-empty");
-      noMatch.append(node("p", "当前筛选条件下暂无匹配子任务卡"));
-      if (originFilter !== "all" || ganttRoleFilter || ganttGroupFilter) {
-        const resetBtn = node("button", "重置筛选并显示全部", "button button-secondary");
-        resetBtn.type = "button";
-        resetBtn.addEventListener("click", () => {
-          originFilter = "all";
-          ganttRoleFilter = "";
-          ganttGroupFilter = "";
-          for (const b of originButtons) {
-            const active = (b.dataset.origin || "all") === "all";
-            b.classList.toggle("is-active", active);
-            b.setAttribute("aria-pressed", String(active));
-          }
-          renderKanban();
-        });
-        noMatch.append(resetBtn);
-      }
-      canvas.append(noMatch);
-    }
-
-    viewport.append(canvas);
-
-    const footer = node("div", "", "gantt-footer");
-    const legend = node("div", "", "gantt-legend");
-    for (const [clsName, lbl] of [
-      ["is-ok", "绿灯"],
-      ["is-run", "执行中"],
-      ["is-rework", "返工"],
-      ["is-rescue", "兜底"],
-      ["is-red", "红灯"],
-      ["is-q", "待领"],
-    ]) {
-      const item = node("span", "", "gantt-legend-item");
-      const sw = node("i", "", "gantt-legend-swatch " + clsName);
-      sw.setAttribute("aria-hidden", "true");
-      item.append(sw, document.createTextNode(lbl));
-      legend.append(item);
-    }
-    footer.append(legend);
-
-    todosGantt.replaceChildren(summaryShell, viewport, footer);
-    if (prevScrollTop || prevScrollLeft) {
-      viewport.scrollTop = prevScrollTop;
-      viewport.scrollLeft = prevScrollLeft;
-    }
-    if (prevFocusKey) {
-      for (const el of todosGantt.querySelectorAll("[data-gantt-focus-key]")) {
-        if (el.dataset.ganttFocusKey === prevFocusKey) {
-          el.focus({ preventScroll: true });
-          break;
-        }
-      }
-    }
+    getGanttMod()?.renderGantt(effectiveSnapshot, activeTask, isViewingLive);
   }
 
   function renderKanban() {
@@ -11795,46 +8961,7 @@
   syncNotifyToggleBtn();
 
   function renderNoticeAudit(task) {
-    const { snapshot } = getEffectiveSnapshot(task);
-    const lines = new Set();
-    for (const entry of desktopNotifyAuditLog.slice(0, 4)) lines.add(entry);
-    const general = !isSnapshotStale() && notificationStates[snapshot?.stardust?.notification]?.[0];
-    if (general) lines.add(general);
-    if (snapshot?.task?.id && task?.kind === "live" && resolveTaskRef(task) === snapshot.task.id) {
-      const diagnostics = new Map();
-      for (const agent of Array.isArray(snapshot.agents) ? snapshot.agents : []) {
-        const code = branchBlockReason(snapshot, agent);
-        if (code) diagnostics.set(agent.id, code);
-      }
-      for (const record of snapshotBlockRecords(snapshot)) {
-        const code = publicBlockReason(record);
-        if (code && record?.agentId && !diagnostics.has(record.agentId)) {
-          diagnostics.set(record.agentId, code);
-        }
-      }
-      for (const [roleId, code] of diagnostics) {
-        const role = roles.find(([id]) => id === roleId)?.[1]
-          || (Object.hasOwn(optInRoles, roleId) ? optInRoles[roleId][0] : "执行端");
-        lines.add(`${role} · ${blockReasonText(code)}`);
-      }
-      const pool = snapshot.task?.dispatchPool;
-      if (pool?.mode === "dynamic_pool" && Array.isArray(pool.cards)) {
-        for (const c of pool.cards) {
-          if (classifyPoolGroup(c.status) === "red") {
-            const msg = blockedReasonDisplay(c.reasonCode, c.reasonZh, c) || "子卡受阻";
-            const vf = c.verifyFailure && typeof c.verifyFailure === "object" ? c.verifyFailure : null;
-            const vfBrief = vf
-              ? ` · ${vf.checkName || "verify"}${Number.isInteger(vf.exitCode) ? `(exit=${vf.exitCode})` : ""}${vf.mutatedWorktree ? " 工作树被写入" : ""}`
-              : "";
-            lines.add(`${c.cardId} · ${msg}${vfBrief}`);
-          }
-        }
-      }
-    }
-    const content = [...lines].flatMap((line, index) => [
-      ...(index ? [node("br", "")] : []), node("span", line, "chat-text"),
-    ]);
-    noticeAudit?.replaceChildren(...(content.length ? content : [node("span", "暂无提醒")]));
+    getDiffMod()?.renderNoticeAudit(task);
   }
 
   let creatingPrTaskRef = "";
@@ -12060,235 +9187,21 @@
   }
 
   function mergeReadbackGrantsByRev(cardList, ...sources) {
-    const expectedDispByKey = new Map();
-    for (const c of (Array.isArray(cardList) ? cardList : [])) {
-      const cid = String(c?.cardId || "").trim();
-      if (!cid) continue;
-      const att = Number(c?.attempt || 0);
-      const latestRun = Array.isArray(c?.runs) && c.runs.length ? c.runs[c.runs.length - 1] : null;
-      const dispId = String(c?.latestDispatchId || latestRun?.dispatchId || "").trim();
-      if (dispId) expectedDispByKey.set(`${cid}:${att}`, dispId);
-    }
-    const merged = {};
-    for (const src of sources) {
-      if (!src || typeof src !== "object") continue;
-      for (const [gk, cand] of Object.entries(src)) {
-        if (!cand || typeof cand !== "object") continue;
-        const prev = merged[gk];
-        if (!prev) {
-          merged[gk] = cand;
-          continue;
-        }
-        const expDisp = expectedDispByKey.get(gk) || "";
-        const prevDispOk = !expDisp || !prev.dispatchId || String(prev.dispatchId) === expDisp;
-        const candDispOk = !expDisp || !cand.dispatchId || String(cand.dispatchId) === expDisp;
-        if (candDispOk && !prevDispOk) {
-          merged[gk] = cand;
-          continue;
-        }
-        if (prevDispOk && !candDispOk) continue;
-        const prevRev = Number(prev.readbackRev || 0);
-        const candRev = Number(cand.readbackRev || 0);
-        if (candRev > prevRev) {
-          merged[gk] = cand;
-        } else if (candRev === prevRev) {
-          const prevTs = String(prev.recordedAt || "");
-          const candTs = String(cand.recordedAt || "");
-          if (candTs > prevTs) merged[gk] = cand;
-        }
-      }
-    }
-    return merged;
+    const m = getDiffMod();
+    return m ? m.mergeReadbackGrantsByRev(cardList, ...sources) : {};
   }
 
   async function refreshTaskSnapshotAndGrants(ref, taskObj) {
-    if (!ref) return null;
-    if (taskObj && taskObj._readbackGrants) {
-      taskObj._readbackGrants = {};
-    }
-    let freshSnap = null;
-    try {
-      const snapRes = await apiJson(`/api/snapshot?task_ref=${encodeURIComponent(ref)}`);
-      if (snapRes.ok && snapRes.data?.task?.id === ref) {
-        freshSnap = snapRes.data;
-        if (historicalSnapshots.has(ref) || (taskObj && isTerminalTaskStatus(taskObj))) {
-          historicalSnapshots.set(ref, freshSnap);
-        }
-        if (liveSnapshots.has(ref) || activeLiveTaskRefs.has(ref)) {
-          liveSnapshots.set(ref, freshSnap);
-        }
-        if (window.SANYUAN_SAMPLE?.task?.id === ref) {
-          window.SANYUAN_SAMPLE = freshSnap;
-        }
-      }
-    } catch (_) {}
-    if (taskObj) {
-      await loadTaskConclusions(taskObj);
-    }
-    return freshSnap;
+    const m = getDiffMod();
+    return m ? m.refreshTaskSnapshotAndGrants(ref, taskObj) : null;
   }
 
-  function renderModalArtifactForm(artifactType, targetTask, snapshot, { readbackOnly = false } = {}) {
-    if (!approvalModalArtifactForm) return;
-    approvalModalArtifactForm.replaceChildren();
-    if (!artifactType || artifactType === "code") {
-      approvalModalArtifactForm.hidden = true;
-      return;
-    }
-    approvalModalArtifactForm.hidden = false;
-    const defaultSummary = (() => {
-      const cards = snapshot?.task?.dispatchPool?.cards || snapshot?.task?.cards || [];
-      const summaries = cards
-        .map((c) => String(c?.delivery?.deliverySummary || "").trim())
-        .filter(Boolean);
-      if (summaries.length) return summaries.join("\n");
-      const concEvs = (targetTask?.events || []).filter((e) => e?.kind === "conclusion" && e.summaryText);
-      return concEvs.map((e) => e.summaryText).join("\n");
-    })();
-    if (artifactType === "research" || artifactType === "consult") {
-      const fConc = node("label", "", "approval-modal-artifact-field");
-      fConc.append(node("span", artifactType === "research" ? "调研结论（必填）" : "咨询结论（必填）"));
-      const taConc = document.createElement("textarea");
-      taConc.id = "artifact-accept-conclusion";
-      taConc.rows = 3;
-      taConc.value = defaultSummary;
-      taConc.placeholder = "填写经过核对的结论摘要…";
-      fConc.append(taConc);
-      approvalModalArtifactForm.append(fConc);
-      if (artifactType === "research") {
-        const fCit = node("label", "", "approval-modal-artifact-field");
-        fCit.append(node("span", "引用来源（每行一条 URL 或证据锚点，至少 1 条）"));
-        const taCit = document.createElement("textarea");
-        taCit.id = "artifact-accept-citations";
-        taCit.rows = 2;
-        taCit.placeholder = "https://example.com/report\n或内部文档/数据出处";
-        fCit.append(taCit);
-        approvalModalArtifactForm.append(fCit);
-      }
-    } else if (artifactType === "file") {
-      const fDel = node("label", "", "approval-modal-artifact-field");
-      fDel.append(node("span", "交付文件路径（相对工作区，每行一个）"));
-      const taDel = document.createElement("textarea");
-      taDel.id = "artifact-accept-deliverables";
-      taDel.rows = 3;
-      const specDelivs = Array.isArray(targetTask?.artifactSpec?.deliverables) ? targetTask.artifactSpec.deliverables : [];
-      taDel.value = specDelivs
-        .map((d) => (typeof d === "string" ? d : String(d?.path || "")).trim())
-        .filter(Boolean)
-        .join("\n");
-      taDel.placeholder = "out/report.md";
-      fDel.append(taDel);
-      approvalModalArtifactForm.append(fDel);
-    } else if (artifactType === "controlled_op") {
-      const allCards = Array.isArray(snapshot?.task?.dispatchPool?.cards)
-        ? snapshot.task.dispatchPool.cards
-        : (Array.isArray(snapshot?.task?.cards) ? snapshot.task.cards : []);
-      const executedCards = allCards.filter((c) => Number(c?.attempt || 0) >= 1 || (Array.isArray(c?.runs) && c.runs.length > 0));
-      const cardList = executedCards.length ? executedCards : allCards;
-      const grants = mergeReadbackGrantsByRev(
-        cardList,
-        snapshot?.task?.artifactAcceptance?.readbackGrants,
-        snapshot?.task?.readbackGrants,
-        targetTask?.artifactAcceptance?.readbackGrants,
-        targetTask?._readbackGrants,
-      );
-      if (cardList.length) {
-        const fCard = node("label", "", "approval-modal-artifact-field");
-        fCard.append(node("span", "核验目标卡片（逐卡绑定尝试与派发编号）"));
-        const cardSel = document.createElement("select");
-        cardSel.id = "artifact-accept-card-id";
-        let firstUnconfirmedVal = "";
-        for (const c of cardList) {
-          const cid = String(c?.cardId || "").trim();
-          if (!cid) continue;
-          const att = Number(c?.attempt || 0);
-          const latestRun = Array.isArray(c?.runs) && c.runs.length ? c.runs[c.runs.length - 1] : null;
-          const dispId = String(c?.latestDispatchId || latestRun?.dispatchId || "").trim();
-          const grantKey = `${cid}:${att}`;
-          const g = grants[grantKey];
-          const rbRev = Number(g?.readbackRev || 0);
-          const isConfirmedOk = Boolean(g && g.readbackVerified === true && g.readbackState === "confirmed" && !g.used);
-          const grantBadge = isConfirmedOk
-            ? " · ✓ 已确认生效"
-            : (g && g.readbackVerified === true && g.readbackState === "confirmed_not_applied" && !g.used)
-              ? " · ✓ 已登记未生效"
-              : (g && g.readbackState === "confirmed_not_applied" && g.readbackVerified !== true)
-                ? " · 已记未生效（未核验）"
-                : (g && g.readbackState === "unknown")
-                  ? " · 已记未知"
-                  : "";
-          if (!isConfirmedOk && !firstUnconfirmedVal) firstUnconfirmedVal = cid;
-          const opt = document.createElement("option");
-          opt.value = cid;
-          opt.dataset.attempt = String(att);
-          opt.dataset.dispatchId = dispId;
-          opt.dataset.readbackRev = String(rbRev);
-          opt.textContent = `${cid} · 第 ${att} 次${dispId ? ` (${dispId})` : ""}${grantBadge}`;
-          cardSel.append(opt);
-        }
-        if (firstUnconfirmedVal) cardSel.value = firstUnconfirmedVal;
-        fCard.append(cardSel);
-        approvalModalArtifactForm.append(fCard);
-      }
-      const chkLabel = node("label", "", "approval-modal-artifact-check");
-      const chk = document.createElement("input");
-      chk.type = "checkbox";
-      chk.id = "artifact-accept-readback-verified";
-      chkLabel.append(chk, document.createTextNode("已完成外部状态回读核验"));
-      const fState = node("label", "", "approval-modal-artifact-field");
-      fState.append(node("span", "回读结果"));
-      const sel = document.createElement("select");
-      sel.id = "artifact-accept-readback-state";
-      const opts = readbackOnly
-        ? [
-            ["confirmed_not_applied", "已确认未生效（登记回读以解锁单次人工重试）"],
-            ["unknown", "结果未知（仅记录回读，不解锁重试）"],
-          ]
-        : [
-            ["confirmed", "已确认生效（完成验收）"],
-            ["confirmed_not_applied", "已确认未生效（登记回读以解锁单次人工重试）"],
-            ["unknown", "结果未知（仅记录回读，不解锁重试）"],
-          ];
-      for (const [val, txt] of opts) {
-        const opt = document.createElement("option");
-        opt.value = val;
-        opt.textContent = txt;
-        sel.append(opt);
-      }
-      const syncBtnText = () => {
-        if (!approvalModalConfirm) return;
-        if (sel.value === "confirmed" && !readbackOnly) approvalModalConfirm.textContent = "确认验收产物";
-        else if (sel.value === "confirmed_not_applied") approvalModalConfirm.textContent = "登记未生效回读";
-        else approvalModalConfirm.textContent = "登记未知回读";
-      };
-      sel.addEventListener("change", syncBtnText);
-      fState.append(sel);
-      const fSum = node("label", "", "approval-modal-artifact-field");
-      fSum.append(node("span", "回读核验说明"));
-      const inp = document.createElement("input");
-      inp.type = "text";
-      inp.id = "artifact-accept-readback-summary";
-      inp.value = defaultSummary.slice(0, 200);
-      inp.placeholder = "例如：查询目标接口返回 200 且版本号已更新";
-      fSum.append(inp);
-      approvalModalArtifactForm.append(chkLabel, fState, fSum);
-    }
+  function renderModalArtifactForm(artifactType, targetTask, snapshot, opts) {
+    getDiffMod()?.renderModalArtifactForm(artifactType, targetTask, snapshot, opts);
   }
 
   function renderModalPlanRows(planMap, modes = undefined) {
-    const entries = Object.entries(planMap || {}).filter(([, text]) => text);
-    approvalModalPlan.replaceChildren();
-    if (!entries.length) { approvalModalPlan.hidden = true; return; }
-    approvalModalPlan.hidden = false;
-    for (const [roleId, taskText] of entries) {
-      const roleName = humanRoleName(roleId);
-      const [originLabel, originIcon, originType] = hostOrigin(roleId, modes ? (modes[roleId] || null) : undefined);
-      const row = node("div", "", "chat-routing-row");
-      const chip = node("span", "", `kanban-chip is-${originType}`);
-      chip.append(svgIcon(originIcon), document.createTextNode(`${roleName} · ${originLabel}`));
-      row.append(chip, node("span", taskText, "chat-routing-task"));
-      approvalModalPlan.append(row);
-    }
+    getDiffMod()?.renderModalPlanRows(planMap, modes);
   }
 
   function openApprovalModal(mode, draftObj, targetTask) {
@@ -12975,32 +9888,16 @@
   }
 
   function renderRedactedText(parent, text) {
-    const raw = typeof text === "string" ? text : "";
-    if (!raw) return;
-    const tokenRe = /(\[SECRET_REDACTED\]|\[REDACTED_HEX\]|\[REDACTED\]|\[redacted\])/g;
-    let lastIndex = 0;
-    let match;
-    while ((match = tokenRe.exec(raw)) !== null) {
-      if (match.index > lastIndex) {
-        parent.append(document.createTextNode(raw.slice(lastIndex, match.index)));
-      }
-      parent.append(node("span", match[0], "diff-redacted-pill"));
-      lastIndex = match.index + match[0].length;
-    }
-    if (lastIndex < raw.length) {
-      parent.append(document.createTextNode(raw.slice(lastIndex)));
-    }
+    const m = getDiffMod();
+    if (m) return m.renderRedactedText(parent, text);
+    if (typeof text === "string" && text) parent.append(document.createTextNode(text));
   }
 
   function setDiffStatus(message = diffMessage) {
+    const m = getDiffMod();
+    if (m) return m.setDiffStatus(message);
     diffMessage = message;
-    const snapshot = getEffectiveSnapshot(findActiveTask()).snapshot || window.SANYUAN_SAMPLE;
-    const role = diffRole.value;
-    const agent = Array.isArray(snapshot?.agents) ? snapshot.agents.find((item) => item?.id === role) : null;
-    const diagnosis = isActiveLiveSnapshotTask() && snapshot?.task?.id === shownTask
-      ? blockReasonText(branchBlockReason(snapshot, agent))
-      : "";
-    diffStatus.textContent = [message, diagnosis].filter(Boolean).join(" · ");
+    if (diffStatus) diffStatus.textContent = String(message || "");
   }
 
   function clearDiff(resetCard = true) {
@@ -13016,281 +9913,39 @@
   }
 
   function diffSide(lineNumber, content, tone) {
-    const present = Number.isInteger(lineNumber) && lineNumber > 0;
-    const cell = node("span", "", "diff-side " + (present ? tone : "diff-empty"));
-    const codeEl = document.createElement("code");
-    if (present && typeof content === "string") renderRedactedText(codeEl, content);
-    cell.append(node("span", present ? String(lineNumber) : "", "diff-line-number"), codeEl);
-    return cell;
+    const m = getDiffMod();
+    return m ? m.diffSide(lineNumber, content, tone) : node("span", "", "diff-side diff-empty");
   }
 
   function parseDiffLines(diff) {
-    const rows = [];
-    let oldNumber = 0;
-    let newNumber = 0;
-    for (const line of String(diff || "").split("\n")) {
-      if (!line) continue;
-      const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-      if (hunk) { oldNumber = Number(hunk[1]); newNumber = Number(hunk[2]); rows.push({ kind: "hunk", text: line }); continue; }
-      if (line.startsWith("diff ") || line.startsWith("index ") || line.startsWith("--- ") || line.startsWith("+++ ")) continue;
-      if (line.startsWith("\\")) { rows.push({ kind: "note", text: line }); continue; }
-      const prefix = line[0];
-      if (!["+", "-", " "].includes(prefix)) continue;
-      const row = { kind: prefix === "+" ? "added" : prefix === "-" ? "removed" : "context", text: line.slice(1) };
-      if (prefix !== "+") row.oldNumber = oldNumber++;
-      if (prefix !== "-") row.newNumber = newNumber++;
-      rows.push(row);
-    }
-    return rows;
+    const m = getDiffMod();
+    return m ? m.parseDiffLines(diff) : [];
   }
 
   function renderUnifiedDiff(file) {
-    const patchText = typeof file.unified === "string" && file.unified ? file.unified : (file.diff || "");
-    const table = node("div", "", "diff-table diff-unified");
-    table.setAttribute("aria-label", file.path + " 改动对比");
-    const header = node("div", "", "diff-row diff-header");
-    header.append(node("span", "旧"), node("span", "新"), node("span", "变更"));
-    table.append(header);
-    for (const row of parseDiffLines(patchText)) {
-      const line = node("div", "", `diff-row is-${row.kind}`);
-      const codeEl = document.createElement("code");
-      if (["hunk", "note"].includes(row.kind)) {
-        renderRedactedText(codeEl, row.text);
-        line.append(codeEl);
-      } else {
-        const prefix = row.kind === "added" ? "+" : row.kind === "removed" ? "-" : "";
-        renderRedactedText(codeEl, prefix + row.text);
-        line.append(node("span", row.oldNumber ?? "", "diff-line-number"),
-          node("span", row.newNumber ?? "", "diff-line-number"), codeEl);
-      }
-      table.append(line);
-    }
-    return table;
+    const m = getDiffMod();
+    return m ? m.renderUnifiedDiff(file) : node("div", "", "diff-table diff-unified");
   }
 
   function renderDiff() {
-    const open = new Set([...diffResults.querySelectorAll("details[open]")].map((item) => item.dataset.path));
-    const focused = document.activeElement?.tagName === "SUMMARY" && diffResults.contains(document.activeElement)
-      ? document.activeElement.closest(".workbench-diff-file")?.dataset.path : null;
-    const pendingTargetPath = diffPendingFilePath;
-    diffResults.replaceChildren();
-    for (const file of diffFiles) {
-      const entry = node("details", "", "workbench-diff-file");
-      const state = { added: "新增", modified: "修改", deleted: "删除" }[file.status];
-      entry.dataset.path = file.path;
-      const isPendingMatch = Boolean(pendingTargetPath && file.path === pendingTargetPath);
-      entry.open = open.has(file.path) || diffFiles.length === 1 || isPendingMatch;
-      if (isPendingMatch) {
-        diffPendingFilePath = "";
-      }
-      const sum = document.createElement("summary");
-      const statSuffix = (Number.isInteger(file.additions) && Number.isInteger(file.deletions))
-        ? ` (+${file.additions}/-${file.deletions})`
-        : "";
-      renderRedactedText(sum, (state ? state + " · " : "") + file.path + statSuffix);
-      entry.append(sum);
-      const patchText = typeof file.unified === "string" && file.unified ? file.unified : (file.diff || "");
-      if (file.truncated === true) {
-        const truncNote = node("p", "该文件内容较大或已按预算截断。", "diff-truncated-note");
-        if (!file._singleLoaded && canLoadTaskDiff() && typeof file.path === "string" && file.path) {
-          const loadOneBtn = node("button", "加载此文件", "kanban-card-action");
-          loadOneBtn.type = "button";
-          loadOneBtn.style.marginLeft = "8px";
-          loadOneBtn.addEventListener("click", async (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            const activeTask = findActiveTask();
-            const taskRef = resolveTaskRef(activeTask);
-            const sentTaskId = activeTask?.id;
-            const sentProjectId = taskOwnerProjectId(activeTask) || activeProjectId;
-            const cardId = activeDiffCardId;
-            const role = diffRole.value;
-            if (!taskRef || (!cardId && !role)) return;
-            const seq = diffSequence;
-            loadOneBtn.disabled = true;
-            loadOneBtn.textContent = "加载中…";
-            try {
-              const q = new URLSearchParams({ task_ref: taskRef, mode: "readable", file: file.path });
-              if (cardId) q.set("card", cardId);
-              else q.set("role", role);
-              const resp = await fetch("/api/diff?" + q, { cache: "no-store", signal: AbortSignal.timeout(8000) });
-              if (seq !== diffSequence || !isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) return;
-              const val = await resp.json();
-              const matchTarget = cardId ? (val?.cardId === cardId) : (val?.role === role);
-              if (!resp.ok || val?.ok !== true || val?.taskRef !== taskRef || !matchTarget
-                  || !Array.isArray(val.files) || !val.files.length || val.files[0]?.path !== file.path) {
-                loadOneBtn.textContent = "加载失败";
-                loadOneBtn.disabled = false;
-                return;
-              }
-              const updated = { ...val.files[0], _singleLoaded: true };
-              diffFiles = diffFiles.map((item) => (item.path === file.path ? updated : item));
-              diffPendingFilePath = file.path;
-              renderDiff();
-            } catch (_) {
-              if (seq === diffSequence && isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) {
-                loadOneBtn.textContent = "加载失败";
-                loadOneBtn.disabled = false;
-              }
-            }
-          });
-          truncNote.append(loadOneBtn);
-        }
-        entry.append(truncNote);
-      }
-      if (file.content === "omitted") {
-        entry.append(node("p", "暂无法预览此文件内容。"));
-      } else if (diffMode === "split" && Array.isArray(file.rows) && file.rows.length) {
-        const compared = node("div", "", "diff-compare");
-        const headings = node("div", "", "diff-compare-row diff-headings");
-        headings.append(node("span", "改前"), node("span", "改后"));
-        compared.append(headings);
-        for (const row of file.rows) {
-          if (!row || typeof row !== "object") continue;
-          const pair = node("div", "", "diff-compare-row");
-          pair.append(diffSide(row.oldNumber, row.oldText, "diff-before"),
-            diffSide(row.newNumber, row.newText, "diff-after"));
-          compared.append(pair);
-        }
-        entry.append(compared);
-      } else if (patchText) {
-        const scroll = node("div", "", "diff-compare");
-        scroll.append(renderUnifiedDiff(file));
-        entry.append(scroll);
-      } else {
-        entry.append(node("p", file.omittedReason ? `已省略预览（${file.omittedReason}）。` : "暂无变化内容。"));
-      }
-      diffResults.append(entry);
-      if (focused === file.path) entry.querySelector("summary").focus({ preventScroll: true });
-    }
-    split.disabled = !diffFiles.some((file) => file.rows?.length);
-    unified.disabled = !diffFiles.length;
-    split.setAttribute("aria-pressed", String(diffMode === "split" && !split.disabled));
-    unified.setAttribute("aria-pressed", String(diffMode === "unified" || split.disabled));
+    getDiffMod()?.renderDiff();
   }
 
   split.addEventListener("click", () => { diffMode = "split"; renderDiff(); });
   unified.addEventListener("click", () => { diffMode = "unified"; renderDiff(); });
 
   function updateDiff(snapshot, active) {
-    const task = snapshot.task?.id || "";
-    const snapLead = getSnapshotLeadRole(snapshot);
-    const attempts = new Map(active.map((item) => [item.id, item.assignment?.currentAttemptId || ""]));
-    const participants = activeDisplayRoles([active]).filter(([role]) => role !== snapLead && attempts.has(role));
-    const signature = participants.map(([role]) => role).join(",");
-    const selected = diffRole.value;
-    const reset = task !== shownTask || signature !== shownRoles || attempts.get(selected) !== shownAttempts.get(selected);
-    shownAttempts = attempts;
-    if (!reset) {
-      setDiffStatus();
-      return;
-    }
-    shownTask = task;
-    shownRoles = signature;
-    diffRole.replaceChildren(...participants.map(([role, name]) => {
-      const option = node("option", name);
-      option.value = role;
-      return option;
-    }));
-    if (participants.some(([role]) => role === selected)) diffRole.value = selected;
-    diffRole.disabled = !task || !participants.length;
-    clearDiff();
+    getDiffMod()?.updateDiff(snapshot, active);
   }
 
   function openDiffForRole(roleId, cardId = "") {
-    const safeRole = typeof roleId === "string" ? roleId : "";
-    const safeCard = typeof cardId === "string" ? cardId.trim() : "";
-    trackUiEvent("ui", "diff_open", { role: safeRole, ...(safeCard ? { card: safeCard } : {}) });
-    if (!canLoadTaskDiff()) {
-      activeDiffCardId = "";
-      diffPendingFilePath = "";
-      clearDiff();
-      if (activeDrawer !== "review") setDrawer("review");
-      setDiffStatus("当前为本地草案，暂无已保存改动。");
-      return;
-    }
-    if (activeDrawer !== "review") setDrawer("review");
-    const hasRoleOpt = [...diffRole.options].some((opt) => opt.value === safeRole);
-    if (!hasRoleOpt && !safeCard) {
-      diffPendingFilePath = "";
-      diffRole.selectedIndex = -1;
-      clearDiff(true);
-      setDiffStatus("该成员暂无已保存改动。");
-      return;
-    }
-    if (hasRoleOpt) diffRole.value = safeRole;
-    else diffRole.selectedIndex = -1;
-    activeDiffCardId = safeCard;
-    clearDiff(false);
-    if (!diffLoad.disabled) diffLoad.click();
+    getDiffMod()?.openDiffForRole(roleId, cardId);
   }
 
   diffRole.addEventListener("change", () => {
     clearDiff(true);
   });
-  diffLoad.addEventListener("click", async () => {
-    const activeTask = findActiveTask();
-    if (!canLoadTaskDiff(activeTask)) {
-      clearDiff(true);
-      setDiffStatus("当前为本地草案，暂无已保存改动。");
-      return;
-    }
-    const sentTaskId = activeTask.id;
-    const sentProjectId = taskOwnerProjectId(activeTask) || activeProjectId;
-    const taskRef = resolveTaskRef(activeTask);
-    const role = diffRole.value;
-    const cardId = activeDiffCardId;
-    if (!taskRef || (!role && !cardId)) return;
-    clearDiff(false);
-    const sequence = diffSequence;
-    diffLoad.disabled = true;
-    setDiffStatus(cardId ? `正在读取卡片 ${cardId} 改动…` : "正在读取改动…");
-    try {
-      const readable = latestOpsCard?.capabilities?.readableDiff;
-      const canReadSource = readable?.wired === true && readable.source !== "unwired_medium_il_readonly";
-      const query = new URLSearchParams({ task_ref: taskRef });
-      if (cardId) query.set("card", cardId);
-      else query.set("role", role);
-      if (canReadSource) query.set("mode", "readable");
-      let response = await fetch("/api/diff?" + query, { cache: "no-store", signal: AbortSignal.timeout(8000) });
-      if (sequence !== diffSequence || !isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) return;
-      if (canReadSource && (response.status === 400 || response.status === 404)) {
-        query.delete("mode");
-        response = await fetch("/api/diff?" + query, { cache: "no-store", signal: AbortSignal.timeout(8000) });
-        if (sequence !== diffSequence || !isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) return;
-      }
-      if (response.status === 404) { setDiffStatus("暂无已保存改动。"); return; }
-      const value = await response.json();
-      if (sequence !== diffSequence || !isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) return;
-      if (response.status === 409 && value.code === "diff_card_selector_required") {
-        const cardNames = Array.isArray(value.cards) ? value.cards.slice(0, 4).join("、") : "";
-        setDiffStatus(cardNames
-          ? `该成员交付了多张卡（${cardNames}），请直接点击对应卡片的「看改动」。`
-          : "该成员交付了多张卡，请直接点击对应卡片的「看改动」。");
-        return;
-      }
-      const matchTarget = cardId ? (value.cardId === cardId) : value.role === role;
-      if (!response.ok || value.ok !== true || value.taskRef !== taskRef || !matchTarget || !Array.isArray(value.files)) {
-        throw new Error("diff unavailable");
-      }
-      diffTruncated = Boolean(value.truncated);
-      setDiffStatus(!value.files.length
-        ? "暂无改动文件。"
-        : diffTruncated
-          ? "已加载安全预览（部分大文件或敏感结构已截断）"
-          : "已加载改动预览");
-      diffFiles = value.files.filter((file) => typeof file?.path === "string");
-      renderDiff();
-    } catch (_) {
-      if (sequence === diffSequence && isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) {
-        setDiffStatus("暂时无法读取改动。");
-      }
-    } finally {
-      if (sequence === diffSequence && isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) {
-        diffLoad.disabled = !canLoadTaskDiff() || (!diffRole.value && !activeDiffCardId);
-      }
-    }
-  });
+  diffLoad.addEventListener("click", () => void getDiffMod()?.handleDiffLoadClick());
 
   function isTaskTerminalForReview(task) {
     if (!task) return true;
@@ -14688,27 +11343,8 @@
   }
 
   async function requestControllerSwitch() {
-    if (!opsLeadTargetSelect || !opsAdminFeedback) return;
-    const targetRole = String(opsLeadTargetSelect.value || "").trim().toLowerCase();
-    opsAdminFeedback.textContent = "正在提交主控切换申请…";
-    const res = await postAdminRequest("/api/lead/controller/request", {
-      target_role: targetRole, project_id: activeProjectId || "proj-default",
-    });
-    if (res.networkError || res.status >= 500) {
-      opsAdminFeedback.textContent = "主控切换申请结果待核对，可查看确认窗，或重试同一请求";
-      return;
-    }
-    if (res.ok && res.data?.requestId) {
-      if (res.data.state === "pending") {
-        pendingControlRole = { role: targetRole, expiresAt: Date.now() + 600000 };
-        opsAdminFeedback.textContent = `已入队切换主控至 ${targetRole}（单号 ${res.data.requestId}），请前往桌面确认窗批准。`;
-      } else {
-        pendingControlRole = null;
-        opsAdminFeedback.textContent = `原申请 ${res.data.requestId} 已处理，请查看确认窗历史。`;
-      }
-      return;
-    }
-    opsAdminFeedback.textContent = `未受理：${res.data?.code || "请核对当前主控绑定与在途任务"}`;
+    const m = getOpsQuotaMod();
+    if (m) return m.requestControllerSwitch();
   }
 
   function syncOpsRebindZcodeOption(hasZcode) {
@@ -14732,54 +11368,12 @@
   }
 
   function syncRebindRoleUi() {
-    if (!opsRebindRoleSelect) return;
-    const isZcode = String(opsRebindRoleSelect.value || "").trim().toLowerCase() === "zcode";
-    if (opsRebindTargetInput) {
-      opsRebindTargetInput.disabled = isZcode;
-      if (isZcode) opsRebindTargetInput.value = "";
-      opsRebindTargetInput.placeholder = isZcode
-        ? "Z-Code 为隔离凭据端，点右侧按钮打开安全配置窗"
-        : "原生端填新会话 ID（手动端留空）";
-    }
-    if (opsRebindRequestBtn) {
-      opsRebindRequestBtn.textContent = isZcode ? "配置/更换 Z-Code 凭据" : "申请换绑";
-    }
+    getOpsQuotaMod()?.syncRebindRoleUi();
   }
 
   async function requestSessionRebind() {
-    if (!opsRebindRoleSelect || !opsAdminFeedback) return;
-    if (latestOpsCard?.capabilities?.providerSwitch?.wired === false) {
-      opsAdminFeedback.textContent = "当前版本未接入会话换绑与凭据配置接口。";
-      return;
-    }
-    const role = String(opsRebindRoleSelect.value || "").trim().toLowerCase();
-    if (role === "zcode") {
-      opsAdminFeedback.textContent = "正在打开本地安全凭据配置窗…";
-      const out = await apiJson("/api/ops/credential-dialog", {
-        method: "POST",
-        body: { role: "zcode" },
-      }).catch(() => ({ ok: false }));
-      opsAdminFeedback.textContent = out.ok
-        ? "已打开 Z-Code 本地凭据配置窗，完成后点上方「自检」刷新状态。"
-        : "暂无法拉起本地配置窗，请确认桌面处于普通权限会话。";
-      return;
-    }
-    const targetId = String(opsRebindTargetInput?.value || "").trim();
-    const body = { role, project_id: activeProjectId || "proj-default" };
-    if (targetId) body.target_id = targetId;
-    opsAdminFeedback.textContent = "正在提交会话换绑申请…";
-    const res = await postAdminRequest("/api/sessions/rebind/request", body);
-    if (res.networkError || res.status >= 500) {
-      opsAdminFeedback.textContent = "换绑申请结果待核对，可查看确认窗，或重试同一请求";
-      return;
-    }
-    if (res.ok && res.data?.requestId) {
-      opsAdminFeedback.textContent = res.data.state === "pending"
-        ? `已入队更换 ${role} 会话（单号 ${res.data.requestId}），请前往桌面确认窗批准。`
-        : `原申请 ${res.data.requestId} 已处理，请查看确认窗。`;
-      return;
-    }
-    opsAdminFeedback.textContent = `未受理：${res.data?.code || "请核对目标会话与停写状态"}`;
+    const m = getOpsQuotaMod();
+    if (m) return m.requestSessionRebind();
   }
 
   function renderAnalyticsSummary(summary, unitCostArg) {
@@ -15072,65 +11666,18 @@
   }
 
   async function updateAnalyticsBaseline(action) {
-    if (analyticsBaselineResetBtn) analyticsBaselineResetBtn.disabled = true;
-    if (analyticsBaselineClearBtn) analyticsBaselineClearBtn.disabled = true;
-    try {
-      const res = await apiJson("/api/telemetry/baseline", {
-        method: "POST",
-        body: { action },
-      });
-      if (!res.ok) {
-        showToast("更新统计基线失败，请稍后重试", "error");
-        return;
-      }
-      showToast(action === "reset" ? "已重置统计基线" : "已恢复全量统计", "ok");
-      await loadAnalyticsSummary();
-    } finally {
-      if (analyticsBaselineResetBtn) analyticsBaselineResetBtn.disabled = false;
-      if (analyticsBaselineClearBtn) analyticsBaselineClearBtn.disabled = false;
-    }
+    const m = getOpsQuotaMod();
+    if (m) return m.updateAnalyticsBaseline(action);
   }
 
   async function copyAnalyticsReport() {
-    const rawHours = Number(analyticsWindowSelect?.value || 168);
-    const windowHours = Math.max(1, Math.min(2160, Number.isFinite(rawHours) ? rawHours : 168));
-    if (analyticsCopyBtn) analyticsCopyBtn.disabled = true;
-    const res = await apiJson(`/api/telemetry/report?window_hours=${windowHours}`);
-    if (analyticsCopyBtn) analyticsCopyBtn.disabled = false;
-    const markdown = typeof res.data?.markdown === "string" ? res.data.markdown : "";
-    if (!res.ok || !markdown) {
-      if (analyticsStatusMsg) analyticsStatusMsg.textContent = "导出报告失败，请稍后重试。";
-      return;
-    }
-    if (navigator?.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(markdown);
-        if (analyticsStatusMsg) analyticsStatusMsg.textContent = "已复制 Markdown 断点分析报告";
-        showToast("已复制 Markdown 断点分析报告", "ok");
-        return;
-      } catch (_) {
-        // Fall through to status hint when clipboard API is blocked.
-      }
-    }
-    if (analyticsStatusMsg) analyticsStatusMsg.textContent = "当前环境无法自动写入剪贴板，请通过报告接口读取 Markdown。";
+    const m = getOpsQuotaMod();
+    if (m) return m.copyAnalyticsReport();
   }
 
   function buildLeadReasoning(userText, plan) {
-    const parts = Object.entries(plan || {}).map(([roleId, desc]) => {
-      const [origin] = hostOrigin(roleId);
-      return `${humanRoleName(roleId)}（${origin}）负责${desc}`;
-    });
-    const q = String(userText || "");
-    const focus = /页面|登录|界面|文案|排版|交互/i.test(q) && /测试|单测|接口|限流|后端/i.test(q)
-      ? "拆分目标：需要界面改造与后端验证同时推进，拆为并行执行 + 主控终验"
-      : /页面|登录|界面|文案|排版|交互/i.test(q)
-        ? "拆分目标：聚焦页面设计与交互完善，拆为前端实现 + 主控把关"
-        : "拆分目标：拆分为核心改动、测试检查与结果汇总";
-    return [
-      focus,
-      parts.length ? "成员分工：" + parts.join("；") : "成员分工：由空闲成员协作推进",
-      "推进顺序：执行成员先并行落地改动并自查，完成后由主控汇总提交给你确认",
-    ];
+    const m = getBlueprintMod();
+    return m ? m.buildLeadReasoning(userText, plan) : [];
   }
 
   function autoRoutePlan(userText, suggestedPlan) {
@@ -15333,28 +11880,18 @@
   }
 
   async function requestSuggestion(messages, request) {
-    const options = (body) => ({
+    const ns = typeof globalThis !== "undefined" ? globalThis.TEAMUP_WORKBENCH_BLUEPRINT : null;
+    if (ns && typeof ns.requestSuggestion === "function") return ns.requestSuggestion(messages, request);
+    return fetch("/api/drafts/chat", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body), signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({ messages }), signal: AbortSignal.timeout(8000),
     });
-    let response = await fetch("/api/drafts/chat", options({ messages }));
-    if (response.status === 400) {
-      const rejected = await response.clone().json().catch(() => null);
-      if (rejected?.code === "bad_task_draft") {
-        response = await fetch("/api/drafts/chat", options({ message: request }));
-      }
-    }
-    return response;
   }
 
   function topicSlugHash(text) {
-    let h = 2166136261;
-    const raw = String(text || "bakeoff");
-    for (let i = 0; i < raw.length; i += 1) {
-      h ^= raw.charCodeAt(i);
-      h = Math.imul(h, 16777619);
-    }
-    return (h >>> 0).toString(16).padStart(8, "0");
+    const ns = typeof globalThis !== "undefined" ? globalThis.TEAMUP_WORKBENCH_BLUEPRINT : null;
+    if (ns && typeof ns.topicSlugHash === "function") return ns.topicSlugHash(text);
+    return "00000000";
   }
 
   function buildBakeoffDraftForRoles(ev, selectedRoles) {
@@ -15402,13 +11939,13 @@
     const suggestedDefault = normList(ev?.suggestedRoles);
     const bakeoffDefault = normList(ev?.bakeoffDraft?.participants);
 
-    let dispatchIntended = Array.isArray(ev?.dispatchIntendedRoles)
+    const dispatchIntended = Array.isArray(ev?.dispatchIntendedRoles)
       ? normList(ev.dispatchIntendedRoles)
       : (ev?.userCustomizedRoles && Array.isArray(ev?.selectedRoles)
         ? normList(ev.selectedRoles)
         : (planDefault.length ? planDefault : (suggestedDefault.length ? suggestedDefault : normList(ev?.selectedRoles))));
 
-    let bakeoffIntended = Array.isArray(ev?.bakeoffIntendedRoles)
+    const bakeoffIntended = Array.isArray(ev?.bakeoffIntendedRoles)
       ? normList(ev.bakeoffIntendedRoles)
       : (ev?.userCustomizedRoles && Array.isArray(ev?.selectedRoles)
         ? normList(ev.selectedRoles)
@@ -15425,7 +11962,7 @@
       ev.rostersSplit = true;
     }
     const rostersSplit = Boolean(ev?.rostersSplit) || rostersDiverge;
-    let activeMode = ev?.activeRosterMode === "bakeoff" || ev?.activeRosterMode === "dispatch"
+    const activeMode = ev?.activeRosterMode === "bakeoff" || ev?.activeRosterMode === "dispatch"
       ? ev.activeRosterMode
       : (ev?.mode === "bakeoff" && bakeoffIntended.length >= 2 ? "bakeoff" : "dispatch");
     if (ev && typeof ev === "object" && !ev.activeRosterMode) {

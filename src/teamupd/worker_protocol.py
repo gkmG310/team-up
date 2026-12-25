@@ -37,7 +37,6 @@ RESERVED_PUSH_ROLES: frozenset[str] = frozenset((
     "opencode",
     "dsh",
     "zcode",
-    "claude",
     "gemini",
     "codebuddy",
 ))

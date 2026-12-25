@@ -1617,9 +1617,27 @@ const ctx = vm.createContext({
         """Behavioral VM regressions for P1-1, P1-3, P2-1, P2-2, P2-3, P2-4, P2-5, P2-6."""
         script = r"""
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
-const src = fs.readFileSync(process.argv[1], "utf8");
+const jsPath = process.argv[1];
+const src = fs.readFileSync(jsPath, "utf8");
+const SIBLING_MODS = [
+  "workbench-catalog.js",
+  "workbench-sse.js",
+  "workbench-blueprint.js",
+  "workbench-gantt.js",
+  "workbench-diff.js",
+  "workbench-chat-views.js",
+  "workbench-ops-quota.js",
+];
+function runWorkbenchWithModules(targetCtx, wbSrc) {
+  const dir = path.dirname(jsPath);
+  for (const mod of SIBLING_MODS) {
+    vm.runInContext(fs.readFileSync(path.join(dir, mod), "utf8"), targetCtx, { filename: mod });
+  }
+  vm.runInContext(wbSrc, targetCtx, { filename: "workbench.js" });
+}
 
 const els = new Map();
 function makeEl(id = "", tag = "div") {
@@ -1850,7 +1868,7 @@ async function flush(n = 8) {
 }
 
 (async () => {
-  vm.runInContext(src, ctx, { filename: "workbench.js" });
+  runWorkbenchWithModules(ctx, src);
   await flush(10);
 
   // P2-1: Synthetic live-approval-gate must NOT inflate total (10 real cards, 9 returned, 1 real blocked)
@@ -1969,7 +1987,7 @@ async function flush(n = 8) {
       addEventListener() {},
     },
   });
-  vm.runInContext(nonCodeSrc, ncCtx, { filename: "workbench.js" });
+  runWorkbenchWithModules(ncCtx, nonCodeSrc);
   await flush(8);
   ncTabs[3].click();
   const nonCodeDiffText = collectText(ncGet("todos-diff-view"));
@@ -1991,9 +2009,27 @@ async function flush(n = 8) {
 
         script = r"""
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
-const src = fs.readFileSync(process.argv[1], "utf8");
+const jsPath = process.argv[1];
+const src = fs.readFileSync(jsPath, "utf8");
+const SIBLING_MODS = [
+  "workbench-catalog.js",
+  "workbench-sse.js",
+  "workbench-blueprint.js",
+  "workbench-gantt.js",
+  "workbench-diff.js",
+  "workbench-chat-views.js",
+  "workbench-ops-quota.js",
+];
+function runWorkbenchWithModules(targetCtx, wbSrc) {
+  const dir = path.dirname(jsPath);
+  for (const mod of SIBLING_MODS) {
+    vm.runInContext(fs.readFileSync(path.join(dir, mod), "utf8"), targetCtx, { filename: mod });
+  }
+  vm.runInContext(wbSrc, targetCtx, { filename: "workbench.js" });
+}
 
 const els = new Map();
 function makeEl(id = "", tag = "div") {
@@ -2199,7 +2235,7 @@ async function triggerPoll() {
 }
 
 (async () => {
-  vm.runInContext(src, ctx, { filename: "workbench.js" });
+  runWorkbenchWithModules(ctx, src);
   await flush(10);
 
   // P2-2: Unclaimed card y's first candidate "dsh" MUST NOT appear in roster avatars (only codex + opencode)
@@ -2307,7 +2343,7 @@ async function triggerPoll() {
       querySelector: () => null, querySelectorAll: (sel) => sel === "#board-view-switch .board-view-pill" ? cTabs : [], addEventListener() {},
     },
   });
-  vm.runInContext(src, cCtx, { filename: "workbench.js" });
+  runWorkbenchWithModules(cCtx, src);
   await flush(10);
 
   // Confirm button exists before acceptance
@@ -2347,9 +2383,27 @@ async function triggerPoll() {
         """Codex R3 P2-1 (both return orders) & P2-2 (missing deliverySummary merged with same-round real summary)."""
         script = r"""
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
-const src = fs.readFileSync(process.argv[1], "utf8");
+const jsPath = process.argv[1];
+const src = fs.readFileSync(jsPath, "utf8");
+const SIBLING_MODS = [
+  "workbench-catalog.js",
+  "workbench-sse.js",
+  "workbench-blueprint.js",
+  "workbench-gantt.js",
+  "workbench-diff.js",
+  "workbench-chat-views.js",
+  "workbench-ops-quota.js",
+];
+function runWorkbenchWithModules(targetCtx, wbSrc) {
+  const dir = path.dirname(jsPath);
+  for (const mod of SIBLING_MODS) {
+    vm.runInContext(fs.readFileSync(path.join(dir, mod), "utf8"), targetCtx, { filename: mod });
+  }
+  vm.runInContext(wbSrc, targetCtx, { filename: "workbench.js" });
+}
 
 function runScenario(conclusionsBeforeSnapshot) {
   const els = new Map();
@@ -2528,7 +2582,7 @@ function runScenario(conclusionsBeforeSnapshot) {
 
   return (async () => {
     const flush = async (n = 8) => { for (let i = 0; i < n; i += 1) await new Promise((r) => setImmediate(r)); };
-    vm.runInContext(src, ctx, { filename: "workbench.js" });
+    runWorkbenchWithModules(ctx, src);
     await flush(10);
 
     // Click Historical Task B in sidebar

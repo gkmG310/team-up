@@ -675,10 +675,28 @@ class TestU1Slice2FrontendVM(unittest.TestCase):
         """Real Node.js VM check for U1 Slice 2 frontend contracts."""
         script = r"""
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
-const src = fs.readFileSync(process.argv[1], "utf8");
+const jsPath = process.argv[1];
+const src = fs.readFileSync(jsPath, "utf8");
+const SIBLING_MODS = [
+  "workbench-catalog.js",
+  "workbench-sse.js",
+  "workbench-blueprint.js",
+  "workbench-gantt.js",
+  "workbench-diff.js",
+  "workbench-chat-views.js",
+  "workbench-ops-quota.js",
+];
+function runWorkbenchWithModules(targetCtx) {
+  const dir = path.dirname(jsPath);
+  for (const mod of SIBLING_MODS) {
+    vm.runInContext(fs.readFileSync(path.join(dir, mod), "utf8"), targetCtx, { filename: mod });
+  }
+  vm.runInContext(src, targetCtx, { filename: "workbench.js" });
+}
 
 function makeClassList() {
   const s = new Set();
@@ -951,7 +969,7 @@ const ctx = vm.createContext({
 });
 
 (async () => {
-  vm.runInContext(src, ctx, { filename: "workbench.js" });
+  runWorkbenchWithModules(ctx);
   const settle = async () => { for (let i = 0; i < 6; i += 1) await new Promise((r) => setImmediate(r)); };
   await settle();
 
@@ -1516,10 +1534,28 @@ class TestU1Slice2CodexR2Regressions(unittest.TestCase):
         """Node VM regression for P1-4 (v1->v2 preview invalidation + option impact/evidence), P1-5 (non-code summary + artifact-accept), P1-7 (mention_undelivered), P2-1 (404-char STOP body merge), P2-3 (byRole/calls/scopeNote)."""
         script = r"""
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
-const src = fs.readFileSync(process.argv[1], "utf8");
+const jsPath = process.argv[1];
+const src = fs.readFileSync(jsPath, "utf8");
+const SIBLING_MODS = [
+  "workbench-catalog.js",
+  "workbench-sse.js",
+  "workbench-blueprint.js",
+  "workbench-gantt.js",
+  "workbench-diff.js",
+  "workbench-chat-views.js",
+  "workbench-ops-quota.js",
+];
+function runWorkbenchWithModules(targetCtx) {
+  const dir = path.dirname(jsPath);
+  for (const mod of SIBLING_MODS) {
+    vm.runInContext(fs.readFileSync(path.join(dir, mod), "utf8"), targetCtx, { filename: mod });
+  }
+  vm.runInContext(src, targetCtx, { filename: "workbench.js" });
+}
 const elements = new Map();
 function makeEl(id = "", tag = "div") {
   const listeners = new Map();
@@ -1735,7 +1771,7 @@ const ctx = vm.createContext({
 });
 
 (async () => {
-  vm.runInContext(src, ctx, { filename: "workbench.js" });
+  runWorkbenchWithModules(ctx);
   const settle = async () => { for (let i = 0; i < 8; i += 1) await new Promise((r) => setImmediate(r)); };
   await settle();
 
@@ -2476,10 +2512,28 @@ class TestU1Slice2CodexR3Regressions(unittest.TestCase):
         """Node VM regression for P1-1 (controlled_op confirmed/readback), P1-2 (cold-open non-default projectId), P2-1 (file object deliverable path), P2-3 (spectator SSE 400-char auto-hydrate), P2-4 (null cacheRead -> 读 未知 & 20/21 count)."""
         script = r"""
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
-const src = fs.readFileSync(process.argv[1], "utf8");
+const jsPath = process.argv[1];
+const src = fs.readFileSync(jsPath, "utf8");
+const SIBLING_MODS = [
+  "workbench-catalog.js",
+  "workbench-sse.js",
+  "workbench-blueprint.js",
+  "workbench-gantt.js",
+  "workbench-diff.js",
+  "workbench-chat-views.js",
+  "workbench-ops-quota.js",
+];
+function runWorkbenchWithModules(targetCtx) {
+  const dir = path.dirname(jsPath);
+  for (const mod of SIBLING_MODS) {
+    vm.runInContext(fs.readFileSync(path.join(dir, mod), "utf8"), targetCtx, { filename: mod });
+  }
+  vm.runInContext(src, targetCtx, { filename: "workbench.js" });
+}
 const elements = new Map();
 function makeEl(id = "", tag = "div") {
   const listeners = new Map();
@@ -2691,7 +2745,7 @@ const ctx = vm.createContext({
 });
 
 (async () => {
-  vm.runInContext(src, ctx, { filename: "workbench.js" });
+  runWorkbenchWithModules(ctx);
   const settle = async () => { for (let i = 0; i < 8; i += 1) await new Promise((r) => setImmediate(r)); };
   await settle();
 
@@ -3314,10 +3368,28 @@ class TestU1Slice2CodexR5Regressions(unittest.TestCase):
         """P1-1: Real Node VM tests (a) unverified confirmed_not_applied toast NEVER claims retry unlocked, (b) SSE controlled_op_readback updates modal rev1->rev2 live without reload, (c) 409 readback_stale_version purges local rev1 cache, refreshes /api/snapshot + /conclusions without auto-resend, and reopen sends rev2."""
         script = r"""
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
-const src = fs.readFileSync(process.argv[1], "utf8");
+const jsPath = process.argv[1];
+const src = fs.readFileSync(jsPath, "utf8");
+const SIBLING_MODS = [
+  "workbench-catalog.js",
+  "workbench-sse.js",
+  "workbench-blueprint.js",
+  "workbench-gantt.js",
+  "workbench-diff.js",
+  "workbench-chat-views.js",
+  "workbench-ops-quota.js",
+];
+function runWorkbenchWithModules(targetCtx) {
+  const dir = path.dirname(jsPath);
+  for (const mod of SIBLING_MODS) {
+    vm.runInContext(fs.readFileSync(path.join(dir, mod), "utf8"), targetCtx, { filename: mod });
+  }
+  vm.runInContext(src, targetCtx, { filename: "workbench.js" });
+}
 const elements = new Map();
 function makeEl(id = "", tag = "div") {
   const listeners = new Map();
@@ -3518,7 +3590,7 @@ const sandbox = {
 sandbox.globalThis = sandbox;
 sandbox.self = sandbox;
 vm.createContext(sandbox);
-vm.runInContext(src, sandbox, { filename: "workbench.js" });
+runWorkbenchWithModules(sandbox);
 
 async function flush(n = 8) {
   for (let i = 0; i < n; i += 1) await new Promise((r) => setTimeout(r, 10));

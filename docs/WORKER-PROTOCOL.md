@@ -8,7 +8,7 @@
 ## 1. 概述 / Overview
 
 Team Up 将执行端分为两类：
-- **Push Workers（推送型 CLI 端）**：由本地守护进程直接拉起，角色保留为 `RESERVED_PUSH_ROLES`（`codex`, `antigravity`, `kimicode`, `opencode`, `dsh`, `zcode`, `claude`, `gemini`, `codebuddy`）。
+- **Push Workers（推送型 CLI 端）**：由本地守护进程直接拉起，角色保留为 `RESERVED_PUSH_ROLES`（`codex`, `antigravity`, `kimicode`, `opencode`, `dsh`, `zcode`, `gemini`, `codebuddy`）。
 - **Pull Workers（拉取型 MCP 端）**：由外部 Desktop Agent 或 Web Agent 主动通过 MCP 协议领单、读写沙箱工作树、运行预置验证并提交成果。内置参考实现为 `kimiwork` 与 `geminiweb`。
 
 协议版本常量：`WORKER_PROTOCOL_VERSION = "1.0"`。

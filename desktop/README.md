@@ -7,7 +7,7 @@ It reuses the existing local Team Up Web Workbench served by the Python `teamupd
 
 - **Boot Page (`desktop/ui/index.html`, `desktop/ui/boot.js`)**: Zero external dependencies, strict CSP (no inline event handlers). Polls `http://127.0.0.1:8766/api/snapshot` and redirects to the local workbench once ready, or runs the Rust Doctor self-check if the engine fails to respond.
 - **Sidecar Manager (`desktop/src-tauri/src/sidecar.rs`)**: Pure Rust `std::net` loopback health probe (`127.0.0.1` / `localhost` / `::1` only). Reuses an already-running `teamupd` instance or launches `python -m teamupd` (with `CREATE_NO_WINDOW` / `0x08000000` on Windows) and cleans up managed child processes on exit.
-- **Doctor Self-Check (`desktop/src-tauri/src/doctor.rs`)**: Checks `python`/`python3`, `git`, local port `8766`, and installed CLI agents (`codex`, `agy`, `claude`, `kimi`, `opencode`, `gh`).
+- **Doctor Self-Check (`desktop/src-tauri/src/doctor.rs`)**: Checks `python`/`python3`, `git`, local port `8766`, and installed CLI agents (`codex`, `agy`, `opencode`, `kimi`, `zcode`, `dsh`, `codebuddy`, `gemini`, `gh`).
 - **Native Shell (`desktop/src-tauri/src/lib.rs`)**: Registers `tauri-plugin-single-instance`, `tauri-plugin-autostart`, system tray menu (`Open Workbench`, `Doctor Self-Check`, `Restart Engine`, `Quit`), and Tauri IPC commands (`sidecar_status`, `restart_sidecar`, `run_doctor`).
 
 ## Prerequisites

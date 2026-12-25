@@ -15,8 +15,8 @@ description: Team Up 远程 MCP（geminiweb）全自动拉单执行协议：0 �
 
 2. **严格遵守卡片契约与写域边界**
    - 读取并核对 `card.dispatchId`、`card.artifactType`、`card.issueVersion`、`card.confirmedDecisions`、`card.artifactSpec`、`card.summary`、`card.paths` 与 `card.verifyCommands`，所有后续工具调用均传入 `dispatch_id = card.dispatchId`。
-   - **`code` 卡片**：仅在 `card.paths` 批准写域内通过 `teamup_list_files`、`teamup_read_file`、`teamup_edit_file` 读取与修改代码。`teamup_edit_file` 与 `teamup_run_verify` **仅适用于 `code` 卡片**（非 `code` 卡片调用会返回 403 `readonly_artifact_write_denied` / `verify_requires_code_worktree`）。`teamup_edit_file` 的 `replace` 模式支持最大 `2 MiB` 的目标文件，单次编辑净增长上限为 `512 KiB`；严禁修改 `card.paths` 之外的文件。
-   - **`consult` / `research` 卡片**：仅使用 `teamup_list_files`、`teamup_read_file` 只读核验并产出结论，严禁调用 `teamup_edit_file` 或 `teamup_run_verify`。
+   - **`code` 卡片**：仅在 `card.paths` 批准写域内通过 `teamup_list_files`、`teamup_read_file`、`teamup_read_files_batch`（单批 1..16 文件、128 KiB 总预算、单条失败隔离）、`teamup_edit_file` 读取与修改代码。`teamup_edit_file` 与 `teamup_run_verify` **仅适用于 `code` 卡片**（非 `code` 卡片调用会返回 403 `readonly_artifact_write_denied` / `verify_requires_code_worktree`）。`teamup_edit_file` 的 `replace` 模式支持最大 `2 MiB` 的目标文件，单次编辑净增长上限为 `512 KiB`，并支持可选 `expected_hash` 条件写与 `operation_id` 幂等；严禁修改 `card.paths` 之外的文件。
+   - **`consult` / `research` 卡片**：仅使用 `teamup_list_files`、`teamup_read_file`、`teamup_read_files_batch` 只读核验并产出结论，严禁调用 `teamup_edit_file` 或 `teamup_run_verify`。
    - **`file` / `controlled_op` 卡片**：当前远程 MCP 不提供非 `code` 工作区写入或结构化回读工具（调用 `teamup_edit_file` 会返回 403 `readonly_artifact_write_denied`，调用 `teamup_run_verify` 会返回 403 `verify_requires_code_worktree`）。仅当任务可完全按只读核验与摘要能力交付时直接提交；若必须写入产物文件或执行受控操作，必须调用 `teamup_release_card(dispatch_id, reason)` 主动释放卡片以便重新调度，严禁伪造已写入或已执行结果。
 
 3. **长步骤心跳续租**

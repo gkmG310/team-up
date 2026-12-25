@@ -16,7 +16,7 @@ from .base import (
     parse_jsonl_events,
     resolve_executable,
 )
-from .claude_code import ClaudeCodeAdapter
+from .codebuddy import CodeBuddyAdapter
 from .codex import CodexAdapter, codex_package_sort_key, discover_codex_exe
 from .custom import DeclarativeCliAdapter
 from .dsh import DshAdapter
@@ -39,8 +39,8 @@ __all__ = [
     "AntigravityAdapter",
     "BUILTIN_ADAPTER_CLASSES",
     "CORE_BUILTIN_ROLES",
-    "ClaudeCodeAdapter",
     "CliAdapter",
+    "CodeBuddyAdapter",
     "CodexAdapter",
     "DeclarativeCliAdapter",
     "DshAdapter",

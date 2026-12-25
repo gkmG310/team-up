@@ -203,13 +203,17 @@ class DesktopRustSourceTests(unittest.TestCase):
             "git",
             "codex",
             "agy",
-            "claude",
-            "kimi",
             "opencode",
+            "kimi",
+            "zcode",
+            "dsh",
+            "codebuddy",
+            "gemini",
             "gh",
             "#[cfg(test)]",
         ):
             self.assertIn(token, src, f"Expected '{token}' in doctor.rs")
+        self.assertNotIn('"claude"', src)
         self.assertNotIn(".output()", src)
 
     def test_lib_rs_async_commands_spawn_blocking_and_doctor_window(self) -> None:

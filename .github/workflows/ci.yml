@@ -71,13 +71,29 @@ jobs:
           import pathlib, subprocess, sys
           tests_dir = pathlib.Path('tests')
           patterns = [
+              'test_agy_dynamic_models.py',
+              'test_kimi_login_workbench_ui.py',
+              'test_readable_diff.py',
+              'test_u1_slice1.py',
+              'test_v063_errors_and_worktree.py',
+              'test_v063_frontend_errors.py',
+              'test_v071_env_clean_and_splits.py',
+              'test_v071_repo_hygiene.py',
+              'test_v071_sse_frontend_fixes.py',
+              'test_v072_skill_and_cli_versions.py',
+              'test_v073_plugin_and_ui.py',
+              'test_v083_codebuddy_adapter.py',
+              'test_v083_geminiweb_skill_docs.py',
+              'test_v084_lan_direct.py',
+              'test_v084_lan_ui.py',
+              'test_v084_mobile_pwa.py',
+              'test_v085_*.py',
               'test_v086_*.py',
               'test_v087_*.py',
               'test_v088_*.py',
               'test_v090_*.py',
               'test_v091_*.py',
               'test_v092_*.py',
-              'test_v084_mobile_pwa.py',
           ]
           files = []
           for pat in patterns:

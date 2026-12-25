@@ -3,7 +3,13 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import sys
 import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_SRC = str(REPO_ROOT / "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
 
 from teamupd import mcp_remote
 from teamupd.docker_verify import DEFAULT_DOCKER_VERIFY_CONCURRENCY
@@ -20,7 +26,6 @@ from teamupd.mcp_bridge import (
 from trisession.readable_diff import redact_secrets_only
 
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 SKILL_PATH = REPO_ROOT / "plugins" / "geminiweb-skill" / "SKILL.md"
 DOC_PATH = REPO_ROOT / "docs" / "GEMINI-WEB-MCP.md"
 
@@ -39,7 +44,7 @@ class TestGeminiWebSkillDocs(unittest.TestCase):
         doc_text = DOC_PATH.read_text(encoding="utf-8")
 
         remote_tools = tuple(mcp_remote.REMOTE_TOOL_NAMES)
-        self.assertEqual(len(remote_tools), 9)
+        self.assertEqual(len(remote_tools), 10)
         for tool_name in remote_tools:
             self.assertIn(tool_name, doc_text, f"{tool_name} missing from docs/GEMINI-WEB-MCP.md")
             self.assertIn(tool_name, skill_text, f"{tool_name} missing from plugins/geminiweb-skill/SKILL.md")

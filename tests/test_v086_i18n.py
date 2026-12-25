@@ -159,7 +159,7 @@ class TestV086I18nContracts(unittest.TestCase):
         for code in ("zh-CN", "en", "ja", "ko", "es", "de"):
             self.assertIn(f'"/locales/{code}.js"', self.sw)
         self.assertNotIn("teamup-static-shell-v084-r2", self.sw)
-        self.assertRegex(self.sw, r'const CACHE_NAME\s*=\s*"teamup-static-shell-v092-r1"')
+        self.assertRegex(self.sw, r'const CACHE_NAME\s*=\s*"teamup-static-shell-v09\d+-r\d+"')
 
     def test_i18n_js_source_safety_and_p0_p1_p2_structure(self) -> None:
         for forbidden in (

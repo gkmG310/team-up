@@ -36,7 +36,6 @@ CLI_MIN_VERSIONS: dict[str, str] = {
     "zcode": "0.1.0",
     "dsh": "0.1.0",
     "antigravity": "0.1.0",
-    "claude": "1.0.0",
     "codebuddy": "1.0.0",
     "gemini": "0.1.0",
 }
@@ -49,7 +48,6 @@ CLI_UPGRADE_HINTS: dict[str, str] = {
     "zcode": "从 Z-Code 官方发布页下载并覆盖安装最新版后重新运行 zcode --version",
     "dsh": "从 DeepSeek Harness 官方发布页下载并覆盖安装最新版后重新运行 dsh --version",
     "antigravity": "更新 Antigravity CLI（agy）到最新版后运行 agy --version 确认",
-    "claude": "npm install -g @anthropic-ai/claude-code@latest",
     "codebuddy": "npm install -g @tencent-ai/codebuddy-code@latest",
     "gemini": "npm install -g @google/gemini-cli@latest",
 }

@@ -44,7 +44,7 @@ python -B -m teamupd.mcp_remote serve --public-url https://<your-funnel-host>
    - 展开 **其他设置**：填入第 2 步输出的 **客户端 ID** 与 **客户端密钥**。
 3. 点击 **下一个**，在授权页面输入第 2 步输出的 **adminPin** 完成一次性绑定。
 
-## 配套 Tool（9 个，角色死锁为 `geminiweb`）
+## 配套 Tool（10 个，角色死锁为 `geminiweb`）
 
 | 分类 | 工具 | 说明 |
 | --- | --- | --- |
@@ -55,13 +55,14 @@ python -B -m teamupd.mcp_remote serve --public-url https://<your-funnel-host>
 | 卡片生命周期 | `teamup_release_card` | 无法完成时主动释放卡片 |
 | 沙箱工作区 | `teamup_list_files` | 列出当前租约工作区文件（跳过 `.git`、依赖目录、敏感密钥与符号链接） |
 | 沙箱工作区 | `teamup_read_file` | 按行范围读取文本文件（单次 ≤ 800 行 / 48 KiB） |
-| 沙箱工作区 | `teamup_edit_file` | **仅限 `code` 卡片**且位于 `card.paths` 内（`replace` / `write`；非 `code` 卡片调用返回 403 `readonly_artifact_write_denied`） |
+| 沙箱工作区 | `teamup_read_files_batch` | 批量只读读取 1..16 个工作区文本文件（整批内容预算 128 KiB，单条失败隔离，拒绝敏感文件与越界路径） |
+| 沙箱工作区 | `teamup_edit_file` | **仅限 `code` 卡片**且位于 `card.paths` 内（`replace` / `write`，支持可选 `expected_hash` 条件写与 `operation_id` 幂等；非 `code` 卡片调用返回 403 `readonly_artifact_write_denied`） |
 | 沙箱工作区 | `teamup_run_verify` | **仅限 `code` 卡片**运行卡片预设 `verifyCommands`（不接受任意命令；非 `code` 卡片调用返回 403 `verify_requires_code_worktree`） |
 
 ### 非 `code` 卡片能力边界
 
 - `teamup_edit_file` 与 `teamup_run_verify` **仅适用于 `code` 卡片**；在非 `code` 卡片上调用会分别返回 403 `readonly_artifact_write_denied` 与 403 `verify_requires_code_worktree`。
-- `consult` / `research` 卡片仅通过 `teamup_list_files`、`teamup_read_file` 只读核验，并经 `teamup_submit_card` 提交（无独立 `evidence` 参数，所有核验结论与依据写入 `summary`）。
+- `consult` / `research` 卡片仅通过 `teamup_list_files`、`teamup_read_file`、`teamup_read_files_batch` 只读核验，并经 `teamup_submit_card` 提交（无独立 `evidence` 参数，所有核验结论与依据写入 `summary`）。
 - `file` / `controlled_op` 卡片当前远程 MCP 不提供写入或结构化回读工具：仅在可按只读/摘要能力交付时提交，若需要写入文件产物或执行受控操作，应调用 `teamup_release_card` 主动释放卡片以便重新调度。
 
 ## 导入 `teamup-worker` Gemini Skill
@@ -73,7 +74,7 @@ python -B -m teamupd.mcp_remote serve --public-url https://<your-funnel-host>
 
 ## 10 路 24/7 全自动定时接单
 
-1. **工具免确认授权**：在 Gemini 关联应用设置（`https://gemini.google.com/customize/connectors`）中，将 `Teamup Remote Mcp` 下的全部 **9 个 MCP 工具**全部切换为 **「始终允许」**，避免定时后台执行时弹窗阻塞。
+1. **工具免确认授权**：在 Gemini 关联应用设置（`https://gemini.google.com/customize/connectors`）中，将 `Teamup Remote Mcp` 下的全部 **10 个 MCP 工具**全部切换为 **「始终允许」**，避免定时后台执行时弹窗阻塞。
 2. **开启活动记录**：确认 Gemini 账号已开启「活动记录」，使「已安排」定时任务可在后台持续运行。
 3. **配置 10 路错峰定时任务**：在 Gemini「已安排」中创建 10 条「每小时重复一次」的定时任务（命名为 `Teamup-Worker-01` 至 `Teamup-Worker-10`），按 6 分钟间隔均匀错开触发，等价于约每 6 分钟自动巡检一次且无单秒退：
 

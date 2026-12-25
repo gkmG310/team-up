@@ -141,7 +141,7 @@ class TestV091UiPolishStatic(unittest.TestCase):
             self.assertNotIn(b"\r", raw, f"{name} must be pure LF")
 
     def test_sw_cache_name_bumped(self) -> None:
-        self.assertIn('const CACHE_NAME = "teamup-static-shell-v092-r1";', self.sw)
+        self.assertRegex(self.sw, r'const CACHE_NAME = "teamup-static-shell-v09\d+-r\d+";')
         self.assertIn('"/locales/ja.js"', self.sw)
 
     def test_en_translation_coverage_no_cjk_leftover(self) -> None:

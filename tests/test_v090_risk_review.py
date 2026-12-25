@@ -20,7 +20,6 @@ class TestRoleModelFamilies(unittest.TestCase):
             "antigravity": "google",
             "gemini": "google",
             "geminiweb": "google",
-            "claude": "anthropic",
             "kimicode": "moonshot",
             "kimiwork": "moonshot",
             "dsh": "multi",
@@ -32,6 +31,7 @@ class TestRoleModelFamilies(unittest.TestCase):
             self.assertEqual(ROLE_MODEL_FAMILIES[role], family)
             self.assertEqual(role_model_family(role), family)
             self.assertEqual(role_model_family(f" {role.upper()} "), family)
+        self.assertNotIn("claude", ROLE_MODEL_FAMILIES)
 
     def test_unknown_role_fallback(self) -> None:
         self.assertEqual(role_model_family("CustomBot"), "unknown:custombot")
@@ -143,13 +143,13 @@ class TestSelectHeterogeneousReviewers(unittest.TestCase):
     def test_prefers_heterogeneous_families(self) -> None:
         res = select_heterogeneous_reviewers(
             author_roles=["antigravity"],
-            candidate_roles=["geminiweb", "claude", "codex"],
+            candidate_roles=["geminiweb", "kimicode", "codex"],
             max_reviewers=2,
         )
         self.assertTrue(res["heterogeneous"])
-        self.assertEqual(res["selected"], ["codex", "claude"])
+        self.assertEqual(res["selected"], ["codex", "kimicode"])
         self.assertEqual(res["authorFamilies"], ["google"])
-        self.assertEqual(res["reviewerFamilies"], ["openai", "anthropic"])
+        self.assertEqual(res["reviewerFamilies"], ["openai", "moonshot"])
         self.assertEqual(res["fallbackReason"], "")
 
     def test_same_family_fallback_is_honest(self) -> None:
@@ -175,13 +175,13 @@ class TestSelectHeterogeneousReviewers(unittest.TestCase):
     def test_respects_distinct_family_diversity(self) -> None:
         res = select_heterogeneous_reviewers(
             author_roles=["codex"],
-            candidate_roles=["geminiweb", "antigravity", "claude"],
-            preferred_order=("antigravity", "geminiweb", "claude"),
+            candidate_roles=["geminiweb", "antigravity", "kimicode"],
+            preferred_order=("antigravity", "geminiweb", "kimicode"),
             max_reviewers=2,
         )
         self.assertTrue(res["heterogeneous"])
-        self.assertEqual(res["selected"], ["antigravity", "claude"])
-        self.assertEqual(res["reviewerFamilies"], ["google", "anthropic"])
+        self.assertEqual(res["selected"], ["antigravity", "kimicode"])
+        self.assertEqual(res["reviewerFamilies"], ["google", "moonshot"])
 
 
 class TestEvaluateAutoReworkPolicy(unittest.TestCase):

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -509,6 +510,9 @@ class TestServerEventContextEnrichment(unittest.TestCase):
             app.sound_notifier = None
             app.feishu_bot = _FakeFeishu()
             app.terminal_notifier = None
+            app._telemetry_summary_cache_lock = threading.Lock()
+            app._telemetry_summary_cache = {}
+            app._telemetry_summary_cache_gen = 0
 
             original = {
                 "kind": "ready_to_accept",
@@ -554,6 +558,9 @@ class TestServerEventRoutingAndEligibility(unittest.TestCase):
         app.sound_notifier = None
         app.feishu_bot = feishu
         app.terminal_notifier = term
+        app._telemetry_summary_cache_lock = threading.Lock()
+        app._telemetry_summary_cache = {}
+        app._telemetry_summary_cache_gen = 0
         return app
 
     def test_terminal_notifier_called_with_original_ev_and_isolated_from_errors(self) -> None:

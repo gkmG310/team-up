@@ -1002,19 +1002,36 @@ print(f'POSIX_IMPORT_SWEEP_OK count={len(mods)}')
                 for idx, blk in enumerate(py_blocks):
                     compile(blk, f"{sname}:PYEOF#{idx}", "exec")
 
-            # Locate bash reliably (including Windows Git Bash standard install paths) — NEVER skip silently!
-            bash_exe = shutil.which("bash")
-            if not bash_exe and os.name == "nt":
+            # Locate bash reliably (on Windows, prefer Git Bash over a broken System32 WSL stub) — NEVER skip silently!
+            bash_candidates: list[str] = []
+            if os.name == "nt":
                 for cand in (
                     r"C:\Program Files\Git\bin\bash.exe",
                     r"C:\Program Files\Git\usr\bin\bash.exe",
                     r"C:\Program Files (x86)\Git\bin\bash.exe",
                 ):
                     if Path(cand).is_file():
+                        bash_candidates.append(cand)
+            which_bash = shutil.which("bash")
+            if which_bash and which_bash not in bash_candidates:
+                bash_candidates.append(which_bash)
+            bash_exe: str | None = None
+            for cand in bash_candidates:
+                try:
+                    probe = subprocess.run(
+                        [cand, "-c", "true"],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    if probe.returncode == 0:
                         bash_exe = cand
                         break
+                except OSError:
+                    continue
             if not bash_exe:
-                self.skipTest("bash executable not found on PATH or standard Git Bash paths")
+                self.skipTest("working bash executable not found on PATH or standard Git Bash paths")
 
             for name in ("start_teamupd.sh", "stop_teamupd.sh"):
                 syn = subprocess.run(
