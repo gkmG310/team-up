@@ -921,6 +921,167 @@
     "旧": "Old",
     "新": "New",
     "变更": "Change",
+    "统计范围：仅包含 Worker 执行派发（不含主控讨论、只读顾问与独立复核调用）": "Scope: Worker execution dispatches only (excludes lead discussions, read-only advisors, and independent review calls)",
+    "无可计算输入": "No computable input",
+    "会话汇总，调用覆盖未知": "Session summary, call coverage unknown",
+    "暂无样本 / 0%": "No samples yet / 0%",
+    "暂无样本 / 暂无样本": "No samples yet / No samples yet",
+    "创建任务": "Tasks Created",
+    "派发卡片": "Cards Dispatched",
+    "验证通过": "Verification Passed",
+    "验收合入": "Accepted & Merged",
+    "未设置": "Not set",
+    "待读取": "Loading",
+    "已实测": "Measured",
+    "验证门禁拦截交回": "Verification gate blocked handback",
+    "订阅额度或速率受限（429）": "Subscription quota or rate limited (429)",
+    "宿主认证或凭据失效": "Host authentication or credentials expired",
+    "安全门禁或预算上限拦截": "Blocked by safety guard or budget cap",
+    "主控或执行端超时/静默": "Lead or worker timed out / stalled",
+    "守护进程重启中断执行（非宿主故障）": "Daemon restart interrupted execution (non-host fault)",
+    "执行端早崩或退出码非零": "Worker crashed early or exited non-zero",
+    "超时/静默兜底验收被触发": "Timeout/stall salvage verification triggered",
+    "失败单阻断协作流转": "Failed runs blocked collaboration flow",
+    "存在主动取消任务（无失败终态）": "Manually cancelled tasks present (no terminal failures)",
+    "讨论后未转化为正式派工": "Discussions rarely converted into formal dispatches",
+    "提示词前缀抖动影响缓存命中": "Prompt prefix churn degraded cache hits",
+    "把失败检查项写入返工上下文，并要求执行端交回前运行同一组验证命令。": "Include failed checks in the rework context and require the worker to run the same verification commands before handback.",
+    "先运行 status 核对各订阅池余量，切池分流，并避免高倍率 -fast 模型。": "Run status to check pool balances, route traffic to another pool, and avoid high-multiplier -fast models.",
+    "重新登录对应宿主或刷新 API Key，恢复认证后再派发任务。": "Re-authenticate the affected host or refresh its API key before dispatching new tasks.",
+    "prompt_budget_exceeded：精简规格；readback_required_before_retry：先回读确认；orphan_process_drain_unverified：核实旧进程排空后再重试。": "prompt_budget_exceeded: trim spec; readback_required_before_retry: read back first; orphan_process_drain_unverified: verify old processes drained before retrying.",
+    "多种超时并存：优先拆分卡片或调大 timeoutSeconds，同时排查宿主静默与主控响应链路。": "Mixed timeouts: split cards or raise timeoutSeconds first, while investigating host stalls and lead response latency.",
+    "主控超时为主：检查主控宿主负载与响应链路，必要时缩短单次讨论范围。": "Mostly lead timeouts: check the lead host load and response path, and narrow each discussion turn if needed.",
+    "执行超时为主：拆分卡片缩小执行范围，或调大 timeoutSeconds 后重试。": "Mostly execution timeouts: split cards to narrow scope, or raise timeoutSeconds and retry.",
+    "静默假死为主：检查宿主进程与看门狗，排查长时间零进展原因。": "Mostly silent stalls: inspect host processes and watchdog logs to diagnose prolonged zero progress.",
+    "检查宿主负载与执行链路，按具体 reasonCode 分流处理超时。": "Inspect host load and execution paths, and handle timeouts according to each specific reasonCode.",
+    "确认通过桌面图标或 teamup.cmd 按需拉起独立常驻的 teamupd，避免任务执行中手动重启后台服务。": "Launch standalone teamupd via the desktop shortcut or teamup.cmd, and avoid restarting the daemon mid-task.",
+    "优先检查 CLI 启动、沙箱和会话恢复链路；按退出码与 reasonCode 分流，避免盲目重试。": "Inspect CLI launch, sandbox, and session-resume paths first; triage by exit code and reasonCode instead of blind retries.",
+    "保留兜底验证，同时排查正常完成信号缺失原因，避免把兜底通过当作宿主稳定。": "Keep salvage verification enabled, but investigate missing completion signals instead of treating salvage passes as host stability.",
+    "先处理不可重试原因与上游依赖失败，再决定是否单卡重试。": "Resolve non-retryable errors and upstream dependency failures first before retrying individual cards.",
+    "仅包含主动中止记录，未发现失败终态任务；确认是否需重新派发即可。": "Contains only manual cancellations with no terminal failures; confirm whether re-dispatch is needed.",
+    "减少重复澄清，让主控更早给出可直接派发的结构化草案。": "Cut repetitive clarification loops so the lead produces a dispatch-ready structured draft sooner.",
+    "固定静态指令与任务约束前部，只把新轮次和动态摘要追加到尾部。": "Keep static instructions and task constraints at the front; append only new turns and dynamic summaries at the end.",
+    "额度/限流受限": "Quota / rate limited",
+    "认证或凭据失效": "Auth or credentials expired",
+    "提示预算超限": "Prompt budget exceeded",
+    "重试前需回读确认": "Readback required before retry",
+    "旧进程排空未核实": "Old process drain unverified",
+    "执行超时": "Execution timed out",
+    "验证超时": "Verification timed out",
+    "主控超时": "Lead timed out",
+    "静默假死": "Silent stall",
+    "零进展静默假死": "Zero-progress stall",
+    "验证门禁失败": "Verification gate failed",
+    "验证配置无效": "Invalid verification config",
+    "宿主启动失败": "Host launch failed",
+    "沙箱启动失败": "Sandbox launch failed",
+    "输出解析失败": "Output parse failed",
+    "输出超过上限": "Output limit exceeded",
+    "改动超出批准写域": "Changes exceeded write scope",
+    "未产生有效代码改动": "No valid code changes produced",
+    "模型或推理档位无效": "Invalid model or effort override",
+    "宿主拒绝执行工具命令": "Host denied tool command",
+    "执行租约已过期": "Execution lease expired",
+    "只读依赖挂载目录异常": "Read-only mount tampered",
+    "工作树创建失败": "Worktree creation failed",
+    "合入主仓冲突": "Main-repo merge conflict",
+    "上游依赖卡未通过": "Upstream dependency card failed",
+    "CLI 异常退出": "CLI exited abnormally",
+    "模型或档位校验未通过": "Model or effort check failed",
+    "改动超出独占写域（含未忽略的临时/缓存文件）": "Changes exceeded exclusive write scope (incl. untracked temp/cache files)",
+    "单次执行超时（建议拆分任务或调大超时）": "Single run timed out (split task or increase timeout)",
+    "执行长时间无活动": "No execution activity for a long time",
+    "360s 零文件进展早退": "Early exit after 360s with zero file progress",
+    "未产生有效工作树改动": "No valid worktree changes produced",
+    "无头 CLI 执行异常退出": "Headless CLI exited abnormally",
+    "无头 CLI 启动失败": "Headless CLI launch failed",
+    "订阅额度或速率受限 (429)（建议切换其他额度池）": "Subscription quota or rate limited (429) (switch quota pool)",
+    "宿主沙箱启动失败": "Host sandbox launch failed",
+    "强制输入超出提示词预算": "Required input exceeded prompt budget",
+    "受控操作重试前需先回读确认": "Readback required before retrying controlled op",
+    "旧进程排空未核实，已暂停续派": "Old process drain unverified; dispatch paused",
+    "验证钩子执行失败": "Verify hook execution failed",
+    "验证钩子执行超时": "Verify hook timed out",
+    "验证钩子配置无效": "Invalid verify hook config",
+    "本次执行待核验": "Execution pending verification",
+    "CC-Switch 历史样本": "CC-Switch historical sample",
+    "CC-Switch 近期本机样本": "CC-Switch recent local sample",
+    "Cockpit 历史样本": "Cockpit historical sample",
+    "即将重置": "Resetting soon",
+    "偏紧": "Tight",
+    "已耗尽": "Exhausted",
+    "ChatGPT Pro · 官方订阅": "ChatGPT Pro · Official Subscription",
+    "DSH 本机用量": "DSH local usage",
+    "DeepSeek · 官方账号": "DeepSeek · Official Account",
+    "DeepSeek API · 余额": "DeepSeek API · Balance",
+    "Z-Code · 授权连接": "Z-Code · Authorized Connection",
+    "当前配置": "Current profile",
+    "每日额度": "Daily quota",
+    "窗口额度": "Window quota",
+    "Gemini Argon 每周": "Gemini Argon weekly",
+    "充值": "Top-up",
+    "赠送": "Bonus",
+    "余额": "Balance",
+    "安全拦截（非白名单或跨域重定向）": "Blocked by security guard (non-allowlisted or cross-origin redirect)",
+    "请求超时": "Request timed out",
+    "登录已过期，请重登": "Session expired — sign in again",
+    "请求过于频繁": "Too many requests",
+    "配额查询失败": "Quota query failed",
+    "网络不可达": "Network unreachable",
+    "配额查询异常": "Quota query error",
+    "响应超过大小限制": "Response exceeded size limit",
+    "暂无消费样本": "No usage samples yet",
+    "响应格式异常": "Invalid response format",
+    "未登记额度查询凭据": "No quota query credentials registered",
+    "凭据待 Codex CLI 续期": "Credentials awaiting Codex CLI renewal",
+    "暂无可验证的余额数据": "No verifiable balance data yet",
+    "当前凭据无法读取 OpenCode Go 额度": "Current credentials cannot read OpenCode Go quota",
+    "暂无额度样本": "No quota samples yet",
+    "官方未开放查询": "No public official query API",
+    "Kimi 凭据正在更新": "Updating Kimi credentials",
+    "凭据待 Kimi CLI 续期": "Credentials awaiting Kimi CLI renewal",
+    "尚未登录": "Not signed in",
+    "暂无本机额度样本": "No local quota samples yet",
+    "尚未连接授权": "Authorization not connected",
+    "运行自检：待自检": "Self-check: Pending self-check",
+    "未找到 CLI 程序": "CLI binary not found",
+    "CLI SHA-256 校验未通过": "CLI SHA-256 check failed",
+    "CLI 伴随文件 SHA-256 校验未通过": "CLI companion file SHA-256 check failed",
+    "CLI 安装路径校验未通过": "CLI install path untrusted",
+    "无法读取 CLI 以完成校验": "Cannot read CLI for verification",
+    "CLI 校验暂不可用": "CLI verification unavailable",
+    "CLI 官方签名校验未通过": "CLI official signature check failed",
+    "官方签名校验未通过": "Official signature check failed",
+    "CLI 缺少 Team up 所需参数": "CLI missing required Team Up flags",
+    "缺少 Team up 所需参数": "Missing required Team Up flags",
+    "CLI 伴随文件已变化，待确认信任": "CLI companion file changed — trust approval needed",
+    "宿主沙箱预检未通过（已自动摘除）": "Host sandbox precheck failed (auto-removed)",
+    "TeamUpSigner 状态待核验": "TeamUpSigner status pending verification",
+    "未检测到 coordinator-client.json": "coordinator-client.json not detected",
+    "本机 CLI 校验通过 · 无头+终验就绪": "Local CLI verified · Headless + final review ready",
+    "终验配置在位 · 无头 CLI 探活未就绪": "Final-review config present · Headless CLI probe not ready",
+    "桌面端已部署（人工协作交互）": "Desktop app deployed (interactive collaboration)",
+    "未检测到 Kimi Work 桌面配置": "Kimi Work desktop config not detected",
+    "本机 CLI 校验通过（按需无头待命）": "Local CLI verified (on-demand headless standby)",
+    "隔离凭据待验证或需处理": "Isolated credentials pending verification or action",
+    "状态未知": "Status unknown",
+    "CLI · 待核验": "CLI · Pending check",
+    "待确认信任": "Trust approval needed",
+    "未通过核验": "Verification failed",
+    "快照通道离线（服务待核验）": "Snapshot channel offline (services unverified)",
+    "已写入隔离配置，等待完成连通性验证": "Isolated config saved; awaiting connectivity check",
+    "检测到桌面已有配置，可一键单条导入到隔离目录": "Desktop config detected — import into isolated directory in one click",
+    "尚未接入，点击配置完成本地连通校验": "Not connected yet — click Configure to run local connectivity check",
+    "密钥仅在本地原生窗口使用，不经工作台传输": "Keys stay in the local native window and never pass through the workbench",
+    "正在打开…": "Opening…",
+    "CLI 版本过旧": "Outdated CLI version",
+    "当前未接入协调器": "Not wired to coordinator",
+    "未接线": "Not wired",
+    "未启用": "Disabled",
+    "受保护登记": "Protected registration",
+    "规则汇总": "Rule-based summary",
+    "未接入生产": "Not wired to production",
+    "重载中…": "Reloading…",
   };
 
   var ZH_EN_PHRASES = {
@@ -1021,6 +1182,64 @@
     "cc-switch 实时 · 今日 {today} · 累计 {total}": "cc-switch live · Today {today} · Total {total}",
     "今日 {today}": "Today {today}",
     "累计 {total}": "Total {total}",
+    "可观测输入命中 {pct}% · 覆盖 {covered}/{total} · 漏报派发 {unreported} 笔 · 汇总口径冲突 {conflicts} 处": "Observable input hit {pct}% · Coverage {covered}/{total} · {unreported} unreported dispatches · {conflicts} summary conflicts",
+    "可观测输入命中 {pct}% · 覆盖 {covered}/{total} · 漏报派发 {unreported} 笔": "Observable input hit {pct}% · Coverage {covered}/{total} · {unreported} unreported dispatches",
+    "可观测输入命中 {pct}% · 覆盖 {covered}/{total} · 汇总口径冲突 {conflicts} 处": "Observable input hit {pct}% · Coverage {covered}/{total} · {conflicts} summary conflicts",
+    "可观测输入命中 {pct}% · 覆盖 {covered}/{total}": "Observable input hit {pct}% · Coverage {covered}/{total}",
+    "可观测输入命中 {pct}%": "Observable input hit {pct}%",
+    "未知 · 覆盖 0/{total} · 漏报派发 {unreported} 笔": "Unknown · Coverage 0/{total} · {unreported} unreported dispatches",
+    "未知 · 覆盖 0/{total}": "Unknown · Coverage 0/{total}",
+    "漏报派发 {count} 笔": "{count} unreported dispatches",
+    "汇总口径冲突 {count} 处": "{count} summary conflicts",
+    "未知 {count} 次": "{count} unknown",
+    "未知 {count}": "Unknown {count}",
+    "暂无样本 / {val}": "No samples yet / {val}",
+    "{val} / 暂无样本": "{val} / No samples yet",
+    "{count} ({pct}%) · {raw} 单": "{count} ({pct}%) · {raw} runs",
+    "{count} ({pct}%) · {raw} 次派发": "{count} ({pct}%) · {raw} dispatches",
+    "{count} ({pct}%) · {raw} 张绿卡": "{count} ({pct}%) · {raw} passed cards",
+    "拦截 {failed} / {total} 次（通过率 {pct}%）": "Blocked {failed} / {total} ({pct}% pass rate)",
+    "额度/限流受限 {count} 次（{roles}）": "Quota/rate limited {count} times ({roles})",
+    "认证/凭据失效 {count} 次（{roles}）": "Auth/credential failures {count} times ({roles})",
+    "安全门禁/预算拦截 {count} 次（{detail}）": "Guard/budget blocked {count} times ({detail})",
+    "超时/静默 {total} 次（执行超时 {exec} · 静默假死 {stall} · 主控 {lead}）": "Timeouts/stalls {total} (exec {exec} · stall {stall} · lead {lead})",
+    "重启中断 {count} 次（已从各端故障率中剔除）": "Restart interruptions {count} (excluded from host failure rates)",
+    "异常退出 {count} 次": "{count} abnormal exits",
+    "兜底验收通过 {count} 次": "Salvage verification passed {count} times",
+    "失败卡 {failedCards} · 失败整单 {failedRuns}（另取消卡 {cancelCards} · 取消整单 {cancelRuns}）": "Failed cards {failedCards} · Failed runs {failedRuns} (also cancelled: {cancelCards} cards · {cancelRuns} runs)",
+    "失败卡 {failedCards} · 失败整单 {failedRuns}": "Failed cards {failedCards} · Failed runs {failedRuns}",
+    "取消卡 {cancelCards} · 取消整单 {cancelRuns}": "Cancelled cards {cancelCards} · Cancelled runs {cancelRuns}",
+    "可派发会话 {converted}/{total}（{pct}%）": "Actionable sessions {converted}/{total} ({pct}%)",
+    "前缀稳定率 {pct}%（{checks} 次检查）": "Prefix stability {pct}% ({checks} checks)",
+    "{role} 端失败/阻断率偏高": "High failure/block rate on {role}",
+    "{bad}/{total}（主因：{reason}）": "{bad}/{total} (Top reason: {reason})",
+    "检查 {role} 宿主登录、配额与写域授权，恢复前将新卡片分流到健康端。": "Check {role} login, quota, and write-scope permissions; route new cards to healthy agents until recovered.",
+    "总 {total} · 阻断 {blocked} · 超时 {timeout} · 复用 {reused}": "Total {total} · Blocked {blocked} · Timeouts {timeout} · Reused {reused}",
+    "总 {count}": "Total {count}",
+    "阻断 {count}": "Blocked {count}",
+    "超时 {count}": "Timeouts {count}",
+    "静默 {count}": "Stalls {count}",
+    "复用 {count}": "Reused {count}",
+    "额度受限 {count}": "Quota limited {count}",
+    "主因 {reason}": "Top reason {reason}",
+    "{pct}% · 即将重置": "{pct}% · Resetting soon",
+    "{pct}% · 正常": "{pct}% · Normal",
+    "{pct}% · 偏紧": "{pct}% · Tight",
+    "{pct}% · 已耗尽": "{pct}% · Exhausted",
+    "{pct}% · 充足": "{pct}% · Ample",
+    "{days} 天 {hours} 小时后重置": "resets in {days}d {hours}h",
+    "{hours} 小时 {minutes} 分钟后重置": "resets in {hours}h {minutes}m",
+    "{hours} 小时后重置": "resets in {hours}h",
+    "{minutes} 分钟后重置": "resets in {minutes}m",
+    "按当前模型匹配：{detail}": "Matched for current model: {detail}",
+    "TeamUpSigner 服务状态为 {state}": "TeamUpSigner service state is {state}",
+    "未检测到 {host} 部署配置": "{host} deployment config not detected",
+    "{host} 配置在位 · 无头 CLI 探活未就绪": "{host} config present · Headless CLI probe not ready",
+    "Z-Code 凭据已验证（{model}） · 无头 CLI 探活未就绪": "Z-Code credentials verified ({model}) · Headless CLI probe not ready",
+    "Z-Code 凭据已验证 · 无头 CLI 探活未就绪": "Z-Code credentials verified · Headless CLI probe not ready",
+    "本机 CLI 校验通过 · 隔离凭据已就绪（{model}）": "Local CLI verified · Isolated credentials ready ({model})",
+    "本机 CLI 校验通过 · 隔离凭据已就绪": "Local CLI verified · Isolated credentials ready",
+    "建议：{action}": "Recommended: {action}",
   };
 
   var ZH_EN_RULES = [
@@ -1246,6 +1465,17 @@
     ["^覆盖 (\\d+)/(\\d+) · 冲突 (\\d+)$", "Coverage $1/$2 · $3 conflicts"],
     ["^读 ([^/]+) / 入 ([^·]+) · 转发 ([^ ]+) B(.*)$", "Read $1 / In $2 · Fwd $3 B$4"],
     ["^未知（(.+)） · 转发 ([^ ]+) B(.*)$", "Unknown ($1) · Fwd $2 B$3"],
+    ["^可观测输入命中 (\\d+)% · 覆盖 (\\d+)/(\\d+) · 漏报派发 (\\d+) 笔 · 汇总口径冲突 (\\d+) 处$", "Observable input hit $1% · Coverage $2/$3 · $4 unreported dispatches · $5 summary conflicts"],
+    ["^可观测输入命中 (\\d+)% · 覆盖 (\\d+)/(\\d+) · 漏报派发 (\\d+) 笔$", "Observable input hit $1% · Coverage $2/$3 · $4 unreported dispatches"],
+    ["^可观测输入命中 (\\d+)% · 覆盖 (\\d+)/(\\d+) · 汇总口径冲突 (\\d+) 处$", "Observable input hit $1% · Coverage $2/$3 · $4 summary conflicts"],
+    ["^可观测输入命中 (\\d+)% · 覆盖 (\\d+)/(\\d+)$", "Observable input hit $1% · Coverage $2/$3"],
+    ["^([0-9.]+)% · 即将重置$", "$1% · Resetting soon"],
+    ["^([0-9.]+)% · (\\d+) 小时后重置$", "$1% · resets in $2h"],
+    ["^([0-9.]+)% · (\\d+) 分钟后重置$", "$1% · resets in $2m"],
+    ["^(.+?) \\(([a-z][a-z0-9_]+)\\)$", "$1 ($2)"],
+    ["^(.+?)（([a-z][a-z0-9_]+)）$", "$1 ($2)"],
+    ["^(Gemini 5 小时|Gemini 每周|Claude/GPT 5 小时|Claude/GPT 每周|Gemini Argon 每周|5 小时额度|每日额度|每周额度|每月额度|窗口额度) ([0-9.]+)%$", "$1 $2%"],
+    ["^单次执行超时（达到 (.+) 上限，建议拆卡或调大超时）$", "Single run timed out (hit $1 limit; split card or raise timeout)"],
   ];
   var COMPILED_RULES = ZH_EN_RULES.map(function (pair) {
     return [new RegExp(pair[0]), pair[1]];
@@ -1404,37 +1634,60 @@
     "Neue Aufgabe": true, "Standardprojekt": true
   };
 
-  function applyPhraseTemplate(template, names, match) {
+  function translateCapturedValue(val, sourceCore, localeCode, depth) {
+    if (depth >= 5 || !val || val === sourceCore || val.length >= sourceCore.length || !hasCJK(val)) return val;
+    return translateCoreFor(val, localeCode, depth + 1);
+  }
+
+  function applyPhraseTemplate(template, names, match, localeCode, depth, sourceCore) {
     var map = {};
     for (var i = 0; i < names.length; i += 1) {
-      map[names[i]] = match[i + 1];
+      map[names[i]] = translateCapturedValue(match[i + 1], sourceCore, localeCode, depth);
     }
     return String(template).replace(/\{([A-Za-z0-9_]+)\}/g, function (whole, name) {
       return Object.prototype.hasOwnProperty.call(map, name) ? map[name] : whole;
     });
   }
 
-  function matchRecord(rec, core) {
+  function applyRuleReplacement(core, regex, replacement, localeCode, depth) {
+    return core.replace(regex, function () {
+      var args = arguments;
+      var matchCount = args.length - 3;
+      return String(replacement).replace(/\$([$&]|\d\d?)/g, function (tok, ref) {
+        if (ref === "$") return "$";
+        if (ref === "&") return args[0];
+        var idx = parseInt(ref, 10);
+        if (!idx || idx > matchCount) return tok;
+        var val = args[idx] == null ? "" : String(args[idx]);
+        return translateCapturedValue(val, core, localeCode, depth);
+      });
+    });
+  }
+
+  function matchRecord(rec, core, localeCode, depth) {
     if (!rec) return null;
     if (Object.prototype.hasOwnProperty.call(rec.keys, core)) return rec.keys[core];
     var i;
     var phraseList = rec.phraseList || [];
     for (i = 0; i < phraseList.length; i += 1) {
       var pm = phraseList[i].regex.exec(core);
-      if (pm) return applyPhraseTemplate(phraseList[i].template, phraseList[i].names, pm);
+      if (pm) return applyPhraseTemplate(phraseList[i].template, phraseList[i].names, pm, localeCode, depth, core);
     }
     var ruleList = rec.ruleList || [];
     for (i = 0; i < ruleList.length; i += 1) {
-      if (ruleList[i].regex.test(core)) return core.replace(ruleList[i].regex, ruleList[i].replacement);
+      if (ruleList[i].regex.test(core)) {
+        return applyRuleReplacement(core, ruleList[i].regex, ruleList[i].replacement, localeCode, depth);
+      }
     }
     return null;
   }
 
-  function lookupEnglish(core) {
+  function lookupEnglish(core, depth) {
+    var d = depth || 0;
     if (Object.prototype.hasOwnProperty.call(ZH_TO_EN, core)) return ZH_TO_EN[core];
     for (var i = 0; i < COMPILED_RULES.length; i += 1) {
       var pair = COMPILED_RULES[i];
-      if (pair[0].test(core)) return core.replace(pair[0], pair[1]);
+      if (pair[0].test(core)) return applyRuleReplacement(core, pair[0], pair[1], "en", d);
     }
     if (/^成员分工[:：]/.test(core)) {
       return core
@@ -1453,18 +1706,58 @@
     return null;
   }
 
-  function translateCoreFor(core, localeCode) {
-    if (localeCode === "zh-CN" || !core) return core;
-    var rec = locales[localeCode];
-    if (rec) {
-      var hit = matchRecord(rec, core);
-      if (hit !== null && hit !== undefined) return hit;
+  function translateBySegments(core, sep, localeCode, depth, allowFallbackEn) {
+    if (depth >= 5 || core.indexOf(sep) === -1) return null;
+    var parts = core.split(sep);
+    if (parts.length < 2) return null;
+    var changed = false;
+    var out = [];
+    for (var i = 0; i < parts.length; i += 1) {
+      var part = parts[i];
+      if (!hasCJK(part)) {
+        out.push(part);
+        continue;
+      }
+      var sub = allowFallbackEn
+        ? translateCoreFor(part, localeCode, depth + 1)
+        : translateOwnLocale(part, localeCode, depth + 1);
+      if (sub === null || sub === undefined || sub === part) return null;
+      changed = true;
+      out.push(sub);
     }
+    return changed ? out.join(sep) : null;
+  }
+
+  function translateOwnLocale(core, localeCode, depth) {
+    var rec = locales[localeCode];
+    if (!rec) return null;
+    var hit = matchRecord(rec, core, localeCode, depth);
+    if (hit !== null && hit !== undefined) return hit;
+    if (depth < 5) {
+      var dotHit = translateBySegments(core, " · ", localeCode, depth, false);
+      if (dotHit !== null) return dotHit;
+      var slashHit = translateBySegments(core, " / ", localeCode, depth, false);
+      if (slashHit !== null) return slashHit;
+    }
+    return null;
+  }
+
+  function translateCoreFor(core, localeCode, depth) {
+    if (localeCode === "zh-CN" || !core) return core;
+    var d = depth || 0;
+    var ownHit = translateOwnLocale(core, localeCode, d);
+    if (ownHit !== null && ownHit !== undefined) return ownHit;
     if (localeCode !== "en" && locales.en) {
-      var enHit = matchRecord(locales.en, core);
+      var enHit = matchRecord(locales.en, core, "en", d);
       if (enHit !== null && enHit !== undefined) return enHit;
     }
-    var eng = lookupEnglish(core);
+    if (d < 5) {
+      var fallbackDot = translateBySegments(core, " · ", localeCode, d, true);
+      if (fallbackDot !== null) return fallbackDot;
+      var fallbackSlash = translateBySegments(core, " / ", localeCode, d, true);
+      if (fallbackSlash !== null) return fallbackSlash;
+    }
+    var eng = lookupEnglish(core, d);
     if (eng !== null && eng !== undefined) return eng;
     return core;
   }
@@ -2117,8 +2410,29 @@
     }
     if (started && norm === currentLocale && typeof document !== "undefined" && document.body) {
       applyDom(document);
+      dispatchLocaleChanged(currentLocale);
     }
     return true;
+  }
+
+  function dispatchLocaleChanged(locale) {
+    if (typeof window.dispatchEvent !== "function") return;
+    if (typeof Event === "function") {
+      try {
+        window.dispatchEvent(new Event("resize"));
+      } catch (err) {}
+    }
+    if (typeof CustomEvent === "function") {
+      try {
+        window.dispatchEvent(new CustomEvent("teamup:locale-changed", { detail: { locale: locale } }));
+      } catch (err) {}
+    } else if (typeof Event === "function") {
+      try {
+        var ev = new Event("teamup:locale-changed");
+        ev.detail = { locale: locale };
+        window.dispatchEvent(ev);
+      } catch (err) {}
+    }
   }
 
   function getLocale() {
@@ -2132,11 +2446,7 @@
     writeStorage(STORAGE_KEY, currentLocale);
     if (typeof document !== "undefined") applyDom(document);
     ensureLocale(currentLocale);
-    if (typeof window.dispatchEvent === "function" && typeof Event === "function") {
-      try {
-        window.dispatchEvent(new Event("resize"));
-      } catch (err) {}
-    }
+    dispatchLocaleChanged(currentLocale);
   }
 
   function start() {

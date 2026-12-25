@@ -181,6 +181,10 @@ class QuotaAndModelBridge:
         self._models_cache: dict[str, Any] | None = None
         self._models_ts: float = 0.0
         self._models_ttl: float = 120.0
+        self._models_refreshing: bool = False
+        self._models_refresh_event: threading.Event | None = None
+        self._models_req_seq: int = 0
+        self._models_published_seq: int = 0
         self._cache_gen: int = 0
 
     def _get_registry(self) -> AdapterRegistry:
@@ -360,28 +364,108 @@ class QuotaAndModelBridge:
             "availableModels": avail,
         }
 
-    def get_models(self, *, force_refresh: bool = False, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _probe_models_and_store(self, expected_gen: int, req_seq: int) -> dict[str, Any]:
+        ttl = 120.0
+        try:
+            probed = self._provider.probe_models()
+            roles_map = probed.get("roles") if isinstance(probed, dict) else {}
+            base = {"ok": True, "roles": dict(roles_map) if isinstance(roles_map, dict) else {}}
+        except Exception:
+            base = {"ok": True, "roles": {}}
+            ttl = 10.0
+        with self._lock:
+            if self._cache_gen == expected_gen and req_seq >= self._models_published_seq:
+                self._models_published_seq = req_seq
+                self._models_cache = dict(base)
+                self._models_ts = time.monotonic()
+                self._models_ttl = ttl
+            elif self._models_cache is not None:
+                return dict(self._models_cache)
+        return base
+
+    def _ensure_models_refresh_async(self) -> threading.Event:
+        with self._lock:
+            if self._models_refreshing and self._models_refresh_event is not None:
+                return self._models_refresh_event
+            self._models_refreshing = True
+            ev = threading.Event()
+            self._models_refresh_event = ev
+            gen = self._cache_gen
+            self._models_req_seq += 1
+            req_seq = self._models_req_seq
+
+        def _bg() -> None:
+            try:
+                self._probe_models_and_store(gen, req_seq)
+            finally:
+                with self._lock:
+                    if self._models_refresh_event is ev:
+                        self._models_refreshing = False
+                        self._models_refresh_event = None
+                ev.set()
+
+        try:
+            threading.Thread(target=_bg, daemon=True, name="teamup-models-bg").start()
+        except Exception:
+            with self._lock:
+                if self._models_refresh_event is ev:
+                    self._models_refreshing = False
+                    self._models_refresh_event = None
+            ev.set()
+        return ev
+
+    def prewarm_models_async(self) -> bool:
+        """Start a non-blocking singleflight background model probe if cache is cold or stale."""
         now = time.monotonic()
         with self._lock:
-            if not force_refresh and self._models_cache and (now - self._models_ts) < self._models_ttl:
+            if self._models_cache is not None and (now - self._models_ts) < self._models_ttl:
+                return False
+            if self._models_refreshing:
+                return False
+        self._ensure_models_refresh_async()
+        return True
+
+    def get_models(
+        self,
+        *,
+        force_refresh: bool = False,
+        defaults: dict[str, Any] | None = None,
+        cold_wait_sec: float | None = None,
+    ) -> dict[str, Any]:
+        now = time.monotonic()
+        need_bg_refresh = False
+        warming = False
+        req_seq = 0
+        with self._lock:
+            if not force_refresh and self._models_cache is not None:
                 base = dict(self._models_cache)
+                if (now - self._models_ts) >= self._models_ttl:
+                    need_bg_refresh = True
             else:
                 base = None
+                if force_refresh or cold_wait_sec is None:
+                    self._models_req_seq += 1
+                    req_seq = self._models_req_seq
             gen = self._cache_gen
+        if need_bg_refresh:
+            self._ensure_models_refresh_async()
         if base is None:
-            ttl = 120.0
-            try:
-                probed = self._provider.probe_models()
-                roles_map = probed.get("roles") if isinstance(probed, dict) else {}
-                base = {"ok": True, "roles": dict(roles_map) if isinstance(roles_map, dict) else {}}
-            except Exception:
-                base = {"ok": True, "roles": {}}
-                ttl = 10.0
-            with self._lock:
-                if self._cache_gen == gen:
-                    self._models_cache = dict(base)
-                    self._models_ts = time.monotonic()
-                    self._models_ttl = ttl
+            if not force_refresh and cold_wait_sec is not None:
+                ev = self._ensure_models_refresh_async()
+                ev.wait(timeout=max(0.0, float(cold_wait_sec)))
+                need_rearm = False
+                with self._lock:
+                    if self._models_cache is not None:
+                        base = dict(self._models_cache)
+                    else:
+                        base = {"ok": True, "roles": {}}
+                        warming = True
+                        if not self._models_refreshing:
+                            need_rearm = True
+                if need_rearm:
+                    self._ensure_models_refresh_async()
+            else:
+                base = self._probe_models_and_store(gen, req_seq)
 
         # Ensure EVERY enabled registered adapter (built-in or custom) appears cleanly in /api/models
         reg = self._get_registry()
@@ -431,11 +515,14 @@ class QuotaAndModelBridge:
                 row["workbenchEffortOverride"] = ov["effort"]
                 row["selectedEffort"] = ov["effort"]
             merged_roles[role] = row
-        return {
+        payload: dict[str, Any] = {
             "ok": True,
             "provider": getattr(self._provider, "name", "none"),
             "roles": merged_roles,
         }
+        if warming:
+            payload["warming"] = True
+        return payload
 
     def invalidate_cache(self) -> None:
         with self._lock:
@@ -444,8 +531,14 @@ class QuotaAndModelBridge:
             self._quota_cache = None
             self._quota_meta = {}
             self._quota_ts = 0.0
+            self._models_published_seq = max(self._models_published_seq, self._models_req_seq)
             self._models_cache = None
             self._models_ts = 0.0
+            old_models_ev = self._models_refresh_event
+            self._models_refreshing = False
+            self._models_refresh_event = None
+        if old_models_ev is not None:
+            old_models_ev.set()
         prov_inv = getattr(self._provider, "invalidate_cache", None)
         if callable(prov_inv):
             try:

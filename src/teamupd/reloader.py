@@ -128,6 +128,7 @@ REQUIRED_SNAPSHOT_FILES = (
     Path("window/kimi_vendor/workbench-ops-quota.js"),
     Path("window/kimi_vendor/workbench-catalog.js"),
     Path("window/kimi_vendor/workbench.js"),
+    Path("window/kimi_vendor/window-status.js"),
     Path("window/kimi_vendor/qr-svg.js"),
     Path("SKILL.md"),
     Path("manifest.json"),

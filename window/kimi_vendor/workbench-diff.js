@@ -269,6 +269,101 @@
       unified.setAttribute("aria-pressed", String(ctx.diffMode === "unified" || split.disabled));
     }
 
+    let diffInFlightCount = 0;
+    let activeDiffRequestSeq = 0;
+
+    function getRoleDiffCards(roleId) {
+      const safeRole = String(roleId || "").trim();
+      if (!safeRole) return [];
+      const activeTask = findActiveTask();
+      const { snapshot } = getEffectiveSnapshot(activeTask);
+      const pool = snapshot?.task?.dispatchPool;
+      if (pool?.mode !== "dynamic_pool" || !Array.isArray(pool.cards)) return [];
+      const matching = pool.cards.filter((c) => (
+        c && String(c.assignedRole || "").trim() === safeRole && typeof c.cardId === "string" && c.cardId.trim()
+      ));
+      const isDelivered = (c) => {
+        const st = String(c?.status || "");
+        return st === "passed" || st === "rescued_passed" || Boolean(c?.commitSha)
+          || (Array.isArray(c?.delivery?.changedFiles) && c.delivery.changedFiles.length > 0)
+          || Number(c?.delivery?.diffStats?.filesChanged || 0) > 0;
+      };
+      const delivered = matching.filter(isDelivered);
+      const ordered = delivered.length ? [...delivered, ...matching.filter((c) => !isDelivered(c))] : matching;
+      return ordered.map((c) => ({
+        cardId: String(c.cardId).trim(),
+        title: String(c.title || "").trim(),
+      }));
+    }
+
+    function ensureDiffCardSelect() {
+      const diffRole = ctx.diffRole;
+      if (!diffRole || typeof document.createElement !== "function") return { picker: null, select: null };
+      let select = typeof document.getElementById === "function" ? document.getElementById("diff-card-select") : null;
+      let picker = typeof document.getElementById === "function" ? document.getElementById("diff-card-picker") : null;
+      if (!select) {
+        const tools = diffRole.parentElement?.parentElement || null;
+        if (!tools || typeof tools.insertBefore !== "function") return { picker: null, select: null };
+        picker = document.createElement("label");
+        picker.id = "diff-card-picker";
+        picker.className = "diff-card-picker";
+        picker.hidden = true;
+        select = document.createElement("select");
+        select.id = "diff-card-select";
+        select.setAttribute("aria-label", "选择交付卡片");
+        select.addEventListener("change", () => {
+          ctx.activeDiffCardId = String(select.value || "").trim();
+          clearDiff(false);
+          if (ctx.diffLoad && !ctx.diffLoad.disabled) ctx.diffLoad.click();
+        });
+        picker.append(document.createTextNode("卡片"), select);
+        const roleLabel = diffRole.parentElement;
+        if (roleLabel && roleLabel.nextSibling) tools.insertBefore(picker, roleLabel.nextSibling);
+        else tools.append(picker);
+      }
+      return { picker, select };
+    }
+
+    function syncDiffCardSelector(roleId, preferredCardId = "", explicitCards = null) {
+      const safePreferred = String(preferredCardId || "").trim();
+      const cards = Array.isArray(explicitCards) && explicitCards.length
+        ? explicitCards.map((cid) => ({ cardId: String(cid || "").trim(), title: "" })).filter((c) => c.cardId)
+        : getRoleDiffCards(roleId);
+      const { picker, select } = ensureDiffCardSelect();
+      if (cards.length > 1) {
+        const chosen = (safePreferred && cards.some((c) => c.cardId === safePreferred))
+          ? safePreferred
+          : cards[0].cardId;
+        if (select) {
+          select.replaceChildren(...cards.map((c) => {
+            const opt = node("option", c.title && c.title !== c.cardId ? `${c.cardId} · ${c.title}` : c.cardId);
+            opt.value = c.cardId;
+            return opt;
+          }));
+          select.value = chosen;
+          select.disabled = false;
+        }
+        if (picker) picker.hidden = false;
+        ctx.activeDiffCardId = chosen;
+        return chosen;
+      }
+      if (picker) picker.hidden = true;
+      if (select) {
+        select.replaceChildren();
+        select.disabled = true;
+      }
+      if (cards.length === 1) {
+        const chosen = safePreferred || cards[0].cardId;
+        ctx.activeDiffCardId = chosen;
+        return chosen;
+      }
+      if (safePreferred) {
+        ctx.activeDiffCardId = safePreferred;
+        return safePreferred;
+      }
+      return "";
+    }
+
     function updateDiff(snapshot, active) {
       const diffRole = ctx.diffRole;
       const task = snapshot.task?.id || "";
@@ -280,6 +375,7 @@
       const reset = task !== ctx.shownTask || signature !== ctx.shownRoles || attempts.get(selected) !== ctx.shownAttempts.get(selected);
       ctx.shownAttempts = attempts;
       if (!reset) {
+        syncDiffCardSelector(diffRole.value, ctx.activeDiffCardId);
         setDiffStatus();
         return;
       }
@@ -293,6 +389,7 @@
       if (participants.some(([role]) => role === selected)) diffRole.value = selected;
       diffRole.disabled = !task || !participants.length;
       clearDiff();
+      syncDiffCardSelector(diffRole.value, "");
     }
 
     function openDiffForRole(roleId, cardId = "") {
@@ -305,6 +402,7 @@
         ctx.activeDiffCardId = "";
         ctx.diffPendingFilePath = "";
         clearDiff();
+        syncDiffCardSelector("", "");
         if (ctx.activeDrawer !== "review") setDrawer("review");
         setDiffStatus("当前为本地草案，暂无已保存改动。");
         return;
@@ -315,17 +413,19 @@
         ctx.diffPendingFilePath = "";
         diffRole.selectedIndex = -1;
         clearDiff(true);
+        syncDiffCardSelector("", "");
         setDiffStatus("该成员暂无已保存改动。");
         return;
       }
       if (hasRoleOpt) diffRole.value = safeRole;
       else diffRole.selectedIndex = -1;
-      ctx.activeDiffCardId = safeCard;
+      const resolvedCard = syncDiffCardSelector(safeRole, safeCard);
+      ctx.activeDiffCardId = resolvedCard || safeCard;
       clearDiff(false);
       if (!diffLoad.disabled) diffLoad.click();
     }
 
-    async function handleDiffLoadClick() {
+    async function handleDiffLoadClick(opts = {}) {
       const diffRole = ctx.diffRole;
       const diffLoad = ctx.diffLoad;
       const activeTask = findActiveTask();
@@ -338,12 +438,18 @@
       const sentProjectId = taskOwnerProjectId(activeTask) || ctx.activeProjectId;
       const taskRef = resolveTaskRef(activeTask);
       const role = diffRole.value;
-      const cardId = ctx.activeDiffCardId;
+      let cardId = ctx.activeDiffCardId;
+      if (!cardId && role) {
+        cardId = syncDiffCardSelector(role, "");
+      }
       if (!taskRef || (!role && !cardId)) return;
       clearDiff(false);
       const sequence = ctx.diffSequence;
+      activeDiffRequestSeq = sequence;
+      diffInFlightCount += 1;
       diffLoad.disabled = true;
       setDiffStatus(cardId ? `正在读取卡片 ${cardId} 改动…` : "正在读取改动…");
+      let retryCardId = "";
       try {
         const readable = ctx.latestOpsCard?.capabilities?.readableDiff;
         const canReadSource = readable?.wired === true && readable.source !== "unwired_medium_il_readonly";
@@ -362,7 +468,15 @@
         const value = await response.json();
         if (sequence !== ctx.diffSequence || !isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) return;
         if (response.status === 409 && value.code === "diff_card_selector_required") {
-          const cardNames = Array.isArray(value.cards) ? value.cards.slice(0, 4).join("、") : "";
+          const cardsList = Array.isArray(value.cards) ? value.cards.filter((c) => typeof c === "string" && c.trim()) : [];
+          if (cardsList.length) {
+            const picked = syncDiffCardSelector(role, "", cardsList);
+            if (!opts._retried409 && picked) {
+              retryCardId = picked;
+              return;
+            }
+          }
+          const cardNames = cardsList.slice(0, 4).join("、");
           setDiffStatus(cardNames
             ? `该成员交付了多张卡（${cardNames}），请直接点击对应卡片的「看改动」。`
             : "该成员交付了多张卡，请直接点击对应卡片的「看改动」。");
@@ -385,8 +499,16 @@
           setDiffStatus("暂时无法读取改动。");
         }
       } finally {
-        if (sequence === ctx.diffSequence && isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) {
+        diffInFlightCount = Math.max(0, diffInFlightCount - 1);
+        if (retryCardId && sequence === ctx.diffSequence && isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) {
+          ctx.activeDiffCardId = retryCardId;
+          void handleDiffLoadClick({ _retried409: true });
+        } else if (sequence === activeDiffRequestSeq || diffInFlightCount === 0) {
           diffLoad.disabled = !canLoadTaskDiff() || (!diffRole.value && !ctx.activeDiffCardId);
+          if (sequence !== ctx.diffSequence && diffInFlightCount === 0
+              && String(ctx.diffStatus?.textContent || "").startsWith("正在读取")) {
+            setDiffStatus("");
+          }
         }
       }
     }
@@ -636,6 +758,7 @@
       renderDiff,
       updateDiff,
       openDiffForRole,
+      syncDiffCardSelector,
       handleDiffLoadClick,
       renderNoticeAudit,
       mergeReadbackGrantsByRev,

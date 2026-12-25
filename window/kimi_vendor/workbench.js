@@ -3716,10 +3716,17 @@
     }
     if (historicalSnapshots.has(ref)) historicalSnapshots.delete(ref);
     historicalSnapshots.set(ref, snapshot);
-    while (historicalSnapshots.size > 24) {
-      const oldest = historicalSnapshots.keys().next().value;
-      if (oldest === undefined) break;
-      historicalSnapshots.delete(oldest);
+    const activeRef = resolveTaskRef(findActiveTask());
+    while (historicalSnapshots.size > 64) {
+      let evictKey = undefined;
+      for (const key of historicalSnapshots.keys()) {
+        if (key !== activeRef && key !== ref) {
+          evictKey = key;
+          break;
+        }
+      }
+      if (evictKey === undefined) break;
+      historicalSnapshots.delete(evictKey);
     }
   }
 
@@ -8442,11 +8449,21 @@
     getGanttMod()?.renderGantt(effectiveSnapshot, activeTask, isViewingLive);
   }
 
+  let kanbanSelfHealRef = "";
+
   function renderKanban() {
     const activeTask = findActiveTask();
+    const activeRef = resolveTaskRef(activeTask);
     const { snapshot, isViewingLive } = getEffectiveSnapshot(activeTask);
     const stardust = isViewingLive && !isSnapshotStale() ? snapshot.stardust : null;
-    const hasSnapshotView = isViewingLive || Boolean(resolveTaskRef(activeTask) && historicalSnapshots.has(resolveTaskRef(activeTask)));
+    const hasSnapshotView = isViewingLive || Boolean(activeRef && historicalSnapshots.has(activeRef));
+    if (!hasSnapshotView && activeTask && /^TASK-[A-F0-9]{8}$/.test(activeRef)
+        && kanbanSelfHealRef !== activeRef && !(remoteSessionActive && !remoteSessionAuthenticated)) {
+      kanbanSelfHealRef = activeRef;
+      void loadHistoricalSnapshot(activeTask, { allowPrimary: false }).finally(() => {
+        if (kanbanSelfHealRef === activeRef) kanbanSelfHealRef = "";
+      });
+    }
     const taskAcceptance = hasSnapshotView ? classifyTaskAcceptance(snapshot) : { kind: "none", historicalAccepted: false };
 
     if (boardSubtools) boardSubtools.hidden = boardViewMode !== "kanban" && boardViewMode !== "gantt";
@@ -9944,6 +9961,7 @@
 
   diffRole.addEventListener("change", () => {
     clearDiff(true);
+    getDiffMod()?.syncDiffCardSelector?.(diffRole.value, "");
   });
   diffLoad.addEventListener("click", () => void getDiffMod()?.handleDiffLoadClick());
 
@@ -13467,7 +13485,12 @@
     }
   }
 
+  let sseHistoryCaughtUp = false;
+  let sseReplayDepth = 0;
+  const shownApprovalToastKeys = new Set();
+
   function handleLiveChatEvent(ev, { advanceCursor = false, batchOpsStatus = false } = {}) {
+    const isReplay = sseReplayDepth > 0;
     if (!ev || typeof ev !== "object") return;
     if (advanceCursor && Number.isInteger(ev.seq) && ev.seq > lastEventSeq) {
       lastEventSeq = ev.seq;
@@ -13484,7 +13507,15 @@
       const approved = outcome === "approved" || outcome === "used";
       const replyText = String(ev.text || "").trim() || (approved ? "人工审批已通过" : "人工审批未通过");
       const approvalKind = String(ev.meta?.approvalKind || "");
-      showToast(replyText, approved ? "ok" : "warn");
+      const toastDedupeKey = `${String(ev.taskId || "")}:${approvalKind}:${outcome}:${replyText}`;
+      if (!isReplay && sseHistoryCaughtUp && !shownApprovalToastKeys.has(toastDedupeKey)) {
+        shownApprovalToastKeys.add(toastDedupeKey);
+        if (shownApprovalToastKeys.size > 120) {
+          const firstKey = shownApprovalToastKeys.values().next().value;
+          if (firstKey !== undefined) shownApprovalToastKeys.delete(firstKey);
+        }
+        showToast(replyText, approved ? "ok" : "warn");
+      }
       if (batchOpsStatus) pendingOpsStatusRefresh = true;
       else void loadOpsStatus();
       void loadPendingDrafts();
@@ -13640,12 +13671,15 @@
         closeApprovalModal();
       }
       renderSidebarTree();
-      if (activeView === "task" && findActiveTask() === targetTask) {
+      const isViewingTarget = findActiveTask() === targetTask;
+      if (activeView === "task" && isViewingTarget) {
         renderActiveWorkspace();
       }
-      void loadHistoricalSnapshot(targetTask, { allowPrimary: true });
-      void loadTaskConclusions(targetTask);
-      void refreshStageCacheMeter();
+      if (!isReplay || isViewingTarget) {
+        void loadHistoricalSnapshot(targetTask, { allowPrimary: true });
+        void loadTaskConclusions(targetTask);
+        void refreshStageCacheMeter();
+      }
       return;
     }
     if (ingestChatRecord(targetTask, ev) && activeView === "task" && findActiveTask() === targetTask) {
@@ -13878,9 +13912,15 @@
         }
         const list = Array.isArray(res.data.events) ? res.data.events : Array.isArray(res.data) ? res.data : [];
         let maxDeliveredSeqInPage = 0;
-        for (const ev of list) {
-          if (Number.isInteger(ev?.seq) && ev.seq > maxDeliveredSeqInPage) maxDeliveredSeqInPage = ev.seq;
-          handleLiveChatEvent(ev, { advanceCursor: true, batchOpsStatus: true });
+        const replayMode = !sseHistoryCaughtUp || commitWatermarkOnComplete;
+        if (replayMode) sseReplayDepth += 1;
+        try {
+          for (const ev of list) {
+            if (Number.isInteger(ev?.seq) && ev.seq > maxDeliveredSeqInPage) maxDeliveredSeqInPage = ev.seq;
+            handleLiveChatEvent(ev, { advanceCursor: true, batchOpsStatus: true });
+          }
+        } finally {
+          if (replayMode) sseReplayDepth = Math.max(0, sseReplayDepth - 1);
         }
         if (pollGen !== eventStreamGen) {
           return { ok: false, incompletePagination: false, reachedCursor: historyCursor };
@@ -13935,7 +13975,10 @@
       return { ok: false, incompletePagination: false, reachedCursor: historyCursor };
     }
     const completedCleanly = !fetchFailed && !incompletePagination;
-    if (completedCleanly) sseRecoveryBackoffIndex = 0;
+    if (completedCleanly) {
+      sseRecoveryBackoffIndex = 0;
+      sseHistoryCaughtUp = true;
+    }
     if (opts?.isOverflowRecovery === true && completedCleanly) {
       sseOverflowResyncInFlight = false;
     }
@@ -14202,14 +14245,18 @@
       thumbEl.classList.remove("is-ready");
       return;
     }
-    const x = rect ? rect.left - Number(swRect?.left || 0) : Number(activeBtn.offsetLeft || 0);
-    const y = rect ? rect.top - Number(swRect?.top || 0) : Number(activeBtn.offsetTop || 0);
+    const scrollX = Number(switchEl.scrollLeft || 0);
+    const scrollY = Number(switchEl.scrollTop || 0);
+    const x = rect ? (rect.left - Number(swRect?.left || 0) + scrollX) : Number(activeBtn.offsetLeft || 0);
+    const y = rect ? (rect.top - Number(swRect?.top || 0) + scrollY) : Number(activeBtn.offsetTop || 0);
     thumbEl.style.setProperty("--u1-seg-x", x.toFixed(1) + "px");
     thumbEl.style.setProperty("--u1-seg-y", y.toFixed(1) + "px");
     thumbEl.style.setProperty("--u1-seg-w", w.toFixed(1) + "px");
     thumbEl.style.setProperty("--u1-seg-h", h.toFixed(1) + "px");
     thumbEl.classList.add("is-ready");
   }
+
+  let v5Layer2ReturnFocusEl = null;
 
   function positionV5BoardThumb() {
     const switchEl = document.getElementById("board-view-switch");
@@ -14319,10 +14366,16 @@
       try { setDrawer("", { keepOpen: true }); } finally { v5Layer2SuppressSync = false; }
     }
 
-    v5Layer2Open = true;
-    v5Layer2Tab = nextTab;
     const sheet = document.getElementById("v5-layer2-sheet");
     const backdrop = document.getElementById("v5-layer2-backdrop");
+    if (!v5Layer2Open && typeof document !== "undefined") {
+      const curActive = document.activeElement;
+      if (curActive && (!sheet || typeof sheet.contains !== "function" || !sheet.contains(curActive))) {
+        v5Layer2ReturnFocusEl = curActive;
+      }
+    }
+    v5Layer2Open = true;
+    v5Layer2Tab = nextTab;
     if (sheet) {
       sheet.hidden = false;
       sheet.setAttribute("aria-hidden", "false");
@@ -14394,6 +14447,20 @@
     const sheet = document.getElementById("v5-layer2-sheet");
     const backdrop = document.getElementById("v5-layer2-backdrop");
     if (sheet) {
+      const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+      if (activeEl && typeof sheet.contains === "function" && sheet.contains(activeEl)) {
+        try { activeEl.blur?.(); } catch (_) {}
+        const fallbackTrigger = v5Layer2Tab === "tasks"
+          ? document.getElementById("v5-tasks-entry")
+          : document.getElementById("v5-settings-entry");
+        const targetFocus = (v5Layer2ReturnFocusEl
+          && !sheet.contains(v5Layer2ReturnFocusEl)
+          && !v5Layer2ReturnFocusEl.hidden)
+          ? v5Layer2ReturnFocusEl
+          : fallbackTrigger;
+        try { targetFocus?.focus?.({ preventScroll: true }); } catch (_) {}
+      }
+      v5Layer2ReturnFocusEl = null;
       sheet.classList.remove("is-open");
       sheet.setAttribute("aria-hidden", "true");
       sheet.hidden = true;
@@ -14649,13 +14716,17 @@
     const card = latestOpsCard || {};
     const capCount = card.capabilities && typeof card.capabilities === "object" ? Object.keys(card.capabilities).length : 0;
     const activeCount = Array.isArray(card.activeTasks) ? card.activeTasks.length : null;
-    const overall = opsOverallLabels[card.overall]?.[0] || card.overall || card.status || "待自检";
+    const tUi = (s) => (window.TeamUpI18n && typeof window.TeamUpI18n.translateText === "function"
+      ? window.TeamUpI18n.translateText(String(s))
+      : String(s));
+    const overallRaw = opsOverallLabels[card.overall]?.[0] || card.overall || card.status || "待自检";
+    const overall = tUi(overallRaw);
     const hostText = typeof location !== "undefined" ? String(location.host || "") : "";
     const lines = [
-      `服务地址：${hostText || "本机服务"}`,
+      `服务地址：${hostText || tUi("本机服务")}`,
       `运行自检：${overall}`,
       `已接入能力：${capCount} 项`,
-      `进行中任务：${activeCount === null ? "待读取" : activeCount + " 个"}`,
+      `进行中任务：${activeCount === null ? tUi("待读取") : activeCount + " 个"}`,
       `部署标识：${card.deploymentId || "—"}`,
     ];
     body.replaceChildren(...lines.map((t) => node("div", t)));
@@ -14919,11 +14990,65 @@
       if (ev.target === ev.currentTarget) closeV5Onboarding(false);
     });
 
+    const resyncV5ThumbsAfterLayout = () => {
+      positionV5BoardThumb();
+      positionV5Layer2Thumb();
+      positionV5RailActivePill();
+      if (typeof window.requestAnimationFrame === "function") {
+        try {
+          window.requestAnimationFrame(() => {
+            positionV5BoardThumb();
+            positionV5Layer2Thumb();
+            positionV5RailActivePill();
+            window.requestAnimationFrame(() => {
+              positionV5BoardThumb();
+              positionV5Layer2Thumb();
+            });
+          });
+        } catch (_) {}
+      }
+      if (typeof window.setTimeout === "function") {
+        window.setTimeout(() => {
+          positionV5BoardThumb();
+          positionV5Layer2Thumb();
+        }, 80);
+      }
+    };
+
     window.addEventListener("resize", () => {
       positionV5BoardThumb();
       positionV5Layer2Thumb();
       positionV5RailActivePill();
     });
+    window.addEventListener("teamup:locale-changed", () => {
+      if (v5Layer2Open && v5Layer2Tab === "system") renderV5Diagnostics();
+      resyncV5ThumbsAfterLayout();
+    });
+    document.getElementById("v5-locale-select")?.addEventListener("change", () => {
+      if (v5Layer2Open && v5Layer2Tab === "system") renderV5Diagnostics();
+      resyncV5ThumbsAfterLayout();
+    });
+    if (typeof ResizeObserver === "function") {
+      try {
+        const thumbRo = new ResizeObserver(() => {
+          positionV5BoardThumb();
+          positionV5Layer2Thumb();
+        });
+        const l2Tabs = document.getElementById("v5-layer2-tabs");
+        if (l2Tabs) {
+          thumbRo.observe(l2Tabs);
+          for (const t of V5_LAYER2_TABS) {
+            const btn = document.getElementById("v5-tab-" + t);
+            if (btn) thumbRo.observe(btn);
+          }
+        }
+        const boardSwitch = document.getElementById("board-view-switch");
+        if (boardSwitch) {
+          thumbRo.observe(boardSwitch);
+          for (const btn of boardViewButtons) thumbRo.observe(btn);
+        }
+      } catch (_) {}
+    }
 
     if (window.matchMedia && window.matchMedia("(hover: hover) and (pointer: fine)").matches) {
       let sheenRaf = 0;

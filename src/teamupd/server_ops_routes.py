@@ -282,7 +282,14 @@ class ServerOpsRoutesMixin:
 
         if path == "/api/models":
             defaults = self.app.store.get_setting("model_defaults", {}) or {}
-            data = self.app.quota_bridge.get_models(force_refresh=False, defaults=defaults)
+            force = str((query.get("refresh") or query.get("force") or [""])[0]).strip().lower() in ("1", "true", "yes")
+            if force:
+                data = self.app.quota_bridge.get_models(force_refresh=True, defaults=defaults)
+            else:
+                try:
+                    data = self.app.quota_bridge.get_models(force_refresh=False, defaults=defaults, cold_wait_sec=0.5)
+                except TypeError:
+                    data = self.app.quota_bridge.get_models(force_refresh=False, defaults=defaults)
             data["serverEpoch"] = self.app.server_epoch
             self._send_json(data, close=is_cli)
             return True
@@ -833,7 +840,10 @@ class ServerOpsRoutesMixin:
             effort = body.get("effort")
             defaults[role] = {"model": model, "effort": effort}
             self.app.store.set_setting("model_defaults", defaults)
-            data = self.app.quota_bridge.get_models(force_refresh=False, defaults=defaults)
+            try:
+                data = self.app.quota_bridge.get_models(force_refresh=False, defaults=defaults, cold_wait_sec=0.5)
+            except TypeError:
+                data = self.app.quota_bridge.get_models(force_refresh=False, defaults=defaults)
             self._send_json({"ok": True, "role": role, "modelId": model, "selectedEffort": effort, "roles": data["roles"]}, close=is_cli)
             return True
 
@@ -843,6 +853,8 @@ class ServerOpsRoutesMixin:
                 self.app.scheduler.refresh_clis()
             if hasattr(self.app.quota_bridge, "invalidate_cache"):
                 self.app.quota_bridge.invalidate_cache()
+            if hasattr(self.app.quota_bridge, "prewarm_models_async"):
+                self.app.quota_bridge.prewarm_models_async()
             self.app.scheduler.wake()
             clis = self.app.scheduler.clis()
             try:
