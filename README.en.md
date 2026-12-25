@@ -2,7 +2,7 @@
 
 # Team Up
 
-**Orchestrate local official AI CLIs, desktop, and web agents with isolated parallel Git worktrees, deterministic verification gates, and cross-model adversarial review**
+**Put all your local AI coding tools on one team: separate branches, auto-tests, cross-checks before merge.**
 
 [![Version](https://img.shields.io/badge/version-v0.9.2-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.en.md)
@@ -14,62 +14,65 @@
 
 <br />
 
-<img src="docs/assets/teamup-demo.gif" alt="Team Up 23-second live multi-agent execution demo" width="96%" />
+<img src="docs/assets/teamup-demo.gif" alt="Team Up 28-second live multi-agent demo" width="96%" />
 
-*23s live multi-agent run · 10-Agent Matrix (8 Built-in CLIs + Custom · Kimi Work · Gemini Web) · 6-language native Tauri v2 desktop workbench*
+*28s live run · 10 tools (8 built-in CLIs + custom · Kimi Work · Gemini Web) · 6-language desktop app*
 
 </div>
 
-> **Compliance**: Calls locally installed official CLIs & official Remote MCP directly — no OAuth token extraction, no binary patching, no proxy relay, no browser scraping. Optional local quota polling (`cc-switch`) is opt-in read-only when present and defaults to no-op otherwise (`TEAMUP_QUOTA_PROVIDER=none` forces off).
+> **How it connects**: Calls locally installed official CLIs & official Remote MCP directly — no OAuth token extraction, no binary patching, no proxy relay, no browser scraping.
+> Optional local quota reading (`cc-switch`) is read-only when installed and off otherwise (`TEAMUP_QUOTA_PROVIDER=none` forces it off).
 
 ---
 
-## 10-Agent Unified Matrix: 8 Built-in CLIs + Custom · Kimi Work · Gemini Web
+## Who Can Join (10 Tools)
 
 <div align="center">
-<img src="docs/assets/ecosystem-bento-en.svg" alt="Team Up 10-Agent Unified Ecosystem" width="100%" />
+<img src="docs/assets/ecosystem-bento-en.svg" alt="Team Up 10-Tool Ecosystem" width="100%" />
 </div>
 
-Every card runs in its own isolated Git worktree with `exclusive_paths` write-scope enforcement, deterministic verification commands, and read-only cross-model adversarial review:
-
-- **8 Built-in CLIs + Custom**: Codex, Antigravity, Gemini CLI, OpenCode, Kimi Code, CodeBuddy, DSH, Z-Code, plus any custom headless CLI via `~/.teamup/hosts.json`.
-- **Kimi Work Desktop**: Native Stdio MCP watchdog plugin with zero-token idle wait and explicit role routing.
-- **Gemini Web** (optional advanced): Local Streamable HTTP + OAuth 2.0 PKCE Remote MCP gateway with 9 sandboxed workspace tools.
+- **8 built-in CLIs + custom**: Codex, Antigravity, Gemini CLI, OpenCode, Kimi Code, CodeBuddy, DSH, Z-Code — plus any CLI tool you add in `~/.teamup/hosts.json`.
+- **Kimi Work desktop**: Wakes only when assigned; burns zero quota while idle.
+- **Gemini Web (optional)**: Secure web connection locked to your project folder.
 
 ---
 
-## Autonomous 5-Stage Process Loop & Workbench Gallery
+## How It Works
 
 <div align="center">
-<img src="docs/assets/process-loop-en.svg" alt="Team Up 5-Stage Autonomous Process Loop" width="100%" />
+<img src="docs/assets/process-loop-en.svg" alt="Team Up 5-Step Workflow" width="100%" />
 </div>
 
-### Live Multi-Agent Kanban
+- **Separate files per agent**: Each card runs in its own Git worktree and edits only its assigned files.
+- **Auto-run tests**: Changes must pass real tests before handoff.
+- **Cross-check before merge**: A second AI reviews first; blockers stop the merge automatically.
+
+### Parallel Board
 
 <div align="center">
-<img src="docs/assets/en/workbench-kanban.png" alt="Team Up Multi-Agent Parallel Kanban" width="96%" />
+<img src="docs/assets/en/workbench-kanban.png" alt="Team Up Parallel Board" width="96%" />
 </div>
 
-*Isolated Git worktrees per card · `All / Desktop / CLI` filter · `Decide — Execute — Review — Accept` stage bar & real-time cache hit ring*
+*Multiple cards running side by side · Filter by All / Desktop / CLI · Live stage bar and cache ring*
 
-### Code Diff & Cross-Model Adversarial Review
+### Diff & Cross-Check
 
 <div align="center">
-<img src="docs/assets/en/workbench-diff.png" alt="Team Up Code Diff & Independent Adversarial Review" width="96%" />
+<img src="docs/assets/en/workbench-diff.png" alt="Team Up Code Diff and Cross-Check" width="96%" />
 </div>
 
-*Parallel read-only review (`Codex` correctness/races + `Antigravity` security/regressions) · fails closed automatically on blockers*
+*Codex checks logic and races; Antigravity checks security and regressions; blockers pause the merge*
 
-### Layered Glass Drawer (Quotas · Cache · Project Archiving · Mobile & Feishu)
+### Quotas & Settings
 
 <div align="center">
-<img src="docs/assets/en/workbench-layer2.png" alt="Team Up Layered Glass Drawer and Project Archiving" width="96%" />
+<img src="docs/assets/en/workbench-layer2.png" alt="Team Up Quotas, Cache, and Project Archives" width="96%" />
 </div>
 
-*5-tab frosted drawer · built-in 6-language switcher (`zh-CN / en / ja / ko / es / de`) · one-click project archive & restore · LAN/Tailscale mobile PWA (ETag 304) & Feishu task cards*
+*Quotas, cache details, and project archives in one drawer · 6 languages · Check progress from your phone*
 
 <details>
-<summary>Expand workbench home screenshot</summary>
+<summary>Show workbench home screenshot</summary>
 <div align="center">
 <img src="docs/assets/en/workbench-home.png" alt="Team Up Workbench Home" width="96%" />
 </div>
@@ -77,47 +80,40 @@ Every card runs in its own isolated Git worktree with `exclusive_paths` write-sc
 
 ---
 
-## Honest Cache Ledger · Smart Routing · Local-First Security
+## Honest Cache Numbers
 
 <div align="center">
-<img src="docs/assets/cache-trust-bento-en.svg" alt="Team Up Cache Ledger, Quota Routing and Security" width="100%" />
+<img src="docs/assets/cache-trust-bento-en.svg" alt="Team Up Cache Numbers, Routing, and Local Security" width="100%" />
 </div>
 
-### Cache Accounting
-
-The cache ring reports **prompt input cache hit rate across metered CLI calls** — **not** total bill savings.
-
-- **Formula** (`src/teamupd/telemetry.py`): `known_cache_read / known_total_in` over metered per-call rows (`granularity == "call"`, `precision != "unknown"`, `input_tokens > 0`). All `unknown` calls and `session_summary` rows are strictly excluded from the denominator.
-- **Live telemetry snapshot** (`2026-12-17` – `2026-12-24`, `3,714` call rows):
-  - **Metered prompt input cache hit rate**: **`96.94%`** (`125,248,013 / 129,205,079` tokens)
-  - **Call coverage**: **`676 / 3,714`** metered calls (**`18.2%`**); **`3,038`** `unknown` calls (**`81.8%`**) excluded from the denominator (`33` `zcode` `session_summary` rows and `82` unreported dispatches also excluded).
-  - **Metered sample distribution**: `dsh` (`deepseek-v4.1-flash`) accounts for **`98.4%`** of covered calls (`665/676`, `74.2%` of metered input tokens, `97.10%` hit rate); `codex` (`gpt-6.2-sol` / `gpt-6.3-astra`) accounts for **`1.6%`** (`11/676`, `25.8%` of metered input tokens, `96.48%` hit rate).
-  - **Excluded unmetered hosts**: `opencode` (`2,586` calls, mostly `ambiguous_cache_accounting`), `kimicode` (`204`), `geminiweb` (`164`, usage not reported via MCP), `zcode` (`45` call + `33` summary rows), `antigravity` (`3`).
-- **Cost visibility**: Because unmetered and subscription hosts omit billing telemetry (`costComplete: false`), per-delivery unit cost is intentionally withheld (`null`) rather than estimated.
+- **Prompt input cache only — not total bill savings**: `96.94%` measures repeated prompt input hits across CLI calls that report cache numbers (`known_cache_read / known_total_in` = `125,248,013 / 129,205,079` tokens).
+- **Only measured calls count** (`2026-12-17` – `2026-12-24`, `3,714` calls total): **`676` measured calls (`18.2%`)** are counted; **`3,038` unknown calls (`81.8%`)** are excluded rather than guessed (`33` session summaries and `82` unreported runs are also excluded).
+- **Where those 676 calls come from**: `98.4%` DSH (`deepseek-v4.1-flash`, `97.10%`) and `1.6%` Codex (`gpt-6.2-sol` / `gpt-6.3-astra`, `96.48%`). The `3,038` excluded calls cover unmetered hosts (OpenCode, Kimi Code, Gemini Web, Z-Code, Antigravity) plus `36` unknown calls on DSH/Codex.
+- **No guessed cost**: Flat-rate and unbilled tools don't return pricing (`costComplete: false`), so per-task cost stays blank (`null`).
 
 ---
 
-## Agent-First CLI
+## Use From Any CLI
 
-Starting `teamupd` atomically publishes a zero-dependency JSON CLI (`teamup`), letting Codex, Antigravity, OpenCode, Gemini CLI, Cursor, or any custom agent dispatch parallel work:
+Starting `teamupd` publishes a `teamup` CLI so Codex, Antigravity, OpenCode, Gemini CLI, Cursor, or any custom agent can dispatch parallel work:
 
 ```bash
-# Inspect daemon health, per-host reliability, effort levels, and quotas
+# Check tool health and quotas
 teamup status
 
-# Register a Git repository as a project (use returned project.project_id)
+# Add a local Git repo (use the returned project.project_id)
 teamup projects create --name my-app --workspace /path/to/your-git-repo
 
-# Dispatch parallel cards and wait for terminal completion in one call
+# Send cards in parallel and wait until finished
 teamup dispatch --project "$PROJECT_ID" --spec-file ./cards.json --approval-mode turbo --wait
 
-# Inspect redacted diff and merge (non-turbo modes)
+# Review diff and merge (non-turbo modes)
 teamup diff --task TASK-XXXXXXXX --text
 teamup task accept --task TASK-XXXXXXXX
 ```
 
 <details>
-<summary>Published CLI locations (without mutating system PATH)</summary>
+<summary>Where the CLI is installed (does not touch system PATH)</summary>
 
 - **Windows**: `%LOCALAPPDATA%\TeamUp\teamup.cmd`
 - **macOS**: `~/Library/Application Support/TeamUp/teamup`
@@ -127,15 +123,15 @@ teamup task accept --task TASK-XXXXXXXX
 
 ---
 
-## Quick Start & Prerequisites
+## Get Started
 
-### Tiered Prerequisites
+### What You Need
 
-1. **Desktop Workbench (Out of the Box)**: Download the native Tauri v2 installer from [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) (reuses system Python 3.11+ automatically or falls back to the bundled standalone engine). Source/CLI mode requires **Python 3.11+** (pure stdlib, zero `pip install` runtime deps) + **Git 2.30+**.
-2. **Coding CLIs**: Install and sign in to at least one locally installed official CLI (Codex, Antigravity, Gemini CLI, OpenCode, Kimi Code, CodeBuddy, DSH, Z-Code, or a custom CLI via `~/.teamup/hosts.json`).
-3. **Gemini Web Remote MCP (Optional Advanced)**: Requires the Docker verification image + an HTTPS tunnel (e.g. Tailscale Funnel) + OAuth 2.0 PKCE setup (`teamup remote-mcp setup --lang en`).
+1. **Desktop app**: Download the native installer from [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) — ready out of the box. (Running from CLI/source needs **Python 3.11+** and **Git 2.30+**, zero `pip install`.)
+2. **Coding CLIs**: Install and sign in to at least one official CLI on your machine (or add your own in `~/.teamup/hosts.json`).
+3. **Gemini Web (optional)**: Needs the Docker test image and an HTTPS tunnel (such as Tailscale Funnel). Run `teamup remote-mcp setup --lang en`.
 
-### Install & Run
+### Install & Run (CLI / Source)
 
 ```bash
 # Option A: One-line install & start
@@ -144,30 +140,30 @@ curl -fsSL https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/instal
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/install.ps1 | iex
 
-# Option B: Run directly via uvx (zero manual clone)
+# Option B: Run directly via uvx (no git clone)
 uvx --from git+https://github.com/gkmG310/team-up.git teamup start --open-browser
 
 # Option C: Run from source
 git clone https://github.com/gkmG310/team-up.git && cd team-up
 ./scripts/start_teamupd.sh --open-browser  # Windows: .\scripts\start_teamupd.ps1 -OpenBrowser
 
-# Gemini Web optional advanced setup wizard (probes Tailscale Funnel, auth & Docker verify image)
+# Optional: Gemini Web setup wizard
 teamup remote-mcp setup --lang en
 ```
 
-Open `http://127.0.0.1:8766` in your browser.
+Then open `http://127.0.0.1:8766`.
 
-### Unsigned Binaries & Checksum Verification
+### Installer Notes
 
-Pre-1.0 desktop binaries are currently unsigned:
+Pre-1.0 desktop installers are currently unsigned:
 
-- **macOS**: The `.dmg` / `.app.tar.gz` artifact is currently Apple Silicon (`aarch64`) CI-built and **not yet manually verified on a physical Mac**. If Gatekeeper blocks launch, run `xattr -cr "/Applications/Team Up.app"`.
-- **Windows**: If SmartScreen prompts on the `.exe` or `.msi`, choose **More info → Run anyway**.
-- **Checksums**: Verify downloads against `SHA256SUMS.txt` on the [Releases](https://github.com/gkmG310/team-up/releases/latest) page (`sha256sum -c SHA256SUMS.txt` or PowerShell `Get-FileHash`).
-- **Source fallback**: Prefer running from source anytime via `uvx`, the install script, or `git clone`.
+- **macOS**: The `.dmg` is built in CI for Apple Silicon (`aarch64`) and **not yet tested on a real Mac**. If Gatekeeper blocks it, run `xattr -cr "/Applications/Team Up.app"`.
+- **Windows**: If SmartScreen warns, click **More info → Run anyway**.
+- **Verify downloads**: Check file hashes against `SHA256SUMS.txt` on the [Releases](https://github.com/gkmG310/team-up/releases/latest) page (`sha256sum -c SHA256SUMS.txt` or PowerShell `Get-FileHash`).
+- **Prefer source?**: Run directly with `uvx`, the install script, or `git clone` above.
 
 <details>
-<summary>Expand <code>~/.teamup/hosts.json</code> custom adapter example & runtime toggles</summary>
+<summary>Show <code>~/.teamup/hosts.json</code> custom tool example & switches</summary>
 
 ```json
 {
@@ -190,26 +186,26 @@ Pre-1.0 desktop binaries are currently unsigned:
 }
 ```
 
-- **Executable override**: `TEAMUP_HOST_<ROLE>_EXE` takes precedence over `hosts.json`.
-- **Chord sound alerts**: enabled by default; set `TEAMUP_SOUND_NOTIFY=0` to mute.
-- **Optional quota bridge**: opt-in read-only when local `cc-switch` exists; degrades silently otherwise (`TEAMUP_QUOTA_PROVIDER=none` forces off).
+- **Override path**: `TEAMUP_HOST_<ROLE>_EXE` overrides `hosts.json`.
+- **Mute sounds**: Set `TEAMUP_SOUND_NOTIFY=0`.
+- **Disable quota polling**: Set `TEAMUP_QUOTA_PROVIDER=none`.
 
 </details>
 
 ---
 
-## Documentation
+## Docs
 
-| Document | Description |
+| Doc | About |
 | :--- | :--- |
-| [HOST-MATRIX.md](HOST-MATRIX.md) | Built-in CLI adapters, desktop collaborator, and declarative custom adapter matrix |
-| [docs/GEMINI-WEB-MCP.md](docs/GEMINI-WEB-MCP.md) | Gemini Web remote MCP gateway setup (Tailscale Funnel + OAuth 2.0 PKCE) |
-| [docs/WORKER-PROTOCOL.md](docs/WORKER-PROTOCOL.md) | Web / Desktop Worker Integration Protocol v1.0 |
-| [docs/REMOTE-MOBILE-FEISHU.md](docs/REMOTE-MOBILE-FEISHU.md) | Mobile LAN QR / Tailscale PWA & Feishu long-connection bot guide |
-| [docs/START-STOP.md](docs/START-STOP.md) | Windows / macOS / Linux start, stop, hot-reload, and troubleshooting guide |
-| [docs/DESIGN.md](docs/DESIGN.md) | Single-process engine, SQLite state machine, DAG concurrency, and review committee |
-| [docs/SECURITY.md](docs/SECURITY.md) | Local-first security boundary, cross-frame redaction, and threat model |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Release history and single-source-of-truth roadmap (baseline `v0.9.2`) |
+| [HOST-MATRIX.md](HOST-MATRIX.md) | Supported tools and custom CLI setup |
+| [docs/GEMINI-WEB-MCP.md](docs/GEMINI-WEB-MCP.md) | Connect Gemini Web |
+| [docs/WORKER-PROTOCOL.md](docs/WORKER-PROTOCOL.md) | Web & desktop worker protocol v1.0 |
+| [docs/REMOTE-MOBILE-FEISHU.md](docs/REMOTE-MOBILE-FEISHU.md) | Phone view & Feishu bot |
+| [docs/START-STOP.md](docs/START-STOP.md) | Start, stop, and troubleshooting |
+| [docs/DESIGN.md](docs/DESIGN.md) | How the engine and reviews work |
+| [docs/SECURITY.md](docs/SECURITY.md) | Local safety boundaries & redaction |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Release history & roadmap (baseline `v0.9.2`) |
 
 ## License
 

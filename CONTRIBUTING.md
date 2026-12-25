@@ -1,7 +1,7 @@
 # Contributing to Team Up
 
 Thank you for your interest in contributing to **Team Up**!  
-感谢参与 **Team Up** 开源共建！本文档以英文为主，并在关键章节附中文索引。
+感谢参与 **Team Up** 社区共建（源码开放 · MITNC-1.0）！本文档以英文为主，并在关键章节附中文索引。
 
 ## Quick Index / 快速导航
 

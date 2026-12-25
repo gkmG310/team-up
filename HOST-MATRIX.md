@@ -1,4 +1,4 @@
-# Team Up CLI 适配器支持矩阵（`v0.5.0`）
+# Team Up CLI 与多端支持矩阵（`v0.9.2`）
 
 Team Up 通过统一的 `CliAdapter` 抽象（`src/teamupd/adapters/`）驱动本机已安装的 AI CLI，所有端在工作台与调度层均由 `/api/hosts` 动态下发元数据，无需硬编码路径或角色列表。
 
@@ -10,12 +10,14 @@ Team Up 通过统一的 `CliAdapter` 抽象（`src/teamupd/adapters/`）驱动�
 | --- | --- | --- | :---: | :---: | :---: | :---: | :---: |
 | `codex` | Codex | `adapters/codex.py` | 支持 | 支持 | 支持 | 支持 (`exec --json`) | 支持 |
 | `antigravity` | Antigravity | `adapters/antigravity.py` | 支持 | 支持 | 支持 | 支持 (`--output-format stream-json`) | 支持 |
-| `claude` | Claude Code | `adapters/claude_code.py` | — | 支持 | — | 支持 (`stream-json`) | 支持 |
 | `gemini` | Gemini CLI | `adapters/gemini_cli.py` | — | 支持 | — | 支持 (`stream-json`) | 支持 |
 | `opencode` | OpenCode | `adapters/opencode.py` | — | 支持 | — | 支持 | 支持 |
 | `kimicode` | Kimi Code | `adapters/kimicode.py` | — | 支持 | — | 支持 | 支持 |
-| `zcode` | Z-Code | `adapters/zcode.py` | — | 支持 | — | 支持 | 支持 |
+| `codebuddy` | CodeBuddy | `adapters/codebuddy.py` | — | 支持 | — | 支持 (`stream-json`) | 支持 |
 | `dsh` | DSH | `adapters/dsh.py` | — | 支持 | — | 支持 | 支持 |
+| `zcode` | Z-Code | `adapters/zcode.py` | — | 支持 | — | 支持 | 支持 |
+
+> **桌面端与网页端成员（10 端完整矩阵）**：除上述 8 个内置 CLI 适配器外，Team Up 还原生支持 **Kimi Work**（桌面端 Stdio MCP 插件，`kimiwork`）与 **Gemini Web**（HTTPS 远程 MCP 网关，`geminiweb`，见 `docs/GEMINI-WEB-MCP.md`）。
 
 > **发现顺序**：环境变量 `TEAMUP_HOST_<ROLE>_EXE` → `~/.teamup/hosts.json` 显式配置 → 系统 `PATH` 与平台默认安装位置。发现阶段只校验可执行文件是否存在与可调用（不做预登录探针）：未安装的端不会阻断启动，会在 `/api/hosts` 标为不可用并跳过；已安装但运行期因登录/配额失败的端由调度器短期熔断并自动切池。
 

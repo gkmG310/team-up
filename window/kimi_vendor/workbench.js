@@ -9254,8 +9254,8 @@
           ev.warnings || [],
           ev.activeRosterMode || "",
           ev.selectedRoles || [],
-          ev.intendedDispatchRoles || [],
-          ev.intendedBakeoffRoles || [],
+          ev.dispatchIntendedRoles || [],
+          ev.bakeoffIntendedRoles || [],
           ev.readyToDispatch !== false,
           Number(ev.stateSeq || ev.discussionState?.stateSeq || 0),
           Boolean(ev.discussionState?.dispatchLocked),
@@ -9352,6 +9352,10 @@
       suggesting: Boolean(suggesting),
       submitting: Boolean(submitting),
       leads: dynamicLeadRoles().join(","),
+      modeRoles: dynamicModeRoles().join(","),
+      hostModes: hostModes && typeof hostModes === "object"
+        ? Object.keys(hostModes).sort().map((r) => `${r}:${hostModes[r]?.mode || ""}`).join(",")
+        : "",
       events: (task.events || []).map((ev) => buildChatEventSignature(ev, task)),
     });
   }
@@ -9705,6 +9709,7 @@
           stream.scrollTop = taskScrollTops.has(taskId)
             ? (taskScrollTops.get(taskId) || 0)
             : stream.scrollHeight;
+          pendingScrollRestoreTaskId = "";
         } finally {
           suppressScrollCapture = false;
         }
@@ -11292,8 +11297,11 @@
       return;
     }
     if (boardViewMode === "gantt") {
-      if (boardProgressSummary && (!hasSnapshotView || !normalizeGanttPool(snapshot, activeTask)?.cards?.length)) {
-        boardProgressSummary.textContent = "暂无派工";
+      if (boardProgressSummary) {
+        if (boardProgressSummary.dataset) delete boardProgressSummary.dataset.kanbanRawSummary;
+        if (!hasSnapshotView || !normalizeGanttPool(snapshot, activeTask)?.cards?.length) {
+          boardProgressSummary.textContent = "暂无派工";
+        }
       }
       renderGantt(hasSnapshotView ? snapshot : null, activeTask, isViewingLive);
       return;
@@ -11598,6 +11606,10 @@
       colBacklog?.childElementCount || colExecuting?.childElementCount || colReview?.childElementCount
     );
     if (kanbanTaskId === lastRenderedKanbanTaskId && nextKanbanSig === lastRenderedKanbanSig && hasKanbanDom) {
+      if (boardProgressSummary && boardProgressSummary.dataset?.kanbanRawSummary !== progressSummaryText) {
+        boardProgressSummary.textContent = progressSummaryText;
+        if (boardProgressSummary.dataset) boardProgressSummary.dataset.kanbanRawSummary = progressSummaryText;
+      }
       return;
     }
 
@@ -11621,6 +11633,7 @@
     countReview.textContent = String(reviewCards.length);
     if (boardProgressSummary) {
       boardProgressSummary.textContent = progressSummaryText;
+      if (boardProgressSummary.dataset) boardProgressSummary.dataset.kanbanRawSummary = progressSummaryText;
     }
     lastRenderedKanbanTaskId = kanbanTaskId;
     lastRenderedKanbanSig = nextKanbanSig;

@@ -2,7 +2,7 @@
 
 # Team Up
 
-**격리된 병렬 Git worktree, 결정론적 검증 게이트, 교차 모델 적대적 리뷰로 로컬 공식 AI CLI·데스크톱·웹 에이전트를 통합 오케스트레이션**
+**로컬 AI 코딩 도구를 한 팀으로: 독립 브랜치·자동 테스트·교차 검토 후 병합**
 
 [![Version](https://img.shields.io/badge/version-v0.9.2-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.ko.md)
@@ -14,119 +14,115 @@
 
 <br />
 
-<img src="docs/assets/teamup-demo.gif" alt="Team Up 23초 멀티 에이전트 병렬 실행 데모" width="96%" />
+<img src="docs/assets/teamup-demo.gif" alt="Team Up 28초 멀티 에이전트 실행 데모" width="96%" />
 
-*23초 실시간 병렬 실행 데모 · 10종 에이전트 매트릭스(내장 CLI 8종 + 커스텀 · Kimi Work · Gemini Web) · 6개 언어 네이티브 Tauri v2 데스크톱*
+*28초 실사 데모 · 10개 도구 연동(내장 CLI 8종 + 커스텀 · Kimi Work · Gemini Web) · 6개 언어 데스크톱 앱*
 
 </div>
 
-> **준수 고지**: 로컬에 설치된 공식 CLI와 공식 Remote MCP를 직접 호출합니다 — OAuth 토큰 추출, 바이너리 패치, 프록시 중계, 브라우저 스크래핑을 수행하지 않습니다. 선택적 로컬 할당량 조회(`cc-switch`)는 해당 DB가 있을 때만 읽기 전용으로 동작합니다(`TEAMUP_QUOTA_PROVIDER=none`으로 완전 비활성화 가능).
+> **연결 방식**: PC에 설치된 공식 CLI와 공식 Remote MCP만 직접 호출합니다 — 토큰 추출, 바이너리 변조, 프록시 중계, 브라우저 크롤링을 하지 않습니다.
+> 로컬 `cc-switch` 잔여량 조회는 설치된 경우에만 읽기 전용으로 켜집니다(`TEAMUP_QUOTA_PROVIDER=none`으로 완전 해제).
 
 ---
 
-## 10종 에이전트 통합 매트릭스: 내장 CLI 8종 + 커스텀 · Kimi Work · Gemini Web
+## 함께 쓸 수 있는 도구 (10종)
 
 <div align="center">
-<img src="docs/assets/ecosystem-bento-en.svg" alt="Team Up 10종 에이전트 통합 생태계" width="100%" />
+<img src="docs/assets/ecosystem-bento-en.svg" alt="Team Up 10개 도구 연동" width="100%" />
 </div>
 
-모든 작업 카드는 독립된 Git worktree에서 실행되며, `exclusive_paths` 쓰기 경계 게이트, 결정론적 검증 명령, 읽기 전용 교차 모델 적대적 리뷰를 거칩니다:
-
-- **내장 CLI 8종 + 커스텀**: Codex, Antigravity, Gemini CLI, OpenCode, Kimi Code, CodeBuddy, DSH, Z-Code 및 `~/.teamup/hosts.json`으로 선언 확장하는 임의의 헤드리스 CLI.
-- **Kimi Work 데스크톱**: 대기 시 토큰 소모 없는 Stdio MCP 워치독 플러그인과 명시적 역할 라우팅.
-- **Gemini Web**(선택 고급 구성): 로컬 Streamable HTTP + OAuth 2.0 PKCE 원격 MCP 게이트웨이 및 9개 샌드박스 도구.
+- **내장 CLI 8종 + 커스텀**: Codex, Antigravity, Gemini CLI, OpenCode, Kimi Code, CodeBuddy, DSH, Z-Code. 다른 CLI도 `~/.teamup/hosts.json`에 적으면 바로 연결됩니다.
+- **Kimi Work 데스크톱**: 작업이 배정될 때만 깨어나고, 대기 중에는 한도를 쓰지 않습니다.
+- **Gemini Web (선택)**: 지정한 프로젝트 폴더만 안전하게 수정합니다.
 
 ---
 
-## 자율 5단계 실행 루프 및 워크벤치 화면
+## 작동 방식
 
 <div align="center">
-<img src="docs/assets/process-loop-en.svg" alt="Team Up 자율 5단계 실행 루프" width="100%" />
+<img src="docs/assets/process-loop-en.svg" alt="Team Up 5단계 작업 흐름" width="100%" />
 </div>
 
-### 멀티 에이전트 병렬 칸반
+- **파일 충돌 없음**: 카드마다 별도 브랜치에서 맡은 파일만 수정합니다.
+- **자동 테스트**: 테스트를 통과해야 완료로 인정합니다.
+- **다른 AI가 먼저 검토**: 문제가 나오면 병합을 자동으로 멈춥니다.
+
+### 병렬 보드
 
 <div align="center">
-<img src="docs/assets/en/workbench-kanban.png" alt="Team Up 멀티 에이전트 병렬 칸반" width="96%" />
+<img src="docs/assets/en/workbench-kanban.png" alt="Team Up 병렬 보드" width="96%" />
 </div>
 
-*카드별 독립 Git worktree · `All / Desktop / CLI` 필터 · `Decide — Execute — Review — Accept` 단계 표시줄 및 실시간 캐시 링*
+*여러 카드를 동시에 실행 · 전체 / 데스크톱 / CLI 필터 · 진행 상태와 캐시 한눈에 확인*
 
-### 코드 Diff 및 교차 모델 적대적 리뷰
+### 변경 비교와 교차 검토
 
 <div align="center">
-<img src="docs/assets/en/workbench-diff.png" alt="Team Up 코드 Diff 및 독립 적대적 리뷰" width="96%" />
+<img src="docs/assets/en/workbench-diff.png" alt="Team Up 코드 변경 비교와 교차 검토" width="96%" />
 </div>
 
-*읽기 전용 병렬 리뷰(`Codex` 정확성/경합 + `Antigravity` 보안/회귀) · 차단 이슈 발견 시 자동 fail-closed로 병합 중단*
+*Codex는 로직과 동시성, Antigravity는 보안과 회귀를 점검. 차단 이슈가 있으면 자동 일시정지*
 
-### 계층형 글래스 드로어(할당량 · 캐시 · 보관 · 모바일/Feishu)
+### 한도와 설정
 
 <div align="center">
-<img src="docs/assets/en/workbench-layer2.png" alt="Team Up 계층형 글래스 드로어 및 프로젝트 보관" width="96%" />
+<img src="docs/assets/en/workbench-layer2.png" alt="Team Up 한도, 캐시, 프로젝트 보관" width="96%" />
 </div>
 
-*5탭 프로스트 드로어 · 6개 언어 즉시 전환 · 원클릭 프로젝트 보관/복원 · LAN/Tailscale 모바일 PWA(ETag 304) 및 Feishu 작업 카드*
+*한도·캐시 내역·프로젝트 보관을 한 서랍에 · 6개 언어 전환 · 휴대폰 QR로 진행 확인*
 
 <details>
-<summary>워크벤치 홈 화면 펼치기</summary>
+<summary>홈 화면 보기</summary>
 <div align="center">
-<img src="docs/assets/en/workbench-home.png" alt="Team Up 워크벤치 홈" width="96%" />
+<img src="docs/assets/en/workbench-home.png" alt="Team Up 홈 화면" width="96%" />
 </div>
 </details>
 
 ---
 
-## 정직한 캐시 원장 · 스마트 라우팅 · 로컬 퍼스트 보안
+## 캐시 수치 솔직 공개
 
 <div align="center">
-<img src="docs/assets/cache-trust-bento-en.svg" alt="Team Up 캐시 원장, 할당량 라우팅 및 보안" width="100%" />
+<img src="docs/assets/cache-trust-bento-en.svg" alt="Team Up 캐시 통계, 라우팅, 로컬 보안" width="100%" />
 </div>
 
-### 캐시 산정 기준 (Cache Accounting)
-
-캐시 링은 **계측 가능한 CLI 호출의 프롬프트 입력 캐시 적중률**을 표시하며, 전체 요금 절감률이 아닙니다.
-
-- **계산식**(`src/teamupd/telemetry.py`): `known_cache_read / known_total_in` (`granularity == "call"`, `precision != "unknown"`, `input_tokens > 0`인 계측 호출만 집계). 모든 `unknown` 호출과 `session_summary` 행은 분모에서 엄격히 제외됩니다.
-- **실측 스냅샷**(`2026-12-17` – `2026-12-24`, 총 `3,714`건 호출):
-  - **계측 입력 캐시 적중률**: **`96.94%`** (`125,248,013 / 129,205,079` 토큰)
-  - **호출 커버리지**: 계측 호출 **`676 / 3,714`**건(**`18.2%`**); **`3,038`**건의 `unknown` 호출(**`81.8%`**) 제외(`zcode` `session_summary` 33건 및 미보고 디스패치 82건도 제외).
-  - **계측 샘플 분포**: `dsh`(`deepseek-v4.1-flash`)가 계측 호출의 **`98.4%`**(`665/676`, 계측 입력 토큰의 `74.2%`, 적중률 `97.10%`), `codex`(`gpt-6.2-sol` / `gpt-6.3-astra`)가 **`1.6%`**(`11/676`, 계측 입력 토큰의 `25.8%`, 적중률 `96.48%`).
-  - **제외된 미계측 호스트**: `opencode`(`2,586`건, 주로 `ambiguous_cache_accounting`), `kimicode`(`204`), `geminiweb`(`164`, MCP 미보고), `zcode`(호출 `45` + 요약 `33`), `antigravity`(`3`).
-- **비용 표시 투명성**: 미계측·구독형 호스트는 과금 텔레메트리를 제공하지 않으므로(`costComplete: false`), 납품 단위 비용은 추정하지 않고 의도적으로 `null`로 비워 둡니다.
+- **전체 요금 절감이 아니라 입력 캐시율**: `96.94%`는 캐시 수치를 보고하는 CLI 호출에서 반복 입력이 캐시에 적중한 비율입니다(`known_cache_read / known_total_in` = `125,248,013 / 129,205,079` 토큰).
+- **측정된 호출만 집계**(`2026-12-17` – `2026-12-24`, 총 `3,714`건): 집계 대상은 **`676`건(`18.2%`)**이며, 미보고 **`3,038`건(`81.8%`)**은 추정하지 않고 제외했습니다(요약 33건·미보고 실행 82건도 제외).
+- **676건 구성**: `98.4%` DSH(`deepseek-v4.1-flash`, `97.10%`), `1.6%` Codex(`gpt-6.2-sol` / `gpt-6.3-astra`, `96.48%`). 제외된 `3,038`건에는 미계측 호스트(OpenCode, Kimi Code, Gemini Web, Z-Code, Antigravity)와 DSH/Codex의 미확인 호출 `36`건이 포함됩니다.
+- **비용은 추측하지 않음**: 정액제·미보고 도구는 단가 정보가 없어(`costComplete: false`) 작업당 비용은 비워 둡니다(`null`).
 
 ---
 
-## Agent-First CLI
+## CLI로 바로 호출
 
-`teamupd`를 실행하면 외부 의존성 없는 JSON CLI(`teamup`)가 자동 배포되어 Codex, Antigravity, OpenCode, Gemini CLI, Cursor 등 어떤 에이전트에서도 병렬 작업을 호출할 수 있습니다:
+실행하면 `teamup` 명령이 자동 준비되어 Codex, Antigravity, OpenCode, Gemini CLI, Cursor 등 어떤 에이전트에서도 병렬 작업을 맡길 수 있습니다:
 
 ```bash
-# 데몬 상태, 호스트 신뢰도, 추론 강도, 남은 할당량 확인
+# 도구 상태와 잔여 한도 확인
 teamup status
 
-# Git 저장소를 협업 프로젝트로 등록 (반환된 project.project_id 사용)
+# 로컬 Git 저장소 등록 (반환된 project.project_id 사용)
 teamup projects create --name my-app --workspace /path/to/your-git-repo
 
-# 병렬 카드를 한 번에 배정하고 완료까지 대기
+# 병렬 작업 배정 후 완료까지 대기
 teamup dispatch --project "$PROJECT_ID" --spec-file ./cards.json --approval-mode turbo --wait
 
-# 마스킹된 Diff 확인 후 병합 (비 turbo 모드)
+# 변경 내용 확인 후 병합 (비 turbo 모드)
 teamup diff --task TASK-XXXXXXXX --text
 teamup task accept --task TASK-XXXXXXXX
 ```
 
 ---
 
-## 빠른 시작 및 단계별 사전 요구사항
+## 시작하기
 
-### 단계별 사전 요구사항
+### 필요한 것
 
-1. **데스크톱 워크벤치(바로 실행)**: [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest)에서 네이티브 Tauri v2 설치 파일 다운로드(시스템 Python 3.11+ 자동 재사용 또는 내장 엔진 사용). 소스/CLI 실행 시 **Python 3.11+**(순수 표준 라이브러리, `pip install` 런타임 의존성 없음) + **Git 2.30+**가 필요합니다.
-2. **Coding CLI**: 로컬에 최소 1개 이상의 공식 CLI를 직접 설치하고 로그인해야 합니다(Codex / Antigravity / Gemini CLI / OpenCode / Kimi Code / CodeBuddy / DSH / Z-Code 또는 `~/.teamup/hosts.json` 커스텀 CLI).
-3. **Gemini Web Remote MCP(선택 고급 구성)**: Docker 검증 이미지 + HTTPS 터널(예: Tailscale Funnel) + OAuth 2.0 PKCE 설정이 필요합니다(`teamup remote-mcp setup --lang en`).
+1. **데스크톱 앱**: [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest)에서 설치하면 바로 실행됩니다. (CLI/소스 실행 시 **Python 3.11+**과 **Git 2.30+**만 필요, `pip install` 없음.)
+2. **AI CLI**: 공식 CLI를 로컬에 1개 이상 설치하고 로그인하세요(또는 `~/.teamup/hosts.json`에 추가).
+3. **Gemini Web (선택)**: Docker 테스트 이미지와 HTTPS 터널(예: Tailscale Funnel)이 필요합니다. `teamup remote-mcp setup --lang en`으로 설정하세요.
 
-### 설치 및 실행
+### 명령어로 실행
 
 ```bash
 # 방법 A: 한 줄 설치 및 실행
@@ -135,42 +131,42 @@ curl -fsSL https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/instal
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/gkmG310/team-up/main/scripts/install.ps1 | iex
 
-# 방법 B: uvx로 클론 없이 바로 실행
+# 방법 B: uvx로 바로 실행 (clone 불필요)
 uvx --from git+https://github.com/gkmG310/team-up.git teamup start --open-browser
 
 # 방법 C: 소스에서 실행
 git clone https://github.com/gkmG310/team-up.git && cd team-up
 ./scripts/start_teamupd.sh --open-browser  # Windows: .\scripts\start_teamupd.ps1 -OpenBrowser
 
-# Gemini Web 선택 고급 설정 마법사 (Tailscale Funnel, 인증, Docker 검증 이미지 자동 진단)
+# 선택: Gemini Web 설정 마법사
 teamup remote-mcp setup --lang en
 ```
 
-브라우저에서 `http://127.0.0.1:8766`을 열면 바로 사용할 수 있습니다.
+브라우저에서 `http://127.0.0.1:8766`을 열면 됩니다.
 
-### 미서명 바이너리 및 체크섬 검증
+### 설치 파일 안내
 
-v1.0 이전 데스크톱 설치 파일은 현재 코드 서명이 되어 있지 않습니다:
+v1.0 이전 데스크톱 설치 파일은 현재 코드 서명이 없습니다:
 
-- **macOS**: 현재 `.dmg` / `.app.tar.gz`는 Apple Silicon(`aarch64`) CI 빌드이며 **실제 Mac 기기에서는 아직 수동 검증되지 않았습니다**. Gatekeeper 차단 시 `xattr -cr "/Applications/Team Up.app"`을 실행하세요.
-- **Windows**: SmartScreen 경고가 나타나면 **추가 정보 → 실행**을 선택하세요.
-- **체크섬 검증**: [Releases](https://github.com/gkmG310/team-up/releases/latest)의 `SHA256SUMS.txt`로 해시를 검증하세요(`sha256sum -c SHA256SUMS.txt` 또는 PowerShell `Get-FileHash`).
-- **소스 실행 대안**: 미서명 바이너리 대신 언제든지 `uvx`, 설치 스크립트 또는 `git clone`으로 소스에서 직접 실행할 수 있습니다.
+- **macOS**: 현재 `.dmg`는 Apple Silicon(`aarch64`) CI 빌드이며 **실제 Mac 기기에서 아직 검증되지 않았습니다**. 차단되면 `xattr -cr "/Applications/Team Up.app"`을 실행하세요.
+- **Windows**: SmartScreen 경고가 뜨면 **추가 정보 → 실행**을 누르세요.
+- **해시 확인**: [Releases](https://github.com/gkmG310/team-up/releases/latest)의 `SHA256SUMS.txt`로 파일을 검증하세요(`sha256sum -c SHA256SUMS.txt` 또는 PowerShell `Get-FileHash`).
+- **소스 실행**: 미서명 설치 파일 대신 위의 `uvx`, 스크립트, `git clone`으로 바로 실행할 수 있습니다.
 
 ---
 
-## 문서 안내
+## 문서
 
-| 문서 | 설명 |
+| 문서 | 내용 |
 | :--- | :--- |
-| [HOST-MATRIX.md](HOST-MATRIX.md) | 내장 CLI 어댑터, 데스크톱 협업기 및 선언형 커스텀 확장 매트릭스 |
-| [docs/GEMINI-WEB-MCP.md](docs/GEMINI-WEB-MCP.md) | Gemini Web 원격 MCP 게이트웨이 연동 가이드 (Tailscale Funnel + OAuth 2.0 PKCE) |
-| [docs/WORKER-PROTOCOL.md](docs/WORKER-PROTOCOL.md) | Web / Desktop Worker 연동 프로토콜 v1.0 |
-| [docs/REMOTE-MOBILE-FEISHU.md](docs/REMOTE-MOBILE-FEISHU.md) | 모바일 LAN QR / Tailscale PWA 및 Feishu 봇 설정 가이드 |
-| [docs/START-STOP.md](docs/START-STOP.md) | Windows / macOS / Linux 실행·중지·핫 리로드·문제 해결 |
-| [docs/DESIGN.md](docs/DESIGN.md) | 단일 프로세스 엔진, SQLite 상태 머신, DAG 병렬 및 적대적 리뷰 설계 |
-| [docs/SECURITY.md](docs/SECURITY.md) | 로컬 퍼스트 보안 경계, 크로스 프레임 마스킹 및 위협 모델 |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | 릴리스 이력 및 단일 진실 로드맵 (현재 기준선 `v0.9.2`) |
+| [HOST-MATRIX.md](HOST-MATRIX.md) | 지원 도구 목록과 커스텀 연결 |
+| [docs/GEMINI-WEB-MCP.md](docs/GEMINI-WEB-MCP.md) | Gemini Web 연결 방법 |
+| [docs/WORKER-PROTOCOL.md](docs/WORKER-PROTOCOL.md) | 웹·데스크톱 워커 프로토콜 v1.0 |
+| [docs/REMOTE-MOBILE-FEISHU.md](docs/REMOTE-MOBILE-FEISHU.md) | 휴대폰 확인과 Feishu 봇 |
+| [docs/START-STOP.md](docs/START-STOP.md) | 실행·중지 및 문제 해결 |
+| [docs/DESIGN.md](docs/DESIGN.md) | 내부 구조와 리뷰 방식 |
+| [docs/SECURITY.md](docs/SECURITY.md) | 로컬 안전 경계와 마스킹 |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 릴리스 기록과 로드맵 (현재 기준선 `v0.9.2`) |
 
 ## 라이선스
 
