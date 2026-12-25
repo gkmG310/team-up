@@ -282,7 +282,7 @@ class ServerOpsRoutesMixin:
 
         if path == "/api/models":
             defaults = self.app.store.get_setting("model_defaults", {}) or {}
-            force = str((query.get("refresh") or query.get("force") or [""])[0]).strip().lower() in ("1", "true", "yes")
+            force = (q1("refresh", "") or q1("force", "")).strip().lower() in ("1", "true", "yes")
             if force:
                 data = self.app.quota_bridge.get_models(force_refresh=True, defaults=defaults)
             else:
