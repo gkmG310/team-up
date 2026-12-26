@@ -67,7 +67,7 @@ class DesktopConfigTests(unittest.TestCase):
     def test_tauri_conf_json_schema_window_csp_global_tauri_and_icons(self) -> None:
         conf = json.loads((ROOT / "desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
         self.assertEqual(conf.get("productName"), "Team Up")
-        self.assertEqual(conf.get("version"), "0.9.2")
+        self.assertEqual(conf.get("version"), "0.9.3")
         self.assertEqual(conf.get("identifier"), "dev.teamup.workbench")
         self.assertEqual(conf.get("build", {}).get("frontendDist"), "../ui")
 
@@ -111,7 +111,7 @@ class DesktopConfigTests(unittest.TestCase):
         cargo = tomllib.loads((ROOT / "desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))
         pkg = cargo.get("package", {})
         self.assertEqual(pkg.get("name"), "team-up-desktop")
-        self.assertEqual(pkg.get("version"), "0.9.2")
+        self.assertEqual(pkg.get("version"), "0.9.3")
         self.assertEqual(pkg.get("edition"), "2021")
         self.assertEqual(pkg.get("license-file"), "../../LICENSE")
         self.assertNotIn("license", pkg)
@@ -247,7 +247,7 @@ class PackagingAndDocsTests(unittest.TestCase):
     def test_homebrew_cask_template_format_and_arm64_dmg_name(self) -> None:
         cask = (ROOT / "packaging/homebrew/team-up.rb").read_text(encoding="utf-8")
         self.assertRegex(cask, r'cask\s+"team-up"\s+do')
-        self.assertIn('version "0.9.2"', cask)
+        self.assertIn('version "0.9.3"', cask)
         self.assertIn("depends_on arch: :arm64", cask)
         self.assertIn(
             'url "https://github.com/gkmG310/team-up/releases/download/v#{version}/Team.Up_#{version}_aarch64.dmg"',

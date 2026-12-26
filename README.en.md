@@ -4,7 +4,7 @@
 
 **Put all your local AI coding tools on one team: separate branches, auto-tests, cross-checks before merge.**
 
-[![Version](https://img.shields.io/badge/version-v0.9.2-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.9.3-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.en.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
@@ -127,7 +127,7 @@ teamup task accept --task TASK-XXXXXXXX
 
 ### What You Need
 
-1. **Desktop app**: Download the native installer from [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) — ready out of the box. (Running from CLI/source needs **Python 3.11+** and **Git 2.30+**, zero `pip install`.)
+1. **Desktop app (Windows / macOS)**: Download the native installer from [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) — ready out of the box. (Running from CLI/source on Windows, macOS, or Linux needs **Python 3.11+** and **Git 2.30+**, zero `pip install`.)
 2. **Coding CLIs**: Install and sign in to at least one official CLI on your machine (or add your own in `~/.teamup/hosts.json`).
 3. **Gemini Web (optional)**: Needs the Docker test image and an HTTPS tunnel (such as Tailscale Funnel). Run `teamup remote-mcp setup --lang en`.
 
@@ -205,7 +205,7 @@ Pre-1.0 desktop installers are currently unsigned:
 | [docs/START-STOP.md](docs/START-STOP.md) | Start, stop, and troubleshooting |
 | [docs/DESIGN.md](docs/DESIGN.md) | How the engine and reviews work |
 | [docs/SECURITY.md](docs/SECURITY.md) | Local safety boundaries & redaction |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Release history & roadmap (baseline `v0.9.2`) |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Release history & roadmap (baseline `v0.9.3`) |
 
 ## License
 

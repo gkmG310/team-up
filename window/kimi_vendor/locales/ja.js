@@ -1,4 +1,4 @@
-/* Team Up v0.9.2 locale pack: ja (standalone, strict CSP compatible, pure LF). */
+/* Team Up v0.9.3 locale pack: ja (standalone, strict CSP compatible, pure LF). */
 (function () {
   "use strict";
   var meta = {"code":"ja","nativeName":"日本語","htmlLang":"ja","numberLocale":"ja-JP","direction":"ltr"};
@@ -396,6 +396,8 @@
       "已结束 · 未验收": "終了 · 未検収",
       "工单已结束 · 未验收": "チケット終了 · 未検収",
       "历史已验收": "過去に検収済み",
+      "历史已验收 · 当前未核": "過去に検収済み · 現在未確認",
+      "已验收 · 未核": "検収済み · 未確認",
       "交付核对与独立审查": "納品チェックと独立レビュー",
       "代码改动与独立审查": "コード変更と独立レビュー",
       "额度": "クォータ",

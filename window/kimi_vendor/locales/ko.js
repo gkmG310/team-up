@@ -1,4 +1,4 @@
-/* Team Up v0.9.2 locale pack: ko (standalone, strict CSP compatible, pure LF). */
+/* Team Up v0.9.3 locale pack: ko (standalone, strict CSP compatible, pure LF). */
 (function () {
   "use strict";
   var meta = {"code":"ko","nativeName":"한국어","htmlLang":"ko","numberLocale":"ko-KR","direction":"ltr"};
@@ -396,6 +396,8 @@
       "已结束 · 未验收": "종료됨 · 미검수",
       "工单已结束 · 未验收": "티켓 종료 · 미검수",
       "历史已验收": "이전 검수 완료",
+      "历史已验收 · 当前未核": "이전 검수 완료 · 현재 미확인",
+      "已验收 · 未核": "검수 완료 · 미확인",
       "交付核对与独立审查": "산출물 확인 및 독립 리뷰",
       "代码改动与独立审查": "코드 변경 및 독립 리뷰",
       "额度": "할당량",

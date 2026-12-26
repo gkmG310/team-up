@@ -1,4 +1,4 @@
-/* Team Up v0.9.2 locale pack: zh-CN (standalone, strict CSP compatible, pure LF). */
+/* Team Up v0.9.3 locale pack: zh-CN (standalone, strict CSP compatible, pure LF). */
 (function () {
   "use strict";
   var meta = {"code":"zh-CN","nativeName":"简体中文","htmlLang":"zh-CN","numberLocale":"zh-CN","direction":"ltr"};
@@ -396,6 +396,8 @@
       "已结束 · 未验收": "已结束 · 未验收",
       "工单已结束 · 未验收": "工单已结束 · 未验收",
       "历史已验收": "历史已验收",
+      "历史已验收 · 当前未核": "历史已验收 · 当前未核",
+      "已验收 · 未核": "已验收 · 未核",
       "交付核对与独立审查": "交付核对与独立审查",
       "代码改动与独立审查": "代码改动与独立审查",
       "额度": "额度",

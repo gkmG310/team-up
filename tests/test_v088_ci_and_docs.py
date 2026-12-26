@@ -83,12 +83,6 @@ class TestV088CiAndDocs(unittest.TestCase):
             "build-tauri-desktop:",
             "windows-latest",
             "macos-latest",
-            "ubuntu-22.04",
-            "libxdo-dev",
-            "libssl-dev",
-            "pkg-config",
-            "file",
-            "xdg-utils",
             "working-directory: desktop",
             "npm install",
             "tauri-apps/tauri-action@v0",
@@ -102,6 +96,7 @@ class TestV088CiAndDocs(unittest.TestCase):
             "gh release upload",
         ):
             self.assertIn(required, text, f"Missing expected release workflow clause: {required}")
+        self.assertNotIn("ubuntu-22.04", text, "Linux desktop bundling should be trimmed from release workflow")
         self.assertNotIn("CHANGELOG", text, "Dead CHANGELOG reference must be removed")
 
     def test_contributing_md_has_required_sections_and_no_dead_local_links(self) -> None:

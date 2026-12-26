@@ -1,4 +1,4 @@
-# Team Up CLI 与多端支持矩阵（`v0.9.2`）
+# Team Up CLI 与多端支持矩阵（`v0.9.3`）
 
 Team Up 通过统一的 `CliAdapter` 抽象（`src/teamupd/adapters/`）驱动本机已安装的 AI CLI，所有端在工作台与调度层均由 `/api/hosts` 动态下发元数据，无需硬编码路径或角色列表。
 

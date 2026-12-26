@@ -394,6 +394,8 @@
     "已结束 · 未验收": "Ended · Not accepted",
     "工单已结束 · 未验收": "Ticket closed · Not accepted",
     "历史已验收": "Previously accepted",
+    "历史已验收 · 当前未核": "Previously accepted · Unchecked now",
+    "已验收 · 未核": "Accepted · Unchecked",
     "交付核对与独立审查": "Delivery Check & Independent Review",
     "代码改动与独立审查": "Code Changes & Independent Review",
     "额度": "Quota",

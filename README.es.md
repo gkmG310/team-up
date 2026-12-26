@@ -4,7 +4,7 @@
 
 **Pon a trabajar juntas tus herramientas locales de IA: ramas aisladas, pruebas automáticas y revisión cruzada antes de fusionar.**
 
-[![Version](https://img.shields.io/badge/version-v0.9.2-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.9.3-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.es.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
@@ -118,7 +118,7 @@ teamup task accept --task TASK-XXXXXXXX
 
 ### Qué Necesitas
 
-1. **App de escritorio**: Descarga el instalador en [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) y ábrelo directo. (En modo CLI/fuente solo hace falta **Python 3.11+** y **Git 2.30+**, sin `pip install`.)
+1. **App de escritorio (Windows / macOS)**: Descarga el instalador en [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) y ábrelo directo. (En modo CLI/fuente en Windows, macOS o Linux solo hace falta **Python 3.11+** y **Git 2.30+**, sin `pip install`.)
 2. **Tus CLI de IA**: Instala e inicia sesión en al menos un CLI oficial local (o añade el tuyo en `~/.teamup/hosts.json`).
 3. **Gemini Web (opcional)**: Requiere imagen Docker de pruebas y túnel HTTPS (p. ej. Tailscale Funnel). Ejecuta `teamup remote-mcp setup --lang en`.
 
@@ -166,7 +166,7 @@ Los instaladores anteriores a v1.0 aún no tienen firma digital:
 | [docs/START-STOP.md](docs/START-STOP.md) | Inicio, parada y solución de fallos |
 | [docs/DESIGN.md](docs/DESIGN.md) | Cómo funciona por dentro |
 | [docs/SECURITY.md](docs/SECURITY.md) | Seguridad local y ocultación de claves |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Historial y hoja de ruta (base actual `v0.9.2`) |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Historial y hoja de ruta (base actual `v0.9.3`) |
 
 ## Licencia
 

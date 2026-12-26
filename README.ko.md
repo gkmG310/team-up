@@ -4,7 +4,7 @@
 
 **로컬 AI 코딩 도구를 한 팀으로: 독립 브랜치·자동 테스트·교차 검토 후 병합**
 
-[![Version](https://img.shields.io/badge/version-v0.9.2-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.9.3-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.ko.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
@@ -118,7 +118,7 @@ teamup task accept --task TASK-XXXXXXXX
 
 ### 필요한 것
 
-1. **데스크톱 앱**: [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest)에서 설치하면 바로 실행됩니다. (CLI/소스 실행 시 **Python 3.11+**과 **Git 2.30+**만 필요, `pip install` 없음.)
+1. **데스크톱 앱(Windows / macOS)**: [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest)에서 설치하면 바로 실행됩니다. (Linux 포함 CLI/소스 실행 시 **Python 3.11+**과 **Git 2.30+**만 필요, `pip install` 없음.)
 2. **AI CLI**: 공식 CLI를 로컬에 1개 이상 설치하고 로그인하세요(또는 `~/.teamup/hosts.json`에 추가).
 3. **Gemini Web (선택)**: Docker 테스트 이미지와 HTTPS 터널(예: Tailscale Funnel)이 필요합니다. `teamup remote-mcp setup --lang en`으로 설정하세요.
 
@@ -166,7 +166,7 @@ v1.0 이전 데스크톱 설치 파일은 현재 코드 서명이 없습니다:
 | [docs/START-STOP.md](docs/START-STOP.md) | 실행·중지 및 문제 해결 |
 | [docs/DESIGN.md](docs/DESIGN.md) | 내부 구조와 리뷰 방식 |
 | [docs/SECURITY.md](docs/SECURITY.md) | 로컬 안전 경계와 마스킹 |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | 릴리스 기록과 로드맵 (현재 기준선 `v0.9.2`) |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 릴리스 기록과 로드맵 (현재 기준선 `v0.9.3`) |
 
 ## 라이선스
 

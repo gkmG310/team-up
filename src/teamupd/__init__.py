@@ -7,7 +7,7 @@ import shutil
 import sys
 import sysconfig
 
-VERSION = "0.9.2"
+VERSION = "0.9.3"
 DEPLOYMENT_ID = f"TEAMUP-V{VERSION.replace('.', '')}-LOCAL"
 DEFAULT_PORT = 8766
 

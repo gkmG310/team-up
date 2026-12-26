@@ -4,7 +4,7 @@
 
 **手元の AI コーディングツールをひとつのチームに：個別ブランチ・自動テスト・相互レビュー後にマージ**
 
-[![Version](https://img.shields.io/badge/version-v0.9.2-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.9.3-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.ja.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
@@ -118,7 +118,7 @@ teamup task accept --task TASK-XXXXXXXX
 
 ### 必要なもの
 
-1. **デスクトップ版**：[GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) から入れてすぐ使えます。（CLI / ソース起動は **Python 3.11+** と **Git 2.30+** のみ、`pip install` 不要。）
+1. **デスクトップ版（Windows / macOS）**：[GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) から入れてすぐ使えます。（Linux を含む CLI / ソース起動は **Python 3.11+** と **Git 2.30+** のみ、`pip install` 不要。）
 2. **AI CLI**：手元に公式 CLI を 1 つ以上インストールしてログイン（または `~/.teamup/hosts.json` に追加）。
 3. **Gemini Web（任意）**：Docker 検証イメージと HTTPS トンネル（Tailscale Funnel など）を用意し、`teamup remote-mcp setup --lang en` を実行。
 
@@ -166,7 +166,7 @@ v1.0 以前のインストーラーは現在コード未署名です：
 | [docs/START-STOP.md](docs/START-STOP.md) | 起動・停止とトラブル対処 |
 | [docs/DESIGN.md](docs/DESIGN.md) | 仕組みとレビュー設計 |
 | [docs/SECURITY.md](docs/SECURITY.md) | ローカル安全境界とマスキング |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | リリース履歴と計画（現行ベースライン `v0.9.2`） |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | リリース履歴と計画（現行ベースライン `v0.9.3`） |
 
 ## ライセンス
 

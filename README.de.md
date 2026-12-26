@@ -4,7 +4,7 @@
 
 **Alle lokalen KI-Coding-Tools in einem Team: getrennte Branches, automatische Tests, gegenseitige Prüfung vor dem Merge.**
 
-[![Version](https://img.shields.io/badge/version-v0.9.2-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.9.3-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.de.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
@@ -118,7 +118,7 @@ teamup task accept --task TASK-XXXXXXXX
 
 ### Was Du Brauchst
 
-1. **Desktop-App**: Installer unter [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) laden und direkt starten. (CLI-/Quellcode-Start braucht nur **Python 3.11+** und **Git 2.30+**, kein `pip install`.)
+1. **Desktop-App (Windows / macOS)**: Installer unter [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) laden und direkt starten. (CLI-/Quellcode-Start auf Windows, macOS und Linux braucht nur **Python 3.11+** und **Git 2.30+**, kein `pip install`.)
 2. **KI-CLIs**: Mindestens ein offizielles CLI lokal installieren und anmelden (oder eigenes in `~/.teamup/hosts.json` eintragen).
 3. **Gemini Web (optional)**: Braucht das Docker-Testimage und einen HTTPS-Tunnel (z. B. Tailscale Funnel). Starte `teamup remote-mcp setup --lang en`.
 
@@ -166,7 +166,7 @@ Desktop-Installer vor v1.0 sind derzeit unsigniert:
 | [docs/START-STOP.md](docs/START-STOP.md) | Start, Stopp & Fehlerhilfe |
 | [docs/DESIGN.md](docs/DESIGN.md) | Aufbau & Review-Ablauf |
 | [docs/SECURITY.md](docs/SECURITY.md) | Lokale Sicherheit & Maskierung |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Verlauf & Roadmap (aktueller Stand `v0.9.2`) |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Verlauf & Roadmap (aktueller Stand `v0.9.3`) |
 
 ## Lizenz
 

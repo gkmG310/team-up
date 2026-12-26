@@ -1,4 +1,4 @@
-/* Team Up v0.9.2 locale pack: de (standalone, strict CSP compatible, pure LF). */
+/* Team Up v0.9.3 locale pack: de (standalone, strict CSP compatible, pure LF). */
 (function () {
   "use strict";
   var meta = {"code":"de","nativeName":"Deutsch","htmlLang":"de","numberLocale":"de-DE","direction":"ltr"};
@@ -396,6 +396,8 @@
       "已结束 · 未验收": "Beendet · Nicht abgenommen",
       "工单已结束 · 未验收": "Ticket geschlossen · Nicht abgenommen",
       "历史已验收": "Bereits abgenommen",
+      "历史已验收 · 当前未核": "Bereits abgenommen · Derzeit ungeprüft",
+      "已验收 · 未核": "Abgenommen · Ungeprüft",
       "交付核对与独立审查": "Lieferprüfung & unabhängiges Review",
       "代码改动与独立审查": "Codeänderungen & unabhängiges Review",
       "额度": "Kontingent",

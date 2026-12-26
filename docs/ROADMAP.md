@@ -2,7 +2,7 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项、**合回 `main` 分支（确保 `main` 始终指向最新已发布稳定版）**、在 `main` 上打 tag 并推送；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.9.2`（`main` / `refs/tags/v0.9.2`，最后同步日期：2026-12-24）
+> **现网基线**：`v0.9.3`（`main` / `refs/tags/v0.9.3`，最后同步日期：2026-12-26）
 > **推进总路线（已拍板 · 全球化本地优先主线）**：**`v0.3.0`–`v0.9.0` 全部主线里程碑已发布；后续按需迭代 `v1.0.0`（长期稳定与生态深化）。**
 
 ---
@@ -124,6 +124,10 @@
   - **风险触发异构核验与限 1 轮自动返工（`src/teamupd/risk_review.py`）**：确定性扫描 `security_auth` / `concurrency_lifecycle` / `schema_migration` / `cross_module_core` 四大风险面并接入 `should_auto_review_turbo`；`select_review_roles` 优先挑选异构模型家族评审端（全作者场景安全回退防死锁）；Turbo 遇 `blocker` 时按严格 `reviewId`/`diffFingerprint`/取消/排空围栏触发限 1 轮有界自动返工。
   - **最小已验收项目记忆（`src/teamupd/project_memory.py`）**：纯标准库 SQLite 记忆引擎，严格溯源 `accepted` 任务与 `commit_sha`（仅 `newly_accepted` 写入，跨项目 IDOR 隔离、非空白控制字符先行剥离脱敏、`/**` glob 路径重叠自动失效），在推送端提示词与 MCP 领单载荷自动注入有界上下文，暴露 `GET /api/projects/<pid>/memory`、`POST /api/projects/<pid>/memory/<mid>/invalidate` 与 `teamup memory list|invalidate`。
   - **Web / Desktop Worker 开放接入规范（`src/teamupd/worker_protocol.py` + `docs/WORKER-PROTOCOL.md`）**：固化 `WORKER_PROTOCOL_VERSION = "1.0"` 与 10 工具沙箱契约，支持 `~/.teamup/hosts.json` `pullWorkers` 声明式扩展（SSRF 变体 IPv4 拦截、stat 键控缓存与自定义 `maxConcurrency`），暴露 `GET /api/ops/worker-protocol` 与离线 `teamup worker-protocol`；同步修复 `scripts/start_teamupd.ps1` 在局域网 `0.0.0.0:8766` 模式下的监听检测。
+- [x] **`v0.9.3`**（`refs/tags/v0.9.3`，Tier 1+2 深度重构 + 五大巨石模块化拆解 + P0 脱敏修复 + 103/103 全量绿灯 + v7.2 实机 QA PASS + Win/Mac 桌面发版流水线收敛）
+  - **Tier 1+2 清理与五大核心巨石模块化**：完成 `server` / `store` / `workers` / `workbench` 等核心巨石零行为变更拆分与兼容重导出，修复 P0 敏感信息脱敏缺陷，全套 103/103 自动化测试 100% 通过。
+  - **v7.2 实机 QA 全量收口**：闭环解决 diff 409、成员胶囊同步、6 语种文案补全（含「历史已验收 · 当前未核」「已验收 · 未核」全量对齐）、看板 LRU、ARIA 焦点、Toast 回放与 `/api/models` SWR 刷新参数问题，同步 `sw.js` 缓存至 `teamup-static-shell-v093-r1`。
+  - **桌面发版流水线聚焦 Windows & macOS**：`.github/workflows/release-desktop.yml` 收敛为 `windows-latest` + `macos-latest` 原生桌面安装包与 Python wheel/sdist/`SHA256SUMS.txt` 发布（源码与 CLI 继续全平台兼容 Windows / macOS / Linux）。
 
 ---
 

@@ -4,7 +4,7 @@
 
 **让手头所有 AI 编程工具组队干活：各自改代码、自动跑测试、互相挑错后再合入**
 
-[![Version](https://img.shields.io/badge/version-v0.9.2-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.9.3-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.en.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
@@ -127,7 +127,7 @@ teamup task accept --task TASK-XXXXXXXX
 
 ### 准备什么
 
-1. **桌面版**：去 [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) 下安装包，装完即用。（不装桌面版、改用命令行启动，需 **Python 3.11+** 和 **Git 2.30+**，零额外依赖。）
+1. **桌面版（Windows / macOS）**：去 [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) 下安装包，装完即用。（不装桌面版或在 Linux 改用命令行/源码启动，需 **Python 3.11+** 和 **Git 2.30+**，零额外依赖。）
 2. **AI 工具**：本机装好并登录至少 1 个官方命令行 AI（或在 `~/.teamup/hosts.json` 配自己的工具）。
 3. **Gemini 网页端（可选）**：需自备 Docker 测试镜像和 HTTPS 通道（如 Tailscale Funnel），跑 `teamup remote-mcp setup` 一键配好。
 
@@ -205,7 +205,7 @@ teamup remote-mcp setup
 | [docs/START-STOP.md](docs/START-STOP.md) | 启停脚本与常见问题 |
 | [docs/DESIGN.md](docs/DESIGN.md) | 内部设计与评审机制 |
 | [docs/SECURITY.md](docs/SECURITY.md) | 本地安全边界与脱敏说明 |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | 版本记录与路线图（当前基线 `v0.9.2`） |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 版本记录与路线图（当前基线 `v0.9.3`） |
 
 ## 许可
 
