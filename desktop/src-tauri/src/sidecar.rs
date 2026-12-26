@@ -56,7 +56,11 @@ impl Default for SidecarConfig {
             host: DEFAULT_HOST.to_string(),
             port: DEFAULT_PORT,
             python_candidates: default_python_candidates(),
-            repo_root: detect_repo_root(),
+            repo_root: if crate::integrity::should_enforce_integrity() {
+                None
+            } else {
+                detect_repo_root()
+            },
             resource_dir: None,
             bundled_sidecar_bin: detect_bundled_sidecar_bin(),
         }
@@ -379,6 +383,11 @@ fn preflight_python(
     }
 }
 
+enum SpawnError {
+    Integrity(String),
+    Launch(String),
+}
+
 pub struct SidecarManager {
     config: SidecarConfig,
     child: Option<Child>,
@@ -448,9 +457,32 @@ impl SidecarManager {
         }
     }
 
+    fn resolve_engine_root(&self, enforce_integrity: bool) -> Option<PathBuf> {
+        if enforce_integrity {
+            // In enforced release mode, never trust repo_root (TEAMUP_REPO_ROOT, cwd, or install-dir decoy).
+            detect_bundled_engine_root(self.config.resource_dir.as_deref())
+        } else {
+            self.config
+                .repo_root
+                .clone()
+                .or_else(|| detect_bundled_engine_root(self.config.resource_dir.as_deref()))
+        }
+    }
+
     /// Reuse an already-running local teamupd instance, or launch via system Python >= 3.11,
     /// falling back to the bundled standalone sidecar binary.
     pub fn ensure_running(&mut self) -> SidecarStatus {
+        self.ensure_running_with_policy(
+            crate::integrity::should_enforce_integrity(),
+            crate::integrity::embedded_manifest_sha256(),
+        )
+    }
+
+    fn ensure_running_with_policy(
+        &mut self,
+        enforce_integrity: bool,
+        expected_manifest_sha256: &str,
+    ) -> SidecarStatus {
         self.refresh_child_state();
         if self.cancel_flag.load(Ordering::Relaxed) {
             return self.status();
@@ -470,31 +502,47 @@ impl SidecarManager {
         }
 
         if self.child.is_none() {
-            let effective_engine_root = self
-                .config
-                .repo_root
-                .clone()
-                .or_else(|| detect_bundled_engine_root(self.config.resource_dir.as_deref()));
+            let effective_engine_root = self.resolve_engine_root(enforce_integrity);
             self.engine_mode = None;
 
             let mut bundled_attempted = false;
-            if let Err(py_err) = self.spawn_python_sidecar() {
+            if let Err(py_err) = self.spawn_python_sidecar_with_policy(
+                enforce_integrity,
+                expected_manifest_sha256,
+            ) {
                 if self.cancel_flag.load(Ordering::Relaxed) {
                     return self.status();
                 }
-                self.last_error = Some(py_err);
-                match self.spawn_bundled_sidecar(effective_engine_root.as_deref()) {
-                    Ok(()) => {
-                        bundled_attempted = true;
-                        self.last_error = None;
-                    }
-                    Err(bundle_err) => {
-                        self.last_error = Some(format!(
-                            "{}; bundled sidecar fallback failed: {}",
-                            self.last_error.take().unwrap_or_default(),
-                            bundle_err
-                        ));
+                match py_err {
+                    SpawnError::Integrity(integrity_err) => {
+                        // Never fall back past an integrity verification failure.
+                        self.last_error = Some(integrity_err);
                         return self.status();
+                    }
+                    SpawnError::Launch(launch_err) => {
+                        self.last_error = Some(launch_err);
+                        match self.spawn_bundled_sidecar_with_policy(
+                            effective_engine_root.as_deref(),
+                            enforce_integrity,
+                            expected_manifest_sha256,
+                        ) {
+                            Ok(()) => {
+                                bundled_attempted = true;
+                                self.last_error = None;
+                            }
+                            Err(SpawnError::Integrity(integrity_err)) => {
+                                self.last_error = Some(integrity_err);
+                                return self.status();
+                            }
+                            Err(SpawnError::Launch(bundle_err)) => {
+                                self.last_error = Some(format!(
+                                    "{}; bundled sidecar fallback failed: {}",
+                                    self.last_error.take().unwrap_or_default(),
+                                    bundle_err
+                                ));
+                                return self.status();
+                            }
+                        }
                     }
                 }
             }
@@ -518,13 +566,20 @@ impl SidecarManager {
                 self.refresh_child_state();
                 if self.child.is_none() {
                     if !bundled_attempted {
-                        match self.spawn_bundled_sidecar(effective_engine_root.as_deref()) {
+                        match self.spawn_bundled_sidecar_with_policy(
+                            effective_engine_root.as_deref(),
+                            enforce_integrity,
+                            expected_manifest_sha256,
+                        ) {
                             Ok(()) => {
                                 bundled_attempted = true;
                                 deadline = Instant::now() + Duration::from_secs(15);
                                 continue;
                             }
-                            Err(bundle_err) => {
+                            Err(SpawnError::Integrity(integrity_err)) => {
+                                self.last_error = Some(integrity_err);
+                            }
+                            Err(SpawnError::Launch(bundle_err)) => {
                                 self.last_error = Some(format!(
                                     "{}; bundled sidecar fallback failed: {}",
                                     self.last_error.take().unwrap_or_default(),
@@ -542,24 +597,42 @@ impl SidecarManager {
         self.status()
     }
 
-    fn spawn_python_sidecar(&mut self) -> Result<(), String> {
+    fn spawn_python_sidecar_with_policy(
+        &mut self,
+        enforce_integrity: bool,
+        expected_manifest_sha256: &str,
+    ) -> Result<(), SpawnError> {
         if !is_loopback_host(&self.config.host) {
-            return Err(format!(
+            return Err(SpawnError::Launch(format!(
                 "refusing to bind sidecar to non-loopback host '{}'",
                 self.config.host
-            ));
+            )));
         }
 
-        let effective_engine_root = self
-            .config
-            .repo_root
-            .clone()
-            .or_else(|| detect_bundled_engine_root(self.config.resource_dir.as_deref()));
+        let effective_engine_root = self.resolve_engine_root(enforce_integrity);
+
+        if enforce_integrity {
+            let engine_root = effective_engine_root.as_deref().ok_or_else(|| {
+                SpawnError::Integrity(
+                    "Bundled engine integrity check failed (bundled engine directory not found)"
+                        .to_string(),
+                )
+            })?;
+            if let Err(err) =
+                crate::integrity::verify_bundled_engine(engine_root, expected_manifest_sha256)
+            {
+                return Err(SpawnError::Integrity(format!(
+                    "Bundled engine integrity check failed ({})",
+                    err
+                )));
+            }
+        }
+
         let port_str = self.config.port.to_string();
         let mut errors: Vec<String> = Vec::new();
         for candidate in &self.config.python_candidates {
             if self.cancel_flag.load(Ordering::Relaxed) {
-                return Err("sidecar launch cancelled".to_string());
+                return Err(SpawnError::Launch("sidecar launch cancelled".to_string()));
             }
             if let Err(preflight_err) = preflight_python(
                 candidate,
@@ -596,19 +669,24 @@ impl SidecarManager {
             }
         }
 
-        Err(format!(
+        Err(SpawnError::Launch(format!(
             "unable to launch `python -B -m teamupd --port {}` ({})",
             port_str,
             errors.join("; ")
-        ))
+        )))
     }
 
-    fn spawn_bundled_sidecar(&mut self, _engine_root: Option<&Path>) -> Result<(), String> {
+    fn spawn_bundled_sidecar_with_policy(
+        &mut self,
+        engine_root: Option<&Path>,
+        enforce_integrity: bool,
+        expected_manifest_sha256: &str,
+    ) -> Result<(), SpawnError> {
         if !is_loopback_host(&self.config.host) {
-            return Err(format!(
+            return Err(SpawnError::Launch(format!(
                 "refusing to bind sidecar to non-loopback host '{}'",
                 self.config.host
-            ));
+            )));
         }
 
         let bin = self
@@ -616,7 +694,22 @@ impl SidecarManager {
             .bundled_sidecar_bin
             .as_ref()
             .filter(|p| p.is_file())
-            .ok_or_else(|| "bundled sidecar binary not found".to_string())?;
+            .ok_or_else(|| SpawnError::Launch("bundled sidecar binary not found".to_string()))?;
+
+        if enforce_integrity {
+            let bundled_root = detect_bundled_engine_root(self.config.resource_dir.as_deref())
+                .or_else(|| engine_root.map(Path::to_path_buf));
+            if let Err(err) = crate::integrity::verify_bundled_sidecar(
+                bin,
+                bundled_root.as_deref(),
+                expected_manifest_sha256,
+            ) {
+                return Err(SpawnError::Integrity(format!(
+                    "Bundled sidecar integrity check failed ({})",
+                    err
+                )));
+            }
+        }
 
         let port_str = self.config.port.to_string();
         let mut cmd = Command::new(bin);
@@ -641,7 +734,10 @@ impl SidecarManager {
                 self.last_error = None;
                 Ok(())
             }
-            Err(err) => Err(format!("bundled sidecar spawn failed: {}", err)),
+            Err(err) => Err(SpawnError::Launch(format!(
+                "bundled sidecar spawn failed: {}",
+                err
+            ))),
         }
     }
 
@@ -892,5 +988,115 @@ mod tests {
                 && v == Some(std::ffi::OsStr::new("1"))
         });
         assert!(has_no_bytecode, "PYTHONDONTWRITEBYTECODE=1 must be set");
+    }
+
+    #[test]
+    fn enforced_integrity_ignores_repo_root_and_fails_closed_when_bundle_missing() {
+        let base = unique_temp_dir("enforced-missing-bundle");
+        let decoy_repo = base.join("decoy-repo");
+        make_engine_root(&decoy_repo);
+
+        // Allocate an ephemeral unused loopback port so probe_loopback_health returns false immediately.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut mgr = SidecarManager::new(SidecarConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            python_candidates: vec!["nonexistent-python-binary-for-test".to_string()],
+            repo_root: Some(decoy_repo.clone()),
+            resource_dir: Some(base.join("empty-resources")),
+            bundled_sidecar_bin: None,
+        });
+
+        assert_eq!(mgr.resolve_engine_root(true), None);
+        assert_eq!(mgr.resolve_engine_root(false), Some(decoy_repo));
+
+        let fake_sha = "a".repeat(64);
+        let status = mgr.ensure_running_with_policy(true, &fake_sha);
+        assert!(!status.running);
+        assert!(!status.healthy);
+        assert_eq!(status.engine_mode, None);
+        let err = status.last_error.expect("expected integrity error");
+        assert!(
+            err.contains("Bundled engine integrity check failed"),
+            "unexpected error: {}",
+            err
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn enforced_integrity_does_not_fallback_to_sidecar_on_engine_tamper() {
+        let base = unique_temp_dir("enforced-no-fallback");
+        let resources = base.join("resources");
+        let engine = resources.join("engine");
+        make_engine_root(&engine);
+
+        let py_file = engine.join("src").join("teamupd").join("__init__.py");
+        std::fs::write(&py_file, b"VERSION = \"0.9.3\"\n").unwrap();
+
+        let sidecar_bin = base.join("teamupd-sidecar.exe");
+        std::fs::write(&sidecar_bin, b"INTACT-SIDECAR-BINARY").unwrap();
+
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(
+            "src/teamupd/__init__.py".to_string(),
+            crate::integrity::sha256_file(&py_file).unwrap(),
+        );
+        let manifest = crate::integrity::IntegrityManifest {
+            schema: crate::integrity::INTEGRITY_SCHEMA_V1.to_string(),
+            version: "0.9.3".to_string(),
+            sidecar: crate::integrity::SidecarIntegrity {
+                filename: "teamupd-sidecar.exe".to_string(),
+                sha256: crate::integrity::sha256_file(&sidecar_bin).unwrap(),
+                stub: false,
+            },
+            files,
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        std::fs::write(
+            engine.join(crate::integrity::INTEGRITY_MANIFEST_FILENAME),
+            &manifest_bytes,
+        )
+        .unwrap();
+        let manifest_sha = crate::integrity::sha256_bytes(&manifest_bytes);
+
+        // Tamper with engine file while leaving INTEGRITY.json and sidecar_bin completely intact.
+        std::fs::write(&py_file, b"VERSION = \"0.9.3\"\n# tampered\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut mgr = SidecarManager::new(SidecarConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            python_candidates: vec!["nonexistent-python-binary-for-test".to_string()],
+            repo_root: None,
+            resource_dir: Some(resources),
+            bundled_sidecar_bin: Some(sidecar_bin),
+        });
+
+        let status = mgr.ensure_running_with_policy(true, &manifest_sha);
+        assert!(!status.running);
+        assert!(!status.healthy);
+        assert_eq!(status.managed_pid, None);
+        assert_eq!(status.engine_mode, None);
+        let err = status.last_error.expect("expected tamper error");
+        assert!(
+            err.contains("Bundled engine integrity check failed"),
+            "expected engine integrity failure without fallback, got: {}",
+            err
+        );
+        assert!(
+            !err.contains("bundled sidecar fallback"),
+            "must NOT attempt bundled sidecar fallback after integrity failure: {}",
+            err
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

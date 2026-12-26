@@ -89,6 +89,7 @@ By submitting a pull request or contribution to this repository, you agree that 
 - [README.md](README.md) / [README.zh-CN.md](README.zh-CN.md) — Project overview and quick start
 - [docs/DESIGN.md](docs/DESIGN.md) — Core architecture and orchestration model
 - [docs/SECURITY.md](docs/SECURITY.md) — Local threat model and security boundaries
+- [docs/RELEASE-SECURITY.md](docs/RELEASE-SECURITY.md) — Release signing, checksum verification, and SLSA provenance SOP
 - [docs/START-STOP.md](docs/START-STOP.md) — Cross-platform start/stop and troubleshooting
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Version history and roadmap
 - [HOST-MATRIX.md](HOST-MATRIX.md) — Supported CLI and agent adapters

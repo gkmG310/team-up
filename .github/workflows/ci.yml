@@ -94,6 +94,7 @@ jobs:
               'test_v090_*.py',
               'test_v091_*.py',
               'test_v092_*.py',
+              'test_v094_*.py',
           ]
           files = []
           for pat in patterns:

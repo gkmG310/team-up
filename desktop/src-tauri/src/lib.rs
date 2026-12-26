@@ -1,4 +1,5 @@
 pub mod doctor;
+pub mod integrity;
 pub mod sidecar;
 
 use doctor::DoctorReport;
@@ -226,11 +227,13 @@ pub fn run() {
         ])
         .setup(|app| {
             if let Some(state) = app.try_state::<AppState>() {
-                let sidecar = Arc::clone(&state.sidecar);
                 let resource_dir = app.path().resource_dir().ok();
+                if let Ok(mut mgr) = state.sidecar.lock() {
+                    mgr.set_resource_dir(resource_dir);
+                }
+                let sidecar = Arc::clone(&state.sidecar);
                 tauri::async_runtime::spawn_blocking(move || {
                     if let Ok(mut mgr) = sidecar.lock() {
-                        mgr.set_resource_dir(resource_dir);
                         let _ = mgr.ensure_running();
                     }
                 });

@@ -22,7 +22,8 @@ Include the Team Up version, OS, reproduction steps, and impact. Please redact a
 Team Up runs as a local-first daemon bound to loopback (`127.0.0.1`) by default, with Git worktree write-scope gates, subprocess environment scrubbing, secret/PEM redaction, and isolated Docker verification for remote MCP code tasks.
 
 - Full local threat model and built-in gates: [docs/SECURITY.md](docs/SECURITY.md)
-- Pre-1.0 desktop installers are currently unsigned; verify release downloads against `SHA256SUMS.txt` on the [Releases](https://github.com/gkmG310/team-up/releases/latest) page, or run directly from source.
+- Release checksums, Ed25519 signature (`SHA256SUMS.txt.sig`), and SLSA verification SOP: [docs/RELEASE-SECURITY.md](docs/RELEASE-SECURITY.md) (trusted public key: [packaging/allowed_signers](packaging/allowed_signers))
+- Pre-1.0 desktop installers are currently unsigned by commercial OS certificates; verify release downloads against `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` on the [Releases](https://github.com/gkmG310/team-up/releases/latest) page, or run directly from source.
 
 ### Out of Scope / 明确不防御的威胁
 

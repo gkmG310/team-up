@@ -27,13 +27,12 @@ jobs:
           python -m pip install --upgrade pip build
           python -m build --sdist --wheel --outdir dist/
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate Python SHA256SUMS.txt
         shell: bash
         run: |
           set -euo pipefail
-          cd dist
-          sha256sum *.whl *.tar.gz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          python scripts/release_integrity.py checksums --dir dist --out dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
 
       - name: Upload Python distribution artifacts
         uses: actions/upload-artifact@v4
@@ -80,11 +79,24 @@ jobs:
       - name: Build sidecar and stage desktop bundle
         run: python scripts/prepare_desktop_bundle.py --build-sidecar
 
+      - name: Verify desktop bundle integrity and real sidecar
+        run: python scripts/prepare_desktop_bundle.py --verify-only --require-real-sidecar
+
       - name: Build and publish draft release via Tauri Action (tag push)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         with:
           projectPath: desktop
           tagName: ${{ github.ref_name }}
@@ -110,24 +122,100 @@ jobs:
           path: desktop/src-tauri/target/release/bundle/**
 
   publish-python-assets:
-    name: Attach Python Wheel, Sdist & Checksums to Release
+    name: Attach Python Wheel, Checksums, Signature & SLSA Provenance
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-python-wheel, build-tauri-desktop]
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Download Python distribution artifacts
         uses: actions/download-artifact@v4
         with:
           name: python-dist
           path: dist
 
-      - name: Upload Python assets to GitHub Release
+      - name: Upload Python wheel and sdist to GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          gh release upload "$RELEASE_TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt --repo "$GH_REPO" --clobber
+          gh release upload "$RELEASE_TAG" dist/*.whl dist/*.tar.gz --repo "$GH_REPO" --clobber
+
+      - name: Download all release assets and generate complete SHA256SUMS.txt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+          gh release download "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
+            --dir release-assets \
+            --clobber \
+            --pattern "*.exe" \
+            --pattern "*.msi" \
+            --pattern "*.dmg" \
+            --pattern "*.app.tar.gz" \
+            --pattern "*.whl" \
+            --pattern "*.tar.gz"
+          rm -f release-assets/*-src.tar.gz
+          python scripts/release_integrity.py checksums \
+            --dir release-assets \
+            --out release-assets/SHA256SUMS.txt
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Sign, verify, and upload SHA256SUMS.txt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          TEAMUP_RELEASE_SIGNING_KEY: ${{ secrets.TEAMUP_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "${TEAMUP_RELEASE_SIGNING_KEY:-}" ]; then
+            python scripts/release_integrity.py sign --file release-assets/SHA256SUMS.txt
+            python scripts/release_integrity.py verify \
+              --dir release-assets \
+              --allowed-signers packaging/allowed_signers \
+              --require-signature
+            gh release upload "$RELEASE_TAG" \
+              release-assets/SHA256SUMS.txt \
+              release-assets/SHA256SUMS.txt.sig \
+              --repo "$GH_REPO" \
+              --clobber
+          else
+            echo "::warning::TEAMUP_RELEASE_SIGNING_KEY is not configured; uploading unsigned SHA256SUMS.txt."
+            python scripts/release_integrity.py verify --dir release-assets
+            gh release upload "$RELEASE_TAG" \
+              release-assets/SHA256SUMS.txt \
+              --repo "$GH_REPO" \
+              --clobber
+          fi
+
+      - name: Attest build provenance (SLSA)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/*.exe
+            release-assets/*.msi
+            release-assets/*.dmg
+            release-assets/*.gz
+            release-assets/*.whl
