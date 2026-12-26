@@ -72,7 +72,8 @@ def _markdown_destination(raw: str) -> str:
 
 def check_document_links(root: Path) -> list[str]:
     violations: list[str] = []
-    documents = [root / "README.md", root / "README.en.md"]
+    documents = [root / "README.md", root / "README.zh-CN.md"]
+    documents.extend(sorted(p for p in root.glob("README.*.md") if p.name != "README.zh-CN.md"))
     documents.extend(sorted((root / "docs").glob("*.md")))
     for document in documents:
         if not document.is_file():
@@ -125,7 +126,7 @@ def check_readme_versions(root: Path) -> list[str]:
     version, violations = _version_from_init(root)
     if not version:
         return violations
-    for name in ("README.md", "README.en.md"):
+    for name in ("README.md", "README.zh-CN.md"):
         path = root / name
         try:
             text = _read_text(path)

@@ -1,0 +1,60 @@
+name: Bug Report / 问题反馈
+description: Report a reproducible bug in Team Up (desktop app, daemon, CLI, or MCP)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please redact tokens, API keys, cookies, and private paths before pasting logs.
+        提交前请先脱敏日志中的 Token、密钥或本机私密路径。
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform / 运行方式
+      options:
+        - Windows Desktop Installer (.exe / .msi)
+        - macOS Apple Silicon Desktop (.dmg)
+        - Source / CLI / uvx (Windows)
+        - Source / CLI / uvx (macOS)
+        - Source / CLI / uvx (Linux)
+        - Gemini Web Remote MCP
+        - Kimi Work Stdio MCP
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Team Up Version / 版本号
+      placeholder: "e.g. v0.9.3"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 问题描述
+      description: Describe what went wrong and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      placeholder: |
+        1. Start Team Up with ...
+        2. Run or click ...
+        3. See error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted output (`teamup status` or error log) / 脱敏日志（可选）
+      description: Paste relevant redacted terminal output, Doctor output, or screenshots.
+      render: text
+    validations:
+      required: false

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private) / 安全漏洞私密报告
+    url: https://github.com/gkmG310/team-up/security/advisories/new
+    about: Report unpatched security issues privately instead of opening a public issue.
+  - name: Questions & hosts.json Sharing / 问答与配置分享
+    url: https://github.com/gkmG310/team-up/discussions
+    about: Ask usage questions, share custom hosts.json setups, or discuss ideas.

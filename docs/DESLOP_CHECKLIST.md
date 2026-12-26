@@ -9,7 +9,7 @@ python -m unittest tests.test_v071_repo_hygiene tests.test_v070_env_sync_and_rel
 
 门禁返回非零即停止合入，按输出的 `file:line` 修复后重跑。
 
-- [ ] **文档死链**：检查 `README.md`、`README.en.md`、`docs/*.md` 的 Markdown 与 HTML 本地相对链接；目标必须真实存在。外链、`mailto:`、纯锚点和围栏代码示例不参与检查。
+- [ ] **文档死链**：检查 `README.md`、`README.zh-CN.md`（及其他 `README.*.md`）、`docs/*.md` 的 Markdown 与 HTML 本地相对链接；目标必须真实存在。外链、`mailto:`、纯锚点和围栏代码示例不参与检查。
 - [ ] **双语 README 同步**：两份 README 的版本徽章与基线版本都严格等于 `src/teamupd/__init__.py` 的 `VERSION`；改版本时同提交更新两处，不保留上一基线。
 - [ ] **无主过程文档拦截**：仓库根目录和 `docs/` 不得出现 `tmp_*`、`scratch_*`、`*_DRAFT.md`、`HANDOFF-*.md`；临时材料留在任务系统或工作区外，长期文档必须有明确维护归属。
 - [ ] **AI 施工噪音拦截**：`src/` 与 `scripts/` 的 Python 注释不得含 `# Wave 1:`、`# Step 2.1:`、`# Batch 3:` 等施工波次编号；保留解释当前机制的有效注释，以及正常版本号、P0–P2 优先级和历史 R9 引用。

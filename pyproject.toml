@@ -9,7 +9,7 @@ requires-python = ">=3.11"
 dependencies = []
 license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
-readme = "README.en.md"
+readme = "README.md"
 authors = [{name = "Team Up contributors"}]
 
 [project.urls]

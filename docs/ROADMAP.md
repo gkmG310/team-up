@@ -32,10 +32,10 @@
   - **A3. 只读多端对抗评审会（`reviewCommittee`）**：复用句柄绑定 Authenticode + 隔离只读临时目录与 14,000 字总预算脱敏 diff 底座，支持 `committee`（`codex` 正确性/竞态 + `antigravity` 安全/回归并行）与 `advisor` 单端模式；`turbo` 自动合入按 Option A 阈值（≥2 卡 或 ≥3 文件 或 ≥150 行）自动触发合入前门禁并在阻断/无评审端时 fail-closed 暂停合入；`POST /api/reviews/run` 与 `POST /api/reviews/rework` 及人工放行均强绑定 `reviewId + diffFingerprint`（含 `projectId`）并在验收锁与一致 WAL MVCC 读快照下校验；工作台支持结构化 `file:line` 展示、一键转返工（传递重置下游 DAG）与人工复核放行合入。
   - **A4. 轻量浏览器桌面通知（`notifySinks`）**：零外部依赖接入浏览器 `Notification` API，显式开关，仅在后台且任务完成/评审阻断/失败时去重弹窗并写入提醒审计区（支持历史回放与过期事件水位抑制）。
 - [x] **`v0.4.0`**（`refs/tags/v0.4.0` / `4588ff1`）
-  - **B1. 各端 CLI 彻底解耦与插件化适配**：抽象统一 `CliAdapter` 契约与注册表（`src/teamupd/adapters/`），8 个内置适配器（原 `v0.4.0` 含 Codex / Antigravity / OpenCode / Kimi Code / Z-Code / DSH / Claude Code / Gemini CLI；后续 `MITNC-1.0` 清理已移除内置 `claude_code` 适配器，由 `CodeBuddy` 组成现行 8 个内置 CLI）；支持声明式 `~/.teamup/hosts.json` 与环境变量覆盖、新增自定义 CLI 端及主控候选（含 Win32 无重解析句柄安全读盘、保留字防护与世代同步栅栏）；额度桥（`quota_bridge.py`）支持可选 `cc-switch` Provider 与无插件开箱降级；后端调度/认领/讨论/比稿/蓝图与前端工作台（`/api/hosts` 动态驱动角色名、模型胶囊、主控选项、成员抽屉、粘性分离派工/比稿名单预检与禁用成员阻断、Ops `CLI 插件注册表`）全链路解耦。
+  - **B1. 各端 CLI 彻底解耦与插件化适配**：抽象统一 `CliAdapter` 契约与注册表（`src/teamupd/adapters/`），8 个内置适配器（现行 `MITNC-1.0` 矩阵：Codex / Antigravity / OpenCode / Kimi Code / Z-Code / DSH / CodeBuddy / Gemini CLI）；支持声明式 `~/.teamup/hosts.json` 与环境变量覆盖、新增自定义 CLI 端及主控候选（含 Win32 无重解析句柄安全读盘、保留字防护与世代同步栅栏）；额度桥（`quota_bridge.py`）支持可选 `cc-switch` Provider 与无插件开箱降级；后端调度/认领/讨论/比稿/蓝图与前端工作台（`/api/hosts` 动态驱动角色名、模型胶囊、主控选项、成员抽屉、粘性分离派工/比稿名单预检与禁用成员阻断、Ops `CLI 插件注册表`）全链路解耦。
 - [x] **`v0.5.0`**（`refs/tags/v0.5.0` / `fcc5bdf`）
   - **B2. 历史遗留代码瘦身**：清理旧版 R1–R10 / V2.4.2 归档清单、旧安装包、历史单端 fixtures、旧 KimiWork 插件壳与废弃脚本（移除 66 项旧资产，保留现行 `src/teamupd/`、`src/trisession/` 与 `window/kimi_vendor/` 底座）。
-  - **B3. 开源文档与契约刷新**：重写 `README.md`、`HOST-MATRIX.md`、`docs/START-STOP.md`、`docs/DESIGN.md`、`docs/SECURITY.md` 与 `THIRD_PARTY_NOTICES.md` 对齐 `v0.5.0` 插件化多端架构与 5 分钟上手指南。
+  - **B3. 源码开放文档与契约刷新**：重写 `README.md`、`HOST-MATRIX.md`、`docs/START-STOP.md`、`docs/DESIGN.md`、`docs/SECURITY.md` 与 `THIRD_PARTY_NOTICES.md` 对齐 `v0.5.0` 插件化多端架构与 5 分钟上手指南。
   - **B4. 跨平台基础兼容（macOS / Linux）**：补齐 `headless_job.py` / `runtime.py` / `scheduler.py` / `store.py` / `daemon.py` 的 POSIX 隔离进程组生命周期、启动前原子 `launching` 登记、取消/重派/返工原事务原子排空持锁与单调 `drained` 对称 CAS、旧 `v0.4.0` 升级库未证实排空取消行保护（零盲杀）、分批重启逐路径幂等回收，以及纯 LF `scripts/start_teamupd.sh` / `scripts/stop_teamupd.sh`（支持 Linux `NULARGV:` 无损解析与 macOS `ps` 引号/空格路径精确匹配）。
 - [x] **`v0.6.0`**（`refs/tags/v0.6.0` / U1 Slice 1 `89947aa` + Slice 2 `47de739`）
   - **U1 Slice 1（Codex R3 APPROVED）**：以 `TeamUp-U1.html` 为唯一交互基准，完成三区布局、250px 常驻项目/会话管理栏、双 7px 独立可拖动分隔条（指针/键盘/双击重置/折叠与窄屏还原）、深黑与明白双主题 A11y 对比度、完整保留现版实时多卡看板/甘特图/动效与切会话内存态草稿/滚动锚点保持。
@@ -56,7 +56,7 @@
   - **防抖、节流与优先级保护**：单后台守护线程单槽播放，支持 `3.0s` 同任务同类冷却、`0.8s` 全局最小间隔、已消费 `ready` 后短窗内 `attention` 自动延迟至剩余间隔补播（无需第三条事件）、待播 `attention` 防 `ready` 覆盖、`close()` 即时唤醒丢弃及 `TEAMUP_SOUND_NOTIFY=0` 开关；`TeamUpApp` 默认 `sound_notifier=None` 保持单测完全静默。
 - [x] **`v0.6.5`**（`refs/tags/v0.6.5` / `main`，Codex R2 APPROVED `7d464df`）
   - **OpenCode Desktop `v2.6.1+` Windows CLI 探测热修**：`OpenCodeAdapter.discover_exe` 新增优先探测 `%LOCALAPPDATA%\Programs\ai.opencode.desktop\opencode-cli.exe`（新版安装位置，仅接受绝对 `LOCALAPPDATA` 路径），保留 `.opencode/bin/opencode.exe` 最高优先级及旧版 `resources/opencode-cli.exe` 回退，修复 OpenCode Desktop 自动升级后掉线问题。
-  - **双语开源主页刷新**：新增 `README.md` / `README.en.md` 与 `2x` HiDPI 脱敏工作台截图（默认欢迎页、多端并行看板、独立对抗审查），同步 `test_open_source_docs_refreshed` 版本锚点。
+  - **双语源码开放主页刷新**：新增 `README.md` / `README.en.md` 与 `2x` HiDPI 脱敏工作台截图（默认欢迎页、多端并行看板、独立对抗审查），同步文档版本锚点测试。
 - [x] **`v0.6.6`**（`refs/tags/v0.6.6` / `main`，Codex R4 APPROVED `c841dc1`）
   - **Kimi Official 凭据续期独立解耦并恢复工作台按钮**：新增 `src/teamupd/kimi_auth.py`（`KimiRenewalManager` + 防钓鱼 `LoginCapture`）与独立能力位 `capabilities.kimiRenewal`（保持 `providerSwitch.wired = false` 不复活历史弹窗），基于 `AdapterRegistry` 解析本机 Kimi CLI、最小安全环境变量白名单与 `kimi_renewal.py` NTFS 事务 CAS 原子提交，接入 `GET/POST /api/ops/credential-dialog`、纯只读 `GET /api/quota-pools` 状态透出与 `POST /api/quota-pools/refresh` 自动续期（支持 `credential_rejected_401` 强制刷新与 90s 冷却），恢复工作台 Kimi Official 卡片「立即续期」与「换号 / 重新登录」两步设备码授权闭环。
 - [x] **`v0.7.0`**（`refs/tags/v0.7.0` / `main`，Codex R5 APPROVED `9f966b2`）

@@ -14,7 +14,7 @@ CHANGED_FILES = (
     "tests/test_v084_mobile_pwa.py",
     "tests/test_v086_i18n.py",
     "README.md",
-    "README.en.md",
+    "README.zh-CN.md",
     "tests/test_v090_ci_and_sw.py",
 )
 
@@ -30,7 +30,7 @@ class TestV090CiAndSw(unittest.TestCase):
         self.assertNotIn("teamup-static-shell-v088-r1", sw_text)
 
     def test_readmes_link_worker_protocol(self) -> None:
-        for rel_path in ("README.md", "README.en.md"):
+        for rel_path in ("README.md", "README.zh-CN.md"):
             text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
             self.assertIn(
                 "[docs/WORKER-PROTOCOL.md](docs/WORKER-PROTOCOL.md)",

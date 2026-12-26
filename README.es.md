@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
 [![Source-available](https://img.shields.io/badge/Source--available-MITNC--1.0-ef4444?style=flat-square)](LICENSE)
 
-[简体中文](README.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · **Español** · [Deutsch](README.de.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · **Español** · [Deutsch](README.de.md)
 
 <br />
 
@@ -148,7 +148,7 @@ Luego abre `http://127.0.0.1:8766`.
 
 Los instaladores anteriores a v1.0 aún no tienen firma digital:
 
-- **macOS**: El `.dmg` se compila en CI para Apple Silicon (`aarch64`) y **aún no se ha probado en un Mac físico**. Si Gatekeeper lo bloquea, ejecuta `xattr -cr "/Applications/Team Up.app"`.
+- **macOS**: El `.dmg` para Apple Silicon (`aarch64`) ya está probado en un Mac físico, pero aún sin notarizar. Si Gatekeeper lo bloquea al abrirlo, ejecuta `xattr -cr "/Applications/Team Up.app"`.
 - **Windows**: Si salta SmartScreen, pulsa **Más información → Ejecutar de todas formas**.
 - **Verificar archivos**: Comprueba los hashes con `SHA256SUMS.txt` en [Releases](https://github.com/gkmG310/team-up/releases/latest) (`sha256sum -c SHA256SUMS.txt` o PowerShell `Get-FileHash`).
 - **¿Prefieres código fuente?**: Usa `uvx`, el script o `git clone` arriba.

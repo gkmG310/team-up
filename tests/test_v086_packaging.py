@@ -46,7 +46,7 @@ class PyprojectTests(unittest.TestCase):
         self.assertEqual(project["dependencies"], [])
         self.assertEqual(project["license"], "LicenseRef-MITNC-1.0")
         self.assertEqual(project["license-files"], ["LICENSE", "THIRD_PARTY_NOTICES.md"])
-        self.assertEqual(project["readme"], "README.en.md")
+        self.assertEqual(project["readme"], "README.md")
         self.assertIn("authors", project)
         urls = json.dumps(project["urls"])
         self.assertIn("https://github.com/gkmG310/team-up", urls)

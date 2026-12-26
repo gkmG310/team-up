@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
 [![Source-available](https://img.shields.io/badge/Source--available-MITNC--1.0-ef4444?style=flat-square)](LICENSE)
 
-[简体中文](README.md) · [English](README.en.md) · [日本語](README.ja.md) · **한국어** · [Español](README.es.md) · [Deutsch](README.de.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · **한국어** · [Español](README.es.md) · [Deutsch](README.de.md)
 
 <br />
 
@@ -148,7 +148,7 @@ teamup remote-mcp setup --lang en
 
 v1.0 이전 데스크톱 설치 파일은 현재 코드 서명이 없습니다:
 
-- **macOS**: 현재 `.dmg`는 Apple Silicon(`aarch64`) CI 빌드이며 **실제 Mac 기기에서 아직 검증되지 않았습니다**. 차단되면 `xattr -cr "/Applications/Team Up.app"`을 실행하세요.
+- **macOS**: Apple Silicon(`aarch64`) `.dmg`는 실제 Mac 기기에서 동작 검증을 마쳤습니다(Apple 공증 미적용). 첫 실행 시 차단되면 `xattr -cr "/Applications/Team Up.app"`을 실행하세요.
 - **Windows**: SmartScreen 경고가 뜨면 **추가 정보 → 실행**을 누르세요.
 - **해시 확인**: [Releases](https://github.com/gkmG310/team-up/releases/latest)의 `SHA256SUMS.txt`로 파일을 검증하세요(`sha256sum -c SHA256SUMS.txt` 또는 PowerShell `Get-FileHash`).
 - **소스 실행**: 미서명 설치 파일 대신 위의 `uvx`, 스크립트, `git clone`으로 바로 실행할 수 있습니다.

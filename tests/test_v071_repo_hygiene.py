@@ -43,8 +43,8 @@ class RepoHygieneTests(unittest.TestCase):
     def test_document_dead_link_is_rejected_and_fenced_example_is_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            write(root, "README.md", "[English](README.en.md)\n")
-            write(root, "README.en.md", "[中文](README.md)\n")
+            write(root, "README.md", "[简体中文](README.zh-CN.md)\n")
+            write(root, "README.zh-CN.md", "[English](README.md)\n")
             write(
                 root,
                 "docs/guide.md",
@@ -63,17 +63,17 @@ class RepoHygieneTests(unittest.TestCase):
             root = Path(tmp)
             write(root, "src/teamupd/__init__.py", 'VERSION = "1.2.3"\n')
             badge = "[![Version](https://img.shields.io/badge/version-v1.2.3-6366f1)](docs/ROADMAP.md)\n"
-            write(root, "README.md", badge + "当前基线 `v1.2.3`\n")
-            write(root, "README.en.md", badge + "baseline `v1.2.2`\n")
+            write(root, "README.md", badge + "baseline `v1.2.3`\n")
+            write(root, "README.zh-CN.md", badge + "当前基线 `v1.2.2`\n")
             violations = hygiene.check_readme_versions(root)
             self.assertEqual(len(violations), 1)
-            self.assertIn("README.en.md:2: readme-version: expected 1.2.3, found 1.2.2", violations[0])
+            self.assertIn("README.zh-CN.md:2: readme-version: expected 1.2.3, found 1.2.2", violations[0])
 
     def test_badge_wrapped_link_target_is_checked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            write(root, "README.md", "[English](README.en.md)\n")
-            write(root, "README.en.md", "[中文](README.md)\n")
+            write(root, "README.md", "[简体中文](README.zh-CN.md)\n")
+            write(root, "README.zh-CN.md", "[English](README.md)\n")
             write(
                 root,
                 "docs/guide.md",

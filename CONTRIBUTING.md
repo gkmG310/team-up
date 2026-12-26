@@ -86,7 +86,7 @@ By submitting a pull request or contribution to this repository, you agree that 
 
 ## Reference Docs / 参考文档
 
-- [README.md](README.md) / [README.en.md](README.en.md) — Project overview and quick start
+- [README.md](README.md) / [README.zh-CN.md](README.zh-CN.md) — Project overview and quick start
 - [docs/DESIGN.md](docs/DESIGN.md) — Core architecture and orchestration model
 - [docs/SECURITY.md](docs/SECURITY.md) — Local threat model and security boundaries
 - [docs/START-STOP.md](docs/START-STOP.md) — Cross-platform start/stop and troubleshooting

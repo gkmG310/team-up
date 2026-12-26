@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
 [![Source-available](https://img.shields.io/badge/Source--available-MITNC--1.0-ef4444?style=flat-square)](LICENSE)
 
-[简体中文](README.md) · [English](README.en.md) · **日本語** · [한국어](README.ko.md) · [Español](README.es.md) · [Deutsch](README.de.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · **日本語** · [한국어](README.ko.md) · [Español](README.es.md) · [Deutsch](README.de.md)
 
 <br />
 
@@ -148,7 +148,7 @@ teamup remote-mcp setup --lang en
 
 v1.0 以前のインストーラーは現在コード未署名です：
 
-- **macOS**：現在の `.dmg` は Apple Silicon (`aarch64`) 向け CI ビルドで、**実機 Mac では未検証**です。ブロックされたら `xattr -cr "/Applications/Team Up.app"` を実行してください。
+- **macOS**：Apple Silicon (`aarch64`) 向け `.dmg` は実機 Mac で動作確認済みです（Apple 公証は未取得）。初回起動時にブロックされたら `xattr -cr "/Applications/Team Up.app"` を実行してください。
 - **Windows**：SmartScreen が出たら **詳細情報 → 実行** を選択してください。
 - **ハッシュ確認**：[Releases](https://github.com/gkmG310/team-up/releases/latest) の `SHA256SUMS.txt` で照合できます（`sha256sum -c SHA256SUMS.txt` / PowerShell `Get-FileHash`）。
 - **ソース実行**：未署名バイナリを避けたい場合は上の `uvx`・スクリプト・`git clone` を使ってください。

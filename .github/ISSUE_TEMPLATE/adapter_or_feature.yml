@@ -1,0 +1,25 @@
+name: Feature / CLI Adapter Request · 功能或新工具接入
+description: Propose a feature, built-in CLI adapter, or worker protocol improvement
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Tip: You can connect custom CLI tools today without code changes via `~/.teamup/hosts.json` (see `HOST-MATRIX.md`) or custom pull workers via `docs/WORKER-PROTOCOL.md`.
+        提示：自定义命令行工具可直接写入 `~/.teamup/hosts.json` 接入（见 `HOST-MATRIX.md`）。本仓库基于 `MITNC-1.0` 源码开放许可发布。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use case / 要解决什么问题
+      description: Describe the workflow gap or tool you want supported.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior or CLI interface / 建议方案或 CLI 命令格式（可选）
+      placeholder: "Example CLI invocation, output format, or expected UI behavior..."
+    validations:
+      required: false
