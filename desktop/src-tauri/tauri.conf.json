@@ -42,6 +42,6 @@
       "binaries/teamupd-sidecar"
     ],
     "shortDescription": "Team Up multi-agent workbench desktop shell",
-    "longDescription": "Lightweight 100% Rust Tauri v2 desktop wrapper for the Team Up local multi-agent workbench."
+    "longDescription": "Lightweight Rust Tauri v2 desktop wrapper for the Team Up local multi-agent workbench."
   }
 }

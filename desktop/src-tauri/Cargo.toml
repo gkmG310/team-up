@@ -1,7 +1,7 @@
 [package]
 name = "team-up-desktop"
 version = "0.9.3"
-description = "Team Up Tauri v2 100% Rust native desktop thin shell"
+description = "Team Up Tauri v2 Rust native desktop thin shell"
 authors = ["Team Up contributors"]
 license-file = "../../LICENSE"
 edition = "2021"

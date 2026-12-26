@@ -824,12 +824,12 @@ def _build_gemini_guide(mcp_url: str) -> dict[str, list[str]]:
         "en": [
             "1. Open https://gemini.google.com/customize/connectors and click '+ Custom' (自定义).",
             f"2. Paste the MCP server URL {display_url}; under 'Advanced settings', paste the Client ID and Client Secret printed by `python -B -m teamupd.mcp_remote init`.",
-            "3. Click Next, enter the Admin PIN printed by init on the authorization page to finish one-time binding, then set all 9 Teamup Remote MCP tools to 'Always allow'.",
+            "3. Click Next, enter the Admin PIN printed by init on the authorization page to finish one-time binding, then set all 10 Teamup Remote MCP tools to 'Always allow'.",
         ],
         "zh": [
             "1. 打开 https://gemini.google.com/customize/connectors，点击右上角「+ 自定义」。",
             f"2. 在 MCP 服务器网址粘贴 {display_url}；展开「其他设置」，填入 `python -B -m teamupd.mcp_remote init` 输出的客户端 ID 与客户端密钥。",
-            "3. 点击「下一个」，在授权页面输入 init 输出的 adminPin 完成一次性绑定，并把 9 个 Teamup Remote MCP 工具全部设为「始终允许」。",
+            "3. 点击「下一个」，在授权页面输入 init 输出的 adminPin 完成一次性绑定，并把 10 个 Teamup Remote MCP 工具全部设为「始终允许」。",
         ],
     }
 

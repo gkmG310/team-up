@@ -2,7 +2,7 @@
   "name": "team-up-desktop",
   "version": "0.9.3",
   "private": true,
-  "description": "Team Up Tauri v2 100% Rust native desktop thin shell",
+  "description": "Team Up Tauri v2 Rust native desktop thin shell",
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",
