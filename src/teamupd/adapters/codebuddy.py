@@ -69,12 +69,14 @@ def _is_negative_result_field(val: str) -> bool:
     )
 
 
-def _is_symlink_or_reparse_point(path: Path) -> bool:
+def _is_symlink_or_reparse_point(path: Path, *, allow_macos_system_symlink: bool = False) -> bool:
     try:
         st = os.lstat(path)
     except OSError:
         return False
     if stat.S_ISLNK(st.st_mode):
+        if allow_macos_system_symlink and _is_macos_system_symlink(path, st):
+            return False
         return True
     file_attrs = getattr(st, "st_file_attributes", 0)
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
@@ -284,7 +286,7 @@ def _validate_entry_js(raw: Any) -> str:
     for ancestor in p.parents:
         if ancestor == ancestor.parent:
             continue
-        if _is_symlink_or_reparse_point(ancestor):
+        if _is_symlink_or_reparse_point(ancestor, allow_macos_system_symlink=True):
             raise ValueError(f"invalid entry_js: symlink or reparse ancestor not allowed: {ancestor}")
     try:
         st = os.lstat(p)

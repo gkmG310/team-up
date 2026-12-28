@@ -716,6 +716,13 @@ class TestCodeBuddyAdapter(unittest.TestCase):
                 mock.patch.object(mod.os, "readlink", return_value="private/var"),
             ):
                 self.assertFalse(mod._is_macos_system_symlink(PurePosixPath("/var"), lnk_root))
+        with (
+            mock.patch.object(cb_mod.sys, "platform", "darwin"),
+            mock.patch.object(cb_mod.os, "lstat", return_value=lnk_root),
+            mock.patch.object(cb_mod.os, "readlink", return_value="private/var"),
+        ):
+            self.assertTrue(cb_mod._is_symlink_or_reparse_point(PurePosixPath("/var"), allow_macos_system_symlink=False))
+            self.assertFalse(cb_mod._is_symlink_or_reparse_point(PurePosixPath("/var"), allow_macos_system_symlink=True))
 
 
 if __name__ == "__main__":
