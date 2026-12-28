@@ -19,11 +19,13 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1870,6 +1872,26 @@ def _is_truthy_env_flag(name: str) -> bool:
     return str(os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+_MACOS_SYSTEM_SYMLINKS: dict[str, str] = {
+    "/var": "/private/var",
+    "/tmp": "/private/tmp",
+    "/etc": "/private/etc",
+}
+
+
+def _is_macos_system_symlink(path: Path, st: os.stat_result) -> bool:
+    if sys.platform != "darwin":
+        return False
+    expected = _MACOS_SYSTEM_SYMLINKS.get(path.as_posix())
+    if not expected or getattr(st, "st_uid", -1) != 0:
+        return False
+    try:
+        link_target = os.readlink(path)
+    except OSError:
+        return False
+    return posixpath.normpath(posixpath.join("/", link_target)) == expected
+
+
 def _is_safe_codebuddy_probe_exe(raw_exe: object) -> tuple[Path, Path | None] | None:
     text = str(raw_exe or "").strip()
     if not text or "\x00" in text or text.startswith("\\\\") or text.startswith("//"):
@@ -1893,7 +1915,15 @@ def _is_safe_codebuddy_probe_exe(raw_exe: object) -> tuple[Path, Path | None] | 
         except OSError:
             return None
         if stat.S_ISLNK(st.st_mode):
-            return None
+            if candidate != exe_file and _is_macos_system_symlink(candidate, st):
+                try:
+                    st = os.stat(candidate)
+                except OSError:
+                    return None
+                if not stat.S_ISDIR(st.st_mode):
+                    return None
+            else:
+                return None
         file_attrs = getattr(st, "st_file_attributes", 0)
         if file_attrs and (file_attrs & reparse_flag):
             return None

@@ -690,6 +690,33 @@ class TestCodeBuddyAdapter(unittest.TestCase):
         self.assertEqual(args.exclude_role, "codebuddy")
         self.assertIn('"codebuddy"', teamup_cli.dispatch_help())
 
+    def test_macos_system_symlink_allowlist_in_codebuddy_and_model_probe(self) -> None:
+        from pathlib import PurePosixPath
+        import stat as stat_mod
+        from teamupd.adapters import codebuddy as cb_mod
+        from trisession import model_probe as mp_mod
+
+        lnk_root = SimpleNamespace(st_mode=stat_mod.S_IFLNK | 0o777, st_uid=0, st_file_attributes=0)
+        lnk_user = SimpleNamespace(st_mode=stat_mod.S_IFLNK | 0o777, st_uid=501, st_file_attributes=0)
+        for mod in (cb_mod, mp_mod):
+            with (
+                mock.patch.object(mod.sys, "platform", "darwin"),
+                mock.patch.object(mod.os, "readlink", return_value="private/var"),
+            ):
+                self.assertTrue(mod._is_macos_system_symlink(PurePosixPath("/var"), lnk_root))
+                self.assertFalse(mod._is_macos_system_symlink(PurePosixPath("/var"), lnk_user))
+                self.assertFalse(mod._is_macos_system_symlink(PurePosixPath("/opt/evil"), lnk_root))
+            with (
+                mock.patch.object(mod.sys, "platform", "darwin"),
+                mock.patch.object(mod.os, "readlink", return_value="/private/evil"),
+            ):
+                self.assertFalse(mod._is_macos_system_symlink(PurePosixPath("/var"), lnk_root))
+            with (
+                mock.patch.object(mod.sys, "platform", "linux"),
+                mock.patch.object(mod.os, "readlink", return_value="private/var"),
+            ):
+                self.assertFalse(mod._is_macos_system_symlink(PurePosixPath("/var"), lnk_root))
+
 
 if __name__ == "__main__":
     unittest.main()

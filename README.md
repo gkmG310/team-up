@@ -7,7 +7,7 @@
 [![Version](https://img.shields.io/badge/version-v0.9.3-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.zh-CN.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/START-STOP.md)
+[![Platform](https://img.shields.io/badge/Platform-Win%20%26%20macOS%20App%20%7C%20Linux%20CLI-0ea5e9?style=flat-square)](https://github.com/gkmG310/team-up/releases/latest)
 [![Source-available](https://img.shields.io/badge/Source--available-MITNC--1.0-ef4444?style=flat-square)](LICENSE)
 
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Deutsch](README.de.md)
@@ -159,6 +159,7 @@ Pre-1.0 desktop installers are currently unsigned:
 
 - **macOS**: The Apple Silicon (`aarch64`) `.dmg` is verified on a real Mac, but not yet notarized. If Gatekeeper blocks first launch, run `xattr -cr "/Applications/Team Up.app"`.
 - **Windows**: If SmartScreen warns, click **More info → Run anyway**.
+- **Linux**: Use `uvx`, `pip`, or the install script above (CLI + Web UI; prebuilt Linux desktop packages are not included in v0.9.3).
 - **Verify downloads**: Check file hashes against `SHA256SUMS.txt` on the [Releases](https://github.com/gkmG310/team-up/releases/latest) page (`sha256sum -c SHA256SUMS.txt` or PowerShell `Get-FileHash`).
 - **Prefer source?**: Run directly with `uvx`, the install script, or `git clone` above.
 

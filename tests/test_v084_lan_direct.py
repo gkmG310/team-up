@@ -430,6 +430,38 @@ class TestLanManagerConfigAndAuth(unittest.TestCase):
                     self.assertIn("lanCandidates", out)
                     self.assertNotIn("pinHash", out)
 
+    def test_macos_system_symlink_ancestor_allowlist_and_rejection(self) -> None:
+        from pathlib import PurePosixPath
+        import stat as stat_mod
+        from types import SimpleNamespace
+
+        lnk_root = SimpleNamespace(st_mode=stat_mod.S_IFLNK | 0o777, st_uid=0, st_file_attributes=0)
+        lnk_user = SimpleNamespace(st_mode=stat_mod.S_IFLNK | 0o777, st_uid=501, st_file_attributes=0)
+        with (
+            mock.patch.object(ra.sys, "platform", "darwin"),
+            mock.patch.object(ra.os, "readlink", return_value="private/var"),
+        ):
+            self.assertTrue(ra._is_macos_system_symlink(PurePosixPath("/var"), lnk_root))
+            self.assertFalse(ra._is_macos_system_symlink(PurePosixPath("/var"), lnk_user))
+            self.assertFalse(ra._is_macos_system_symlink(PurePosixPath("/Users/evil"), lnk_root))
+        with (
+            mock.patch.object(ra.sys, "platform", "darwin"),
+            mock.patch.object(ra.os, "readlink", return_value="/tmp/evil"),
+        ):
+            self.assertFalse(ra._is_macos_system_symlink(PurePosixPath("/var"), lnk_root))
+        with (
+            mock.patch.object(ra.sys, "platform", "linux"),
+            mock.patch.object(ra.os, "readlink", return_value="private/var"),
+        ):
+            self.assertFalse(ra._is_macos_system_symlink(PurePosixPath("/var"), lnk_root))
+        with (
+            mock.patch.object(ra.sys, "platform", "darwin"),
+            mock.patch.object(ra.os, "lstat", return_value=lnk_root),
+            mock.patch.object(ra.os, "readlink", return_value="private/var"),
+        ):
+            self.assertTrue(ra._is_symlink_or_reparse(PurePosixPath("/var"), allow_macos_system_symlink=False))
+            self.assertFalse(ra._is_symlink_or_reparse(PurePosixPath("/var"), allow_macos_system_symlink=True))
+
 
 class TestLanHTTPServerAndGzip(unittest.TestCase):
     def setUp(self) -> None:

@@ -22,6 +22,7 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import secrets
 import socket
@@ -300,12 +301,34 @@ def _normalize_allowed_host(raw: object) -> str:
     return host if port == 443 else f"{host}:{port}"
 
 
-def _is_symlink_or_reparse(path: Path) -> bool:
+_MACOS_SYSTEM_SYMLINKS: dict[str, str] = {
+    "/var": "/private/var",
+    "/tmp": "/private/tmp",
+    "/etc": "/private/etc",
+}
+
+
+def _is_macos_system_symlink(path: Path, st: os.stat_result) -> bool:
+    if sys.platform != "darwin":
+        return False
+    expected = _MACOS_SYSTEM_SYMLINKS.get(path.as_posix())
+    if not expected or getattr(st, "st_uid", -1) != 0:
+        return False
+    try:
+        link_target = os.readlink(path)
+    except OSError:
+        return False
+    return posixpath.normpath(posixpath.join("/", link_target)) == expected
+
+
+def _is_symlink_or_reparse(path: Path, *, allow_macos_system_symlink: bool = False) -> bool:
     try:
         st = os.lstat(path)
     except FileNotFoundError:
         return False
     if stat.S_ISLNK(st.st_mode):
+        if allow_macos_system_symlink and _is_macos_system_symlink(path, st):
+            return False
         return True
     attrs = getattr(st, "st_file_attributes", 0)
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
@@ -320,7 +343,7 @@ def _validate_safe_path(path: Path) -> Path:
     for cand in (abs_path, *abs_path.parents):
         if cand == cand.parent:
             continue
-        if _is_symlink_or_reparse(cand):
+        if _is_symlink_or_reparse(cand, allow_macos_system_symlink=(cand != abs_path)):
             raise ValueError(f"invalid_data_root: symlink or reparse point not allowed: {cand}")
     return abs_path
 

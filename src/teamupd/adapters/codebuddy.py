@@ -4,8 +4,10 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import stat
+import sys
 from typing import Any
 
 from .base import (
@@ -100,6 +102,26 @@ def _is_regular_file_no_follow(path: Path) -> bool:
     return stat.S_ISREG(st.st_mode)
 
 
+_MACOS_SYSTEM_SYMLINKS: dict[str, str] = {
+    "/var": "/private/var",
+    "/tmp": "/private/tmp",
+    "/etc": "/private/etc",
+}
+
+
+def _is_macos_system_symlink(path: Path, st: os.stat_result) -> bool:
+    if sys.platform != "darwin":
+        return False
+    expected = _MACOS_SYSTEM_SYMLINKS.get(path.as_posix())
+    if not expected or getattr(st, "st_uid", -1) != 0:
+        return False
+    try:
+        link_target = os.readlink(path)
+    except OSError:
+        return False
+    return posixpath.normpath(posixpath.join("/", link_target)) == expected
+
+
 def _is_safe_path_no_symlinks(path: Path, *, expect_dir: bool = False) -> bool:
     raw = str(path)
     if not raw or raw.startswith("\\\\") or raw.startswith("//") or "\x00" in raw:
@@ -115,7 +137,13 @@ def _is_safe_path_no_symlinks(path: Path, *, expect_dir: bool = False) -> bool:
         except OSError:
             return False
         if stat.S_ISLNK(st_anc.st_mode):
-            return False
+            if _is_macos_system_symlink(ancestor, st_anc):
+                try:
+                    st_anc = os.stat(ancestor)
+                except OSError:
+                    return False
+            else:
+                return False
         anc_attrs = getattr(st_anc, "st_file_attributes", 0)
         if anc_attrs and (anc_attrs & reparse_flag):
             return False
