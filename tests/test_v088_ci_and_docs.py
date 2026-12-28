@@ -48,7 +48,7 @@ class TestV088CiAndDocs(unittest.TestCase):
         text = CI_YML.read_text(encoding="utf-8")
         for required in (
             "ubuntu-latest",
-            "macos-latest",
+            "macos-15-intel",
             "windows-latest",
             '"3.11"',
             '"3.12"',
