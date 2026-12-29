@@ -4,6 +4,26 @@
   var STORAGE_KEY = "teamup_locale";
   var ZH_TO_EN = {
     "新建会话": "New Session",
+    "待我处理": "Needs You",
+    "待拍板 / 待批准": "To Decide / Approve",
+    "审查阻断": "Review Blocked",
+    "评审端暂不可用": "Reviewer Unavailable",
+    "需介入失败": "Failed (Needs Attention)",
+    "待批准": "Pending Approval",
+    "任务失败": "Task Failed",
+    "卡片失败": "Card Failed",
+    "当前没有待你处理的任务": "No tasks need your attention right now",
+    "显示全部项目": "Show All Projects",
+    "基于任务基线至当前卡片提交": "Task baseline to current card commit",
+    "筛选文件路径…": "Filter file paths…",
+    "筛选文件路径": "Filter file paths",
+    "无匹配文件": "No matching files",
+    "二进制": "Binary",
+    "已省略": "Omitted",
+    "截断": "Truncated",
+    "已脱敏": "Redacted",
+    "新增": "Added",
+    "修改": "Modified",
     "搜索项目或会话...": "Search projects or sessions...",
     "搜索项目或会话…": "Search projects or sessions…",
     "搜索项目或会话": "Search projects or sessions",
@@ -1245,6 +1265,13 @@
   };
 
   var ZH_EN_RULES = [
+    ["^1 个额度池偏低$", "1 quota pool low"],
+    ["^(\\d+) 个额度池偏低$", "$1 quota pools low"],
+    ["^文件 (\\d+)$", "Files $1"],
+    ["^本卡上报文件 (\\d+)$", "Card reported files ($1)"],
+    ["^还有 (\\d+) 个文件$", "+$1 more files"],
+    ["^上次同步 (.+)$", "Last synced $1"],
+    ["^未找到匹配「(.+)」的项目或会话$", "No projects or sessions matching \"$1\""],
     ["^(\\d+) 可用$", "$1 ready"],
     ["^已交回 (\\d+)/(\\d+) · 进行中 (\\d+) · 受阻 (\\d+)$", "Delivered $1/$2 · Active $3 · Blocked $4"],
     ["^已交回 (\\d+)/(\\d+) · 进行中 (\\d+)$", "Delivered $1/$2 · Active $3"],
@@ -1907,7 +1934,11 @@
     "task-nav-label",
     "project-group-name",
     "project-folder-name",
-    "kanban-card-title"
+    "kanban-card-title",
+    "needs-you-item-title",
+    "needs-you-proj-tag",
+    "diff-file-index-path",
+    "u1-card-file-chip"
   ];
   var SKIP_IDS = { "chat-task-title": true };
   var ATTRS = ["placeholder", "title", "aria-label"];

@@ -162,6 +162,11 @@
                 <svg class="icon" aria-hidden="true"><use href="#icon-x"></use></svg>
               </button>
             </div>
+            <button class="sidebar-needs-you-btn" id="sidebar-needs-you-btn" type="button" aria-pressed="false" aria-label="待我处理">
+              <span class="sidebar-needs-you-dot" aria-hidden="true"></span>
+              <span class="sidebar-needs-you-label">待我处理</span>
+              <span class="sidebar-pill" id="sidebar-needs-you-count">0</span>
+            </button>
           </div>
 
           <div class="sidebar-body">
@@ -230,6 +235,7 @@
               </button>
               <span class="v5-hub-status" id="v5-hub-status" hidden></span>
             </div>
+            <button class="v5-quota-low-hint" id="v5-quota-low-hint" type="button" data-v5-open-tab="team" aria-controls="v5-layer2-sheet" hidden></button>
           </div>
 
           <div class="sidebar-foot">
@@ -583,6 +589,7 @@
                 <button class="button button-secondary" id="diff-unified" type="button" aria-pressed="false">统一</button>
               </div>
               <p id="diff-status" role="status"></p>
+              <div id="diff-file-index" class="diff-file-index" hidden></div>
               <div id="diff-results"></div>
             </details>
             <details class="workbench-review-panel" id="review-runner-panel" open>

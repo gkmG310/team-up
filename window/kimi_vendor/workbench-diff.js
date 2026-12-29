@@ -164,6 +164,175 @@
       return table;
     }
 
+    let diffFileFilterQuery = "";
+    let diffActiveFilePath = "";
+
+    function getDiffFileIndexEl() {
+      if (ctx.diffFileIndex) return ctx.diffFileIndex;
+      return typeof document.getElementById === "function" ? document.getElementById("diff-file-index") : null;
+    }
+
+    function resetDiffFileIndex() {
+      diffFileFilterQuery = "";
+      diffActiveFilePath = "";
+      const el = getDiffFileIndexEl();
+      if (el) {
+        el.replaceChildren();
+        el.hidden = true;
+      }
+    }
+
+    function fileContainsRedaction(file) {
+      const tokenRe = /\[SECRET_REDACTED\]|\[REDACTED_HEX\]|\[REDACTED\]|\[redacted\]/;
+      if (typeof file?.unified === "string" && tokenRe.test(file.unified)) return true;
+      if (typeof file?.diff === "string" && tokenRe.test(file.diff)) return true;
+      if (Array.isArray(file?.rows)) {
+        for (const r of file.rows) {
+          if ((typeof r?.oldText === "string" && tokenRe.test(r.oldText))
+              || (typeof r?.newText === "string" && tokenRe.test(r.newText))) return true;
+        }
+      }
+      return false;
+    }
+
+    function jumpToDiffFile(filePath, { focusSummary = true } = {}) {
+      const diffResults = ctx.diffResults;
+      if (!diffResults || !filePath) return false;
+      const entries = [...diffResults.querySelectorAll(".workbench-diff-file")];
+      const target = entries.find((el) => el.dataset?.path === filePath) || null;
+      if (!target) return false;
+      target.open = true;
+      diffActiveFilePath = filePath;
+      const indexEl = getDiffFileIndexEl();
+      if (indexEl) {
+        for (const btn of indexEl.querySelectorAll(".diff-file-index-item")) {
+          btn.classList.toggle("is-active", btn.dataset?.path === filePath);
+        }
+      }
+      const firstHunk = target.querySelector(
+        ".diff-row.is-hunk, .diff-row.is-added, .diff-row.is-removed, .diff-compare-row:not(.diff-headings)"
+      );
+      const scrollTarget = firstHunk || target.querySelector("summary") || target;
+      try {
+        scrollTarget.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+      } catch (_) {
+        try { scrollTarget.scrollIntoView?.(); } catch (_) {}
+      }
+      if (focusSummary) {
+        try { target.querySelector("summary")?.focus?.({ preventScroll: true }); } catch (_) {}
+      }
+      return true;
+    }
+
+    function renderDiffFileIndex() {
+      const indexEl = getDiffFileIndexEl();
+      if (!indexEl) return;
+      const files = Array.isArray(ctx.diffFiles) ? ctx.diffFiles : [];
+      if (!files.length) {
+        indexEl.replaceChildren();
+        indexEl.hidden = true;
+        return;
+      }
+      const q = diffFileFilterQuery.trim().toLowerCase();
+      const filtered = q
+        ? files.filter((f) => String(f?.path || "").toLowerCase().includes(q))
+        : files;
+
+      let box = indexEl.querySelector("details.diff-file-index-box");
+      let countSpan = box?.querySelector?.(".diff-file-index-count") || null;
+      let filterInput = box?.querySelector?.("input.diff-file-filter-input") || null;
+      let filterCount = box?.querySelector?.(".diff-file-filter-count") || null;
+      let list = box?.querySelector?.(".diff-file-index-list") || null;
+
+      if (!box || !filterInput || !list) {
+        box = node("details", "", "diff-file-index-box");
+        box.open = files.length > 1 || Boolean(q);
+        const summary = document.createElement("summary");
+        countSpan = node("span", `文件 ${files.length}`, "diff-file-index-count");
+        summary.append(
+          countSpan,
+          node("span", "基于任务基线至当前卡片提交", "diff-file-index-scope"),
+        );
+        box.append(summary);
+
+        const filterRow = node("div", "", "diff-file-filter-row");
+        filterInput = document.createElement("input");
+        filterInput.type = "search";
+        filterInput.id = "diff-file-filter";
+        filterInput.className = "diff-file-filter-input";
+        filterInput.placeholder = "筛选文件路径…";
+        filterInput.setAttribute("aria-label", "筛选文件路径");
+        filterInput.value = diffFileFilterQuery;
+        filterInput.addEventListener("input", () => {
+          diffFileFilterQuery = filterInput.value || "";
+          renderDiffFileIndex();
+        });
+        filterCount = node("span", "", "diff-file-filter-count");
+        filterCount.hidden = true;
+        filterRow.append(filterInput, filterCount);
+        box.append(filterRow);
+
+        list = node("div", "", "diff-file-index-list");
+        list.setAttribute("role", "list");
+        box.append(list);
+        indexEl.replaceChildren(box);
+      } else {
+        if (q) box.open = true;
+        if (countSpan) countSpan.textContent = `文件 ${files.length}`;
+        if (filterInput.value !== diffFileFilterQuery && document.activeElement !== filterInput) {
+          filterInput.value = diffFileFilterQuery;
+        }
+      }
+
+      if (filterCount) {
+        filterCount.textContent = q ? `${filtered.length}/${files.length}` : "";
+        filterCount.hidden = !q;
+      }
+
+      const items = [];
+      if (!filtered.length) {
+        items.push(node("div", "无匹配文件", "diff-file-index-scope"));
+      } else {
+        for (const file of filtered) {
+          const itemBtn = node("button", "", "diff-file-index-item" + (diffActiveFilePath === file.path ? " is-active" : ""));
+          itemBtn.type = "button";
+          itemBtn.dataset.path = file.path;
+          itemBtn.setAttribute("role", "listitem");
+          const stText = { added: "新增", modified: "修改", deleted: "删除" }[file.status] || "";
+          if (stText) {
+            itemBtn.append(node("span", stText, "diff-file-index-flag is-muted"));
+          }
+          const pathSpan = node("span", "", "diff-file-index-path");
+          pathSpan.setAttribute?.("data-i18n-skip", "1");
+          pathSpan.title = file.path;
+          renderRedactedText(pathSpan, file.path);
+          itemBtn.append(pathSpan);
+
+          const isBinary = file.binary === true || /binary|二进制/i.test(String(file.omittedReason || ""));
+          if (isBinary) {
+            itemBtn.append(node("span", "二进制", "diff-file-index-flag is-muted"));
+          } else if (file.content === "omitted" || file.omittedReason) {
+            itemBtn.append(node("span", "已省略", "diff-file-index-flag is-muted"));
+          }
+          if (file.truncated === true) {
+            itemBtn.append(node("span", "截断", "diff-file-index-flag"));
+          }
+          if (fileContainsRedaction(file)) {
+            itemBtn.append(node("span", "已脱敏", "diff-file-index-flag"));
+          }
+          if (Number.isInteger(file.additions) && Number.isInteger(file.deletions)) {
+            itemBtn.append(node("span", `+${file.additions}/-${file.deletions}`, "diff-file-index-stat"));
+          }
+          itemBtn.addEventListener("click", () => {
+            jumpToDiffFile(file.path, { focusSummary: true });
+          });
+          items.push(itemBtn);
+        }
+      }
+      list.replaceChildren(...items);
+      indexEl.hidden = false;
+    }
+
     function renderDiff() {
       const diffResults = ctx.diffResults;
       const diffRole = ctx.diffRole;
@@ -173,6 +342,7 @@
       const focused = document.activeElement?.tagName === "SUMMARY" && diffResults.contains(document.activeElement)
         ? document.activeElement.closest(".workbench-diff-file")?.dataset.path : null;
       const pendingTargetPath = ctx.diffPendingFilePath;
+      let matchedPendingPath = "";
       diffResults.replaceChildren();
       for (const file of ctx.diffFiles) {
         const entry = node("details", "", "workbench-diff-file");
@@ -181,6 +351,7 @@
         const isPendingMatch = Boolean(pendingTargetPath && file.path === pendingTargetPath);
         entry.open = open.has(file.path) || ctx.diffFiles.length === 1 || isPendingMatch;
         if (isPendingMatch) {
+          matchedPendingPath = file.path;
           ctx.diffPendingFilePath = "";
         }
         const sum = document.createElement("summary");
@@ -267,6 +438,20 @@
       unified.disabled = !ctx.diffFiles.length;
       split.setAttribute("aria-pressed", String(ctx.diffMode === "split" && !split.disabled));
       unified.setAttribute("aria-pressed", String(ctx.diffMode === "unified" || split.disabled));
+      if (matchedPendingPath) {
+        diffActiveFilePath = matchedPendingPath;
+      } else {
+        if (pendingTargetPath && ctx.diffFiles.length > 0) {
+          ctx.diffPendingFilePath = "";
+        }
+        if (diffActiveFilePath && !ctx.diffFiles.some((f) => f.path === diffActiveFilePath)) {
+          diffActiveFilePath = "";
+        }
+      }
+      renderDiffFileIndex();
+      if (matchedPendingPath) {
+        jumpToDiffFile(matchedPendingPath, { focusSummary: false });
+      }
     }
 
     let diffInFlightCount = 0;
@@ -313,6 +498,7 @@
         select.setAttribute("aria-label", "选择交付卡片");
         select.addEventListener("change", () => {
           ctx.activeDiffCardId = String(select.value || "").trim();
+          ctx.diffPendingFilePath = "";
           clearDiff(false);
           if (ctx.diffLoad && !ctx.diffLoad.disabled) ctx.diffLoad.click();
         });
@@ -392,11 +578,12 @@
       syncDiffCardSelector(diffRole.value, "");
     }
 
-    function openDiffForRole(roleId, cardId = "") {
+    function openDiffForRole(roleId, cardId = "", targetFilePath = "") {
       const diffRole = ctx.diffRole;
       const diffLoad = ctx.diffLoad;
       const safeRole = typeof roleId === "string" ? roleId : "";
       const safeCard = typeof cardId === "string" ? cardId.trim() : "";
+      const safeFile = typeof targetFilePath === "string" ? targetFilePath.trim() : "";
       trackUiEvent("ui", "diff_open", { role: safeRole, ...(safeCard ? { card: safeCard } : {}) });
       if (!canLoadTaskDiff()) {
         ctx.activeDiffCardId = "";
@@ -421,6 +608,7 @@
       else diffRole.selectedIndex = -1;
       const resolvedCard = syncDiffCardSelector(safeRole, safeCard);
       ctx.activeDiffCardId = resolvedCard || safeCard;
+      ctx.diffPendingFilePath = safeFile;
       clearDiff(false);
       if (!diffLoad.disabled) diffLoad.click();
     }
@@ -756,6 +944,9 @@
       parseDiffLines,
       renderUnifiedDiff,
       renderDiff,
+      renderDiffFileIndex,
+      resetDiffFileIndex,
+      jumpToDiffFile,
       updateDiff,
       openDiffForRole,
       syncDiffCardSelector,

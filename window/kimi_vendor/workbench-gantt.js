@@ -827,6 +827,27 @@
             btn.type = "button";
             btn.addEventListener("click", () => openDiffForRole(c.assignedRole, c.cardId));
             item.append(btn);
+            const reportedFiles = Array.isArray(c.delivery?.changedFiles)
+              ? c.delivery.changedFiles.map((f) => String(f || "").trim()).filter(Boolean)
+              : [];
+            if (reportedFiles.length > 0) {
+              const filesBox = node("details", "", "u1-card-files-index");
+              filesBox.append(node("summary", `本卡上报文件 ${reportedFiles.length}`));
+              const chipList = node("div", "", "u1-card-files-list");
+              for (const fPath of reportedFiles.slice(0, 40)) {
+                const chip = node("button", fPath, "u1-card-file-chip");
+                chip.type = "button";
+                chip.setAttribute?.("data-i18n-skip", "1");
+                chip.title = fPath;
+                chip.addEventListener("click", () => openDiffForRole(c.assignedRole, c.cardId, fPath));
+                chipList.append(chip);
+              }
+              if (reportedFiles.length > 40) {
+                chipList.append(node("span", `还有 ${reportedFiles.length - 40} 个文件`, "diff-file-index-scope"));
+              }
+              filesBox.append(chipList);
+              item.append(filesBox);
+            }
             nodes.push(item);
           }
         } else {

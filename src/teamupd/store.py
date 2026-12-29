@@ -416,6 +416,7 @@ CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_id, archived, delete
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, run_id);
 CREATE INDEX IF NOT EXISTS idx_dispatches_task ON dispatches(run_id, card_id, attempt);
 CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_ref, seq);
+CREATE INDEX IF NOT EXISTS idx_events_kind_task ON events(kind, task_ref);
 CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_ref, id);
 CREATE INDEX IF NOT EXISTS idx_telemetry_events_created_at ON telemetry_events(created_at);
 CREATE INDEX IF NOT EXISTS idx_discussion_states_disc_id ON discussion_states(discussion_id);
@@ -2485,12 +2486,197 @@ class TeamUpStore(
                     text=f"任务操作 {action}", meta={"action": action},
                 )
                 updated = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-                return self._task_state_row(updated)
+                return self._task_state_row_conn(conn, updated)
 
 
     # ── Projections matching window/kimi_vendor & scripts/teamup_cli.py ────────
 
-    def _task_state_row(self, r: sqlite3.Row) -> dict[str, Any]:
+    @staticmethod
+    def _classify_needs_human(
+        r: sqlite3.Row,
+        *,
+        project_hidden: bool,
+        run_tasks: list[sqlite3.Row],
+        has_queued_approval: bool,
+        confirmed_decision_ids: set[str],
+        auto_review_unavailable_fp: str = "",
+    ) -> tuple[bool, str, list[str]]:
+        status = str(r["status"] or "")
+        if bool(r["archived"]) or bool(r["deleted"]) or project_hidden or status in ("accepted", "cancelled"):
+            return False, "", []
+
+        reasons: list[str] = []
+        if status == "pending_approval" or has_queued_approval:
+            reasons.append("pending_approval")
+
+        spec_obj = _json_loads(r["spec_json"], {})
+        if isinstance(spec_obj, dict) and isinstance(spec_obj.get("decisions"), list):
+            for idx, item in enumerate(spec_obj["decisions"]):
+                if not isinstance(item, dict):
+                    continue
+                if item.get("blocking") is False:
+                    continue
+                did = str(item.get("decisionId") or item.get("id") or f"dec-{idx + 1}").strip()
+                if did and did not in confirmed_decision_ids:
+                    reasons.append("pending_decision")
+                    break
+
+        raw_rev = _json_loads(r["review_result_json"], None) if "review_result_json" in r.keys() else None
+        cur_fp = ""
+        if isinstance(raw_rev, dict) or auto_review_unavailable_fp:
+            from .review_committee import compute_diff_fingerprint
+
+            cards_for_fp = [
+                {
+                    "cardId": t["card_id"],
+                    "commitSha": t["commit_sha"],
+                    "paths": _json_loads(t["paths_json"], []),
+                }
+                for t in run_tasks
+            ]
+            cur_fp = compute_diff_fingerprint({
+                "projectId": r["project_id"],
+                "baseCommit": r["base_commit"],
+                "cards": cards_for_fp,
+            })
+
+        matched_fresh_review = False
+        if isinstance(raw_rev, dict):
+            saved_fp = str(raw_rev.get("diffFingerprint") or "").strip()
+            if saved_fp and cur_fp and saved_fp == cur_fp:
+                matched_fresh_review = True
+                verdict = str(raw_rev.get("verdict") or "").strip().lower()
+                blocks_release = raw_rev.get("blocksRelease") is True or (
+                    verdict == "blocker" and raw_rev.get("blocksRelease") is not False
+                )
+                reviewers = raw_rev.get("reviewers") if isinstance(raw_rev.get("reviewers"), list) else []
+                findings = raw_rev.get("findings") if isinstance(raw_rev.get("findings"), list) else []
+                has_blocker_finding = any(
+                    isinstance(f, dict) and str(f.get("severity") or "").strip().lower() == "blocker"
+                    for f in findings
+                )
+                has_completed_blocker = any(
+                    isinstance(rv, dict)
+                    and str(rv.get("status") or "").strip().lower() == "completed"
+                    and str(rv.get("verdict") or "").strip().lower() == "blocker"
+                    for rv in reviewers
+                )
+                review_source = str(raw_rev.get("reviewSource") or "").strip().lower()
+                all_reviewers_unavailable = bool(reviewers) and all(
+                    isinstance(rv, dict)
+                    and str(rv.get("status") or "").strip().lower()
+                    in ("unavailable", "skipped", "timeout", "timed_out", "invalid_output", "error", "cooldown")
+                    for rv in reviewers
+                )
+                is_unavailable = (
+                    verdict == "unavailable"
+                    or (
+                        blocks_release
+                        and not has_blocker_finding
+                        and not has_completed_blocker
+                        and (
+                            all_reviewers_unavailable
+                            or not reviewers
+                            or raw_rev.get("incomplete") is True
+                            or review_source == "unavailable"
+                            or raw_rev.get("advisoryOnly") is True
+                        )
+                    )
+                )
+                if is_unavailable:
+                    reasons.append("review_unavailable")
+                elif blocks_release:
+                    reasons.append("review_blocked")
+
+        if (
+            not matched_fresh_review
+            and status == "ready_to_accept"
+            and auto_review_unavailable_fp
+            and cur_fp
+            and auto_review_unavailable_fp == cur_fp
+        ):
+            reasons.append("review_unavailable")
+
+        if status == "ready_to_accept":
+            reasons.append("ready_to_accept")
+
+        if status == "failed":
+            reasons.append("run_failed")
+        elif status in ("running", "ready_to_accept"):
+            has_failed_card = any(t["status"] in ("failed_exhausted", "blocked_failed") for t in run_tasks)
+            has_active_or_retrying = any(t["status"] in ("queued", "running", "verifying") for t in run_tasks)
+            if has_failed_card and not has_active_or_retrying:
+                reasons.append("card_failed")
+
+        if not reasons:
+            return False, "", []
+        if "pending_approval" in reasons or "pending_decision" in reasons:
+            group = "approval"
+        elif "review_blocked" in reasons or "review_unavailable" in reasons:
+            group = "review_blocked"
+        elif "ready_to_accept" in reasons:
+            group = "ready_to_accept"
+        else:
+            group = "failed"
+        return True, group, reasons
+
+    def _task_state_row_conn(self, conn: sqlite3.Connection, r: sqlite3.Row) -> dict[str, Any]:
+        proj = conn.execute(
+            "SELECT archived, deleted FROM projects WHERE project_id = ?",
+            (r["project_id"],),
+        ).fetchone()
+        project_hidden = (proj is None) or bool(proj["archived"]) or bool(proj["deleted"])
+        status = str(r["status"] or "")
+        if bool(r["archived"]) or bool(r["deleted"]) or project_hidden or status in ("accepted", "cancelled"):
+            return self._task_state_row(r)
+        run_tasks = conn.execute(
+            "SELECT run_id, card_id, status, commit_sha, paths_json FROM tasks WHERE run_id = ?",
+            (r["run_id"],),
+        ).fetchall()
+        ref = str(r["task_ref"])
+        has_queued_approval = conn.execute(
+            "SELECT 1 FROM approvals WHERE outcome = 'queued' AND task_ref = ? LIMIT 1",
+            (ref,),
+        ).fetchone() is not None
+        confirmed_ids: set[str] = set()
+        for ev in conn.execute(
+            "SELECT meta_json FROM events WHERE kind = 'decision_confirmed' AND task_ref = ?",
+            (ref,),
+        ).fetchall():
+            meta = _json_loads(ev["meta_json"], {})
+            if isinstance(meta, dict) and meta.get("decisionId"):
+                confirmed_ids.add(str(meta["decisionId"]).strip())
+        auto_rev_fp = ""
+        for ev in conn.execute(
+            "SELECT meta_json FROM events WHERE kind = 'review_blocked' AND task_ref = ? ORDER BY seq DESC LIMIT 1",
+            (ref,),
+        ).fetchall():
+            meta = _json_loads(ev["meta_json"], {})
+            if isinstance(meta, dict) and meta.get("autoReviewError") and meta.get("diffFingerprint"):
+                auto_rev_fp = str(meta["diffFingerprint"]).strip()
+        nh, nh_group, nh_reasons = self._classify_needs_human(
+            r,
+            project_hidden=project_hidden,
+            run_tasks=run_tasks,
+            has_queued_approval=has_queued_approval,
+            confirmed_decision_ids=confirmed_ids,
+            auto_review_unavailable_fp=auto_rev_fp,
+        )
+        return self._task_state_row(
+            r,
+            needs_human=nh,
+            needs_human_group=nh_group,
+            needs_human_reasons=nh_reasons,
+        )
+
+    def _task_state_row(
+        self,
+        r: sqlite3.Row,
+        *,
+        needs_human: bool = False,
+        needs_human_group: str = "",
+        needs_human_reasons: list[str] | None = None,
+    ) -> dict[str, Any]:
         start_state_map = {
             "pending_approval": "pending",
             "running": "committed",
@@ -2505,6 +2691,7 @@ class TeamUpStore(
             "project_id": r["project_id"],
             "title": r["title"],
             "display_title": r["title"],
+            "status": r["status"],
             "archived": bool(r["archived"]),
             "deleted": bool(r["deleted"]),
             "request_id": r["request_id"] or "",
@@ -2512,19 +2699,111 @@ class TeamUpStore(
             "terminal_state": term,
             "updated_at": r["updated_at"],
             "last_activity_at": r["updated_at"],
+            "needs_human": bool(needs_human),
+            "needs_human_group": str(needs_human_group or ""),
+            "needs_human_reasons": list(needs_human_reasons or []),
             # v0.3.0 local workbench owns every task; an empty origin keeps the UI
             # from treating local tasks as historical read-only deployments.
             "origin_deployment": "",
             "has_snapshot": True,
         }
 
+    def _task_states_map_conn(self, conn: sqlite3.Connection, *, include_archived: bool = True) -> dict[str, dict[str, Any]]:
+        sql = "SELECT * FROM runs WHERE deleted = 0"
+        if not include_archived:
+            sql += " AND archived = 0"
+        sql += " ORDER BY updated_at DESC"
+        runs = conn.execute(sql).fetchall()
+        if not runs:
+            return {}
+
+        visible_proj_ids = {
+            str(p["project_id"])
+            for p in conn.execute("SELECT project_id, archived, deleted FROM projects").fetchall()
+            if not bool(p["archived"]) and not bool(p["deleted"])
+        }
+        tasks_by_run: dict[str, list[sqlite3.Row]] = {}
+        for t in conn.execute(
+            "SELECT t.run_id, t.card_id, t.status, t.commit_sha, t.paths_json "
+            "FROM tasks t JOIN runs r ON r.run_id = t.run_id "
+            "WHERE r.deleted = 0 AND r.archived = 0 AND r.status NOT IN ('accepted', 'cancelled')"
+        ).fetchall():
+            tasks_by_run.setdefault(str(t["run_id"]), []).append(t)
+
+        queued_approval_refs: set[str] = {
+            str(a["task_ref"])
+            for a in conn.execute(
+                "SELECT DISTINCT task_ref FROM approvals WHERE outcome = 'queued' AND task_ref IS NOT NULL"
+            ).fetchall()
+            if a["task_ref"]
+        }
+        confirmed_decisions_by_ref: dict[str, set[str]] = {}
+        for ev in conn.execute(
+            "SELECT task_ref, meta_json FROM events WHERE kind = 'decision_confirmed' AND task_ref IS NOT NULL"
+        ).fetchall():
+            meta = _json_loads(ev["meta_json"], {})
+            if isinstance(meta, dict) and meta.get("decisionId"):
+                confirmed_decisions_by_ref.setdefault(str(ev["task_ref"]), set()).add(str(meta["decisionId"]).strip())
+
+        auto_review_err_fp_by_ref: dict[str, str] = {}
+        for ev in conn.execute(
+            "SELECT task_ref, meta_json FROM events WHERE kind = 'review_blocked' AND task_ref IS NOT NULL ORDER BY seq ASC"
+        ).fetchall():
+            meta = _json_loads(ev["meta_json"], {})
+            if isinstance(meta, dict) and meta.get("autoReviewError") and meta.get("diffFingerprint"):
+                auto_review_err_fp_by_ref[str(ev["task_ref"])] = str(meta["diffFingerprint"]).strip()
+
+        out: dict[str, dict[str, Any]] = {}
+        for r in runs:
+            ref = str(r["task_ref"])
+            nh, nh_group, nh_reasons = self._classify_needs_human(
+                r,
+                project_hidden=(str(r["project_id"]) not in visible_proj_ids),
+                run_tasks=tasks_by_run.get(str(r["run_id"]), []),
+                has_queued_approval=(ref in queued_approval_refs),
+                confirmed_decision_ids=confirmed_decisions_by_ref.get(ref, set()),
+                auto_review_unavailable_fp=auto_review_err_fp_by_ref.get(ref, ""),
+            )
+            out[ref] = self._task_state_row(
+                r,
+                needs_human=nh,
+                needs_human_group=nh_group,
+                needs_human_reasons=nh_reasons,
+            )
+        return out
+
     def task_states_map(self, *, include_archived: bool = True) -> dict[str, dict[str, Any]]:
         with self._read() as conn:
-            sql = "SELECT * FROM runs WHERE deleted = 0"
+            return self._task_states_map_conn(conn, include_archived=include_archived)
+
+    def get_projects_snapshot(self, *, include_archived: bool = False) -> dict[str, Any]:
+        """Return projects, batch taskStates (with needs_human summary), and deleted drafts in one WAL read snapshot."""
+        with self._read() as conn:
+            sql = "SELECT * FROM projects WHERE deleted = 0"
             if not include_archived:
                 sql += " AND archived = 0"
-            sql += " ORDER BY updated_at DESC"
-            return {r["task_ref"]: self._task_state_row(r) for r in conn.execute(sql).fetchall()}
+            sql += " ORDER BY updated_at DESC, created_at DESC"
+            projects_list = [self._project_dict(r) for r in conn.execute(sql).fetchall()]
+            task_states = self._task_states_map_conn(conn, include_archived=True)
+            row_del = conn.execute(
+                "SELECT value_json FROM settings WHERE key = ?",
+                ("deleted_draft_discussions",),
+            ).fetchone()
+            raw_del = _json_loads(row_del["value_json"], []) if row_del else []
+            deleted_drafts = [str(x) for x in raw_del if isinstance(x, str) and x.strip()] if isinstance(raw_del, list) else []
+            row_snap = conn.execute(
+                "SELECT MAX(ts) FROM ("
+                "SELECT MAX(updated_at) AS ts FROM projects "
+                "UNION ALL SELECT MAX(updated_at) AS ts FROM runs"
+                ")"
+            ).fetchone()
+            snap_at = str(row_snap[0] or "") if row_snap else ""
+            return {
+                "projects": projects_list,
+                "taskStates": task_states,
+                "deletedDraftDiscussions": deleted_drafts,
+                "snapshotAt": snap_at,
+            }
 
     def list_runs(self, *, archived: bool = False, project_id: str = "") -> list[dict[str, Any]]:
         with self._read() as conn:

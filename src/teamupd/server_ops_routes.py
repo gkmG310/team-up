@@ -177,13 +177,10 @@ class ServerOpsRoutesMixin:
 
         if path == "/api/projects":
             inc = q1("include_archived", "0").strip().lower() in ("1", "true", "yes")
-            raw_del = self.app.store.get_setting("deleted_draft_discussions", []) or []
-            deleted_drafts = [str(x) for x in raw_del if isinstance(x, str) and x.strip()]
+            snap = self.app.store.get_projects_snapshot(include_archived=inc)
             self._send_json({
                 "ok": True,
-                "projects": self.app.store.list_projects(include_archived=inc),
-                "taskStates": self.app.store.task_states_map(include_archived=True),
-                "deletedDraftDiscussions": deleted_drafts,
+                **snap,
             }, close=is_cli)
             return True
 

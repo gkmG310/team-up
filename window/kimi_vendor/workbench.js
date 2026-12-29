@@ -82,6 +82,7 @@
     if (!ns || typeof ns.createWorkbenchDiff !== "function") return null;
     _diffMod = ns.createWorkbenchDiff({
       get diffRole() { return diffRole; }, get diffStatus() { return diffStatus; }, get diffResults() { return diffResults; },
+      get diffFileIndex() { return diffFileIndex; },
       get diffLoad() { return diffLoad; }, get split() { return split; }, get unified() { return unified; },
       get noticeAudit() { return noticeAudit; }, get approvalModalArtifactForm() { return approvalModalArtifactForm; },
       get approvalModalConfirm() { return approvalModalConfirm; }, get approvalModalPlan() { return approvalModalPlan; },
@@ -507,6 +508,8 @@
   const mobileBackChatBtn = document.getElementById("mobile-back-chat-btn");
   const sidebarSearchInput = document.getElementById("sidebar-search-input");
   const sidebarSearchClear = document.getElementById("sidebar-search-clear");
+  const sidebarNeedsYouBtn = document.getElementById("sidebar-needs-you-btn");
+  const sidebarNeedsYouCount = document.getElementById("sidebar-needs-you-count");
   const boardThemeBtn = document.getElementById("board-theme-btn");
   const boardThemeIcon = document.getElementById("board-theme-icon");
   const boardThemeLabel = document.getElementById("board-theme-label");
@@ -657,6 +660,7 @@
   const diffRole = document.getElementById("diff-role");
   const diffLoad = document.getElementById("diff-load");
   const diffStatus = document.getElementById("diff-status");
+  const diffFileIndex = document.getElementById("diff-file-index");
   const diffResults = document.getElementById("diff-results");
   const split = document.getElementById("diff-split");
   const unified = document.getElementById("diff-unified");
@@ -3060,6 +3064,9 @@
       if (active && active.kind === "live") {
         void loadTaskMessages(active);
       }
+      if (typeof scheduleSyncWorkbench === "function") {
+        scheduleSyncWorkbench();
+      }
       const v5Layer2OpsVisible = typeof v5Layer2Open !== "undefined" && v5Layer2Open
         && (v5Layer2Tab === "system" || v5Layer2Tab === "connect");
       const opsVisible = typeof activeDrawer !== "undefined" && activeDrawer === "ops";
@@ -4158,9 +4165,107 @@
     taskContextMenuEl = menu;
   }
 
+  let sidebarNeedsYouOnly = false;
+  let projectsLastSyncedAt = "";
+  let projectsSyncError = false;
+
+  const NEEDS_YOU_GROUP_ORDER = [
+    ["approval", "待拍板 / 待批准"],
+    ["review_blocked", "审查阻断"],
+    ["ready_to_accept", "待验收"],
+    ["failed", "需介入失败"],
+  ];
+
+  const NEEDS_YOU_REASON_META = {
+    pending_approval: ["待批准", "is-warn"],
+    pending_decision: ["待拍板", "is-warn"],
+    review_blocked: ["审查阻断", "is-danger"],
+    review_unavailable: ["评审端暂不可用", "is-muted"],
+    ready_to_accept: ["待验收", "is-info"],
+    run_failed: ["任务失败", "is-danger"],
+    card_failed: ["卡片失败", "is-danger"],
+  };
+
+  function collectNeedsYouEntries() {
+    const byKey = new Map();
+    for (const proj of projects || []) {
+      if (!proj || proj.folderDeleted || proj.archived) continue;
+      for (const task of proj.tasks || []) {
+        if (!task || task.archived) continue;
+        const ref = resolveTaskRef(task);
+        const dedupeKey = ref || task.id;
+        if (!dedupeKey || byKey.has(dedupeKey)) continue;
+        const st = (ref ? serverTaskStates.get(ref) : null) || serverTaskStates.get(task.id) || null;
+        if (st && (st.archived || st.deleted)) continue;
+        const rawStatus = String(st?.status || task.serverStatus || "").toLowerCase();
+        if (rawStatus === "accepted" || rawStatus === "cancelled"
+            || task.confirmedTerminal === "done" || task.confirmedTerminal === "cancelled") {
+          continue;
+        }
+        let reasons = [];
+        let group = "";
+        if (st && typeof st.needs_human === "boolean") {
+          if (!st.needs_human) continue;
+          reasons = Array.isArray(st.needs_human_reasons)
+            ? st.needs_human_reasons.map((r) => String(r || "").trim()).filter(Boolean)
+            : [];
+          group = String(st.needs_human_group || "").trim();
+        } else if (Array.isArray(task.needsHumanReasons) && task.needsHuman) {
+          reasons = task.needsHumanReasons.map((r) => String(r || "").trim()).filter(Boolean);
+          group = String(task.needsHumanGroup || "").trim();
+        } else {
+          if (task.pendingStrict === true) reasons.push("pending_approval");
+          if (Array.isArray(task.decisions) && task.decisions.some((d) => d && d.status !== "confirmed" && d.blocking !== false)) {
+            reasons.push("pending_decision");
+          }
+          if (!reasons.length) continue;
+        }
+        if (!reasons.length) continue;
+        if (!group) {
+          if (reasons.includes("pending_approval") || reasons.includes("pending_decision")) group = "approval";
+          else if (reasons.includes("review_blocked") || reasons.includes("review_unavailable")) group = "review_blocked";
+          else if (reasons.includes("ready_to_accept")) group = "ready_to_accept";
+          else group = "failed";
+        }
+        byKey.set(dedupeKey, {
+          key: dedupeKey,
+          proj,
+          task,
+          group,
+          reasons: [...new Set(reasons)],
+          ts: taskActivityTs(task),
+        });
+      }
+    }
+    return [...byKey.values()].sort((a, b) => b.ts - a.ts);
+  }
+
+  function renderNeedsYouIndicator(entries = null) {
+    if (!sidebarNeedsYouBtn && !sidebarNeedsYouCount) return;
+    const list = Array.isArray(entries) ? entries : collectNeedsYouEntries();
+    const count = list.length;
+    if (sidebarNeedsYouCount) {
+      sidebarNeedsYouCount.textContent = (projectsSyncError && !projectsLastSyncedAt) ? "?" : String(count);
+      sidebarNeedsYouCount.classList.toggle("is-warn", count > 0);
+    }
+    if (sidebarNeedsYouBtn) {
+      sidebarNeedsYouBtn.classList.toggle("is-active", sidebarNeedsYouOnly);
+      sidebarNeedsYouBtn.classList.toggle("has-items", count > 0);
+      sidebarNeedsYouBtn.setAttribute("aria-pressed", String(sidebarNeedsYouOnly));
+      if (projectsSyncError) {
+        const stamp = projectsLastSyncedAt ? formatShortTime(projectsLastSyncedAt) : "";
+        sidebarNeedsYouBtn.title = stamp ? `上次同步 ${stamp}` : "状态未知";
+      } else {
+        sidebarNeedsYouBtn.title = "待我处理";
+      }
+    }
+  }
+
   function renderSidebarTree() {
     if (pendingProject !== activeProjectId) void loadPendingDrafts();
     if (!projectTree) return;
+    const needsYouEntries = typeof collectNeedsYouEntries === "function" ? collectNeedsYouEntries() : [];
+    if (typeof renderNeedsYouIndicator === "function") renderNeedsYouIndicator(needsYouEntries);
     const nodes = [];
     const q = sidebarSearchQuery.trim().toLowerCase();
     const taskMatchesQuery = (proj, task) => {
@@ -4179,6 +4284,71 @@
       const hay = `${proj?.name || ""} ${proj?.workspacePath || ""}`.toLowerCase();
       return hay.includes(q);
     };
+
+    if (typeof sidebarNeedsYouOnly !== "undefined" && sidebarNeedsYouOnly) {
+      if (typeof projectsSyncError !== "undefined" && projectsSyncError) {
+        const stamp = (typeof projectsLastSyncedAt === "string" && projectsLastSyncedAt) ? formatShortTime(projectsLastSyncedAt) : "";
+        nodes.push(node("div", stamp ? `上次同步 ${stamp}` : "状态未知", "needs-you-sync-note"));
+      }
+      const filteredEntries = q
+        ? needsYouEntries.filter(({ proj, task }) => projectMatchesQuery(proj) || taskMatchesQuery(proj, task))
+        : needsYouEntries;
+      for (const [groupKey, groupTitle] of NEEDS_YOU_GROUP_ORDER) {
+        const groupItems = filteredEntries.filter((item) => item.group === groupKey);
+        if (!groupItems.length) continue;
+        const groupEl = node("div", "", "needs-you-group");
+        const headEl = node("div", "", "needs-you-group-head");
+        headEl.append(node("span", groupTitle), node("span", String(groupItems.length)));
+        groupEl.append(headEl);
+        for (const { proj, task, reasons } of groupItems) {
+          const isCurrent = proj.id === activeProjectId && task.id === activeTaskId;
+          const btn = node("button", "", "needs-you-item" + (isCurrent ? " is-active" : ""));
+          btn.type = "button";
+          btn.dataset.taskId = task.id;
+          btn.dataset.projectId = proj.id;
+          const titleSpan = node("span", displayTaskTitle(task), "needs-you-item-title");
+          titleSpan.setAttribute?.("data-i18n-skip", "1");
+          btn.append(titleSpan);
+          const metaRow = node("span", "", "needs-you-item-meta");
+          if (proj.name) {
+            const projTag = node("span", proj.name, "needs-you-proj-tag");
+            projTag.setAttribute?.("data-i18n-skip", "1");
+            metaRow.append(projTag);
+          }
+          for (const rc of reasons) {
+            const [rLabel, rTone] = NEEDS_YOU_REASON_META[rc] || [rc, "is-muted"];
+            metaRow.append(node("span", rLabel, "needs-you-reason-tag " + rTone));
+          }
+          btn.append(metaRow);
+          btn.addEventListener("click", () => {
+            selectTask(proj.id, task.id);
+          });
+          groupEl.append(btn);
+        }
+        nodes.push(groupEl);
+      }
+      if (!filteredEntries.length) {
+        const emptyBox = node("div", "", "needs-you-empty");
+        emptyBox.append(node("span", q ? `未找到匹配「${sidebarSearchQuery.trim()}」的项目或会话` : "当前没有待你处理的任务"));
+        const resetBtn = node("button", "显示全部项目", "button button-secondary");
+        resetBtn.type = "button";
+        resetBtn.addEventListener("click", () => {
+          sidebarNeedsYouOnly = false;
+          renderSidebarTree();
+        });
+        emptyBox.append(resetBtn);
+        nodes.push(emptyBox);
+      }
+      const pill = ensureV5RailActivePill();
+      if (pill) nodes.unshift(pill);
+      projectTree.replaceChildren(...nodes);
+      positionV5RailActivePill();
+      renderArchiveDrawer();
+      renderV5ArchivedProjectsList();
+      if (v5Layer2Open && v5Layer2Tab === "tasks") renderV5TasksActiveList();
+      syncV5RailCounts();
+      return;
+    }
     const visibleProjects = projects
       .filter((p) => !p.folderDeleted && !p.archived)
       .sort((a, b) => projectActivityTs(b) - projectActivityTs(a));
@@ -4650,6 +4820,11 @@
     });
   }
 
+  sidebarNeedsYouBtn?.addEventListener("click", () => {
+    sidebarNeedsYouOnly = !sidebarNeedsYouOnly;
+    renderSidebarTree();
+  });
+
   if (sidebarSearchInput) {
     const syncSearch = () => {
       sidebarSearchQuery = sidebarSearchInput.value || "";
@@ -4819,27 +4994,38 @@
   projectCreateForm?.addEventListener("submit", (event) => void getOpsQuotaMod()?.handleProjectCreateSubmit(event));
 
   async function loadProjects() {
+    const loadSeq = (loadProjects._seq = (loadProjects._seq || 0) + 1);
     const seqBefore = taskManageSeq;
     const projSeqBefore = projectManageSeq;
     const readAuthEpoch = () => (typeof remoteAuthEpoch === "number" ? remoteAuthEpoch : 0);
     const authEpochBefore = readAuthEpoch();
     const retryDelaysMs = [1000, 2000, 4000];
     let res = await apiJson("/api/projects?include_archived=1", { timeoutMs: 20000 });
-    if (authEpochBefore !== readAuthEpoch()) return false;
+    if (loadSeq !== loadProjects._seq || authEpochBefore !== readAuthEpoch()) return false;
     for (let retry = 0; retry < retryDelaysMs.length; retry++) {
       if (!(res.networkError || res.status === 0)) break;
-      if (authEpochBefore !== readAuthEpoch() || (remoteSessionActive && !remoteSessionAuthenticated)) return false;
+      if (loadSeq !== loadProjects._seq || authEpochBefore !== readAuthEpoch() || (remoteSessionActive && !remoteSessionAuthenticated)) return false;
       await new Promise((resolve) => window.setTimeout(resolve, retryDelaysMs[retry]));
-      if (authEpochBefore !== readAuthEpoch() || (remoteSessionActive && !remoteSessionAuthenticated)) return false;
+      if (loadSeq !== loadProjects._seq || authEpochBefore !== readAuthEpoch() || (remoteSessionActive && !remoteSessionAuthenticated)) return false;
       res = await apiJson("/api/projects?include_archived=1", { timeoutMs: 20000 });
-      if (authEpochBefore !== readAuthEpoch()) return false;
+      if (loadSeq !== loadProjects._seq || authEpochBefore !== readAuthEpoch()) return false;
     }
     if (res.networkError || res.status === 0) {
-      if (authEpochBefore !== readAuthEpoch()) return false;
+      if (loadSeq !== loadProjects._seq || authEpochBefore !== readAuthEpoch()) return false;
+      if (typeof projectsSyncError !== "undefined") projectsSyncError = true;
+      if (typeof renderNeedsYouIndicator === "function") renderNeedsYouIndicator();
+      if (typeof sidebarNeedsYouOnly !== "undefined" && sidebarNeedsYouOnly) renderSidebarTree();
       showToast("拉取项目与会话超时，请稍后刷新重试", "error");
       return false;
     }
-    if (!res.ok || !res.data) return false;
+    if (!res.ok || !res.data) {
+      if (typeof projectsSyncError !== "undefined") projectsSyncError = true;
+      if (typeof renderNeedsYouIndicator === "function") renderNeedsYouIndicator();
+      if (typeof sidebarNeedsYouOnly !== "undefined" && sidebarNeedsYouOnly) renderSidebarTree();
+      return false;
+    }
+    if (typeof projectsSyncError !== "undefined") projectsSyncError = false;
+    if (typeof projectsLastSyncedAt !== "undefined") projectsLastSyncedAt = new Date().toISOString();
     const list = Array.isArray(res.data.projects) ? res.data.projects
       : Array.isArray(res.data.items) ? res.data.items
       : Array.isArray(res.data) ? res.data : null;
@@ -4888,6 +5074,8 @@
       }
     }
     if (seqBefore === taskManageSeq && res.data.taskStates && typeof res.data.taskStates === "object") {
+      const prevServerTaskKeys = new Set(serverTaskStates.keys());
+      const incomingTaskIds = new Set(Object.keys(res.data.taskStates));
       for (const [tid, st] of Object.entries(res.data.taskStates)) {
         if (!st || typeof st !== "object") continue;
         serverTaskStates.set(tid, st);
@@ -4955,12 +5143,22 @@
             pinnedRoles: new Set(),
             requestId: st.origin_deployment ? "" : (st.request_id || ""),
             cliStartState: st.start_state || "",
+            serverStatus: typeof st.status === "string" ? st.status : "",
+            needsHuman: Boolean(st.needs_human),
+            needsHumanGroup: typeof st.needs_human_group === "string" ? st.needs_human_group : "",
+            needsHumanReasons: Array.isArray(st.needs_human_reasons) ? [...st.needs_human_reasons] : [],
           };
           applyLiveTerminal(restoredTask, st.terminal_state);
           targetProj.tasks.push(restoredTask);
           continue;
         }
         applyLiveTerminal(existingTask, st.terminal_state);
+        if (typeof st.status === "string") existingTask.serverStatus = st.status;
+        if (typeof st.needs_human === "boolean") {
+          existingTask.needsHuman = st.needs_human;
+          existingTask.needsHumanGroup = typeof st.needs_human_group === "string" ? st.needs_human_group : "";
+          existingTask.needsHumanReasons = Array.isArray(st.needs_human_reasons) ? [...st.needs_human_reasons] : [];
+        }
         if (st.updated_at) existingTask.updatedAt = st.updated_at;
         const nextAct = st.last_activity_at || st.last_message_at || st.updated_at || "";
         if (parseActivityTs(nextAct) > parseActivityTs(existingTask.lastActivityAt)) {
@@ -5005,6 +5203,38 @@
             if (activeTaskId === existingTask.id) activeProjectId = destProj.id;
           }
         }
+      }
+      for (const staleKey of [...serverTaskStates.keys()]) {
+        if (!incomingTaskIds.has(staleKey)) {
+          serverTaskStates.delete(staleKey);
+        }
+      }
+      for (const proj of projects || []) {
+        if (!proj || !Array.isArray(proj.tasks)) continue;
+        const nextTasks = [];
+        for (const task of proj.tasks) {
+          if (!task) continue;
+          const ref = typeof resolveTaskRef === "function" ? resolveTaskRef(task) : (task.taskRef || task.liveTaskId || "");
+          const present = (ref && incomingTaskIds.has(ref)) || incomingTaskIds.has(task.id);
+          if (!present) {
+            const isLiveServerTask = task.kind === "live" || String(ref || "").startsWith("TASK-");
+            if (isLiveServerTask) {
+              task.needsHuman = false;
+              task.needsHumanGroup = "";
+              task.needsHumanReasons = [];
+              const wasKnownToServer = (ref && prevServerTaskKeys.has(ref)) || prevServerTaskKeys.has(task.id);
+              const isProtected = typeof isProtectedActiveLiveTask === "function" && isProtectedActiveLiveTask(task);
+              if (wasKnownToServer && !isProtected) {
+                if (typeof archivedLiveTasks !== "undefined" && archivedLiveTasks?.delete) {
+                  archivedLiveTasks.delete(task.id);
+                }
+                continue;
+              }
+            }
+          }
+          nextTasks.push(task);
+        }
+        proj.tasks = nextTasks;
       }
       persistLocalTaskStates();
     }
@@ -6818,6 +7048,7 @@
     }
     if (changed) {
       updateComposerModelUi();
+      if (typeof syncV5QuotaLowHint === "function") syncV5QuotaLowHint();
       if (isQuotaPanelVisible() || liveQuotaPoolsData) renderQuotaDashboard();
       else if (activeView === "task") {
         const activeTask = findActiveTask();
@@ -7138,6 +7369,7 @@
       sidebarQuotaPill.classList.toggle("is-low", remainPcts.some((p) => p < 25));
       sidebarQuotaPill.hidden = false;
     }
+    if (typeof syncV5QuotaLowHint === "function") syncV5QuotaLowHint();
 
     if (quotaSummaryGrid) {
       const cards = [
@@ -9918,11 +10150,15 @@
   }
 
   function clearDiff(resetCard = true) {
-    if (resetCard) activeDiffCardId = "";
+    if (resetCard) {
+      activeDiffCardId = "";
+      diffPendingFilePath = "";
+    }
     diffSequence += 1;
     diffFiles = [];
     diffTruncated = false;
     diffResults.replaceChildren();
+    getDiffMod()?.resetDiffFileIndex?.();
     setDiffStatus("");
     diffLoad.disabled = !canLoadTaskDiff() || (!diffRole.value && !activeDiffCardId);
     split.disabled = true;
@@ -9955,8 +10191,8 @@
     getDiffMod()?.updateDiff(snapshot, active);
   }
 
-  function openDiffForRole(roleId, cardId = "") {
-    getDiffMod()?.openDiffForRole(roleId, cardId);
+  function openDiffForRole(roleId, cardId = "", targetFilePath = "") {
+    getDiffMod()?.openDiffForRole(roleId, cardId, targetFilePath);
   }
 
   diffRole.addEventListener("change", () => {
@@ -13521,6 +13757,7 @@
       void loadPendingDrafts();
       if (approvalKind === "provider_switch") void refreshQuotasApi(false);
       if (approvalKind === "switch_lead" || approvalKind === "policy") void syncWorkbench();
+      if (!isReplay) scheduleSyncWorkbench();
       const evTid = typeof ev.taskId === "string" ? ev.taskId : "";
       const evPid = typeof ev.projectId === "string" ? ev.projectId : "";
       let target = (evTid && evTid !== "TASK-00000000")
@@ -13619,13 +13856,30 @@
       const proj = evProjectId ? projects.find((p) => p.id === evProjectId) : findActiveProject();
       targetTask = proj?.tasks.find((t) => t.kind === "live") || null;
     }
+    const evKindCheck = ev.kind || ev.msg_kind || "";
+    const evMetaCheck = ev.meta && typeof ev.meta === "object" ? ev.meta : {};
+    const NEEDS_YOU_SYNC_KINDS = new Set([
+      "review_blocked",
+      "review_committee",
+      "decision_confirmed",
+      "artifact_accepted",
+      "run_created",
+      "run_updated",
+      "run_status",
+      "task_accepted",
+      "task_failed",
+      "task_cancelled",
+      "card_failed",
+      "ready_to_accept",
+    ]);
+    if (!isReplay && (NEEDS_YOU_SYNC_KINDS.has(evKindCheck) || (!targetTask && evTaskId && evTaskId !== "TASK-00000000"))) {
+      scheduleSyncWorkbench();
+    }
     if (!targetTask) return;
     if (evProjectId && targetTask.kind !== "live") {
       const ownerId = taskOwnerProjectId(targetTask);
       if (ownerId && ownerId !== evProjectId) return;
     }
-    const evKindCheck = ev.kind || ev.msg_kind || "";
-    const evMetaCheck = ev.meta && typeof ev.meta === "object" ? ev.meta : {};
     if (evKindCheck === "artifact_accepted") {
       if (!evTaskId || resolveTaskRef(targetTask) !== evTaskId) return;
       clearDismissedAutoModalsForTask(evTaskId);
@@ -13861,6 +14115,7 @@
     let pages = 0;
     let incompletePagination = false;
     let fetchFailed = false;
+    let replayedEventCount = 0;
     try {
       while (pages < 20 && eventsMode !== "disabled") {
         pages += 1;
@@ -13913,6 +14168,7 @@
         const list = Array.isArray(res.data.events) ? res.data.events : Array.isArray(res.data) ? res.data : [];
         let maxDeliveredSeqInPage = 0;
         const replayMode = !sseHistoryCaughtUp || commitWatermarkOnComplete;
+        if (replayMode && list.length > 0) replayedEventCount += list.length;
         if (replayMode) sseReplayDepth += 1;
         try {
           for (const ev of list) {
@@ -13984,6 +14240,9 @@
     }
     if (commitWatermarkOnComplete && completedCleanly) {
       flushSseWatermark(pollGen);
+    }
+    if (completedCleanly && replayedEventCount > 0 && typeof scheduleSyncWorkbench === "function") {
+      scheduleSyncWorkbench();
     }
     if ((remoteSessionActive && !remoteSessionAuthenticated) || pollGen !== eventStreamGen) {
       return { ok: false, incompletePagination: false, reachedCursor: historyCursor };
@@ -14643,12 +14902,70 @@
     };
   }
 
+  function computeTrustedLowQuotaPools(poolsData = liveQuotaPoolsData) {
+    if (!poolsData || typeof poolsData !== "object" || poolsData.cache?.stale === true) {
+      return { known: false, lowCount: 0 };
+    }
+    const poolsList = normalizeQuotaPoolsArray(poolsData.pools);
+    if (!poolsList.length) return { known: false, lowCount: 0 };
+    const poolsById = new Map(poolsList.map((pool) => [pool.id, pool]));
+    const bindings = poolsData.bindings && typeof poolsData.bindings === "object" ? poolsData.bindings : {};
+    const viewRoles = [...new Set([...dynamicModeRoles(), "kimiwork", "geminiweb"])];
+    const boundPoolIds = new Set();
+    const poolModels = new Map();
+    for (const role of viewRoles) {
+      const pid = bindings[role];
+      if (!pid || !poolsById.has(pid)) continue;
+      boundPoolIds.add(pid);
+      if (!poolModels.has(pid)) poolModels.set(pid, []);
+      const roleModel = modelsCatalog?.[role] || {};
+      const mid = roleModel.selectedModel || roleModel.defaultModel || "";
+      if (mid) poolModels.get(pid).push(mid);
+    }
+    if (!boundPoolIds.size) return { known: false, lowCount: 0 };
+    const candidateIds = [...boundPoolIds];
+    let knownCount = 0;
+    let lowCount = 0;
+    for (const pid of candidateIds) {
+      const pool = poolsById.get(pid);
+      if (!pool || pool.ok === false || pool.supported === false || pool.stale === true) continue;
+      if (pool.status != null && pool.status !== "ok") continue;
+      const mids = poolModels.get(pid) || [];
+      let remainPct = null;
+      if (mids.length) {
+        const matched = mids.map((mid) => minPoolPct(pool, mid)).filter((pct) => pct !== null);
+        remainPct = matched.length ? Math.min(...matched) : minPoolPct(pool);
+      } else {
+        remainPct = minPoolPct(pool);
+      }
+      if (remainPct === null) continue;
+      knownCount += 1;
+      if (remainPct < 25) lowCount += 1;
+    }
+    return { known: knownCount > 0, lowCount };
+  }
+
+  function syncV5QuotaLowHint() {
+    const hintEl = document.getElementById("v5-quota-low-hint");
+    if (!hintEl) return;
+    const summary = computeTrustedLowQuotaPools(liveQuotaPoolsData);
+    if (!summary.known || summary.lowCount <= 0) {
+      hintEl.hidden = true;
+      hintEl.textContent = "";
+      return;
+    }
+    hintEl.textContent = `${summary.lowCount} 个额度池偏低`;
+    hintEl.title = `${summary.lowCount} 个额度池偏低`;
+    hintEl.hidden = false;
+  }
+
   function syncV5HubStatus() {
     const el = document.getElementById("v5-hub-status");
     if (!el) return;
     const r = getV5HostReadiness();
     el.hidden = !r.known;
     if (r.known) el.textContent = `${r.readyCount} 可用`;
+    if (typeof syncV5QuotaLowHint === "function") syncV5QuotaLowHint();
   }
 
   function renderV5FeishuStatus() {
@@ -14950,6 +15267,7 @@
 
     document.getElementById("v5-tasks-entry")?.addEventListener("click", () => openV5Layer2("tasks"));
     document.getElementById("v5-settings-entry")?.addEventListener("click", () => openV5Layer2("team"));
+    document.getElementById("v5-quota-low-hint")?.addEventListener("click", () => openV5Layer2("team"));
     document.getElementById("v5-layer2-close")?.addEventListener("click", () => closeV5Layer2());
     document.getElementById("v5-layer2-backdrop")?.addEventListener("click", () => closeV5Layer2());
     for (const t of V5_LAYER2_TABS) {
