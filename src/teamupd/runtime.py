@@ -1205,6 +1205,7 @@ class LocalWorktreeRuntime:
                 raise ValueError("worktree root became a link during pruning")
             self._remove_dir(worktree)
         _run_git(repo, "worktree", "prune", check=False)
+        self._cleanup_empty_worktree_parents(worktree)
 
     def prune_terminal_worktrees(self, worktrees: Iterable[dict[str, Any]] = ()) -> None:
         for item in worktrees:

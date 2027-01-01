@@ -121,6 +121,174 @@ class CodeBuddyAuthPassthroughTests(unittest.TestCase):
         self.assertEqual(summary2, "")
 
 
+class CodeBuddyErrorUsageFilterTests(unittest.TestCase):
+    ZERO_ANTHROPIC_USAGE = {
+        "input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "output_tokens": 0,
+    }
+
+    def _assert_no_exact_zero_usage(self, records) -> None:
+        for rec in records:
+            self.assertFalse(
+                rec.precision == "exact"
+                and rec.input_tokens == 0
+                and rec.output_tokens == 0
+                and rec.cache_read_tokens in (0, None)
+                and rec.cache_write_tokens in (0, None)
+                and rec.cost_amount in (0, 0.0, None),
+                msg=f"unexpected exact zero usage record: {rec.to_dict()}",
+            )
+
+    def test_codebuddy_401_jsonl_emits_no_exact_zero_usage_records(self) -> None:
+        auth_error = "401 Authentication required (Please use /login)"
+        events = [
+            {
+                "type": "assistant",
+                "message": {
+                    "id": "msg-cb-401",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "glm-4.7-cb",
+                    "content": [{"type": "text", "text": auth_error}],
+                    "error": auth_error,
+                    "usage": dict(self.ZERO_ANTHROPIC_USAGE),
+                },
+                "session_id": "cb-401-sess",
+            },
+            {
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": True,
+                "duration_ms": 12,
+                "num_turns": 0,
+                "session_id": "cb-401-sess",
+                "errors": [auth_error],
+                "errors_info": [{"category": "auth", "status": 401}],
+                "total_cost_usd": 0.0,
+                "usage": dict(self.ZERO_ANTHROPIC_USAGE),
+            },
+        ]
+        raw = "\n".join(json.dumps(ev) for ev in events).encode("utf-8")
+        adapter = CodeBuddyAdapter()
+        completed, sid, _model, summary = adapter.parse_output(raw)
+        self.assertFalse(completed)
+        self.assertEqual(sid, "cb-401-sess")
+        self.assertEqual(summary, AUTH_DETAIL)
+
+        records = adapter.extract_usage_records(raw, model="glm-4.7-cb", purpose="implement")
+        self._assert_no_exact_zero_usage(records)
+        self.assertEqual([r for r in records if r.precision == "exact"], [])
+
+    def test_error_zero_usage_events_are_filtered_across_error_markers(self) -> None:
+        zero_usage = dict(self.ZERO_ANTHROPIC_USAGE)
+        variants = [
+            ("is_error", {
+                "type": "result", "is_error": True, "usage": zero_usage, "total_cost_usd": 0,
+            }),
+            ("subtype_error", {"type": "result", "subtype": "error", "usage": zero_usage}),
+            ("subtype_error_during_execution", {
+                "type": "result", "subtype": "error_during_execution", "usage": zero_usage,
+            }),
+            ("status_failed", {"type": "result", "status": "failed", "usage": zero_usage}),
+            ("errors_nonempty", {
+                "type": "result", "errors": ["401 Authentication required"], "usage": zero_usage,
+            }),
+            ("assistant_message_error", {
+                "type": "assistant",
+                "message": {
+                    "id": "msg-cb-401-m",
+                    "role": "assistant",
+                    "error": "401 Authentication required",
+                    "usage": zero_usage,
+                },
+            }),
+            ("assistant_event_error", {
+                "type": "assistant",
+                "message": {"id": "msg-cb-401-e", "role": "assistant", "usage": zero_usage},
+                "error": "401 Authentication required",
+            }),
+            ("minimal_zero_usage", {
+                "type": "assistant",
+                "message": {
+                    "id": "msg-cb-401-min",
+                    "role": "assistant",
+                    "error": "401 Authentication required",
+                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                },
+            }),
+        ]
+        for label, ev in variants:
+            with self.subTest(case=label):
+                records = extract_usage_from_jsonl_events([ev], role="codebuddy")
+                self._assert_no_exact_zero_usage(records)
+                self.assertEqual([r for r in records if r.precision == "exact"], [])
+
+    def test_nonzero_success_and_nonzero_error_usage_still_recorded(self) -> None:
+        success_ev = {
+            "type": "assistant",
+            "message": {
+                "id": "msg-cb-ok",
+                "role": "assistant",
+                "model": "glm-4.7-cb",
+                "usage": {
+                    "input_tokens": 120,
+                    "cache_read_input_tokens": 240,
+                    "cache_creation_input_tokens": 60,
+                    "output_tokens": 30,
+                },
+            },
+        }
+        recs_ok = extract_usage_from_jsonl_events([success_ev], role="codebuddy")
+        exact_ok = [r for r in recs_ok if r.precision == "exact"]
+        self.assertEqual(len(exact_ok), 1)
+        rec_ok = exact_ok[0]
+        self.assertEqual(rec_ok.input_tokens, 420)
+        self.assertEqual(rec_ok.cache_read_tokens, 240)
+        self.assertEqual(rec_ok.cache_write_tokens, 60)
+        self.assertEqual(rec_ok.output_tokens, 30)
+        self.assertEqual(rec_ok.unknown_reason, "")
+
+        error_ev = {
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "errors": ["stream failed after partial response"],
+            "total_cost_usd": 0.0012,
+            "usage": {
+                "input_tokens": 80,
+                "cache_read_input_tokens": 20,
+                "cache_creation_input_tokens": 0,
+                "output_tokens": 12,
+            },
+        }
+        recs_err = extract_usage_from_jsonl_events([error_ev], role="codebuddy")
+        exact_err = [r for r in recs_err if r.precision == "exact"]
+        self.assertEqual(len(exact_err), 1)
+        rec_err = exact_err[0]
+        self.assertEqual(rec_err.input_tokens, 100)
+        self.assertEqual(rec_err.cache_read_tokens, 20)
+        self.assertEqual(rec_err.cache_write_tokens, 0)
+        self.assertEqual(rec_err.output_tokens, 12)
+        self.assertEqual(rec_err.cost_amount, 0.0012)
+
+    def test_successful_zero_usage_call_is_not_treated_as_error(self) -> None:
+        success_zero_ev = {
+            "type": "assistant",
+            "message": {
+                "id": "msg-cb-zero-ok",
+                "role": "assistant",
+                "usage": dict(self.ZERO_ANTHROPIC_USAGE),
+            },
+        }
+        records = extract_usage_from_jsonl_events([success_zero_ev], role="codebuddy")
+        exact = [r for r in records if r.precision == "exact"]
+        self.assertEqual(len(exact), 1)
+        self.assertEqual(exact[0].input_tokens, 0)
+        self.assertEqual(exact[0].output_tokens, 0)
+
+
 class CodexEffortArgvTests(unittest.TestCase):
     def test_codex_argv_uses_effort_flag_not_deprecated_config(self) -> None:
         adapter = CodexAdapter()

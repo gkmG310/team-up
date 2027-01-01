@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -226,6 +228,89 @@ class WorktreeParentCleanupTests(unittest.TestCase):
             cfg_runtime.cleanup_worktree(outside_handle)
             self.assertFalse(outside_wt.exists())
             self.assertTrue((root / "other" / "worktrees" / "TASK-OUTSIDE" / "card1").is_dir())
+
+    def test_prune_worktree_removes_empty_card_and_task_parents(self) -> None:
+        runtime = LocalWorktreeRuntime()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            base = _init_repo(repo)
+            worktrees_root = root / "data" / "worktrees"
+            worktree = worktrees_root / "TASK-PRUNE" / "card1" / "a1-ec4e9a"
+            runtime.prepare_worktree(repo, base, worktree, "teamup/task-prune/card1/a1")
+
+            runtime.prune_worktree(repo, worktree, "teamup/task-prune/card1/a1")
+
+            self.assertFalse(worktree.exists())
+            self.assertFalse((worktrees_root / "TASK-PRUNE" / "card1").exists())
+            self.assertFalse((worktrees_root / "TASK-PRUNE").exists())
+            self.assertTrue(worktrees_root.is_dir())
+
+    def test_prune_worktree_keeps_non_empty_sibling_card_dirs(self) -> None:
+        runtime = LocalWorktreeRuntime(worktrees_root=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            base = _init_repo(repo)
+            worktrees_root = root / "data" / "worktrees"
+            wt1a = worktrees_root / "TASK-SIB" / "card1" / "a1"
+            wt1b = worktrees_root / "TASK-SIB" / "card1" / "a1-b"
+            wt2 = worktrees_root / "TASK-SIB" / "card2" / "a1"
+            runtime.prepare_worktree(repo, base, wt1a, "teamup/task-sib/card1/a1")
+            runtime.prepare_worktree(repo, base, wt1b, "teamup/task-sib/card1/ab")
+            runtime.prepare_worktree(repo, base, wt2, "teamup/task-sib/card2/a1")
+
+            runtime.prune_worktree(repo, wt1a)
+            self.assertFalse(wt1a.exists())
+            self.assertTrue(wt1b.is_dir())
+            self.assertTrue(wt2.is_dir())
+            self.assertTrue((worktrees_root / "TASK-SIB" / "card1").is_dir())
+            self.assertTrue((worktrees_root / "TASK-SIB").is_dir())
+
+            runtime.prune_worktree(repo, wt1b)
+            self.assertFalse(wt1b.exists())
+            self.assertFalse((worktrees_root / "TASK-SIB" / "card1").exists())
+            self.assertTrue(wt2.is_dir())
+            self.assertTrue((worktrees_root / "TASK-SIB").is_dir())
+
+            runtime.prune_worktree(repo, wt2)
+            self.assertFalse((worktrees_root / "TASK-SIB" / "card2").exists())
+            self.assertFalse((worktrees_root / "TASK-SIB").exists())
+            self.assertTrue(worktrees_root.is_dir())
+
+    def test_prune_worktree_rejects_symlink_or_reparse_ancestors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            base = _init_repo(repo)
+            worktrees_root = root / "data" / "worktrees"
+            worktrees_root.mkdir(parents=True)
+            external_task = root / "external" / "TASK-LINK"
+            external_wt = external_task / "card1" / "a1"
+            external_wt.mkdir(parents=True)
+            sentinel = external_wt / "keep.txt"
+            sentinel.write_text("KEEP\n", encoding="utf-8")
+
+            link_task = worktrees_root / "TASK-LINK"
+            created = False
+            try:
+                link_task.symlink_to(external_task, target_is_directory=True)
+                created = True
+            except (OSError, NotImplementedError):
+                if os.name == "nt":
+                    proc = subprocess.run(
+                        ["cmd.exe", "/c", "mklink", "/J", str(link_task), str(external_task)],
+                        capture_output=True,
+                    )
+                    created = proc.returncode == 0
+            if not created:
+                self.skipTest("directory symlink or junction unavailable")
+
+            runtime = LocalWorktreeRuntime(worktrees_root=worktrees_root)
+            with self.assertRaises(ValueError):
+                runtime.prune_worktree(repo, link_task / "card1" / "a1")
+            self.assertTrue(sentinel.is_file())
+            self.assertTrue(external_task.is_dir())
 
     def test_usage_object_rejects_arbitrary_strings_and_duplicate_keys(self) -> None:
         from trisession.readable_diff import redact_secrets_only

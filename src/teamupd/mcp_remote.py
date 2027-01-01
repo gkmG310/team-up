@@ -74,7 +74,10 @@ PBKDF2_MAX_ITERATIONS = 1_000_000
 MAX_HTTP_BODY_BYTES = 1 * 1024 * 1024
 MAX_DCR_CLIENTS = 16
 MAX_ACTIVE_TOKENS = 16
-ACCESS_TOKEN_TTL_SEC = 3600
+ACCESS_TOKEN_TTL_SEC = 86400
+ACCESS_TOKEN_TTL_MIN_SEC = 60
+ACCESS_TOKEN_TTL_MAX_SEC = 7 * 24 * 3600
+ACCESS_ROTATION_GRACE_SEC = 600
 REFRESH_TOKEN_TTL_SEC = 30 * 24 * 3600
 AUTH_CODE_TTL_SEC = 120
 CSRF_TTL_SEC = 300
@@ -109,6 +112,15 @@ REMOTE_TOOL_NAMES = (
     "teamup_edit_file",
     "teamup_run_verify",
 )
+_REMOTE_TOOL_NAME_SET = frozenset(REMOTE_TOOL_NAMES)
+_DIAG_ALLOWED_MCP_METHODS = frozenset((
+    "initialize",
+    "notifications/initialized",
+    "ping",
+    "tools/list",
+    "tools/call",
+    "notifications/cancelled",
+))
 
 
 def _hash_secret_pbkdf2(secret: str, *, salt_hex: str | None = None, iterations: int = PBKDF2_ITERATIONS) -> dict[str, Any]:
@@ -136,6 +148,19 @@ def _verify_secret_pbkdf2(candidate: str, record: Any) -> bool:
 
 def _sha256_hex(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _effective_access_token_ttl_sec() -> int:
+    raw = os.environ.get("TEAMUP_REMOTE_MCP_ACCESS_TTL_SEC")
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if re.fullmatch(r"[+-]?[0-9]+", cleaned):
+            digits = cleaned.lstrip("+-")
+            if len(digits) > 10:
+                return ACCESS_TOKEN_TTL_MIN_SEC if cleaned.startswith("-") else ACCESS_TOKEN_TTL_MAX_SEC
+            val = int(cleaned)
+            return max(ACCESS_TOKEN_TTL_MIN_SEC, min(ACCESS_TOKEN_TTL_MAX_SEC, val))
+    return ACCESS_TOKEN_TTL_SEC
 
 
 def _sanitize_diag_value(val: Any, max_len: int = 128) -> str:
@@ -979,26 +1004,33 @@ class RemoteOAuthStore:
         *,
         role: str,
         resource: str,
+        prev_access_hash: str = "",
+        prev_access_expires_at: float = 0.0,
     ) -> dict[str, Any]:
         access_token = f"tma_{secrets.token_urlsafe(32)}"
         refresh_token = f"tmr_{secrets.token_urlsafe(32)}"
         epoch = self._current_epoch_unlocked()
+        ttl = _effective_access_token_ttl_sec()
         tokens = [
             t for t in (self._data.get("tokens") or [])
             if isinstance(t, dict) and float(t.get("refreshExpiresAt") or 0.0) > now
         ]
-        tokens.append({
+        entry: dict[str, Any] = {
             "clientId": client_id,
             "scope": scope,
             "role": role,
             "resource": resource,
             "revocationEpoch": epoch,
             "accessHash": _sha256_hex(access_token),
-            "accessExpiresAt": now + ACCESS_TOKEN_TTL_SEC,
+            "accessExpiresAt": now + ttl,
             "refreshHash": _sha256_hex(refresh_token),
             "refreshExpiresAt": now + REFRESH_TOKEN_TTL_SEC,
             "issuedAt": now,
-        })
+        }
+        if prev_access_hash:
+            entry["prevAccessHash"] = prev_access_hash
+            entry["prevAccessExpiresAt"] = prev_access_expires_at
+        tokens.append(entry)
         while len(tokens) > MAX_ACTIVE_TOKENS:
             tokens.pop(0)
         self._data["tokens"] = tokens
@@ -1006,7 +1038,7 @@ class RemoteOAuthStore:
         return {
             "access_token": access_token,
             "token_type": "Bearer",
-            "expires_in": ACCESS_TOKEN_TTL_SEC,
+            "expires_in": ttl,
             "refresh_token": refresh_token,
             "scope": scope,
         }
@@ -1140,12 +1172,24 @@ class RemoteOAuthStore:
                     final_scope = granted_scope
                 tokens.pop(matched_idx)
                 self._data["tokens"] = tokens
+                old_access_hash = str(cur_entry.get("accessHash") or "")
+                try:
+                    old_access_exp = float(cur_entry.get("accessExpiresAt") or 0.0)
+                except (TypeError, ValueError):
+                    old_access_exp = 0.0
+                prev_access_hash = ""
+                prev_access_expires_at = 0.0
+                if old_access_hash and old_access_exp > now2:
+                    prev_access_hash = old_access_hash
+                    prev_access_expires_at = min(old_access_exp, now2 + ACCESS_ROTATION_GRACE_SEC)
                 return 200, self._issue_token_pair_unlocked(
                     str(cur_entry["clientId"]),
                     final_scope,
                     now2,
                     role=str(cur_entry["role"]),
                     resource=str(cur_entry["resource"]),
+                    prev_access_hash=prev_access_hash,
+                    prev_access_expires_at=prev_access_expires_at,
                 )
 
         return 400, {"error": "unsupported_grant_type"}
@@ -1163,12 +1207,19 @@ class RemoteOAuthStore:
             if not isinstance(tokens, list):
                 return False
             for entry in tokens:
-                if (
-                    isinstance(entry, dict)
-                    and float(entry.get("accessExpiresAt") or 0.0) > now
-                    and self._entry_matches_binding(entry, current_epoch=cur_epoch)
-                    and hmac.compare_digest(str(entry.get("accessHash") or ""), tok_hash)
-                ):
+                if not isinstance(entry, dict):
+                    continue
+                if not self._entry_matches_binding(entry, current_epoch=cur_epoch):
+                    continue
+                try:
+                    access_exp = float(entry.get("accessExpiresAt") or 0.0)
+                    prev_exp = float(entry.get("prevAccessExpiresAt") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if access_exp > now and hmac.compare_digest(str(entry.get("accessHash") or ""), tok_hash):
+                    return True
+                prev_hash = str(entry.get("prevAccessHash") or "")
+                if prev_hash and prev_exp > now and hmac.compare_digest(prev_hash, tok_hash):
                     return True
         return False
 
@@ -1903,12 +1954,31 @@ class _RemoteMcpHandler(BaseHTTPRequestHandler):
                     no_store=True,
                 )
                 return
+            t0 = time.monotonic()
             st, resp = self.server.dispatcher.handle_message(message, bearer_token=token)
-            _diag_log(
-                "mcp_post",
-                method=(message.get("method") if isinstance(message, dict) else "batch"),
-                status=st,
-            )
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            raw_method = message.get("method") if isinstance(message, dict) else None
+            if isinstance(message, list):
+                safe_method = "batch"
+            elif isinstance(raw_method, str) and raw_method in _DIAG_ALLOWED_MCP_METHODS:
+                safe_method = raw_method
+            else:
+                safe_method = "<other>"
+            log_fields: dict[str, Any] = {
+                "method": safe_method,
+                "status": st,
+                "ms": elapsed_ms,
+            }
+            if safe_method == "tools/call":
+                params_obj = message.get("params")
+                raw_name = params_obj.get("name") if isinstance(params_obj, dict) else None
+                tool_name = (
+                    raw_name
+                    if isinstance(raw_name, str) and raw_name in _REMOTE_TOOL_NAME_SET
+                    else "<invalid>"
+                )
+                log_fields["tool"] = tool_name
+            _diag_log("mcp_post", **log_fields)
             if resp is None:
                 self.send_response(st)
                 self.send_header("Content-Length", "0")

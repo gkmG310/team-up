@@ -1631,7 +1631,10 @@ class TeamUpStore(
                     detail = self._project_run_detail_conn(conn, row["task_ref"])
                     task_ref = row["task_ref"]
         if prune:
-            self.prune_terminal_worktrees(runtime or LocalWorktreeRuntime(), task_ref)
+            self.prune_terminal_worktrees(
+                runtime or LocalWorktreeRuntime(worktrees_root=self.db_path.parent / "worktrees"),
+                task_ref,
+            )
         return detail, pids, cancelled_ids
 
     @staticmethod

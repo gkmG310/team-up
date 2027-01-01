@@ -140,6 +140,72 @@ def _sanitize_usage_meta(val: Any, max_len: int = 80) -> str:
     return txt[:max_len]
 
 
+_ERROR_STATE_VALUES = frozenset((
+    "error",
+    "error_during_execution",
+    "failed",
+    "failure",
+    "timeout",
+    "timed_out",
+    "cancelled",
+    "canceled",
+))
+
+
+def _has_error_payload(val: Any) -> bool:
+    if val is None or val is False:
+        return False
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, (list, tuple, dict, set, frozenset)):
+        return len(val) > 0
+    return bool(val)
+
+
+def _is_error_usage_event(ev: dict[str, Any], ev_type: str) -> bool:
+    """Return True when a JSONL event explicitly reports an error/failed CLI response."""
+    raw_is_err = ev.get("is_error")
+    if (
+        raw_is_err is True
+        or raw_is_err == 1
+        or (isinstance(raw_is_err, str) and raw_is_err.strip().lower() in ("true", "1"))
+        or ev_type in ("error", "turn.failed")
+    ):
+        return True
+    for field in ("subtype", "status"):
+        val = ev.get(field)
+        if isinstance(val, str):
+            norm = val.strip().lower()
+            if norm in _ERROR_STATE_VALUES or norm.startswith("error_") or norm.startswith("error-"):
+                return True
+    if (
+        _has_error_payload(ev.get("errors"))
+        or _has_error_payload(ev.get("errors_info"))
+        or _has_error_payload(ev.get("errorsInfo"))
+    ):
+        return True
+    if _has_error_payload(ev.get("error")):
+        return True
+    msg = ev.get("message")
+    return isinstance(msg, dict) and _has_error_payload(msg.get("error"))
+
+
+def _is_all_zero_usage_event(
+    total_input: int | None,
+    cache_read: int | None,
+    cache_write: int | None,
+    output_tokens: int | None,
+    raw_cost: float | None,
+) -> bool:
+    return (
+        total_input == 0
+        and output_tokens == 0
+        and cache_read in (0, None)
+        and cache_write in (0, None)
+        and raw_cost in (0, 0.0, None)
+    )
+
+
 def extract_usage_from_jsonl_events(
     events: list[dict[str, Any]],
     *,
@@ -162,6 +228,8 @@ def extract_usage_from_jsonl_events(
     for ev in events:
         if not isinstance(ev, dict):
             continue
+        turn_seq_before = turn_seq
+        open_anthropic_before = open_anthropic_msg_has_usage
         ev_type = str(ev.get("type") or ev.get("event") or "").strip().lower()
         usage = ev.get("usage")
         part_obj = ev.get("part")
@@ -276,8 +344,6 @@ def extract_usage_from_jsonl_events(
                 turn_seq += 1
                 turn_no = turn_seq
         call_id = raw_call_id or ("session-summary" if is_session_summary else f"turn-{turn_no}")
-        if raw_call_id and not is_session_summary:
-            call_id_to_turn[raw_call_id] = turn_no
 
         ev_model = _sanitize_usage_meta(
             ev.get("model")
@@ -360,6 +426,8 @@ def extract_usage_from_jsonl_events(
                 "unknown_reason": "contradictory_usage_schema",
                 "missing_usage_dict": False,
             }
+            if raw_call_id and not is_session_summary:
+                call_id_to_turn[raw_call_id] = turn_no
             if not is_session_summary:
                 has_per_call = True
             continue
@@ -621,6 +689,18 @@ def extract_usage_from_jsonl_events(
                     total_input = raw_in
                     cache_read = raw_cached
                     input_includes_cache = True
+
+        if (
+            _is_error_usage_event(ev, ev_type)
+            and _is_all_zero_usage_event(total_input, cache_read, cache_write, output_tokens, raw_cost)
+        ):
+            # 401 / failed CLI calls frequently emit all-zero usage; never record them as exact 0-token calls.
+            turn_seq = turn_seq_before
+            open_anthropic_msg_has_usage = open_anthropic_before
+            continue
+
+        if raw_call_id and not is_session_summary:
+            call_id_to_turn[raw_call_id] = turn_no
 
         # Streaming final frame vs final receipt with same (call_id, turn): overwrite in-place before delta pass.
         raw_by_key[(call_id, turn_no)] = {

@@ -11,6 +11,8 @@ from trisession.readable_diff import (
     _PEM_BEGIN_RE,
     _PEM_END_RE,
     _SENSITIVE_KEY_RE,
+    _is_llm_token_metric_key,
+    _is_safe_token_usage_value,
     redact_secrets_only,
 )
 
@@ -112,6 +114,8 @@ def _redact_json_value(
 ) -> Any:
     if pem_state is None:
         pem_state = {"in_pem": False}
+    if key and _is_llm_token_metric_key(key) and _is_safe_token_usage_value(value):
+        return value
     normalized_key = key.casefold()
     numeric_metric = normalized_key in _NUMERIC_TOKEN_METRIC_KEYS and (
         (isinstance(value, int) and not isinstance(value, bool))

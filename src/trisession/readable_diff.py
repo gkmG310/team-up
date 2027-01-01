@@ -69,6 +69,13 @@ _COMPACT_LLM_TOKEN_METRIC_KEYS = frozenset(key.replace("_", "") for key in _LLM_
 _NUMERIC_TOKEN_METRIC_KEYS = frozenset(
     name for key in _LLM_TOKEN_METRIC_KEYS for name in (key, key.replace("_", ""))
 )
+_SAFE_TOKEN_NUMERIC_CONFIG_RE = re.compile(
+    r"^(?:[a-z0-9]+_)*token_(?:[a-z0-9]+_)*(?:ttl|timeout|grace|length|limit|max|min|count|size)(?:_[a-z0-9]+)*$"
+)
+_EXTRA_SENSITIVE_USAGE_SUBKEY_RE = re.compile(
+    r"(?:^|_)(?:pin|otp|auth|cookie|session|bearer|jwt|cred|credential|hash|salt|pass|pwd|password|secret|key|cert|sig|priv|private)(?:$|_)",
+    re.IGNORECASE,
+)
 
 
 def _normalize_token_metric_key(key: str) -> str:
@@ -179,11 +186,18 @@ def _is_numeric_token_metric(key: str | None, value: str) -> bool:
 
 
 def _is_safe_token_metric_scalar(key: str | None, value: str) -> bool:
-    return bool(
-        key
-        and _is_llm_token_metric_key(key)
-        and (re.fullmatch(r"[0-9]+", value) or value in ("null", "None"))
-    )
+    if not key:
+        return False
+    if _is_llm_token_metric_key(key) and (
+        re.fullmatch(r"[0-9]+", value) or value in ("null", "None")
+    ):
+        return True
+    normalized = _normalize_token_metric_key(key)
+    if _EXTRA_SENSITIVE_USAGE_SUBKEY_RE.search(normalized):
+        return False
+    if not _SAFE_TOKEN_NUMERIC_CONFIG_RE.fullmatch(normalized):
+        return False
+    return bool(re.fullmatch(r"[0-9]+", value))
 
 
 def _is_sensitive_key_name(key: str | None) -> bool:
@@ -212,7 +226,7 @@ def _is_safe_token_usage_object_key(key: str) -> bool:
     normalized = _normalize_token_metric_key(key)
     if normalized.endswith("_details") and _is_llm_token_metric_key(normalized[: -len("_details")]):
         return True
-    if normalized.endswith("_key") or normalized == "key":
+    if _EXTRA_SENSITIVE_USAGE_SUBKEY_RE.search(normalized):
         return False
     return not _SENSITIVE_KEY_RE.search(key)
 
@@ -229,7 +243,7 @@ def _strict_no_dup_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, obje
     return out
 
 
-def _is_safe_token_usage_object(value: object, *, depth: int = 0) -> bool:
+def _is_safe_token_usage_value(value: object, *, depth: int = 0) -> bool:
     if depth > 8 or not isinstance(value, dict):
         return False
     for raw_key, item in value.items():
@@ -240,11 +254,14 @@ def _is_safe_token_usage_object(value: object, *, depth: int = 0) -> bool:
         if not _is_safe_token_usage_object_key(raw_key):
             return False
         if isinstance(item, dict):
-            if not _is_safe_token_usage_object(item, depth=depth + 1):
+            if not _is_safe_token_usage_value(item, depth=depth + 1):
                 return False
         elif not _is_safe_token_usage_leaf(item):
             return False
     return True
+
+
+_is_safe_token_usage_object = _is_safe_token_usage_value
 
 
 def _is_safe_token_usage_object_text(text: str) -> bool:
@@ -256,7 +273,7 @@ def _is_safe_token_usage_object_text(text: str) -> bool:
         parsed: object = json.loads(text, object_pairs_hook=_strict_no_dup_json_pairs)
     except Exception:
         return False
-    return _is_safe_token_usage_object(parsed)
+    return _is_safe_token_usage_value(parsed)
 
 
 def _is_sensitive_identifier(key: str) -> bool:
@@ -1256,14 +1273,18 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                 numeric_val_m = re.fullmatch(num_rhs_re, rhs_trim)
                 is_safe_metric_value = bool(
                     decoded_key
-                    and _is_llm_token_metric_key(decoded_key)
                     and (
                         (
                             numeric_val_m is not None
                             and _is_safe_token_metric_scalar(decoded_key, numeric_val_m.group(1))
                         )
-                        or _is_safe_token_metric_scalar(decoded_key, rhs_trim)
-                        or (rhs_trim.startswith("{") and _is_safe_token_usage_object_text(rhs_trim))
+                        or (
+                            _is_llm_token_metric_key(decoded_key)
+                            and (
+                                _is_safe_token_metric_scalar(decoded_key, rhs_trim)
+                                or (rhs_trim.startswith("{") and _is_safe_token_usage_object_text(rhs_trim))
+                            )
+                        )
                     )
                 )
                 if decoded_key and _is_sensitive_key_name(decoded_key) and not is_safe_metric_value:
