@@ -69,6 +69,54 @@ def _is_negative_result_field(val: str) -> bool:
     )
 
 
+_AUTH_401_RE = re.compile(
+    r"(?i)(?:\b401\s+authentication\s+required\b|please\s+(?:use|run)\s+/login\b)"
+)
+_CODEBUDDY_AUTH_401_DETAIL = "401 Authentication required (Please use /login)"
+
+
+def _extract_codebuddy_auth_401(ev: dict[str, Any]) -> str:
+    """Return a recognizable 401 auth failure detail from result errors/errors_info."""
+    found = False
+
+    def walk(node: Any, depth: int = 0) -> None:
+        nonlocal found
+        if found or depth > 4 or node is None or isinstance(node, bool):
+            return
+        if isinstance(node, str):
+            text = node.strip()
+            if text and _AUTH_401_RE.search(text):
+                found = True
+            return
+        if isinstance(node, dict):
+            cat = node.get("category")
+            is_auth_cat = isinstance(cat, str) and cat.strip().lower() == "auth"
+            has_401 = any(
+                node.get(key) == 401 and not isinstance(node.get(key), bool)
+                for key in ("status", "status_code", "statusCode", "code", "http_status", "httpStatus")
+            )
+            if is_auth_cat and has_401:
+                found = True
+                return
+            for val in node.values():
+                walk(val, depth + 1)
+                if found:
+                    return
+            return
+        if isinstance(node, (list, tuple)):
+            for item in node[:64]:
+                walk(item, depth + 1)
+                if found:
+                    return
+
+    for field in ("errors_info", "errorsInfo", "errors"):
+        if field in ev:
+            walk(ev.get(field))
+            if found:
+                break
+    return _CODEBUDDY_AUTH_401_DETAIL if found else ""
+
+
 def _is_symlink_or_reparse_point(path: Path, *, allow_macos_system_symlink: bool = False) -> bool:
     try:
         st = os.lstat(path)
@@ -443,6 +491,10 @@ class CodeBuddyAdapter(CliAdapter):
                     or _is_negative_result_field(status)
                 ):
                     completed = False
+                    if ev.get("is_error"):
+                        auth_detail = _extract_codebuddy_auth_401(ev)
+                        if auth_detail:
+                            summary = auth_detail
                 else:
                     completed = True
                     summary = str(ev.get("result") or ev.get("response") or "")

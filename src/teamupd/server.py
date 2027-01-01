@@ -23,6 +23,7 @@ import queue
 import re
 import secrets
 import select
+import stat
 import socket
 import sys
 import threading
@@ -1328,6 +1329,8 @@ class TeamUpApp:
             "suggestedAction": "none",
             "mcp": self.mcp_leases.role_status("geminiweb"),
         }
+        if for_cli:
+            cli_roles["geminiweb"] = dict(hosts["geminiweb"])
 
         overall_status = "degraded" if (configured_count > 0 and ready_count == 0) else "healthy"
         lead_pins = self.lead_cli_pins() if self.enable_local_lead_cli else {}
@@ -1619,6 +1622,49 @@ class TeamUpHTTPServer(ThreadingHTTPServer):
         if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
             return
         super().handle_error(request, client_address)
+
+
+def _is_dir_no_link_or_reparse(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    if getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        return False
+    return stat.S_ISDIR(st.st_mode)
+
+
+def _suggest_readonly_mounts(workspace_path: Any) -> list[str]:
+    ws_str = str(workspace_path or "").strip()
+    if not ws_str:
+        return []
+    ws = Path(ws_str)
+    suggestions: list[str] = []
+    try:
+        if not _is_dir_no_link_or_reparse(ws):
+            return []
+        root_nm = ws / "node_modules"
+        if _is_dir_no_link_or_reparse(root_nm):
+            suggestions.append("node_modules")
+        children = sorted(ws.iterdir(), key=lambda p: p.name)
+        for child in children:
+            if len(suggestions) >= 4:
+                break
+            if child.name == "node_modules":
+                continue
+            try:
+                if not _is_dir_no_link_or_reparse(child):
+                    continue
+                nm = child / "node_modules"
+                if _is_dir_no_link_or_reparse(nm):
+                    suggestions.append(f"{child.name}/node_modules")
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return suggestions[:4]
 
 
 class TeamUpRequestHandler(ServerLeadRoutesMixin, ServerTaskRoutesMixin, ServerOpsRoutesMixin, BaseHTTPRequestHandler):
@@ -2207,6 +2253,11 @@ class TeamUpRequestHandler(ServerLeadRoutesMixin, ServerTaskRoutesMixin, ServerO
                 "card": card,
                 "hosts": card["hosts"],
                 "hostSelfCheck": card["hosts"],
+                "cli": {
+                    **card["cliHealth"]["roles"],
+                    "kimiwork": card["hosts"]["kimiwork"],
+                    "geminiweb": card["hosts"]["geminiweb"],
+                },
                 "capabilities": card["capabilities"],
                 "credentialHosts": card["credentialHosts"],
             }, close=is_cli)
@@ -2270,7 +2321,36 @@ class TeamUpRequestHandler(ServerLeadRoutesMixin, ServerTaskRoutesMixin, ServerO
             self._teamup_last_500_exc = exc
             self._send_json({"ok": False, "code": "internal_error", "error": redact_secrets_only(str(exc))[:300]}, status=500, close=True)
 
+    def _create_project_with_mount_hint(self, body: dict[str, Any], *, is_cli: bool) -> None:
+        proj = self.app.store.create_project(
+            name=body.get("name", ""),
+            workspace_path=body.get("workspace_path") or body.get("workspace") or "",
+            repo_branch=body.get("repo_branch") or "main",
+            project_id=body.get("project_id") or "",
+            readonly_mounts=body.get("readonlyMounts") or [],
+        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "project": proj,
+            "scope": "workbench_project",
+            "repositoryCheck": "at_dispatch",
+        }
+        if not body.get("readonlyMounts"):
+            suggestions = _suggest_readonly_mounts(
+                body.get("workspace_path") or body.get("workspace") or ""
+            )
+            if suggestions:
+                payload["suggestedReadonlyMounts"] = suggestions
+                payload["mountHint"] = (
+                    "检测到 node_modules，可通过 teamup projects mounts set "
+                    f"--project {proj['project_id']} --mount 目标路径=源目录 挂载；未自动修改 readonlyMounts。"
+                )
+        self._send_json(payload, status=201, close=is_cli)
+
     def _dispatch_post(self, path: str, body: dict[str, Any], *, is_cli: bool) -> None:
+        if path == "/api/projects":
+            self._create_project_with_mount_hint(body, is_cli=is_cli)
+            return
         if path == "/api/ops/remote-access":
             action = str(body.get("action") or "").strip().lower()
             if action == "revoke_all":

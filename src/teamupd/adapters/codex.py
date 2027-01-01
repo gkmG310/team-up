@@ -113,7 +113,13 @@ class CodexAdapter(CliAdapter):
         if model:
             m_args.extend(["-m", model])
         if effort:
-            m_args.extend(["-c", f"model_reasoning_effort={effort}"])
+            from ..cli_versions import parse_semver
+
+            ver = parse_semver(getattr(cli, "version", "") or "")
+            if ver is not None and ver >= (0, 180, 0):
+                m_args.extend(["--effort", effort])
+            else:
+                m_args.extend(["-c", f"model_reasoning_effort={effort}"])
         common_cfg = [
             "-c", 'windows.sandbox="mxc"',
             "-c", 'approval_policy="never"',

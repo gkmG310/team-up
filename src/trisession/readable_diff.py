@@ -4,6 +4,7 @@ import ast
 from difflib import unified_diff
 from itertools import islice, zip_longest
 import json
+import math
 from pathlib import Path
 import re
 import textwrap
@@ -42,10 +43,46 @@ _SENSITIVE_WORD_PATTERN = (
     r"client[_-]?secret|private[_-]?key|authorization|auth[_-]?token|secret[_-]?key|credential)"
 )
 _SENSITIVE_KEY_RE = re.compile(_SENSITIVE_WORD_PATTERN, re.IGNORECASE)
-_NUMERIC_TOKEN_METRIC_KEYS = frozenset((
-    "inputtokens", "outputtokens", "cachedtokens", "totaltokens",
-    "total_tokens", "token_count", "max_tokens",
+_LLM_TOKEN_METRIC_KEYS = frozenset((
+    "tokens",
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "thinking_tokens",
+    "reasoning_tokens",
+    "cached_tokens",
+    "cached_input_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "prompt_tokens",
+    "completion_tokens",
+    "max_tokens",
+    "max_output_tokens",
+    "token_count",
 ))
+_LLM_TOKEN_METRIC_KEYS = _LLM_TOKEN_METRIC_KEYS | frozenset(
+    f"{key}_details" for key in _LLM_TOKEN_METRIC_KEYS if key.endswith("_tokens")
+)
+_COMPACT_LLM_TOKEN_METRIC_KEYS = frozenset(key.replace("_", "") for key in _LLM_TOKEN_METRIC_KEYS)
+_NUMERIC_TOKEN_METRIC_KEYS = frozenset(
+    name for key in _LLM_TOKEN_METRIC_KEYS for name in (key, key.replace("_", ""))
+)
+
+
+def _normalize_token_metric_key(key: str) -> str:
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key.strip())
+    return spaced.replace("-", "_").casefold()
+
+
+def _is_llm_token_metric_key(key: str | None) -> bool:
+    if not key:
+        return False
+    normalized = _normalize_token_metric_key(key)
+    if normalized in _LLM_TOKEN_METRIC_KEYS:
+        return True
+    return normalized.replace("_", "") in _COMPACT_LLM_TOKEN_METRIC_KEYS
 
 _STRING_PREFIX_RE_PART = r"(?:[rRuUbBfF]|[fF][rR]|[rR][fF]|[bB][rR]|[rR][bB])"
 _TRIPLE_QUOTE_START_RE = re.compile(
@@ -121,14 +158,111 @@ _PEM_BASE64_LINE_RE = re.compile(
 _YAML_BLOCK_INDICATOR_RE = re.compile(r'^[|>][0-9+-]*(?:\s+#.*)?$|^[0-9]*[|>][+-]?(?:\s+#.*)?$')
 
 
+def _contains_secret_value_pattern(text: str) -> bool:
+    if not text:
+        return False
+    if _PEM_BEGIN_RE.search(text) or _PEM_END_RE.search(text) or _PEM_BASE64_LINE_RE.search(text):
+        return True
+    if _AUTH_HEADER_SCHEME_RE.search(text) or _AUTH_SCHEME_RE.search(text):
+        return True
+    if "://" in text and "@" in text and _URL_USERINFO_RE.search(text):
+        return True
+    if "?" in text or "&" in text:
+        for match in _URL_QUERY_SECRET_RE.finditer(text):
+            if _is_sensitive_query_param(match.group(2)):
+                return True
+    return any(pattern.search(text) for pattern in _TOKEN_PATTERNS)
+
+
 def _is_numeric_token_metric(key: str | None, value: str) -> bool:
-    return bool(key and key.casefold() in _NUMERIC_TOKEN_METRIC_KEYS and re.fullmatch(r"[0-9]+", value))
+    return bool(key and _is_llm_token_metric_key(key) and re.fullmatch(r"[0-9]+", value))
+
+
+def _is_safe_token_metric_scalar(key: str | None, value: str) -> bool:
+    return bool(
+        key
+        and _is_llm_token_metric_key(key)
+        and (re.fullmatch(r"[0-9]+", value) or value in ("null", "None"))
+    )
+
+
+def _is_sensitive_key_name(key: str | None) -> bool:
+    if not key:
+        return False
+    if _is_llm_token_metric_key(key):
+        return True
+    return bool(_SENSITIVE_KEY_RE.search(key))
+
+
+def _is_safe_token_usage_leaf(value: object) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return False
+        return value >= 0
+    return False
+
+
+def _is_safe_token_usage_object_key(key: str) -> bool:
+    if _is_llm_token_metric_key(key):
+        return True
+    normalized = _normalize_token_metric_key(key)
+    if normalized.endswith("_details") and _is_llm_token_metric_key(normalized[: -len("_details")]):
+        return True
+    if normalized.endswith("_key") or normalized == "key":
+        return False
+    return not _SENSITIVE_KEY_RE.search(key)
+
+
+def _strict_no_dup_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    seen_folded: set[str] = set()
+    for k, v in pairs:
+        folded = k.casefold()
+        if k in out or folded in seen_folded:
+            raise ValueError("duplicate key in usage object")
+        seen_folded.add(folded)
+        out[k] = v
+    return out
+
+
+def _is_safe_token_usage_object(value: object, *, depth: int = 0) -> bool:
+    if depth > 8 or not isinstance(value, dict):
+        return False
+    for raw_key, item in value.items():
+        if not isinstance(raw_key, str) or not raw_key or len(raw_key) > 64:
+            return False
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", raw_key):
+            return False
+        if not _is_safe_token_usage_object_key(raw_key):
+            return False
+        if isinstance(item, dict):
+            if not _is_safe_token_usage_object(item, depth=depth + 1):
+                return False
+        elif not _is_safe_token_usage_leaf(item):
+            return False
+    return True
+
+
+def _is_safe_token_usage_object_text(text: str) -> bool:
+    if not text or not text.startswith("{") or not text.endswith("}"):
+        return False
+    if len(text) > 65536 or _contains_secret_value_pattern(text):
+        return False
+    try:
+        parsed: object = json.loads(text, object_pairs_hook=_strict_no_dup_json_pairs)
+    except Exception:
+        return False
+    return _is_safe_token_usage_object(parsed)
 
 
 def _is_sensitive_identifier(key: str) -> bool:
     if not key:
         return False
-    if _SENSITIVE_KEY_RE.search(key):
+    if _is_sensitive_key_name(key):
         return True
     return len(key) > 4 and key.casefold().endswith("_key") and all(
         ch.isalnum() or ch == "_" for ch in key[:-4]
@@ -139,7 +273,7 @@ def _is_sensitive_query_param(key: str) -> bool:
     if not key:
         return False
     low = key.casefold()
-    if low == "key" or _SENSITIVE_KEY_RE.search(key):
+    if low == "key" or _is_sensitive_key_name(key):
         return True
     return len(low) > 4 and (low.endswith("_key") or low.endswith("-key"))
 
@@ -168,6 +302,27 @@ def _sub_assignment_kv(text: str, *, suffix: str = "") -> str:
         if not _is_sensitive_identifier(key):
             pos = val_start
             continue
+        if val_start < n and text[val_start] in ("{", "["):
+            end_idx, _open_depth, _closed = _scan_balanced_container(text, val_start)
+            if end_idx is not None:
+                container = text[val_start : end_idx + 1]
+                if (
+                    text[val_start] == "{"
+                    and _is_llm_token_metric_key(key)
+                    and _is_safe_token_usage_object_text(container)
+                ):
+                    pos = end_idx + 1
+                    continue
+                out.append(text[emit_pos:val_start])
+                out.append(_REDACTED)
+                emit_pos = end_idx + 1
+                pos = end_idx + 1
+                continue
+            out.append(text[emit_pos:val_start])
+            out.append(_REDACTED)
+            emit_pos = n
+            pos = n
+            continue
         val_m = _ASSIGN_KV_VAL_RE.match(text, val_start)
         if val_m is None:
             pos = val_start
@@ -175,7 +330,7 @@ def _sub_assignment_kv(text: str, *, suffix: str = "") -> str:
         value = val_m.group(0)
         if (
             value == _REDACTED
-            or _is_numeric_token_metric(key, value)
+            or _is_safe_token_metric_scalar(key, value)
             or (suffix == ".py" and key in _PY_NON_SECRET_TUPLE_KEYS and sep.strip() in ("==", "==="))
         ):
             pos = val_m.end()
@@ -290,6 +445,14 @@ def _redact_escaped_assignment_kv(text: str, *, suffix: str = "") -> str:
             break
         if text[val_start] in ("{", "["):
             end_idx, _, _ = _scan_balanced_container(text, val_start)
+            if (
+                text[val_start] == "{"
+                and _is_llm_token_metric_key(decoded_key)
+                and end_idx is not None
+                and _is_safe_token_usage_object_text(text[val_start : end_idx + 1])
+            ):
+                i = end_idx + 1
+                continue
             next_pos = (end_idx + 1) if end_idx is not None else n
             out.append(text[emit_pos:val_start])
             out.append(_REDACTED)
@@ -301,7 +464,7 @@ def _redact_escaped_assignment_kv(text: str, *, suffix: str = "") -> str:
             i = val_start
             continue
         val = val_m.group(0)
-        if val == _REDACTED or _is_numeric_token_metric(decoded_key, val):
+        if val == _REDACTED or _is_safe_token_metric_scalar(decoded_key, val):
             i = val_m.end()
             continue
         if suffix == ".py" and decoded_key in _PY_NON_SECRET_TUPLE_KEYS and sep_m.group(0).strip() in ("==", "==="):
@@ -624,7 +787,7 @@ def _redact_json_kv_line_ex(text: str, *, suffix: str = "") -> tuple[str, bool, 
         decoded_key, key_ambig = _decode_key_token(raw_key)
         if key_ambig:
             ambiguous = True
-        if decoded_key is None or not _SENSITIVE_KEY_RE.search(decoded_key):
+        if decoded_key is None or not _is_sensitive_key_name(decoded_key):
             parts.append(raw_key)
             parts.append(sep)
             i = sep_m.end()
@@ -640,6 +803,15 @@ def _redact_json_kv_line_ex(text: str, *, suffix: str = "") -> tuple[str, bool, 
         vch = text[val_start]
         if vch in ("{", "["):
             end_idx, open_depth, _ = _scan_balanced_container(text, val_start)
+            if (
+                vch == "{"
+                and _is_llm_token_metric_key(decoded_key)
+                and end_idx is not None
+                and _is_safe_token_usage_object_text(text[val_start : end_idx + 1])
+            ):
+                parts.append(text[i : end_idx + 1])
+                i = end_idx + 1
+                continue
             parts.append(f"{raw_key}{sep}{_REDACTED}")
             if end_idx is not None:
                 i = end_idx + 1
@@ -661,8 +833,8 @@ def _redact_json_kv_line_ex(text: str, *, suffix: str = "") -> tuple[str, bool, 
         else:
             val_m = _UNQUOTED_JSON_VAL_RE.match(text, val_start)
             tail = text[val_m.end():] if val_m is not None else ""
-            safe_num_tail = bool(re.match(r"^(?:$|[ \t]*(?:[,;}\]]+|(?://|#).*|$))", tail))
-            if val_m is not None and safe_num_tail and _is_numeric_token_metric(decoded_key, val_m.group(0)):
+            safe_tail = bool(re.match(r"^(?:$|[ \t]*(?:[,;}\]]+|(?://|#).*|$))", tail))
+            if val_m is not None and safe_tail and _is_safe_token_metric_scalar(decoded_key, val_m.group(0)):
                 parts.append(f"{raw_key}{sep}{val_m.group(0)}")
             else:
                 parts.append(f"{raw_key}{sep}{_REDACTED}")
@@ -731,6 +903,48 @@ def _redact_secrets_in_segment(seg: str) -> str:
     return out
 
 
+_MULTILINE_SENSITIVE_YAML_RE = re.compile(
+    r"""^([ \t]*)(["']?[A-Za-z_][A-Za-z0-9_.-]*["']?)([ \t]*:[ \t]*)(?:#.*)?$"""
+)
+
+
+def _unclosed_sensitive_container_depth(line: str) -> int:
+    """Return >0 open bracket depth if line has a sensitive key opening an unclosed `{`/`[`."""
+    if "{" not in line and "[" not in line:
+        return 0
+    for m in re.finditer(r"""(["']?)([A-Za-z_][A-Za-z0-9_.-]*)\1[ \t]*[:=][ \t]*([{\[])""", line):
+        key = m.group(2)
+        if not _is_sensitive_key_name(key):
+            continue
+        end_idx, open_depth, _ = _scan_balanced_container(line, m.start(3))
+        if end_idx is None and open_depth > 0:
+            return open_depth
+    return 0
+
+
+def _update_container_depth(line: str, depth: int) -> int:
+    in_quote = ""
+    escaped = False
+    for ch in line:
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = ""
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch in ("{", "["):
+            depth += 1
+        elif ch in ("}", "]"):
+            depth = max(0, depth - 1)
+            if depth == 0:
+                return 0
+    return depth
+
+
 def redact_secrets_only(text: str) -> str:
     """Redact only secrets/credentials into [SECRET_REDACTED], preserving normal prose."""
     if not isinstance(text, str):
@@ -739,6 +953,8 @@ def redact_secrets_only(text: str) -> str:
         return text
     out_lines: list[str] = []
     in_pem = False
+    container_depth = 0
+    yaml_block_indent: int | None = None
     for line in text.split("\n"):
         if in_pem:
             end_m = _PEM_END_RE.search(line)
@@ -749,6 +965,31 @@ def redact_secrets_only(text: str) -> str:
             else:
                 out_lines.append(_REDACTED)
             continue
+
+        if container_depth > 0:
+            container_depth = _update_container_depth(line, container_depth)
+            out_lines.append(_REDACTED)
+            continue
+
+        if yaml_block_indent is not None:
+            stripped = line.strip()
+            if not stripped:
+                out_lines.append(line)
+                continue
+            if _indent_width(line) > yaml_block_indent:
+                out_lines.append(_REDACTED)
+                continue
+            yaml_block_indent = None
+
+        yaml_m = _MULTILINE_SENSITIVE_YAML_RE.match(line)
+        if yaml_m is not None:
+            raw_k = yaml_m.group(2).strip("\"'")
+            if _is_sensitive_key_name(raw_k):
+                yaml_block_indent = _indent_width(line)
+                out_lines.append(f"{yaml_m.group(1)}{yaml_m.group(2)}{yaml_m.group(3)}{_REDACTED}")
+                continue
+
+        unclosed_depth = _unclosed_sensitive_container_depth(line)
 
         pos = 0
         parts: list[str] = []
@@ -769,6 +1010,8 @@ def redact_secrets_only(text: str) -> str:
                 pos = len(line)
                 break
         out_lines.append("".join(parts))
+        if not in_pem and unclosed_depth > 0:
+            container_depth = unclosed_depth
     return "\n".join(out_lines)
 
 
@@ -1011,11 +1254,19 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                     else r"([0-9]+)(?:[ \t]+#.*)?"
                 )
                 numeric_val_m = re.fullmatch(num_rhs_re, rhs_trim)
-                is_numeric_metric = bool(
-                    numeric_val_m
-                    and _is_numeric_token_metric(decoded_key, numeric_val_m.group(1))
+                is_safe_metric_value = bool(
+                    decoded_key
+                    and _is_llm_token_metric_key(decoded_key)
+                    and (
+                        (
+                            numeric_val_m is not None
+                            and _is_safe_token_metric_scalar(decoded_key, numeric_val_m.group(1))
+                        )
+                        or _is_safe_token_metric_scalar(decoded_key, rhs_trim)
+                        or (rhs_trim.startswith("{") and _is_safe_token_usage_object_text(rhs_trim))
+                    )
                 )
-                if decoded_key and _SENSITIVE_KEY_RE.search(decoded_key) and not is_numeric_metric:
+                if decoded_key and _is_sensitive_key_name(decoded_key) and not is_safe_metric_value:
                     if _YAML_BLOCK_INDICATOR_RE.match(rhs_trim) or rhs_trim == "" or rhs_trim.startswith("#"):
                         yaml_block_indent = _indent_width(line)
                         out_lines.append(f"{prefix}{raw_key}{sep}{_REDACTED}")
@@ -1049,7 +1300,7 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                         continue
                 elif (
                     decoded_key
-                    and _SENSITIVE_KEY_RE.search(decoded_key)
+                    and _is_sensitive_key_name(decoded_key)
                     and re.fullmatch(r"[0-9]+(?:\s+#.*)?", rhs_trim)
                 ):
                     numeric_yaml_indent = _indent_width(line)

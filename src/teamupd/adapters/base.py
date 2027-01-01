@@ -382,7 +382,8 @@ def extract_usage_from_jsonl_events(
         if is_opencode_step:
             raw_in = _strict_nonneg_int(usage.get("input"))
             raw_out = _strict_nonneg_int(usage.get("output"))
-            raw_tot = _strict_nonneg_int(usage.get("total"))
+            has_total = "total" in usage
+            raw_tot = _strict_nonneg_int(usage.get("total")) if has_total else None
             has_reas = "reasoning" in usage
             raw_reas = _strict_nonneg_int(usage.get("reasoning")) if has_reas else 0
             has_cache_key = "cache" in usage
@@ -394,39 +395,68 @@ def extract_usage_from_jsonl_events(
             c_write = _strict_nonneg_int(cache_obj.get("write")) if has_cw else None
             if raw_in is None:
                 unknown_reason = "missing_input_tokens"
-            elif malformed_cache or (has_reas and raw_reas is None) or (has_cr and c_read is None) or (has_cw and c_write is None):
+            elif (
+                malformed_cache
+                or (has_reas and raw_reas is None)
+                or (has_cr and c_read is None)
+                or (has_cw and c_write is None)
+                or (has_total and raw_tot is None)
+                or ("output" in usage and raw_out is None)
+            ):
                 unknown_reason = "invalid_cached_token_field"
             elif c_read is None:
                 total_input = raw_in
                 input_includes_cache = True
                 unknown_reason = "cache_read_not_reported"
-            elif raw_tot is None or raw_out is None:
+            elif raw_out is None:
                 unknown_reason = "ambiguous_cache_accounting"
             else:
                 cw = c_write or 0
                 rs = raw_reas or 0
-                excl_set = {raw_in + c_read + cw + raw_out + rs, raw_in + c_read + cw + raw_out}
-                incl_set = {raw_in + raw_out + rs, raw_in + raw_out}
-                if c_read == 0 and cw == 0 and raw_tot in incl_set:
-                    total_input = raw_in
-                    cache_read = 0
-                    cache_write = c_write
-                    input_includes_cache = False
-                elif raw_tot in excl_set and raw_tot not in incl_set:
-                    total_input = raw_in + c_read + cw
-                    cache_read = c_read
-                    cache_write = c_write
-                    input_includes_cache = False
-                elif raw_tot in incl_set and raw_tot not in excl_set:
-                    if c_read + cw > raw_in:
-                        unknown_reason = "invalid_usage_bounds"
+                # OpenCode docs: `input` is uncached input, `cache.read` is cached input,
+                # `cache.write` is cache write. `total` is optional/advisory: it may be
+                # missing/0, include or exclude cache.write/reasoning across versions.
+                excl_totals = {
+                    raw_in + c_read + cw + raw_out + rs,
+                    raw_in + c_read + cw + raw_out,
+                    raw_in + c_read + raw_out + rs,
+                    raw_in + c_read + raw_out,
+                }
+                incl_totals = {
+                    raw_in + raw_out + rs,
+                    raw_in + raw_out,
+                }
+                if not has_total or raw_tot == 0:
+                    if c_read == 0 and cw == 0:
+                        total_input = raw_in
+                        cache_read = 0
+                        cache_write = c_write
+                        input_includes_cache = False
                     else:
+                        unknown_reason = "ambiguous_cache_accounting"
+                else:
+                    matches_excl = raw_tot in excl_totals
+                    matches_incl = raw_tot in incl_totals
+                    if matches_excl and not matches_incl:
+                        total_input = raw_in + c_read + cw
+                        cache_read = c_read
+                        cache_write = c_write
+                        input_includes_cache = False
+                    elif matches_incl and not matches_excl:
+                        if c_read + cw > raw_in:
+                            unknown_reason = "invalid_usage_bounds"
+                        else:
+                            total_input = raw_in
+                            cache_read = c_read
+                            cache_write = c_write
+                            input_includes_cache = True
+                    elif matches_excl and matches_incl and c_read + cw == 0:
                         total_input = raw_in
                         cache_read = c_read
                         cache_write = c_write
-                        input_includes_cache = True
-                else:
-                    unknown_reason = "ambiguous_cache_accounting"
+                        input_includes_cache = False
+                    else:
+                        unknown_reason = "ambiguous_cache_accounting"
         elif has_camel_usage:
             raw_in = _strict_nonneg_int(usage.get("inputTokens"))
             raw_out = _strict_nonneg_int(usage.get("outputTokens"))

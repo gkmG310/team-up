@@ -82,6 +82,41 @@ from .workers import (
 )
 
 
+_HEADLESS_AUTH_SIGNAL_RE = re.compile(
+    r"\b401\s+authentication\s+required\b"
+    r"|please\s+(?:use|run)\s+/login\b"
+    r"|[\"']category[\"']\s*:\s*[\"']auth[\"'][^\r\n]{0,200}\b401\b"
+    r"|\b401\b[^\r\n]{0,200}[\"']category[\"']\s*:\s*[\"']auth[\"']",
+    re.I,
+)
+_READ_ONLY_STRONG_SIGNALS = (
+    "只读对抗审查",
+    "全程只读",
+    "read-only review",
+    "final verdict",
+)
+_READ_ONLY_FAILURE_DISCLAIMERS = (
+    "权限不足",
+    "无法写入",
+    "写入失败",
+    "环境失败",
+    "执行失败",
+    "报错",
+    "exception",
+    "traceback",
+    "permission denied",
+    "access denied",
+    "read-only file system",
+    "environment failure",
+    "failed to write",
+    "cannot write",
+    "error:",
+)
+_READONLY_MISDISPATCH_HINT = (
+    "疑似将只读审查误派为 code 卡（已产出只读结论但无代码改动），请改用 artifactType=consult 重新派单"
+)
+
+
 def _cap_diff_before_redaction(text: str, limit: int = 16384) -> str:
     if len(text) > limit:
         cut = text.rfind("\n", 0, limit)
@@ -935,6 +970,67 @@ class DispatchScheduler:
             except Exception:
                 pass
         return True
+
+    @staticmethod
+    def _normalize_headless_auth_outcome(outcome: Any) -> Any:
+        if outcome is None or outcome.completed:
+            return outcome
+        rc = str(outcome.reason_code or "")
+        if rc and rc != "headless_cli_failed" and not rc.startswith("headless_cli_exit_"):
+            return outcome
+        text = "\n".join(
+            str(getattr(outcome, attr, "") or "")
+            for attr in ("summary", "stdout_tail", "stderr_tail")
+        )
+        if _HEADLESS_AUTH_SIGNAL_RE.search(text):
+            try:
+                outcome.reason_code = "headless_auth_failed"
+            except Exception:
+                return dc_replace(outcome, reason_code="headless_auth_failed")
+        return outcome
+
+    @staticmethod
+    def _is_readonly_review_summary(summary: str, *, outcome: Any = None) -> bool:
+        if outcome is not None and not bool(getattr(outcome, "completed", False)):
+            return False
+        text = (summary or "").strip().lower()
+        if not text:
+            return False
+        if any(bad in text for bad in _READ_ONLY_FAILURE_DISCLAIMERS):
+            return False
+        if any(sig in text for sig in _READ_ONLY_STRONG_SIGNALS):
+            return True
+        return "只读审查" in text and "未修改任何文件" in text
+
+    def _finish_readonly_misdispatch(
+        self,
+        dispatch_id: str,
+        job: dict[str, Any],
+        outcome: Any,
+        *,
+        session_id: str = "",
+        stats: dict[str, Any] | None = None,
+    ) -> None:
+        try:
+            with self.store._tx() as (conn, _pending):
+                conn.execute(
+                    "UPDATE tasks SET max_attempts = MIN(max_attempts, ?) WHERE run_id = ? AND card_id = ?",
+                    (int(job.get("attempt") or 1), job["runId"], job["cardId"]),
+                )
+        except Exception:
+            pass
+        self._clear_handoff(job["runId"], job["cardId"])
+        self._finish_dispatch(
+            dispatch_id,
+            passed=False,
+            reason_code="headless_no_project_changes",
+            exit_code=getattr(outcome, "exit_code", None),
+            session_id=session_id or str(getattr(outcome, "session_id", "") or ""),
+            actual_model=str(getattr(outcome, "actual_model", "") or ""),
+            summary=_READONLY_MISDISPATCH_HINT,
+            stats=stats if stats is not None else self._build_stats(outcome),
+            is_infra_crash=False,
+        )
 
     @staticmethod
     def _best_summary(outcome: Any) -> str:
@@ -2210,7 +2306,9 @@ class DispatchScheduler:
                     runner_kwargs_nc["prompt_sections"] = non_code_sections
                 if self._worker_runner_accepts_read_only:
                     runner_kwargs_nc["read_only"] = artifact_type in ("consult", "research")
-                outcome = self._worker_runner(cli, **runner_kwargs_nc)
+                outcome = self._normalize_headless_auth_outcome(
+                    self._worker_runner(cli, **runner_kwargs_nc)
+                )
                 last_outcome = outcome
                 # Confirm mention delivery ONLY if worker actually launched AND ONLY for mentions surviving intact!
                 if outcome.reason_code not in ("headless_launch_failed", "prompt_budget_exceeded") and not self._is_cancelled(dispatch_id, cancel_ev):
@@ -2803,7 +2901,9 @@ class DispatchScheduler:
                     runner_kwargs["prompt_sections"] = code_sections
                 if self._worker_runner_accepts_read_only:
                     runner_kwargs["read_only"] = False
-                outcome = self._worker_runner(cli, **runner_kwargs)
+                outcome = self._normalize_headless_auth_outcome(
+                    self._worker_runner(cli, **runner_kwargs)
+                )
                 last_outcome = outcome
                 if self._is_dispatch_fenced(dispatch_id, cancel_ev):
                     stop_reason = self._cancel_or_interrupt_reason(dispatch_id, cancel_ev) or "task_cancelled"
@@ -2914,6 +3014,23 @@ class DispatchScheduler:
                         out_rc = stop_reason
                     elif out_rc == "task_cancelled":
                         out_rc = "task_cancelled"
+                    if (
+                        out_rc == "headless_no_project_changes"
+                        and self._is_readonly_review_summary(
+                            str(getattr(outcome, "summary", "") or ""),
+                            outcome=outcome,
+                        )
+                    ):
+                        self._finish_readonly_misdispatch(
+                            dispatch_id,
+                            job,
+                            outcome,
+                            session_id=session_id,
+                            stats=self._build_stats(
+                                outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info,
+                            ),
+                        )
+                        return
                     is_recoverable_exit = (
                         out_rc in ("headless_timed_out", "headless_stalled", "headless_cli_failed")
                         or out_rc.startswith("headless_cli_exit_")
@@ -3425,6 +3542,23 @@ class DispatchScheduler:
                 )
                 return
             if not diff_res.ok:
+                if (
+                    diff_res.reason_code == "headless_no_project_changes"
+                    and self._is_readonly_review_summary(
+                        str(getattr(last_outcome, "summary", "") or "") if last_outcome is not None else "",
+                        outcome=last_outcome,
+                    )
+                ):
+                    self._finish_readonly_misdispatch(
+                        dispatch_id,
+                        job,
+                        last_outcome,
+                        session_id=session_id,
+                        stats=self._build_stats(
+                            last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info,
+                        ),
+                    )
+                    return
                 summary_msg = (
                     format_scope_mismatch_summary(
                         diff_res.out_of_scope_paths,

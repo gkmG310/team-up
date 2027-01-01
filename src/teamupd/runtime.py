@@ -801,11 +801,16 @@ class LocalWorktreeRuntime:
 
     name = "local_worktree"
 
-    def __init__(self, *, cache_dir: Path | None = None) -> None:
+    def __init__(self, *, cache_dir: Path | None = None, worktrees_root: Path | None = None) -> None:
         self._merge_lock = threading.Lock()
         self._repo_map_lock = threading.Lock()
         self._repo_map_cache: dict[tuple[str, str], str] = {}
         self._cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self._worktrees_root = (
+            Path(worktrees_root)
+            if worktrees_root is not None
+            else (self._cache_dir.parent / "worktrees" if self._cache_dir is not None else None)
+        )
 
     def _get_cached_repo_map_base(self, repo_path: Path, tree_oid: str, worktree_dir: Path) -> str:
         repo_key = hashlib.sha256(str(repo_path.resolve()).casefold().encode("utf-8")).hexdigest()[:12]
@@ -1153,6 +1158,30 @@ class LocalWorktreeRuntime:
         del branch_name
         repo = Path(repo_path).resolve()
         worktree = Path(worktree_path).absolute()
+        # Reject symlink/reparse ancestors inside configured worktrees_root (or TASK-* layout)
+        # BEFORE invoking git worktree remove or recursive deletion.
+        check_root = self._worktrees_root_for(worktree)
+        if check_root is not None:
+            for anc in (check_root, worktree.parent.parent, worktree.parent):
+                if os.path.lexists(anc):
+                    anc_st = anc.lstat()
+                    if self._is_link_or_reparse(anc_st) or not stat.S_ISDIR(anc_st.st_mode):
+                        raise ValueError("worktree ancestor must be a real directory")
+        elif self._worktrees_root is not None:
+            cfg_abs = Path(os.path.abspath(str(self._worktrees_root)))
+            wt_abs = Path(os.path.abspath(str(worktree)))
+            try:
+                rel = wt_abs.relative_to(cfg_abs)
+            except ValueError:
+                rel = None
+            if rel is not None:
+                cur = cfg_abs
+                for part in ((), *[(p,) for p in rel.parts[:-1]]):
+                    cur = cur.joinpath(*part) if part else cur
+                    if os.path.lexists(cur):
+                        anc_st = cur.lstat()
+                        if self._is_link_or_reparse(anc_st) or not stat.S_ISDIR(anc_st.st_mode):
+                            raise ValueError("worktree ancestor must be a real directory")
         if os.path.lexists(worktree):
             st = worktree.lstat()
             if self._is_link_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
@@ -1187,6 +1216,69 @@ class LocalWorktreeRuntime:
                 )
             except Exception:
                 pass
+
+    def _worktrees_root_for(self, worktree_dir: Path) -> Path | None:
+        try:
+            path = Path(os.path.abspath(str(worktree_dir)))
+            if len(path.parts) < 4:
+                return None
+            card_dir = path.parent
+            task_dir = card_dir.parent
+            root = task_dir.parent
+            if root == task_dir or root == card_dir or root == path:
+                return None
+            if not task_dir.name.startswith("TASK-"):
+                return None
+            if self._worktrees_root is not None:
+                configured = Path(os.path.abspath(str(self._worktrees_root)))
+                if os.path.normcase(str(root)) != os.path.normcase(str(configured)):
+                    return None
+                return configured
+            if root.name.casefold() != "worktrees":
+                return None
+            return root
+        except (OSError, ValueError):
+            return None
+
+    def _cleanup_empty_worktree_parents(self, worktree_dir: Path) -> None:
+        """Best-effort remove now-empty card/task parent dirs strictly inside worktrees_root."""
+        try:
+            abs_worktree = Path(os.path.abspath(str(worktree_dir)))
+            root = self._worktrees_root_for(abs_worktree)
+            if root is None:
+                return
+            root_abs = Path(os.path.abspath(str(root)))
+            root_stat = root_abs.lstat()
+            if self._is_link_or_reparse(root_stat) or not stat.S_ISDIR(root_stat.st_mode):
+                return
+            root_resolved = root_abs.resolve(strict=True)
+            card_dir = abs_worktree.parent
+            task_dir = card_dir.parent
+            # Verify neither task_dir nor card_dir is a symlink/junction before touching either.
+            for ancestor in (task_dir, card_dir):
+                try:
+                    anc_stat = ancestor.lstat()
+                except FileNotFoundError:
+                    continue
+                if self._is_link_or_reparse(anc_stat) or not stat.S_ISDIR(anc_stat.st_mode):
+                    return
+            for expected_depth, candidate in ((2, card_dir), (1, task_dir)):
+                try:
+                    cand_abs = Path(os.path.abspath(str(candidate)))
+                    rel = cand_abs.relative_to(root_abs)
+                    if len(rel.parts) != expected_depth:
+                        continue
+                    cand_stat = cand_abs.lstat()
+                    if self._is_link_or_reparse(cand_stat) or not stat.S_ISDIR(cand_stat.st_mode):
+                        continue
+                    cand_resolved = cand_abs.resolve(strict=True)
+                    if cand_resolved == root_resolved or root_resolved not in cand_resolved.parents:
+                        continue
+                    os.rmdir(cand_abs)
+                except OSError:
+                    continue
+        except (OSError, ValueError):
+            return
 
     def _resolve_command(self, cmd: list[str], worktree_dir: Path, cwd: Path | None = None) -> list[str] | None:
         if not cmd:
@@ -2174,6 +2266,7 @@ class LocalWorktreeRuntime:
 
     def cleanup_worktree(self, handle: WorktreeHandle) -> None:
         self.prune_worktree(handle.repo_path, handle.worktree_dir, handle.branch_name)
+        self._cleanup_empty_worktree_parents(Path(handle.worktree_dir))
 
 
 class MicroVMRuntime:
