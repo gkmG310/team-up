@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace as dc_replace
+from datetime import datetime, timezone
 import inspect
 import ipaddress
 import json
@@ -115,6 +116,67 @@ _READ_ONLY_FAILURE_DISCLAIMERS = (
 _READONLY_MISDISPATCH_HINT = (
     "疑似将只读审查误派为 code 卡（已产出只读结论但无代码改动），请改用 artifactType=consult 重新派单"
 )
+DEFAULT_PULL_WORKER_FIRST_WAIT_SEC = 210
+MAX_PULL_WORKER_FIRST_WAIT_SEC = 900
+
+
+def _effective_pull_worker_first_wait_sec() -> int:
+    raw = os.environ.get("TEAMUP_PULL_WORKER_WAIT_SEC")
+    if raw is None:
+        return DEFAULT_PULL_WORKER_FIRST_WAIT_SEC
+    text = str(raw).strip()
+    if not text:
+        return DEFAULT_PULL_WORKER_FIRST_WAIT_SEC
+    try:
+        value = int(text)
+    except ValueError:
+        return DEFAULT_PULL_WORKER_FIRST_WAIT_SEC
+    return max(0, min(MAX_PULL_WORKER_FIRST_WAIT_SEC, value))
+
+
+def _row_field(row: Any, key: str, default: Any = None) -> Any:
+    if row is None:
+        return default
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
+def _parse_role_list_json(raw: Any) -> list[str]:
+    if isinstance(raw, (list, tuple)):
+        items = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return []
+        items = parsed if isinstance(parsed, list) else []
+    else:
+        return []
+    out: list[str] = []
+    for item in items:
+        s = str(item or "").strip()
+        if s:
+            out.append(s)
+    return out
+
+
+def _parse_iso_epoch_sec(raw: Any) -> float | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
 
 
 def _cap_diff_before_redaction(text: str, limit: int = 16384) -> str:
@@ -1789,6 +1851,44 @@ class DispatchScheduler:
         checker = getattr(self.runtime, "is_isolated_verify_ready", None)
         return call_isolated_verify_checker(checker, commands)
 
+    def _is_waiting_for_first_pull_worker(
+        self,
+        run_row: Any,
+        task_row: Any,
+        *,
+        now_ts: float | None = None,
+    ) -> bool:
+        wait_sec = _effective_pull_worker_first_wait_sec()
+        if wait_sec <= 0:
+            return False
+        try:
+            if int(_row_field(task_row, "attempt") or 0) >= 1:
+                return False
+        except (TypeError, ValueError):
+            pass
+        eligible = _parse_role_list_json(_row_field(task_row, "eligible_roles_json"))
+        if not eligible:
+            return False
+        excluded = set(_parse_role_list_json(_row_field(task_row, "excluded_roles_json")))
+        excluded.update(_parse_role_list_json(_row_field(task_row, "policy_excluded_roles_json")))
+        remaining = [role for role in eligible if role not in excluded]
+        if not remaining:
+            return False
+        pull_roles = set(pull_worker_roles())
+        first_role = remaining[0]
+        if first_role not in pull_roles:
+            return False
+        if not any(role not in pull_roles for role in remaining[1:]):
+            return False
+        queued_since = _parse_iso_epoch_sec(_row_field(task_row, "updated_at"))
+        if queued_since is None:
+            queued_since = _parse_iso_epoch_sec(_row_field(run_row, "created_at"))
+        if queued_since is None:
+            return False
+        now_val = time.time() if now_ts is None else float(now_ts)
+        age = now_val - queued_since
+        return 0.0 <= age < float(wait_sec)
+
     def _dispatch_available(self) -> None:
         if self.sandbox_mode:
             return
@@ -1939,11 +2039,16 @@ class DispatchScheduler:
                         claim_reserved["yes"] = True
                     yield ok
 
-            _cooldown_card_filter = (
-                (lambda run_row, task_row: (str(run_row["run_id"]), str(task_row["card_id"])) not in active_iso_cooldown_keys)
-                if active_iso_cooldown_keys
-                else None
-            )
+            def _dispatch_card_filter(run_row: Any, task_row: Any) -> bool:
+                if (
+                    active_iso_cooldown_keys
+                    and (str(run_row["run_id"]), str(task_row["card_id"])) in active_iso_cooldown_keys
+                ):
+                    return False
+                if self._is_waiting_for_first_pull_worker(run_row, task_row):
+                    return False
+                return True
+
             try:
                 job = self.store.claim_next_dispatch(
                     available_roles=ready,
@@ -1954,7 +2059,7 @@ class DispatchScheduler:
                     max_concurrency=self.max_concurrency,
                     extra_active_dispatches=extra_active_dispatches,
                     exclude_global_cap_roles=REMOTE_ISOLATED_VERIFY_ROLES,
-                    card_filter=_cooldown_card_filter,
+                    card_filter=_dispatch_card_filter,
                     isolated_verify_filter=_isolated_verify_filter,
                 )
             except Exception:
