@@ -92,7 +92,7 @@ def _parse_last_json_object(text: str) -> dict[str, Any] | None:
 def run_teamup_cli(args: list[str], *, timeout: float = 120.0) -> dict[str, Any]:
     """Invoke local `scripts/teamup_cli.py` and return parsed JSON payload."""
     cmd = [sys.executable, str(TEAMUP_CLI_PATH), *args]
-    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
     try:
         proc = subprocess.run(
             cmd,
@@ -190,7 +190,7 @@ def resolve_inbox_dir() -> Path:
 
 
 def _run_git(cwd: Path, git_args: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
-    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
     try:
         return subprocess.run(
             ["git", *git_args],
@@ -335,6 +335,16 @@ def _validate_and_read_utf8_file(raw_path: str) -> tuple[Path, bytes]:
         if anc == anc.parent:
             break
         if _is_reparse_or_symlink(anc):
+            if (
+                anc != abs_p
+                and sys.platform == "darwin"
+                and anc.as_posix() in ("/var", "/tmp", "/etc")
+            ):
+                try:
+                    if getattr(anc.lstat(), "st_uid", -1) == 0:
+                        continue
+                except OSError:
+                    pass
             raise GwebError("symlink_not_allowed", f"Symbolic links are not allowed: {raw_path}")
     try:
         st = abs_p.lstat()
