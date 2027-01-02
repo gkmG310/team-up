@@ -182,8 +182,8 @@ class _RemoteGatewayCtx:
 
 class RemoteMcpOAuthSecurityTests(unittest.TestCase):
     def test_version_bumped_to_082(self) -> None:
-        self.assertEqual(VERSION, "0.9.3")
-        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V093-LOCAL")
+        self.assertEqual(VERSION, "0.9.4")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V094-LOCAL")
 
     def test_redirect_uri_allowlist_and_non_loopback_bind_refused(self) -> None:
         for ok_uri in (

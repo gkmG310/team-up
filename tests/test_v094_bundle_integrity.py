@@ -33,7 +33,7 @@ def _load_bundle_module():
 mod = _load_bundle_module()
 
 
-def _make_fake_repo(base: Path, version: str = "0.9.3") -> Path:
+def _make_fake_repo(base: Path, version: str = "0.9.4") -> Path:
     files = {
         "src/teamupd/__init__.py": f'VERSION = "{version}"\n',
         "src/teamupd/server.py": "def run():\n    return 'ok'\n",
@@ -75,7 +75,7 @@ class BundleIntegrityManifestTests(unittest.TestCase):
 
             data = json.loads(raw1.decode("utf-8"))
             self.assertEqual(data["schema"], "teamup.integrity.v1")
-            self.assertEqual(data["version"], "0.9.3")
+            self.assertEqual(data["version"], "0.9.4")
             self.assertNotIn("timestamp", raw1.decode("utf-8").lower())
             self.assertNotIn("generated_at", raw1.decode("utf-8").lower())
 

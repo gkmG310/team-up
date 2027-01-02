@@ -27,7 +27,7 @@ body:
     id: version
     attributes:
       label: Team Up Version / 版本号
-      placeholder: "e.g. v0.9.3"
+      placeholder: "e.g. v0.9.4"
     validations:
       required: true
 

@@ -4,7 +4,7 @@
 
 **让手头所有 AI 编程工具组队干活：各自改代码、自动跑测试、互相挑错后再合入**
 
-[![Version](https://img.shields.io/badge/version-v0.9.3-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.9.4-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Win%20%26%20macOS%20App%20%7C%20Linux%20CLI-0ea5e9?style=flat-square)](https://github.com/gkmG310/team-up/releases/latest)
@@ -159,7 +159,7 @@ teamup remote-mcp setup
 
 - **macOS**：Apple Silicon (`aarch64`) `.dmg` 已在真机 Mac 实测通过；暂未做 Apple 商业公证，首次打开若被拦截，执行 `xattr -cr "/Applications/Team Up.app"`。
 - **Windows**：若 SmartScreen 提示未知发布者，点 **更多信息 → 仍要运行**。
-- **Linux**：直接用上方 `uvx`、`pip` 或一键脚本启动（CLI + 网页工作台；v0.9.3 暂未提供 Linux 桌面安装包）。
+- **Linux**：直接用上方 `uvx`、`pip` 或一键脚本启动（CLI + 网页工作台；v0.9.4 暂未提供 Linux 桌面安装包）。
 - **核对文件**：下载后对照 Release 页的 `SHA256SUMS.txt` 校验哈希（`sha256sum -c SHA256SUMS.txt` 或 PowerShell `Get-FileHash`）。
 - **源码兜底**：不想用未签名安装包，直接用上面的 `uvx`、脚本或源码跑即可。
 
@@ -206,7 +206,7 @@ teamup remote-mcp setup
 | [docs/START-STOP.md](docs/START-STOP.md) | 启停脚本与常见问题 |
 | [docs/DESIGN.md](docs/DESIGN.md) | 内部设计与评审机制 |
 | [docs/SECURITY.md](docs/SECURITY.md) | 本地安全边界与脱敏说明 |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | 版本记录与路线图（当前基线 `v0.9.3`） |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 版本记录与路线图（当前基线 `v0.9.4`） |
 
 ## 许可
 

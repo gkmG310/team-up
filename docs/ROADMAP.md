@@ -2,7 +2,7 @@
 
 > **维护规则**：本文件是 Team Up 路线图与版本进度的唯一真相页。每次发版（`v0.3.x` / `v0.4.x` / `v1.0.0`）同步勾选已完成项、**合回 `main` 分支（确保 `main` 始终指向最新已发布稳定版）**、在 `main` 上打 tag 并推送；禁止在多处复制待办台账。
 >
-> **现网基线**：`v0.9.3`（`main` / `refs/tags/v0.9.3`，最后同步日期：2026-12-26）
+> **现网基线**：`v0.9.4`（`main` / `refs/tags/v0.9.4`，最后同步日期：2027-01-02）
 > **推进总路线（已拍板 · 全球化本地优先主线）**：**`v0.3.0`–`v0.9.0` 全部主线里程碑已发布；后续按需迭代 `v1.0.0`（长期稳定与生态深化）。**
 
 ---
@@ -128,6 +128,11 @@
   - **Tier 1+2 清理与五大核心巨石模块化**：完成 `server` / `store` / `workers` / `workbench` 等核心巨石零行为变更拆分与兼容重导出，修复 P0 敏感信息脱敏缺陷，全套 103/103 自动化测试 100% 通过。
   - **v7.2 实机 QA 全量收口**：闭环解决 diff 409、成员胶囊同步、6 语种文案补全（含「历史已验收 · 当前未核」「已验收 · 未核」全量对齐）、看板 LRU、ARIA 焦点、Toast 回放与 `/api/models` SWR 刷新参数问题，同步 `sw.js` 缓存至 `teamup-static-shell-v093-r1`。
   - **桌面发版流水线聚焦 Windows & macOS**：`.github/workflows/release-desktop.yml` 收敛为 `windows-latest` + `macos-latest` 原生桌面安装包与 Python wheel/sdist/`SHA256SUMS.txt` 发布（源码与 CLI 继续全平台兼容 Windows / macOS / Linux）。
+- [x] **`v0.9.4`**（`refs/tags/v0.9.4`，跨项目「待我处理」+ 只读 Diff 文件索引 + 低额度静默提示 + 桌面端内置引擎自校验与 Ed25519 发版签名 + 两轮实机 Badcase 收口 + 24h Remote MCP 令牌与 `gweb` 通用 CLI）
+  - **跨项目「待我处理」视图、只读 Diff 文件索引与低额度静默侧栏提示**：工作台新增跨项目「待我处理」（`Needs You`）聚合视图（覆盖待拍板/待批准、审查阻断、评审端不可用与需介入失败，并即时收敛已删任务状态）、只读 Diff 文件索引（支持路径筛选、IME 兼容与首 hunk 跳转，明确标示任务基线至当前卡片提交及脱敏/二进制/截断状态），以及低额度静默侧栏提示（共享额度池去重，过期/未绑定/非正常状态池保持未知不误报）；`sw.js` 同步至 `teamup-static-shell-v094-r1`。
+  - **桌面端内置引擎启动自校验与 Ed25519 发版签名门禁**：`scripts/prepare_desktop_bundle.py` 生成确定性纯 LF `INTEGRITY.json` 并在编译期将根 SHA-256 哈希内嵌至 Rust Tauri 桌面壳（`desktop/src-tauri/src/integrity.rs`），每次启动校验全部内置引擎文件与 sidecar 完整性（fail-closed）；新增 `scripts/release_integrity.py`、`packaging/allowed_signers` 与 `docs/RELEASE-SECURITY.md`，覆盖 Windows/macOS/Python 全量 `SHA256SUMS.txt`、Ed25519 签名 `SHA256SUMS.txt.sig` 与 GitHub SLSA 构建溯源证明。
+  - **两轮实机 Badcase 全量收口**：强化 401 鉴权失败精准归类与只读审查误派 `code` 卡的防重试护栏，修复 CodeBuddy 401 透传与全 0 错误响应杂音过滤、Codex `--effort` 与 OpenCode/Antigravity 用量解析、脱敏误伤 JSON `tokens` 对象与纯数字 TTL/长度配置、`prune_worktree` 空父目录回收、macOS 系统根符号链接路径校验，以及 `teamup status` `geminiweb` 状态透出与 `projects create` `node_modules` 挂载建议。
+  - **Remote MCP 24h 令牌稳定性与 `gweb` 通用 CLI + 210s 拉单宽限**：`src/teamupd/mcp_remote.py` 将访问令牌 TTL 升级至 24 小时并增加 10 分钟刷新令牌轮换宽限与结构化 `tools/call` 诊断日志；新增 `scripts/gweb_cli.py` 通用只读咨询/审查 CLI（兼容非 Git 与 Git 仓库），调度器为首顺位拉单端新增 210 秒等待宽限窗口。
 
 ---
 

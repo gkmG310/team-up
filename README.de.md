@@ -4,7 +4,7 @@
 
 **Alle lokalen KI-Coding-Tools in einem Team: getrennte Branches, automatische Tests, gegenseitige Prüfung vor dem Merge.**
 
-[![Version](https://img.shields.io/badge/version-v0.9.3-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.9.4-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.de.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Win%20%26%20macOS%20App%20%7C%20Linux%20CLI-0ea5e9?style=flat-square)](https://github.com/gkmG310/team-up/releases/latest)
@@ -150,7 +150,7 @@ Desktop-Installer vor v1.0 sind derzeit unsigniert:
 
 - **macOS**: Die Apple-Silicon-`.dmg` (`aarch64`) ist auf einem echten Mac getestet, aber noch nicht von Apple notarisiert. Bei Gatekeeper-Blockade `xattr -cr "/Applications/Team Up.app"` ausführen.
 - **Windows**: Bei SmartScreen auf **Weitere Informationen → Trotzdem ausführen** klicken.
-- **Linux**: Nutze oben `uvx`, `pip` oder das Installationsskript (CLI + Web-UI; v0.9.3 enthält keinen Linux-Desktop-Installer).
+- **Linux**: Nutze oben `uvx`, `pip` oder das Installationsskript (CLI + Web-UI; v0.9.4 enthält keinen Linux-Desktop-Installer).
 - **Prüfsummen**: Downloads mit `SHA256SUMS.txt` unter [Releases](https://github.com/gkmG310/team-up/releases/latest) prüfen (`sha256sum -c SHA256SUMS.txt` oder PowerShell `Get-FileHash`).
 - **Lieber Quellcode?**: Direkt über `uvx`, das Skript oder `git clone` oben starten.
 
@@ -167,7 +167,7 @@ Desktop-Installer vor v1.0 sind derzeit unsigniert:
 | [docs/START-STOP.md](docs/START-STOP.md) | Start, Stopp & Fehlerhilfe |
 | [docs/DESIGN.md](docs/DESIGN.md) | Aufbau & Review-Ablauf |
 | [docs/SECURITY.md](docs/SECURITY.md) | Lokale Sicherheit & Maskierung |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Verlauf & Roadmap (aktueller Stand `v0.9.3`) |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Verlauf & Roadmap (aktueller Stand `v0.9.4`) |
 
 ## Lizenz
 

@@ -4,7 +4,7 @@
 
 **로컬 AI 코딩 도구를 한 팀으로: 독립 브랜치·자동 테스트·교차 검토 후 병합**
 
-[![Version](https://img.shields.io/badge/version-v0.9.3-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.9.4-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.ko.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Win%20%26%20macOS%20App%20%7C%20Linux%20CLI-0ea5e9?style=flat-square)](https://github.com/gkmG310/team-up/releases/latest)
@@ -150,7 +150,7 @@ v1.0 이전 데스크톱 설치 파일은 현재 코드 서명이 없습니다:
 
 - **macOS**: Apple Silicon(`aarch64`) `.dmg`는 실제 Mac 기기에서 동작 검증을 마쳤습니다(Apple 공증 미적용). 첫 실행 시 차단되면 `xattr -cr "/Applications/Team Up.app"`을 실행하세요.
 - **Windows**: SmartScreen 경고가 뜨면 **추가 정보 → 실행**을 누르세요.
-- **Linux**: 위의 `uvx`, `pip` 또는 설치 스크립트로 실행하세요(CLI + 웹 UI, v0.9.3에서는 Linux 데스크톱 설치 파일 미제공).
+- **Linux**: 위의 `uvx`, `pip` 또는 설치 스크립트로 실행하세요(CLI + 웹 UI, v0.9.4에서는 Linux 데스크톱 설치 파일 미제공).
 - **해시 확인**: [Releases](https://github.com/gkmG310/team-up/releases/latest)의 `SHA256SUMS.txt`로 파일을 검증하세요(`sha256sum -c SHA256SUMS.txt` 또는 PowerShell `Get-FileHash`).
 - **소스 실행**: 미서명 설치 파일 대신 위의 `uvx`, 스크립트, `git clone`으로 바로 실행할 수 있습니다.
 
@@ -167,7 +167,7 @@ v1.0 이전 데스크톱 설치 파일은 현재 코드 서명이 없습니다:
 | [docs/START-STOP.md](docs/START-STOP.md) | 실행·중지 및 문제 해결 |
 | [docs/DESIGN.md](docs/DESIGN.md) | 내부 구조와 리뷰 방식 |
 | [docs/SECURITY.md](docs/SECURITY.md) | 로컬 안전 경계와 마스킹 |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | 릴리스 기록과 로드맵 (현재 기준선 `v0.9.3`) |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 릴리스 기록과 로드맵 (현재 기준선 `v0.9.4`) |
 
 ## 라이선스
 

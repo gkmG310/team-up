@@ -1,4 +1,4 @@
-/* Team Up v0.9.3 locale pack: zh-CN (standalone, strict CSP compatible, pure LF). */
+/* Team Up v0.9.4 locale pack: zh-CN (standalone, strict CSP compatible, pure LF). */
 (function () {
   "use strict";
   var meta = {"code":"zh-CN","nativeName":"简体中文","htmlLang":"zh-CN","numberLocale":"zh-CN","direction":"ltr"};

@@ -1,4 +1,4 @@
-/* Team Up v0.9.3 locale pack: de (standalone, strict CSP compatible, pure LF). */
+/* Team Up v0.9.4 locale pack: de (standalone, strict CSP compatible, pure LF). */
 (function () {
   "use strict";
   var meta = {"code":"de","nativeName":"Deutsch","htmlLang":"de","numberLocale":"de-DE","direction":"ltr"};

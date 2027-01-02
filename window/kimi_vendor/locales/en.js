@@ -1,4 +1,4 @@
-/* Team Up v0.9.3 locale pack: en (standalone, strict CSP compatible, pure LF). */
+/* Team Up v0.9.4 locale pack: en (standalone, strict CSP compatible, pure LF). */
 (function () {
   "use strict";
   var meta = {"code":"en","nativeName":"English","htmlLang":"en","numberLocale":"en-US","direction":"ltr"};

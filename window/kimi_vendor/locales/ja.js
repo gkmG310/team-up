@@ -1,4 +1,4 @@
-/* Team Up v0.9.3 locale pack: ja (standalone, strict CSP compatible, pure LF). */
+/* Team Up v0.9.4 locale pack: ja (standalone, strict CSP compatible, pure LF). */
 (function () {
   "use strict";
   var meta = {"code":"ja","nativeName":"日本語","htmlLang":"ja","numberLocale":"ja-JP","direction":"ltr"};

@@ -4,7 +4,7 @@
 
 **Pon a trabajar juntas tus herramientas locales de IA: ramas aisladas, pruebas automáticas y revisión cruzada antes de fusionar.**
 
-[![Version](https://img.shields.io/badge/version-v0.9.3-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.9.4-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.es.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Win%20%26%20macOS%20App%20%7C%20Linux%20CLI-0ea5e9?style=flat-square)](https://github.com/gkmG310/team-up/releases/latest)
@@ -150,7 +150,7 @@ Los instaladores anteriores a v1.0 aún no tienen firma digital:
 
 - **macOS**: El `.dmg` para Apple Silicon (`aarch64`) ya está probado en un Mac físico, pero aún sin notarizar. Si Gatekeeper lo bloquea al abrirlo, ejecuta `xattr -cr "/Applications/Team Up.app"`.
 - **Windows**: Si salta SmartScreen, pulsa **Más información → Ejecutar de todas formas**.
-- **Linux**: Usa `uvx`, `pip` o el script de arriba (CLI + interfaz web; v0.9.3 no incluye instalador de escritorio para Linux).
+- **Linux**: Usa `uvx`, `pip` o el script de arriba (CLI + interfaz web; v0.9.4 no incluye instalador de escritorio para Linux).
 - **Verificar archivos**: Comprueba los hashes con `SHA256SUMS.txt` en [Releases](https://github.com/gkmG310/team-up/releases/latest) (`sha256sum -c SHA256SUMS.txt` o PowerShell `Get-FileHash`).
 - **¿Prefieres código fuente?**: Usa `uvx`, el script o `git clone` arriba.
 
@@ -167,7 +167,7 @@ Los instaladores anteriores a v1.0 aún no tienen firma digital:
 | [docs/START-STOP.md](docs/START-STOP.md) | Inicio, parada y solución de fallos |
 | [docs/DESIGN.md](docs/DESIGN.md) | Cómo funciona por dentro |
 | [docs/SECURITY.md](docs/SECURITY.md) | Seguridad local y ocultación de claves |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Historial y hoja de ruta (base actual `v0.9.3`) |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Historial y hoja de ruta (base actual `v0.9.4`) |
 
 ## Licencia
 

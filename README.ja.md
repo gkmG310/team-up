@@ -4,7 +4,7 @@
 
 **手元の AI コーディングツールをひとつのチームに：個別ブランチ・自動テスト・相互レビュー後にマージ**
 
-[![Version](https://img.shields.io/badge/version-v0.9.3-6366f1?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-v0.9.4-6366f1?style=flat-square)](docs/ROADMAP.md)
 [![i18n](https://img.shields.io/badge/i18n-6%20languages-10b981?style=flat-square)](README.ja.md)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib-3776ab?style=flat-square&logo=python&logoColor=white)](docs/START-STOP.md)
 [![Platform](https://img.shields.io/badge/Platform-Win%20%26%20macOS%20App%20%7C%20Linux%20CLI-0ea5e9?style=flat-square)](https://github.com/gkmG310/team-up/releases/latest)
@@ -150,7 +150,7 @@ v1.0 以前のインストーラーは現在コード未署名です：
 
 - **macOS**：Apple Silicon (`aarch64`) 向け `.dmg` は実機 Mac で動作確認済みです（Apple 公証は未取得）。初回起動時にブロックされたら `xattr -cr "/Applications/Team Up.app"` を実行してください。
 - **Windows**：SmartScreen が出たら **詳細情報 → 実行** を選択してください。
-- **Linux**：上の `uvx`・`pip`・インストールスクリプトで起動してください（CLI + Web UI、v0.9.3 では Linux デスクトップ版は未配布）。
+- **Linux**：上の `uvx`・`pip`・インストールスクリプトで起動してください（CLI + Web UI、v0.9.4 では Linux デスクトップ版は未配布）。
 - **ハッシュ確認**：[Releases](https://github.com/gkmG310/team-up/releases/latest) の `SHA256SUMS.txt` で照合できます（`sha256sum -c SHA256SUMS.txt` / PowerShell `Get-FileHash`）。
 - **ソース実行**：未署名バイナリを避けたい場合は上の `uvx`・スクリプト・`git clone` を使ってください。
 
@@ -167,7 +167,7 @@ v1.0 以前のインストーラーは現在コード未署名です：
 | [docs/START-STOP.md](docs/START-STOP.md) | 起動・停止とトラブル対処 |
 | [docs/DESIGN.md](docs/DESIGN.md) | 仕組みとレビュー設計 |
 | [docs/SECURITY.md](docs/SECURITY.md) | ローカル安全境界とマスキング |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | リリース履歴と計画（現行ベースライン `v0.9.3`） |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | リリース履歴と計画（現行ベースライン `v0.9.4`） |
 
 ## ライセンス
 
