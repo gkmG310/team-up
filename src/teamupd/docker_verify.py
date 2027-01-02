@@ -1,12 +1,17 @@
-"""Hardened Docker container verification runtime for remote pull workers (v0.8.2 P0-1).
+"""Hardened Docker container verification runtime for remote pull workers (v0.8.2+, Option B auto-fallback in v0.9.4).
 
-Provides an isolated, fail-closed Linux container sandbox for executing card `verifyCommands`
-when code may have been authored or modified by a remote pull-worker end (`geminiweb`, or any
-downstream card inheriting a commit from such a role).
+Provides an isolated Linux container sandbox for executing card `verifyCommands` when code may have
+been authored or modified by a remote pull-worker end (`geminiweb`, or any downstream card
+inheriting a commit from such a role), controlled by `TEAMUP_REMOTE_VERIFY_MODE`:
+- `auto` (default): use the hardened Docker container when Docker & required image(s) are ready;
+  automatically fall back to running ONLY the card's pre-approved `verifyCommands` on the local
+  host inside the card's isolated Git worktree (`verifyMode="host_fallback"`) when Docker or the
+  required image is unavailable.
+- `docker`: strict fail-closed Docker-only mode (`reason_code="isolated_verify_unavailable"`).
+- `host`: skip Docker probing entirely and run pre-approved `verifyCommands` directly on host
+  (`verifyMode="host"`).
 
-Security invariants:
-- No host execution fallback: if Docker Engine (Linux) or the configured image is unavailable,
-  verification fails closed with `reason_code="isolated_verify_unavailable"`.
+Container security invariants (when Docker verification runs):
 - Sealed snapshot only: copies regular non-sensitive files from the worktree into a fresh temp
   directory (skipping `.git`, symlinks, NTFS reparse points `0x400`, linked dependency mounts,
   and sensitive filenames) so no `.git` pointer, junction, or secret file enters the container.
@@ -38,6 +43,15 @@ from trisession.readable_diff import redact_secrets_only
 from .env_sync import windows_no_window_kwargs
 
 REMOTE_ISOLATED_VERIFY_ROLES = frozenset(("geminiweb",))
+REMOTE_VERIFY_MODE_AUTO = "auto"
+REMOTE_VERIFY_MODE_DOCKER = "docker"
+REMOTE_VERIFY_MODE_HOST = "host"
+DEFAULT_REMOTE_VERIFY_MODE = REMOTE_VERIFY_MODE_AUTO
+VALID_REMOTE_VERIFY_MODES = frozenset((
+    REMOTE_VERIFY_MODE_AUTO,
+    REMOTE_VERIFY_MODE_DOCKER,
+    REMOTE_VERIFY_MODE_HOST,
+))
 DEFAULT_DOCKER_VERIFY_IMAGE = "python:3.12-slim"
 DEFAULT_DOCKER_PYTHON_GIT_VERIFY_IMAGE = "teamup-python-git:3.12-slim"
 PYTHON_GIT_VERIFY_DOCKERFILE_TMPL = (
@@ -145,6 +159,22 @@ _CONTAINER_EXE_MAP: dict[str, str] = {
     "git": "git",
     "git.exe": "git",
 }
+
+
+def configured_remote_verify_mode() -> str:
+    """Return normalized TEAMUP_REMOTE_VERIFY_MODE: 'auto' (default), 'docker', or 'host'.
+
+    Empty or unrecognized values fall back to 'auto'.
+    """
+    raw = str(os.environ.get("TEAMUP_REMOTE_VERIFY_MODE") or "").strip().lower()
+    if raw in VALID_REMOTE_VERIFY_MODES:
+        return raw
+    return DEFAULT_REMOTE_VERIFY_MODE
+
+
+def is_docker_verify_strict() -> bool:
+    """Return True iff TEAMUP_REMOTE_VERIFY_MODE is explicitly set to strict 'docker'."""
+    return configured_remote_verify_mode() == REMOTE_VERIFY_MODE_DOCKER
 
 
 def resolve_docker_exe() -> str | None:
@@ -386,18 +416,128 @@ def probe_docker_verify_for_commands(
             "dockerExe": "",
             "image": "",
             "images": [],
+            "imageProbes": {},
             "osType": "",
             "reason": str(exc),
         }
     last_probe: dict[str, Any] | None = None
+    image_probes: dict[str, dict[str, Any]] = {}
     for req_img in images:
         probe = probe_docker_verify_runtime(image=req_img, timeout=timeout, deadline=deadline)
         last_probe = probe
         if not probe.get("ok"):
-            return {**probe, "images": images}
+            return {**probe, "images": images, "imageProbes": image_probes}
+        image_probes[req_img] = probe
     if last_probe is None:
-        return {"ok": False, "dockerExe": "", "image": "", "images": images, "osType": "", "reason": "no_docker_image"}
-    return {**last_probe, "images": images}
+        return {
+            "ok": False,
+            "dockerExe": "",
+            "image": "",
+            "images": images,
+            "imageProbes": {},
+            "osType": "",
+            "reason": "no_docker_image",
+        }
+    return {**last_probe, "images": images, "imageProbes": image_probes}
+
+
+def _is_invalid_image_config_reason(reason: str) -> bool:
+    clean = str(reason or "").strip().lower()
+    return clean == "invalid_docker_verify_image" or clean.startswith("invalid ")
+
+
+def probe_remote_verify_readiness(
+    commands: list[Any] | tuple[Any, ...] | None = None,
+    *,
+    explicit_image: str | None = None,
+    timeout: float = 5.0,
+    deadline: float | None = None,
+    timeout_default: int = 180,
+    mode: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate remote-worker verification readiness according to TEAMUP_REMOTE_VERIFY_MODE.
+
+    - `host`: skip Docker probing completely; ready with `verifyMode="host"`.
+    - `docker`: strict fail-closed Docker probe; returns `ok=False` when Docker/image is missing.
+    - `auto` (default): use Docker (`verifyMode="docker"`) when ready; automatically fall back to
+      host verification (`ok=True`, `verifyMode="host_fallback"`) when Docker or required image(s)
+      are unavailable (while still failing closed on explicitly malformed image config or an
+      already-exhausted deadline).
+    """
+    eff_mode = (
+        str(mode).strip().lower()
+        if mode is not None and str(mode).strip().lower() in VALID_REMOTE_VERIFY_MODES
+        else configured_remote_verify_mode()
+    )
+    if eff_mode == REMOTE_VERIFY_MODE_HOST:
+        return {
+            "ok": True,
+            "verifyMode": REMOTE_VERIFY_MODE_HOST,
+            "configuredMode": REMOTE_VERIFY_MODE_HOST,
+            "dockerReady": False,
+            "dockerExe": "",
+            "image": "",
+            "images": [],
+            "imageProbes": {},
+            "osType": "",
+            "reason": "",
+            "dockerReason": "skipped_host_mode",
+        }
+    probe = probe_docker_verify_for_commands(
+        commands,
+        explicit_image=explicit_image,
+        timeout=timeout,
+        deadline=deadline,
+        timeout_default=timeout_default,
+    )
+    if probe.get("ok"):
+        return {
+            **probe,
+            "ok": True,
+            "verifyMode": REMOTE_VERIFY_MODE_DOCKER,
+            "configuredMode": eff_mode,
+            "dockerReady": True,
+            "reason": "",
+            "dockerReason": "",
+        }
+    docker_reason = str(probe.get("reason") or "")
+    if eff_mode == REMOTE_VERIFY_MODE_DOCKER:
+        return {
+            **probe,
+            "ok": False,
+            "verifyMode": REMOTE_VERIFY_MODE_DOCKER,
+            "configuredMode": REMOTE_VERIFY_MODE_DOCKER,
+            "dockerReady": False,
+            "dockerReason": docker_reason,
+        }
+    # Auto mode: fail closed on invalid explicit image config or exhausted caller deadline.
+    if _is_invalid_image_config_reason(docker_reason):
+        return {
+            **probe,
+            "ok": False,
+            "verifyMode": REMOTE_VERIFY_MODE_DOCKER,
+            "configuredMode": REMOTE_VERIFY_MODE_AUTO,
+            "dockerReady": False,
+            "dockerReason": docker_reason,
+        }
+    if deadline is not None and bool(probe.get("timedOut")) and (deadline - time.monotonic()) <= 0.0:
+        return {
+            **probe,
+            "ok": False,
+            "verifyMode": REMOTE_VERIFY_MODE_AUTO,
+            "configuredMode": REMOTE_VERIFY_MODE_AUTO,
+            "dockerReady": False,
+            "dockerReason": docker_reason,
+        }
+    return {
+        **probe,
+        "ok": True,
+        "verifyMode": "host_fallback",
+        "configuredMode": REMOTE_VERIFY_MODE_AUTO,
+        "dockerReady": False,
+        "reason": "",
+        "dockerReason": docker_reason,
+    }
 
 
 def call_isolated_verify_checker(
@@ -443,7 +583,7 @@ def call_isolated_verify_checker(
             return bool(ok), str(reason or "")
         except Exception as exc:
             return False, f"isolated_probe_error: {type(exc).__name__}"
-    probe = probe_docker_verify_for_commands(commands)
+    probe = probe_remote_verify_readiness(commands)
     return bool(probe.get("ok")), str(probe.get("reason") or "")
 
 
@@ -1411,9 +1551,14 @@ def run_isolated_docker_verification(
     expected_snapshot_files: dict[str, str] | None = None,
     expected_git_base: str | None = None,
     checkout_pin: tuple[str, tuple[tuple[str, bytes], ...]] | None = None,
+    preprobed_images: dict[str, dict[str, Any]] | None = None,
 ) -> Any:
     """Execute preset `verifyCommands` against a sealed worktree snapshot inside a hardened container."""
-    from .runtime import VerifyResult, parse_verify_command
+    from .runtime import VerifyResult as _BaseVerifyResult, parse_verify_command
+
+    def VerifyResult(*args: Any, **kwargs: Any) -> Any:  # noqa: N802
+        kwargs.setdefault("verify_mode", REMOTE_VERIFY_MODE_DOCKER)
+        return _BaseVerifyResult(*args, **kwargs)
 
     if cancel_check and cancel_check():
         return VerifyResult(ok=False, passed_count=0, total_count=len(commands), reason_code="task_cancelled")
@@ -1499,6 +1644,7 @@ def run_isolated_docker_verification(
 
         image_to_probe: dict[str, dict[str, Any]] = {}
         docker_exe = ""
+        cached_probes = preprobed_images if isinstance(preprobed_images, dict) else {}
         for req_img in required_images:
             if cancel_check and cancel_check():
                 return VerifyResult(
@@ -1506,26 +1652,37 @@ def run_isolated_docker_verification(
                     passed_count=0,
                     total_count=len(commands),
                     reason_code="task_cancelled",
+                    verify_mode=REMOTE_VERIFY_MODE_DOCKER,
                 )
-            rem_probe: float | None = None
-            if deadline is not None:
-                rem_probe = deadline - time.monotonic()
-                if rem_probe <= 0.0:
-                    return VerifyResult(
-                        ok=False,
-                        passed_count=0,
-                        total_count=len(commands),
-                        reason_code="verify_hook_timeout",
-                        prelaunch_unavailable=(passed == 0),
-                        failure={
-                            "checkName": "isolated-docker-preflight",
-                            "exitCode": None,
-                            "outputPreview": "verification total timeout budget exceeded",
-                        },
-                    )
-                probe = probe_docker_verify_runtime(req_img, timeout=min(5.0, rem_probe), deadline=deadline)
+            reused_probe = cached_probes.get(req_img) if req_img is not None else None
+            if (
+                isinstance(reused_probe, dict)
+                and bool(reused_probe.get("ok"))
+                and str(reused_probe.get("dockerExe") or "").strip()
+            ):
+                probe = reused_probe
+                rem_probe = None
             else:
-                probe = probe_docker_verify_runtime(req_img)
+                rem_probe = None
+                if deadline is not None:
+                    rem_probe = deadline - time.monotonic()
+                    if rem_probe <= 0.0:
+                        return VerifyResult(
+                            ok=False,
+                            passed_count=0,
+                            total_count=len(commands),
+                            reason_code="verify_hook_timeout",
+                            prelaunch_unavailable=(passed == 0),
+                            failure={
+                                "checkName": "isolated-docker-preflight",
+                                "exitCode": None,
+                                "outputPreview": "verification total timeout budget exceeded",
+                            },
+                            verify_mode=REMOTE_VERIFY_MODE_DOCKER,
+                        )
+                    probe = probe_docker_verify_runtime(req_img, timeout=min(5.0, rem_probe), deadline=deadline)
+                else:
+                    probe = probe_docker_verify_runtime(req_img)
             if cancel_check and cancel_check():
                 return VerifyResult(
                     ok=False,
@@ -2276,6 +2433,7 @@ def run_isolated_docker_verification(
                     total_count=len(commands),
                     reason_code="verify_hook_timeout",
                     failure={"checkName": name, "exitCode": None, "outputPreview": preview or f"status={res.status}"},
+                    verify_mode=REMOTE_VERIFY_MODE_DOCKER,
                 )
             if res.status == "exited" and res.exit_code == 125 and container_unstarted_infra:
                 return VerifyResult(
@@ -2288,6 +2446,7 @@ def run_isolated_docker_verification(
                         "exitCode": 125,
                         "outputPreview": preview or "docker container failed to start",
                     },
+                    verify_mode=REMOTE_VERIFY_MODE_DOCKER,
                 )
             if res.status != "exited" or res.exit_code != 0:
                 return VerifyResult(
@@ -2300,10 +2459,11 @@ def run_isolated_docker_verification(
                         "exitCode": res.exit_code,
                         "outputPreview": preview or f"exit={res.exit_code}",
                     },
+                    verify_mode=REMOTE_VERIFY_MODE_DOCKER,
                 )
             passed += 1
 
-        return VerifyResult(ok=True, passed_count=passed, total_count=len(commands))
+        return VerifyResult(ok=True, passed_count=passed, total_count=len(commands), verify_mode=REMOTE_VERIFY_MODE_DOCKER)
     except (JobDrainUnverified, JobLaunchUnstarted):
         raise
     except Exception as exc:

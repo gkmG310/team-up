@@ -10,7 +10,15 @@ from trisession.headless_job import JobDrainUnverified, JobLaunchUnstarted
 from trisession.readable_diff import redact_secrets_only
 
 from .context_budget import extract_first_line_conclusion
-from .docker_verify import REMOTE_ISOLATED_VERIFY_ROLES, call_isolated_verify_checker
+from .docker_verify import (
+    REMOTE_ISOLATED_VERIFY_ROLES,
+    REMOTE_VERIFY_MODE_AUTO,
+    REMOTE_VERIFY_MODE_HOST,
+    call_isolated_verify_checker,
+    configured_remote_verify_mode,
+    is_docker_verify_strict,
+    probe_remote_verify_readiness,
+)
 from .runtime import (
     VerifyResult,
     _strip_dot_slash,
@@ -182,7 +190,12 @@ class McpSubmitMixin:
         )
 
     def _check_isolated_verify_ready(self, commands: list[Any] | tuple[Any, ...] | None = None) -> tuple[bool, str]:
+        if configured_remote_verify_mode() == REMOTE_VERIFY_MODE_HOST:
+            return True, ""
         checker = getattr(self.runtime, "is_isolated_verify_ready", None)
+        if checker is None:
+            probe = probe_remote_verify_readiness(commands)
+            return bool(probe.get("ok")), str(probe.get("reason") or "")
         return call_isolated_verify_checker(checker, commands)
 
     def _require_isolated_verify_ready(self, commands: list[Any] | tuple[Any, ...] | None = None) -> None:
@@ -562,6 +575,7 @@ class McpSubmitMixin:
             commit_sha = str(commit_record.get("commit_sha") or "")
             diff_stats = dict(commit_record.get("diff_stats") or {})
             rec_verified_count = int(commit_record.get("verified_count") or 0)
+            rec_verify_mode = str(commit_record.get("verify_mode") or "")
             final_summary = str(commit_record.get("summary") or summary or "") or "已完成代码改动并通过验收"
             delivery = {
                 "changedPaths": changed_files,
@@ -578,6 +592,8 @@ class McpSubmitMixin:
                 "mcpRole": role,
                 "submitAttempts": int(attempt_no),
             }
+            if rec_verify_mode:
+                delivery["verifyMode"] = rec_verify_mode
             settled = self._finish_success(
                 lease,
                 summary=final_summary,
@@ -593,13 +609,16 @@ class McpSubmitMixin:
                 return {"ok": False, "code": "dispatch_cancelled", "cancelled": True}
             if outcome == "accepted":
                 self._cleanup_lease_worktree(lease)
-                return {
+                acc_resp: dict[str, Any] = {
                     "ok": True,
                     "accepted": True,
                     "settled": True,
                     "commitSha": commit_sha,
                     "changedFiles": changed_files,
                 }
+                if rec_verify_mode and self._requires_isolated_verify(lease.role, lease.job):
+                    acc_resp["verifyMode"] = rec_verify_mode
+                return acc_resp
             if outcome == "failed":
                 rc = str((disp_entry or {}).get("reasonCode") or "dispatch_already_settled")
                 return {
@@ -946,6 +965,7 @@ class McpSubmitMixin:
             verify_commands = list((lease.job or {}).get("verifyCommands") or [])
             verify_python_path = [str(p) for p in ((lease.job or {}).get("verifyPythonPath") or [])]
             verified_count = 0
+            verified_mode = ""
             verified_fp = ""
             if verify_commands:
                 if replay_verify is not None:
@@ -961,6 +981,7 @@ class McpSubmitMixin:
                             else None
                         ),
                         pending_proc_meta=replay_verify.get("pending_proc_meta"),
+                        verify_mode=str(replay_verify.get("verify_mode", "") or ""),
                     )
                 else:
                     if self._requires_isolated_verify(lease.role, lease.job):
@@ -1012,9 +1033,17 @@ class McpSubmitMixin:
                         pass_git_base = None
                         if self._requires_isolated_verify(lease.role, lease.job):
                             if getattr(self.runtime, "name", "") == "local_worktree":
-                                if not eff_base or getattr(handle, "checkout_pin", None) is None:
-                                    raise StoreError("isolated_verify_unavailable", "缺少派发时的验测基线", status=503)
-                                pass_git_base = eff_base
+                                rmode = configured_remote_verify_mode()
+                                if rmode != REMOTE_VERIFY_MODE_HOST:
+                                    if not eff_base:
+                                        raise StoreError("isolated_verify_unavailable", "缺少派发时的验测基线", status=503)
+                                    if getattr(handle, "checkout_pin", None) is None:
+                                        if not (
+                                            rmode == REMOTE_VERIFY_MODE_AUTO
+                                            and getattr(handle, "checkout_pin_deferred_fallback", False)
+                                        ):
+                                            raise StoreError("isolated_verify_unavailable", "缺少派发时的验测基线", status=503)
+                                    pass_git_base = eff_base
                             elif eff_base:
                                 try:
                                     (Path(worktree_path) / ".git").lstat()
@@ -1061,7 +1090,7 @@ class McpSubmitMixin:
                                 total_count=len(verify_commands),
                                 reason_code="isolated_verify_unavailable",
                                 failure={
-                                    "checkName": "isolated-docker-launch",
+                                    "checkName": "isolated-docker-launch" if is_docker_verify_strict() else "verify-launch",
                                     "exitCode": -1,
                                     "outputPreview": _redact_bounded(str(exc), 1200),
                                 },
@@ -1118,6 +1147,7 @@ class McpSubmitMixin:
                             },
                         )
                 verify_rc_raw = str(getattr(verify_res, "reason_code", "") or "")
+                verify_mode_raw = str(getattr(verify_res, "verify_mode", "") or "")
                 if getattr(verify_res, "prelaunch_unavailable", False) is True:
                     verify_rc_raw = "isolated_verify_unavailable"
                 verify_executed = verify_rc_raw not in ("isolated_verify_unavailable", "mcp_state_unavailable")
@@ -1130,6 +1160,7 @@ class McpSubmitMixin:
                             "ok": bool(getattr(verify_res, "ok", False)),
                             "passed_count": int(getattr(verify_res, "passed_count", 0) or 0),
                             "reason_code": verify_rc_raw,
+                            "verify_mode": verify_mode_raw,
                             "failure": (
                                 _sanitize_verify_failure(
                                     getattr(verify_res, "failure", None),
@@ -1215,6 +1246,7 @@ class McpSubmitMixin:
                     raise StoreError("isolated_verify_unavailable", msg, status=503)
                 if getattr(verify_res, "ok", False):
                     verified_count = int(getattr(verify_res, "passed_count", 0) or 0)
+                    verified_mode = verify_mode_raw
                 else:
                     verify_rc = str(getattr(verify_res, "reason_code", "") or "verify_hook_failed")
                     sanitized_failure = _sanitize_verify_failure(
@@ -1530,6 +1562,7 @@ class McpSubmitMixin:
             "changed_files": [str(p) for p in (getattr(commit_res, "changed_paths", None) or [])],
             "diff_stats": dict(getattr(commit_res, "diff_stats", None) or {}),
             "verified_count": int(verified_count),
+            "verify_mode": verified_mode,
             "summary": summary,
             "attempt_no": int(attempt_no),
             "max_attempts": int(max_attempts),

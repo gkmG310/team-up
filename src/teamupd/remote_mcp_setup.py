@@ -9,7 +9,7 @@ Streamable HTTP MCP gateway (`teamupd.mcp_remote`) through Tailscale Funnel:
    with strictly redacted output (`configExists`, `hasCredentials`, `publicUrl`);
    secrets/tokens/hashes never leave this module.
 3. Docker executable + verification image readiness (`python:3.12-slim` or
-   `TEAMUP_DOCKER_VERIFY_IMAGE` / `TEAMUP_MCP_VERIFY_IMAGE`).
+   `TEAMUP_DOCKER_VERIFY_IMAGE`).
 4. Loopback gateway OAuth discovery probe
    (`GET http://127.0.0.1:<port>/.well-known/oauth-protected-resource`, 2s).
 
@@ -34,6 +34,13 @@ import urllib.request
 from urllib.parse import urlsplit, urlunsplit
 
 from . import _resolve_default_data_root
+from .docker_verify import (
+    REMOTE_VERIFY_MODE_AUTO,
+    REMOTE_VERIFY_MODE_DOCKER,
+    REMOTE_VERIFY_MODE_HOST,
+    configured_docker_verify_image,
+    configured_remote_verify_mode,
+)
 from .env_sync import windows_no_window_kwargs
 
 __all__ = [
@@ -58,7 +65,7 @@ PROBE_TIMEOUT_SEC = 5.0
 GATEWAY_TIMEOUT_SEC = 2.0
 MAX_CONFIG_BYTES = 2 * 1024 * 1024
 
-_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,200}$")
+_IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/:@-]{0,200}$")
 _SHELL_META_RE = re.compile(r'[$`;|&()<>\'"\\%@]')
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _HOST_CHARS_RE = re.compile(r"^[a-z0-9.-]+$")
@@ -92,11 +99,7 @@ def _docker_install_command() -> str:
 
 
 def _configured_verify_image() -> str:
-    for env_name in ("TEAMUP_DOCKER_VERIFY_IMAGE", "TEAMUP_MCP_VERIFY_IMAGE"):
-        raw = str(os.environ.get(env_name) or "").strip()
-        if raw and ".." not in raw and _IMAGE_RE.fullmatch(raw):
-            return raw
-    return DEFAULT_VERIFY_IMAGE
+    return configured_docker_verify_image()
 
 
 def _find_executable(name: str, windows_candidates: tuple[str, ...] = ()) -> str:
@@ -228,8 +231,20 @@ def _configured_git_verify_image() -> str:
 
 
 def _default_probe_docker() -> dict[str, Any]:
-    image = _configured_verify_image()
     git_image = _configured_git_verify_image()
+    try:
+        image = _configured_verify_image()
+    except ValueError:
+        return {
+            "installed": False,
+            "daemonReady": False,
+            "osType": "",
+            "image": "",
+            "imageReady": False,
+            "gitImage": git_image,
+            "gitImageReady": None,
+            "reason": "invalid_image",
+        }
     exe = _find_executable(
         "docker",
         (r"C:\Program Files\Docker\Docker\resources\bin\docker.exe",),
@@ -238,22 +253,50 @@ def _default_probe_docker() -> dict[str, Any]:
         return {
             "installed": False,
             "daemonReady": False,
+            "osType": "",
             "image": image,
             "imageReady": False,
             "gitImage": git_image,
             "gitImageReady": False,
             "reason": "not_installed",
         }
-    info_proc = _run_command([exe, "info", "--format", "{{.ServerVersion}}"], PROBE_TIMEOUT_SEC)
-    if info_proc is None or info_proc.returncode != 0 or not (info_proc.stdout or "").strip():
+    info_proc = _run_command([exe, "info", "--format", "{{.ServerVersion}}|{{.OSType}}"], PROBE_TIMEOUT_SEC)
+    info_raw = (info_proc.stdout or "").strip() if info_proc is not None else ""
+    if info_proc is None or info_proc.returncode != 0 or not info_raw:
         return {
             "installed": True,
             "daemonReady": False,
+            "osType": "",
             "image": image,
             "imageReady": False,
             "gitImage": git_image,
             "gitImageReady": False,
             "reason": "daemon_unavailable",
+        }
+    ver_part, sep, os_part = info_raw.partition("|")
+    if not ver_part.strip():
+        return {
+            "installed": True,
+            "daemonReady": False,
+            "osType": "",
+            "image": image,
+            "imageReady": False,
+            "gitImage": git_image,
+            "gitImageReady": False,
+            "reason": "daemon_unavailable",
+        }
+    os_type = os_part.strip().lower() if sep else ""
+    if os_type != "linux":
+        return {
+            "installed": True,
+            "daemonReady": True,
+            "linuxEngine": False,
+            "osType": os_type,
+            "image": image,
+            "imageReady": False,
+            "gitImage": git_image,
+            "gitImageReady": None,
+            "reason": "docker_linux_engine_required",
         }
     inspect_proc = _run_command(
         [exe, "image", "inspect", image, "--format", "{{.Id}}"],
@@ -276,6 +319,8 @@ def _default_probe_docker() -> dict[str, Any]:
     return {
         "installed": True,
         "daemonReady": True,
+        "linuxEngine": True,
+        "osType": os_type,
         "image": image,
         "imageReady": image_ready,
         "gitImage": git_image,
@@ -690,13 +735,46 @@ def _normalize_tailscale_probe(raw: Any, port: int) -> dict[str, Any]:
     }
 
 
-def _normalize_docker_probe(raw: Any) -> dict[str, Any]:
-    image = _configured_verify_image()
+def _normalize_docker_probe(
+    raw: Any,
+    *,
+    remote_verify_mode: str = REMOTE_VERIFY_MODE_AUTO,
+) -> dict[str, Any]:
     git_image = _configured_git_verify_image()
+    docker_required = remote_verify_mode == REMOTE_VERIFY_MODE_DOCKER
+    try:
+        image = _configured_verify_image()
+        image_invalid = False
+    except ValueError:
+        image = ""
+        image_invalid = True
+
+    if remote_verify_mode == REMOTE_VERIFY_MODE_HOST:
+        return {
+            "ok": False,
+            "optional": True,
+            "required": False,
+            "remoteVerifyMode": REMOTE_VERIFY_MODE_HOST,
+            "effectiveVerifyMode": REMOTE_VERIFY_MODE_HOST,
+            "installed": False,
+            "daemonReady": False,
+            "osType": "",
+            "image": image,
+            "imageReady": False,
+            "gitImage": git_image,
+            "gitImageReady": None,
+            "installUrl": DOCKER_INSTALL_URL,
+            "installCommand": _docker_install_command(),
+            "pullCommand": f"docker pull {image}" if image else "",
+            "gitBuildCommand": GIT_IMAGE_BUILD_COMMAND,
+            "reason": "skipped_host_mode",
+        }
     installed = False
     daemon_ready = False
     image_ready = False
     git_image_ready: bool | None = None
+    os_type = ""
+    linux_engine_ok = True
     if isinstance(raw, bool):
         installed = raw
         daemon_ready = raw
@@ -719,11 +797,29 @@ def _normalize_docker_probe(raw: Any) -> dict[str, Any]:
             raw,
             ("gitImageReady", "hasGitImage", "git_image_ready"),
         )
+        explicit_linux_engine = _first_bool(
+            raw,
+            ("linuxEngine", "linux_engine"),
+        )
+        found_os_type, os_type_val = _first_present(raw, ("osType", "os_type", "OSType"))
+        if found_os_type:
+            os_type = str(os_type_val or "").strip().lower()
+        raw_reason = str(_first_present(raw, ("reason",))[1] or "").strip().lower()
+        if raw_reason in ("invalid_image", "invalid_image_config"):
+            image_invalid = True
+        if explicit_linux_engine is False or raw_reason in ("docker_linux_engine_required", "linux_engine_required"):
+            linux_engine_ok = False
+        elif os_type and os_type != "linux":
+            linux_engine_ok = False
         found_image, image_val = _first_present(raw, ("image", "imageName", "verifyImage"))
-        if found_image:
+        if found_image and not image_invalid:
             candidate = str(image_val or "").strip()
-            if candidate and ".." not in candidate and _IMAGE_RE.fullmatch(candidate):
-                image = candidate
+            if candidate:
+                if ".." not in candidate and _IMAGE_RE.fullmatch(candidate):
+                    image = candidate
+                else:
+                    image = ""
+                    image_invalid = True
         found_git_image, git_image_val = _first_present(raw, ("gitImage", "git_image"))
         if found_git_image:
             candidate_git = str(git_image_val or "").strip()
@@ -746,27 +842,49 @@ def _normalize_docker_probe(raw: Any) -> dict[str, Any]:
         else:
             image_ready = bool(explicit_image and installed)
         if explicit_git_image is not None:
-            git_image_ready = bool(explicit_git_image and installed and daemon_ready)
-    docker_ok = bool(installed and daemon_ready and image_ready)
+            git_image_ready = bool(explicit_git_image and installed and daemon_ready and linux_engine_ok)
+
+    if image_invalid:
+        image = ""
+        image_ready = False
+        git_image_ready = None
+    elif not linux_engine_ok:
+        image_ready = False
+        git_image_ready = None
+
+    docker_ok = bool(installed and daemon_ready and linux_engine_ok and image_ready and not image_invalid)
     if docker_ok:
         reason = "ready"
-    elif not installed:
-        reason = "not_installed"
-    elif not daemon_ready:
-        reason = "daemon_unavailable"
+        effective_mode = REMOTE_VERIFY_MODE_DOCKER
+    elif image_invalid:
+        reason = "invalid_image"
+        effective_mode = "docker_unavailable"
     else:
-        reason = "image_missing"
+        if not installed:
+            reason = "not_installed"
+        elif not daemon_ready:
+            reason = "daemon_unavailable"
+        elif not linux_engine_ok:
+            reason = "docker_linux_engine_required"
+        else:
+            reason = "image_missing"
+        effective_mode = "docker_unavailable" if docker_required else "host_fallback"
     return {
         "ok": docker_ok,
+        "optional": not docker_required,
+        "required": docker_required,
+        "remoteVerifyMode": remote_verify_mode,
+        "effectiveVerifyMode": effective_mode,
         "installed": bool(installed),
         "daemonReady": bool(daemon_ready),
+        "osType": os_type,
         "image": image,
         "imageReady": bool(image_ready),
         "gitImage": git_image,
         "gitImageReady": git_image_ready,
         "installUrl": DOCKER_INSTALL_URL,
         "installCommand": _docker_install_command(),
-        "pullCommand": f"docker pull {image}",
+        "pullCommand": f"docker pull {image}" if image else "",
         "gitBuildCommand": GIT_IMAGE_BUILD_COMMAND,
         "reason": reason,
     }
@@ -864,11 +982,18 @@ def _build_next_commands(
     data_flag = _quote_data_root(data_dir)
     if not config["ok"]:
         add(f"python -B -m teamupd.mcp_remote init --port {int(port)}{data_flag}")
-    if not docker["ok"]:
-        if not docker["installed"]:
-            add(str(docker["installCommand"]))
-        add(str(docker["pullCommand"]))
-    if docker.get("gitImageReady") is False:
+    docker_required = bool(docker.get("required", False))
+    docker_reason = str(docker.get("reason") or "")
+    if docker_required and not docker["ok"]:
+        if docker_reason not in ("invalid_image", "docker_linux_engine_required"):
+            if not docker["installed"]:
+                add(str(docker["installCommand"]))
+            add(str(docker["pullCommand"]))
+    if (
+        (docker_required or docker["ok"])
+        and docker_reason not in ("invalid_image", "docker_linux_engine_required")
+        and docker.get("gitImageReady") is False
+    ):
         add(str(docker.get("gitBuildCommand") or GIT_IMAGE_BUILD_COMMAND))
     if not gateway["ok"]:
         serve_public = public_base or "https://<your-funnel-host>"
@@ -921,7 +1046,12 @@ def run_setup_wizard(
         except Exception:  # noqa: BLE001 - probes must be fail-safe
             raw_tailscale = {"installed": False, "loggedIn": False, "funnelActive": False}
 
-    if probe_docker is None:
+    remote_verify_mode = configured_remote_verify_mode()
+    docker_required = remote_verify_mode == REMOTE_VERIFY_MODE_DOCKER
+
+    if remote_verify_mode == REMOTE_VERIFY_MODE_HOST:
+        raw_docker: Any = {"installed": False, "daemonReady": False, "imageReady": False}
+    elif probe_docker is None:
         raw_docker = _default_probe_docker()
     else:
         try:
@@ -953,7 +1083,7 @@ def run_setup_wizard(
         "tailscale": normalized_ts["tailscale"],
         "funnel": normalized_ts["funnel"],
         "config": {key: config_check[key] for key in ("ok", "configExists", "hasCredentials", "publicUrl")},
-        "docker": _normalize_docker_probe(raw_docker),
+        "docker": _normalize_docker_probe(raw_docker, remote_verify_mode=remote_verify_mode),
         "gateway": _normalize_gateway_probe(raw_gateway, port_int),
     }
 
@@ -974,11 +1104,12 @@ def run_setup_wizard(
         data_dir=data_dir,
         public_base=base_public,
     )
+    docker_blocking = docker_required or checks["docker"].get("reason") == "invalid_image"
     ready = bool(
         checks["tailscale"]["ok"]
         and checks["funnel"]["ok"]
         and checks["config"]["ok"]
-        and checks["docker"]["ok"]
+        and (checks["docker"]["ok"] or not docker_blocking)
         and checks["gateway"]["ok"]
         and mcp_url
     )
@@ -987,6 +1118,7 @@ def run_setup_wizard(
         "ready": ready,
         "dryRun": bool(dry_run),
         "port": port_int,
+        "remoteVerifyMode": remote_verify_mode,
         "publicUrl": base_public,
         "mcpUrl": mcp_url,
         "oauthDiscoveryUrl": oauth_discovery_url,
@@ -996,8 +1128,10 @@ def run_setup_wizard(
     }
 
 
-def _mark(ok: bool) -> str:
-    return "[ OK ]" if ok else "[MISS]"
+def _mark(ok: bool, *, optional: bool = False) -> str:
+    if ok:
+        return "[ OK ]"
+    return "[OPT ]" if optional else "[MISS]"
 
 
 def _explain_tailscale(check: Mapping[str, Any], lang: str) -> str:
@@ -1063,9 +1197,63 @@ def _explain_config(check: Mapping[str, Any], lang: str) -> str:
 
 
 def _explain_docker(check: Mapping[str, Any], lang: str) -> str:
+    optional = bool(check.get("optional", False))
     if check.get("ok"):
+        if optional:
+            if lang == "zh":
+                return f"已就绪（可选）· {check.get('image')}（代码验收将优先使用 Docker 容器隔离）"
+            return f"ready (optional) · {check.get('image')} (Docker container isolation active)"
         return f"ready · {check.get('image')}"
     reason = str(check.get("reason") or "")
+    if reason == "skipped_host_mode":
+        if lang == "zh":
+            return "已跳过（可选，TEAMUP_REMOTE_VERIFY_MODE=host：在本机工作树运行预设 verifyCommands）"
+        return "skipped (optional, TEAMUP_REMOTE_VERIFY_MODE=host: pre-approved verifyCommands run on host)"
+    if reason == "invalid_image":
+        if lang == "zh":
+            return "TEAMUP_DOCKER_VERIFY_IMAGE 格式无效（仅允许小写镜像名且不能包含 ..）"
+        return "invalid TEAMUP_DOCKER_VERIFY_IMAGE format (must be lowercase and must not contain ..)"
+    if optional:
+        if reason == "docker_linux_engine_required":
+            os_type = str(check.get("osType") or "unknown")
+            if lang == "zh":
+                return (
+                    f"可选，当前 Docker 引擎为 {os_type} 容器而非 Linux 容器 · "
+                    "将自动回退到本机工作树运行预设 verifyCommands（切换为 Linux 容器可启用容器隔离）"
+                )
+            return (
+                f"optional, Docker engine OSType is {os_type} (Linux engine required) · "
+                "auto-falling back to host worktree for pre-approved verifyCommands "
+                "(switch to Linux containers for container isolation)"
+            )
+        if reason == "not_installed":
+            if lang == "zh":
+                return (
+                    "可选，未安装 · 将自动回退到本机工作树运行预设 verifyCommands"
+                    f"（如需容器隔离可安装 Docker：{DOCKER_INSTALL_URL}）"
+                )
+            return (
+                "optional, not installed · auto-falling back to host worktree for pre-approved verifyCommands "
+                f"(install Docker for container isolation: {DOCKER_INSTALL_URL})"
+            )
+        if reason == "daemon_unavailable":
+            if lang == "zh":
+                return "可选，守护进程未运行 · 将自动回退到本机工作树运行预设 verifyCommands（启动 Docker Desktop/Engine 可启用容器隔离）"
+            return "optional, daemon not running · auto-falling back to host worktree for pre-approved verifyCommands (start Docker Desktop/Engine for container isolation)"
+        if lang == "zh":
+            return (
+                f"可选，镜像 {check.get('image')} 未就绪 · 将自动回退到本机工作树运行预设 verifyCommands"
+                f"（如需容器隔离可执行 `{check.get('pullCommand')}`）"
+            )
+        return (
+            f"optional, image {check.get('image')} not ready · auto-falling back to host worktree for pre-approved verifyCommands "
+            f"(run `{check.get('pullCommand')}` for container isolation)"
+        )
+    if reason == "docker_linux_engine_required":
+        os_type = str(check.get("osType") or "unknown")
+        if lang == "zh":
+            return f"Docker 当前使用 {os_type} 容器引擎，需要切换为 Linux 容器模式"
+        return f"Docker engine OSType is {os_type}; switch Docker Desktop/Engine to Linux containers"
     if reason == "not_installed":
         if lang == "zh":
             return f"未安装 docker · 参见 {DOCKER_INSTALL_URL}"
@@ -1118,7 +1306,14 @@ def _render_human(result: Mapping[str, Any], lang: str) -> str:
         ("Tailscale", _mark(bool(tailscale.get("ok"))), _explain_tailscale(tailscale, lang)),
         ("Funnel", _mark(bool(funnel.get("ok"))), _explain_funnel(funnel, port, lang)),
         ("Config", _mark(bool(config.get("ok"))), _explain_config(config, lang)),
-        ("Docker", _mark(bool(docker.get("ok"))), _explain_docker(docker, lang)),
+        (
+            "Docker",
+            _mark(
+                bool(docker.get("ok")),
+                optional=bool(docker.get("optional")) and docker.get("reason") != "invalid_image",
+            ),
+            _explain_docker(docker, lang),
+        ),
         ("Gateway", _mark(bool(gateway.get("ok"))), _explain_gateway(gateway, port, lang)),
     ]
     for label, mark, detail in rows:

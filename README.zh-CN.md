@@ -129,7 +129,7 @@ teamup task accept --task TASK-XXXXXXXX
 
 1. **桌面版（Windows / macOS）**：去 [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) 下安装包，装完即用。（不装桌面版或在 Linux 改用命令行/源码启动，需 **Python 3.11+** 和 **Git 2.30+**，零额外依赖。）
 2. **AI 工具**：本机装好并登录至少 1 个官方命令行 AI（或在 `~/.teamup/hosts.json` 配自己的工具）。
-3. **Gemini 网页端（可选）**：需自备 Docker 测试镜像和 HTTPS 通道（如 Tailscale Funnel），跑 `teamup remote-mcp setup` 一键配好。
+3. **Gemini 网页端（可选）**：只需一个 HTTPS 通道（如 Tailscale Funnel），**Docker 现为可选项**（跑 `teamup remote-mcp setup` 一键配好）。本机装好且启动了 Docker 时，`geminiweb` 代码卡验收会自动在断网 Docker 容器里跑；没装 Docker 时，Team Up 会自动切回本机，仅在卡片独立 Git worktree 里运行预先批准的 `verifyCommands`（开箱免装 Docker）。如需强制只用 Docker 隔离，设 `TEAMUP_REMOTE_VERIFY_MODE=docker`（设 `host` 可跳过 Docker 检测；默认 `auto`）。
 
 ### 命令行启动
 
@@ -190,6 +190,7 @@ teamup remote-mcp setup
 - **指定路径**：环境变量 `TEAMUP_HOST_<ROLE>_EXE` 优先于 `hosts.json`。
 - **关闭提示音**：设 `TEAMUP_SOUND_NOTIFY=0`。
 - **关闭额度读取**：设 `TEAMUP_QUOTA_PROVIDER=none`。
+- **Gemini 网页端验收模式**：`TEAMUP_REMOTE_VERIFY_MODE=auto`（默认：Docker 就绪时走断网容器，否则自动回退本机运行预批准命令）、`docker`（强制仅容器隔离）或 `host`（跳过 Docker 检测直接本机验证）。
 
 </details>
 

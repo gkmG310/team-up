@@ -32,7 +32,7 @@ from trisession.headless_job import JobLaunchUnstarted, run_headless_process
 from trisession.readable_diff import redact_secrets_only
 from trisession.repo_map import build_repo_map_base, build_repo_map_base_from_paths, build_repo_map_focus
 
-from .env_sync import windows_no_window_kwargs
+from .env_sync import strip_parent_agent_session_env, windows_no_window_kwargs
 
 ALLOWED_VERIFY_EXECUTABLES = frozenset((
     "python", "python.exe", "python3", "pytest", "pytest.exe",
@@ -294,6 +294,151 @@ def _path_within_allowed(rel: str, allowed_patterns: list[str]) -> bool:
     return False
 
 
+_VERIFY_INJECTION_ENV_VARS = frozenset((
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
+    "PYTHONINSPECT",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+    "PERL5OPT",
+    "RUBYOPT",
+    "JAVA_TOOL_OPTIONS",
+))
+
+_ISOLATED_HOST_SECRET_PREFIXES = (
+    "AWS_",
+    "AZURE_",
+    "GCP_",
+    "GOOGLE_",
+    "GEMINI_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "CLAUDE_",
+    "DEEPSEEK_",
+    "MOONSHOT_",
+    "KIMI_",
+    "ZHIPU_",
+    "GLM_",
+    "DASHSCOPE_",
+    "QWEN_",
+    "MISTRAL_",
+    "COHERE_",
+    "GROQ_",
+    "PERPLEXITY_",
+    "OPENROUTER_",
+    "HUGGINGFACE_",
+    "HF_",
+    "GITHUB_",
+    "GH_",
+    "GITLAB_",
+    "BITBUCKET_",
+    "NPM_",
+    "PYPI_",
+    "TWINE_",
+    "CARGO_REGISTRY_",
+    "DOCKER_",
+    "CLOUDFLARE_",
+    "CF_API_",
+    "SUPABASE_",
+    "VERCEL_",
+    "NETLIFY_",
+    "RAILWAY_",
+    "FLY_",
+    "DIGITALOCEAN_",
+    "HEROKU_",
+    "TAILSCALE_",
+    "TS_AUTHKEY",
+    "FEISHU_",
+    "LARK_",
+    "SLACK_",
+    "DISCORD_",
+    "TELEGRAM_",
+    "STRIPE_",
+    "SENTRY_",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "MONGO_",
+    "PGPASSWORD",
+    "PGPASSFILE",
+    "MYSQL_PWD",
+)
+
+_ISOLATED_HOST_SECRET_TOKENS = (
+    "_TOKEN",
+    "TOKEN_",
+    "_SECRET",
+    "SECRET_",
+    "_API_KEY",
+    "API_KEY",
+    "_APIKEY",
+    "_ACCESS_KEY",
+    "_PRIVATE_KEY",
+    "_PASSWORD",
+    "_PASSWD",
+    "_CREDENTIAL",
+    "_AUTH",
+    "_COOKIE",
+    "_SIGNING_KEY",
+    "_WEBHOOK",
+)
+
+_ISOLATED_HOST_SECRET_EXACT = frozenset((
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "APIKEY",
+    "PRIVATE_KEY",
+    "ACCESS_KEY",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "KUBECONFIG",
+    "NETRC",
+    "SSH_AUTH_SOCK",
+    "SSH_ASKPASS",
+    "GIT_ASKPASS",
+    "GIT_SSH_COMMAND",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+))
+
+
+def _is_sensitive_verify_env_key(key: str, *, isolated: bool) -> bool:
+    up = str(key or "").upper()
+    if not up:
+        return True
+    if up.startswith("TEAMUP_"):
+        return True
+    if up in _VERIFY_INJECTION_ENV_VARS:
+        return True
+    if not isolated:
+        return False
+    if up in _ISOLATED_HOST_SECRET_EXACT:
+        return True
+    if up.startswith(_ISOLATED_HOST_SECRET_PREFIXES):
+        return True
+    return any(tok in up for tok in _ISOLATED_HOST_SECRET_TOKENS)
+
+
+def _build_verify_env(*, isolated: bool) -> dict[str, str]:
+    """Build a scrubbed environment for host verification subprocesses."""
+    base = strip_parent_agent_session_env(os.environ)
+    return {
+        k: v
+        for k, v in base.items()
+        if not _is_sensitive_verify_env_key(k, isolated=isolated)
+    }
+
+
 @dataclass
 class WorktreeHandle:
     repo_path: Path
@@ -305,6 +450,8 @@ class WorktreeHandle:
     repo_map_injected: bool = False
     # Immutable bytes as dispatched, after upstream patches but before worker access.
     checkout_pin: tuple[str, tuple[tuple[str, bytes], ...]] | None = field(default=None, repr=False)
+    # Set when host/auto-fallback intentionally defers checkout_pin (e.g., host mode or huge repo without Docker).
+    checkout_pin_deferred_fallback: bool = False
 
 
 @dataclass
@@ -572,6 +719,7 @@ class VerifyResult:
     pending_proc_meta: dict[str, Any] | None = None
     # Preserve the preflight reason for diagnostics without charging an unstarted job.
     prelaunch_unavailable: bool = False
+    verify_mode: str = ""
 
 
 class RuntimeAdapter(Protocol):
@@ -1281,7 +1429,15 @@ class LocalWorktreeRuntime:
         except (OSError, ValueError):
             return
 
-    def _resolve_command(self, cmd: list[str], worktree_dir: Path, cwd: Path | None = None) -> list[str] | None:
+    def _resolve_command(
+        self,
+        cmd: list[str],
+        worktree_dir: Path,
+        cwd: Path | None = None,
+        *,
+        isolated: bool = False,
+        linked_mounts: Sequence[str] = (),
+    ) -> list[str] | None:
         if not cmd:
             return None
         exe = cmd[0].strip()
@@ -1290,32 +1446,105 @@ class LocalWorktreeRuntime:
         base_name = exe.lower()
         if base_name not in ALLOWED_VERIFY_EXECUTABLES:
             return None
+
+        wt_resolved = worktree_dir.resolve()
+        cwd_resolved = cwd.resolve() if cwd is not None else None
+        wt_raw_abs = Path(os.path.abspath(worktree_dir))
+        linked_mount_entries: list[tuple[Path, Path]] = []
+        if isolated:
+            for raw_m in linked_mounts or ():
+                m_rel = _strip_dot_slash(str(raw_m or "").replace("\\", "/")).rstrip("/")
+                if not m_rel:
+                    continue
+                m_parts = [p for p in m_rel.split("/") if p and p != "."]
+                if not m_parts or ".." in m_parts:
+                    continue
+                if len(m_parts) > 1 and _has_link_or_reparse_in_tree(wt_resolved, "/".join(m_parts[:-1])):
+                    continue
+                m_path = wt_resolved.joinpath(*m_parts)
+                try:
+                    st_m = m_path.lstat()
+                except OSError:
+                    continue
+                if self._is_link_or_reparse(st_m):
+                    try:
+                        m_target = m_path.resolve(strict=True)
+                        if m_target.is_dir():
+                            linked_mount_entries.append((m_path, m_target))
+                    except OSError:
+                        continue
+
+        def _is_in_trusted_mount(cand_path: Path) -> bool:
+            if not linked_mount_entries:
+                return False
+            cand_abs_norm = os.path.normcase(os.path.abspath(cand_path))
+            try:
+                cand_res = cand_path.resolve(strict=True)
+            except OSError:
+                return False
+            for m_mount, m_root in linked_mount_entries:
+                m_mount_norm = os.path.normcase(os.path.abspath(m_mount))
+                if not (
+                    cand_abs_norm == m_mount_norm
+                    or cand_abs_norm.startswith(m_mount_norm + os.sep)
+                ):
+                    continue
+                try:
+                    rel_in_m = cand_res.relative_to(m_root)
+                except ValueError:
+                    continue
+                if not _has_link_or_reparse_in_tree(m_root, rel_in_m.as_posix()):
+                    return True
+            return False
+
+        def _is_inside_writable_worktree(cand_path: Path) -> bool:
+            if _is_in_trusted_mount(cand_path):
+                return False
+            cand_abs_norm = os.path.normcase(os.path.abspath(cand_path))
+            for root_base in (wt_resolved, wt_raw_abs):
+                root_norm = os.path.normcase(os.path.abspath(root_base))
+                if cand_abs_norm == root_norm or cand_abs_norm.startswith(root_norm + os.sep):
+                    return True
+            try:
+                cand_path.resolve(strict=False).relative_to(wt_resolved)
+                return True
+            except ValueError:
+                return False
+
         if base_name in ("python", "python.exe", "python3"):
             for venv_py in (
-                worktree_dir / ".venv" / "Scripts" / "python.exe",
-                worktree_dir / "venv" / "Scripts" / "python.exe",
-                worktree_dir / ".venv" / "bin" / "python",
+                wt_resolved / ".venv" / "Scripts" / "python.exe",
+                wt_resolved / "venv" / "Scripts" / "python.exe",
+                wt_resolved / ".venv" / "bin" / "python",
             ):
                 if venv_py.is_file():
+                    if isolated and not _is_in_trusted_mount(venv_py):
+                        continue
                     return [str(venv_py), *cmd[1:]]
             from . import resolve_python_executable
             return [resolve_python_executable(), *cmd[1:]]
         if base_name in ("node", "node.exe"):
             found = shutil.which("node") or r"C:\Program Files\nodejs\node.exe"
-            return [found, *cmd[1:]] if Path(found).is_file() else None
+            if Path(found).is_file() and (not isolated or not _is_inside_writable_worktree(Path(found))):
+                return [found, *cmd[1:]]
+            return None
         resolved: str | None = None
         if base_name in ("tsc", "tsc.cmd", "vite", "vite.cmd", "vitest", "vitest.cmd", "jest", "jest.cmd"):
             stem = base_name[:-4] if base_name.endswith(".cmd") else base_name
             bin_name = f"{stem}.cmd" if os.name == "nt" else stem
-            for root in (cwd, worktree_dir):
+            for root in (cwd_resolved, wt_resolved):
                 if root is None:
                     continue
                 cand = root / "node_modules" / ".bin" / bin_name
                 if cand.is_file():
+                    if isolated and not _is_in_trusted_mount(cand):
+                        continue
                     resolved = str(cand)
                     break
         if not resolved:
-            resolved = shutil.which(exe)
+            found_which = shutil.which(exe)
+            if found_which and (not isolated or not _is_inside_writable_worktree(Path(found_which))):
+                resolved = found_which
         if not resolved:
             return None
         if os.name == "nt" and resolved.lower().endswith((".cmd", ".bat")):
@@ -1325,9 +1554,9 @@ class LocalWorktreeRuntime:
         return [resolved, *cmd[1:]]
 
     def is_isolated_verify_ready(self, commands: list[Any] | tuple[Any, ...] | None = None) -> tuple[bool, str]:
-        from .docker_verify import probe_docker_verify_for_commands
+        from .docker_verify import probe_remote_verify_readiness
 
-        probe = probe_docker_verify_for_commands(commands)
+        probe = probe_remote_verify_readiness(commands)
         return bool(probe.get("ok")), str(probe.get("reason") or "")
 
     def run_verification(
@@ -1344,29 +1573,186 @@ class LocalWorktreeRuntime:
         expected_snapshot_files: dict[str, str] | None = None,
         expected_git_base: str | None = None,
     ) -> VerifyResult:
+        eff_verify_mode = "host"
         if isolated:
-            from .docker_verify import run_isolated_docker_verification
+            from .docker_verify import (
+                REMOTE_VERIFY_MODE_DOCKER,
+                REMOTE_VERIFY_MODE_HOST,
+                configured_remote_verify_mode,
+                probe_remote_verify_readiness,
+                run_isolated_docker_verification,
+            )
             from .mcp_bridge import _is_sensitive_workspace_path
 
-            return run_isolated_docker_verification(
-                handle.worktree_dir,
-                commands,
-                python_paths,
-                timeout_default=timeout_default,
-                cancel_check=cancel_check,
-                on_proc_meta=on_proc_meta,
-                total_timeout=total_timeout,
-                is_sensitive_fn=_is_sensitive_workspace_path,
-                expected_snapshot_files=expected_snapshot_files,
-                expected_git_base=expected_git_base,
-                checkout_pin=getattr(handle, "checkout_pin", None) if expected_git_base else None,
-            )
+            remote_mode = configured_remote_verify_mode()
+            if remote_mode == REMOTE_VERIFY_MODE_DOCKER:
+                return run_isolated_docker_verification(
+                    handle.worktree_dir,
+                    commands,
+                    python_paths,
+                    timeout_default=timeout_default,
+                    cancel_check=cancel_check,
+                    on_proc_meta=on_proc_meta,
+                    total_timeout=total_timeout,
+                    is_sensitive_fn=_is_sensitive_workspace_path,
+                    expected_snapshot_files=expected_snapshot_files,
+                    expected_git_base=expected_git_base,
+                    checkout_pin=getattr(handle, "checkout_pin", None) if expected_git_base else None,
+                )
+            if remote_mode == REMOTE_VERIFY_MODE_HOST:
+                eff_verify_mode = "host"
+            else:
+                if cancel_check and cancel_check():
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=0,
+                        total_count=len(commands),
+                        reason_code="task_cancelled",
+                        verify_mode="auto",
+                    )
+                if not commands:
+                    return VerifyResult(ok=True, passed_count=0, total_count=0, verify_mode="auto")
+                probe_deadline: float | None = (
+                    time.monotonic() + max(0.0, float(total_timeout))
+                    if total_timeout is not None
+                    else None
+                )
+                probe_timeout = 5.0
+                if probe_deadline is not None:
+                    rem_probe = probe_deadline - time.monotonic()
+                    if rem_probe <= 0.0:
+                        return VerifyResult(
+                            ok=False,
+                            passed_count=0,
+                            total_count=len(commands),
+                            reason_code="verify_hook_timeout",
+                            prelaunch_unavailable=True,
+                            failure={
+                                "checkName": "isolated-docker-preflight",
+                                "exitCode": None,
+                                "outputPreview": "verification total timeout budget exceeded",
+                            },
+                            verify_mode="auto",
+                        )
+                    probe_timeout = min(5.0, rem_probe)
+                try:
+                    readiness = probe_remote_verify_readiness(
+                        commands,
+                        timeout=probe_timeout,
+                        deadline=probe_deadline,
+                        timeout_default=timeout_default,
+                        mode=remote_mode,
+                    )
+                except Exception as exc:
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=0,
+                        total_count=len(commands),
+                        reason_code="isolated_verify_unavailable",
+                        failure={
+                            "checkName": "isolated-snapshot-verify",
+                            "exitCode": -1,
+                            "outputPreview": f"preflight failed: {type(exc).__name__}",
+                        },
+                        verify_mode="auto",
+                    )
+                if cancel_check and cancel_check():
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=0,
+                        total_count=len(commands),
+                        reason_code="task_cancelled",
+                        verify_mode="auto",
+                    )
+                if readiness.get("ok") and readiness.get("verifyMode") == REMOTE_VERIFY_MODE_DOCKER:
+                    if expected_git_base and getattr(handle, "checkout_pin", None) is None:
+                        return VerifyResult(
+                            ok=False,
+                            passed_count=0,
+                            total_count=len(commands),
+                            reason_code="isolated_verify_unavailable",
+                            failure={
+                                "checkName": "isolated-snapshot-verify",
+                                "exitCode": -1,
+                                "outputPreview": "缺少派发时的验测基线",
+                            },
+                            verify_mode=REMOTE_VERIFY_MODE_DOCKER,
+                        )
+                    rem_total = (
+                        max(0.0, probe_deadline - time.monotonic())
+                        if probe_deadline is not None
+                        else None
+                    )
+                    preprobed = (
+                        readiness.get("imageProbes")
+                        if isinstance(readiness.get("imageProbes"), dict)
+                        else None
+                    )
+                    return run_isolated_docker_verification(
+                        handle.worktree_dir,
+                        commands,
+                        python_paths,
+                        timeout_default=timeout_default,
+                        cancel_check=cancel_check,
+                        on_proc_meta=on_proc_meta,
+                        total_timeout=rem_total,
+                        is_sensitive_fn=_is_sensitive_workspace_path,
+                        expected_snapshot_files=expected_snapshot_files,
+                        expected_git_base=expected_git_base,
+                        checkout_pin=getattr(handle, "checkout_pin", None) if expected_git_base else None,
+                        preprobed_images=preprobed,
+                    )
+                if not readiness.get("ok"):
+                    if (
+                        probe_deadline is not None
+                        and bool(readiness.get("timedOut"))
+                        and (probe_deadline - time.monotonic()) <= 0.0
+                    ):
+                        return VerifyResult(
+                            ok=False,
+                            passed_count=0,
+                            total_count=len(commands),
+                            reason_code="verify_hook_timeout",
+                            prelaunch_unavailable=True,
+                            failure={
+                                "checkName": "isolated-docker-preflight",
+                                "exitCode": None,
+                                "outputPreview": "verification total timeout budget exceeded during docker preflight",
+                            },
+                            verify_mode="auto",
+                        )
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=0,
+                        total_count=len(commands),
+                        reason_code="isolated_verify_unavailable",
+                        failure={
+                            "checkName": "isolated-docker-preflight",
+                            "exitCode": -1,
+                            "outputPreview": redact_secrets_only(
+                                f"isolated docker verify unavailable: {readiness.get('reason') or readiness.get('dockerReason') or ''}"
+                            )[:1200],
+                        },
+                        verify_mode=REMOTE_VERIFY_MODE_DOCKER,
+                    )
+                eff_verify_mode = "host_fallback"
+                if probe_deadline is not None:
+                    total_timeout = max(0.0, probe_deadline - time.monotonic())
         if cancel_check and cancel_check():
-            return VerifyResult(ok=False, passed_count=0, total_count=len(commands), reason_code="task_cancelled")
+            return VerifyResult(
+                ok=False,
+                passed_count=0,
+                total_count=len(commands),
+                reason_code="task_cancelled",
+                verify_mode=eff_verify_mode,
+            )
         if not commands:
-            return VerifyResult(ok=True, passed_count=0, total_count=0)
+            return VerifyResult(ok=True, passed_count=0, total_count=0, verify_mode=eff_verify_mode)
 
-        env = dict(os.environ)
+        env = _build_verify_env(isolated=isolated)
+        if isolated and os.name == "nt":
+            # Prevent Windows cmd.exe / SearchPath from executing bare binaries planted in worktree CWD.
+            env["NoDefaultCurrentDirectoryInExePath"] = "1"
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -1376,23 +1762,57 @@ class LocalWorktreeRuntime:
         extra_opts = [opt for opt in ("-p no:xonsh", "-p no:cacheprovider") if opt not in existing_opts]
         env["PYTEST_ADDOPTS"] = " ".join([x for x in (existing_opts, *extra_opts) if x]).strip()
 
-        py_entries = [str(handle.worktree_dir)]
+        wt_resolved = handle.worktree_dir.resolve()
+        linked_mount_set = {
+            _strip_dot_slash(str(m).replace("\\", "/")).rstrip("/").casefold()
+            for m in (getattr(handle, "linked_mounts", None) or [])
+            if str(m).strip()
+        }
+        py_entries = [str(wt_resolved)]
         for rel in python_paths or []:
-            p = Path(rel) if Path(rel).is_absolute() else (handle.worktree_dir / rel)
+            raw_pp = str(rel or "").strip()
+            if not raw_pp or "\x00" in raw_pp or "\n" in raw_pp or "\r" in raw_pp or os.pathsep in raw_pp:
+                continue
+            p = Path(raw_pp) if Path(raw_pp).is_absolute() else (wt_resolved / raw_pp)
+            try:
+                p_res = p.resolve(strict=False)
+            except OSError:
+                continue
+            if isolated:
+                try:
+                    p_res.relative_to(wt_resolved)
+                except ValueError:
+                    norm_rel = _strip_dot_slash(raw_pp.replace("\\", "/")).rstrip("/").casefold()
+                    if norm_rel not in linked_mount_set:
+                        continue
+                    rel_parts = [seg for seg in _strip_dot_slash(raw_pp.replace("\\", "/")).rstrip("/").split("/") if seg and seg != "."]
+                    if not rel_parts or ".." in rel_parts:
+                        continue
+                    if len(rel_parts) > 1 and _has_link_or_reparse_in_tree(wt_resolved, "/".join(rel_parts[:-1])):
+                        continue
             if p.exists():
-                py_entries.append(str(p.resolve()))
-        if env.get("PYTHONPATH"):
+                p_str = str(p_res)
+                if os.pathsep in p_str or "\x00" in p_str:
+                    continue
+                if p_str not in py_entries:
+                    py_entries.append(p_str)
+        if not isolated and env.get("PYTHONPATH"):
             py_entries.append(env["PYTHONPATH"])
         env["PYTHONPATH"] = os.pathsep.join(py_entries)
 
-        wt_resolved = handle.worktree_dir.resolve()
         deadline: float | None = None
         if total_timeout is not None:
             deadline = time.monotonic() + max(0.0, float(total_timeout))
         passed = 0
         for idx, raw in enumerate(commands):
             if cancel_check and cancel_check():
-                return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
+                return VerifyResult(
+                    ok=False,
+                    passed_count=passed,
+                    total_count=len(commands),
+                    reason_code="task_cancelled",
+                    verify_mode=eff_verify_mode,
+                )
             try:
                 name, argv, cwd_rel, timeout_s = parse_verify_command(raw, idx=idx, timeout_default=timeout_default)
             except ValueError as exc:
@@ -1400,6 +1820,7 @@ class LocalWorktreeRuntime:
                     ok=False, passed_count=passed, total_count=len(commands),
                     reason_code="verify_hook_config_invalid",
                     failure={"checkName": f"verify-{idx + 1}", "exitCode": -1, "outputPreview": str(exc)},
+                    verify_mode=eff_verify_mode,
                 )
             effective_timeout: float = float(timeout_s)
             if deadline is not None:
@@ -1413,9 +1834,18 @@ class LocalWorktreeRuntime:
                             "exitCode": None,
                             "outputPreview": "verification total timeout budget exceeded",
                         },
+                        verify_mode=eff_verify_mode,
                     )
                 effective_timeout = min(float(timeout_s), remaining_budget)
 
+            norm_cwd_check = _strip_dot_slash(cwd_rel.replace("\\", "/")).rstrip("/")
+            if norm_cwd_check and norm_cwd_check != "." and _has_link_or_reparse_in_tree(wt_resolved, norm_cwd_check):
+                return VerifyResult(
+                    ok=False, passed_count=passed, total_count=len(commands),
+                    reason_code="verify_hook_config_invalid",
+                    failure={"checkName": name, "exitCode": -1, "outputPreview": f"cwd is symlink or reparse point: {cwd_rel}"},
+                    verify_mode=eff_verify_mode,
+                )
             cwd = (wt_resolved / cwd_rel).resolve()
             try:
                 cwd.relative_to(wt_resolved)
@@ -1424,19 +1854,28 @@ class LocalWorktreeRuntime:
                     ok=False, passed_count=passed, total_count=len(commands),
                     reason_code="verify_hook_config_invalid",
                     failure={"checkName": name, "exitCode": -1, "outputPreview": f"cwd outside worktree: {cwd_rel}"},
+                    verify_mode=eff_verify_mode,
                 )
             if not cwd.is_dir():
                 return VerifyResult(
                     ok=False, passed_count=passed, total_count=len(commands),
                     reason_code="verify_hook_config_invalid",
                     failure={"checkName": name, "exitCode": -1, "outputPreview": f"cwd not found: {cwd_rel}"},
+                    verify_mode=eff_verify_mode,
                 )
-            resolved_argv = self._resolve_command(argv, wt_resolved, cwd)
+            resolved_argv = self._resolve_command(
+                argv,
+                wt_resolved,
+                cwd,
+                isolated=isolated,
+                linked_mounts=getattr(handle, "linked_mounts", None) or (),
+            )
             if not resolved_argv:
                 return VerifyResult(
                     ok=False, passed_count=passed, total_count=len(commands),
                     reason_code="verify_hook_config_invalid",
                     failure={"checkName": name, "exitCode": -1, "outputPreview": f"disallowed or missing executable: {argv[0] if argv else ''}"},
+                    verify_mode=eff_verify_mode,
                 )
             run_token = uuid.uuid4().hex
             cmd_env = dict(env)
@@ -1453,15 +1892,41 @@ class LocalWorktreeRuntime:
                             "workspace": str(wt_resolved),
                             "phase": "verify",
                             "checkName": name,
+                            "verifyMode": eff_verify_mode,
                         })
                         v_launch_saved = True
                         break
                     except Exception as exc:
                         last_v_err = exc
-                        if getattr(exc, "code", "") == "dispatch_already_cancelled":
+                        if getattr(exc, "code", "") in (
+                            "dispatch_already_cancelled",
+                            "orphan_process_drain_unverified",
+                        ):
                             break
                         time.sleep(0.05)
                 if not v_launch_saved:
+                    err_code = str(getattr(last_v_err, "code", "") or "")
+                    if err_code == "orphan_process_drain_unverified":
+                        return VerifyResult(
+                            ok=False,
+                            passed_count=passed,
+                            total_count=len(commands),
+                            reason_code="orphan_process_drain_unverified",
+                            failure={
+                                "checkName": name,
+                                "exitCode": -1,
+                                "outputPreview": redact_secrets_only(str(last_v_err))[:1200],
+                            },
+                            verify_mode=eff_verify_mode,
+                        )
+                    if err_code == "dispatch_already_cancelled":
+                        return VerifyResult(
+                            ok=False,
+                            passed_count=passed,
+                            total_count=len(commands),
+                            reason_code="task_cancelled",
+                            verify_mode=eff_verify_mode,
+                        )
                     return VerifyResult(
                         ok=False,
                         passed_count=passed,
@@ -1472,6 +1937,7 @@ class LocalWorktreeRuntime:
                             "exitCode": -1,
                             "outputPreview": f"failed to persist pre-launch verify state: {last_v_err}",
                         },
+                        verify_mode=eff_verify_mode,
                     )
 
             def _verify_progress(info: dict[str, Any]) -> None:
@@ -1488,9 +1954,19 @@ class LocalWorktreeRuntime:
                     "workspace": str(wt_resolved),
                     "phase": "verify",
                     "checkName": name,
+                    "verifyMode": eff_verify_mode,
                 }
                 if info.get("startTicks") is not None:
                     meta_payload["startTicks"] = int(info["startTicks"])
+                elif os.name == "nt":
+                    try:
+                        from .scheduler import _read_windows_start_ticks
+
+                        win_ticks = _read_windows_start_ticks(pid_val)
+                        if win_ticks is not None:
+                            meta_payload["startTicks"] = int(win_ticks)
+                    except Exception:
+                        pass
                 try:
                     on_proc_meta(meta_payload)
                     verify_reported["done"] = True
@@ -1517,6 +1993,7 @@ class LocalWorktreeRuntime:
                             "workspace": str(wt_resolved),
                             "phase": "verify",
                             "checkName": name,
+                            "verifyMode": eff_verify_mode,
                         })
                     except Exception:
                         pass
@@ -1529,6 +2006,7 @@ class LocalWorktreeRuntime:
                         "workspace": str(wt_resolved),
                         "phase": "verify",
                         "checkName": name,
+                        "verifyMode": eff_verify_mode,
                     })
                 except Exception:
                     pass
@@ -1536,22 +2014,58 @@ class LocalWorktreeRuntime:
             # Redact a wider 16 KiB window BEFORE taking the final 1200 chars so boundary-straddling secrets/PEMs are redacted
             preview = redact_secrets_only(combined[-16384:])[-1200:] if combined else ""
             if res.status == "cancelled":
-                return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
+                return VerifyResult(
+                    ok=False,
+                    passed_count=passed,
+                    total_count=len(commands),
+                    reason_code="task_cancelled",
+                    verify_mode=eff_verify_mode,
+                )
+            if cancel_check and cancel_check():
+                if getattr(cancel_check, "_state_unknown", False):
+                    is_final_ok = (
+                        res.status == "exited"
+                        and res.exit_code == 0
+                        and (passed + 1 >= len(commands))
+                    )
+                    is_terminal_fail = (
+                        res.status in ("timeout", "timed_out")
+                        or (res.status == "exited" and res.exit_code != 0)
+                        or res.status not in ("exited", "cancelled")
+                    )
+                    if not (is_final_ok or is_terminal_fail):
+                        return VerifyResult(
+                            ok=False,
+                            passed_count=passed,
+                            total_count=len(commands),
+                            reason_code="task_cancelled",
+                            verify_mode=eff_verify_mode,
+                        )
+                else:
+                    return VerifyResult(
+                        ok=False,
+                        passed_count=passed,
+                        total_count=len(commands),
+                        reason_code="task_cancelled",
+                        verify_mode=eff_verify_mode,
+                    )
             if res.status in ("timeout", "timed_out"):
                 return VerifyResult(
                     ok=False, passed_count=passed, total_count=len(commands),
                     reason_code="verify_hook_timeout",
                     failure={"checkName": name, "exitCode": None, "outputPreview": preview or "verification timed out"},
+                    verify_mode=eff_verify_mode,
                 )
             if res.status != "exited" or res.exit_code != 0:
                 return VerifyResult(
                     ok=False, passed_count=passed, total_count=len(commands),
                     reason_code="verify_hook_failed",
                     failure={"checkName": name, "exitCode": res.exit_code, "outputPreview": preview},
+                    verify_mode=eff_verify_mode,
                 )
             passed += 1
 
-        return VerifyResult(ok=True, passed_count=passed, total_count=len(commands))
+        return VerifyResult(ok=True, passed_count=passed, total_count=len(commands), verify_mode=eff_verify_mode)
 
     def _collect_worktree_changes(self, handle: WorktreeHandle) -> list[str]:
         """List all modified/added/deleted repo-relative paths excluding mounted shared dirs and temp caches."""

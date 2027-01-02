@@ -120,7 +120,7 @@ teamup task accept --task TASK-XXXXXXXX
 
 1. **App de escritorio (Windows / macOS)**: Descarga el instalador en [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) y ábrelo directo. (En modo CLI/fuente en Windows, macOS o Linux solo hace falta **Python 3.11+** y **Git 2.30+**, sin `pip install`.)
 2. **Tus CLI de IA**: Instala e inicia sesión en al menos un CLI oficial local (o añade el tuyo en `~/.teamup/hosts.json`).
-3. **Gemini Web (opcional)**: Requiere imagen Docker de pruebas y túnel HTTPS (p. ej. Tailscale Funnel). Ejecuta `teamup remote-mcp setup --lang en`.
+3. **Gemini Web (opcional)**: Solo necesita un túnel HTTPS (como Tailscale Funnel); **Docker ahora es opcional** (`teamup remote-mcp setup --lang en`). Si Docker está instalado y listo, las comprobaciones de código de `geminiweb` se ejecutan automáticamente en un contenedor Docker sin red; si no está instalado, Team Up pasa automáticamente a ejecutar solo los `verifyCommands` preaprobados de la tarjeta directamente en tu equipo dentro del Git worktree de la tarjeta. Para exigir solo Docker, define `TEAMUP_REMOTE_VERIFY_MODE=docker` (o `host` para omitir la comprobación de Docker; por defecto `auto`).
 
 ### Arrancar Por Consola
 

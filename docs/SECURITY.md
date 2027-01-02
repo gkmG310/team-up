@@ -18,7 +18,14 @@ Team Up 是运行在当前用户会话内的本机多端编排守护进程（`te
 | **强端只读会诊与评审沙箱** | `advisor` 与 `reviewCommittee` 仅在隔离只读临时目录运行；Windows 通过句柄锁定校验 Authenticode 签名与 OS `WindowsApps` 内核路径，POSIX 采用 `O_NOFOLLOW` 句柄 SHA-256 钉扎（fail-closed）；所有输入 diff 与上下文均经敏感密钥/PEM 脱敏。 | `src/teamupd/advisor.py`, `src/teamupd/review_committee.py`, `src/trisession/readable_diff.py` |
 | **配置与自定义适配器护栏** | `~/.teamup/hosts.json` 经无重解析点句柄/FD 读取；`DeclarativeCliAdapter` 严禁 shell 拼接，并自动剥离用户 `extra` 中的受信任保留键（`sha256`、`publisher`、`verified` 等）。 | `src/teamupd/adapters/registry.py`, `src/teamupd/adapters/base.py`, `src/teamupd/adapters/custom.py` |
 
-## 3. 明确不防御的威胁
+## 3. 远程 MCP 执行端（`geminiweb`）信任模型与验测模式
+
+- **Docker 可选与自动回退（默认 `TEAMUP_REMOTE_VERIFY_MODE=auto`）**：当本机已安装且就绪 Linux Docker 引擎时，`geminiweb` 代码卡验测会自动在断网、只读根文件系统、低权限（`65534:65534`）的 Docker 容器中对封存快照执行；当本机未安装或未启动 Docker 时，Team Up 会自动回退到宿主机，在卡片独立 Git worktree 中**仅运行卡片预先批准的 `verifyCommands`**（设置 `TEAMUP_REMOTE_VERIFY_MODE=host` 可跳过 Docker 探测）。
+- **宿主机回退模式的信任边界**：在无 Docker 的宿主机回退模式下，`geminiweb` 与本机内置 CLI（`codex`、`opencode`、`kimicode`、`dsh` 等）处于**同等的宿主机执行信任模型**——即其仅在批准 `paths` 写域内改动的项目代码，会在当前操作系统用户下由预先批准的 `verifyCommands` 直接验测。
+- **公网边界多重护栏不变**：即使处于宿主机回退模式，经由 Tailscale Funnel 暴露的远程 MCP 网关边界仍完整保留 **OAuth 2.0 + PKCE**、**PBKDF2 哈希授权 PIN + 暴力破解锁定（lockout）**、**Google 官方回调地址白名单（redirect allowlist）**、**`paths` 写域白名单**以及**预批准 `verifyCommands` 白名单**（远端永远不能执行任意 shell 命令）。
+- **严格容器隔离选项**：对远程执行端有强制容器隔离要求的用户，可安装 Docker 并设置 `TEAMUP_REMOTE_VERIFY_MODE=docker`（Docker 或镜像不可用时 fail-closed，拒绝回退宿主机）。
+
+## 4. 明确不防御的威胁
 
 - 同一操作系统用户下运行的恶意本地进程（可直接读取用户主目录与 SQLite 账本）。
-- 用户显式在 `verifyCommands` 或自定义 CLI 适配器中配置并授权执行的任意本机命令。
+- 用户显式在 `verifyCommands` 或自定义 CLI 适配器中配置并授权执行的任意本机命令（含无 Docker 回退模式下在宿主机直接运行的 `verifyCommands`）。

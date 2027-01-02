@@ -129,7 +129,7 @@ teamup task accept --task TASK-XXXXXXXX
 
 1. **Desktop app (Windows / macOS)**: Download the native installer from [GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) — ready out of the box. (Running from CLI/source on Windows, macOS, or Linux needs **Python 3.11+** and **Git 2.30+**, zero `pip install`.)
 2. **Coding CLIs**: Install and sign in to at least one official CLI on your machine (or add your own in `~/.teamup/hosts.json`).
-3. **Gemini Web (optional)**: Needs the Docker test image and an HTTPS tunnel (such as Tailscale Funnel). Run `teamup remote-mcp setup --lang en`.
+3. **Gemini Web (optional)**: Only needs an HTTPS tunnel (such as Tailscale Funnel) — **Docker is optional** (`teamup remote-mcp setup --lang en`). When Docker is installed and ready, `geminiweb` code checks automatically run inside an offline Docker container; without Docker, Team Up automatically falls back to running only the card's pre-approved `verifyCommands` directly on your machine inside the card's Git worktree. Want Docker-only isolation? Set `TEAMUP_REMOTE_VERIFY_MODE=docker` (or `host` to skip Docker checks; default is `auto`).
 
 ### Install & Run (CLI / Source)
 
@@ -190,6 +190,7 @@ Pre-1.0 desktop installers are currently unsigned:
 - **Override path**: `TEAMUP_HOST_<ROLE>_EXE` overrides `hosts.json`.
 - **Mute sounds**: Set `TEAMUP_SOUND_NOTIFY=0`.
 - **Disable quota polling**: Set `TEAMUP_QUOTA_PROVIDER=none`.
+- **Gemini Web verification mode**: `TEAMUP_REMOTE_VERIFY_MODE=auto` (default: offline Docker if ready, otherwise host fallback), `docker` (strict Docker-only), or `host` (skip Docker check).
 
 </details>
 

@@ -15,9 +15,12 @@ from trisession.headless_job import JobDrainUnverified, JobLaunchUnstarted
 
 from .docker_verify import (
     REMOTE_ISOLATED_VERIFY_ROLES,
+    REMOTE_VERIFY_MODE_HOST,
     call_isolated_verify_checker,
     commands_have_node_git_requirement,
     commands_need_git_binary,
+    configured_remote_verify_mode,
+    is_docker_verify_strict,
 )
 from .mcp_fs import (
     _WS_SENSITIVE_DIRS,
@@ -25,6 +28,7 @@ from .mcp_fs import (
     _WS_SENSITIVE_PREFIXES,
     _WS_SENSITIVE_SUFFIXES,
     _is_sensitive_workspace_path,
+    _is_write_protected_workspace_path,
     _resolve_jailed_relpath,
 )
 from .runtime import _has_link_or_reparse_in_tree, _path_within_allowed, _strip_dot_slash
@@ -394,6 +398,8 @@ class McpWorkspaceToolsMixin:
             if clean_mode not in ("replace", "write"):
                 raise StoreError("invalid_edit_mode", f"不支持的编辑模式: {clean_mode}", status=400)
             rel, full_path = _resolve_jailed_relpath(root_dir, path, allow_empty=False, require_exists=(clean_mode == "replace"))
+            if _is_write_protected_workspace_path(rel):
+                raise StoreError("sensitive_path_denied", f"禁止写入虚拟环境或依赖目录路径: {rel}", status=403)
             if not _path_within_allowed(rel, allowed_paths):
                 raise StoreError("out_of_scope_path", f"路径超出本卡批准写域: {rel}", status=403)
             def _encode_utf8_strict(text: str, label: str) -> bytes:
@@ -687,9 +693,14 @@ class McpWorkspaceToolsMixin:
                 ) from exc
             except JobLaunchUnstarted as exc:
                 if self._requires_isolated_verify(lease.role, lease.job):
+                    launch_msg = (
+                        f"隔离验证容器未启动，请稍后重试: {exc}"
+                        if is_docker_verify_strict()
+                        else f"验证子进程未启动，请稍后重试: {exc}"
+                    )
                     raise StoreError(
                         "isolated_verify_unavailable",
-                        f"隔离验证容器未启动，请稍后重试: {exc}",
+                        launch_msg,
                         status=503,
                     ) from exc
                 raise
@@ -698,6 +709,8 @@ class McpWorkspaceToolsMixin:
                     self._settle_drain_held(lease, summary=str(exc))
                 raise
             vrc = str(getattr(vres, "reason_code", "") or "")
+            if getattr(vres, "prelaunch_unavailable", False) is True:
+                vrc = "isolated_verify_unavailable"
             drain_held_after = self._query_dispatch_drain_held(lease.dispatch_id)
             if vrc == "orphan_process_drain_unverified" or drain_held_after is True:
                 vf_drain = _sanitize_verify_failure(
@@ -731,6 +744,8 @@ class McpWorkspaceToolsMixin:
                     msg = "Docker 隔离验证槽位正忙，请稍后重试"
                 elif vf_check == "isolated-snapshot-verify":
                     msg = "隔离快照基线校验基础设施暂不可用，请稍后重试"
+                elif getattr(vres, "verify_mode", "") in ("host", "host_fallback"):
+                    msg = "验证运行时暂不可用，请稍后重试"
                 else:
                     msg = "Docker 隔离验证运行时不可用，请稍后重试"
                 raise StoreError("isolated_verify_unavailable", msg, status=503)
@@ -738,6 +753,7 @@ class McpWorkspaceToolsMixin:
             passed_count = int(getattr(vres, "passed_count", 0) or 0)
             total_count = int(getattr(vres, "total_count", len(commands)) or 0)
             reason_code = str(getattr(vres, "reason_code", "") or "")
+            verify_mode = str(getattr(vres, "verify_mode", "") or "")
             vf = None
             checks_out: list[dict[str, Any]] = []
             if not passed:
@@ -752,7 +768,7 @@ class McpWorkspaceToolsMixin:
                 lease.last_heartbeat_at = time.time()
                 lease.last_remote_policy_error = ""
                 lease.phase = "editing" if not passed else "ready"
-            return {
+            verify_payload: dict[str, Any] = {
                 "ok": True,
                 "passed": passed,
                 "skipped": False,
@@ -762,6 +778,9 @@ class McpWorkspaceToolsMixin:
                 "checks": checks_out,
                 "verifyFailure": vf,
             }
+            if verify_mode:
+                verify_payload["verifyMode"] = verify_mode
+            return verify_payload
         except BaseException as exc:
             held_now = self._query_dispatch_drain_held(lease.dispatch_id)
             if held_now is True:
@@ -966,12 +985,13 @@ def preflight_remote_card(
     else:
         cmds_list = []
 
+    remote_mode = configured_remote_verify_mode()
     needs_git = commands_need_git_binary(cmds_list)
     node_needs_git = commands_have_node_git_requirement(cmds_list)
     should_check_verify = bool(cmds_list) or bool(check_verify_when_empty)
     images: list[str] = []
     image_config_error = ""
-    if should_check_verify:
+    if remote_mode != REMOTE_VERIFY_MODE_HOST and should_check_verify:
         try:
             images = required_docker_verify_images(cmds_list)
         except ValueError as exc:
@@ -993,36 +1013,37 @@ def preflight_remote_card(
                 else "docker verify image configuration is invalid"
             )
 
-    if node_needs_git:
-        warnings.append({
-            "code": "node_git_verify_unsupported",
-            "images": images,
-            "message": "Node 验收命令标记了 requiresGit=True，但默认 Node 隔离镜像 (node:22-slim) 不含 git；如需在 Node 验收中使用 git，请配置含 git 的 TEAMUP_DOCKER_NODE_VERIFY_IMAGE 或拆分 git 验收命令",
-        })
+    if remote_mode != REMOTE_VERIFY_MODE_HOST:
+        if node_needs_git:
+            warnings.append({
+                "code": "node_git_verify_unsupported",
+                "images": images,
+                "message": "Node 验收命令标记了 requiresGit=True，但默认 Node 隔离镜像 (node:22-slim) 不含 git；如需在 Node 验收中使用 git，请配置含 git 的 TEAMUP_DOCKER_NODE_VERIFY_IMAGE 或拆分 git 验收命令",
+            })
 
-    if image_config_error:
-        blockers.append({
-            "code": "git_verify_image_unavailable" if needs_git else "isolated_verify_unavailable",
-            "images": images,
-            "message": image_config_error,
-        })
-    elif should_check_verify and verify_checker is not None:
-        chk_ok, chk_reason = call_isolated_verify_checker(
-            verify_checker,
-            cmds_list,
-        )
-        if not chk_ok:
+        if image_config_error:
             blockers.append({
                 "code": "git_verify_image_unavailable" if needs_git else "isolated_verify_unavailable",
                 "images": images,
-                "message": chk_reason or "隔离验证镜像不可用",
+                "message": image_config_error,
             })
-    elif needs_git and not node_needs_git:
-        warnings.append({
-            "code": "requires_git_verify_image",
-            "images": images,
-            "message": "验收命令依赖 git，需确保已准备含 git 的 Python 隔离镜像",
-        })
+        elif should_check_verify and verify_checker is not None:
+            chk_ok, chk_reason = call_isolated_verify_checker(
+                verify_checker,
+                cmds_list,
+            )
+            if not chk_ok:
+                blockers.append({
+                    "code": "git_verify_image_unavailable" if needs_git else "isolated_verify_unavailable",
+                    "images": images,
+                    "message": chk_reason or "隔离验证镜像不可用",
+                })
+        elif needs_git and not node_needs_git:
+            warnings.append({
+                "code": "requires_git_verify_image",
+                "images": images,
+                "message": "验收命令依赖 git，需确保已准备含 git 的 Python 隔离镜像",
+            })
 
     return {
         "ok": not blockers,

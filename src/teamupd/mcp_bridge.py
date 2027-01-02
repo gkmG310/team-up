@@ -34,11 +34,15 @@ from .artifacts import normalize_artifact_type
 from .context_budget import extract_first_line_conclusion
 from .docker_verify import (
     REMOTE_ISOLATED_VERIFY_ROLES,
+    REMOTE_VERIFY_MODE_DOCKER,
+    REMOTE_VERIFY_MODE_HOST,
     call_isolated_verify_checker,
     commands_have_node_git_requirement,
     commands_need_git_binary,
+    configured_remote_verify_mode,
     probe_docker_verify_for_commands,
     probe_docker_verify_runtime,
+    probe_remote_verify_readiness,
     required_docker_verify_images,
 )
 from .mcp_bridge_fs_ops import McpWorkspaceToolsMixin, preflight_remote_card
@@ -1538,52 +1542,57 @@ class McpLeaseManager(McpSubmitMixin, McpWorkspaceToolsMixin):
             # store._tx() so blocking subprocesses never hold TeamUpStore._lock
             # or SQLite BEGIN IMMEDIATE. Stop early on first candidate with
             # nonIsolatedRoles or probed-ok isolated image tuple.
-            list_ready_fn = getattr(self.store, "list_claimable_ready_candidates", None)
-            if callable(list_ready_fn):
-                ready_cands = list_ready_fn(
-                    available_roles={clean},
-                    per_role_concurrency=int(limits["maxTotal"]),
-                    max_concurrency=(
-                        None
-                        if clean in REMOTE_ISOLATED_VERIFY_ROLES
-                        else int(getattr(self.scheduler, "max_concurrency", 12) or 12)
-                    ),
-                    per_project_concurrency=(
-                        int(limits["perProject"]) if clean in REMOTE_ISOLATED_VERIFY_ROLES else None
-                    ),
-                    max_active_projects=(
-                        int(limits["maxProjects"]) if clean in REMOTE_ISOLATED_VERIFY_ROLES else None
-                    ),
-                    exclude_global_cap_roles=(
-                        None if clean in REMOTE_ISOLATED_VERIFY_ROLES else REMOTE_ISOLATED_VERIFY_ROLES
-                    ),
-                )
-            else:
-                ready_cands = []
-            for cand in ready_cands:
-                if cand.get("nonIsolatedRoles"):
-                    break
-                if not cand.get("isolatedRoles"):
-                    continue
-                if normalize_artifact_type(cand.get("artifactType") or "code") != "code":
-                    break
-                cmds = _json_list(cand.get("verifyCommands"), [])
-                try:
-                    img_key = tuple(required_docker_verify_images(cmds))
-                except ValueError:
-                    continue
-                cached_probe = probe_cache.get(img_key)
-                if cached_probe is None:
-                    cached_probe = self._check_isolated_verify_ready(cmds)
-                    probe_cache[img_key] = cached_probe
-                if cached_probe[0]:
-                    break
+            remote_verify_mode = configured_remote_verify_mode()
+            skip_docker_probe = remote_verify_mode == REMOTE_VERIFY_MODE_HOST
+            if not skip_docker_probe:
+                list_ready_fn = getattr(self.store, "list_claimable_ready_candidates", None)
+                if callable(list_ready_fn):
+                    ready_cands = list_ready_fn(
+                        available_roles={clean},
+                        per_role_concurrency=int(limits["maxTotal"]),
+                        max_concurrency=(
+                            None
+                            if clean in REMOTE_ISOLATED_VERIFY_ROLES
+                            else int(getattr(self.scheduler, "max_concurrency", 12) or 12)
+                        ),
+                        per_project_concurrency=(
+                            int(limits["perProject"]) if clean in REMOTE_ISOLATED_VERIFY_ROLES else None
+                        ),
+                        max_active_projects=(
+                            int(limits["maxProjects"]) if clean in REMOTE_ISOLATED_VERIFY_ROLES else None
+                        ),
+                        exclude_global_cap_roles=(
+                            None if clean in REMOTE_ISOLATED_VERIFY_ROLES else REMOTE_ISOLATED_VERIFY_ROLES
+                        ),
+                    )
+                else:
+                    ready_cands = []
+                for cand in ready_cands:
+                    if cand.get("nonIsolatedRoles"):
+                        break
+                    if not cand.get("isolatedRoles"):
+                        continue
+                    if normalize_artifact_type(cand.get("artifactType") or "code") != "code":
+                        break
+                    cmds = _json_list(cand.get("verifyCommands"), [])
+                    try:
+                        img_key = tuple(required_docker_verify_images(cmds))
+                    except ValueError:
+                        continue
+                    cached_probe = probe_cache.get(img_key)
+                    if cached_probe is None:
+                        cached_probe = self._check_isolated_verify_ready(cmds)
+                        probe_cache[img_key] = cached_probe
+                    if cached_probe[0]:
+                        break
 
             def _isolated_verify_filter(run_row: Any, task_row: Any) -> bool:
                 run_atype = normalize_artifact_type(
                     run_row["artifact_type"] if "artifact_type" in run_row.keys() else "code"
                 )
                 if run_atype != "code":
+                    return True
+                if skip_docker_probe:
                     return True
                 cmds = _json_list(task_row["verify_commands_json"], [])
                 try:
@@ -1622,7 +1631,8 @@ class McpLeaseManager(McpSubmitMixin, McpWorkspaceToolsMixin):
             if not job:
                 return {"ok": True, "claimed": False, "card": None}
             if (
-                normalize_artifact_type(job.get("artifactType") or "code") == "code"
+                not skip_docker_probe
+                and normalize_artifact_type(job.get("artifactType") or "code") == "code"
                 and self._requires_isolated_verify(clean, job)
             ):
                 job_cmds = _json_list(job.get("verifyCommands"), [])
@@ -1682,22 +1692,37 @@ class McpLeaseManager(McpSubmitMixin, McpWorkspaceToolsMixin):
                         upstream_commits=job.get("upstreamCommits") or [],
                     )
                     if (job.get("verifyCommands") and self._requires_isolated_verify(clean, job)
-                            and getattr(self.runtime, "name", "") == "local_worktree"):
+                            and getattr(self.runtime, "name", "") == "local_worktree"
+                            and not skip_docker_probe):
                         from .docker_verify import capture_checkout_pin
 
                         try:
                             handle.checkout_pin = capture_checkout_pin(
                                 handle.worktree_dir, handle.effective_base or base_commit,
                             )
-                        except OSError:
-                            self._requeue_undelivered_claim(
-                                McpLease(dispatch_id=dispatch_id, role=clean, card_id=card_id,
-                                         task_ref=task_ref, run_id=str(job.get("runId") or ""),
-                                         handle=handle, worktree_path=str(handle.worktree_dir)),
-                                summary="无法冻结隔离验测基线，未交付代码卡已退回",
-                            )
-                            return {"ok": False, "claimed": False, "code": "isolated_verify_unavailable",
-                                    "error": "无法冻结隔离验测基线"}
+                        except (OSError, ValueError):
+                            job_cmds_pin = _json_list(job.get("verifyCommands"), [])
+                            pin_required = remote_verify_mode == REMOTE_VERIFY_MODE_DOCKER
+                            if not pin_required:
+                                pin_probe = probe_remote_verify_readiness(
+                                    job_cmds_pin,
+                                    mode=remote_verify_mode,
+                                )
+                                pin_required = (
+                                    not pin_probe.get("ok")
+                                    or pin_probe.get("verifyMode") == REMOTE_VERIFY_MODE_DOCKER
+                                )
+                            if pin_required:
+                                self._requeue_undelivered_claim(
+                                    McpLease(dispatch_id=dispatch_id, role=clean, card_id=card_id,
+                                             task_ref=task_ref, run_id=str(job.get("runId") or ""),
+                                             handle=handle, worktree_path=str(handle.worktree_dir)),
+                                    summary="无法冻结隔离验测基线，未交付代码卡已退回",
+                                )
+                                return {"ok": False, "claimed": False, "code": "isolated_verify_unavailable",
+                                        "error": "无法冻结隔离验测基线"}
+                            handle.checkout_pin = None
+                            handle.checkout_pin_deferred_fallback = True
                     ensure = getattr(self.runtime, "ensure_repo_map_file", None)
                     if callable(ensure):
                         try:
@@ -2013,54 +2038,57 @@ class McpLeaseManager(McpSubmitMixin, McpWorkspaceToolsMixin):
                     cards = self._filter_claimable_cards(clean, self._queued_cards(clean), limits)
                     if cards:
                         if auto_claim:
-                            now_probe = time.monotonic()
-                            if wait_probe_cache and (now_probe - wait_probe_cache_ts) >= wait_probe_ttl_sec:
-                                wait_probe_cache.clear()
-                            any_card_ready = False
-                            for cand_card in cards:
-                                if not cand_card.get("isolatedVerifyRequired"):
-                                    any_card_ready = True
-                                    break
-                                raw_cand_cmds = cand_card.get("verifyCommands")
-                                if raw_cand_cmds is None:
-                                    matched_cmds: Any = None
-                                    list_ready_fn = getattr(self.store, "list_claimable_ready_candidates", None)
-                                    if callable(list_ready_fn):
-                                        try:
-                                            auth_cands = list_ready_fn(
-                                                available_roles={clean},
-                                                per_project_concurrency=int(limits["perProject"]),
-                                                max_active_projects=int(limits["maxProjects"]),
-                                            )
-                                        except Exception:
-                                            auth_cands = []
-                                        target_key = (str(cand_card.get("runId") or ""), str(cand_card.get("cardId") or ""))
-                                        for auth_cand in auth_cands or []:
-                                            if (
-                                                isinstance(auth_cand, dict)
-                                                and (str(auth_cand.get("runId") or ""), str(auth_cand.get("cardId") or "")) == target_key
-                                            ):
-                                                matched_cmds = auth_cand.get("verifyCommands")
-                                                break
-                                    if matched_cmds is None:
+                            if configured_remote_verify_mode() == REMOTE_VERIFY_MODE_HOST:
+                                any_card_ready = True
+                            else:
+                                now_probe = time.monotonic()
+                                if wait_probe_cache and (now_probe - wait_probe_cache_ts) >= wait_probe_ttl_sec:
+                                    wait_probe_cache.clear()
+                                any_card_ready = False
+                                for cand_card in cards:
+                                    if not cand_card.get("isolatedVerifyRequired"):
                                         any_card_ready = True
                                         break
-                                    cand_cmds = _json_list(matched_cmds, [])
-                                else:
-                                    cand_cmds = _json_list(raw_cand_cmds, [])
-                                try:
-                                    img_key = tuple(required_docker_verify_images(cand_cmds))
-                                except ValueError:
-                                    continue
-                                cached_probe = wait_probe_cache.get(img_key)
-                                if cached_probe is None:
-                                    if not wait_probe_cache:
-                                        wait_probe_cache_ts = time.monotonic()
-                                    cached_probe = self._check_isolated_verify_ready(cand_cmds)
-                                    wait_probe_cache[img_key] = cached_probe
-                                if cached_probe[0]:
-                                    any_card_ready = True
-                                    break
+                                    raw_cand_cmds = cand_card.get("verifyCommands")
+                                    if raw_cand_cmds is None:
+                                        matched_cmds: Any = None
+                                        list_ready_fn = getattr(self.store, "list_claimable_ready_candidates", None)
+                                        if callable(list_ready_fn):
+                                            try:
+                                                auth_cands = list_ready_fn(
+                                                    available_roles={clean},
+                                                    per_project_concurrency=int(limits["perProject"]),
+                                                    max_active_projects=int(limits["maxProjects"]),
+                                                )
+                                            except Exception:
+                                                auth_cands = []
+                                            target_key = (str(cand_card.get("runId") or ""), str(cand_card.get("cardId") or ""))
+                                            for auth_cand in auth_cands or []:
+                                                if (
+                                                    isinstance(auth_cand, dict)
+                                                    and (str(auth_cand.get("runId") or ""), str(auth_cand.get("cardId") or "")) == target_key
+                                                ):
+                                                    matched_cmds = auth_cand.get("verifyCommands")
+                                                    break
+                                        if matched_cmds is None:
+                                            any_card_ready = True
+                                            break
+                                        cand_cmds = _json_list(matched_cmds, [])
+                                    else:
+                                        cand_cmds = _json_list(raw_cand_cmds, [])
+                                    try:
+                                        img_key = tuple(required_docker_verify_images(cand_cmds))
+                                    except ValueError:
+                                        continue
+                                    cached_probe = wait_probe_cache.get(img_key)
+                                    if cached_probe is None:
+                                        if not wait_probe_cache:
+                                            wait_probe_cache_ts = time.monotonic()
+                                        cached_probe = self._check_isolated_verify_ready(cand_cmds)
+                                        wait_probe_cache[img_key] = cached_probe
+                                    if cached_probe[0]:
+                                        any_card_ready = True
+                                        break
                             if not any_card_ready:
                                 wait_timeout = min(2.0, max(0.0, deadline - time.monotonic()))
                                 if timeout == 0 or wait_timeout <= 0:

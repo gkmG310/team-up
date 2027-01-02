@@ -67,7 +67,7 @@ Team Up 将执行端分为两类：
 - **角色不可变绑定**：Worker 角色由网关或启动参数锁定，工具参数无法覆盖。
 - **路径监禁与 Fail-Closed**：严格禁止 UNC 路径、父目录穿越（`..`）、符号链接/NTFS 重解析点、敏感凭据文件（如 `.env`、`.pem`、`*.db`）及二进制读取。
 - **禁止任意 Shell**：拉取端永远不可执行自由 shell 命令，只能调用 `teamup_run_verify` 运行卡片预置的 `verifyCommands`。
-- **Docker 隔离验证**：对远程拉取端（如 `mcp_remote`）的代码卡片，工作台支持在隔离的 Docker 验证沙箱中执行 `verifyCommands`，防止不受信任改动影响宿主机环境。
+- **Docker 可选验证与自动回退（`TEAMUP_REMOTE_VERIFY_MODE`）**：对远程拉取端（如 `geminiweb` / `mcp_remote`）的代码卡片，**Docker 现为可选项**（默认 `TEAMUP_REMOTE_VERIFY_MODE=auto`）。本机 Docker 已安装且就绪时，自动在断网 Docker 容器沙箱中执行 `verifyCommands`；未安装 Docker 时，自动回退到在卡片独立 Git worktree 内仅运行预先批准的 `verifyCommands`（开箱免装 Docker）。如需严格容器隔离，可设 `TEAMUP_REMOTE_VERIFY_MODE=docker`（设为 `host` 可跳过 Docker 探测直接本机执行）。
 
 ---
 

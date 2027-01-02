@@ -41,8 +41,14 @@ from .context_budget import summarize_handoff_context
 from .diagnostics import DiagnosticsTracker
 from .docker_verify import (
     REMOTE_ISOLATED_VERIFY_ROLES,
+    REMOTE_VERIFY_MODE_AUTO,
+    REMOTE_VERIFY_MODE_DOCKER,
+    REMOTE_VERIFY_MODE_HOST,
     call_isolated_verify_checker,
     capture_checkout_pin,
+    configured_remote_verify_mode,
+    is_docker_verify_strict,
+    probe_remote_verify_readiness,
     required_docker_verify_images,
 )
 from .mcp_bridge import _fingerprint_scoped_worktree, pull_worker_roles
@@ -1848,7 +1854,12 @@ class DispatchScheduler:
         self,
         commands: list[Any] | tuple[Any, ...] | None = None,
     ) -> tuple[bool, str]:
+        if configured_remote_verify_mode() == REMOTE_VERIFY_MODE_HOST:
+            return True, ""
         checker = getattr(self.runtime, "is_isolated_verify_ready", None)
+        if checker is None:
+            probe = probe_remote_verify_readiness(commands)
+            return bool(probe.get("ok")), str(probe.get("reason") or "")
         return call_isolated_verify_checker(checker, commands)
 
     def _is_waiting_for_first_pull_worker(
@@ -1959,48 +1970,52 @@ class DispatchScheduler:
                     return
                 priorities = {role: self._role_priority(role) for role in ready}
             # Pre-probe ONLY claimable ready candidates in queue order outside store._tx() with early stop.
-            list_ready_fn = getattr(self.store, "list_claimable_ready_candidates", None)
-            ready_cands = (
-                list_ready_fn(
-                    available_roles=ready,
-                    per_role_concurrency=self.per_role_concurrency,
-                    max_concurrency=self.max_concurrency,
-                    extra_active_dispatches=extra_active_dispatches,
-                    exclude_global_cap_roles=REMOTE_ISOLATED_VERIFY_ROLES,
-                    skip_card_keys=active_iso_cooldown_keys or None,
+            skip_docker_probe = configured_remote_verify_mode() == REMOTE_VERIFY_MODE_HOST
+            if not skip_docker_probe:
+                list_ready_fn = getattr(self.store, "list_claimable_ready_candidates", None)
+                ready_cands = (
+                    list_ready_fn(
+                        available_roles=ready,
+                        per_role_concurrency=self.per_role_concurrency,
+                        max_concurrency=self.max_concurrency,
+                        extra_active_dispatches=extra_active_dispatches,
+                        exclude_global_cap_roles=REMOTE_ISOLATED_VERIFY_ROLES,
+                        skip_card_keys=active_iso_cooldown_keys or None,
+                    )
+                    if callable(list_ready_fn)
+                    else []
                 )
-                if callable(list_ready_fn)
-                else []
-            )
-            for cand in ready_cands:
-                if cand.get("nonIsolatedRoles"):
-                    break
-                if not cand.get("isolatedRoles"):
-                    continue
-                if normalize_artifact_type(cand.get("artifactType") or "code") != "code":
-                    break
-                cmds = cand.get("verifyCommands") if isinstance(cand.get("verifyCommands"), list) else []
-                try:
-                    img_key = tuple(required_docker_verify_images(cmds))
-                except ValueError:
-                    continue
-                cached_probe = probe_cache.get(img_key)
-                if cached_probe is None:
-                    cached_probe = self._check_isolated_verify_ready(cmds)
-                    probe_cache[img_key] = cached_probe
-                if cached_probe[0]:
-                    with self._lock:
-                        self._iso_requeue_cooldown.pop(
-                            (str(cand.get("runId") or ""), str(cand.get("cardId") or "")),
-                            None,
-                        )
-                    break
+                for cand in ready_cands:
+                    if cand.get("nonIsolatedRoles"):
+                        break
+                    if not cand.get("isolatedRoles"):
+                        continue
+                    if normalize_artifact_type(cand.get("artifactType") or "code") != "code":
+                        break
+                    cmds = cand.get("verifyCommands") if isinstance(cand.get("verifyCommands"), list) else []
+                    try:
+                        img_key = tuple(required_docker_verify_images(cmds))
+                    except ValueError:
+                        continue
+                    cached_probe = probe_cache.get(img_key)
+                    if cached_probe is None:
+                        cached_probe = self._check_isolated_verify_ready(cmds)
+                        probe_cache[img_key] = cached_probe
+                    if cached_probe[0]:
+                        with self._lock:
+                            self._iso_requeue_cooldown.pop(
+                                (str(cand.get("runId") or ""), str(cand.get("cardId") or "")),
+                                None,
+                            )
+                        break
 
             def _isolated_verify_filter(run_row: Any, task_row: Any) -> bool:
                 run_atype = normalize_artifact_type(
                     run_row["artifact_type"] if "artifact_type" in run_row.keys() else "code"
                 )
                 if run_atype != "code":
+                    return True
+                if skip_docker_probe:
                     return True
                 raw_cmds = task_row["verify_commands_json"]
                 try:
@@ -2642,12 +2657,39 @@ class DispatchScheduler:
                         except Exception:
                             pass
                     return
+                rmode_job = configured_remote_verify_mode()
                 bind_isolated = bool(
                     job.get("isolatedVerifyRequired") and job.get("verifyCommands")
                     and getattr(self.runtime, "name", "") == "local_worktree"
                 )
-                if bind_isolated:
-                    handle.checkout_pin = capture_checkout_pin(handle.worktree_dir, handle.effective_base or base_commit)
+                if bind_isolated and rmode_job != REMOTE_VERIFY_MODE_HOST:
+                    from . import docker_verify as _docker_verify_mod
+
+                    try:
+                        handle.checkout_pin = _docker_verify_mod.capture_checkout_pin(
+                            handle.worktree_dir, handle.effective_base or base_commit,
+                        )
+                    except (OSError, ValueError):
+                        pin_required = rmode_job == REMOTE_VERIFY_MODE_DOCKER
+                        if not pin_required:
+                            pin_probe = probe_remote_verify_readiness(
+                                job.get("verifyCommands"),
+                                mode=rmode_job,
+                            )
+                            pin_required = (
+                                not pin_probe.get("ok")
+                                or pin_probe.get("verifyMode") == REMOTE_VERIFY_MODE_DOCKER
+                            )
+                        if pin_required:
+                            self._finish_dispatch(
+                                dispatch_id,
+                                passed=False,
+                                reason_code="isolated_verify_unavailable",
+                                summary="无法冻结隔离验测基线",
+                            )
+                            return
+                        handle.checkout_pin = None
+                        handle.checkout_pin_deferred_fallback = True
                 repo_map_file: Path | None = None
                 repo_map_text = ""
                 if hasattr(self.runtime, "build_repo_map_text"):
@@ -2895,8 +2937,15 @@ class DispatchScheduler:
                             blobs: dict[str, set[str]] = {}
                             modes: dict[str, str] = {}
                             base = handle.effective_base or handle.base_commit
-                            if not base or handle.checkout_pin is None:
+                            rmode_v = configured_remote_verify_mode()
+                            if not base:
                                 return VerifyResult(ok=False, reason_code="isolated_verify_unavailable")
+                            if rmode_v != REMOTE_VERIFY_MODE_HOST and handle.checkout_pin is None:
+                                if not (
+                                    rmode_v == REMOTE_VERIFY_MODE_AUTO
+                                    and getattr(handle, "checkout_pin_deferred_fallback", False)
+                                ):
+                                    return VerifyResult(ok=False, reason_code="isolated_verify_unavailable")
                             try:
                                 _fingerprint_scoped_worktree(
                                     str(handle.worktree_dir), scope.changed_paths, linked_mounts=handle.linked_mounts,
@@ -2905,7 +2954,8 @@ class DispatchScheduler:
                                 )
                             except StoreError:
                                 return VerifyResult(ok=False, reason_code="isolated_verify_unavailable")
-                            v_kwargs.update(expected_git_base=base, expected_snapshot_files=snapshots)
+                            if rmode_v != REMOTE_VERIFY_MODE_HOST:
+                                v_kwargs.update(expected_git_base=base, expected_snapshot_files=snapshots)
                             verified_commit.update(expected_blob_hashes=blobs, expected_modes=modes)
                     nonlocal pre_verify_changed
                     pre_set_snapshot: set[str] | None = None
@@ -2961,9 +3011,11 @@ class DispatchScheduler:
                                 total_count=len(job.get("verifyCommands") or []),
                                 reason_code="isolated_verify_unavailable",
                                 failure={
-                                    "checkName": "isolated-docker-launch",
+                                    "checkName": "isolated-docker-launch" if is_docker_verify_strict() else "verify-launch",
                                     "exitCode": -1,
-                                    "outputPreview": redact_secrets_only(f"isolated docker launch unstarted: {exc}")[:1200],
+                                    "outputPreview": redact_secrets_only(
+                                        f"{'isolated docker' if is_docker_verify_strict() else 'verify'} launch unstarted: {exc}"
+                                    )[:1200],
                                 },
                             )
                         raise
@@ -3751,6 +3803,11 @@ class DispatchScheduler:
                     "diffStats": diff_res.diff_stats,
                     "verifiedCount": last_verify.passed_count if last_verify else 0,
                     "verifyPassedCount": last_verify.passed_count if last_verify else 0,
+                    **(
+                        {"verifyMode": str(getattr(last_verify, "verify_mode", "") or "")}
+                        if last_verify and getattr(last_verify, "verify_mode", "")
+                        else {}
+                    ),
                     "deliverySummary": final_summary,
                     "salvaged": salvaged,
                     **(

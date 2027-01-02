@@ -348,6 +348,10 @@ class ServerTaskRoutesMixin:
                     preflight_blockers.append(ws_b)
                     hard_preflight_blockers.append(dict(ws_b))
             if callable(preflight_fn) and raw_ws_path and (ws_dir_exists or ws_missing_code):
+                remote_verify_mode = _docker_verify_mod.configured_remote_verify_mode()
+                skip_docker_verify_probe = (
+                    remote_verify_mode == _docker_verify_mod.REMOTE_VERIFY_MODE_HOST
+                )
                 shared_verify_checker = getattr(
                     getattr(self.app, "mcp_bridge", None),
                     "_check_isolated_verify_ready",
@@ -361,13 +365,21 @@ class ServerTaskRoutesMixin:
                     )
                 fallback_verify_checker = getattr(
                     _docker_verify_mod,
+                    "probe_remote_verify_readiness",
+                    None,
+                ) or getattr(
+                    _docker_verify_mod,
                     "probe_docker_verify_for_commands",
                     None,
                 )
                 base_verify_checker = (
-                    shared_verify_checker if callable(shared_verify_checker)
-                    else fallback_verify_checker if callable(fallback_verify_checker)
-                    else None
+                    None
+                    if skip_docker_verify_probe
+                    else (
+                        shared_verify_checker if callable(shared_verify_checker)
+                        else fallback_verify_checker if callable(fallback_verify_checker)
+                        else None
+                    )
                 )
                 verify_check_cache: dict[tuple[str, ...], tuple[bool, str]] = {}
 

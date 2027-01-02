@@ -257,13 +257,26 @@ class DockerMultiRuntimeTests(unittest.TestCase):
                 img = image or docker_verify.DEFAULT_DOCKER_VERIFY_IMAGE
                 return {"ok": img == "python:3.12-slim", "reason": "" if img == "python:3.12-slim" else "missing", "image": img}
 
-            with mock.patch.object(docker_verify, "probe_docker_verify_runtime", side_effect=_probe_py_only):
+            # Under strict TEAMUP_REMOTE_VERIFY_MODE=docker, missing node:22-slim skips Node card and claims Python card.
+            with (
+                mock.patch.dict(os.environ, {"TEAMUP_REMOTE_VERIFY_MODE": "docker"}, clear=False),
+                mock.patch.object(docker_verify, "probe_docker_verify_runtime", side_effect=_probe_py_only),
+            ):
                 res = t2.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
             self.assertTrue(res.get("claimed"))
             self.assertEqual(res["card"]["taskRef"], r_py["taskRef"])
             node_row = t2._read_task_row(r_node["runId"], "card-1")
             self.assertEqual(node_row["status"], "queued")
             self.assertEqual(int(node_row["attempt"]), 0)
+
+            # Under default auto mode, missing node:22-slim falls back to host and claims the Node card cleanly!
+            with (
+                mock.patch.dict(os.environ, {"TEAMUP_REMOTE_VERIFY_MODE": "auto"}, clear=False),
+                mock.patch.object(docker_verify, "probe_docker_verify_runtime", side_effect=_probe_py_only),
+            ):
+                res_auto = t2.mgr.wait_for_card(role="geminiweb", timeout_sec=0, auto_claim=True)
+            self.assertTrue(res_auto.get("claimed"))
+            self.assertEqual(res_auto["card"]["taskRef"], r_node["taskRef"])
         finally:
             t2.doCleanups()
 
@@ -308,17 +321,59 @@ class DockerMultiRuntimeTests(unittest.TestCase):
         self.assertEqual(reason_v, "isolated_probe_error: TypeError")
         self.assertEqual(len(var_calls), 1)
 
-        # None checker falls back to probe_docker_verify_for_commands.
-        with mock.patch.object(
-            docker_verify,
-            "probe_docker_verify_for_commands",
-            return_value={"ok": False, "reason": "docker_cli_not_found"},
-        ) as probe_mock:
+        # None / non-callable checker delegates to probe_remote_verify_readiness across all modes.
+        sample_cmd = [{"argv": ["python", "-V"]}]
+        with (
+            mock.patch.dict(os.environ, {"TEAMUP_REMOTE_VERIFY_MODE": "docker"}, clear=False),
+            mock.patch.object(
+                docker_verify,
+                "probe_docker_verify_for_commands",
+                return_value={"ok": False, "reason": "docker_cli_not_found"},
+            ) as probe_mock,
+        ):
             self.assertEqual(
-                docker_verify.call_isolated_verify_checker(None, [{"argv": ["python", "-V"]}]),
+                docker_verify.call_isolated_verify_checker(None, sample_cmd),
                 (False, "docker_cli_not_found"),
             )
             probe_mock.assert_called_once()
+
+        with (
+            mock.patch.dict(os.environ, {"TEAMUP_REMOTE_VERIFY_MODE": "auto"}, clear=False),
+            mock.patch.object(
+                docker_verify,
+                "probe_docker_verify_for_commands",
+                return_value={"ok": False, "reason": "docker_cli_not_found"},
+            ) as probe_auto,
+        ):
+            self.assertEqual(
+                docker_verify.call_isolated_verify_checker(None, sample_cmd),
+                (True, ""),
+            )
+            probe_auto.assert_called_once()
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"TEAMUP_REMOTE_VERIFY_MODE": "auto", "TEAMUP_DOCKER_VERIFY_IMAGE": "bad..img"},
+                clear=False,
+            ),
+        ):
+            ok_bad, reason_bad = docker_verify.call_isolated_verify_checker(None, sample_cmd)
+            self.assertFalse(ok_bad)
+            self.assertIn("invalid TEAMUP_DOCKER_VERIFY_IMAGE", reason_bad)
+
+        with (
+            mock.patch.dict(os.environ, {"TEAMUP_REMOTE_VERIFY_MODE": "host"}, clear=False),
+            mock.patch.object(
+                docker_verify,
+                "probe_docker_verify_for_commands",
+                side_effect=AssertionError("host mode must not probe Docker"),
+            ),
+        ):
+            self.assertEqual(
+                docker_verify.call_isolated_verify_checker(None, sample_cmd),
+                (True, ""),
+            )
 
     def test_r5c_call_isolated_verify_checker_mock_side_effect_signature(self) -> None:
         class _DummyRuntime:
@@ -454,12 +509,16 @@ class DockerMultiRuntimeTests(unittest.TestCase):
 
             t.runtime.is_isolated_verify_ready = LocalWorktreeRuntime().is_isolated_verify_ready
 
-            # Docker down for node:22-slim -> kimiwork wait_for_card times out cleanly without burning attempt.
+            # Under strict TEAMUP_REMOTE_VERIFY_MODE=docker, Docker down for node:22-slim ->
+            # kimiwork wait_for_card times out cleanly without burning attempt.
             def _probe_down(image=None, **kw):
                 img = image or docker_verify.DEFAULT_DOCKER_VERIFY_IMAGE
                 return {"ok": False, "reason": f"docker_image_missing: {img}", "image": img}
 
-            with mock.patch.object(docker_verify, "probe_docker_verify_runtime", side_effect=_probe_down):
+            with (
+                mock.patch.dict(os.environ, {"TEAMUP_REMOTE_VERIFY_MODE": "docker"}, clear=False),
+                mock.patch.object(docker_verify, "probe_docker_verify_runtime", side_effect=_probe_down),
+            ):
                 res_wait = t.mgr.wait_for_card(role="kimiwork", timeout_sec=0, auto_claim=True)
             self.assertFalse(res_wait.get("claimed"))
             self.assertTrue(res_wait.get("timeout"))
@@ -467,7 +526,7 @@ class DockerMultiRuntimeTests(unittest.TestCase):
             self.assertEqual(c2_row["status"], "queued")
             self.assertEqual(int(c2_row["attempt"]), 0)
 
-            # Add a non-isolated kimiwork run -> kimiwork skips inherited card-2 and claims non-isolated card!
+            # Add a non-isolated kimiwork run -> in strict docker mode, kimiwork skips inherited card-2 and claims non-isolated card!
             r_plain = t._create_run(
                 eligible_roles=["kimiwork"],
                 cards=[{
@@ -479,7 +538,10 @@ class DockerMultiRuntimeTests(unittest.TestCase):
                     "eligibleRoles": ["kimiwork"],
                 }],
             )
-            with mock.patch.object(docker_verify, "probe_docker_verify_runtime", side_effect=_probe_down):
+            with (
+                mock.patch.dict(os.environ, {"TEAMUP_REMOTE_VERIFY_MODE": "docker"}, clear=False),
+                mock.patch.object(docker_verify, "probe_docker_verify_runtime", side_effect=_probe_down),
+            ):
                 res_plain = t.mgr.wait_for_card(role="kimiwork", timeout_sec=0, auto_claim=True)
             self.assertTrue(res_plain.get("claimed"))
             self.assertEqual(res_plain["card"]["taskRef"], r_plain["taskRef"])
@@ -1043,6 +1105,388 @@ class DockerMultiRuntimeTests(unittest.TestCase):
             self.assertNotIn("python:3.12-slim", probed_images)
         finally:
             t.doCleanups()
+
+    def test_v094_large_repo_checkout_pin_host_auto_fallback_and_strict_docker(self) -> None:
+        import threading
+        from teamupd.adapters.base import HostCliInfo
+        from teamupd.runtime import _run_git
+        from teamupd.store import StoreError
+        from teamupd.workers import WorkerRunOutcome
+
+        try:
+            from tests.test_v073_mcp_bridge import _Harness
+        except ModuleNotFoundError:
+            from test_v073_mcp_bridge import _Harness
+
+        def _commit(repo: Path, msg: str, *paths: str) -> str:
+            _run_git(repo, "add", *paths)
+            _run_git(repo, "commit", "-m", msg)
+            return _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        def _clean_env(**overrides: str) -> dict[str, str]:
+            env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith("TEAMUP_DOCKER_")
+                and k not in ("TEAMUP_REMOTE_VERIFY_MODE", "TEAMUP_MCP_VERIFY_IMAGE")
+            }
+            env.update(overrides)
+            return env
+
+        fake_docker_ok = {
+            "ok": True,
+            "dockerExe": "docker",
+            "image": "python:3.12-slim",
+            "osType": "linux",
+            "reason": "",
+        }
+        def _verify_cmd(rel_path: str) -> list[dict[str, object]]:
+            return [{
+                "name": "chk",
+                "argv": [
+                    "python",
+                    "-c",
+                    f"import pathlib; assert pathlib.Path({rel_path!r}).read_text(encoding='utf-8').strip() == 'v = 2'",
+                ],
+            }]
+
+        # Part 1: mcp_bridge claim + submit across host, Docker-less auto, auto->Docker switch, and strict docker.
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            for fname in ("big_h.py", "big_a.py", "big_d.py"):
+                (harness.repo / "src" / fname).write_text("v = 1\n", encoding="utf-8")
+            harness.base_commit = _commit(
+                harness.repo, "seed big files", "src/big_h.py", "src/big_a.py", "src/big_d.py",
+            )
+
+            # 1a) host mode: skips capture_checkout_pin completely and succeeds end-to-end.
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/big_h.py"],
+                verify_commands=_verify_cmd("src/big_h.py"),
+            )
+            with (
+                mock.patch.dict(os.environ, _clean_env(TEAMUP_REMOTE_VERIFY_MODE="host"), clear=True),
+                mock.patch.object(
+                    docker_verify,
+                    "capture_checkout_pin",
+                    side_effect=AssertionError("host mode must skip capture_checkout_pin"),
+                ),
+            ):
+                cl_h = harness.app.mcp_leases.claim_next("geminiweb")
+                self.assertTrue(cl_h["claimed"], str(cl_h))
+                did_h = cl_h["card"]["dispatchId"]
+                self.assertIsNone(harness.app.mcp_leases._leases[did_h].handle.checkout_pin)
+                harness.app.mcp_leases.edit_workspace_file(
+                    did_h, role="geminiweb", path="src/big_h.py", mode="write", content="v = 2\n",
+                )
+                sub_h = harness.app.mcp_leases.submit(did_h, role="geminiweb", summary="host ok", passed=True)
+                self.assertTrue(sub_h.get("accepted"), str(sub_h))
+                self.assertEqual(sub_h.get("verifyMode"), "host")
+
+            # 1b) auto mode without Docker: capture_checkout_pin raises ValueError (snapshot_file_limit_exceeded) ->
+            #     claim succeeds with deferred fallback, and submit passes in host_fallback without a pin!
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/big_a.py"],
+                verify_commands=_verify_cmd("src/big_a.py"),
+            )
+            with (
+                mock.patch.dict(os.environ, _clean_env(TEAMUP_REMOTE_VERIFY_MODE="auto"), clear=True),
+                mock.patch.object(docker_verify, "resolve_docker_exe", return_value=None),
+                mock.patch.object(
+                    docker_verify,
+                    "capture_checkout_pin",
+                    side_effect=ValueError("snapshot_file_limit_exceeded (20000)"),
+                ),
+            ):
+                cl_a = harness.app.mcp_leases.claim_next("geminiweb")
+                self.assertTrue(cl_a["claimed"], str(cl_a))
+                did_a = cl_a["card"]["dispatchId"]
+                lease_a = harness.app.mcp_leases._leases[did_a]
+                self.assertIsNone(lease_a.handle.checkout_pin)
+                self.assertTrue(getattr(lease_a.handle, "checkout_pin_deferred_fallback", False))
+                harness.app.mcp_leases.edit_workspace_file(
+                    did_a, role="geminiweb", path="src/big_a.py", mode="write", content="v = 2\n",
+                )
+
+                # If Docker suddenly turns ON before submit while checkout_pin is missing, fail closed (503)!
+                with (
+                    mock.patch.object(docker_verify, "probe_docker_verify_runtime", return_value=fake_docker_ok),
+                    mock.patch.object(docker_verify, "run_isolated_docker_verification") as docker_run_mock,
+                ):
+                    with self.assertRaises(StoreError) as cm_docker_on:
+                        harness.app.mcp_leases.submit(did_a, role="geminiweb", summary="sudden docker", passed=True)
+                    self.assertEqual(cm_docker_on.exception.status, 503)
+                    self.assertEqual(cm_docker_on.exception.code, "isolated_verify_unavailable")
+                    docker_run_mock.assert_not_called()
+
+                # With Docker absent, host_fallback proceeds cleanly and accepts!
+                sub_a = harness.app.mcp_leases.submit(did_a, role="geminiweb", summary="auto fallback ok", passed=True)
+                self.assertTrue(sub_a.get("accepted"), str(sub_a))
+                self.assertEqual(sub_a.get("verifyMode"), "host_fallback")
+
+            # 1c) strict docker mode (and auto when Docker IS ready): capture_checkout_pin ValueError requeues with
+            #     isolated_verify_unavailable (never crashes with worktree_prepare_failed!).
+            run_d = harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/big_d.py"],
+                verify_commands=_verify_cmd("src/big_d.py"),
+            )
+            for mode_name in ("docker", "auto"):
+                with (
+                    mock.patch.dict(os.environ, _clean_env(TEAMUP_REMOTE_VERIFY_MODE=mode_name), clear=True),
+                    mock.patch.object(docker_verify, "probe_docker_verify_runtime", return_value=fake_docker_ok),
+                    mock.patch.object(
+                        docker_verify,
+                        "capture_checkout_pin",
+                        side_effect=ValueError("snapshot_file_limit_exceeded (20000)"),
+                    ),
+                ):
+                    cl_d = harness.app.mcp_leases.claim_next("geminiweb")
+                self.assertFalse(cl_d.get("ok"), f"{mode_name}: {cl_d}")
+                self.assertFalse(cl_d.get("claimed"), f"{mode_name}: {cl_d}")
+                self.assertEqual(cl_d.get("code"), "isolated_verify_unavailable", f"{mode_name}: {cl_d}")
+                detail_d = harness.store.get_run_detail(run_d["taskRef"])
+                self.assertEqual(detail_d["cards"][0]["status"], "queued")
+
+        # Part 2: scheduler downstream inherited-isolated cards on large repos across host, auto fallback, and docker.
+        fake_clis = {"codex": HostCliInfo(role="codex", configured=True, exe="fake", status="ready", version="local")}
+        with _Harness(clis=fake_clis) as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            for fname in ("sched_h.py", "sched_a.py", "sched_d.py"):
+                (harness.repo / "src" / fname).write_text("v = 1\n", encoding="utf-8")
+            harness.base_commit = _commit(
+                harness.repo, "seed sched big files", "src/sched_h.py", "src/sched_a.py", "src/sched_d.py",
+            )
+
+            target_rel = {"path": "src/sched_h.py"}
+
+            def _worker_write(_cli, workspace, **_kw):
+                (Path(workspace) / target_rel["path"]).write_text("v = 2\n", encoding="utf-8")
+                return WorkerRunOutcome(completed=True, exit_code=0, elapsed_sec=0.5, summary="ok", session_id="s1", actual_model="gpt-5")
+
+            harness.app.scheduler._worker_runner = _worker_write
+
+            # 2a) host mode skips capture_checkout_pin and passes with verifyMode="host".
+            target_rel["path"] = "src/sched_h.py"
+            run_sh = harness.create_run(
+                role="codex",
+                artifact_type="code",
+                paths=["src/sched_h.py"],
+                verify_commands=_verify_cmd("src/sched_h.py"),
+            )
+            job_sh = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            job_sh["isolatedVerifyRequired"] = True
+            with (
+                mock.patch.dict(os.environ, _clean_env(TEAMUP_REMOTE_VERIFY_MODE="host"), clear=True),
+                mock.patch.object(
+                    docker_verify,
+                    "capture_checkout_pin",
+                    side_effect=AssertionError("scheduler host mode must skip capture_checkout_pin"),
+                ),
+            ):
+                harness.app.scheduler._execute_job(job_sh, threading.Event())
+            detail_sh = harness.store.get_run_detail(run_sh["taskRef"])
+            self.assertEqual(detail_sh["cards"][0]["status"], "passed")
+            self.assertEqual(detail_sh["cards"][0]["delivery"].get("verifyMode"), "host")
+
+            # 2b) auto mode without Docker catches ValueError and passes with verifyMode="host_fallback".
+            target_rel["path"] = "src/sched_a.py"
+            run_sa = harness.create_run(
+                role="codex",
+                artifact_type="code",
+                paths=["src/sched_a.py"],
+                verify_commands=_verify_cmd("src/sched_a.py"),
+            )
+            job_sa = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            job_sa["isolatedVerifyRequired"] = True
+            with (
+                mock.patch.dict(os.environ, _clean_env(TEAMUP_REMOTE_VERIFY_MODE="auto"), clear=True),
+                mock.patch.object(docker_verify, "resolve_docker_exe", return_value=None),
+                mock.patch.object(
+                    docker_verify,
+                    "capture_checkout_pin",
+                    side_effect=ValueError("snapshot_file_limit_exceeded (20000)"),
+                ),
+            ):
+                harness.app.scheduler._execute_job(job_sa, threading.Event())
+            detail_sa = harness.store.get_run_detail(run_sa["taskRef"])
+            self.assertEqual(detail_sa["cards"][0]["status"], "passed")
+            self.assertEqual(detail_sa["cards"][0]["delivery"].get("verifyMode"), "host_fallback")
+
+            # 2c) strict docker mode catches ValueError and finishes with isolated_verify_unavailable (not worktree_prepare_failed).
+            target_rel["path"] = "src/sched_d.py"
+            run_sd = harness.create_run(
+                role="codex",
+                artifact_type="code",
+                paths=["src/sched_d.py"],
+                verify_commands=_verify_cmd("src/sched_d.py"),
+            )
+            job_sd = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            job_sd["isolatedVerifyRequired"] = True
+            with (
+                mock.patch.dict(os.environ, _clean_env(TEAMUP_REMOTE_VERIFY_MODE="docker"), clear=True),
+                mock.patch.object(docker_verify, "probe_docker_verify_runtime", return_value=fake_docker_ok),
+                mock.patch.object(
+                    docker_verify,
+                    "capture_checkout_pin",
+                    side_effect=ValueError("snapshot_file_limit_exceeded (20000)"),
+                ),
+            ):
+                harness.app.scheduler._execute_job(job_sd, threading.Event())
+            detail_sd = harness.store.get_run_detail(run_sd["taskRef"])
+            self.assertEqual(detail_sd["cards"][0]["runs"][0]["reasonCode"], "isolated_verify_unavailable")
+
+    def test_v094_run_workspace_verify_prelaunch_503_and_job_launch_unstarted_wording(self) -> None:
+        import threading
+        from teamupd.adapters.base import HostCliInfo
+        from teamupd.runtime import VerifyResult, _run_git
+        from teamupd.store import StoreError
+        from teamupd.workers import WorkerRunOutcome
+        from trisession.headless_job import JobLaunchUnstarted
+
+        try:
+            from tests.test_v073_mcp_bridge import _Harness
+        except ModuleNotFoundError:
+            from test_v073_mcp_bridge import _Harness
+
+        def _commit(repo: Path, msg: str, *paths: str) -> str:
+            _run_git(repo, "add", *paths)
+            _run_git(repo, "commit", "-m", msg)
+            return _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        def _clean_env(**overrides: str) -> dict[str, str]:
+            env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith("TEAMUP_DOCKER_")
+                and k not in ("TEAMUP_REMOTE_VERIFY_MODE", "TEAMUP_MCP_VERIFY_IMAGE")
+            }
+            env.update(overrides)
+            return env
+
+        fake_docker_ok = {
+            "ok": True,
+            "dockerExe": "docker",
+            "image": "python:3.12-slim",
+            "osType": "linux",
+            "reason": "",
+        }
+
+        with _Harness() as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "w.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _commit(harness.repo, "seed w.py", "src/w.py")
+            harness.create_run(
+                role="geminiweb",
+                artifact_type="code",
+                paths=["src/w.py"],
+                verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+            )
+            with (
+                mock.patch.dict(os.environ, _clean_env(TEAMUP_REMOTE_VERIFY_MODE="auto"), clear=True),
+                mock.patch.object(docker_verify, "resolve_docker_exe", return_value=None),
+            ):
+                cl = harness.app.mcp_leases.claim_next("geminiweb")
+                self.assertTrue(cl["claimed"])
+                did = cl["card"]["dispatchId"]
+                lease = harness.app.mcp_leases._leases[did]
+                harness.app.mcp_leases.edit_workspace_file(
+                    did, role="geminiweb", path="src/w.py", mode="write", content="x = 2\n",
+                )
+
+                # 1) prelaunch_unavailable=True remaps to HTTP 503 isolated_verify_unavailable (matches submit).
+                prelaunch_res = VerifyResult(
+                    ok=False,
+                    passed_count=0,
+                    total_count=1,
+                    reason_code="verify_hook_timeout",
+                    prelaunch_unavailable=True,
+                    failure={
+                        "checkName": "isolated-docker-preflight",
+                        "exitCode": None,
+                        "outputPreview": "verification total timeout budget exceeded",
+                    },
+                    verify_mode="auto",
+                )
+                with mock.patch.object(harness.app.mcp_leases, "_run_verify", return_value=prelaunch_res):
+                    with self.assertRaises(StoreError) as cm_pre:
+                        harness.app.mcp_leases.run_workspace_verify(did, role="geminiweb")
+                self.assertEqual(cm_pre.exception.status, 503)
+                self.assertEqual(cm_pre.exception.code, "isolated_verify_unavailable")
+                self.assertEqual(lease.phase, "editing")
+                self.assertEqual(lease.submit_attempts, 0)
+
+                # 2) JobLaunchUnstarted in host / auto mode avoids misleading Docker-only container wording.
+                for mode_name in ("host", "auto"):
+                    with (
+                        mock.patch.dict(os.environ, _clean_env(TEAMUP_REMOTE_VERIFY_MODE=mode_name), clear=True),
+                        mock.patch.object(
+                            harness.app.mcp_leases,
+                            "_run_verify",
+                            side_effect=JobLaunchUnstarted("spawn ENOENT"),
+                        ),
+                    ):
+                        with self.assertRaises(StoreError) as cm_host_launch:
+                            harness.app.mcp_leases.run_workspace_verify(did, role="geminiweb")
+                    self.assertEqual(cm_host_launch.exception.status, 503)
+                    self.assertEqual(cm_host_launch.exception.code, "isolated_verify_unavailable")
+                    self.assertNotIn("容器", str(cm_host_launch.exception))
+                    self.assertIn("验证子进程未启动", str(cm_host_launch.exception))
+
+                # 3) Strict docker mode keeps container launch wording.
+                with (
+                    mock.patch.dict(os.environ, _clean_env(TEAMUP_REMOTE_VERIFY_MODE="docker"), clear=True),
+                    mock.patch.object(docker_verify, "probe_docker_verify_runtime", return_value=fake_docker_ok),
+                    mock.patch.object(
+                        harness.app.mcp_leases,
+                        "_run_verify",
+                        side_effect=JobLaunchUnstarted("docker ENOENT"),
+                    ),
+                ):
+                    with self.assertRaises(StoreError) as cm_docker_launch:
+                        harness.app.mcp_leases.run_workspace_verify(did, role="geminiweb")
+                self.assertEqual(cm_docker_launch.exception.status, 503)
+                self.assertEqual(cm_docker_launch.exception.code, "isolated_verify_unavailable")
+                self.assertIn("隔离验证容器未启动", str(cm_docker_launch.exception))
+
+        # 4) Scheduler JobLaunchUnstarted wording avoids Docker-only text in host/auto modes.
+        fake_clis = {"codex": HostCliInfo(role="codex", configured=True, exe="fake", status="ready", version="local")}
+        with _Harness(clis=fake_clis) as harness:
+            (harness.repo / "src").mkdir(exist_ok=True)
+            (harness.repo / "src" / "w2.py").write_text("x = 1\n", encoding="utf-8")
+            harness.base_commit = _commit(harness.repo, "seed w2.py", "src/w2.py")
+            harness.app.scheduler._worker_runner = lambda _cli, workspace, **_kw: (
+                (Path(workspace) / "src" / "w2.py").write_text("x = 2\n", encoding="utf-8"),
+                WorkerRunOutcome(completed=True, exit_code=0, elapsed_sec=0.5, summary="ok", session_id="s2", actual_model="gpt-5"),
+            )[1]
+
+            run_s = harness.create_run(
+                role="codex",
+                artifact_type="code",
+                paths=["src/w2.py"],
+                verify_commands=[{"name": "chk", "argv": ["python", "-c", "print('ok')"]}],
+            )
+            job_s = harness.app.store.claim_next_dispatch(available_roles={"codex"})
+            job_s["isolatedVerifyRequired"] = True
+            with (
+                mock.patch.dict(os.environ, _clean_env(TEAMUP_REMOTE_VERIFY_MODE="host"), clear=True),
+                mock.patch.object(
+                    harness.app.runtime,
+                    "run_verification",
+                    side_effect=JobLaunchUnstarted("host spawn ENOENT"),
+                ),
+            ):
+                harness.app.scheduler._execute_job(job_s, threading.Event())
+            detail_s = harness.store.get_run_detail(run_s["taskRef"])
+            run_row_s = detail_s["cards"][0]["runs"][0]
+            self.assertEqual(run_row_s["reasonCode"], "isolated_verify_unavailable")
+            vf_s = run_row_s.get("verifyFailure") or {}
+            self.assertEqual(vf_s.get("checkName"), "verify-launch")
+            self.assertIn("verify launch unstarted", str(vf_s.get("outputPreview") or ""))
+            self.assertNotIn("docker", str(vf_s.get("outputPreview") or "").lower())
 
 
 if __name__ == "__main__":

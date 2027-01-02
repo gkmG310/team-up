@@ -24,6 +24,7 @@ description: Team Up 远程 MCP（geminiweb）全自动拉单执行协议：0 �
 
 4. **客观门禁验证与原地热自修（仅 `code` 卡片）**
    - **`code` 卡片**修改完成后调用 `teamup_run_verify(dispatch_id)` 执行卡片预设 `verifyCommands`（非 `code` 卡片禁止调用 `teamup_run_verify`，否则会返回 403 `verify_requires_code_worktree`）。
+   - **验测环境（Docker 可选）**：宿主机默认 `TEAMUP_REMOTE_VERIFY_MODE=auto`——本机已安装且就绪 Docker 时，验测自动在断网 Docker 容器内运行；未安装 Docker 时自动回退到在卡片独立 Git worktree 内仅运行预先批准的 `verifyCommands`（开箱免装 Docker）。如需严格容器隔离，宿主机可设 `TEAMUP_REMOTE_VERIFY_MODE=docker`（设 `host` 跳过 Docker 探测）。
    - 若验证失败或提交返回 `retryInPlace: true`，根据 `outOfScopePaths` 或 `verifyFailure` 在同一工作区内原地修复并重新验证提交（最多 3 次提交机会）；若确无法完成，调用 `teamup_release_card(dispatch_id, reason)` 主动释放卡片。
 
 5. **全绿提交与循环清队**

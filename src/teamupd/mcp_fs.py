@@ -15,7 +15,8 @@ from .runtime import _has_link_or_reparse_in_tree, _strip_dot_slash
 from .store import StoreError
 
 
-_WS_SENSITIVE_DIRS = frozenset((".git", ".aws", ".ssh", ".githooks", ".husky"))
+_WS_SENSITIVE_DIRS = frozenset((".git", ".aws", ".ssh", ".githooks", ".husky", ".venv", "venv", "node_modules"))
+_WS_WRITE_PROTECTED_DIRS = frozenset((".venv", "venv", "node_modules"))
 _WS_SENSITIVE_NAMES = frozenset((
     "cli-session.json", "remote-mcp-auth.json", ".env", ".npmrc", ".pypirc", "credentials.json",
 ))
@@ -42,6 +43,13 @@ def _is_sensitive_workspace_path(rel: str) -> bool:
     if base.startswith(_WS_SENSITIVE_PREFIXES):
         return True
     return False
+
+
+def _is_write_protected_workspace_path(rel: str) -> bool:
+    """Block remote writes into virtualenvs and dependency trees (prevents executable hijack)."""
+    clean = _strip_dot_slash(str(rel or "")).replace("\\", "/")
+    parts = [p.rstrip(". ").casefold() for p in clean.split("/") if p and p != "."]
+    return any(p in _WS_WRITE_PROTECTED_DIRS for p in parts)
 
 
 def _resolve_jailed_relpath(
@@ -75,17 +83,17 @@ def _resolve_jailed_relpath(
             raise StoreError("invalid_workspace_path", f"禁止使用含冒号/NTFS ADS 的路径段: {part}", status=403)
         if part.endswith((".", " ")):
             raise StoreError("invalid_workspace_path", f"禁止使用末尾带点或空格的路径段: {part}", status=400)
-        stem = part.split(".", 1)[0]
+        stem = part.split(".", 1)[0].rstrip(" ")
         if _WIN_RESERVED_DEVICE_RE.fullmatch(stem):
             raise StoreError("invalid_workspace_path", f"禁止使用 Windows 保留设备名路径: {part}", status=403)
     rel_clean = "/".join(parts)
     if _is_sensitive_workspace_path(rel_clean):
         raise StoreError("sensitive_path_denied", f"禁止访问敏感文件或目录: {rel_clean}", status=403)
-    if _has_link_or_reparse_in_tree(root_dir, rel_clean):
-        raise StoreError("symlink_path_denied", f"禁止访问符号链接或重解析点路径: {rel_clean}", status=403)
     root_resolved = root_dir.resolve()
-    full_path = root_dir.joinpath(*parts)
-    if full_path.exists() or full_path.is_symlink():
+    if _has_link_or_reparse_in_tree(root_resolved, rel_clean):
+        raise StoreError("symlink_path_denied", f"禁止访问符号链接或重解析点路径: {rel_clean}", status=403)
+    full_path = root_resolved.joinpath(*parts)
+    if os.path.lexists(full_path):
         try:
             st_raw = full_path.lstat()
         except OSError as exc:
@@ -98,21 +106,50 @@ def _resolve_jailed_relpath(
             raise StoreError("invalid_workspace_path", f"无法解析路径: {rel_clean}", status=400) from exc
         if not full_resolved.is_relative_to(root_resolved):
             raise StoreError("path_outside_workspace", f"路径超出工作区范围: {rel_clean}", status=403)
-        return rel_clean, full_path
-    if require_exists:
-        raise StoreError("file_not_found", f"未找到文件: {rel_clean}", status=404)
-    # Check deepest existing ancestor stays within root_resolved.
+        canon_rel = full_resolved.relative_to(root_resolved).as_posix()
+        if canon_rel in ("", "."):
+            if allow_empty:
+                return "", root_resolved
+            raise StoreError("invalid_workspace_path", "文件路径不能为空", status=400)
+        if _is_sensitive_workspace_path(canon_rel):
+            raise StoreError("sensitive_path_denied", f"禁止访问敏感文件或目录: {canon_rel}", status=403)
+        if canon_rel != rel_clean and _has_link_or_reparse_in_tree(root_resolved, canon_rel):
+            raise StoreError("symlink_path_denied", f"禁止访问符号链接或重解析点路径: {canon_rel}", status=403)
+        return canon_rel, root_dir.joinpath(*canon_rel.split("/"))
+    # Check deepest existing ancestor stays within root_resolved and canonicalize 8.3/alias prefixes.
     probe = full_path.parent
-    while not probe.exists():
+    while not os.path.lexists(probe):
         if probe == probe.parent:
             break
         probe = probe.parent
+    if probe != root_resolved:
+        try:
+            st_probe = probe.lstat()
+        except OSError as exc:
+            raise StoreError("invalid_workspace_path", f"无法读取父目录元数据: {rel_clean}", status=400) from exc
+        if stat.S_ISLNK(st_probe.st_mode) or bool(getattr(st_probe, "st_file_attributes", 0) & 0x400):
+            raise StoreError("symlink_path_denied", f"禁止访问符号链接或重解析点路径: {rel_clean}", status=403)
     try:
-        if not probe.resolve(strict=True).is_relative_to(root_resolved):
-            raise StoreError("path_outside_workspace", f"路径超出工作区范围: {rel_clean}", status=403)
+        probe_resolved = probe.resolve(strict=True)
     except OSError as exc:
         raise StoreError("invalid_workspace_path", f"无法解析父目录: {rel_clean}", status=400) from exc
-    return rel_clean, full_path
+    if not probe_resolved.is_relative_to(root_resolved):
+        raise StoreError("path_outside_workspace", f"路径超出工作区范围: {rel_clean}", status=403)
+    probe_rel_parts = tuple(p for p in probe_resolved.relative_to(root_resolved).parts if p and p != ".")
+    if probe_rel_parts:
+        probe_rel = "/".join(probe_rel_parts)
+        if _is_sensitive_workspace_path(probe_rel):
+            raise StoreError("sensitive_path_denied", f"禁止访问敏感文件或目录: {probe_rel}", status=403)
+    tail_parts = full_path.relative_to(probe).parts
+    canon_parts = (*probe_rel_parts, *tail_parts)
+    canon_rel = "/".join(canon_parts)
+    if _is_sensitive_workspace_path(canon_rel):
+        raise StoreError("sensitive_path_denied", f"禁止访问敏感文件或目录: {canon_rel}", status=403)
+    if canon_rel != rel_clean and _has_link_or_reparse_in_tree(root_resolved, canon_rel):
+        raise StoreError("symlink_path_denied", f"禁止访问符号链接或重解析点路径: {canon_rel}", status=403)
+    if require_exists:
+        raise StoreError("file_not_found", f"未找到文件: {canon_rel}", status=404)
+    return canon_rel, root_dir.joinpath(*canon_parts)
 
 
 def _is_link_or_reparse_stat(st: os.stat_result) -> bool:

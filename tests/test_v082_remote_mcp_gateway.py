@@ -848,47 +848,46 @@ class RemoteMcpR1RegressionTests(unittest.TestCase):
         from teamupd.store import StoreError
 
         probe = probe_docker_verify_runtime()
-        self.assertTrue(probe["ok"], f"Docker sandbox image must be ready: {probe}")
-
-        with tempfile.TemporaryDirectory() as outer_td:
-            outer = Path(outer_td)
-            canary_file = outer / "host-canary.txt"
-            canary_file.write_text("DO_NOT_LEAK_CANARY", encoding="utf-8")
-            wt = outer / "wt"
-            wt.mkdir()
-            (wt / ".git").mkdir()
-            (wt / ".git" / "config").write_text("[core]\n", encoding="utf-8")
-            (wt / ".env").write_text("API_KEY=do-not-mount\n", encoding="utf-8")
-            (wt / "test_iso.py").write_text(
-                "import os, socket, unittest\n"
-                "class IsoCheck(unittest.TestCase):\n"
-                "    def test_sandbox_boundaries(self):\n"
-                "        self.assertEqual(os.getuid(), 65534)\n"
-                "        self.assertNotIn('TEAMUP_HOST_CANARY_SENTINEL', os.environ)\n"
-                f"        self.assertFalse(os.path.exists({canary_file.as_posix()!r}))\n"
-                "        self.assertFalse(os.path.exists('/workspace/.git'))\n"
-                "        self.assertFalse(os.path.exists('/workspace/.env'))\n"
-                "        with self.assertRaises(OSError):\n"
-                "            open('/workspace/escape.txt', 'w').write('x')\n"
-                "        with self.assertRaises(OSError):\n"
-                "            open('/root_escape.txt', 'w').write('x')\n"
-                "        with self.assertRaises(OSError):\n"
-                "            socket.create_connection(('1.1.1.1', 443), timeout=2)\n"
-                "        with open('/tmp/ok.txt', 'w') as f:\n"
-                "            f.write('ok')\n"
-                "if __name__ == '__main__':\n"
-                "    unittest.main()\n",
-                encoding="utf-8",
-            )
-            with mock.patch.dict(os.environ, {"TEAMUP_HOST_CANARY_SENTINEL": "HOST_SECRET_999"}):
-                vres = run_isolated_docker_verification(
-                    wt,
-                    [{"name": "iso_unittest", "argv": ["python", "-m", "unittest", "test_iso.py"]}],
-                    [],
-                    is_sensitive_fn=mcp_bridge._is_sensitive_workspace_path,
+        if probe["ok"]:
+            with tempfile.TemporaryDirectory() as outer_td:
+                outer = Path(outer_td)
+                canary_file = outer / "host-canary.txt"
+                canary_file.write_text("DO_NOT_LEAK_CANARY", encoding="utf-8")
+                wt = outer / "wt"
+                wt.mkdir()
+                (wt / ".git").mkdir()
+                (wt / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+                (wt / ".env").write_text("API_KEY=do-not-mount\n", encoding="utf-8")
+                (wt / "test_iso.py").write_text(
+                    "import os, socket, unittest\n"
+                    "class IsoCheck(unittest.TestCase):\n"
+                    "    def test_sandbox_boundaries(self):\n"
+                    "        self.assertEqual(os.getuid(), 65534)\n"
+                    "        self.assertNotIn('TEAMUP_HOST_CANARY_SENTINEL', os.environ)\n"
+                    f"        self.assertFalse(os.path.exists({canary_file.as_posix()!r}))\n"
+                    "        self.assertFalse(os.path.exists('/workspace/.git'))\n"
+                    "        self.assertFalse(os.path.exists('/workspace/.env'))\n"
+                    "        with self.assertRaises(OSError):\n"
+                    "            open('/workspace/escape.txt', 'w').write('x')\n"
+                    "        with self.assertRaises(OSError):\n"
+                    "            open('/root_escape.txt', 'w').write('x')\n"
+                    "        with self.assertRaises(OSError):\n"
+                    "            socket.create_connection(('1.1.1.1', 443), timeout=2)\n"
+                    "        with open('/tmp/ok.txt', 'w') as f:\n"
+                    "            f.write('ok')\n"
+                    "if __name__ == '__main__':\n"
+                    "    unittest.main()\n",
+                    encoding="utf-8",
                 )
-            self.assertTrue(vres.ok, f"Isolated verify failed: {vres}")
-            self.assertEqual(vres.passed_count, 1)
+                with mock.patch.dict(os.environ, {"TEAMUP_HOST_CANARY_SENTINEL": "HOST_SECRET_999"}):
+                    vres = run_isolated_docker_verification(
+                        wt,
+                        [{"name": "iso_unittest", "argv": ["python", "-m", "unittest", "test_iso.py"]}],
+                        [],
+                        is_sensitive_fn=mcp_bridge._is_sensitive_workspace_path,
+                    )
+                self.assertTrue(vres.ok, f"Isolated verify failed: {vres}")
+                self.assertEqual(vres.passed_count, 1)
 
         # Fail-closed check when Docker unavailable: code card refused, consult card still allowed!
         with _Harness() as harness:
@@ -1584,9 +1583,28 @@ class RemoteMcpR2CodexRegressionTests(unittest.TestCase):
             (wt / ".githooks").mkdir()
             (wt / ".githooks" / "post-commit").write_text("#!/bin/sh\n", encoding="utf-8")
 
+            from trisession.headless_job import HeadlessProcessResult
+
             cmd = [{"name": "disc", "argv": ["python", "-m", "unittest", "discover", "-s", "."]}]
+            fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
             # Normal run discovers both root (pass) and checks/ (fail) -> verify_hook_failed.
-            vres_norm = docker_verify.run_isolated_docker_verification(wt, cmd, [])
+            if docker_verify.probe_docker_verify_runtime()["ok"]:
+                vres_norm = docker_verify.run_isolated_docker_verification(wt, cmd, [])
+            else:
+                def _fake_run(argv, cwd, **_kw):
+                    del argv
+                    self.assertTrue((Path(cwd) / "checks" / "test_fail.py").is_file())
+                    self.assertFalse((Path(cwd) / ".git").exists())
+                    self.assertFalse((Path(cwd) / ".env").exists())
+                    self.assertFalse((Path(cwd) / ".githooks").exists())
+                    return HeadlessProcessResult("exited", 1, b"", b"FAIL: test_bad")
+
+                with (
+                    mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                    mock.patch("teamupd.docker_verify.run_headless_process", side_effect=_fake_run),
+                    mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
+                ):
+                    vres_norm = docker_verify.run_isolated_docker_verification(wt, cmd, [])
             self.assertFalse(vres_norm.ok)
             self.assertEqual(vres_norm.reason_code, "verify_hook_failed")
 
@@ -1598,7 +1616,10 @@ class RemoteMcpR2CodexRegressionTests(unittest.TestCase):
                     raise PermissionError("simulated access denied on checks")
                 return real_scandir(path)
 
-            with mock.patch("teamupd.docker_verify.os.scandir", side_effect=fail_checks_scandir):
+            with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
+                mock.patch("teamupd.docker_verify.os.scandir", side_effect=fail_checks_scandir),
+            ):
                 vres_err = docker_verify.run_isolated_docker_verification(wt, cmd, [])
             self.assertFalse(vres_err.ok)
             self.assertEqual(vres_err.reason_code, "isolated_verify_unavailable")
@@ -1767,8 +1788,10 @@ class RemoteMcpR2CodexRegressionTests(unittest.TestCase):
             self.assertEqual(lease.submit_attempts, 1)
 
             # 2) Real pre-start infra failure (exit 125, empty cidfile, cleanup confirmed) -> 503 isolated_verify_unavailable, attempts NOT incremented!
+            fake_probe = {"ok": True, "dockerExe": "docker", "image": "python:3.12-slim", "osType": "linux", "reason": ""}
             infra_res = HeadlessProcessResult("exited", 125, b"", b"docker: Cannot connect to the Docker daemon.")
             with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
                 mock.patch("teamupd.docker_verify.run_headless_process", return_value=infra_res),
                 mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
             ):
@@ -1780,6 +1803,7 @@ class RemoteMcpR2CodexRegressionTests(unittest.TestCase):
 
             # Also verify manual run_workspace_verify returns 503 isolated_verify_unavailable on the same infra failure.
             with (
+                mock.patch("teamupd.docker_verify.probe_docker_verify_runtime", return_value=fake_probe),
                 mock.patch("teamupd.docker_verify.run_headless_process", return_value=infra_res),
                 mock.patch("teamupd.docker_verify._force_remove_container", return_value=True),
             ):

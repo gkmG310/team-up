@@ -1456,6 +1456,26 @@ class RemoteMcpDispatcher:
 
 
 def _render_consent_html(*, csrf_token: str, role: str, client_id: str, redirect_uri: str = "", error_msg: str = "") -> bytes:
+    from .docker_verify import (
+        REMOTE_VERIFY_MODE_DOCKER,
+        REMOTE_VERIFY_MODE_HOST,
+        configured_remote_verify_mode,
+    )
+
+    verify_mode = configured_remote_verify_mode()
+    if verify_mode == REMOTE_VERIFY_MODE_DOCKER:
+        verify_scope_note = "仅允许操作已领卡片工作区，并严格在隔离 Docker 容器中运行预设验证命令"
+    elif verify_mode == REMOTE_VERIFY_MODE_HOST:
+        verify_scope_note = (
+            "仅允许操作已领卡片工作区；直接在本机工作树执行"
+            "（无容器沙箱，在当前系统用户下仅运行卡片预批验收命令）"
+        )
+    else:
+        verify_scope_note = (
+            "仅允许操作已领卡片工作区；预设验证命令在 Docker 可用时运行于隔离容器，"
+            "Docker 未就绪时自动回退到本机工作树执行"
+            "（无容器沙箱，在当前系统用户下仅运行卡片预批验收命令）"
+        )
     err_block = f'<p class="err">{html.escape(error_msg)}</p>' if error_msg else ""
     redir_block = (
         f'<p>授权完成后将跳转至：<code>{html.escape(redirect_uri)}</code></p>'
@@ -1481,7 +1501,7 @@ button{{width:100%;padding:10px 14px;border:0;border-radius:10px;background:#256
 <body>
 <div class="card">
 <h1>授权远程 MCP 接入</h1>
-<p>客户端 <code>{html.escape(client_id)}</code> 请求以角色 <code>{html.escape(role)}</code> 接入 Team Up 远程 MCP 网关（仅允许操作已领卡片工作区，并在隔离 Docker 容器中运行预设验证）。</p>
+<p>客户端 <code>{html.escape(client_id)}</code> 请求以角色 <code>{html.escape(role)}</code> 接入 Team Up 远程 MCP 网关（{verify_scope_note}）。</p>
 {redir_block}
 {err_block}
 <form method="post" action="/oauth/authorize">

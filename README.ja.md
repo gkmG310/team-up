@@ -120,7 +120,7 @@ teamup task accept --task TASK-XXXXXXXX
 
 1. **デスクトップ版（Windows / macOS）**：[GitHub Releases](https://github.com/gkmG310/team-up/releases/latest) から入れてすぐ使えます。（Linux を含む CLI / ソース起動は **Python 3.11+** と **Git 2.30+** のみ、`pip install` 不要。）
 2. **AI CLI**：手元に公式 CLI を 1 つ以上インストールしてログイン（または `~/.teamup/hosts.json` に追加）。
-3. **Gemini Web（任意）**：Docker 検証イメージと HTTPS トンネル（Tailscale Funnel など）を用意し、`teamup remote-mcp setup --lang en` を実行。
+3. **Gemini Web（任意）**：必要なのは HTTPS トンネル（Tailscale Funnel など）だけで、**Docker は任意**です（`teamup remote-mcp setup --lang en` を実行）。Docker が利用可能なら `geminiweb` のコード検証はオフラインの Docker コンテナで自動実行され、Docker がない場合はカードの Git worktree 内で事前承認済みの `verifyCommands` だけをローカル直接実行に自動切り替えします。Docker 専用隔離を強制したい場合は `TEAMUP_REMOTE_VERIFY_MODE=docker`（Docker チェックを省く場合は `host`、既定は `auto`）を設定してください。
 
 ### コマンドで起動
 

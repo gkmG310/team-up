@@ -81,7 +81,12 @@ def _green_gateway(port: int = 8767) -> dict[str, object]:
 def _no_verify_image_env() -> mock._patch_dict:
     return mock.patch.dict(
         os.environ,
-        {"TEAMUP_MCP_VERIFY_IMAGE": "", "TEAMUP_DOCKER_VERIFY_IMAGE": ""},
+        {
+            "TEAMUP_MCP_VERIFY_IMAGE": "",
+            "TEAMUP_DOCKER_VERIFY_IMAGE": "",
+            "TEAMUP_DOCKER_PYTHON_GIT_VERIFY_IMAGE": "",
+            "TEAMUP_REMOTE_VERIFY_MODE": "",
+        },
         clear=False,
     )
 
@@ -337,9 +342,44 @@ class TestV086RemoteMcpSetupWizard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)
             _green_config(data_dir)
+            # 1) Default auto mode: Docker is optional (ready=True, optional=True, no blocking docker nextCommands).
             with mock.patch.dict(
                 os.environ,
-                {"TEAMUP_MCP_VERIFY_IMAGE": "teamup/custom-verify:3.12"},
+                {
+                    "TEAMUP_DOCKER_VERIFY_IMAGE": "teamup/custom-verify:3.12",
+                    "TEAMUP_MCP_VERIFY_IMAGE": "ignored/legacy:9",
+                    "TEAMUP_REMOTE_VERIFY_MODE": "",
+                },
+                clear=False,
+            ):
+                missing_image_auto = setup.run_setup_wizard(
+                    data_dir=data_dir,
+                    probe_tailscale=_green_tailscale,
+                    probe_docker=lambda: {
+                        "installed": True,
+                        "daemonReady": True,
+                        "imageReady": False,
+                    },
+                    probe_gateway=_green_gateway,
+                )
+            docker_auto = missing_image_auto["checks"]["docker"]
+            self.assertIs(missing_image_auto["ready"], True)
+            self.assertIs(docker_auto["ok"], False)
+            self.assertIs(docker_auto["optional"], True)
+            self.assertEqual(docker_auto["effectiveVerifyMode"], "host_fallback")
+            self.assertEqual(docker_auto["reason"], "image_missing")
+            self.assertEqual(docker_auto["image"], "teamup/custom-verify:3.12")
+            self.assertEqual(docker_auto["pullCommand"], "docker pull teamup/custom-verify:3.12")
+            self.assertEqual(missing_image_auto["nextCommands"], [])
+
+            # 2) Strict TEAMUP_REMOTE_VERIFY_MODE=docker: missing image/Docker marks ready=False and emits commands.
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "TEAMUP_DOCKER_VERIFY_IMAGE": "teamup/custom-verify:3.12",
+                    "TEAMUP_MCP_VERIFY_IMAGE": "ignored/legacy:9",
+                    "TEAMUP_REMOTE_VERIFY_MODE": "docker",
+                },
                 clear=False,
             ):
                 missing_image = setup.run_setup_wizard(
@@ -353,13 +393,15 @@ class TestV086RemoteMcpSetupWizard(unittest.TestCase):
                     probe_gateway=_green_gateway,
                 )
             docker = missing_image["checks"]["docker"]
+            self.assertIs(missing_image["ready"], False)
             self.assertIs(docker["ok"], False)
+            self.assertIs(docker["optional"], False)
             self.assertEqual(docker["reason"], "image_missing")
             self.assertEqual(docker["image"], "teamup/custom-verify:3.12")
             self.assertEqual(docker["pullCommand"], "docker pull teamup/custom-verify:3.12")
             self.assertEqual(missing_image["nextCommands"], ["docker pull teamup/custom-verify:3.12"])
 
-            with _no_verify_image_env():
+            with _no_verify_image_env(), mock.patch.dict(os.environ, {"TEAMUP_REMOTE_VERIFY_MODE": "docker"}, clear=False):
                 no_docker = setup.run_setup_wizard(
                     data_dir=data_dir,
                     probe_tailscale=_green_tailscale,
@@ -367,6 +409,7 @@ class TestV086RemoteMcpSetupWizard(unittest.TestCase):
                     probe_gateway=_green_gateway,
                 )
             docker = no_docker["checks"]["docker"]
+            self.assertIs(no_docker["ready"], False)
             self.assertIs(docker["ok"], False)
             self.assertIs(docker["installed"], False)
             self.assertEqual(docker["reason"], "not_installed")
@@ -376,11 +419,193 @@ class TestV086RemoteMcpSetupWizard(unittest.TestCase):
                 [docker["installCommand"], "docker pull python:3.12-slim"],
             )
 
-    def test_invalid_verify_image_env_falls_back_to_default(self) -> None:
-        with mock.patch.dict(os.environ, {"TEAMUP_MCP_VERIFY_IMAGE": "bad image;rm -rf"}, clear=False):
-            self.assertEqual(setup._configured_verify_image(), "python:3.12-slim")
-        with mock.patch.dict(os.environ, {"TEAMUP_MCP_VERIFY_IMAGE": "custom/image:1"}, clear=False):
+    def test_invalid_verify_image_env_rejected_and_unused_mcp_env_ignored(self) -> None:
+        for bad in ("bad image;rm -rf", "bad..img", "MyOrg/Python:3.12", "   "):
+            with mock.patch.dict(os.environ, {"TEAMUP_DOCKER_VERIFY_IMAGE": bad}, clear=False):
+                with self.assertRaises(ValueError):
+                    setup._configured_verify_image()
+        with mock.patch.dict(os.environ, {"TEAMUP_DOCKER_VERIFY_IMAGE": "custom/image:1"}, clear=False):
             self.assertEqual(setup._configured_verify_image(), "custom/image:1")
+        with mock.patch.dict(
+            os.environ,
+            {"TEAMUP_DOCKER_VERIFY_IMAGE": "", "TEAMUP_MCP_VERIFY_IMAGE": "legacy/image:2"},
+            clear=False,
+        ):
+            self.assertEqual(setup._configured_verify_image(), "python:3.12-slim")
+
+    def test_invalid_verify_image_blocks_ready_under_strict_docker_and_auto(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            _green_config(data_dir)
+            for mode in ("docker", "auto"):
+                for bad in ("bad..img", "MyOrg/Python:3.12", "bad;rm -rf /"):
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            "TEAMUP_REMOTE_VERIFY_MODE": mode,
+                            "TEAMUP_DOCKER_VERIFY_IMAGE": bad,
+                            "TEAMUP_MCP_VERIFY_IMAGE": "",
+                        },
+                        clear=False,
+                    ):
+                        res = setup.run_setup_wizard(
+                            data_dir=data_dir,
+                            probe_tailscale=_green_tailscale,
+                            probe_docker=_green_docker,
+                            probe_gateway=_green_gateway,
+                        )
+                    self.assertIs(res["ready"], False, (mode, bad))
+                    self.assertIs(res["ok"], False, (mode, bad))
+                    docker = res["checks"]["docker"]
+                    self.assertIs(docker["ok"], False, (mode, bad))
+                    self.assertEqual(docker["reason"], "invalid_image", (mode, bad))
+                    self.assertEqual(docker["image"], "", (mode, bad))
+                    self.assertEqual(docker["pullCommand"], "", (mode, bad))
+                    self.assertEqual(docker["effectiveVerifyMode"], "docker_unavailable", (mode, bad))
+                    self.assertEqual(res["nextCommands"], [], (mode, bad))
+                    zh_text = setup._render_human(res, "zh")
+                    en_text = setup._render_human(res, "en")
+                    self.assertIn("[MISS] Docker", zh_text)
+                    self.assertIn("[MISS] Docker", en_text)
+                    self.assertNotIn(bad, zh_text)
+                    self.assertNotIn(bad, en_text)
+
+            # In host mode, Docker is skipped completely even if TEAMUP_DOCKER_VERIFY_IMAGE is invalid.
+            with mock.patch.dict(
+                os.environ,
+                {"TEAMUP_REMOTE_VERIFY_MODE": "host", "TEAMUP_DOCKER_VERIFY_IMAGE": "bad..img"},
+                clear=False,
+            ):
+                host_res = setup.run_setup_wizard(
+                    data_dir=data_dir,
+                    probe_tailscale=_green_tailscale,
+                    probe_gateway=_green_gateway,
+                )
+            self.assertIs(host_res["ready"], True)
+            self.assertEqual(host_res["checks"]["docker"]["reason"], "skipped_host_mode")
+
+    def test_windows_non_linux_docker_ostype_fails_strict_docker_and_falls_back_in_auto(self) -> None:
+        def make_fake_run(info_stdout: str, *, image_ok: bool = True, git_image_ok: bool = True):
+            def fake_run(command: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess[str]:
+                self.assertLessEqual(timeout, 5.0)
+                if command[1:4] == ["info", "--format", "{{.ServerVersion}}|{{.OSType}}"]:
+                    return subprocess.CompletedProcess(command, 0, info_stdout, "")
+                if command[1:3] == ["image", "inspect"]:
+                    target_img = command[3]
+                    ok = git_image_ok if target_img == setup.DEFAULT_GIT_VERIFY_IMAGE else image_ok
+                    return subprocess.CompletedProcess(command, 0 if ok else 1, "sha256:abc\n" if ok else "", "")
+                return subprocess.CompletedProcess(command, 1, "", "unexpected command")
+            return fake_run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            _green_config(data_dir)
+
+            # 1) Windows containers (`OSType=windows`) under strict docker mode -> ready=False.
+            with (
+                _no_verify_image_env(),
+                mock.patch.dict(os.environ, {"TEAMUP_REMOTE_VERIFY_MODE": "docker"}, clear=False),
+                mock.patch.object(setup, "_find_executable", return_value="docker"),
+                mock.patch.object(setup, "_run_command", side_effect=make_fake_run("27.3.1|windows\r\n")),
+            ):
+                res_strict = setup.run_setup_wizard(
+                    data_dir=data_dir,
+                    probe_tailscale=_green_tailscale,
+                    probe_gateway=_green_gateway,
+                )
+            self.assertIs(res_strict["ready"], False)
+            self.assertIs(res_strict["ok"], False)
+            docker_strict = res_strict["checks"]["docker"]
+            self.assertIs(docker_strict["ok"], False)
+            self.assertIs(docker_strict["installed"], True)
+            self.assertIs(docker_strict["daemonReady"], True)
+            self.assertEqual(docker_strict["osType"], "windows")
+            self.assertEqual(docker_strict["reason"], "docker_linux_engine_required")
+            self.assertEqual(docker_strict["effectiveVerifyMode"], "docker_unavailable")
+            self.assertEqual(res_strict["nextCommands"], [])
+            self.assertIn("[MISS] Docker", setup._render_human(res_strict, "zh"))
+            self.assertIn("Linux", setup._render_human(res_strict, "en"))
+
+            # 2) Empty OSType (`27.3.1|`) also fails strict docker mode.
+            with (
+                _no_verify_image_env(),
+                mock.patch.dict(os.environ, {"TEAMUP_REMOTE_VERIFY_MODE": "docker"}, clear=False),
+                mock.patch.object(setup, "_find_executable", return_value="docker"),
+                mock.patch.object(setup, "_run_command", side_effect=make_fake_run("27.3.1|\n")),
+            ):
+                res_empty_os = setup.run_setup_wizard(
+                    data_dir=data_dir,
+                    probe_tailscale=_green_tailscale,
+                    probe_gateway=_green_gateway,
+                )
+            self.assertIs(res_empty_os["ready"], False)
+            self.assertEqual(res_empty_os["checks"]["docker"]["reason"], "docker_linux_engine_required")
+
+            # 3) Windows containers under default auto mode -> falls back to host_fallback (ready=True).
+            with (
+                _no_verify_image_env(),
+                mock.patch.object(setup, "_find_executable", return_value="docker"),
+                mock.patch.object(setup, "_run_command", side_effect=make_fake_run("27.3.1|windows\n")),
+            ):
+                res_auto = setup.run_setup_wizard(
+                    data_dir=data_dir,
+                    probe_tailscale=_green_tailscale,
+                    probe_gateway=_green_gateway,
+                )
+            self.assertIs(res_auto["ready"], True)
+            self.assertIs(res_auto["checks"]["docker"]["ok"], False)
+            self.assertEqual(res_auto["checks"]["docker"]["reason"], "docker_linux_engine_required")
+            self.assertEqual(res_auto["checks"]["docker"]["effectiveVerifyMode"], "host_fallback")
+            self.assertEqual(res_auto["nextCommands"], [])
+
+            # 4) Linux engine (`OSType=linux`) with base image ready + missing git image -> ready=True and emits gitBuildCommand.
+            with (
+                _no_verify_image_env(),
+                mock.patch.dict(os.environ, {"TEAMUP_REMOTE_VERIFY_MODE": "docker"}, clear=False),
+                mock.patch.object(setup, "_find_executable", return_value="docker"),
+                mock.patch.object(
+                    setup,
+                    "_run_command",
+                    side_effect=make_fake_run("27.3.1|linux\n", image_ok=True, git_image_ok=False),
+                ),
+            ):
+                res_linux = setup.run_setup_wizard(
+                    data_dir=data_dir,
+                    probe_tailscale=_green_tailscale,
+                    probe_gateway=_green_gateway,
+                )
+            self.assertIs(res_linux["ready"], True)
+            self.assertIs(res_linux["checks"]["docker"]["ok"], True)
+            self.assertEqual(res_linux["checks"]["docker"]["osType"], "linux")
+            self.assertIs(res_linux["checks"]["docker"]["gitImageReady"], False)
+            self.assertEqual(res_linux["nextCommands"], [setup.GIT_IMAGE_BUILD_COMMAND])
+
+            # 5) Auto mode with Docker ready + gitImageReady=False emits gitBuildCommand; Docker absent omits it.
+            with _no_verify_image_env():
+                res_auto_git = setup.run_setup_wizard(
+                    data_dir=data_dir,
+                    probe_tailscale=_green_tailscale,
+                    probe_docker=lambda: {
+                        "installed": True,
+                        "daemonReady": True,
+                        "imageReady": True,
+                        "gitImageReady": False,
+                    },
+                    probe_gateway=_green_gateway,
+                )
+                res_auto_absent = setup.run_setup_wizard(
+                    data_dir=data_dir,
+                    probe_tailscale=_green_tailscale,
+                    probe_docker=lambda: {
+                        "installed": False,
+                        "daemonReady": False,
+                        "imageReady": False,
+                        "gitImageReady": False,
+                    },
+                    probe_gateway=_green_gateway,
+                )
+            self.assertEqual(res_auto_git["nextCommands"], [setup.GIT_IMAGE_BUILD_COMMAND])
+            self.assertEqual(res_auto_absent["nextCommands"], [])
 
     def test_missing_gateway_lists_only_serve_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, _no_verify_image_env():
@@ -435,14 +660,31 @@ class TestV086RemoteMcpSetupWizard(unittest.TestCase):
     def test_next_commands_only_cover_missing_steps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, _no_verify_image_env():
             data_dir = Path(tmp)
-            result = setup.run_setup_wizard(
-                port=8767,
-                data_dir=data_dir,
-                dry_run=True,
-                probe_tailscale=_green_tailscale,
-                probe_docker=lambda: {"installed": True},
-                probe_gateway=_green_gateway,
+            # In default auto mode, Docker is optional so nextCommands only lists missing config init.
+            with mock.patch.dict(os.environ, {"TEAMUP_REMOTE_VERIFY_MODE": ""}, clear=False):
+                result_auto = setup.run_setup_wizard(
+                    port=8767,
+                    data_dir=data_dir,
+                    dry_run=True,
+                    probe_tailscale=_green_tailscale,
+                    probe_docker=lambda: {"installed": True},
+                    probe_gateway=_green_gateway,
+                )
+            self.assertIs(result_auto["dryRun"], True)
+            self.assertEqual(
+                result_auto["nextCommands"],
+                [f'python -B -m teamupd.mcp_remote init --port 8767 --data-root "{data_dir}"'],
             )
+            # In strict TEAMUP_REMOTE_VERIFY_MODE=docker mode, missing Docker image is also listed.
+            with mock.patch.dict(os.environ, {"TEAMUP_REMOTE_VERIFY_MODE": "docker"}, clear=False):
+                result = setup.run_setup_wizard(
+                    port=8767,
+                    data_dir=data_dir,
+                    dry_run=True,
+                    probe_tailscale=_green_tailscale,
+                    probe_docker=lambda: {"installed": True},
+                    probe_gateway=_green_gateway,
+                )
             self.assertIs(result["dryRun"], True)
             self.assertEqual(
                 result["nextCommands"],
@@ -952,7 +1194,7 @@ class TestV086RemoteMcpSetupWizard(unittest.TestCase):
                 if "--public-url" in cmd:
                     self.assertIn("--public-url https://safe.example.ts.net", cmd)
 
-    def test_docker_verify_image_env_priority_and_fallback(self) -> None:
+    def test_docker_verify_image_env_uses_docker_var_only(self) -> None:
         with mock.patch.dict(
             os.environ,
             {
@@ -967,7 +1209,7 @@ class TestV086RemoteMcpSetupWizard(unittest.TestCase):
             {"TEAMUP_DOCKER_VERIFY_IMAGE": "", "TEAMUP_MCP_VERIFY_IMAGE": "legacy/image:2"},
             clear=False,
         ):
-            self.assertEqual(setup._configured_verify_image(), "legacy/image:2")
+            self.assertEqual(setup._configured_verify_image(), "python:3.12-slim")
 
     def test_default_tailscale_probe_funnel_and_backend_state_strictness(self) -> None:
         status_json = json.dumps(

@@ -4,7 +4,7 @@
 
 - **合规**：仅使用 Google 官方自定义 MCP 连接器，不抓 Cookie、不逆向前端接口。
 - **免费且固定域名**：Tailscale Funnel 免费提供固定 `https://<machine>.<tailnet>.ts.net` 与自动续期证书。
-- **严格隔离**：公网只暴露网关端口 `8767`（不暴露 `teamupd` 主端口 `8766`）；网关角色固定为 `geminiweb`；写入锁死在已领卡片 `worktreePath` + `paths` 白名单内；`teamup_run_verify` 与提交验测（含下游继承该提交的自动验测）统一在断网、只读根文件系统、低权限（`65534:65534`）的 **Docker 容器**中对封存快照执行（默认镜像 `python:3.12-slim`，可用 `TEAMUP_DOCKER_VERIFY_IMAGE` 覆盖）。Docker 不可用时 `geminiweb` 自动 **fail-closed** 拒绝领取与执行 `code` 卡，仅保留只读任务（`consult` / `research`）。
+- **安全边界与免 Docker 开箱即用**：公网只暴露网关端口 `8767`（不暴露 `teamupd` 主端口 `8766`）；网关角色固定为 `geminiweb`；写入锁死在已领卡片 `worktreePath` + `paths` 白名单内；**Docker 现为可选项**（默认 `TEAMUP_REMOTE_VERIFY_MODE=auto`）：本机装好并启动 Docker 时，`teamup_run_verify` 与提交验测（含下游继承该提交的自动验测）自动在断网、只读根文件系统、低权限（`65534:65534`）的 **Docker 容器**中对封存快照执行（默认镜像 `python:3.12-slim`，可用 `TEAMUP_DOCKER_VERIFY_IMAGE` 覆盖）；本机未装 Docker 时，Team Up 自动切回本机，在卡片独立 Git worktree 中**仅运行卡片预先批准的 `verifyCommands`**（开箱免装 Docker，照常领取和验收 `code` 卡）。如需强制只用 Docker 容器隔离，设 `TEAMUP_REMOTE_VERIFY_MODE=docker`（设 `host` 可跳过 Docker 检测；详见 [安全边界与威胁模型](SECURITY.md)）。
 
 ## 第 1 步：开启 Tailscale Funnel（一次配置）
 
@@ -87,10 +87,14 @@ python -B -m teamupd.mcp_remote serve --public-url https://<your-funnel-host>
 
 > 调用 `teamup_wait_for_card(timeout_sec=0, auto_claim=True)`；若 `claimed` 为 `false` 直接回复“无单退出”并结束。领到卡片后按 `card.summary`、`card.paths`、`card.confirmedDecisions` 与 `card.artifactType` 处理（长步骤穿插 `teamup_heartbeat`）；`code` 卡完成后运行 `teamup_run_verify(dispatch_id)`，通过则调用 `teamup_submit_card(dispatch_id, summary, passed=True)`，失败原地修复重试（最多 3 次）；非 `code` 卡若无法仅靠只读摘要交付则调用 `teamup_release_card` 主动释放；提交成功后继续调用 `teamup_wait_for_card(timeout_sec=0, auto_claim=True)` 直到无单退出。
 
-## 10×10 并发与编辑上限
+## 10×10 并发、编辑上限与验测模式
 
-- **10×10 独立并发模型**：`geminiweb` 远程拉取端支持 **10 个项目 × 每项目 10 张卡 = 100 并发**，与本地 CLI 工作节点的 `max_concurrency=12` 相互解耦；同时 Docker 隔离验测通道保留并发护栏上限 **4**，防止本机容器资源过载。
+- **10×10 独立并发模型**：`geminiweb` 远程拉取端支持 **10 个项目 × 每项目 10 张卡 = 100 并发**，与本地 CLI 工作节点的 `max_concurrency=12` 相互解耦；使用 Docker 容器验测时保留并发护栏上限 **4**，防止本机容器资源过载。
 - **大文件编辑上限**：`teamup_edit_file` 的 `replace` 模式支持最大 **2 MiB** 的目标文件，并保留单次编辑净增长上限 **512 KiB**，兼顾大文件精准局部修改与安全护栏。
+- **验测模式开关（`TEAMUP_REMOTE_VERIFY_MODE`）**：
+  - `auto`（默认）：Docker 已安装且就绪时走断网 Docker 容器验测；未安装 Docker 时自动回退到本机，在卡片独立 Git worktree 中仅执行预先批准的 `verifyCommands`（免装 Docker 开箱即用）。
+  - `docker`（严格隔离）：强制仅在离线 Docker 容器内验测；Docker 或镜像不可用时 fail-closed，不回退本机。
+  - `host`（纯本机）：跳过 Docker 探测，直接在卡片独立 Git worktree 中运行卡片预先批准的 `verifyCommands`。
 
 ## 额度查看入口
 
